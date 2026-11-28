@@ -45,9 +45,16 @@ export function mergeTranscriptEvents(entries) {
     });
   }
 }
-export function completedManualCompactionAfterReply(item, items, index) {
-  // 用户要求上一轮回复完成后手动点击压缩时，完成提示必须位于该轮最终回复之后；
-  // 只有后面没有新的可见用户输入时才适用，自动压缩和后续新问题保持原生顺序。
+export function compactionAfterTurn(item, items, index) {
+  // 用户要求 Claude 起止位置一致：只有原生确认在轮次结束后开始，才放到该轮附属卡片之后。
+  // 同一轮后来继续产生正文时仍保留原消息锚点，不能把早先压缩拖到新回复后；其他实例沿用既有规则。
+  if (item?.type === "contextCompaction" && item.backend === "claude") {
+    const anchor = item.compactionAnchor;
+    const after = anchor?.afterTurn === true
+      ? items.findIndex(candidate => candidate.id === anchor.afterItemId) : -1;
+    return after >= 0 && !items.slice(after + 1).some(candidate =>
+      !transcriptEventTypes.has(candidate.type) && !candidate.remoteHistoryContext);
+  }
   return item?.type === "contextCompaction" && item.source === "manual" && completedItem(item)
     && !items.some((candidate, candidateIndex) => candidateIndex > index
       && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext);
@@ -103,10 +110,29 @@ export function enrichTurnTranscriptEvents(turn) {
       items.splice(insertion, 0, entry.item);
     }
   }
-  // 用户要求手动压缩在“上一轮回复完成后点击压缩”时显示在会话末尾；
-  // 旧服务或迟到快照可能把同一条完成事件插到最终回复前，只在其后没有新用户输入时调整。
-  const manualCompactions = items.filter((item, index) =>
-    completedManualCompactionAfterReply(item, items, index));
+  // Claude 的小事件与历史共用同一次原生锚点；完成只改状态，不凭来源或“没有新用户输入”重新排序。
+  // 反向插入使同一锚点后的多次压缩保持原顺序；找不到锚点时保留权威历史位置，实时缺锚仍由事件入口补读。
+  const claudeCompactions = items.filter(item => item.type === "contextCompaction"
+    && item.backend === "claude" && item.compactionAnchor?.afterItemId !== item.id
+    && items.some(candidate => candidate.id === item.compactionAnchor?.afterItemId));
+  const placement = claudeCompactions.map(item => ({ item, index: items.indexOf(item) })).reverse();
+  for (const { item } of placement) items.splice(items.indexOf(item), 1);
+  while (placement.length) {
+    let inserted = false;
+    for (let i = 0; i < placement.length;) {
+      const { item } = placement[i], after = items.findIndex(candidate => candidate.id === item.compactionAnchor.afterItemId);
+      if (after < 0) { i++; continue; }
+      items.splice(after + 1, 0, item);
+      placement.splice(i, 1); inserted = true;
+    }
+    if (inserted) continue;
+    // 无法解析的循环锚点保留原历史位置，不把条目追加到尾部。
+    for (const { item, index } of placement.sort((a, b) => a.index - b.index))
+      items.splice(Math.min(index, items.length), 0, item);
+    break;
+  }
+  const manualCompactions = items.filter((item, index) => item.backend !== "claude"
+    && compactionAfterTurn(item, items, index));
   if (manualCompactions.length) {
     const moving = new Set(manualCompactions);
     items.splice(0, items.length, ...items.filter(item => !moving.has(item)), ...manualCompactions);
@@ -183,6 +209,9 @@ export function mergeItemProjection(previous, item) {
     if (cp !== oldCp || cp && (item.nativeCheckpointStep !== previous.nativeCheckpointStep || item.recordedAtMs !== previous.recordedAtMs))
       return cp ? { ...item, beforeItemId: item.beforeItemId || previous.beforeItemId } : previous;
     const merged = { ...previous, ...item };
+    // 同一 Claude 压缩已确认的位置不被终态或迟到快照改写；旧记录缺少定位信息时才接收本次原生投影。
+    if (previous.backend === "claude" && typeof previous.compactionAnchor?.afterItemId === "string")
+      merged.compactionAnchor = previous.compactionAnchor;
     const evidence = v => {
       const model = [v.compactionModel, v.model].find(s => typeof s === "string" && s.trim() && s.length <= 200
         && !["<synthetic>", "unknown"].includes(s.trim()) && !/[\u0000-\u001f\u007f-\u009f]/u.test(s));

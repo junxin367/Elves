@@ -9463,7 +9463,7 @@ test("Claude 首次生效提示位于对应问题前，中途变更保持原生�
   assert.equal(turn.items.filter(item => item.type === "modelChanged").length, 2);
 });
 
-test("手动压缩完成事件误插到最终回复前时，重排到该轮末尾；回复前压缩保持原位", () => {
+test("Claude 压缩只按原生锚点定位，手动完成与后续没有用户输入均不能推断轮次末尾", () => {
   const context = { transcriptEvents: new Map(), itemVersions: new Map() };
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
@@ -9473,15 +9473,38 @@ test("手动压缩完成事件误插到最终回复前时，重排到该轮末�
   ].join("\n"), context);
   const input = { id: "input", type: "userMessage" };
   const reply = { id: "reply", type: "agentMessage", text: "已完成回复" };
-  const manual = { id: "manual", type: "contextCompaction", source: "manual", status: "completed", completed: true };
+  const manual = { id: "manual", type: "contextCompaction", backend: "claude", source: "manual",
+    status: "completed", completed: true, remoteCompactionLifecycle: true };
   assert.equal(context.completedItem(manual), true);
-  const moved = context.enrichTurnTranscriptEvents({ id: "after-reply", items: [input, manual, reply] });
+  const anchored = { ...manual, compactionAnchor: { afterItemId: "reply", afterTurn: true } };
+  const moved = context.enrichTurnTranscriptEvents({ id: "after-reply", items: [input, anchored, reply] });
   assert.deepEqual([...moved.items.map(item => item.id)], ["input", "reply", "manual"]);
-  const before = context.enrichTurnTranscriptEvents({ id: "before-reply", items: [input,
-    { ...manual, source: "automatic" }, reply],
-    status: "inProgress" });
-  // “压缩后生成回复”的情形没有回复在压缩前，不能套用末尾修复规则。
-  assert.deepEqual([...before.items.map(item => item.id)], ["input", "manual", "reply"]);
+  for (const source of ["manual", "automatic"]) {
+    const before = context.enrichTurnTranscriptEvents({ id: "before-reply",
+      items: [input, { ...manual, source }, reply], status: "completed" });
+    assert.deepEqual([...before.items.map(item => item.id)], ["input", "manual", "reply"]);
+    const missing = context.enrichTurnTranscriptEvents({ ...before, items: [input,
+      { ...manual, source, compactionAnchor: { afterItemId: "missing", afterTurn: true } }, reply] });
+    assert.deepEqual([...missing.items.map(item => item.id)], ["input", "manual", "reply"]);
+  }
+  const started = { ...manual, status: "inProgress", completed: false,
+    compactionAnchor: { afterItemId: "input", afterTurn: false } };
+  const ended = context.mergeItemProjection(started, anchored);
+  assert.equal(ended.status, "completed");
+  assert.deepEqual(ended.compactionAnchor, started.compactionAnchor);
+  const late = context.mergeItemProjection(ended, { ...anchored, status: "inProgress", completed: false });
+  assert.equal(late.status, "completed");
+  const restored = context.enrichTurnTranscriptEvents({ id: "restored", items: [input, reply, late] });
+  assert.deepEqual([...restored.items.map(item => item.id)], ["input", "manual", "reply"]);
+  const sibling = { ...anchored, id: "second" };
+  const chained = { ...anchored, id: "third", compactionAnchor: { afterItemId: "second", afterTurn: true } };
+  let multiple = { id: "many", items: [input, anchored, sibling, chained, reply] };
+  for (let i = 0; i < 3; i++) {
+    multiple = context.enrichTurnTranscriptEvents(multiple);
+    assert.deepEqual([...multiple.items.map(item => item.id)], ["input", "reply", "manual", "second", "third"]);
+  }
+  const codex = context.enrichTurnTranscriptEvents({ id: "codex", items: [input, { ...manual, backend: "codex" }, reply] });
+  assert.deepEqual([...codex.items.map(item => item.id)], ["input", "reply", "manual"], "其他实例既有定位不变");
 });
 
 test("压缩历史仅有时间字段时，切回会话即可显示进行中或已完成", () => {
@@ -16170,7 +16193,7 @@ function claudeExecutionFeedbackHarness(turn) {
     reconcileChildren: (node, children) => { node.children = children; },
     resizeEditorInput() {}, syncActivityTimer() {}, syncHistoryButtons() {}, updateScrollControl() {}, scheduleHistoryLoad() {},
   });
-  nodeVm.runInContext(sourceSection("function completedManualCompactionAfterReply(", "function enrichTurnTranscriptEvents(")
+  nodeVm.runInContext(sourceSection("function compactionAfterTurn(", "function enrichTurnTranscriptEvents(")
     + sourceSection("function finalMessageIndex(", "function updateActivitySummary(")
     + sourceSection("function nativeTurnErrorTexts(", "function renderTurnError(")
     + sourceSection("function renderMessa", "function res"), context);
@@ -16495,6 +16518,7 @@ test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复�
   for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
     turn.items[3] = { id: "compact", type: "contextCompaction", backend: "claude", source: "manual",
       remoteInlineEvent: true, remoteCompactionLifecycle: true, status,
+      compactionAnchor: { afterItemId: "reply", afterTurn: true },
       completed: ["completed", "failed", "interrupted"].includes(status) };
     h.render();
     const order = Array.from(h.root.children[0].children, node => node.dataset.key || "activity");
@@ -16503,11 +16527,12 @@ test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复�
   }
 });
 
-test("Claude 正文渲染兜底把迟到的手动完成压缩放到最终回复之后", () => {
+test("Claude 正文渲染按明确的轮末锚点放置压缩，不根据终态猜位置", () => {
   const turn = { id: "render-fallback", _nativeUserId: "native-render-fallback",
     status: "completed", items: [
       { id: "input", type: "userMessage" },
-      { id: "compact", type: "contextCompaction", source: "manual", status: "completed",
+      { id: "compact", type: "contextCompaction", backend: "claude", source: "manual", status: "completed",
+        compactionAnchor: { afterItemId: "reply", afterTurn: true },
         completed: true, remoteInlineEvent: true, remoteCompactionLifecycle: true },
       { id: "reply", type: "agentMessage", text: "已完成回复", phase: "final_answer" },
     ] };
@@ -16518,29 +16543,32 @@ test("Claude 正文渲染兜底把迟到的手动完成压缩放到最终回复�
     ["render-fallback:input", "render-fallback:reply", "render-fallback:compact"]);
 });
 
-test("Claude 手动压缩仍在正文末尾，任务清单保留在对应轮次尾部", () => {
+test("Claude 轮末压缩的所有状态始终位于文件卡片和任务清单之后", () => {
   const turn = { id: "render-tail", _nativeUserId: "native-render-tail",
     status: "failed", plan: [{ step: "保留任务清单", status: "completed" }], items: [
       { id: "input", type: "userMessage" },
       { id: "reply", type: "agentMessage", text: "You've hit your 5-hour limit",
         phase: "final_answer" },
-      { id: "compact", type: "contextCompaction", source: "manual", status: "completed",
+      { id: "compact", type: "contextCompaction", backend: "claude", source: "manual", status: "completed",
+        compactionAnchor: { afterItemId: "reply", afterTurn: true },
         completed: true, remoteInlineEvent: true, remoteCompactionLifecycle: true },
     ] };
   const h = claudeExecutionFeedbackHarness(turn);
   const editedFiles = { dataset: { key: "edited-files" } };
   h.context.renderEditedFiles = () => editedFiles;
   h.context.transcriptEventTypes.add("contextCompaction");
-  h.render();
-  const children = h.root.children[0].children;
-  const compact = children.find(node => node.dataset.key === "render-tail:compact");
-  assert.ok(compact, "手动压缩节点必须被渲染");
-  assert.ok(children.indexOf(editedFiles) < children.indexOf(compact),
-    "压缩提示必须位于已编辑文件卡片之后");
-  const plan = children.find(node => node.dataset.planScope === "turn");
-  assert.ok(plan, "Claude 任务清单必须挂在当前轮次");
-  assert.equal(plan.dataset.turnId, turn.id);
-  assert.deepEqual(plan.plan, turn.plan);
+  for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
+    turn.items[2] = { ...turn.items[2], status, completed: ["completed", "failed", "interrupted"].includes(status) };
+    h.render();
+    const children = h.root.children[0].children;
+    const compact = children.find(node => node.dataset.key === "render-tail:compact");
+    const plan = children.find(node => node.dataset.planScope === "turn");
+    assert.ok(compact && plan);
+    assert.ok(children.indexOf(editedFiles) < children.indexOf(plan));
+    assert.ok(children.indexOf(plan) < children.indexOf(compact), `${status} 均须保留同一位置`);
+    assert.equal(plan.dataset.turnId, turn.id);
+    assert.deepEqual(plan.plan, turn.plan);
+  }
 });
 
 test("Claude 只显示最新会话级任务清单，不把第一轮快照重复渲染", () => {
@@ -16703,19 +16731,29 @@ test("Claude 提问回答保留未回答题目并按受鉴权地址显示截图�
   }), null, "拒答或没有结构化答案时保留原生工具卡片");
 });
 
-test("Claude 回复生成前的压缩仍保留原位置，不统一移动到最终回复之后", () => {
+test("Claude 回复前的手动和自动压缩在所有状态下均保留原位置", () => {
   const turn = { id: "during", _nativeUserId: "native-during", status: "completed", items: [
     { id: "input", type: "userMessage" },
     { id: "tool", type: "dynamicToolCall", status: "completed" },
-    { id: "compact", type: "contextCompaction", source: "automatic", status: "completed",
+    { id: "compact", type: "contextCompaction", backend: "claude", source: "automatic", status: "completed",
+      compactionAnchor: { afterItemId: "tool", afterTurn: false },
       completed: true, remoteInlineEvent: true, remoteCompactionLifecycle: true },
     { id: "reply", type: "agentMessage", text: "压缩后生成的回复" },
   ] };
   const h = claudeExecutionFeedbackHarness(turn);
   h.context.transcriptEventTypes.add("contextCompaction");
+  for (const source of ["manual", "automatic"])
+    for (const status of ["inProgress", "unknown", "completed", "failed", "interrupted"]) {
+      turn.items[2] = { ...turn.items[2], source, status,
+        completed: ["completed", "failed", "interrupted"].includes(status) };
+      h.render();
+      assert.deepEqual(Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
+        ["during:input", "activity", "during:compact", "during:reply"]);
+    }
+  turn.items[2] = { ...turn.items[2], compactionAnchor: { afterItemId: "tool", afterTurn: true } };
   h.render();
   assert.deepEqual(Array.from(h.root.children[0].children, node => node.dataset.key || "activity"),
-    ["during:input", "activity", "during:compact", "during:reply"]);
+    ["during:input", "activity", "during:compact", "during:reply"], "同一轮继续输出不能把先前压缩拖到新回复后");
 });
 
 test("Claude 回复后的压缩保持末尾位置，尾随工具完成记录仍按原逻辑归入活动", () => {

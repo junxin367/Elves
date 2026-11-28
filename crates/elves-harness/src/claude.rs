@@ -4874,6 +4874,11 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
     let verify_replies = remote_queue::ReplyEvidence::can_confirm(frame, generation);
     let mut reply_evidence = remote_queue::ReplyEvidence::default();
     let mut native_positions = HashMap::new();
+    let ended_anchors = frame["messages"].as_array().into_iter().flatten()
+        .filter(|row| row["subtype"] == "turn_duration")
+        .filter_map(|row| row["uuid"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    let mut previous_native_anchor: Option<String> = None;
     let compactions = frame["native_control"]["compactionEvents"]
         .as_array()
         .map(Vec::as_slice)
@@ -4940,11 +4945,18 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
             let model = ["compactionModel", "model"].iter().find_map(|key|
                 row["compactMetadata"][*key].as_str().and_then(crate::compaction_facts::model));
             crate::compaction_facts::set_model(&mut event, model, "native");
-            let Some(item) = native_controls::compaction_item(&event) else {
+            let Some(mut item) = native_controls::compaction_item(&event) else {
                 continue;
             };
             let item_id = item["id"].as_str().unwrap().to_owned();
             if let Some(turn) = turns.last_mut() {
+                // 未观察到开始的历史按边界前的原生记录定位；仅真实轮次结束锚点允许放在文件卡片、清单之后。
+                if let Some(after) = turn["items"].as_array().and_then(|items| items.last())
+                    .and_then(|item| item["id"].as_str())
+                {
+                    native_controls::set_compaction_anchor(&mut item, after,
+                        previous_native_anchor.as_ref().is_some_and(|id| ended_anchors.contains(id)));
+                }
                 turn["items"].as_array_mut().unwrap().push(item);
             } else {
                 turns.push(
@@ -5147,6 +5159,9 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
                     .and_then(|item| item["id"].as_str())
                 {
                     native_positions.insert(id.to_owned(), (index, item_id.to_owned()));
+                    if is_user || row["type"] == "assistant" || row["subtype"] == "turn_duration" {
+                        previous_native_anchor = Some(id.to_owned());
+                    }
                 }
             }
             if row["type"] == "assistant"
@@ -5244,9 +5259,10 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
         let (i, item) = native_positions.get(uuid)?;
         Some(native_controls::CompactionAnchor {
             uuid: uuid.to_owned(), turn: turns[*i]["id"].as_str()?.to_owned(), item: item.clone(),
+            after_turn: ended_anchors.contains(uuid),
         })
     });
-    native_controls::project_compactions(compactions, &mut turns, &native_positions);
+    native_controls::project_compactions(compactions, &mut turns, &native_positions, &ended_anchors);
     (turns, anchor, reply_evidence.completed)
 }
 
@@ -7860,6 +7876,9 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["method"], "item/started");
         assert_eq!(frames[0]["params"]["turnId"], "u19");
+        let start_anchor = frames[0]["params"]["item"]["compactionAnchor"].clone();
+        assert_eq!(start_anchor["afterTurn"], true);
+        assert_eq!(start_anchor["afterItemId"], frames[0]["params"]["afterItemId"]);
         let start_bytes = serde_json::to_vec(&frames[0]).unwrap().len();
         assert!(start_bytes < 1024);
         eprintln!("compaction frame bytes: history={history_bytes}, start={start_bytes}");
@@ -7874,6 +7893,7 @@ mod tests {
         service.ingest_shared(&c.id, generation, &frame).await.unwrap();
         let end = drain(&mut rx).into_iter().find(|f| f["method"] == "claude/history/updated").unwrap();
         assert_eq!(end["params"]["turns"].as_array().unwrap().len(),1);
+        assert_eq!(end["params"]["turns"][0]["items"].as_array().unwrap().last().unwrap()["compactionAnchor"], start_anchor);
         service.ingest(&c.id, generation, start).await.unwrap();
         assert!(drain(&mut rx).is_empty());
     }
@@ -8451,6 +8471,9 @@ mod tests {
         assert_eq!(items[2]["id"], "operation");
         assert_eq!(items[2]["status"], "inProgress");
         assert_eq!(items[2]["remoteCompactionLifecycle"], true);
+        let anchor = items[2]["compactionAnchor"].clone();
+        assert_eq!(anchor["afterItemId"], items[1]["id"]);
+        assert_eq!(anchor["afterTurn"], true);
         assert_eq!(items[3]["text"], "继续回复");
         frame["native_control"]["compactionEvents"][0]["status"] = json!("interrupted");
         let stopped = project_shared_history(&frame, "reconnect");
@@ -8473,6 +8496,7 @@ mod tests {
         assert_eq!(items[2]["id"], "operation");
         assert_eq!(items[2]["source"], "automatic");
         assert_eq!(items[2]["durationMs"], 1000);
+        assert_eq!(items[2]["compactionAnchor"], anchor);
         assert_eq!(items[3]["text"], "继续回复");
     }
 
@@ -8517,6 +8541,58 @@ mod tests {
             reply < compact,
             "手动压缩状态行必须在已完成回复之后：{items:?}"
         );
+        assert_eq!(items[compact]["compactionAnchor"], json!({"afterItemId":items[reply]["id"],"afterTurn":true}));
+        let mut historical = frame.clone();
+        historical["native_control"] = json!({});
+        let restored = project_shared_history(&historical, "history-without-start");
+        let restored = restored[0]["items"].as_array().unwrap();
+        assert_eq!(restored.iter().find(|item| item["type"] == "contextCompaction").unwrap()["compactionAnchor"],
+            items[compact]["compactionAnchor"], "没有开始记录仍按边界前的原生结束标记定位");
+    }
+
+    #[test]
+    fn compaction_completed_boundary_keeps_the_start_anchor_across_later_messages_and_turns() {
+        let mut frame = json!({"messages":[
+            {"type":"user","uuid":"question","message":{"content":"问题"}},
+            {"type":"assistant","uuid":"before-row","message":{"id":"before","content":[{"type":"text","text":"前半段"}]}},
+            {"type":"assistant","uuid":"after-row","message":{"id":"after","content":[{"type":"text","text":"后半段"}]}}
+        ],"native_control":{"compactionEvents":[
+            {"id":"operation","source":"manual","status":"inProgress","afterUuid":"before-row","startedAtMs":1000}
+        ]}});
+        let started = project_shared_history(&frame, "started");
+        let anchor = started[0]["items"][2]["compactionAnchor"].clone();
+        assert_eq!(anchor["afterTurn"], false);
+        frame["native_control"]["compactionEvents"][0]["status"] = json!("completed");
+        frame["native_control"]["compactionEvents"][0]["nativeId"] = json!("boundary");
+        frame["messages"].as_array_mut().unwrap().extend([
+            json!({"type":"user","uuid":"next","message":{"content":"下一轮"}}),
+            json!({"type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
+                "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}})
+        ]);
+        let finished = project_shared_history(&frame, "reconnected");
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[0]["items"][2]["id"], "operation");
+        assert_eq!(finished[0]["items"][2]["status"], "completed");
+        assert_eq!(finished[0]["items"][2]["compactionAnchor"], anchor);
+        assert_eq!(finished[0]["items"][3]["text"], "后半段");
+        assert_eq!(finished[1]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compaction_history_without_a_start_keeps_manual_and_automatic_boundaries_before_the_reply() {
+        for source in ["manual", "auto"] {
+            let frame = json!({"messages":[
+                {"type":"user","uuid":"question","message":{"content":"问题"}},
+                {"type":"system","uuid":"boundary","subtype":"compact_boundary","timestampMs":2000,
+                    "compactMetadata":{"trigger":source}},
+                {"type":"assistant","uuid":"reply","message":{"id":"reply","content":[{"type":"text","text":"压缩后回复"}]}},
+                {"type":"system","uuid":"end","subtype":"turn_duration"}
+            ]});
+            let restored = project_shared_history(&frame, "history-only");
+            assert_eq!(restored[0]["items"][1]["type"], "contextCompaction");
+            assert_eq!(restored[0]["items"][1]["compactionAnchor"], json!({"afterItemId":"question","afterTurn":false}));
+            assert_eq!(restored[0]["items"][2]["text"], "压缩后回复");
+        }
     }
 
     #[test]

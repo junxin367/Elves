@@ -32,13 +32,19 @@ pub(super) struct CompactionAnchor {
     pub uuid: String,
     pub turn: String,
     pub item: String,
+    pub after_turn: bool,
+}
+
+pub(super) fn set_compaction_anchor(item: &mut Value, after: &str, after_turn: bool) {
+    // 用户要求压缩起止原位更新；位置来自原生消息与轮次结束记录，不由手动来源或压缩终态推断。
+    item["compactionAnchor"] = json!({"afterItemId":after,"afterTurn":after_turn});
 }
 
 impl Conversation {
     fn insert_live_compaction(&mut self, frame: &Value) -> Option<Value> {
         if self.deleted || !self.shared || frame["native_id"] != self.native_id { return None; }
         let event = &frame["event"];
-        let item = compaction_item(event)?;
+        let mut item = compaction_item(event)?;
         // 只在权威投影能把 afterUuid 对到同一条可见消息时走快路；空历史、重连中的新锚点由原快照定位。
         let anchor = self.compaction_anchor.as_ref()?;
         if event["afterUuid"] != anchor.uuid { return None; }
@@ -47,6 +53,7 @@ impl Conversation {
         let previous = items.iter().position(|i| i["id"] == item["id"]);
         if previous.is_some_and(|i| items[i]["status"] != "unknown") { return None; }
         let at = items.iter().position(|i| i["id"] == anchor.item)? + 1;
+        set_compaction_anchor(&mut item, &anchor.item, anchor.after_turn);
         if !accept_live_start(&mut self.native_control, event) { return None; }
         let params = json!({"threadId":self.id,"turnId":anchor.turn,"afterItemId":anchor.item,"item":item});
         let items = self.turns[index]["items"].as_array_mut()?;
@@ -96,28 +103,38 @@ pub(super) fn project_compactions(
     events: &[Value],
     turns: &mut Vec<Value>,
     positions: &HashMap<String, (usize, String)>,
+    ended_anchors: &std::collections::HashSet<String>,
 ) {
     // 同一原生压缩从开始到结束复用条目 ID；等待受理不进入正文，中断/失败在重连后仍保留。
-    let present: std::collections::HashSet<String> = turns
-        .iter()
-        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
-        .collect();
+    let owners = turns.iter().enumerate().flat_map(|(index, turn)| turn["items"].as_array()
+        .into_iter().flatten().filter_map(move |item| item["id"].as_str().map(|id| (id.to_owned(), index))))
+        .collect::<HashMap<_, _>>();
     let mut standalone = vec![];
     for event in events.iter().rev() {
-        let Some(item) = compaction_item(event) else {
+        let Some(mut item) = compaction_item(event) else {
             continue;
         };
-        if present.contains(item["id"].as_str().unwrap()) {
-            continue;
-        }
+        let existing = owners.get(item["id"].as_str().unwrap()).and_then(|turn| turns[*turn]["items"].as_array()?
+            .iter().position(|i| i["id"] == item["id"]).map(|index| (*turn, index)));
         if let Some((index, after)) = event["afterUuid"].as_str().and_then(|id| positions.get(id)) {
+            if !turns[*index]["items"].as_array().is_some_and(|items| items.iter().any(|i| i["id"] == *after)) {
+                continue;
+            }
+            // 完成边界保留原生统计，但仍落在开始时冻结的消息后；不能因回读到 boundary 改换轮次或位置。
+            if let Some((turn, at)) = existing {
+                item = turns[turn]["items"].as_array_mut().unwrap().remove(at);
+            }
+            set_compaction_anchor(&mut item, after,
+                event["afterUuid"].as_str().is_some_and(|id| ended_anchors.contains(id)));
             let items = turns[*index]["items"].as_array_mut().unwrap();
             let position = items
                 .iter()
                 .position(|item| item["id"] == after.as_str())
                 .map_or(items.len(), |position| position + 1);
             items.insert(position, item);
+        } else if existing.is_some() {
+            // 没有开始锚点的旧历史保留 compact_boundary 的实际顺序，不根据 manual/completed 移到末尾。
+            continue;
         } else if event["afterUuid"].is_null() {
             // 无可见消息时，原生已确认的活动单独成行，不伪造用户消息。
             standalone.push(

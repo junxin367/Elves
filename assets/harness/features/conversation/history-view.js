@@ -28,7 +28,7 @@ import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.
 import { pending } from "./pending-state.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
 import {
-  completedManualCompactionAfterReply, replaceTranscriptEvents, transcriptEventTypes
+  compactionAfterTurn, replaceTranscriptEvents, transcriptEventTypes
 } from "./transcript-events.js";
 import {
   activityPresentation, claudeTurnAwaitingStart, finalMessageIndex, renderedActivities,
@@ -217,7 +217,7 @@ export function renderMessages(keepScroll = true) {
     const content = [];
     // 用户要求恢复后单独压缩仍位于旧回复之后；最后回复独立展示时，只暂存其后的时间线事件，保留此前事件和活动折叠位置。
     const afterFinalEvents = [];
-    const trailingManualCompactions = [];
+    const afterTurnEvents = [];
     const historyGap = historyGapIndex(turn);
     const flushActivity = () => {
       if (!work.length) return;
@@ -232,14 +232,14 @@ export function renderMessages(keepScroll = true) {
       }
       const item = turnItems[index];
       if (index === finalIndex) continue;
-      if (finalIndex >= 0 && index < finalIndex
-          && completedManualCompactionAfterReply(item, turnItems, index)) {
-        trailingManualCompactions.push(item);
+      // 用户要求 Claude 压缩从开始就位于正确位置；同一锚点的运行、未知与终态共用尾部事件区。
+      if ((finalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, turnItems, index)
+          || afterTurnEvents[0]?.backend === "claude" && transcriptEventTypes.has(item.type)) {
+        afterTurnEvents.push(item);
         continue;
       }
       if (finalIndex >= 0 && index > finalIndex && transcriptEventTypes.has(item.type)) {
-        (completedManualCompactionAfterReply(item, turnItems, index)
-          ? trailingManualCompactions : afterFinalEvents).push(item);
+        afterFinalEvents.push(item);
         continue;
       }
       if (isSubagentItem(item) && ["wait", "wait_agent"].includes(subagentTool(item))) continue;
@@ -319,7 +319,7 @@ export function renderMessages(keepScroll = true) {
       : turn.plan;
     const turnPlan = renderTurnPlan(plan, turn.id, claudeSession ? "claude-session" : turn.id);
     if (turnPlan) items.push(turnPlan);
-    for (const item of trailingManualCompactions) items.push(renderMessage(item));
+    for (const item of afterTurnEvents) items.push(renderMessage(item));
     reconcileChildren(group, items);
     if (items.length) children.push(group);
   }
