@@ -2198,6 +2198,45 @@ class SdkHostConnectionTests(unittest.TestCase):
         self.assertIsNone(resumed.api_timing(result(1, 1510, session_id="other")))
         self.assertEqual(resumed.api_timing(result(1, 1510))["duration_ms"], 10)
 
+    def test_generation_timing_uses_response_tokens_and_excludes_stop_and_tool_delay(self):
+        host = self.load_host()["Host"]("00000000-0000-4000-8000-000000000003", {})
+        event = lambda kind, **fields: {"type": "stream_event", "event": {"type": kind, **fields}}
+        host.observe(event("message_start", message={"id": "response-one"}))
+        with patch("time.monotonic_ns", side_effect=[1_000_000_000, 1_137_000_000]):
+            host.observe(event("content_block_delta", delta={"text": "first"}))
+            host.observe(event("content_block_delta", delta={"thinking": ""}))
+            host.observe(event("content_block_delta", delta={"partial_json": "last"}))
+        with patch("time.monotonic_ns", return_value=900_000_000_000):
+            host.observe(event("message_stop"))
+        self.assertEqual(host.last["generation_timings"]["messages"],
+                         [{"message_id": "response-one", "duration_ms": 137}])
+        host.observe(event("message_start", message={"id": "response-two"}))
+        with patch("time.monotonic_ns", return_value=999_000_000_000):
+            host.observe(event("content_block_delta", delta={"text": "one chunk"}))
+        host.observe(event("message_stop"))
+        self.assertEqual(host.generation_timings, {"response-one": 137, "response-two": 0})
+        host.observe(event("message_start", message={"id": "response-one"}))
+        host.observe(event("content_block_delta", delta={"text": "replay"}))
+        host.observe(event("message_stop"))
+        self.assertEqual(host.generation_timings["response-one"], 137)
+
+    def test_generation_timing_rejects_missing_start_foreign_session_and_subagent_output(self):
+        host = self.load_host()["Host"]("00000000-0000-4000-8000-000000000003", {})
+        host.observe({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": "midstream"}}})
+        host.observe({"type": "stream_event", "event": {"type": "message_stop"}})
+        self.assertFalse(host.generation_timings)
+        for identity in ("overlap-a", "overlap-b"):
+            host.observe({"type": "stream_event", "event": {"type": "message_start", "message": {"id": identity}}})
+        host.observe({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"text": "ambiguous"}}})
+        for _ in range(2):
+            host.observe({"type": "stream_event", "event": {"type": "message_stop"}})
+        self.assertFalse(host.generation_timings, "交错响应没有逐片段身份时不能串算时间")
+        for fields in ({"parent_tool_use_id": "subagent"}, {"session_id": "other"}):
+            for ev in ({"type": "message_start", "message": {"id": "foreign"}},
+                       {"type": "content_block_delta", "delta": {"text": "ignored"}}, {"type": "message_stop"}):
+                host.observe({"type": "stream_event", "event": ev, **fields})
+        self.assertFalse(host.generation_timings)
+
     def test_a_silent_harness_is_not_dropped_by_a_read_timeout(self):
         scope = self.load_host()
         scope["CLIENT_SEND_TIMEOUT"] = 0.3

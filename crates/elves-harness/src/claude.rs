@@ -331,6 +331,7 @@ impl Conversation {
             fields.remove("_metricsRequests");
             fields.remove("_metricsFirstTokenObservedAtMs");
             fields.remove("_metricsLlmDurationMs");
+            fields.remove("_metricsGenerationRequests");
             fields.remove("_metricsVersion");
             // 任务清单的原始调用与跨轮次状态只用于合成 plan，不发给网页。
             fields.remove("_claudePlanCalls");
@@ -3703,6 +3704,10 @@ impl Claude {
                 if let Some((index, ms)) = super::session_metrics::claude_api_timing_update(&projected, receipt, native_id) {
                     projected[index]["_metricsLlmDurationMs"] = json!(ms);
                 }
+                let generation_receipt = &frame["generation_timings"];
+                super::session_metrics::observe_claude_generation_timings(&mut c.turns, generation_receipt, native_id);
+                super::session_metrics::retain_claude_generation_timings(&mut projected, &c.turns);
+                super::session_metrics::observe_claude_generation_timings(&mut projected, generation_receipt, native_id);
                 tools::retain_command_receipts(&c.turns, &mut projected);
                 let reverted = frame.get("history_head").is_some()
                     && c.turns.iter().any(|old| {

@@ -350,6 +350,9 @@ pub(crate) fn apply_session_update(
             if text.is_empty() {
                 return effect;
             }
+            if kind == "agent_message_chunk" {
+                crate::generation_metrics::update_turn(turn, |timing| timing.token(now_ms));
+            }
             if turn["firstTokenAtMs"].is_null() {
                 turn["firstTokenAtMs"] = json!(now_ms);
                 effect.first_token_at_ms = Some(now_ms);
@@ -382,6 +385,9 @@ pub(crate) fn apply_session_update(
             let text = extract_content_text(&update["content"]);
             if text.is_empty() {
                 return effect;
+            }
+            if kind == "agent_thought_chunk" {
+                crate::generation_metrics::update_turn(turn, |timing| timing.token(now_ms));
             }
             if turn["firstTokenAtMs"].is_null() {
                 turn["firstTokenAtMs"] = json!(now_ms);
@@ -421,6 +427,10 @@ pub(crate) fn apply_session_update(
             let Some(tool_call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
                 return effect;
             };
+            // 只用新工具调用切开输出区间；后台工具迟到的完成更新不能截断正在生成的新回复。
+            if !turn["items"].as_array().into_iter().flatten().any(|item| item["id"] == format!("agy-tool-{tool_call_id}")) {
+                crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
+            }
             let items = ensure_items_array(turn);
             close_in_progress_text_items(items);
             let item_id = format!("agy-tool-{tool_call_id}");
@@ -458,6 +468,9 @@ pub(crate) fn apply_session_update(
             }
         }
         "usage_update" => {
+            if update["inputTokens"].is_u64() || update["outputTokens"].is_u64() {
+                crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
+            }
             if let Some(usage) = normalize_usage_update(update) {
                 effect.token_usage = Some(usage);
             }
@@ -511,6 +524,7 @@ pub(crate) fn close_in_progress_text_items(items: &mut [Value]) {
 }
 
 pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: bool, now_ms: u64) {
+    crate::generation_metrics::update_turn(turn, |timing| timing.finish());
     let terminal = if interrupted {
         "interrupted"
     } else if failed {
@@ -1293,6 +1307,7 @@ pub(crate) fn compute_session_metrics(
             }
         }
     }
+    crate::generation_metrics::apply_turn(turn, &mut metrics);
 
     // 推断缓存过期倒计时（仅基于最后一次真实模型响应时间计算，轮询不会续期）。
     if let Some(u) = last_usage {
@@ -1369,6 +1384,41 @@ pub(crate) fn aggregate_instance_acp_tokens(
         "cachedInputTokens": cached,
         "reasoningTokens": thought,
     })
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn generation_timing_agy_ignores_tool_results_polling_and_terminal_delay() {
+        let mut turn = json!({"id":"turn","status":"inProgress","items":[],
+            "_generationTiming":crate::generation_metrics::GenerationTiming::new("turn")});
+        let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
+        apply_session_update(&mut turn, &chunk("agent_thought_chunk","think"), 1000);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk","answer"), 1300);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}), 9000);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk","next"), 30000);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}), 31000);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk","done"), 32000);
+        finalize_turn_items(&mut turn, false, false, 99999);
+        let value = compute_session_metrics(&[turn.clone()], &Value::Null, "", 100000);
+        assert_eq!(value["generationDurationMs"], 2300);
+        assert_eq!(compute_session_metrics(&[turn], &Value::Null, "", 200000)["generationDurationMs"], 2300);
+    }
+
+    #[test]
+    fn generation_timing_agy_does_not_time_imported_full_messages_or_incomplete_restarts() {
+        let mut old = json!({"id":"old","items":[]});
+        apply_session_update(&mut old, &json!({"sessionUpdate":"agent_message","content":{"type":"text","text":"history"}}), 1000);
+        assert!(compute_session_metrics(&[old], &Value::Null, "", 10000)["generationDurationMs"].is_null());
+        let mut current = json!({"id":"current","items":[],
+            "_generationTiming":crate::generation_metrics::GenerationTiming::new("current")});
+        apply_session_update(&mut current, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"x"}}), 1000);
+        crate::generation_metrics::update_turn(&mut current, |timing| timing.disconnect());
+        finalize_turn_items(&mut current, false, true, 9000);
+        assert!(compute_session_metrics(&[current], &Value::Null, "", 10000)["generationDurationMs"].is_null());
+    }
 }
 
 #[cfg(test)]

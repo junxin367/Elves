@@ -206,6 +206,8 @@ impl Runtime {
                     continue;
                 };
                 if frame.get("method").is_some() {
+                    // 在接收原生事件时固定时间，生成计时不能被后续目录刷新、队列核对或落盘等待拉长。
+                    frame["_generationObservedAtMs"] = json!(crate::now_ms());
                     if let Some(id) = frame["params"]["threadId"]
                         .as_str()
                         .or_else(|| frame["params"]["thread"]["id"].as_str())

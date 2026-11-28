@@ -309,6 +309,39 @@ pub(super) fn retain_claude_api_timings(turns: &mut [Value], previous: &[Value])
     }
 }
 
+pub(super) fn observe_claude_generation_timings(turns: &mut [Value], receipt: &Value, native_id: &str) {
+    if receipt["session_id"].as_str() != Some(native_id) { return; }
+    let Some(messages) = receipt["messages"].as_array().filter(|messages| messages.len() <= 2048) else { return };
+    let mut durations = HashMap::new();
+    for message in messages {
+        let (Some(id), Some(ms)) = (message["message_id"].as_str().filter(|id| !id.is_empty()), count(&message["duration_ms"])) else { return };
+        if durations.insert(id, ms).is_some() { return; }
+    }
+    for turn in turns {
+        let request_ids: Vec<_> = turn["_metricsRequests"].as_object().into_iter().flat_map(|requests| requests.keys().cloned()).collect();
+        for id in request_ids {
+            if let Some(ms) = durations.get(id.as_str()) {
+                if !turn["_metricsGenerationRequests"].is_object() { turn["_metricsGenerationRequests"] = json!({}); }
+                if turn["_metricsGenerationRequests"][&id].is_null() {
+                    turn["_metricsGenerationRequests"][&id] = json!(ms);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn retain_claude_generation_timings(turns: &mut [Value], previous: &[Value]) {
+    let saved: HashMap<_, _> = previous.iter().filter_map(|turn|
+        turn["_nativeUserId"].as_str().map(|id| (id, &turn["_metricsGenerationRequests"]))).collect();
+    for turn in turns {
+        let Some(old) = turn["_nativeUserId"].as_str().and_then(|user| saved.get(user)) else { continue };
+        let request_ids: Vec<_> = turn["_metricsRequests"].as_object().into_iter().flat_map(|requests| requests.keys().cloned()).collect();
+        let timings: serde_json::Map<_, _> = request_ids.into_iter().filter_map(|id|
+            count(&old[&id]).map(|ms| (id, json!(ms)))).collect();
+        if !timings.is_empty() { turn["_metricsGenerationRequests"] = Value::Object(timings); }
+    }
+}
+
 pub(super) fn claude(turns: &[Value]) -> Value {
     let latest = turns.iter().rev().find(|turn| {
         turn["items"]
@@ -395,6 +428,14 @@ pub(super) fn claude(turns: &[Value]) -> Value {
     );
     if let Some(ms) = latest.and_then(|turn| count(&turn["_metricsLlmDurationMs"])) {
         metrics["llmDurationMs"] = json!(ms);
+    }
+    // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
+    if let Some(turn) = latest
+        && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
+        && let Some(ms) = requests.keys().try_fold(0_u64, |sum, id|
+            sum.checked_add(count(&turn["_metricsGenerationRequests"][id])?).filter(|n| *n <= SAFE_INTEGER))
+    {
+        metrics["generationDurationMs"] = json!(ms);
     }
     if let Some((at, expiry, model)) = latest_cache {
         add_native_cache_expiry(&mut metrics, Some(at), model, expiry);
@@ -850,6 +891,60 @@ mod tests {
     fn turn(id: &str) -> Value {
         json!({"id":id,"turnStartedAtMs":1000,"turnCompletedAtMs":3000,
             "items":[{"type":"userMessage"}]})
+    }
+
+    #[test]
+    fn generation_timing_counts_only_output_spans_and_rejects_unknown_clock_and_scope() {
+        use crate::generation_metrics::GenerationTiming;
+        let mut timing = GenerationTiming::new("turn");
+        assert_eq!(timing.duration(), None);
+        timing.token(1000);
+        assert_eq!(timing.duration(), Some(0));
+        timing.token(1500);
+        timing.boundary();
+        timing.token(50000);
+        timing.token(50020);
+        assert_eq!(timing.duration(), Some(520));
+        let saved = serde_json::to_value(&timing).unwrap();
+        let mut recovered: GenerationTiming = serde_json::from_value(saved).unwrap();
+        recovered.disconnect();
+        assert_eq!(recovered.duration(), None);
+        timing.finish();
+        timing.token(999999);
+        timing.disconnect();
+        assert_eq!(timing.duration(), Some(520));
+        let mut wrong = json!({"turnId":"next"});
+        timing.apply(&mut wrong);
+        assert!(wrong["generationDurationMs"].is_null());
+        let mut backwards = GenerationTiming::new("turn");
+        backwards.token(3000); backwards.token(2000); backwards.finish();
+        assert_eq!(backwards.duration(), None);
+    }
+
+    #[test]
+    fn generation_timing_claude_requires_each_native_response_and_survives_history_refresh() {
+        let mut current = turn("web-turn");
+        current["_nativeUserId"] = json!("native-user");
+        observe_claude(&mut current, &request("request-a", 10, 1));
+        observe_claude(&mut current, &request("request-b", 20, 2));
+        let mut turns = vec![current];
+        let partial = json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137}]});
+        observe_claude_generation_timings(&mut turns, &partial, "other");
+        assert!(claude(&turns)["generationDurationMs"].is_null());
+        observe_claude_generation_timings(&mut turns, &partial, "session");
+        assert!(claude(&turns)["generationDurationMs"].is_null());
+        let final_receipt = json!({"session_id":"session","messages":[{"message_id":"request-a","duration_ms":137},
+            {"message_id":"request-b","duration_ms":63},{"message_id":"unrelated","duration_ms":9999}]});
+        observe_claude_generation_timings(&mut turns, &final_receipt, "session");
+        assert_eq!(claude(&turns)["generationDurationMs"], 200);
+        observe_claude_generation_timings(&mut turns, &final_receipt, "session");
+        assert_eq!(claude(&turns)["generationDurationMs"], 200);
+        let mut refreshed = turns.clone();
+        refreshed[0].as_object_mut().unwrap().remove("_metricsGenerationRequests");
+        retain_claude_generation_timings(&mut refreshed, &turns);
+        assert_eq!(claude(&refreshed)["generationDurationMs"], 200);
+        observe_claude(&mut refreshed[0], &request("request-c", 1, 1));
+        assert!(claude(&refreshed)["generationDurationMs"].is_null());
     }
 
     fn event(kind: &str, at: &str, fields: Value) -> Value {

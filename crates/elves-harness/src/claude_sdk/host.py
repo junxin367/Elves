@@ -90,6 +90,10 @@ class Host:
         # duration_api_ms 是 CLI 进程累计值。新建会话从零起；恢复进程第一份结果只作基线，不借用上次会话的累计量。
         argv = spec.get("argv") or []
         self.api_baseline = (-1, 0) if "--session-id" in argv and "--resume" not in argv else None
+        # 生成耗时独立于 CLI 累计 API 时间；在持有原生输出的宿主记录，Harness 断线不会丢失首尾 Token。
+        self.generation_current = None
+        self.generation_open_messages = 0
+        self.generation_timings = {}
         self.requests = {}
         self.state = "idle"
         self.compacting = False
@@ -178,6 +182,7 @@ class Host:
 
     def observe(self, frame):
         kind, sub = frame.get("type"), frame.get("subtype")
+        self.observe_generation(frame)
         if kind == "result":
             receipt = self.api_timing(frame)
             if receipt:
@@ -242,6 +247,56 @@ class Host:
             self.requests[frame["request_id"]] = frame
         elif kind == "control_cancel_request":
             self.requests.pop(frame.get("request_id"), None)
+
+    def observe_generation(self, frame):
+        if frame.get("parent_tool_use_id") is not None:
+            return
+        if frame.get("session_id") not in (None, self.session):
+            return
+        if frame.get("type") == "result":
+            self.generation_current = None
+            self.generation_open_messages = 0
+            return
+        if frame.get("type") != "stream_event":
+            return
+        event = frame.get("event") or {}
+        if not isinstance(event, dict):
+            return
+        kind = event.get("type")
+        if kind == "message_start":
+            self.generation_open_messages += 1
+            message = event.get("message")
+            identity = message.get("id") if isinstance(message, dict) else None
+            self.generation_current = {"message_id": identity, "first": None, "last": None} \
+                if self.generation_open_messages == 1 and isinstance(identity, str) \
+                    and 0 < len(identity) <= 256 and identity not in self.generation_timings else None
+            return
+        current = self.generation_current
+        if kind == "message_stop":
+            self.generation_open_messages = max(0, self.generation_open_messages - 1)
+            self.generation_current = None
+        if not current:
+            return
+        if kind == "content_block_delta":
+            delta = event.get("delta") or {}
+            if isinstance(delta, dict) and any(isinstance(delta.get(key), str) and delta[key]
+                                               for key in ("text", "thinking", "partial_json")):
+                now = time.monotonic_ns()
+                if current["first"] is None:
+                    current["first"] = now
+                current["last"] = now
+        elif kind == "message_stop":
+            if current["first"] is None or current["last"] < current["first"]:
+                return
+            # 用最后一个有效输出的时间，不能把 message_stop 到达延迟或随后执行工具的时间算入。
+            self.generation_timings[current["message_id"]] = (current["last"] - current["first"]) // 1_000_000
+            while len(self.generation_timings) > 2048:
+                self.generation_timings.pop(next(iter(self.generation_timings)))
+            receipt = {"type": "host_generation_timings", "session_id": self.session,
+                       "messages": [{"message_id": key, "duration_ms": value}
+                                    for key, value in self.generation_timings.items()]}
+            self.last["generation_timings"] = receipt
+            self.forward_value(receipt)
 
     def api_timing(self, frame):
         if frame.get("session_id") != self.session or frame.get("parent_tool_use_id") is not None:
@@ -332,7 +387,7 @@ class Host:
                 emit(connection, {"type": "host_hello", "pid": self.cli.pid, "state": self.state,
                                   "tasks": len(self.started), "requests": len(self.requests)})
                 # 补发仍然有效的状态；CLI 在断线期间发出的未决审批也一并重放。
-                for name in ("init", "state", "status", "tasks", "api_timing"):
+                for name in ("init", "state", "status", "tasks", "api_timing", "generation_timings"):
                     if name in self.last:
                         emit(connection, self.last[name])
                 for frame in list(self.started.values()):

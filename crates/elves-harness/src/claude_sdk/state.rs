@@ -111,6 +111,7 @@ pub(super) struct PeerState {
     preview_user: String,
     // 已核验请求集合的耗时回执独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
     api_timing: Option<Value>,
+    generation_timings: Option<Value>,
 }
 
 impl PeerState {
@@ -135,6 +136,7 @@ impl PeerState {
             preview_text: String::new(),
             preview_user: String::new(),
             api_timing: None,
+            generation_timings: None,
         }
     }
 
@@ -220,6 +222,12 @@ impl PeerState {
     pub(super) fn observe_cli(&mut self, frame: &Value, now: u64) -> Observed {
         let mut seen = Observed::default();
         match frame["type"].as_str() {
+            Some("host_generation_timings") => {
+                if self.generation_timings.as_ref() != Some(frame) {
+                    self.generation_timings = Some(frame.clone());
+                    seen.dirty = true;
+                }
+            }
             Some("host_api_timing") => {
                 if self.api_timing.as_ref() != Some(frame) {
                     self.api_timing = Some(frame.clone());
@@ -651,6 +659,9 @@ impl PeerState {
         if let Some(receipt) = &self.api_timing {
             frame["api_timing"] = receipt.clone();
         }
+        if let Some(receipt) = &self.generation_timings {
+            frame["generation_timings"] = receipt.clone();
+        }
         frame["job_id"] = json!("");
         frame["native_status"] = self.status();
         if !self.tasks.receipts().is_empty() {
@@ -721,6 +732,20 @@ mod tests {
 
     fn session_state(state: &str) -> Value {
         json!({"type":"system","subtype":"session_state_changed","state":state})
+    }
+
+    #[test]
+    fn generation_timing_receipts_are_replayed_as_metrics_without_changing_execution() {
+        let mut state = state();
+        let receipt = json!({"type":"host_generation_timings","session_id":"native",
+            "messages":[{"message_id":"model-response","duration_ms":137}]});
+        let before = state.status();
+        assert!(state.observe_cli(&receipt, 1000).dirty);
+        assert!(!state.observe_cli(&receipt, 90000).dirty);
+        assert_eq!(state.status(), before);
+        let snapshot = state.compose(&json!({"messages":[],"native_id":"native"}), &json!({}));
+        assert_eq!(snapshot["generation_timings"], receipt);
+        assert_eq!(snapshot["messages"], json!([]));
     }
 
     #[test]

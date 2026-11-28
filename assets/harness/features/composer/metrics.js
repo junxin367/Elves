@@ -47,7 +47,7 @@ export function normalizeComposerMetrics(value, previous = null) {
   const result = { source: value.source, turnId: value.turnId };
   if (["codex-side", "antigravity-acp"].includes(value.source) && value.totalIncomplete === true)
     result.totalIncomplete = true;
-  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "llmDurationMs", "tokensPerSecond", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
+  for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "tokensPerSecond", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
     result[key] = composerMetricsNumber(value[key])
       && (key === "tokensPerSecond" || Number.isSafeInteger(value[key])) ? value[key] : null;
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
@@ -350,7 +350,7 @@ function composerMetricsDetail(metrics, timings) {
         const details = element("div", "composer-metrics-detail-timings");
         const values = new Map(timings);
         // 确认稿的三行位置固定；缺项不把另一项挪到别行，额外的实测压缩耗时仍只在此处显示。
-        for (const pair of [["速度", "首 Token"], ["缓存命中", "本轮耗时"], ["推理", "工具耗时"], ["压缩耗时"]]) {
+        for (const pair of [["速度", "首 Token"], ["缓存命中", "本轮耗时"], ["生成耗时", "工具耗时"], ["压缩耗时"]]) {
           if (!pair.some(label => values.has(label))) continue;
           const line = element("div", "composer-metrics-detail-timing-line");
           for (const [index, label] of pair.entries()) {
@@ -433,9 +433,12 @@ export function renderComposerMetrics() {
   if (sameTurn && composerMetricsNumber(metrics?.durationMs)) timingData.push(["本轮耗时", formatDuration(metrics.durationMs / 1000)]);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
   if (sameTurn && composerMetricsNumber(metrics?.tokensPerSecond)) timingData.push(["速度", `${Math.round(metrics.tokensPerSecond)}tk/s`]);
-  // 用户要求 Token 统计弹窗将 LLM 耗时命名为“推理”；仍只接受本轮明确的原生计时，不用其他耗时反推。
-  if (sameTurn && value.turnId && composerMetricsNumber(metrics.llmDurationMs))
-    timingData.push(["推理", shortDuration(metrics.llmDurationMs)]);
+  // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
+  // 旧 llmDurationMs 是原生 API 总耗时，不能改名冒充新口径，也不使用整轮耗时减首 Token 或工具时间补算。
+  if (sameTurn && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
+    timingData.push(["生成耗时", shortDuration(metrics.generationDurationMs)]);
+    details.push(`生成耗时 ${composerMetricsDuration(metrics.generationDurationMs)}（各次模型首 Token 至最后一个 Token，不含工具间隔）`);
+  }
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
   if (sameTurn && composerMetricsNumber(metrics?.durationMs)) details.push(`本轮耗时 ${formatDuration(metrics.durationMs / 1000)}`);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);

@@ -181,6 +181,7 @@ impl Conversation {
             obj.remove("_pendingUserItem");
             obj.remove("_rejectedInputId");
             obj.remove("_pendingPrompts");
+            obj.remove("_generationTiming");
             obj.remove("_promptError");
             obj.remove("_promptUsage");
             obj.remove("_promptStop");
@@ -411,6 +412,9 @@ impl Antigravity {
                 }
             }
             conversation.remote_queue.recover();
+            for turn in &mut conversation.turns {
+                crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
+            }
             conversation.active_turn_id = None;
             conversation.compaction = json!({ "state": "idle" });
             if let Some(last) = conversation.turns.last_mut()
@@ -2808,6 +2812,7 @@ impl Antigravity {
             "items": [],
             "_pendingUserItem": user_item,
             "_pendingPrompts": 1,
+            "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
         });
 
         let (first, unique_text, native_at_start) = {
@@ -2846,6 +2851,7 @@ impl Antigravity {
         }
         turn.as_object_mut().unwrap().remove("_pendingUserItem");
         turn.as_object_mut().unwrap().remove("_pendingPrompts");
+        turn.as_object_mut().unwrap().remove("_generationTiming");
 
         self.publish(json!({
             "method": "turn/started",
@@ -3169,6 +3175,8 @@ impl Antigravity {
                         .ok_or_else(|| error(409, "当前轮次状态待核对，消息已保留"))?;
                     let index = turn["items"].as_array().map_or(0, Vec::len);
                     turn["_pendingPrompts"] = json!(turn["_pendingPrompts"].as_u64().unwrap_or(1) + 1);
+                    // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
+                    crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
                     Some((turn["id"].as_str().unwrap().to_owned(), index))
                 } else { None };
                 c.remote_queue.mark_sending(&msg.id)?;

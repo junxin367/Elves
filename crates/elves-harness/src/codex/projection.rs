@@ -44,6 +44,7 @@ pub(super) struct Projection {
     pub pending_compaction_models: HashMap<String, String>,
     // 每个主会话仅保留当前轮次的首个原生模型输出时间；服务重启或旧历史缺失时不估算。
     first_token_observations: HashMap<String, (String, Option<u64>)>,
+    pub generation_timings: HashMap<String, crate::generation_metrics::GenerationTiming>,
     compaction_records: VecDeque<CompactionRecord>,
     // 用户要求新开页面立即恢复已收到的任务；每个独立引擎只保留各会话/轮次最新计划，
     // 不依赖浏览器是否正在查看，也不从 Codex App 或未包含计划的原生历史推测。
@@ -77,6 +78,7 @@ impl Default for Projection {
             compactions: HashMap::new(),
             pending_compaction_models: HashMap::new(),
             first_token_observations: HashMap::new(),
+            generation_timings: HashMap::new(),
             compaction_records: VecDeque::new(),
             plans: HashMap::new(),
             retired_plan_turns: HashSet::new(),
@@ -143,6 +145,7 @@ impl Projection {
         self.clear_side_runtime(id);
         self.queue_turn_outcomes.remove(id);
         self.first_token_observations.remove(id);
+        self.generation_timings.remove(id);
         self.plans.retain(|(thread, _), _| thread != id);
         self.retired_plan_turns.retain(|(thread, _)| thread != id);
         self.notifications.retain(|entry| entry["threadId"] != id);
@@ -443,6 +446,9 @@ impl Projection {
         }
         self.compaction_records
             .retain(|record| record.thread_id != id || !turns.contains(&record.turn_id));
+        if self.generation_timings.get(id).is_some_and(|timing| turns.contains(&timing.turn_id)) {
+            self.generation_timings.remove(id);
+        }
     }
 
     fn decorate_turn_plan(&self, id: &str, turn: &mut Value) {
@@ -649,7 +655,12 @@ impl Projection {
         history
     }
 
-    pub fn ingest(&mut self, mut frame: Value) {
+    pub fn ingest(&mut self, frame: Value) {
+        let observed_at = frame["_generationObservedAtMs"].as_u64().unwrap_or_else(now_ms);
+        self.ingest_at(frame, observed_at);
+    }
+
+    fn ingest_at(&mut self, mut frame: Value, observed_at: u64) {
         let generation = frame["_generation"].as_str().unwrap_or("").to_owned();
         if frame["method"] == "harness/connected" {
             let index = frame["_generationIndex"].as_u64().unwrap_or(0);
@@ -667,6 +678,7 @@ impl Projection {
             self.notifications.clear();
             self.notification_sequence = 0;
             self.active.clear();
+            for timing in self.generation_timings.values_mut() { timing.disconnect(); }
             self.queue_turn_outcomes.clear();
             self.compactions.clear();
             self.activity_revisions.clear();
@@ -687,6 +699,9 @@ impl Projection {
             return;
         }
         let method = frame["method"].as_str().unwrap_or("").to_owned();
+        if method == "harness/disconnected" {
+            for timing in self.generation_timings.values_mut() { timing.disconnect(); }
+        }
         let id = frame["params"]["threadId"]
             .as_str()
             .or_else(|| frame["params"]["thread"]["id"].as_str())
@@ -810,6 +825,7 @@ impl Projection {
             return;
         }
         if frame.get("id").is_some() {
+            if let Some(timing) = self.generation_timings.get_mut(&id) { timing.boundary(); }
             // 请求与普通通知分开保存；审批必须回复原连接和原请求 ID。
             let key = request_key(&generation, &frame["id"]);
             if !self.requests.contains_key(&key) {
@@ -844,12 +860,27 @@ impl Projection {
             .is_some_and(|delta| !delta.is_empty())
             && let Some(turn_id) = frame["params"]["turnId"].as_str()
         {
+            if let Some(timing) = self.generation_timings.get_mut(&id).filter(|timing| timing.turn_id == turn_id) {
+                timing.token(observed_at);
+            }
             let observation = self
                 .first_token_observations
                 .entry(id.clone())
                 .or_insert_with(|| (turn_id.to_owned(), None));
             if observation.0 == turn_id && observation.1.is_none() {
-                observation.1 = Some(now_ms());
+                observation.1 = Some(observed_at);
+            }
+        }
+        // 原生用量响应或工具开始结束本次模型输出区间；使用最后一个 delta 的时间，不能把工具间隔算入生成。
+        if method == "thread/tokenUsage/updated"
+            || method == "item/started" && !matches!(frame["params"]["item"]["type"].as_str(),
+                Some("agentMessage" | "reasoning" | "plan"))
+        {
+            let turn = frame["params"]["turnId"].as_str();
+            if let Some(timing) = self.generation_timings.get_mut(&id)
+                .filter(|timing| turn == Some(timing.turn_id.as_str()))
+            {
+                timing.boundary();
             }
         }
         match method.as_str() {
@@ -915,6 +946,11 @@ impl Projection {
             }
             "turn/started" => {
                 if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
+                    if self.generation_timings.get(&id).is_none_or(|timing| timing.turn_id != turn_id)
+                        && !self.completed.contains(&format!("{id}:{turn_id}"))
+                    {
+                        self.generation_timings.insert(id.clone(), crate::generation_metrics::GenerationTiming::new(turn_id));
+                    }
                     let observation = self
                         .first_token_observations
                         .entry(id.clone())
@@ -933,6 +969,11 @@ impl Projection {
             }
             "turn/completed" => {
                 let turn = &frame["params"]["turn"];
+                if frame["_queueRecoveryCheck"] != true
+                    && let Some(timing) = self.generation_timings.get_mut(&id).filter(|timing| turn["id"] == timing.turn_id)
+                {
+                    timing.finish();
+                }
                 if self.active.get(&id).is_none_or(|active| turn["id"] == *active)
                     && self.compactions.get(&id).is_none_or(|compact| compact["turnId"] == turn["id"])
                 {
@@ -1091,6 +1132,7 @@ impl Projection {
         }
         frame.as_object_mut().unwrap().remove("_generation");
         frame.as_object_mut().unwrap().remove("_generationIndex");
+        frame.as_object_mut().unwrap().remove("_generationObservedAtMs");
         frame.as_object_mut().unwrap().remove("_queueRecoveryCheck");
         self.push(frame);
     }
@@ -1428,6 +1470,35 @@ mod tests {
         projection.ingest(json!({"method":"item/plan/delta","params":{
             "threadId":"main","turnId":"turn-b","delta":"新轮次"}}));
         assert_eq!(projection.session_first_token("main").unwrap().0, "turn-b");
+    }
+
+    #[test]
+    fn generation_timing_codex_excludes_tools_waits_replay_and_other_turns() {
+        let mut p = Projection::default();
+        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}), 1000);
+        for at in [1100, 1170] {
+            p.ingest_at(json!({"method":"item/reasoning/textDelta","params":{"threadId":"main","turnId":"one","delta":"x"}}), at);
+        }
+        p.ingest_at(json!({"method":"item/started","params":{"threadId":"main","turnId":"one",
+            "item":{"id":"tool","type":"commandExecution"}}}), 20_000);
+        p.ingest_at(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"one","delta":"tool"}}), 50_000);
+        assert_eq!(p.generation_timings["main"].duration(), Some(70));
+        for at in [60_000, 60_030] {
+            p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"answer"}}), at);
+        }
+        p.ingest_at(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"one"}}), 70_000);
+        p.ingest_at(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"one","status":"completed"}}}), 90_000);
+        assert_eq!(p.generation_timings["main"].duration(), Some(100));
+        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}), 100_000);
+        p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"late"}}), 200_000);
+        assert_eq!(p.generation_timings["main"].duration(), Some(100));
+        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"two"}}}), 300_000);
+        p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"old"}}), 400_000);
+        assert_eq!(p.generation_timings["main"].duration(), None);
+        p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"two","delta":"new"}}), 500_000);
+        p.ingest_at(json!({"method":"harness/disconnected"}), 510_000);
+        p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"two","delta":"after gap"}}), 600_000);
+        assert_eq!(p.generation_timings["main"].duration(), None);
     }
 
     #[test]

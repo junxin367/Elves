@@ -309,6 +309,7 @@ impl CodexHarness {
                             }
                         };
                         let affected = frame["params"]["threadId"].as_str().map(str::to_owned);
+                        let generation_finished = frame["method"] == "turn/completed" && frame["_queueRecoveryCheck"] != true;
                         let is_compaction_end = frame["method"] == "turn/completed"
                             || (frame["method"] == "item/completed"
                                 && frame["params"]["item"]["type"] == "contextCompaction");
@@ -330,6 +331,25 @@ impl CodexHarness {
                         if let Some((id, turn, item)) = facts {
                             if let Err(err) = service.save_compaction_detail(&id,&turn,&item).await {
                                 let _ = crate::diagnostic_log::append_diagnostic_log("harness.compaction_facts_save_failed",json!({"error":err.to_string()}));
+                            }
+                        }
+                        if generation_finished && let Some(id) = affected.as_deref() {
+                            let timing = {
+                                let projection = service.projection.lock().await;
+                                projection.generation_timings.get(id)
+                                    .filter(|timing| timing.finished && timing.duration().is_some()
+                                        && !projection.sides.threads.contains_key(id) && !projection.is_deleted(id)).cloned()
+                            };
+                            if let Some(timing) = timing {
+                                if let Err(err) = service.store.lock().await.commit(|data| {
+                                    if !data.deletions.get(id).is_some_and(|deleted| deleted.state == "deleted") {
+                                        data.generation_timings.insert(id.to_owned(), timing);
+                                    }
+                                    Ok(())
+                                }) {
+                                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                                        "harness.generation_timing_save_failed", json!({"threadId":id,"error":err.to_string()}));
+                                }
                             }
                         }
                         if is_compaction_end
@@ -453,6 +473,20 @@ impl CodexHarness {
 
     pub async fn session_first_token(&self, thread_id: &str) -> Option<(String, u64)> {
         self.projection.lock().await.session_first_token(thread_id)
+    }
+
+    pub async fn apply_generation_metrics(&self, thread_id: &str, metrics: &mut Value) {
+        // 只向同一轮统计附加原生流式计时，账号登录与 API Key 实例使用同一路径，不依赖协议代理。
+        let current = self.projection.lock().await.generation_timings.get(thread_id).cloned();
+        if let Some(timing) = current.filter(|timing| metrics["turnId"] == timing.turn_id) {
+            timing.apply(metrics);
+            return;
+        }
+        if let Some(timing) = self.store.lock().await.data.generation_timings.get(thread_id)
+            .filter(|timing| timing.finished)
+        {
+            timing.apply(metrics);
+        }
     }
 
     pub async fn side_session_metrics(&self, thread_id: &str) -> Option<Value> {

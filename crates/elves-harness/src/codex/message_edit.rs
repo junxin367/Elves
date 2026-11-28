@@ -257,6 +257,12 @@ impl CodexHarness {
                 projection.retire_history_turns(id, &removed);
                 projection.push(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
                 drop(projection);
+                self.store.lock().await.commit(|data| {
+                    if data.generation_timings.get(id).is_some_and(|timing| removed.contains(&timing.turn_id)) {
+                        data.generation_timings.remove(id);
+                    }
+                    Ok(())
+                })?;
                 self.start_input(id, &followup, input, authorization).await
             }
             Ok(_) => Err(anyhow::anyhow!(

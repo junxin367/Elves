@@ -163,6 +163,8 @@ pub(super) struct Data {
     pub compaction_model_restores: BTreeMap<String, CompactionModelRestore>,
     /// 按原生会话、轮次、条目保存压缩证据；历史有对应条目才附加，不据此复活轮次。
     pub compaction_details: BTreeMap<String, Vec<Value>>,
+    /// 只持久保存已观察完整的最后一轮生成计时；重连不能用未完成区间补造历史。
+    pub generation_timings: BTreeMap<String, crate::generation_metrics::GenerationTiming>,
 }
 
 pub(super) struct Store {
@@ -532,5 +534,18 @@ mod tests {
         );
         assert!(store.data.thread_pins.is_empty());
         assert_eq!(store.revision, revision);
+    }
+
+    #[test]
+    fn generation_timing_completed_codex_turn_survives_store_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut timing = crate::generation_metrics::GenerationTiming::new("turn");
+        timing.token(10); timing.token(151); timing.finish();
+        Store::open(directory.path()).unwrap().commit(|data| {
+            data.generation_timings.insert("thread".into(), timing);
+            Ok(())
+        }).unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.data.generation_timings["thread"].duration(), Some(141));
     }
 }

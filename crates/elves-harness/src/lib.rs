@@ -94,6 +94,7 @@ mod recent_priority;
 mod scheduled_messages;
 mod scheduled_tasks;
 mod session_metrics;
+mod generation_metrics;
 mod session_metrics_cost;
 mod shared_settings;
 
@@ -2069,7 +2070,7 @@ impl HarnessController {
         if action == "sessionMetrics" {
             let id = thread_id.ok_or_else(|| ApiError::new(400, "缺少会话 ID"))?;
             authorization.check().await?;
-            let metrics = if claude_thread {
+            let mut metrics = if claude_thread {
                 self.claude.session_metrics(id).await?
             } else if antigravity_thread {
                 self.antigravity.session_metrics(id).await?
@@ -2091,6 +2092,9 @@ impl HarnessController {
                 .await
                 .unwrap_or(Value::Null)
             };
+            if !claude_thread && !antigravity_thread {
+                self.harness.apply_generation_metrics(id, &mut metrics).await;
+            }
             let metrics = session_metrics::with_cache_expiry(metrics, id);
             let metrics = session_metrics_cost::enrich(metrics, &self.state_dir);
             let backend = if claude_thread {
