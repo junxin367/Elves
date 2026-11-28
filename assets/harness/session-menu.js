@@ -421,13 +421,14 @@ export function mountSessionMenu({
     changes.dataset.menuKey = "changes"; tools.append(changes);
     const files = itemButton("文件", openFiles, []);
     files.dataset.menuKey = "files"; tools.append(files);
-    if(!desktop() && typeof openTaskRecords==="function" && context?.threadId && context.taskRecordsAvailable!==false){
-      const records=itemButton("任务记录",openTaskRecords,[]);records.dataset.menuKey="task-records";tools.append(records);
-    }
     // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。
     if (!desktop()) {
       const browser = itemButton("浏览器", openBrowser, []);
       browser.dataset.menuKey = "browser"; tools.append(browser);
+    }
+    // 用户要求窄屏会话菜单的“任务记录”紧随“浏览器”，并保留原有会话与能力条件。
+    if(!desktop() && typeof openTaskRecords==="function" && context?.threadId && context.taskRecordsAvailable!==false){
+      const records=itemButton("任务记录",openTaskRecords,[]);records.dataset.menuKey="task-records";tools.append(records);
     }
     renderBackgroundTasks();
     // 旧后台未声明独立能力时继续置灰；新后台的子智能体和侧边会话分别受控，不展示禁用能力的旧缓存。
