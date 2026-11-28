@@ -434,11 +434,33 @@ impl CodexHarness {
         id: &str,
         fresh_thread: &Value,
     ) -> anyhow::Result<bool> {
+        let mut current_thread = fresh_thread.clone();
+        let status = &fresh_thread["status"];
+        let status = status.as_str().or_else(|| status["type"].as_str());
+        let reconcile = {
+            let projection = self.projection.lock().await;
+            (matches!(status, Some("idle" | "completed" | "failed" | "interrupted"))
+                && projection.compactions.contains_key(id))
+                .then(|| projection.activity_version(id))
+        };
+        if let Some(version) = reconcile {
+            // 用户要求重装后不被已结束压缩卡在排队：派发前以同一原生轮次核对旧压缩标记，
+            // 读取失败仍返回真实错误，不把未知回执当成成功，也不重发上一条操作。
+            let page = self.runtime.request("thread/turns/list",
+                json!({"threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"}), None).await?;
+            // fresh_thread 的读取发生在进入本方法之前；版本保护覆盖下面这次重读，避免期间新任务被旧 idle 清掉。
+            let identity = self.runtime.request("thread/read",
+                json!({"threadId":id,"includeTurns":false}), None).await?;
+            crate::codex_service::normalize_session_response(&identity)?;
+            current_thread = identity["thread"].clone();
+            self.projection.lock().await.reconcile_native_activity(id, &version, &current_thread,
+                page["data"].as_array().and_then(|turns| turns.first()));
+        }
         let projection = self.projection.lock().await;
         if projection.compactions.contains_key(id) {
             return Ok(true);
         }
-        let status = &fresh_thread["status"];
+        let status = &current_thread["status"];
         let status = status.as_str().or_else(|| status["type"].as_str());
         Ok(match status {
             Some("active" | "inProgress" | "running") => true,

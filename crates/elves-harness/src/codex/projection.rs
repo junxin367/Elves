@@ -36,6 +36,8 @@ pub(super) struct Projection {
     pub persistent_sides: HashMap<String, String>,
     pub requests: HashMap<String, Value>,
     pub active: HashMap<String, String>,
+    // 用户要求重装后按原生现状恢复执行与压缩；异步读取只能接替读取开始前的状态，不能覆盖期间的新事件。
+    activity_revisions: HashMap<String, u64>,
     pub queue_turn_outcomes: HashMap<String, Value>,
     pub compactions: HashMap<String, Value>,
     /// 手动压缩临时切换到独立压缩模型时，记录本次压缩使用的显式模型名供事件卡片展示。
@@ -70,6 +72,7 @@ impl Default for Projection {
             persistent_sides: HashMap::new(),
             requests: HashMap::new(),
             active: HashMap::new(),
+            activity_revisions: HashMap::new(),
             queue_turn_outcomes: HashMap::new(),
             compactions: HashMap::new(),
             pending_compaction_models: HashMap::new(),
@@ -322,6 +325,103 @@ impl Projection {
             .map_or(0, |record| record.sequence)
     }
 
+    pub(super) fn activity_version(&self, id: &str) -> (String, u64) {
+        (self.generation.clone(), self.activity_revisions.get(id).copied().unwrap_or(0))
+    }
+
+    pub(super) fn activity_changed(&mut self, id: &str) {
+        *self.activity_revisions.entry(id.to_owned()).or_default() += 1;
+    }
+
+    pub(super) fn reconcile_native_activity(
+        &mut self,
+        id: &str,
+        version: &(String, u64),
+        native: &Value,
+        latest: Option<&Value>,
+    ) {
+        if self.is_deleted(id) || native["id"] != id || self.activity_version(id) != *version {
+            return;
+        }
+        let status = &native["status"];
+        let status_type = status.as_str().or_else(|| status["type"].as_str());
+        let running = matches!(status_type, Some("active" | "inProgress" | "running"));
+        let idle = matches!(status_type, Some("idle" | "notLoaded" | "systemError"
+            | "completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
+        if !running && !idle {
+            return;
+        }
+        let mut changed = false;
+        let snapshot = self.threads.entry(id.to_owned()).or_insert_with(|| json!({}));
+        if snapshot["status"] != *status {
+            snapshot["status"] = status.clone();
+            changed = true;
+        }
+        if idle {
+            changed |= self.active.remove(id).is_some();
+        }
+        if let Some(turn) = latest {
+            let turn_id = turn["id"].as_str().unwrap_or("");
+            let terminal = matches!(turn["status"].as_str(),
+                Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
+            let turn_running = turn["status"] == "inProgress";
+            if running && turn_running && !turn_id.is_empty()
+                && self.active.get(id).is_none_or(|active| active != turn_id)
+            {
+                self.active.insert(id.to_owned(), turn_id.to_owned());
+                changed = true;
+            }
+            let items = turn["items"].as_array();
+            for item in items.into_iter().flatten().filter(|item| item["type"] == "contextCompaction") {
+                let item_id = item["id"].as_str().unwrap_or("");
+                if turn_id.is_empty() || item_id.is_empty() { continue; }
+                // 原生旧版本的压缩条目没有 status：仅在完整的当前执行轮次中、末项仍是该压缩时恢复进行中。
+                // 结束取同一条目的原生终态或所属轮次终态；重连时间不能补成压缩开始时间或耗时。
+                let item_terminal = matches!(item["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"))
+                    || item["completed"] == true
+                    || turn["completedItemIds"][item_id] == true;
+                let completed = terminal || item_terminal;
+                let active = running && turn_running && !completed
+                    && (item["status"] == "inProgress" || item["completed"] == false
+                        || turn["itemsView"] == "full" && items.and_then(|rows| rows.last()) == Some(item));
+                if !completed && !active { continue; }
+                let already_completed = self.compaction_event(id, turn_id, item_id)
+                    .is_some_and(|record| record["completed"] == true);
+                if active && already_completed { continue; }
+                let previous = self.compaction_event(id, turn_id, item_id);
+                if previous.is_none() || completed && !already_completed {
+                    let mut item = item.clone();
+                    item["status"] = if completed {
+                        if terminal && !turn["error"].is_null() { json!("failed") }
+                        else if terminal { turn["status"].clone() }
+                        else { item["status"].clone() }
+                    } else { json!("inProgress") };
+                    self.remember_compaction(id, turn_id, item, completed, false);
+                    changed = true;
+                }
+                if active {
+                    let value = json!({"state":"running","turnId":turn_id,"itemId":item_id});
+                    if self.compactions.get(id) != Some(&value) {
+                        self.compactions.insert(id.to_owned(), value);
+                        changed = true;
+                    }
+                } else if self.compactions.get(id).is_some_and(|value|
+                    value["turnId"] == turn_id && value["itemId"] == item_id)
+                {
+                    self.compactions.remove(id);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.activity_changed(id);
+            self.priority_runtime_changed();
+            // 只通知重新读取已核对的投影，不重放开始/完成事件，不制造未读、成功回执或自动重发。
+            self.push(json!({"method":"remote/resync"}));
+        }
+    }
+
     pub fn forget_compactions(&mut self, id: &str) {
         self.compactions.remove(id);
         self.pending_compaction_models.remove(id);
@@ -395,7 +495,7 @@ impl Projection {
         thread["transcriptEvents"] = json!(events);
     }
 
-    fn remember_compaction(&mut self, id: &str, turn_id: &str, mut item: Value, completed: bool) {
+    fn remember_compaction(&mut self, id: &str, turn_id: &str, mut item: Value, completed: bool, live: bool) {
         if id.is_empty() || turn_id.is_empty() || item["id"].as_str().is_none_or(str::is_empty) {
             return;
         }
@@ -422,7 +522,7 @@ impl Projection {
             }
         }
         item["completed"] = json!(completed || item["completed"] == true);
-        if position_at_ms.is_none() {
+        if position_at_ms.is_none() && live {
             if let Some(name) = self.pending_compaction_models.remove(id) {
                 crate::compaction_facts::set_model(&mut item, Some(&name), "specified");
             } else if !completed {
@@ -569,6 +669,7 @@ impl Projection {
             self.active.clear();
             self.queue_turn_outcomes.clear();
             self.compactions.clear();
+            self.activity_revisions.clear();
             self.compaction_records.clear();
             self.pending_compaction_models.clear();
             // 新引擎没有旧计划的恢复证据；旧代次缓存不能冒充当前原生状态。
@@ -593,6 +694,12 @@ impl Projection {
             .to_owned();
         if self.is_deleted(&id) && method != "thread/deleted" {
             return;
+        }
+        if matches!(method.as_str(), "thread/started" | "thread/status/changed"
+            | "turn/started" | "turn/completed")
+            || method.starts_with("item/") && frame["params"]["item"]["type"] == "contextCompaction"
+        {
+            self.activity_changed(&id);
         }
         // 历史编辑移除的轮次不能被同代次迟到的消息、计划或压缩事件重新放回正文。
         if let Some(turn_id) = frame["params"]["turnId"]
@@ -768,6 +875,9 @@ impl Projection {
                 }
             }
             "thread/status/changed" => {
+                if frame["params"]["status"]["type"] == "idle" {
+                    self.active.remove(&id);
+                }
                 if self.threads.get(&id)
                     .is_none_or(|thread| thread["status"] != frame["params"]["status"])
                 {
@@ -823,6 +933,14 @@ impl Projection {
             }
             "turn/completed" => {
                 let turn = &frame["params"]["turn"];
+                if self.active.get(&id).is_none_or(|active| turn["id"] == *active)
+                    && self.compactions.get(&id).is_none_or(|compact| compact["turnId"] == turn["id"])
+                {
+                    // 同一轮次已经结束时立即退出执行态；缺失 thread/status/changed 不能让重连快照一直显示 active。
+                    // 较旧轮次的迟到完成事件不得清除另一条已经开始的轮次或压缩。
+                    self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
+                        json!({"type":"idle"});
+                }
                 let turn_status = if !turn["error"].is_null() {
                     "failed"
                 } else {
@@ -912,7 +1030,7 @@ impl Projection {
                 }) {
                     return;
                 }
-                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), false);
+                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), false, true);
                 if let Some(enriched) = self.compaction_event(&id, turn_id, frame["params"]["item"]["id"].as_str().unwrap_or("")) {
                     frame["params"]["item"] = enriched.clone();
                 }
@@ -924,7 +1042,7 @@ impl Projection {
             }
             "item/completed" if frame["params"]["item"]["type"] == "contextCompaction" => {
                 let turn_id = frame["params"]["turnId"].as_str().unwrap_or("");
-                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), true);
+                self.remember_compaction(&id, turn_id, frame["params"]["item"].clone(), true, true);
                 if let Some(enriched) = self.compaction_event(&id, turn_id, frame["params"]["item"]["id"].as_str().unwrap_or("")) {
                     frame["params"]["item"] = enriched.clone();
                 }
@@ -979,6 +1097,7 @@ impl Projection {
 
     pub fn started(&mut self, thread_id: &str, turn_id: &str) {
         if !self.completed.contains(&format!("{thread_id}:{turn_id}")) {
+            self.activity_changed(thread_id);
             if self.active.get(thread_id).is_none_or(|active| active != turn_id) {
                 self.promote_priority(thread_id);
             }
@@ -1240,6 +1359,7 @@ mod tests {
                 turn,
                 json!({"id":format!("compact-{turn}"),"type":"contextCompaction"}),
                 true,
+                false,
             );
         }
         projection.retire_history_turns("main", &["edited".into(), "later".into()]);
@@ -1438,12 +1558,82 @@ mod tests {
     }
 
     #[test]
+    fn restart_activity_recovers_native_compaction_and_retires_stale_execution() {
+        let mut projection = Projection::default();
+        projection.ingest(json!({"method":"harness/connected","_generation":"reconnected","_generationIndex":1}));
+        projection.threads.insert("main".into(), json!({"model":"current-model-after-reinstall"}));
+        projection.pending_compaction_models.insert("main".into(), "another-command-model".into());
+        let active = json!({"id":"main","cwd":"test","status":{"type":"active"}});
+        let compact = json!({"id":"compact-turn","status":"inProgress","itemsView":"full","items":[
+            {"id":"compact-item","type":"contextCompaction"}]});
+        let version = projection.activity_version("main");
+        projection.reconcile_native_activity("main", &version, &active, Some(&compact));
+        assert_eq!(projection.compaction("main")["state"], "running");
+        let item = projection.compaction_event("main", "compact-turn", "compact-item").unwrap();
+        assert_eq!(item["completed"], false);
+        assert!(item["hoverObservedStartedAtMs"].is_null());
+        assert!(item["compactionModel"].is_null(), "重连时不能借当前型号推定旧压缩型号");
+        assert_eq!(projection.pending_compaction_models["main"], "another-command-model",
+            "恢复历史条目不能消耗另一操作的模型证据");
+
+        let mut completed = compact.clone();
+        completed["status"] = json!("completed");
+        let idle = json!({"id":"main","cwd":"test","status":{"type":"idle"}});
+        let version = projection.activity_version("main");
+        projection.reconcile_native_activity("main", &version, &idle, Some(&completed));
+        let view = projection.thread("main", active.clone());
+        assert_eq!(view["priority"]["active"], false);
+        assert_eq!(view["compaction"]["state"], "idle");
+        assert_eq!(view["transcriptEvents"][0]["item"]["completed"], true);
+        assert_ne!(view["hasUnreadTurn"], true, "状态核对不是新回复");
+        let sequence = projection.sequence;
+        let version = projection.activity_version("main");
+        projection.reconcile_native_activity("main", &version, &idle, Some(&completed));
+        assert_eq!(projection.sequence, sequence, "相同快照不能反复触发重读");
+
+        let version = projection.activity_version("main");
+        projection.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"new-turn"}}}));
+        projection.reconcile_native_activity("main", &version, &idle, Some(&completed));
+        assert_eq!(projection.active["main"], "new-turn", "迟到读取不能清除新轮次");
+        projection.ingest(json!({"method":"turn/completed","params":{
+            "threadId":"main","turn":{"id":"compact-turn","status":"completed"}}}));
+        assert_eq!(projection.active["main"], "new-turn");
+
+        let version = projection.activity_version("main");
+        projection.ingest(json!({"method":"harness/connected","_generation":"next","_generationIndex":2}));
+        projection.reconcile_native_activity("main", &version, &active, Some(&compact));
+        assert!(projection.compactions.is_empty(), "旧连接读取不能恢复旧执行");
+    }
+
+    #[test]
+    fn restart_activity_does_not_infer_running_from_old_or_incomplete_compaction_items() {
+        let mut projection = Projection::default();
+        let native = json!({"id":"main","cwd":"test","status":{"type":"active"}});
+        for turn in [
+            json!({"id":"old","status":"completed","itemsView":"full","items":[{"id":"c","type":"contextCompaction"}]}),
+            json!({"id":"partial","status":"inProgress","itemsView":"summary","items":[{"id":"c","type":"contextCompaction"}]}),
+            json!({"id":"replying","status":"inProgress","itemsView":"full","completedItemIds":{"c":true},
+                "items":[{"id":"c","type":"contextCompaction"},{"id":"reply","type":"agentMessage","text":"继续"}]}),
+        ] {
+            let version = projection.activity_version("main");
+            projection.reconcile_native_activity("main", &version, &native, Some(&turn));
+            assert_eq!(projection.compaction("main")["state"], "idle");
+        }
+        let version = projection.activity_version("main");
+        projection.reconcile_native_activity("main", &version,
+            &json!({"id":"main","status":{"type":"unknown"}}), None);
+        assert_eq!(projection.threads["main"]["status"]["type"], "active", "未知读取不能假报空闲");
+    }
+
+    #[test]
     fn harness_cached_summary_uses_live_activity_approval_and_read_state() {
         let mut projection = Projection::default();
         let cached = crate::codex_service::normalize_thread(&json!({
             "id":"main","cwd":"test","status":{"type":"idle"},"hasUnreadTurn":true
         }))
         .unwrap();
+        projection.ingest(json!({"method":"thread/status/changed",
+            "params":{"threadId":"main","status":{"type":"active"}}}));
         projection.ingest(json!({"method":"turn/started","params":{
             "threadId":"main","turn":{"id":"turn-a"}
         }}));

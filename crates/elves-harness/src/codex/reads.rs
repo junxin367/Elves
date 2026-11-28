@@ -330,6 +330,7 @@ impl CodexHarness {
         if self.known_side(id).await {
             return self.side_detail(id).await;
         }
+        let activity_version = self.projection.lock().await.activity_version(id);
         let response = match self
             .runtime
             .read("thread/read", json!({"threadId":id,"includeTurns":false}))
@@ -349,12 +350,18 @@ impl CodexHarness {
                 }
             }
         }
-        thread = self.projection.lock().await.thread(id, thread);
         // 只读独立引擎的目标与历史，读取不恢复会话或连接桌面。
         let (goal, latest) = tokio::try_join!(
             self.runtime.read("thread/goal/get", json!({"threadId":id})),
             self.latest_turn(id)
         )?;
+        {
+            let mut projection = self.projection.lock().await;
+            // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
+            // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
+            projection.reconcile_native_activity(id, &activity_version, &response["thread"], latest.as_ref());
+            thread = projection.thread(id, thread);
+        }
         thread["goal"] = goal["goal"].clone();
         // 用户要求 Codex 任意历史轮次可编辑；逐条标记由 history 提供，不能再只暴露最后一条。
         thread["capabilities"]["messageEdit"] = json!(true);

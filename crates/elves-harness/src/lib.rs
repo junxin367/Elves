@@ -10134,6 +10134,47 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     #[tokio::test]
+    async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
+        for read_after_completion in [false, true] {
+            let (directory, authorization) = harness_fixture().await;
+            let controller = &authorization.controller;
+            let created = controller.call_authorized("create",
+                json!({"projectId":"project-a","prompt":"wait initial"}), &authorization).await.unwrap();
+            let id = created["threadId"].as_str().unwrap();
+            let mut compact = json!({"id":"native-compact","status":"inProgress","itemsView":"full","items":[
+                {"id":"native-compact-item","type":"contextCompaction"}]});
+            // 模拟重装后已接回原生任务，但新连接没有收到此前的 item/started。
+            controller.harness.seed_test_history(json!({"threadId":id,"turns":[compact]})).await.unwrap();
+            let running = controller.call_authorized("thread", json!({"threadId":id}), &authorization).await.unwrap();
+            assert_eq!(running["thread"]["compaction"]["state"], "running");
+            assert_eq!(running["thread"]["priority"]["active"], true);
+            let queued = controller.call_authorized("send",
+                json!({"threadId":id,"prompt":"wait queued","clientUserMessageId":"during-compaction"}),
+                &authorization).await.unwrap();
+            assert_eq!(queued["deliveryState"], "queued");
+
+            compact["status"] = json!("completed");
+            // 只读快照已结束，但没有 turn/completed 或 item/completed 推送；不能继续沿用旧压缩锁。
+            controller.harness.seed_test_history(json!({"threadId":id,"turns":[compact]})).await.unwrap();
+            if read_after_completion {
+                let idle = controller.call_authorized("thread", json!({"threadId":id}), &authorization).await.unwrap();
+                assert_eq!(idle["thread"]["compaction"]["state"], "idle");
+                assert_eq!(idle["thread"]["priority"]["active"], false);
+            }
+            let sent = controller.call_authorized("send",
+                json!({"threadId":id,"prompt":"wait explicit-new","clientUserMessageId":"after-compaction"}),
+                &authorization).await.unwrap();
+            assert_eq!(sent["deliveryState"], "accepted", "已空闲时新消息应直接发送");
+            let requests = harness_engine_requests(directory.path());
+            assert_eq!(requests.iter().filter(|r| r["method"] == "turn/start").count(), 2,
+                "只发送首条与新的显式消息；缺少正常完成回执时不自动重发旧队列");
+            assert!(!requests.iter().any(|r| r["method"] == "thread/compact/start"),
+                "恢复显示不能重新发起压缩");
+            controller.harness.release().await;
+        }
+    }
+
+    #[tokio::test]
     async fn harness_compaction_history_reopens_without_sending_another_message() {
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;

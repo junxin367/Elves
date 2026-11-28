@@ -446,6 +446,7 @@ impl CodexHarness {
         let mut projection = self.projection.lock().await;
         // 开始/完成事件可能早于 RPC 回执，不能将已完成压缩覆盖成 pending。
         if projection.compaction_revision(id) == revision {
+            projection.activity_changed(id);
             projection.compactions.insert(id.to_owned(),
                 json!({"state":"pending","turnId":null,"itemId":"pending-manual-context-compaction"}));
         }

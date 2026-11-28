@@ -800,6 +800,17 @@ impl CodexHarness {
                     None,
                 )
                 .await;
+            if result.is_ok() {
+                // 用户要求安装期间仍在运行的压缩重新打开即可见；resume 不保证重放旧 item/started，
+                // 因此订阅后只读核对当前轮次。失败不伪造状态，也不重发压缩或普通消息。
+                let payload = json!({"threadId":id});
+                if let Err(error) = self.thread(&payload).await {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "remote_access.codex_server.reattach_state_failed",
+                        json!({"threadId":id,"error":format!("{error:#}")}),
+                    );
+                }
+            }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_access.codex_server.reattached",
                 json!({"threadId":id,"running":running,
