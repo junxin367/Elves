@@ -304,21 +304,27 @@ function composerMetricsDetail(metrics, timings) {
   }
   const byKind = new Map(billing.rows.map(row => [row.kind, row]));
   const writes = ["cacheWrite5m", "cacheWrite1h", "cacheWrite"].map(kind => byKind.get(kind)).filter(row => row?.tokens > 0);
-  // 用户要求写入只占右下一个格：各档已经分别计价，只相加未舍入费用。任何实际写入缺价都不能显示部分金额。
+  // 各档缓存写入汇总为一个项目，只相加未舍入费用；任何实际写入缺价都不能显示部分金额。
   const write = writes.length ? {
     tokens: writes.reduce((sum, row) => sum + row.tokens, 0),
     costUsd: writes.every(row => composerMetricsNumber(row.costUsd)) ? writes.reduce((sum, row) => sum + row.costUsd, 0) : null
   } : null;
   const read = byKind.get("cacheRead") ?? (metrics.cachedInputTokens === 0 ? { tokens: 0, costUsd: 0 } : null);
+  // 用户要求无内容的项目不留空位：先过滤，再按输入、输出、读取、写入的顺序连续排列；已知零值仍保留。
   const fields = [["输入", byKind.get("input"), "input"], ["输出", byKind.get("output"), "output"],
-    ["缓存读取", read, "read"], ["缓存写入", write, "write"]].filter(([, row]) => row || write);
-  const hasTotal = fields.length > 0 || Number.isSafeInteger(billing.totalTokens);
+    ["缓存读取", read, "read"], ["缓存写入", write, "write"]].filter(([, row]) => row);
+  const hasTotal = Number.isSafeInteger(billing.totalTokens) && billing.totalTokens >= 0;
   if (hasTotal) fields.push(["合计", { tokens: billing.totalTokens, costUsd: billing.totalCostUsd }, "total"]);
-  if (!fields.length && !timings.length) return null;
+  const timingValues = new Map(timings);
+  const timingFields = ["速度", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"]
+    .map(label => [label, timingValues.get(label)])
+    .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
+      : typeof value === "number" && Number.isFinite(value));
+  if (!fields.length && !timingFields.length) return null;
   const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? row.tokens.toLocaleString("en-US") : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
   const model = billing.models.join(" · ") || "Token 统计";
   return {
-    key: JSON.stringify([metrics.turnId, model, fields, timings]),
+    key: JSON.stringify([metrics.turnId, model, fields, timingFields]),
     label: [model, ...fields.map(([label, row]) => accessible(label, row))].join("。"),
     render(node) {
       // 点击固定和悬停使用同一张无表头的详情卡；用户不需要右上关闭按钮，原触发器、外部点击和 Esc 收起。
@@ -346,21 +352,13 @@ function composerMetricsDetail(metrics, timings) {
         }
         body.append(usage);
       }
-      if (timings.length) {
+      if (timingFields.length) {
         const details = element("div", "composer-metrics-detail-timings");
-        const values = new Map(timings);
-        // 确认稿的三行位置固定；缺项不把另一项挪到别行，额外的实测压缩耗时仍只在此处显示。
-        for (const pair of [["速度", "首 Token"], ["缓存命中", "本轮耗时"], ["生成耗时", "工具耗时"], ["压缩耗时"]]) {
-          if (!pair.some(label => values.has(label))) continue;
-          const line = element("div", "composer-metrics-detail-timing-line");
-          for (const [index, label] of pair.entries()) {
-            if (!values.has(label)) continue;
-            const item = element("span", "composer-metrics-detail-timing-item");
-            if (index === 1) item.dataset.right = "true";
-            item.append(element("span", "composer-metrics-detail-label", label), element("b", "", values.get(label)));
-            line.append(item);
-          }
-          details.append(line);
+        // 保持既有阅读顺序，但缺项后从左到右补位，不再保留固定左右列和成对行的空容器。
+        for (const [label, value] of timingFields) {
+          const item = element("span", "composer-metrics-detail-timing-item");
+          item.append(element("span", "composer-metrics-detail-label", label), element("b", "", value));
+          details.append(item);
         }
         body.append(details);
       }

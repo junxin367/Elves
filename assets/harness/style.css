@@ -568,12 +568,12 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .composer-metrics-detail-header{position:sticky;top:0;z-index:1;contain:inline-size;padding:10px var(--detail-pad) 7px;display:flex;align-items:center;background:var(--control-bg,var(--side))}
 .composer-metrics-detail-header strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:inherit;font-weight:600}
 .composer-metrics-detail-body{display:grid;grid-template-columns:repeat(2,minmax(0,max-content));column-gap:var(--detail-gutter);padding:0 var(--detail-pad) 11px}
-.composer-metrics-detail-usage,.composer-metrics-detail-timings,.composer-metrics-detail-timing-line{display:grid;grid-column:1/-1;grid-template-columns:subgrid;row-gap:3px}
+.composer-metrics-detail-usage,.composer-metrics-detail-timings{display:grid;grid-column:1/-1;grid-template-columns:subgrid;row-gap:3px}
 .composer-metrics-detail-field,.composer-metrics-detail-timing-item{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 var(--detail-gap);min-width:0}
 .composer-metrics-detail-label,.composer-metrics-detail-fee{color:var(--muted)}
 .composer-metrics-detail-label{white-space:nowrap}
-.composer-metrics-detail-field:is([data-slot=input],[data-slot=read]){grid-column:1}
-.composer-metrics-detail-field:is([data-slot=output],[data-slot=write]),.composer-metrics-detail-timing-item[data-right]{grid-column:2}
+/* 缺项先从数据中移除，剩余项目按 DOM 顺序双列补位；末尾单项铺满一行，合计继续独占整行。 */
+.composer-metrics-detail-field:nth-child(odd):is(:last-child,:has(+[data-slot=total])),.composer-metrics-detail-timing-item:last-child:nth-child(odd){grid-column:1/-1}
 .composer-metrics-detail-field[data-slot=total]{grid-column:1/-1;margin-top:3px;font-weight:600}
 .composer-metrics-detail-field[data-slot=total] :is(.composer-metrics-detail-label,.composer-metrics-detail-fee){color:inherit}
 /* 仅给整串留位；实际数值不拆列，数量、一个空格、斜杠、一个空格和美元金额仍是连续的可复制文字。 */
@@ -584,7 +584,7 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .composer-metrics-detail-value::after{content:"99.9m / $99.99"}
 .composer-metrics-detail-usage+.composer-metrics-detail-timings{margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
 .composer-metrics-detail-timing-item b{font-weight:400;white-space:nowrap;margin-inline-start:auto}
-/* 320px 手机仅收窄外侧留白，缓存写入仍在第二行右边；字号和数值自身的空格不变。 */
+/* 320px 手机仅收窄外侧留白；仍按相同顺序补位，字号和数值自身的空格不变。 */
 @media(max-width:340px){.composer-tooltip.composer-metrics-detail{--detail-pad:7px;--detail-gutter:8px;--detail-gap:5px}}
 /* 用户要求压缩 hover 分行展示模型与实测统计；宽度最多 420px，继续使用通用提示层的 8px 视口边距。 */
 .composer-tooltip.compaction-tooltip{max-width:min(420px,calc(100vw - 16px));padding:10px 12px;white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}

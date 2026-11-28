@@ -21693,8 +21693,8 @@ test("Token 明细按双列显示整串数量与金额，合计单独一行，�
   const nodes = flatten(root);
   assert.ok(nodes.every(node => !["table", "thead", "tbody", "tfoot", "tr", "td", "th"].includes(node.tag)));
   assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 4);
-  assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-line")
-    .map(node => node.textContent), ["速度150tk/s首 Token420ms", "缓存命中77.5%本轮耗时32s", "工具耗时31.2s"]);
+  assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-item")
+    .map(node => node.textContent), ["速度150tk/s", "首 Token420ms", "缓存命中77.5%", "本轮耗时32s", "工具耗时31.2s"]);
   assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot), ["input", "output", "read", "total"]);
   assert.match(nodes.find(node => node.dataset.slot === "input").attributes["aria-label"], /18,400 Token/);
   assert.equal(nodes.filter(node => node.tag === "button").length, 0, "悬停不显示关闭按钮");
@@ -21737,8 +21737,43 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   } }));
   const cacheRoot = c.element("div", "");
   c.composerMetricsDetail(cacheWrites, []).render(cacheRoot, false, () => {});
-  assert.match(cacheRoot.textContent, /输入— \/ —输出— \/ —缓存读取— \/ —缓存写入5 \/ —合计5 \/ —/);
-  assert.doesNotMatch(cacheRoot.textContent, /5m|1h/);
+  assert.match(cacheRoot.textContent, /缓存写入5 \/ —合计5 \/ —/);
+  assert.doesNotMatch(cacheRoot.textContent, /输入|输出|缓存读取|5m|1h/, "有缓存写入也不能为缺失项目补占位");
+});
+
+test("Token 详情各类指标缺项后保持既有顺序，空指标不产生空容器", () => {
+  const c = composerMetricsHarness().context;
+  const metrics = { source: "codex-rollout", turnId: "turn", cachedInputTokens: null,
+    billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null } };
+  const order = ["速度", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"];
+  for (let mask = 0; mask < 1 << order.length; mask++) {
+    const entries = order.map((label, index) => [label, mask & 1 << index ? "0ms" : index % 2 ? null : " "]);
+    const detail = c.composerMetricsDetail(metrics, [...entries].reverse().concat([["未知指标", "不展示"]]));
+    const expected = order.filter((_, index) => mask & 1 << index);
+    if (!expected.length) { assert.equal(detail, null); continue; }
+    const root = c.element("div"); detail.render(root);
+    const sections = root.children[1].children;
+    assert.equal(sections.length, 1, "只有指标时不生成空用量区和分隔占位");
+    assert.deepEqual(sections[0].children.map(item => item.children[0].textContent), expected);
+    assert.ok(sections[0].children.every(item => item.children[1].textContent === "0ms"), "有效零值不能隐藏");
+    assert.equal(detail.key, c.composerMetricsDetail(metrics, entries).key, "原始顺序变化不重建同一份详情");
+  }
+});
+
+test("Token 详情只排列有数据的用量项，保留零值、未知费用并省略未知合计", () => {
+  const c = composerMetricsHarness().context;
+  const metrics = { source: "claude-native", turnId: "turn", cachedInputTokens: null,
+    billing: { models: [], rows: [
+      { kind: "cacheWrite", tokens: 5, costUsd: null },
+      { kind: "cacheRead", tokens: 0, costUsd: 0 },
+      { kind: "output", tokens: 0, costUsd: null }
+    ], totalTokens: null, totalCostUsd: null } };
+  const root = c.element("div"); c.composerMetricsDetail(metrics, []).render(root);
+  const rows = root.children[1].children[0].children;
+  assert.deepEqual(rows.map(row => row.dataset.slot), ["output", "read", "write"]);
+  assert.match(root.textContent, /输出0 \/ —缓存读取0 \/ \$0\.00缓存写入5 \/ —/);
+  assert.doesNotMatch(root.textContent, /输入|合计/);
+  assert.equal(root.children[1].children.length, 1, "没有指标时不生成下方空区");
 });
 
 test("缓存写入的三种计价档只显示一格，先合计原始费用再保留两位小数", () => {
