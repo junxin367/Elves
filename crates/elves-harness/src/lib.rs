@@ -1442,7 +1442,7 @@ impl HarnessController {
                 .action(self, action, &payload, authorization)
                 .await;
         }
-        if matches!(action, "createScheduledMessage" | "cancelScheduledMessage" | "updateScheduledMessage") {
+        if matches!(action, "createScheduledMessage" | "cancelScheduledMessage" | "updateScheduledMessage" | "withdrawScheduledMessage") {
             return self
                 .scheduled_messages
                 .action(self, action, &payload, authorization)
@@ -4603,6 +4603,7 @@ async fn session(
     // 定时发送同样声明为能力：内置旧网页包不会出现，新网页包连旧后台时也不显示入口、不读取定时消息。
     response["capabilities"]["scheduledMessages"] = json!(true);
     response["capabilities"]["scheduledMessageEditing"] = json!(true);
+    response["capabilities"]["scheduledMessageWithdrawal"] = json!(true);
     response["transport"] = json!(if state.desktop { "desktop" } else { "remote" });
     // 代理设置和会话管理已迁移到独立管理器；Harness 不再声明管理页面或管理 API 能力。
     response["capabilities"]["management"] = json!(false);
@@ -4799,6 +4800,7 @@ async fn read(
             | "harnessDiagnostics"
             | "scheduledTasks"
             | "scheduledMessages"
+            | "scheduledMessage"
     ) {
         return Err(ApiError::new(404, "不支持的读取操作"));
     }
@@ -4840,6 +4842,15 @@ async fn read(
     }
     let guidance = HARNESS_READ_GUIDANCE;
     let authorization = state.controller.authorization(device, None);
+    if action == "scheduledMessage" {
+        let value = state.controller.scheduled_messages.draft_snapshot(&payload, &authorization).await?;
+        let gzip = accepts_gzip(&headers);
+        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
+            .await
+            .map_err(|_| ApiError::new(503, "定时消息数据处理暂时失败，请重试读取"))??;
+        authorization.check().await.map_err(authorization_error)?;
+        return Ok(response);
+    }
     if action == "scheduledTasks" {
         let value = state.controller.scheduled_tasks.snapshot().await?;
         let gzip = accepts_gzip(&headers);
@@ -5840,6 +5851,7 @@ async fn action(
             | "createScheduledMessage"
             | "cancelScheduledMessage"
             | "updateScheduledMessage"
+            | "withdrawScheduledMessage"
     ) {
         return Err(ApiError::new(404, "不支持的会话操作"));
     }
@@ -5881,6 +5893,9 @@ async fn action(
     }
     if action == "updateScheduledMessage" {
         scheduled_messages::validate_update(&payload)?;
+    }
+    if action == "withdrawScheduledMessage" {
+        scheduled_messages::validate_withdraw(&payload)?;
     }
     if action == "cancelScheduledMessage" {
         if notification_thread_id(&payload["threadId"]).is_none()

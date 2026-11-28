@@ -9,6 +9,7 @@ import { activePopup, fitPopup } from "../../ui/popup.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
 import { updateComposer } from "../../core/actions.js";
 import { creating } from "../../core/state.js";
+import { rememberDraft, scheduledMessageDrafts, draftKey } from "./drafts.js";
 import { fitClaudeUsageTip } from "./claude-usage.js";
 import { closeContextUsageTip, fitContextUsageTip } from "./metrics.js";
 import { currentEffort, currentModel, currentModelId } from "./model-choice.js";
@@ -66,6 +67,7 @@ export function renderModelMenu() {
   };
   const applyModelMenuChoice = () => {
     setModelChoiceVersion(modelChoiceVersion + 1);
+    if (scheduledMessageDrafts.has(draftKey())) rememberDraft();
     renderModelMenu();
     updateComposer();
     closeComposerMenus();

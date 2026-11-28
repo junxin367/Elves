@@ -41,8 +41,9 @@ export function restoreStoredPending() {
           && stored.payload.messageIds.every(id => typeof id === "string" && stored.payload.expectedMessageIds.includes(id))
         : queuedEditActions.has(stored.action)
         ? typeof stored.payload?.editId === "string" && typeof stored.payload?.threadId === "string"
-        : ["steerQueued", "removeQueued"].includes(stored.action)
+        : ["steerQueued", "removeQueued", "withdrawScheduledMessage"].includes(stored.action)
         ? typeof stored.payload?.threadId === "string" && typeof stored.payload?.messageId === "string"
+          && (stored.action !== "withdrawScheduledMessage" || Number.isSafeInteger(stored.payload.expectedUpdatedAtMs))
         : stored.action === "setPermissions" ? typeof stored.payload?.threadId === "string"
         : ["send", "create", "editMessage", "setGoal"].includes(stored.action)
           && typeof stored.payload?.prompt === "string" && validSkillSelection(stored.payload.skills)

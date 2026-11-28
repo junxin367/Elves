@@ -13,7 +13,7 @@ import {
 import {
   attachmentDrafts, deleteDraft, draftKey, draftWrites, drafts, failedInputRecoveries, goalDrafts,
   inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
-  persistSmallInputRecoveries, recoveryGeneration, recoveryScope, scheduledAtDrafts, setRecoveryGeneration,
+  persistSmallInputRecoveries, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
   submittedDrafts
 } from "./drafts.js";
@@ -61,6 +61,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   setSessionInstances([]); setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });
   drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear(); scheduledAtDrafts.clear();
+  scheduledMessageDrafts.clear();
   draftWrites.clear(); failedInputRecoveries.clear(); goalComposerRecoveries.clear();
   queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
   sentMessageDisplays.clear();
@@ -143,6 +144,7 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     if (draft.goalMode) goalDrafts.set(id, draft.goalMode);
     if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
       scheduledAtDrafts.set(id, draft.scheduledAtMs);
+    if (typeof draft.scheduledMessage?.withdrawalId === "string") scheduledMessageDrafts.set(id, draft.scheduledMessage);
     if (id.startsWith("$new:") && typeof draft.permissionMode === "string"
         && (permissionModeKnown("codex", draft.permissionMode) || permissionModeKnown("claude", draft.permissionMode)
           || permissionModeKnown("antigravity", draft.permissionMode)))
@@ -190,6 +192,12 @@ export function restoreDraft(key) {
   setSelectedSkills((skillDrafts.get(key) || []).map(skill => ({ ...skill })));
   setSelectedGoal(goalDrafts.get(key) || null);
   setSelectedScheduledAt(scheduledAtDrafts.get(key) || null);
+  const scheduled = scheduledMessageDrafts.get(key);
+  if (scheduled) {
+    // 定时任务回填后沿用原模型/深度，重开草稿也不能悄悄换成当前会话的其他设置。
+    setSelectedModel(scheduled.model || "");
+    setSelectedEffort(scheduled.reasoningEffort || "");
+  }
   setComposerAttachments(attachmentDrafts.get(key) || []);
   renderSelectedSkills();
 }

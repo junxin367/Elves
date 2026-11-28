@@ -481,6 +481,7 @@ export function updateComposer({ followEnd = false } = {}) {
     const unavailable = pending.invalid || (pending.deviceId && pending.deviceId !== session.device.id);
     const pendingGoal = goalComposerAction(pending.action, pending.payload);
     const pendingQueueItem = ["steerQueued", "removeQueued"].includes(pending.action);
+    const pendingWithdrawal = pending.action === "withdrawScheduledMessage";
     // 用户要求（2026-11-25）：Claude 与 Antigravity 会话的发送/历史编辑由 Harness 自己判定送达结果，不再让用户“查回执”或“已人工确认”；
     // 页面自动轮询，服务端按原生记录结案。
     const claudeMessage = !unavailable && ["send", "editMessage"].includes(pending.action)
@@ -489,6 +490,7 @@ export function updateComposer({ followEnd = false } = {}) {
       : claudeMessage ? "正在确认消息送达，确认后会自动更新，无需操作。"
       : pending.action === "reorderQueued" ? "正在确认队列排序结果。"
       : pending.action === "forkThread" ? "正在确认新聊天分支创建结果；不会重复创建。"
+      : pendingWithdrawal ? "正在确认定时消息撤回结果；原内容与回执已保留，不会重复撤回或发送。"
       : pendingGoal ? "正在确认目标提交结果。"
       : pendingQueueItem && pending.receiptMissing ? "未找到队列操作回执，请核对原生会话；不会自动重发。"
       : pendingQueueItem ? pending.action === "steerQueued"
@@ -499,6 +501,7 @@ export function updateComposer({ followEnd = false } = {}) {
       renderQueuedEditRecoveryControls(box, pending.payload.threadId, pending.payload.editId);
     else if (!unavailable && !claudeMessage) box.append(button("查回执", pendingGoal ? "查询原目标提交回执，不会再次提交"
       : pendingQueueItem ? "只查询原队列操作回执，不会重复引导或删除"
+      : pendingWithdrawal ? "查询原定时消息撤回回执，不会重复取回"
       : pending.action === "forkThread" ? "查询原分支回执，不会重复创建" : "查询此消息的送达回执", () => void resolvePending(), "text-button"));
     const createdGoalThreadId = pendingGoal && goalRecordThreadId(pending);
     if (!unavailable && createdGoalThreadId && selectedId !== createdGoalThreadId)
@@ -506,7 +509,7 @@ export function updateComposer({ followEnd = false } = {}) {
         () => void selectThread(createdGoalThreadId, { closeSidebar: false }), "text-button"));
     if (pendingGoal && !unavailable) box.append(button("已人工核对", "在本机核对后解除目标提交锁定",
       () => void manuallyResolveGoalComposer(pending), "text-button"));
-    else if (!queuedEditActions.has(pending.action) && !pendingQueueItem && !claudeMessage) box.append(button("已人工确认", "确认检查会话后解除锁定", async () => {
+    else if (!queuedEditActions.has(pending.action) && !pendingQueueItem && !pendingWithdrawal && !claudeMessage) box.append(button("已人工确认", "确认检查会话后解除锁定", async () => {
       const current = pending;
       if (await confirmAction("解除发送锁定", "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。", "已核对，解除锁定", true)
           && pending === current) { savePending(null); updateComposer(); }
@@ -539,7 +542,11 @@ function renderFailedInputRecovery(root) {
     && record.recoveryScope === scope && (record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId)) === key);
   if (!record) return;
   const empty = !editingQueuedMessage && !editingMessage && inputDraftEmpty(snapshotDraft());
-  const box = element("div", "pending-banner", record.recoveryReason === "queue-edit-ended"
+  const box = element("div", "pending-banner", record.recoveryReason === "scheduled-withdrawal"
+    ? "定时消息已撤回，完整内容已保留；清空当前输入后可恢复，不会自动发送。"
+    : record.recoveryReason === "scheduled-edit-backup"
+    ? "取回定时消息前的草稿已保留；清空当前输入后可恢复。"
+    : record.recoveryReason === "queue-edit-ended"
     ? "排队消息已在其他操作中完成，本页修改已保留。清空当前输入后可恢复；原队列附件需重新添加，不会自动重发。"
     : record.action === "editMessage"
     ? empty ? "上次历史编辑未完成，修改文字已保留；恢复后请核对当前历史和原附件。"
@@ -547,7 +554,7 @@ function renderFailedInputRecovery(root) {
     : empty
     ? "上次发送失败，原文字、Skill 和图片已保留，可恢复到输入框。"
     : "上次发送失败，原输入已保留；清空当前输入后可恢复，当前内容不会被覆盖。");
-  const restore = button("恢复输入", "恢复上次失败的输入，不会自动发送", async () => {
+  const restore = button("恢复输入", "恢复保留的输入，不会自动发送", async () => {
     if (threadReadOnly() || draftKey() !== key || privateInputScope(session) !== scope || editingQueuedMessage || editingMessage
         || !inputDraftEmpty(snapshotDraft())) return;
     storeDraft(key, record.draft); restoreDraft(key); resizeComposerInput();
@@ -668,7 +675,7 @@ export async function sendMessage() {
     || (selectedEffort || nativeCodexDefaults || creating && selectedDraftFast ? currentModelId() : ""),
     reasoningEffort = selectedEffort || (rememberedModel || nativeCodexDefaults ? currentEffort() : "");
   // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；停止或完成后的新发送才应用。
-  const modelChoiceApplies = creating || isClaude() || isAntigravity() || !isActiveThread() && !queueOnly;
+  const modelChoiceApplies = !!draft.scheduledMessage || creating || isClaude() || isAntigravity() || !isActiveThread() && !queueOnly;
   const payload = {
     prompt, instanceId: activeInstanceId(), ...(creating ? { projectId: $("#project-select").value, backend: activeBackend() } : {
       threadId: id,
@@ -678,6 +685,7 @@ export async function sendMessage() {
     ...(scheduledAt ? { sendAtMs: scheduledAt, scheduledAtMs: scheduledAt } : {}),
     ...(queueOnly ? { queueOnly: true } : {}),
     ...(modelChoiceApplies && model ? { model } : {}),
+    ...(!creating && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
     // 显式草稿优先；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖。
     ...(creating && session.capabilities?.sessionPermissions === true
       && (draft.permissionMode || (isClaude() && newClaudePermissionMode()) || (isAntigravity() && newAntigravityPermissionMode()) || $("#permission-button")?.value)

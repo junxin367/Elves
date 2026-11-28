@@ -2,15 +2,23 @@
 
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { confirmAction } from "../../ui/dialog.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
-import { closeComposerMenus, updateComposer } from "../../core/actions.js";
-import { connected, nativeConnectionVersion, pageLeaving, selectedId, selectionVersion, session, thread } from "../../core/state.js";
+import { closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
+import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
+import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
-import { api, operationErrorState, receiptResultState } from "../api.js";
-import { rememberDraft } from "./drafts.js";
-import { promptSelection, setPromptSelection } from "./prompt-editor.js";
+import { api, receiptResultState } from "../api.js";
+import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
+  snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
+import { restoreDraft } from "./draft-restore.js";
+import { queuedMessageInputDraft } from "./input-content.js";
+import { ensureScheduledPromptSpacing, promptSelection, setPromptSelection } from "./prompt-editor.js";
+import { composerAttachmentsLoading } from "../../attachments.js";
+import { pending, reportMutationError } from "../conversation/pending-state.js";
+import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
+import { editingMessage } from "../messages/message-edit.js";
+import { editingQueuedMessage } from "../queue/state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { scheduledTimeLabel, selectedScheduledAt, setSelectedScheduledAt } from "./scheduled-state.js";
 import { selectedGoal } from "../goal/state.js";
@@ -18,7 +26,7 @@ import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
 
 let scheduledMessages = [], scheduledRequest = null, scheduledLoadedThread = null, scheduledLoadedScope = null;
 let scheduledReadScope = null;
-let scheduledDialog = null, scheduledEditor = null, dialogScope = null, dialogTrigger = null;
+let scheduledDialog = null, dialogScope = null, dialogTrigger = null;
 let dialogPromptSelection = null, dialogRestorePrompt = false;
 // 已渲染状态按根元素记录：updateComposer 每次输入都会进入渲染，只比较数组引用和少量状态，
 // 不对全部定时消息（含最长 128 KiB 的正文）做 JSON 序列化；重新读取会换新数组，必然重新渲染。
@@ -28,12 +36,14 @@ const statusLabels = { running: "发送中", error: "发送失败", unknown: "�
 function scheduledScope() {
   return JSON.stringify([privateInputScope(session), nativeConnectionVersion, selectedId, selectionVersion]);
 }
-function editingSupported() { return session?.capabilities?.scheduledMessageEditing === true; }
+function editingSupported() { return session?.capabilities?.scheduledMessageWithdrawal === true; }
 function editBlock(message) {
   if (!editingSupported()) return "当前服务版本不支持编辑定时消息";
   if (!connected || threadReadOnly()) return "当前会话不可编辑";
   if (!message || message.threadId !== selectedId) return "定时消息已被删除或已发送";
   if (message.canEdit !== true) return message.editDisabledReason || "定时消息已进入发送流程，无法编辑";
+  if (busy || stopping || pending || composerAttachmentsLoading()) return "请等待当前操作完成后再取回";
+  if (editingMessage || editingQueuedMessage) return "请先完成当前消息编辑";
   return "";
 }
 
@@ -70,17 +80,17 @@ function ensureDialog() {
   close.append(icon("close"));
   heading.append(title, close);
   const body = element("div", "scheduled-send-body");
-  const content = element("label", "scheduled-send-field scheduled-send-content");
-  content.append(element("span", "scheduled-send-label", "消息内容"));
-  const prompt = element("textarea", "scheduled-send-prompt");
-  prompt.setAttribute("aria-label", "消息内容");
-  content.append(prompt);
-  const attachments = element("p", "scheduled-send-attachments");
   const label = element("label", "scheduled-send-field");
   label.append(element("span", "scheduled-send-label", "发送时间"));
   const input = element("input", "scheduled-send-input");
   input.type = "datetime-local";
   input.setAttribute("aria-label", "发送时间");
+  // 用户要求去掉右侧原生箭头；由整个时间字段打开选择器，仍保留原生键盘输入和时间校验。
+  input.onclick = () => {
+    if (input.disabled || input.readOnly || typeof input.showPicker !== "function") return;
+    try { input.showPicker(); }
+    catch { input.focus({ preventScroll: true }); } // 不支持当前调用环境时仍可直接输入时间。
+  };
   label.append(input);
   const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
   const error = element("p", "scheduled-send-error");
@@ -89,7 +99,6 @@ function ensureDialog() {
   const actions = element("div", "scheduled-send-actions");
   const cancel = button("取消", "取消定时发送设置", () => void closeScheduledDialog(), "text-button");
   const confirm = button("确定", "确认定时发送时间", () => {
-    if (scheduledEditor) return saveScheduledEdit();
     if (dialogScope !== scheduledScope() || !connected || threadReadOnly()) return dialog.close();
     const value = inputValueMs(input.value);
     if (!value || value <= Date.now() || value > maxScheduledAt()) {
@@ -99,15 +108,20 @@ function ensureDialog() {
     setSelectedScheduledAt(value);
     // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
     renderSelectedSkills();
+    const shift = ensureScheduledPromptSpacing();
+    if (shift && dialogPromptSelection) {
+      const selection = dialogPromptSelection.selection;
+      dialogPromptSelection.selection = { ...selection, start: selection.start + shift, end: selection.end + shift };
+    }
     rememberDraft();
     updateComposer();
     dialogRestorePrompt = true;
     dialog.close();
   }, "primary");
   actions.append(cancel, confirm);
-  body.append(content, attachments, label, hint, error);
+  body.append(label, hint, error);
   dialog.append(heading, body, actions);
-  dialog.scheduleFields = { title, content, prompt, attachments, input, error, close, cancel, confirm };
+  dialog.scheduleFields = { title, input, error, close, cancel, confirm };
   dialog.oncancel = event => { event.preventDefault(); void closeScheduledDialog(); };
   window.addEventListener("codex-elves-native-back", event => {
     if (event.defaultPrevented || !dialog.open || [...document.querySelectorAll("dialog[open]")].at(-1) !== dialog) return;
@@ -116,7 +130,7 @@ function ensureDialog() {
   dialog.addEventListener("close", () => {
     const sameScope = dialogScope === scheduledScope();
     const restore = dialogRestorePrompt ? dialogPromptSelection : null;
-    scheduledEditor = null; dialogScope = null; error.textContent = ""; prompt.value = "";
+    dialogScope = null; error.textContent = "";
     dialogPromptSelection = null; dialogRestorePrompt = false;
     document.body.classList?.toggle("modal-open", !!document.querySelector?.("dialog[open]"));
     if (!sameScope) return;
@@ -148,10 +162,9 @@ export function openScheduledMessagePicker() {
   closeComposerMenus();
   closePopup();
   const dialog = ensureDialog();
-  scheduledEditor = null; dialogScope = scheduledScope(); dialogTrigger = document.activeElement;
+  dialogScope = scheduledScope(); dialogTrigger = document.activeElement;
   dialogPromptSelection = prompt ? { prompt, selection } : null; dialogRestorePrompt = false;
-  const { input, content, attachments, title, confirm, close, cancel, error } = dialog.scheduleFields;
-  content.hidden = attachments.hidden = true;
+  const { input, title, confirm, close, cancel, error } = dialog.scheduleFields;
   title.textContent = "定时发送"; confirm.textContent = "确定";
   confirm.setAttribute("aria-label", "确认定时发送时间");
   input.disabled = confirm.disabled = close.disabled = cancel.disabled = false; error.textContent = "";
@@ -164,100 +177,106 @@ export function openScheduledMessagePicker() {
   queueMicrotask(() => input.focus({ preventScroll: true }));
 }
 
-export function openScheduledMessageEditor(message, trigger) {
+export async function openScheduledMessageEditor(message) {
   const blocked = editBlock(message);
   if (blocked) { notice(blocked, true); return; }
   closePopup(); closeComposerMenus();
-  const dialog = ensureDialog(), fields = dialog.scheduleFields;
-  dialogScope = scheduledScope(); dialogTrigger = trigger || document.activeElement;
-  dialogPromptSelection = null; dialogRestorePrompt = false;
-  scheduledEditor = { message, scope: dialogScope, saving: false, uncertain: false, error: "" };
-  fields.title.textContent = "编辑定时发送";
-  fields.content.hidden = false;
-  fields.prompt.value = message.prompt || "";
-  fields.attachments.hidden = !(message.attachmentCount > 0);
-  fields.attachments.textContent = message.attachmentCount > 0 ? `已附加 ${message.attachmentCount} 个附件` : "";
-  fields.input.min = localInputValue(minScheduledAt());
-  fields.input.max = localInputValue(maxScheduledAt());
-  // 已创建任务的原时间先完整回显；过去时间由保存校验处理，不能打开编辑就悄悄改期。
-  fields.input.value = localInputValue(message.sendAtMs);
-  scheduledEditor.initialTime = fields.input.value;
-  fields.confirm.textContent = "保存";
-  fields.confirm.setAttribute("aria-label", "保存定时发送");
-  fields.prompt.oninput = fields.input.oninput = () => {
-    if (scheduledEditor) { scheduledEditor.error = ""; syncScheduledEditor(); }
-  };
-  syncScheduledEditor();
-  document.body.classList?.add("modal-open");
-  dialog.showModal();
-  queueMicrotask(() => fields.prompt.focus({ preventScroll: true }));
-}
-
-function syncScheduledEditor() {
-  if (!scheduledEditor || !scheduledDialog) return;
-  if (scheduledEditor.scope !== scheduledScope()) { scheduledDialog.close(); return; }
-  const editor = scheduledEditor, fields = scheduledDialog.scheduleFields;
-  const current = scheduledMessages.find(message => message.id === editor.message.id);
-  const blocked = editBlock(current) || (current.updatedAtMs !== editor.message.updatedAtMs
-    ? "定时消息已变化，请关闭后重新打开编辑" : "");
-  const locked = editor.saving || editor.uncertain || !!blocked;
-  fields.prompt.readOnly = locked; fields.input.disabled = locked;
-  fields.confirm.disabled = locked;
-  fields.close.disabled = fields.cancel.disabled = editor.saving;
-  fields.error.textContent = editor.saving ? "正在保存…" : editor.error || blocked;
-}
-
-async function closeScheduledDialog() {
-  const dialog = scheduledDialog, editor = scheduledEditor;
-  if (!dialog?.open || editor?.saving) return;
-  const fields = dialog.scheduleFields;
-  if (editor && (fields.prompt.value !== (editor.message.prompt || "")
-      || fields.input.value !== editor.initialTime)) {
-    if (!await confirmAction(editor.uncertain ? "关闭编辑？" : "放弃修改？",
-      editor.uncertain ? "保存结果待确认，关闭不会撤销已提交的修改，请重新打开任务核对。"
-        : "尚未保存的消息内容和发送时间将丢失。", editor.uncertain ? "关闭编辑" : "放弃修改")) return;
-    if (scheduledEditor !== editor) return;
-  }
-  dialog.close();
-}
-
-async function saveScheduledEdit() {
-  syncScheduledEditor();
-  const editor = scheduledEditor, dialog = scheduledDialog, fields = dialog?.scheduleFields;
-  if (!editor || fields.confirm.disabled || !dialog.open) return;
-  const sendAtMs = fields.input.value === editor.initialTime
-    ? editor.message.sendAtMs : inputValueMs(fields.input.value), prompt = fields.prompt.value;
-  if (!sendAtMs || sendAtMs <= Date.now() || sendAtMs > maxScheduledAt()) {
-    editor.error = "请选择未来 24 小时内的时间"; syncScheduledEditor(); return;
-  }
-  if ((!prompt.trim() && !editor.message.attachmentCount) || new TextEncoder().encode(prompt).length > 128 * 1024) {
-    editor.error = "消息不能为空或超过 128 KiB"; syncScheduledEditor(); return;
-  }
-  // 用户要求编辑原任务：仅提交内容和时间，不取回/删除后重建，不改动当前输入框草稿。
-  editor.saving = true; syncScheduledEditor();
+  const scope = scheduledScope(), payload = { threadId: message.threadId, messageId: message.id,
+    expectedUpdatedAtMs: message.updatedAtMs };
+  const before = snapshotDraft();
+  const owner = captureReceiptOwner(payload), finish = beginReceiptActivity(payload);
+  updateComposer();
   try {
-    const receipt = await api("/api/action/updateScheduledMessage", {
-      threadId: editor.message.threadId, messageId: editor.message.id,
-      expectedUpdatedAtMs: editor.message.updatedAtMs, prompt, sendAtMs
-    }, randomId());
-    if (scheduledEditor !== editor || editor.scope !== scheduledScope()) return;
-    if (receipt?.state !== "completed" || receipt.result?.ok !== true) {
-      editor.uncertain = receiptResultState(receipt) !== "failed";
-      editor.error = receipt?.result?.message || (editor.uncertain
-        ? "保存结果待确认，请关闭后重新打开核对" : "定时消息保存失败");
-      return;
-    }
-    dialog.close();
-    notice("定时发送已更新");
-    await reloadScheduledMessages(editor.message.threadId);
+    // 用户要求撤回到统一编辑框：先读取并可靠备份完整数据，再原子撤回；不再打开内容编辑弹窗。
+    const original = await api("/api/read/scheduledMessage", payload);
+    if (scope !== scheduledScope() || !connected || threadReadOnly() || editingMessage || editingQueuedMessage) return;
+    if (!validScheduledWithdrawal(payload, original)) throw new Error("定时消息原数据不完整，尚未撤回");
+    rememberDraft();
+    await mutate("withdrawScheduledMessage", payload, { reliable: true, recoveryData: original, recoveryDraft: before });
   } catch (error) {
-    if (scheduledEditor !== editor || editor.scope !== scheduledScope()) return;
-    editor.uncertain = operationErrorState(error) !== "failed";
-    editor.error = editor.uncertain ? "保存结果待确认，请关闭后重新打开核对" : error.message;
+    reportMutationError(error, owner);
   } finally {
-    editor.saving = false;
-    if (scheduledEditor === editor) syncScheduledEditor();
+    finish(); updateComposer();
+    if (scope === scheduledScope()) void reloadScheduledMessages(message.threadId);
   }
+}
+
+function closeScheduledDialog() { scheduledDialog?.close(); }
+
+function validScheduledWithdrawal(payload, result) {
+  return result?.ok === true && result.threadId === payload.threadId && result.messageId === payload.messageId
+    && typeof result.draft?.prompt === "string" && result.draft.threadId === payload.threadId
+    && Number.isSafeInteger(result.sendAtMs) && result.sendAtMs > 0;
+}
+const applyingWithdrawals = new WeakMap();
+export async function applyScheduledMessageWithdrawal(record, result) {
+  if (applyingWithdrawals.has(record)) return applyingWithdrawals.get(record);
+  const operation = restoreScheduledWithdrawal(record, result);
+  applyingWithdrawals.set(record, operation);
+  try { await operation; }
+  catch (error) { applyingWithdrawals.delete(record); throw error; }
+}
+async function restoreScheduledWithdrawal(record, result) {
+  if (!validScheduledWithdrawal(record.payload, result))
+    throw new Error("定时消息撤回回执不完整或身份不匹配，原请求已保留，请核对回执");
+  const scope = record.operationScope || record.recoveryScope, generation = recoveryGeneration;
+  const authorized = () => scope === privateInputScope(session) && record.deviceId === session?.device.id
+    && generation === recoveryGeneration;
+  if (!authorized()) return;
+  const key = record.payload.threadId, source = result.draft;
+  if (scheduledLoadedThread === key) {
+    // 成功回执已确认原任务撤回，立即移除等待项；撤回前的迟到列表不能把它重新显示为待发送。
+    retireScheduledMessageRead();
+    scheduledMessages = scheduledMessages.filter(message => message.id !== result.messageId);
+    renderScheduledMessages();
+  }
+  const input = queuedMessageInputDraft({ text: source.prompt, context: source });
+  const shift = input.text.startsWith(" ") && !input.skills.some(skill => (skill._offset || 0) === 0) ? 0 : 1;
+  const draft = { text: shift ? ` ${input.text}` : input.text,
+    skills: input.skills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + shift })),
+    attachments: [...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
+      ...(source.files || [])],
+    goalMode: null, scheduledAtMs: result.sendAtMs,
+    scheduledMessage: { withdrawalId: record.id, model: source.model || "", reasoningEffort: source.reasoningEffort || "",
+      ...(source.permissionMode ? { permissionMode: source.permissionMode } : {}) } };
+  const visible = () => key === selectedId && !editingMessage && !editingQueuedMessage && !composerAttachmentsLoading();
+  const current = () => visible() ? snapshotDraft() : storedDraft(key);
+  if (current().scheduledMessage?.withdrawalId === record.id) {
+    await persistInputDraft(key);
+    if (!authorized()) return;
+    await recoveryStore.remove(scope, "failed", `scheduled-${record.id}`);
+    if (authorized()) failedInputRecoveries.delete(`scheduled-${record.id}`);
+    return;
+  }
+  const recovery = { id: `scheduled-${record.id}`, action: "send", payload: { threadId: key },
+    deviceId: record.deviceId, recoveryScope: scope, draft, time: Date.now(), recoveryReason: "scheduled-withdrawal" };
+  // 先落盘再接回编辑器。断线只核对原回执；已有输入或期间的新修改分别保留，不能被迟到回执覆盖。
+  await recoveryStore.put(scope, [{ kind: "failed", id: recovery.id, value: recovery }]);
+  if (!authorized()) return;
+  failedInputRecoveries.set(recovery.id, recovery);
+  const before = current();
+  const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === selectionToken
+    && JSON.stringify(current()) === JSON.stringify(record.draft);
+  if (!replaceable()) { updateComposer(); return; }
+  if (!inputDraftEmpty(before)) {
+    const backup = { ...recovery, id: `scheduled-backup-${record.id}`, draft: before, recoveryReason: "scheduled-edit-backup" };
+    await recoveryStore.put(scope, [{ kind: "failed", id: backup.id, value: backup }]);
+    if (!authorized()) return;
+    failedInputRecoveries.set(backup.id, backup);
+  }
+  if (!replaceable()) { updateComposer(); return; }
+  storeDraft(key, draft);
+  if (visible()) {
+    restoreDraft(key);
+    $("#prompt").focus({ preventScroll: true });
+    setPromptSelection($("#prompt"), draft.text.length);
+  }
+  await persistInputDraft(key);
+  if (!authorized()) return;
+  await recoveryStore.remove(scope, "failed", recovery.id);
+  if (!authorized()) return;
+  failedInputRecoveries.delete(recovery.id);
+  updateComposer();
 }
 
 export async function submitScheduledMessage(payload) {
@@ -342,13 +361,13 @@ export function renderScheduledMessages() {
   const root = $("#scheduled-area");
   if (!root) return;
   if (scheduledDialog?.open && dialogScope !== scheduledScope()) scheduledDialog.close();
-  syncScheduledEditor();
   const current = scheduledLoadedThread === selectedId && scheduledLoadedScope === scheduledScope()
     ? scheduledMessages : noScheduledMessages;
-  const readOnly = threadReadOnly(), previous = renderedByRoot.get(root);
+  const readOnly = threadReadOnly(), locked = !!(busy || stopping || pending || editingMessage || editingQueuedMessage
+    || composerAttachmentsLoading()), previous = renderedByRoot.get(root);
   if (previous && previous.current === current && previous.selectedId === selectedId
-      && previous.connected === connected && previous.readOnly === readOnly) return;
-  renderedByRoot.set(root, { current, selectedId, connected, readOnly });
+      && previous.connected === connected && previous.readOnly === readOnly && previous.locked === locked) return;
+  renderedByRoot.set(root, { current, selectedId, connected, readOnly, locked });
   root.hidden = !current.length;
   if (activePopup?.trigger?.dataset.scheduledMessageMenu) closePopup();
   root.replaceChildren();
@@ -376,7 +395,7 @@ export function renderScheduledMessages() {
     const scope = scheduledScope(), blocked = editBlock(message);
     menu.menuOptions = [
       { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
-        action: () => { if (scope === scheduledScope()) openScheduledMessageEditor(message, menu); } },
+        action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(message); } },
       { label: "删除", value: "remove", icon: "trash",
         disabled: message.canCancel === false || message.status === "running",
         action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(message); } }

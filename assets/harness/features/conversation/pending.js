@@ -14,6 +14,7 @@ import {
   recoveryGeneration, setRecoveryScope, smallInputStorageRecord, snapshotDraft, submittedDrafts
 } from "../composer/drafts.js";
 import { selectCreatedThread } from "../composer/new-chat-settings.js";
+import { applyScheduledMessageWithdrawal, reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { confirmPendingSend, pending, sendNotDelivered } from "./pending-state.js";
 import { receiptById, reserveReceipt, retryReceipt } from "./receipt-registry.js";
 import { receiptNotice, receiptSurface } from "./receipt-context.js";
@@ -31,11 +32,11 @@ import {
 } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 
-export async function mutate(action, payload, { reliable = false, receiptId = null } = {}) {
+export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null } = {}) {
   if (payload?.threadId && threadActionReadOnly(action, payload.threadId))
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
   const queueAction = ["steerQueued", "removeQueued"].includes(action);
-  const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask"].includes(action);
+  const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
   const version = selectionVersion;
   const deviceId = session?.device.id, generation = recoveryGeneration;
   const operationScope = privateInputScope(session);
@@ -53,12 +54,13 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
         // AGY 普通消息受理期间只复用发送按钮，不把“等待开始/响应”做成回执提示；传输或送达未知另行处理。
         ...(!goalAction && (["send", "editMessage"].includes(action) && antigravityThreadId(payload.threadId)
           || action === "create" && payload.backend === "antigravity") ? { agySending: true } : {}),
-        ...(["send", "create", "setGoal", "editMessage"].includes(action) ? {
+        ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action) ? {
           // 历史回退事件会重新加载正文；先保存编辑文字，失败或刷新后不能随旧消息节点一起丢失。
           draft: action === "editMessage"
             ? { text: payload.prompt, skills: [], attachments: [], goalMode: null }
-            : submittedDrafts.get(payload) || snapshotDraft(),
-          ...(goalAction ? { goalReadVersion: goalVersion } : {})
+            : action === "withdrawScheduledMessage" && recoveryDraft ? recoveryDraft : submittedDrafts.get(payload) || snapshotDraft(),
+          ...(goalAction ? { goalReadVersion: goalVersion } : {}),
+          ...(action === "withdrawScheduledMessage" ? { scheduledMessageData: recoveryData } : {})
         } : {})
       };
       if (record.draft) {
@@ -75,7 +77,8 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
         } catch (error) {
           if (generation !== recoveryGeneration || deviceId !== session?.device.id || error.name === "RecoveryAuthorizationError") throw error;
           record.recoveryScope = currentScope;
-          if (!smallInputStorageRecord(record)) throw error;
+          // 撤回会移除服务端定时任务，完整原输入必须先可靠保存，不能降级为只保留本页。
+          if (action === "withdrawScheduledMessage" || !smallInputStorageRecord(record)) throw error;
           // 大小受控的记录仍可使用会话存储回执；大图片必须先可靠存入 IndexedDB。
           receiptNotice(record, "浏览器本地草稿存储不可用；本次回执将保存在会话存储，未发送草稿仅保留在本页。", true);
         }
@@ -154,10 +157,16 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   } finally { if (posting) postingReceipts.delete(posting); }
   if (!currentAuthorization()) throw Object.assign(new Error("设备授权已更换，已忽略旧回执。"), { staleAuthorization: true });
   result = { ...result, state: receiptResultState(result) };
-  // 删除回执必须匹配原请求且具有明确状态；缺字段或串回执不能被当成成功并清理会话。
-  if (action === "deleteThread" && (result?.requestId !== id
+  // 删除及定时撤回回执必须匹配原请求；缺字段或串回执不能当成成功清理会话或覆盖草稿。
+  if (["deleteThread", "withdrawScheduledMessage"].includes(action) && (result?.requestId !== id
       || !["pending", "unknown", "failed", "completed"].includes(result?.state))) {
-    throw Object.assign(new Error("删除回执不完整或与原请求不匹配，请核对原回执，勿重复删除。"),
+    if (action === "withdrawScheduledMessage" && ownsPending()) {
+      markReceiptFeedback(own(), "unknown");
+      retryReceipt(own(), 5000, resolvePending);
+    }
+    throw Object.assign(new Error(action === "withdrawScheduledMessage"
+      ? "撤回回执不完整或与原请求不匹配，请核对原回执，勿重复取回。"
+      : "删除回执不完整或与原请求不匹配，请核对原回执，勿重复删除。"),
       { receiptId: id, operationState: "unknown", outcomeUnknown: true });
   }
   if (goalAction) {
@@ -209,6 +218,14 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       { receiptId: id, outcomeUnknown: true });
   }
   let recovered = true;
+  if (action === "withdrawScheduledMessage" && result.state === "completed" && ownsPending()) {
+    try { await applyScheduledMessageWithdrawal(own(), result.result); }
+    catch (error) {
+      markReceiptFeedback(own(), "checking");
+      retryReceipt(own(), 5000, resolvePending);
+      throw Object.assign(error, { receiptId: id, operationState: "unknown", outcomeUnknown: true });
+    }
+  }
   if (ownsPending() && result.state === "failed") {
     const rejected = own();
     markReceiptFeedback(rejected, "failed", result.result);
@@ -317,7 +334,8 @@ async function checkOriginalReceipt(current) {
           const state = await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
           if (stillCurrent() && state?.operationPending) retry(2000);
         } else notice("队列编辑结果尚未确认，请更新远程服务后核对；不会重复保存或恢复消息。", true);
-      } else if (queueAction || current.action === "create" && typeof current.agySending === "boolean") retry(5000);
+      } else if (queueAction || current.action === "withdrawScheduledMessage"
+        || current.action === "create" && typeof current.agySending === "boolean") retry(5000);
       updateComposer(); return;
     }
     if (receipt.state === "failed") {
@@ -345,6 +363,14 @@ async function checkOriginalReceipt(current) {
       savePending(null, current);
       if (receipt.state === "completed") await openForkResult(current, receipt.result);
       else notice(receipt.result?.message || "分支未创建", true);
+      updateComposer(); return;
+    }
+    if (current.action === "withdrawScheduledMessage") {
+      if (receipt.state === "completed") await applyScheduledMessageWithdrawal(current, receipt.result);
+      if (!stillCurrent()) return;
+      savePending(null, current);
+      if (receipt.state === "failed") notice(receipt.result?.message || "定时消息未撤回", true);
+      void reloadScheduledMessages(current.payload.threadId);
       updateComposer(); return;
     }
     savePending(null, current);

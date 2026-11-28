@@ -162,8 +162,59 @@ impl ScheduledMessages {
                 self.publish_changed(controller, &message, "updated");
                 Ok(json!({"ok":true,"message":public_message(&message)}))
             }
+            "withdrawScheduledMessage" => {
+                authorization.check().await?;
+                let message = self.withdraw(payload, authorization).await?;
+                self.publish_changed(controller, &message, "withdrawn");
+                Ok(
+                    json!({"ok":true,"threadId":message.thread_id,"messageId":message.id,
+                    "sendAtMs":message.send_at_ms,"draft":message.payload}),
+                )
+            }
             _ => Err(ApiError::new(404, "不支持的定时消息操作").into()),
         }
+    }
+
+    pub(crate) async fn draft_snapshot(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Value, ApiError> {
+        validate_withdraw(payload)?;
+        let thread_id = thread_id(payload)?;
+        let id = message_id(payload)?;
+        let state = self.state.lock().await;
+        if state.load_failed {
+            return Err(ApiError::new(
+                503,
+                "定时消息存储暂不可用，请重启 Harness 后重试",
+            ));
+        }
+        let message = state
+            .stored
+            .messages
+            .iter()
+            .find(|message| message.id == id && message.thread_id == thread_id)
+            .ok_or_else(|| ApiError::new(404, "定时消息不存在"))?;
+        if let Some(reason) = edit_block(message) {
+            return Err(ApiError::new(409, reason));
+        }
+        if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
+            return Err(ApiError::new(409, "定时消息已变化，请刷新后重新取回"));
+        }
+        let desktop = authorization.device.key_id == super::desktop::DEVICE_KEY_ID;
+        super::input_files::validate_for_device(&message.payload, desktop)?;
+        if !desktop && super::desktop_images::has_refs(&message.payload) {
+            return Err(ApiError::new(
+                403,
+                "含本机原图的定时消息只能在 Elves 本机取回编辑",
+            ));
+        }
+        // 撤回前让页面可靠保存完整原输入；即使撤回后的回执落盘中断，也不会只剩任务摘要。
+        Ok(
+            json!({"ok":true,"threadId":message.thread_id,"messageId":message.id,
+            "sendAtMs":message.send_at_ms,"draft":message.payload}),
+        )
     }
 
     pub(crate) async fn tick(self: &Arc<Self>, controller: &Arc<HarnessController>) {
@@ -381,7 +432,7 @@ impl ScheduledMessages {
         if let Some(reason) = edit_block(message) {
             return Err(ApiError::new(409, reason));
         }
-        // 用户要求修改已创建任务：按打开时的版本原位保存，到期认领与修改共用锁，不能覆盖其他端的更新。
+        // 保留旧版页面的原位更新接口；新版页面走完整撤回。两条路径均核对版本并与到期认领共用锁。
         if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
             return Err(ApiError::new(409, "定时消息已变化，请关闭后重新打开编辑"));
         }
@@ -426,6 +477,51 @@ impl ScheduledMessages {
             Ok(())
         })?;
         Ok(next)
+    }
+
+    async fn withdraw(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<ScheduledMessage, ApiError> {
+        validate_withdraw(payload)?;
+        let thread_id = thread_id(payload)?;
+        let id = message_id(payload)?;
+        let mut state = self.state.lock().await;
+        if state.load_failed {
+            return Err(ApiError::new(
+                503,
+                "定时消息存储暂不可用，请重启 Harness 后重试",
+            ));
+        }
+        let message = state
+            .stored
+            .messages
+            .iter()
+            .find(|message| message.id == id && message.thread_id == thread_id)
+            .ok_or_else(|| ApiError::new(404, "定时消息不存在"))?;
+        if let Some(reason) = edit_block(message) {
+            return Err(ApiError::new(409, reason));
+        }
+        if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
+            return Err(ApiError::new(409, "定时消息已变化，请刷新后重新取回"));
+        }
+        // 用户要求编辑时先撤回为未发送草稿：与到期认领共用锁，不能回填时仍发送旧内容。
+        // 附件保持原输入格式；本机暂存文件/原图不能借远程设备授权取回或重新发送。
+        let desktop = authorization.device.key_id == super::desktop::DEVICE_KEY_ID;
+        super::input_files::validate_for_device(&message.payload, desktop)?;
+        if !desktop && super::desktop_images::has_refs(&message.payload) {
+            return Err(ApiError::new(
+                403,
+                "含本机原图的定时消息只能在 Elves 本机取回编辑",
+            ));
+        }
+        let message = message.clone();
+        save_locked(&self.path, &mut state, |stored| {
+            stored.messages.retain(|entry| entry.id != id);
+            Ok(())
+        })?;
+        Ok(message)
     }
 
     async fn claim_due(&self, now: u64) -> Vec<ScheduledMessage> {
@@ -639,6 +735,20 @@ pub(crate) fn validate_update(payload: &Value) -> Result<(), ApiError> {
         || payload["sendAtMs"].as_u64().is_none()
     {
         return Err(ApiError::new(400, "定时消息编辑参数无效"));
+    }
+    thread_id(payload)?;
+    message_id(payload)?;
+    Ok(())
+}
+
+pub(crate) fn validate_withdraw(payload: &Value) -> Result<(), ApiError> {
+    if payload.as_object().is_none_or(|object| {
+        object
+            .keys()
+            .any(|key| !["threadId", "messageId", "expectedUpdatedAtMs"].contains(&key.as_str()))
+    }) || payload["expectedUpdatedAtMs"].as_u64().is_none()
+    {
+        return Err(ApiError::new(400, "定时消息取回参数无效"));
     }
     thread_id(payload)?;
     message_id(payload)?;
@@ -950,6 +1060,114 @@ mod tests {
         send_fails: std::sync::atomic::AtomicBool,
     }
 
+    #[tokio::test]
+    async fn withdrawal_restores_full_input_and_cannot_race_dispatch_or_overwrite_newer_versions() {
+        let (directory, authorization) = crate::tests::service_dispatch_fixture().await;
+        let thread = "01234567-89ab-4cde-8123-456789abcdef";
+        let mut original = message(1, thread, super::super::now_ms() + 60_000, 1, 1);
+        original.payload = json!({"threadId":thread,"prompt":"$test 原内容",
+            "composerDraft":{"text":" 原内容","skills":[{"name":"test","path":"C:/test/SKILL.md","_offset":0}]},
+            "skills":[{"name":"test","path":"C:/test/SKILL.md"}],
+            "images":[{"dataUrl":"data:image/png;base64,AQ=="}],"files":[],
+            "model":"test-model","reasoningEffort":"high"});
+        let store = store_with(directory.path(), vec![original.clone()]);
+        let request = json!({"threadId":thread,"messageId":original.id,"expectedUpdatedAtMs":1});
+        let snapshot = store
+            .draft_snapshot(&request, &authorization)
+            .await
+            .unwrap();
+        assert_eq!(snapshot["draft"], original.payload);
+        assert_eq!(
+            store.snapshot(thread).await.unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "读取原输入不能提前撤回任务"
+        );
+        let mut stale = request.clone();
+        stale["expectedUpdatedAtMs"] = json!(0);
+        assert_eq!(
+            store
+                .withdraw(&stale, &authorization)
+                .await
+                .unwrap_err()
+                .code,
+            409
+        );
+        stale["expectedUpdatedAtMs"] = json!(1);
+        stale["threadId"] = json!("01234567-89ab-4cde-8123-456789abcdee");
+        assert_eq!(
+            store
+                .withdraw(&stale, &authorization)
+                .await
+                .unwrap_err()
+                .code,
+            404
+        );
+        let taken = store.withdraw(&request, &authorization).await.unwrap();
+        assert_eq!(
+            taken.payload, original.payload,
+            "正文、Skill、附件和发送设置完整保留"
+        );
+        assert_eq!(taken.send_at_ms, original.send_at_ms);
+        assert!(
+            store.claim_due(original.send_at_ms + 1).await.is_empty(),
+            "撤回后不再按旧时间发送"
+        );
+        assert_eq!(
+            ScheduledMessages::new(directory.path())
+                .unwrap()
+                .snapshot(thread)
+                .await
+                .unwrap()["messages"],
+            json!([])
+        );
+        assert_eq!(
+            store
+                .withdraw(&request, &authorization)
+                .await
+                .unwrap_err()
+                .code,
+            404
+        );
+
+        let store = store_with(directory.path(), vec![original.clone()]);
+        assert_eq!(store.claim_due(original.send_at_ms).await.len(), 1);
+        assert_eq!(
+            store
+                .withdraw(&request, &authorization)
+                .await
+                .unwrap_err()
+                .code,
+            409,
+            "认领已经开始的消息不能通过编辑撤回"
+        );
+        store
+            .finish_error(&original.id, "unknown", "结果待确认")
+            .await;
+        assert_eq!(
+            store
+                .withdraw(&request, &authorization)
+                .await
+                .unwrap_err()
+                .code,
+            409
+        );
+        store
+            .finish_error(&original.id, "error", "明确未发出")
+            .await;
+        let snapshot = store.snapshot(thread).await.unwrap();
+        let mut retry = request.clone();
+        retry["expectedUpdatedAtMs"] = snapshot["messages"][0]["updatedAtMs"].clone();
+        assert!(
+            store.withdraw(&retry, &authorization).await.is_ok(),
+            "仅明确失败可取回重新编辑"
+        );
+        retry["prompt"] = json!("不能借取回改写内容");
+        assert!(validate_withdraw(&retry).is_err());
+    }
+
     #[async_trait::async_trait]
     impl crate::TestRemoteBackend for SendBridge {
         async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
@@ -1092,6 +1310,34 @@ mod tests {
         assert!(sends()[0].get("sendAtMs").is_none() && sends()[0].get("scheduledAtMs").is_none());
         let empty = store.snapshot(thread_id).await.unwrap();
         assert_eq!(empty["messages"], json!([]), "发送完成后删除定时消息");
+
+        let created = schedule("create-withdrawal", "撤回后再编辑").await.unwrap();
+        let original = &created["result"]["message"];
+        let request = json!({"threadId":thread_id,"messageId":original["id"],
+            "expectedUpdatedAtMs":original["updatedAtMs"]});
+        let withdrawn = controller
+            .execute(
+                device.clone(),
+                "withdraw-1".into(),
+                "withdrawScheduledMessage".into(),
+                request.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(withdrawn["state"], "completed", "{withdrawn}");
+        assert_eq!(withdrawn["result"]["draft"]["prompt"], "撤回后再编辑");
+        let repeated = controller
+            .execute(
+                device.clone(),
+                "withdraw-1".into(),
+                "withdrawScheduledMessage".into(),
+                request,
+            )
+            .await
+            .unwrap();
+        assert_eq!(withdrawn, repeated, "相同请求只返回原撤回结果");
+        assert!(store.claim_due(crate::now_ms() + 120_000).await.is_empty());
+        assert_eq!(sends().len(), 1, "取回编辑不发送原消息");
 
         bridge.send_fails.store(true, Ordering::SeqCst);
         assert_eq!(

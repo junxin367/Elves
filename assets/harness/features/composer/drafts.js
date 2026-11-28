@@ -9,7 +9,7 @@ import { creating, selectedId, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { creationBackend, creationInstanceId, creationProject } from "./creation-state.js";
-import { draftPermissionChoices } from "./options-state.js";
+import { draftPermissionChoices, selectedEffort, selectedModel } from "./options-state.js";
 import { composerPrompt, sameSkills, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
 import { selectedSkills } from "./skill-catalog.js";
 import { selectedScheduledAt } from "./scheduled-state.js";
@@ -24,6 +24,7 @@ export const skillDrafts = new Map();
 export const attachmentDrafts = new Map();
 export const goalDrafts = new Map();
 export const scheduledAtDrafts = new Map();
+export const scheduledMessageDrafts = new Map();
 export const draftWrites = new Map(), failedInputRecoveries = new Map();
 export let recoveryScope = null, recoveryGeneration = 0, draftStorageError = "";
 export function setRecoveryGeneration(value) { return recoveryGeneration = value; }
@@ -43,6 +44,9 @@ export function snapshotDraft() {
     attachments: composerAttachmentSnapshot(),
     goalMode: selectedGoal,
     scheduledAtMs: selectedScheduledAt,
+    ...(scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
+      ...scheduledMessageDrafts.get(draftKey()), model: selectedModel, reasoningEffort: selectedEffort
+    } } : {}),
     ...(draftPermissionChoices.has(draftKey()) ? { permissionMode: draftPermissionChoices.get(draftKey()) } : {})
   };
 }
@@ -54,6 +58,7 @@ export function storedDraft(key) {
     attachments: attachmentDrafts.get(key) || [],
     goalMode: goalDrafts.get(key) || null,
     scheduledAtMs: scheduledAtDrafts.get(key) || null,
+    ...(scheduledMessageDrafts.has(key) ? { scheduledMessage: scheduledMessageDrafts.get(key) } : {}),
     ...(draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {})
   };
 }
@@ -65,6 +70,8 @@ export function storeDraft(key, draft) {
   if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
     scheduledAtDrafts.set(key, draft.scheduledAtMs);
   else scheduledAtDrafts.delete(key);
+  if (draft.scheduledMessage) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
+  else scheduledMessageDrafts.delete(key);
   if (key.startsWith("$new:") && typeof draft.permissionMode === "string"
       && (permissionModeKnown("codex", draft.permissionMode) || permissionModeKnown("claude", draft.permissionMode)
         || permissionModeKnown("antigravity", draft.permissionMode)))
@@ -73,6 +80,7 @@ export function storeDraft(key, draft) {
 }
 export function deleteDraft(key) {
   drafts.delete(key); skillDrafts.delete(key); attachmentDrafts.delete(key); goalDrafts.delete(key); scheduledAtDrafts.delete(key);
+  scheduledMessageDrafts.delete(key);
   draftPermissionChoices.delete(key);
   void persistInputDraft(key, true).catch(() => {});
 }
@@ -141,6 +149,7 @@ export function rememberDraft() {
       || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
     || (draft.goalMode || null) !== (previous.goalMode || null)
     || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
+    || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
     || (draft.permissionMode || null) !== (previous.permissionMode || null);
   // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
   if (!changed) return;
@@ -219,6 +228,7 @@ export function matchingDraft(draft, payload) {
       && JSON.stringify(draft.skills.map(skill => skill._offset ?? 0))
         === JSON.stringify(submitted.skills.map(skill => skill._offset ?? 0))
       && (draft.goalMode || null) === (submitted.goalMode || null))
+    && (!submitted || draft.scheduledMessage?.withdrawalId === submitted.scheduledMessage?.withdrawalId)
     && !!draft.goalMode === (payload.goalMode === true)
     && (draft.scheduledAtMs || null) === (payload.scheduledAtMs || null)
     // 默认或记住的权限由发送阶段补齐；回执仍比较提交时的原草稿，避免误判未修改或清除后来显式选择。

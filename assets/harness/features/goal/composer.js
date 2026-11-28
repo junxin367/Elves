@@ -33,7 +33,7 @@ export function validGoalComposerDraft(value) {
 }
 export function goalComposerStorageRecord(record) {
   if (record?.recoveryRef) {
-    const { draft, ...metadata } = record;
+    const { draft, scheduledMessageData, ...metadata } = record;
     const { images, files, ...payload } = record.payload || {};
     return { ...metadata, payload };
   }

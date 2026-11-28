@@ -11215,6 +11215,60 @@ test("侧边引导在实时轮次、重进历史与迟到旧状态中只显示�
   }
 });
 
+test("定时消息撤回先可靠保存原输入，未知回执刷新后只查询原请求并回填一次", async () => {
+  const first = queuedReceiptHarness(), writes = [], restored = [];
+  first.context.setRecoveryScope = value => { first.context.recoveryScope = value; };
+  first.context.recoveryStore.put = async (_scope, entries) => { writes.push(...entries); };
+  first.context.applyScheduledMessageWithdrawal = async (record, result) => { restored.push([record.id, result]); };
+  const payload = { threadId: "main", messageId: "scheduled-a", expectedUpdatedAtMs: 10 };
+  const original = { ok: true, threadId: "main", messageId: "scheduled-a", sendAtMs: Date.now() + 60_000,
+    draft: { threadId: "main", prompt: "完整原输入", files: [{ kind: "file", name: "原附件.txt" }] } };
+  const operation = first.context.mutate("withdrawScheduledMessage", payload, { reliable: true, recoveryData: original });
+  await settle();
+  assert.equal(writes[0].kind, "pending");
+  assert.deepEqual(writes[0].value.scheduledMessageData, original);
+  assert.equal(writes[0].value.draft.text, first.draft.text);
+  assert.equal(first.requests.length, 1);
+  const id = first.requests[0].requestId;
+  first.receipt(0, "unknown", { outcomeUnknown: true });
+  await assert.rejects(operation, /未知/);
+  assert.equal(first.requests[1].path, `/api/receipts/${id}`);
+  first.receipt(1, "unknown", { outcomeUnknown: true }); await settle();
+  assert.equal(restored.length, 0);
+  first.context.renderPending();
+  assert.match(first.area.children[0].text, /定时消息撤回/);
+  assert.deepEqual(first.area.children[0].children.map(node => node.label), ["查回执"]);
+  const reopened = queuedReceiptHarness({ disk: first.disk });
+  reopened.context.applyScheduledMessageWithdrawal = first.context.applyScheduledMessageWithdrawal;
+  reopened.context.reloadScheduledMessages = async () => {};
+  assert.equal(reopened.context.pending.invalid, undefined);
+  const check = reopened.context.resolvePending();
+  reopened.receipt(0, "completed", original);
+  await check;
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0][0], id);
+  assert.equal(reopened.context.pending, null);
+  assert.equal(reopened.requests.filter(request => request.path.startsWith("/api/action/")).length, 0);
+  assert.equal(reopened.clearedDrafts.length, 0, "撤回不能走普通发送的清稿分支");
+});
+
+test("定时消息撤回无法可靠备份时不提交，回填失败继续保留原请求", async () => {
+  const h = queuedReceiptHarness();
+  const payload = { threadId: "main", messageId: "scheduled-a", expectedUpdatedAtMs: 10 };
+  h.context.recoveryStore.put = async () => { throw new Error("磁盘不可写"); };
+  await assert.rejects(h.context.mutate("withdrawScheduledMessage", payload,
+    { reliable: true, recoveryData: { draft: { prompt: "原文" } } }), /磁盘不可写/);
+  assert.equal(h.requests.length, 0);
+  const next = queuedReceiptHarness();
+  next.context.applyScheduledMessageWithdrawal = async () => { throw new Error("草稿保存失败"); };
+  const operation = next.context.mutate("withdrawScheduledMessage", payload, { reliable: true });
+  await settle();
+  next.receipt(0, "completed", { ok: true });
+  await assert.rejects(operation, /草稿保存失败/);
+  assert.ok(next.context.pending);
+  assert.ok(next.timers.size);
+});
+
 test("队列引导和删除unknown保留原回执，刷新只读恢复且不清普通草稿", async () => {
   for (const action of ["steerQueued", "removeQueued"]) {
     const first = queuedReceiptHarness(), original = structuredClone(first.draft);
@@ -17223,6 +17277,7 @@ function claudeAliasModelMenuHarness() {
     selectedId: "claude-00000000-0000-4000-8000-000000000001", creating: false,
     thread: { backend: "claude", model: "claude-opus-5-5", reasoningEffort: "max" },
     selectedModel: "", selectedEffort: "", modelQuery: "",
+    draftKey: () => context.selectedId, rememberDraft() {},
     modelDefaults: { model: "opus", reasoningEffort: "high" },
     document: { activeElement: prompt }, newChatModels: new Map(),
     session: { device: { id: "model-device" } }, privateInputScope: () => "model-device",
@@ -20058,7 +20113,11 @@ function scheduledMessageHarness(overrides = {}) {
   const context = vm.createContext({
     selectedId: "thread-a", selectionVersion: 1, connected: true, pageLeaving: false, AbortController, thread: { id: "thread-a" },
     nativeConnectionVersion: 1, privateInputScope: value => value?.device?.id || "fixture",
-    session: { capabilities: { scheduledMessages: true, scheduledMessageEditing: true } }, selectedGoal: null,
+    session: { device: { id: "fixture" }, capabilities: { scheduledMessages: true, scheduledMessageWithdrawal: true } }, selectedGoal: null,
+    busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
+    selectedSkills: [], selectionToken: "selection-a", recoveryGeneration: 1,
+    composerAttachmentsLoading: () => false, updateComposer() {},
+    promptPlainText: node => node?.value || "", writePromptContent: (node, text) => { node.value = text; },
     TextEncoder, queueMicrotask, document: { body: { append() {}, classList: { add() {}, toggle() {} } }, querySelector() {} },
     window: { addEventListener() {} },
     activePopup: null, closePopup() {}, closeComposerMenus() {}, confirmAction: async () => true,
@@ -20078,6 +20137,8 @@ function scheduledMessageHarness(overrides = {}) {
   });
   vm.runInContext([
     remoteSource.moduleText("features/composer/scheduled-state.js"),
+    remoteSource.section("function ensureScheduledPromptSpacing(", "function syncSelectedSkillsFromPrompt("),
+    remoteSource.section("function inputDraftEmpty(", "function persistInputDraft("),
     remoteSource.moduleText("features/composer/scheduled-message.js"),
   ].join("\n"), context);
   const rows = () => root.children;
@@ -20113,8 +20174,8 @@ test("时间弹窗点确定后先画出编辑框标记再记录草稿，首次�
   assert.equal(state("selectedScheduledAt"), Date.parse(input.value));
 });
 
-test("定时发送确认后恢复打开弹窗前的正文位置与 Skill 边界，原生关闭事件不能再把光标移到标签前", () => {
-  for (const [text, start, end] of [["", 0, 0], ["已有消息正文", 0, 0], ["已有消息正文", 3, 3], ["已有消息正文", 1, 5]]) {
+test("定时发送补一个空格并保留正文位置与 Skill 边界，再次改期不重复加空格", () => {
+  for (const [text, start, end] of [["", 0, 0], ["已有消息正文", 0, 0], ["已有消息正文", 3, 3], ["已有消息正文", 1, 5], [" 已有空格", 2, 2]]) {
     const events = [], tokens = new Set(["skill-before-caret"]);
     const saved = { start, end, startTokens: tokens, endTokens: tokens };
     const prompt = { isConnected: true, value: text, focus() { events.push("focus"); } };
@@ -20138,16 +20199,23 @@ test("定时发送确认后恢复打开弹窗前的正文位置与 Skill 边界�
     h.nodes.find(node => node.ariaLabel === "确认定时发送时间").onClick();
     current = { start: 0, end: 0 }; // 模拟原生 dialog 关闭时恢复焦点造成的默认光标。
     dialog.emit("close");
-    assert.equal(current.start, start);
-    assert.equal(current.end, end);
+    const shift = text.startsWith(" ") ? 0 : 1;
+    assert.equal(current.start, start + shift);
+    assert.equal(current.end, end + shift);
+    assert.equal(prompt.value, `${shift ? " " : ""}${text}`);
     assert.equal(current.startTokens, tokens);
     assert.equal(current.endTokens, tokens);
     assert.ok(events.indexOf("render") < events.indexOf("draft"));
     assert.equal(events.at(-1), "selection", "最后恢复正文选区，而不是只调用 focus");
+    h.context.openScheduledMessagePicker();
+    h.nodes.find(node => node.ariaLabel === "确认定时发送时间").onClick();
+    dialog.emit("close");
+    assert.equal(prompt.value, `${shift ? " " : ""}${text}`, "再次改期不再追加空格");
+    assert.equal(current.start, start + shift);
   }
 });
 
-test("定时发送取消或关闭前切换会话不应用旧选区，已创建任务编辑不借用正文选区", () => {
+test("定时发送取消或关闭前切换会话不应用旧选区", () => {
   let restored = 0, captured = 0;
   const prompt = { isConnected: true, focus() {} };
   const h = scheduledMessageHarness({
@@ -20166,10 +20234,6 @@ test("定时发送取消或关闭前切换会话不应用旧选区，已创建�
   h.context.selectedId = "another-thread";
   dialog.emit("close");
   assert.equal(restored, 0, "迟到关闭不能恢复旧会话的光标");
-  const previous = captured;
-  h.context.selectedId = "thread-a";
-  h.context.openScheduledMessageEditor(scheduledRow("editing", "scheduled"));
-  assert.equal(captured, previous, "修改已有任务不读取当前输入框选区");
 });
 
 test("定时消息列表按状态显示标签和原因，发送中的消息不能取消", async () => {
@@ -20297,104 +20361,153 @@ test("取消定时消息被服务端拒绝时提示原因", async () => {
   assert.deepEqual(h.notices, [{ message: "定时消息正在发送，无法取消", error: true }]);
 });
 
-test("编辑定时发送原位保存正文和时间，成功前保留原任务且不改动输入框草稿", async () => {
+function scheduledWithdrawalHarness() {
+  const copy = value => JSON.parse(JSON.stringify(value));
+  const empty = () => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null });
+  let draft = empty();
+  const saved = new Map(), recoveries = new Map(), writes = [];
+  const prompt = { isConnected: true, focus() {}, get value() { return draft.text; }, set value(text) { draft.text = text; } };
   const h = scheduledMessageHarness({
-    rememberDraft() { assert.fail("编辑已创建任务不能覆盖输入框草稿"); },
-    renderSelectedSkills() { assert.fail("编辑已创建任务不修改输入框标记"); },
+    snapshotDraft: () => copy(draft), storedDraft: key => copy(saved.get(key) || empty()),
+    storeDraft: (key, value) => saved.set(key, copy(value)),
+    restoreDraft: key => { draft = copy(saved.get(key)); },
+    persistInputDraft: async () => {}, rememberDraft() {}, setPromptSelection() {}, renderSelectedSkills() {},
+    failedInputRecoveries: recoveries,
+    recoveryStore: {
+      put: async (scope, entries) => { writes.push(...copy(entries)); },
+      remove: async () => {},
+    },
+    reportMutationError: error => h.notices.push({ message: error.message, error: true }),
+    beginReceiptActivity: () => { h.context.busy = true; return () => { h.context.busy = false; }; },
   });
-  const message = scheduledRow("edit", "scheduled", { attachmentCount: 2 });
+  const originalQuery = h.context.$;
+  h.context.$ = (selector, base) => selector === "#prompt" ? prompt : originalQuery(selector, base);
+  h.context.mutate = async (action, payload, options) => {
+    assert.equal(options.reliable, true);
+    assert.equal(options.recoveryData.draft.prompt, "$review 原内容");
+    const record = { id: "withdraw-id", action, payload, deviceId: "fixture", operationScope: "fixture",
+      selectionToken: h.context.selectionToken, draft: copy(options.recoveryDraft || draft) };
+    h.context.pending = record;
+    const receipt = await h.context.api(`/api/action/${action}`, payload, record.id);
+    if (receipt.state === "completed") {
+      await h.context.applyScheduledMessageWithdrawal(record, receipt.result);
+      h.context.pending = null;
+      return receipt.result;
+    }
+    if (receipt.state === "failed") h.context.pending = null;
+    throw new Error(receipt.result?.message || "撤回结果待确认");
+  };
+  const result = { ok: true, threadId: "thread-a", messageId: "edit", sendAtMs: Date.now() + 180_000,
+    draft: { threadId: "thread-a", prompt: "$review 原内容", skills: [{ name: "review", path: "/review/SKILL.md" }],
+      composerDraft: { text: " 原内容", skills: [{ name: "review", path: "/review/SKILL.md", _offset: 0 }] },
+      images: [{ name: "图.png", mime: "image/png", size: 1, dataUrl: "data:image/png;base64,AQ==" }],
+      files: [{ kind: "file", name: "文.txt", dataUrl: "data:text/plain;base64,AQ==" }],
+      model: "original-model", reasoningEffort: "high" } };
+  return { ...h, prompt, saved, recoveries, writes, result, get draft() { return draft; },
+    setDraft(value) { draft = { ...empty(), ...copy(value) }; } };
+}
+
+test("定时消息编辑先撤回再回填完整草稿，保留原草稿且只点击时间标签才打开时间弹窗", async () => {
+  const h = scheduledWithdrawalHarness();
+  h.setDraft({ text: "原普通草稿", attachments: [{ kind: "file", name: "保留.txt" }] });
+  const done = h.context.openScheduledMessageEditor(scheduledRow("edit", "scheduled"));
+  assert.equal(h.actions.length, 0, "原输入未备份前不能撤回");
+  h.reads[0].resolve(h.result); await settle();
+  assert.equal(h.actions[0].url, "/api/action/withdrawScheduledMessage");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.actions[0].payload)),
+    { threadId: "thread-a", messageId: "edit", expectedUpdatedAtMs: 10 });
+  assert.equal(h.prompt.value, "原普通草稿", "成功回执前不回填");
+  h.actions[0].resolve({ state: "completed", result: h.result });
+  await done;
+  assert.equal(h.nodes.some(node => node.tag === "dialog"), false, "编辑内容不使用独立弹窗");
+  assert.equal(h.draft.text, "  原内容");
+  assert.equal(h.draft.skills[0].name, "review");
+  assert.deepEqual(h.draft.attachments.map(entry => entry.kind), ["inline", "file"]);
+  assert.equal(h.draft.scheduledAtMs, h.result.sendAtMs);
+  assert.equal(h.draft.scheduledMessage.model, "original-model");
+  assert.equal(h.recoveries.get("scheduled-backup-withdraw-id").draft.text, "原普通草稿");
+  assert.equal(h.recoveries.has("scheduled-withdraw-id"), false);
+  h.context.promptSelection = () => ({ start: 2, end: 2 });
+  h.context.openScheduledMessagePicker();
+  const dialog = h.nodes.find(node => node.tag === "dialog");
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.children.flatMap(node => node.children || []).some(node => node.tag === "textarea"), false);
+});
+
+test("定时消息撤回失败或结果待确认不回填、不重复撤回；已派发与旧服务禁用编辑", async () => {
+  for (const state of ["failed", "unknown"]) {
+    const h = scheduledWithdrawalHarness();
+    h.setDraft({ text: "保留输入" });
+    const done = h.context.openScheduledMessageEditor(scheduledRow("edit", "scheduled"));
+    h.reads[0].resolve(h.result); await settle();
+    h.actions[0].resolve({ state, result: { message: state === "failed" ? "任务已变化" : "撤回结果待确认" } });
+    await done;
+    assert.equal(h.prompt.value, "保留输入");
+    assert.equal(h.writes.length, 0);
+    if (state === "unknown") {
+      await h.context.openScheduledMessageEditor(scheduledRow("edit", "scheduled"));
+      assert.equal(h.actions.length, 1);
+    }
+  }
+  for (const status of ["running", "unknown"]) {
+    const h = scheduledWithdrawalHarness();
+    await h.context.openScheduledMessageEditor(scheduledRow("edit", status));
+    assert.equal(h.reads.length, 0);
+    assert.match(h.notices[0].message, /发送流程/);
+  }
+  const h = scheduledWithdrawalHarness();
+  h.context.session.capabilities.scheduledMessageWithdrawal = false;
+  await h.context.openScheduledMessageEditor(scheduledRow("edit", "scheduled"));
+  assert.equal(h.reads.length, 0);
+  assert.match(h.notices[0].message, /不支持/);
+});
+
+test("定时消息撤回迟到结果保留新草稿，切换会话或授权不覆盖当前输入", async () => {
+  for (const change of ["while-reading", "new-draft", "new-thread", "new-authorization"]) {
+    const h = scheduledWithdrawalHarness();
+    h.setDraft({ text: "原草稿" });
+    const done = h.context.openScheduledMessageEditor(scheduledRow("edit", "scheduled"));
+    if (change === "while-reading") h.setDraft({ text: "新输入" });
+    h.reads[0].resolve(h.result); await settle();
+    h.setDraft({ text: "新输入" });
+    if (change === "new-thread") { h.context.selectedId = "thread-b"; h.context.selectionToken = "selection-b"; }
+    if (change === "new-authorization") h.context.session.device = { id: "new-authorization" };
+    h.actions[0].resolve({ state: "completed", result: h.result }); await done;
+    assert.equal(h.prompt.value, "新输入");
+    if (["while-reading", "new-draft"].includes(change)) assert.equal(h.recoveries.get("scheduled-withdraw-id").draft.text, "  原内容");
+    if (change === "new-thread") assert.equal(h.saved.get("thread-a").text, "  原内容");
+    if (change === "new-authorization") assert.equal(h.writes.length, 0);
+  }
+});
+
+test("定时消息撤回回执重复恢复不覆盖已回填后的修改，存储失败保留原回执可再次恢复", async () => {
+  const h = scheduledWithdrawalHarness();
+  const record = { id: "recover", payload: { threadId: "thread-a", messageId: "edit" },
+    deviceId: "fixture", operationScope: "fixture", selectionToken: "selection-a", draft: h.draft };
+  const put = h.context.recoveryStore.put;
+  h.context.recoveryStore.put = async () => { throw new Error("存储不可用"); };
+  await assert.rejects(h.context.applyScheduledMessageWithdrawal(record, h.result), /存储不可用/);
+  assert.equal(h.prompt.value, "");
+  h.context.recoveryStore.put = put;
+  await h.context.applyScheduledMessageWithdrawal(record, h.result);
+  h.prompt.value = "回填后修改";
+  await h.context.applyScheduledMessageWithdrawal({ ...record }, h.result);
+  assert.equal(h.prompt.value, "回填后修改");
+  await assert.rejects(h.context.applyScheduledMessageWithdrawal({ ...record }, { ...h.result, messageId: "another" }), /身份不匹配/);
+});
+
+test("定时消息撤回确认立即移除等待项，撤回前的迟到列表不能复活旧任务", async () => {
+  const h = scheduledWithdrawalHarness(), message = scheduledRow("edit", "scheduled");
   const load = h.context.reloadScheduledMessages();
   h.reads[0].resolve({ messages: [message] }); await load;
-  h.find(h.rows()[0], "scheduled-message-menu").menuOptions[0].action();
-  const dialog = h.nodes.find(node => node.className === "scheduled-send-dialog"), fields = dialog.scheduleFields;
-  assert.equal(fields.prompt.value, message.prompt);
-  assert.equal(fields.attachments.textContent, "已附加 2 个附件");
-  fields.prompt.value = "修改后的内容";
-  fields.input.value = h.context.localInputValue(Date.now() + 600_000);
-  const save = fields.confirm.onClick();
-  assert.equal(dialog.open, true);
-  assert.equal(fields.confirm.disabled, true);
-  assert.equal(h.actions[0].url, "/api/action/updateScheduledMessage");
-  assert.deepEqual(JSON.parse(JSON.stringify(h.actions[0].payload)), {
-    threadId: "thread-a", messageId: "edit", expectedUpdatedAtMs: 10,
-    prompt: "修改后的内容", sendAtMs: Date.parse(fields.input.value),
-  });
-  assert.equal(h.find(h.rows()[0], "scheduled-message-text").textContent, message.prompt);
-  h.actions[0].resolve({ state: "completed", result: { ok: true } });
-  await settle();
-  h.reads[1].resolve({ messages: [{ ...message, prompt: "修改后的内容", updatedAtMs: 11 }] });
-  await save;
-  assert.equal(dialog.open, false);
-  assert.equal(h.find(h.rows()[0], "scheduled-message-text").textContent, "修改后的内容");
-});
-
-test("定时编辑校验时间、保留失败输入，并在结果待确认时阻止重复保存", async () => {
-  const confirmations = [];
-  const h = scheduledMessageHarness({ confirmAction: async (...args) => { confirmations.push(args); return true; } });
-  const message = scheduledRow("edit", "scheduled");
-  const load = h.context.reloadScheduledMessages(); h.reads[0].resolve({ messages: [message] }); await load;
-  h.context.openScheduledMessageEditor(message);
-  const fields = h.nodes.find(node => node.className === "scheduled-send-dialog").scheduleFields;
-  fields.input.value = h.context.localInputValue(Date.now() - 60_000);
-  await fields.confirm.onClick();
-  assert.equal(h.actions.length, 0);
-  assert.match(fields.error.textContent, /未来 24 小时/);
-  fields.input.value = h.context.localInputValue(Date.now() + 600_000);
-  fields.prompt.value = "保留草稿";
-  const failed = fields.confirm.onClick();
-  h.actions[0].resolve({ state: "failed", result: { message: "保存被拒绝" } }); await failed;
-  assert.equal(fields.prompt.value, "保留草稿");
-  assert.equal(fields.confirm.disabled, false);
-  assert.equal(fields.error.textContent, "保存被拒绝");
-  const uncertain = fields.confirm.onClick();
-  h.actions[1].resolve({ state: "unknown" }); await uncertain;
-  assert.match(fields.error.textContent, /待确认/);
-  await fields.confirm.onClick();
-  assert.equal(h.actions.length, 2, "未知结果不能自动或手动重复写入");
-  await h.context.closeScheduledDialog();
-  assert.match(confirmations[0][1], /关闭不会撤销已提交的修改/);
-});
-
-test("定时编辑发现任务已派发或被其他端修改时保留内容并阻止覆盖", async () => {
-  const h = scheduledMessageHarness(), message = scheduledRow("edit", "scheduled");
-  let load = h.context.reloadScheduledMessages(); h.reads[0].resolve({ messages: [message] }); await load;
-  h.context.openScheduledMessageEditor(message);
-  const fields = h.nodes.find(node => node.className === "scheduled-send-dialog").scheduleFields;
-  fields.prompt.value = "未保存内容";
-  load = h.context.reloadScheduledMessages();
-  h.reads[1].resolve({ messages: [{ ...message, updatedAtMs: 11 }] }); await load;
-  assert.equal(fields.confirm.disabled, true);
-  assert.match(fields.error.textContent, /已变化/);
-  assert.equal(fields.prompt.value, "未保存内容");
-  load = h.context.reloadScheduledMessages();
-  h.reads[2].resolve({ messages: [{ ...message, status: "running", canEdit: false }] }); await load;
-  await fields.confirm.onClick();
-  assert.equal(h.actions.length, 0);
-  assert.match(fields.error.textContent, /发送流程/);
-});
-
-test("定时编辑关闭确认保留未保存内容，更换授权后丢弃迟到保存结果", async () => {
-  let discard = false;
-  const h = scheduledMessageHarness({ confirmAction: async () => discard });
-  const message = scheduledRow("edit", "scheduled");
-  const load = h.context.reloadScheduledMessages(); h.reads[0].resolve({ messages: [message] }); await load;
-  h.context.openScheduledMessageEditor(message);
-  const dialog = h.nodes.find(node => node.className === "scheduled-send-dialog"), fields = dialog.scheduleFields;
-  fields.prompt.value = "修改";
-  await h.context.closeScheduledDialog();
-  assert.equal(dialog.open, true);
-  discard = true; await h.context.closeScheduledDialog();
-  assert.equal(dialog.open, false);
-  h.context.openScheduledMessageEditor(message);
-  fields.prompt.value = "再次修改";
-  const save = fields.confirm.onClick();
-  h.context.session.device = { id: "new-authorization" };
-  h.context.renderScheduledMessages();
-  assert.equal(dialog.open, false);
-  assert.equal(h.root.hidden, true, "授权变化不能继续展示旧任务");
-  h.actions[0].resolve({ state: "completed", result: { ok: true } }); await save;
-  assert.equal(h.reads.length, 1, "旧保存回执不能借用新授权发起读取");
-  assert.equal(h.notices.length, 0);
+  const stale = h.context.reloadScheduledMessages();
+  const record = { id: "withdraw-list", payload: { threadId: "thread-a", messageId: "edit" },
+    deviceId: "fixture", operationScope: "fixture", selectionToken: "selection-a", draft: h.draft };
+  await h.context.applyScheduledMessageWithdrawal(record, h.result);
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.reads[1].signal.aborted, true);
+  h.reads[1].resolve({ messages: [message] }); await stale;
+  assert.equal(h.rows().length, 0);
 });
 
 test("编辑框的定时标记显示“定时发送 · 时间”，按目标标记的结构渲染", () => {

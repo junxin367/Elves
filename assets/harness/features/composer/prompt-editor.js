@@ -83,7 +83,7 @@ export function syncPromptTrailingBreak(prompt) {
   }
   // 只有目标或定时标记、还没有正文时继续显示占位文字。
   prompt.classList.toggle("goal-only", !!prompt.querySelector(".inline-goal, .inline-scheduled")
-    && !promptPlainText(prompt) && !prompt.querySelector(".inline-skill"));
+    && !promptPlainText(prompt).trim() && !prompt.querySelector(".inline-skill"));
 }
 export function promptBoundaryOffset(prompt, container, boundary) {
   const range = document.createRange();
@@ -259,6 +259,15 @@ export function writePromptContent(prompt, text, skills = selectedSkills, goalMo
   if (cursor < canonicalText.length) appendPromptText(nodes, canonicalText.slice(cursor));
   prompt.replaceChildren(...nodes);
   syncPromptTrailingBreak(prompt);
+}
+export function ensureScheduledPromptSpacing(prompt = $("#prompt")) {
+  if (!prompt || !selectedScheduledAt || selectedGoal) return 0;
+  const text = promptPlainText(prompt);
+  if (text.startsWith(" ") && !selectedSkills.some(skill => (skill._offset || 0) === 0)) return 0;
+  // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文及 Skill 的原位置同步后移。
+  setSelectedSkills(selectedSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 })));
+  writePromptContent(prompt, ` ${text}`);
+  return 1;
 }
 export function syncSelectedSkillsFromPrompt(prompt = $("#prompt")) {
   if (!prompt) return;
