@@ -938,6 +938,51 @@ test("PC 标签开关位于会话菜单右侧，展开移到右侧栏同一窗�
   assert.equal(h.toggle.isConnected, false);
 });
 
+test("后台任务能力失效时清除旧记录与详情，不再展示停止按钮或轮询", async () => {
+  const source = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
+  for (const detail of [false, true]) {
+    const timers = new Map(), listeners = new Map(); let serial = 0, calls = 0;
+    const node = (tag, className = "", textContent = "") => ({
+      tag, className, textContent, children: [], hidden: false,
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      setAttribute() {}, remove() {}
+    });
+    const context = vm.createContext({
+      AbortController, element: node, icon: () => node("svg"),
+      button: (text, label, click, className) => ({ ...node("button", className, text), click }),
+      document: { hidden: false, addEventListener: (name, action) => listeners.set(name, action),
+        removeEventListener: name => listeners.delete(name) },
+      setTimeout: action => { const id = ++serial; timers.set(id, action); return id; },
+      clearTimeout: id => timers.delete(id)
+    });
+    vm.runInContext(source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+    const host = node("main"), identity = { deviceId: "device", threadId: "thread-a", connected: true };
+    const item = detail ? { kind: "task", taskId: "legacy" } : { kind: "records" };
+    const legacy = { id: "legacy", name: "git status", status: detail ? "running" : "completed",
+      canStop: true, token: "old", command: "git status", outputKind: "live", output: "原工具输出" };
+    let reply = { ok: true, threadId: identity.threadId, ...(detail ? { taskId: "legacy", task: legacy } : { records: [legacy] }) };
+    const page = context.mountTaskView(host, { item, getContext: () => identity,
+      read: async () => { ++calls; return reply; }, stop: () => assert.fail("不能派发停止"),
+      pending: new Map(), openTask() {} });
+    page.setVisible(true);
+    await new Promise(resolve => setImmediate(resolve));
+    const [heading, note, body] = host.children[0].children;
+    assert.ok(body.children.length > 0);
+    assert.equal(timers.size, 1);
+    if (detail) assert.equal(heading.children[1].hidden, false);
+    reply = { ...reply, supported: false, reason: "无法区分后台任务与普通命令" };
+    page.open();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(body.children.length, 0, "不能保留升级前误收的任务、输出或运行状态");
+    assert.equal(heading.children[1].hidden, true);
+    assert.match(note.textContent, /普通命令/);
+    assert.equal(timers.size, 0);
+    page.dispose(); assert.equal(listeners.size, 0);
+  }
+});
+
 test("新标签入口原位替换、记录按会话复用，失效标签不能借用当前身份",()=>{
   const h=harness();
   h.api.openFile("README.md");const file=h.visibleTabs()[0],view=h.visibleViews()[0];view.readingPosition=47;

@@ -157,7 +157,7 @@ pub(super) struct Data {
     pub deletions: BTreeMap<String, Deletion>,
     /// 交接给下一个 Harness 的后台终端，键为 `会话ID:条目ID`；见 OpenCommand。
     pub background_commands: BTreeMap<String, OpenCommand>,
-    /// 只存经原生后台列表证实的身份和终态，永不用于推断当前仍在运行。
+    /// 旧版曾把运行终端误收为后台任务。保留存档往返，但缺少转后台证据，不再新增或用于展示。
     pub task_records: BTreeMap<String, Vec<Value>>,
     /// 手动压缩临时切往独立压缩模型后待恢复的原会话模型，按会话持久化防止重启遗留。
     pub compaction_model_restores: BTreeMap<String, CompactionModelRestore>,

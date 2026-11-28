@@ -891,6 +891,40 @@ const markdownRendererSource = await readFile(new URL("../assets/harness/markdow
 const devServerSource = await readFile(new URL("./dev-harness.mjs", import.meta.url), "utf8");
 const markdownSource = await readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8");
 
+test("后台任务明确不支持后清除旧终端并停止轮询，切换连接重新核对", async () => {
+  const source = await readFile(new URL("../assets/harness/background-tasks.js", import.meta.url), "utf8");
+  const timers = new Map(), listeners = new Map();
+  let nextTimer = 0, calls = 0, changes = 0;
+  let scope = { id: "a", connected: true, poll: true, scope: "a:1" };
+  let reply = { ok: true, threadId: "a", supported: false, reason: "无法区分后台任务与普通命令",
+    items: [{ id: "legacy", kind: "shell", status: "running" }] };
+  const context = rawVm.createContext({
+    AbortController,
+    document: { hidden: false, addEventListener: (name, action) => listeners.set(name, action),
+      removeEventListener: name => listeners.delete(name) },
+    setTimeout: action => { const id = ++nextTimer; timers.set(id, action); return id; },
+    clearTimeout: id => timers.delete(id)
+  });
+  rawVm.runInContext(source.replace(/^export /gm, ""), context);
+  const watcher = context.watchTaskList(() => scope, async () => { ++calls; return reply; }, () => ++changes);
+  watcher.value();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1); assert.equal(changes, 1);
+  assert.equal(watcher.value().supported, false);
+  assert.equal(watcher.value().items.length, 0, "服务明确不支持时不能展示附带的旧终端条目");
+  assert.equal(timers.size, 0, "能力缺失不应每几秒重新查询");
+  assert.match(watcher.value().reason, /普通命令/);
+  scope = { ...scope, scope: "a:2" };
+  reply = { ok: true, threadId: "a", items: [{ id: "native", kind: "shell", status: "running" }] };
+  watcher.value();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(watcher.value().items[0].id, "native", "换连接后不能沿用旧能力结果");
+  assert.equal(timers.size, 1, "未声明不支持的既有实例继续按原协议读取");
+  watcher.dispose();
+  assert.equal(timers.size, 0); assert.equal(listeners.size, 0);
+});
+
 test("后台任务只接受当前运行记录，明确空列表优先于旧摘要，不编造时长", () => {
   const items = normalizeBackgroundTasks([
     { id: "a", kind: "local_bash", name: "<原生命令>", status: "running", elapsedMs: 0 },

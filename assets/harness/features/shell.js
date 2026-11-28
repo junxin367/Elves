@@ -485,7 +485,8 @@ export function shell() {
       scope: !creating && thread?.id === selectedId
         ? JSON.stringify([privateInputScope(session), selectedId, nativeConnectionVersion]) : "",
       connected, snapshot: thread?.id === selectedId ? thread : null,
-      reason: taskContext().poll ? probed.reason : "",
+      // 已确认的能力限制由任务记录页说明，不把它显示为会话菜单的临时连接错误。
+      reason: taskContext().poll && probed.supported!==false ? probed.reason : "",
       items: taskContext().poll ? probed.items : thread?.id === selectedId ? thread.backgroundTaskItems : null,
       summary: thread?.id === selectedId ? thread.backgroundTasks : ""
     });},

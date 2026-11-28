@@ -104,6 +104,11 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
       if(!owned()||epoch!==seq||scope()!==identity)return;
       if(r?.ok!==true||r.threadId!==id||isDetail&&(r.taskId!==task||r.task!=null&&r.task.id!==task)
           ||!isDetail&&(!Array.isArray(r.records)||r.records.some(x=>!x?.id||!ended(x.status))))throw Error("后台任务响应身份或内容无效");
+      if(r.supported===false){
+        // 旧 Codex 终端记录缺少转后台证据；刷新或升级后清除页面旧结果和停止入口，不删除原会话历史。
+        clearTimeout(timer);timer=null;latest=null;liveOutput=null;signature=null;readFailed=true;action.hidden=true;body.replaceChildren();
+        noteText(r.reason || "当前实例不支持后台任务");return;
+      }
       if(isDetail){
         const row=r.task;
         if(!row){unavailable(r.reason || "未取得此任务的原生状态");schedule(4500);return;}

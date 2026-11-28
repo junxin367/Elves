@@ -8610,7 +8610,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     #[tokio::test]
-    async fn background_task_api_is_scoped_and_terminates_only_one_confirmed_process() {
+    async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_records() {
         let (directory,auth)=harness_fixture().await;
         let ctrl=&auth.controller;
         let created=ctrl.call_authorized("create",json!({"projectId":"project-a","prompt":"ready"}),&auth).await.unwrap();
@@ -8620,34 +8620,43 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         std::fs::write(directory.path().join("fixture-terminals.json"),serde_json::to_vec(&json!({
             (t):[{"itemId":"A","processId":"111","command":"first"},{"itemId":"B","processId":"222","command":"second"}],
             (other):[{"itemId":"A","processId":"333","command":"separate"}]})).unwrap()).unwrap();
-        let base=json!({"threadId":t});
-        let rd=ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":t,"taskId":"A"}),&auth).await.unwrap();
-        assert_eq!(rd["task"]["status"],"running");
-        let payload=json!({"threadId":t,"taskId":"A","token":rd["task"]["token"]});
-        let mut stale=payload.clone();stale["threadId"]=json!(other);
-        assert!(ctrl.call_authorized("stopBackgroundTask",stale,&auth).await.is_err());
+        let legacy=json!({"id":"A","status":"completed","elapsedMs":522,"exitCode":0,
+            "command":"git status --short --branch","nativeProcessId":"111"});
+        ctrl.harness.seed_test_background_records(t,vec![legacy.clone(),
+            json!({"id":"B","status":"unknown","nativeProcessId":"222"})]).await.unwrap();
+        ctrl.harness.seed_test_background_records(other,vec![json!({
+            "id":"A","status":"completed","command":"separate"})]).await.unwrap();
+        for id in [t,other] {
+            let active=ctrl.call_authorized("backgroundTasks",json!({"threadId":id}),&auth).await.unwrap();
+            assert_eq!(active["threadId"],id);
+            assert_eq!(active["supported"],false);
+            assert_eq!(active["items"],json!([]));
+            let records=ctrl.call_authorized("backgroundTaskRecords",json!({"threadId":id}),&auth).await.unwrap();
+            assert_eq!(records["supported"],false);
+            assert_eq!(records["records"],json!([]),"旧终端记录不能冒充后台任务历史");
+            for task in ["A","B"] {
+                let rd=ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":id,"taskId":task}),&auth).await.unwrap();
+                assert_eq!(rd["threadId"],id);assert_eq!(rd["taskId"],task);
+                assert_eq!(rd["supported"],false);assert!(rd["task"].is_null());
+                assert!(rd["reason"].as_str().unwrap().contains("普通命令"));
+            }
+        }
+        let payload=json!({"threadId":t,"taskId":"A","token":"legacy-token"});
         assert!(validate_background_task("stopBackgroundTask",&json!({"threadId":t,"taskId":"A","token":"a","processId":"333"})).is_err());
         ctrl.access_policy.write().unwrap().read_only=true;
         assert!(ctrl.call_authorized("stopBackgroundTask",payload.clone(),&auth).await.is_err());
         ctrl.access_policy.write().unwrap().read_only=false;
-        let r=ctrl.call_authorized("stopBackgroundTask",payload.clone(),&auth).await.unwrap();
-        assert_eq!(r["status"],"requested");
-        assert!(ctrl.call_authorized("stopBackgroundTask",payload,&auth).await.is_err());
-        let active=ctrl.call_authorized("backgroundTasks",base.clone(),&auth).await.unwrap();
-        assert_eq!(active["items"].as_array().unwrap().len(),1);assert_eq!(active["items"][0]["id"],"B");
-        let final_row=tokio::time::timeout(Duration::from_secs(5),async{
-            loop{
-                let r=ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":t,"taskId":"A"}),&auth).await.unwrap();
-                if r["task"]["status"]=="stopped"{break r["task"].clone();}
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        }).await.unwrap();
-        assert_eq!(final_row["nativeStatus"],"failed");assert_eq!(final_row["exitCode"],-1);assert_eq!(final_row["output"],"A\r\n");
-        let records=ctrl.call_authorized("backgroundTaskRecords",base,&auth).await.unwrap();
-        assert_eq!(records["records"][0]["id"],"A");assert!(records["records"][0].get("output").is_none());
+        let stopped=ctrl.call_authorized("stopBackgroundTask",payload,&auth).await.unwrap_err();
+        assert_eq!(stopped.downcast_ref::<ApiError>().unwrap().code,409);
+        assert!(stopped.to_string().contains("普通命令"));
+        let saved:Value=serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
+        assert_eq!(saved["taskRecords"][t][0],legacy,"隔离旧记录不能删除或重写存档");
+        assert_eq!(saved["taskRecords"][t].as_array().unwrap().len(),2);
+        assert_eq!(saved["taskRecords"][other][0]["command"],"separate");
         let requests=harness_engine_requests(directory.path());
-        assert_eq!(requests.iter().filter(|q|q["method"]=="thread/backgroundTerminals/terminate").count(),1);
-        assert!(!requests.iter().any(|q|q["method"]=="thread/backgroundTerminals/clean"||q["method"]=="turn/interrupt"));
+        assert!(!requests.iter().any(|q|q["method"].as_str().is_some_and(|m|
+            m.starts_with("thread/backgroundTerminals/")||m=="thread/items/list"||m=="turn/interrupt")),
+            "后台任务入口不得查询并误收终端，也不能补查旧记录或停止普通命令");
         ctrl.harness.enabled.store(false, Ordering::Release);ctrl.harness.release().await;
     }
 

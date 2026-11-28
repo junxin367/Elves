@@ -97,7 +97,6 @@ pub(super) struct CodexHarness {
     loaded: Mutex<HashMap<String, String>>,
     /// 正在运行的命令（含后台终端），键为 `会话ID:条目ID`；见 store::OpenCommand。
     open_commands: Mutex<std::collections::BTreeMap<String, store::OpenCommand>>,
-    task_registry: Mutex<background::Registry>,
     /// 当前连接代次与对应的私有服务代次；只跟踪当前连接上的命令事件。
     connection_identity: Mutex<(String, Option<String>)>,
     pin_capability: Mutex<Option<(String, bool)>>,
@@ -210,7 +209,6 @@ impl CodexHarness {
             queue_recovery_after: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),
             open_commands: Mutex::new(inherited_commands),
-            task_registry: Mutex::new(background::Registry::default()),
             connection_identity: Mutex::new((String::new(), None)),
             pin_capability: Mutex::new(None),
             project_preferences: Mutex::new(None),
@@ -713,7 +711,7 @@ impl CodexHarness {
     }
 
     /// 跟踪命令执行条目：item/started 记录、item/completed 移除。exec_command 让出后命令仍在运行时，
-    /// 保活覆盖所有未结束命令；菜单另以原生后台列表确认。只接受当前连接的事件。
+    /// 保活覆盖所有未结束命令，不能把这些命令推定为产品后台任务。只接受当前连接的事件。
     async fn observe_open_commands(self: &Arc<Self>, frame: &Value) {
         let method = frame["method"].as_str().unwrap_or("");
         let generation = frame["_generation"].as_str().unwrap_or("");
@@ -742,7 +740,6 @@ impl CodexHarness {
             return;
         };
         let item = &params["item"];
-        self.observe_task_event(generation, thread_id, method, params).await;
         match method {
             "item/started" | "item/completed" if item["type"] == "commandExecution" => {
                 let Some(item_id) = item["id"].as_str() else {

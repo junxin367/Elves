@@ -97,11 +97,11 @@ export function updateSessionMenuAria(trigger) {
 
 // Codex 只查前台当前会话。切换、断线、隐藏页面或更换授权后，旧查询不得点亮新会话。
 export function watchTaskList(context, read, changed) {
-  let owner="",items=null,reason="",timer=null,abort=null,closed=false;
+  let owner="",items=null,reason="",supported=null,timer=null,abort=null,closed=false;
   function update(){
     const c=context(),next=!document.hidden&&c.connected&&c.poll?c.scope:"";
     if(next===owner||closed)return;
-    clearTimeout(timer);abort?.abort();abort=null;items=null;reason="";owner=next;
+    clearTimeout(timer);abort?.abort();abort=null;items=null;reason="";supported=null;owner=next;
     if(owner)void load(c,owner);
   }
   async function load(c,key){
@@ -110,13 +110,15 @@ export function watchTaskList(context, read, changed) {
       const r=await read(c.id,ctrl.signal);
       if(closed||ctrl.signal.aborted||context().scope!==key||owner!==key)return;
       if(r?.threadId!==c.id||r.ok!==true)throw Error("后台任务列表身份无效");
-      items=Array.isArray(r.items)?r.items:null;reason=r.reason||"";
+      // 当前 Codex 终端列表不能证明转后台；服务明确不支持时清除旧提示并停止轮询，换连接后再核对。
+      supported=r.supported!==false;
+      items=supported&&Array.isArray(r.items)?r.items:supported?null:[];reason=r.reason||"";
       changed();
     }catch(e){if(!closed&&!ctrl.signal.aborted&&owner===key){items=null;reason=e.message;changed();}}
     finally{if(!closed&&!ctrl.signal.aborted&&owner===key){abort=null;
-      timer=setTimeout(()=>{update();if(owner===key)void load(context(),key);},items?.length?2500:items===null?15000:7000);}}
+      if(supported!==false)timer=setTimeout(()=>{update();if(owner===key)void load(context(),key);},items?.length?2500:items===null?15000:7000);}}
   }
   function visibility(){update();changed();}
   document.addEventListener("visibilitychange",visibility);
-  return {value(){update();return {items,reason};},dispose(){closed=true;clearTimeout(timer);abort?.abort();document.removeEventListener("visibilitychange",visibility);}};
+  return {value(){update();return {items,reason,supported};},dispose(){closed=true;clearTimeout(timer);abort?.abort();document.removeEventListener("visibilitychange",visibility);}};
 }
