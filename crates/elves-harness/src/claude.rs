@@ -4322,7 +4322,11 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
                 .or_else(|| turn["id"].as_str())
                 .unwrap_or("");
             for item in turn["items"].as_array().into_iter().flatten() {
-                let kind = item["type"].as_str().unwrap_or("");
+                let kind = match item["type"].as_str().unwrap_or("") {
+                    // 用户要求升级后旧历史保持已读：续跑行只是同一原生通知的新展示，身份不能随投影类型变化。
+                    "backgroundTaskContinuation" => "claudeTaskNotification",
+                    kind => kind,
+                };
                 // 补回历史配置变更提示不算新回复；CLI 重复同步同一配置也不能制造未读消息。
                 if kind == "modelChanged" && item["source"] == "claude"
                     || item["remoteCompactionLifecycle"] == true
@@ -4347,6 +4351,12 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
         result
     }
     let previous = items(previous);
+    let previous_task_summaries: std::collections::HashSet<_> = previous.values()
+        .filter(|item| matches!(item["type"].as_str(),
+            Some("claudeTaskNotification" | "backgroundTaskContinuation")))
+        .filter_map(|item| Some((item["taskId"].as_str().filter(|id| !id.is_empty())?,
+            item["summary"].as_str()?)))
+        .collect();
     items(current).into_iter().any(|(key, item)| {
         previous.get(&key).is_none_or(|old| {
             item.as_object().is_some_and(|fields| {
@@ -4356,7 +4366,17 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
                     !matches!(
                         field.as_str(),
                         "id" | "clientId" | "status" | "sentAtMs" | "backgroundStatus"
-                    ) && if key.1 == "userMessage" && field == "content" {
+                            | "statusOnly" | "ambient" | "_sdkTaskResult"
+                            | "startedAtMs" | "backgroundEndedAtMs"
+                    ) && if key.1 == "claudeTaskNotification" && field == "type" {
+                        false
+                    } else if field == "backgroundSummary"
+                        && item["backgroundTaskId"].as_str().zip(value.as_str())
+                            .is_some_and(|entry| previous_task_summaries.contains(&entry))
+                    {
+                        // 摘要从已读的原生通知补到原命令上，不是新输出；不同摘要及真正新增通知仍提示未读。
+                        false
+                    } else if key.1 == "userMessage" && field == "content" {
                         user_content_changed(old, item)
                     } else {
                         old.get(field) != Some(value)
@@ -7570,6 +7590,31 @@ mod tests {
             restored.conversation(&c.id).await.unwrap().unread,
             "新的后台任务完成通知仍须提示未读"
         );
+        restored.command("markRead", &json!({"threadId":c.id}), &auth).await.unwrap();
+        restored.change(|saved| {
+            let c = saved.conversations.get_mut(&c.id).unwrap();
+            for item in c.turns.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten()) {
+                for field in ["statusOnly", "ambient", "backgroundSummary"] {
+                    item.as_object_mut().unwrap().remove(field);
+                }
+            }
+            Ok(())
+        }).await.unwrap();
+        let upgraded = Claude::new(directory.path()).unwrap();
+        upgraded.apply_shared_snapshot(&c.id, "upgraded", &frame, json!({}), true).await.unwrap();
+        let read = upgraded.conversation(&c.id).await.unwrap();
+        assert!(!read.unread, "升级补齐已读任务通知的展示字段与原命令摘要不能回弹未读");
+        let mut continuation = read.turns.to_vec();
+        for item in continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+            .filter(|item| item["type"] == "claudeTaskNotification") {
+            item["type"] = json!("backgroundTaskContinuation");
+        }
+        assert!(!shared_history_has_new_content(&read.turns, &continuation),
+            "同一已读通知改为续跑行不能变成新消息");
+        continuation.iter_mut().flat_map(|turn| turn["items"].as_array_mut().into_iter().flatten())
+            .find(|item| item["type"] == "backgroundTaskContinuation").unwrap()["summary"] = json!("新的后台结果");
+        assert!(shared_history_has_new_content(&read.turns, &continuation),
+            "真实新增摘要仍须提示未读");
     }
 
     #[tokio::test]
