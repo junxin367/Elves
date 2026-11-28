@@ -4121,12 +4121,14 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
       this.textContent = text; this.children = []; this.dataset = {}; this.attributes = new Map();
       const classes = new Set();
       this.classList = { add: (...values) => values.forEach(value => classes.add(value)),
+        contains: value => classes.has(value),
         toggle: (value, enabled) => enabled ? classes.add(value) : classes.delete(value) };
     }
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(...nodes) { this.children = [...nodes]; }
     contains() { return false; }
     setAttribute(name, value) { this.attributes.set(name, value); }
+    removeAttribute(name) { this.attributes.delete(name); }
     addEventListener() {}
     querySelector() { return this.header; }
     get childElementCount() { return this.children.length; }
@@ -4145,6 +4147,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   };
   const context = vm.createContext({ nativeConnectionVersion: 1,
     menu, groups, mutationButtons, element, itemButton, section, times: [], document: { activeElement: null },
+    icon: name => Object.assign(new MenuNode(), { iconName: name }),
     backgroundGroup: null, backgroundTimes: [], syncBackgroundTasks() {}, renderBackgroundTasks() {},
     layer: { classList: { toggle() {} } }, pinned: () => false, desktop: () => false,
     context: { subagentsEnabled: true, sideThreadsEnabled: false, connected: true, threadId: "parent" },
@@ -4176,6 +4179,26 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   context.render();
   assert.ok(buttons.some(button => button.textContent === "服务侧边会话" && !button.disabled));
   assert.ok([...mutationButtons.keys()].every(button => !button.disabled));
+  const scheduled = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+  const rows = [
+    { id: "occupied", externalWriter: true, running: true, requests: [{ method: "item/tool/requestUserInput" }] },
+    { id: "waiting", requests: [{ method: "item/commandExecution/requestApproval" }], running: true },
+    { id: "active", running: true, hasUnreadTurn: true },
+    { id: "error", lastTurnOutcome: { kind: "rateLimit" }, hasUnreadTurn: true },
+    { id: "unread", hasUnreadTurn: true, scheduledMessageSummary: scheduled },
+    { id: "scheduled", scheduledMessageSummary: scheduled },
+    { id: "idle" },
+  ];
+  context.cached.data.sideThreads = rows.map(item => ({ ...item, title: item.id }));
+  buttons.length = 0; context.render();
+  for (const item of rows) {
+    const button = buttons.find(button => button.textContent === item.id), mark = button.children[0];
+    if (item.id === "idle") assert.equal(mark, undefined);
+    else assert.equal(mark.classList.contains(item.id), true, `侧边菜单的 ${item.id} 状态`);
+  }
+  assert.equal(buttons.find(button => button.textContent === "waiting").children[0].iconName, "chatQuestion");
+  assert.equal(buttons.find(button => button.textContent === "occupied").children[0].iconName, "lock");
+  assert.equal(buttons.find(button => button.textContent === "scheduled").children[0].iconName, "clock");
 });
 
 test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手势仍不会误关", () => {
@@ -10101,6 +10124,7 @@ function recentSidebarHarness({ disk = storage(), showPinned = false } = {}) {
     sidebarPreferenceSource,
     sourceSection("function sidebarThreadActive(", "function clientUnreadThreadCount("),
     sourceSection("function sidebarTimestamp(", "function markSidebarThreadReadLocally("),
+    sourceSection("function scheduledTimeLabel("),
     sourceSection("function sidebarAttentionState("),
     sourceSection("function captureSidebarPopup(", "function renderSidebar("),
     sourceSection("function renderSidebar("),
@@ -10127,6 +10151,20 @@ test("当前主会话的问答与审批使用独立问号气泡，处理完成�
   assert.equal(row().querySelector(".thread-state").classList.contains("unread"), false);
   assert.equal(row().querySelector(".thread-state").dataset.icon, "chatQuestion");
   assert.equal(row().querySelector(".thread-state").title, "等待你的回复");
+  assert.equal(row().querySelector(".thread-state").getAttribute("aria-hidden"), null);
+  assert.match(row().querySelector(".thread-link").title, /等待你的回复$/);
+  for (const [requests, label] of [
+    [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批"],
+    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批"],
+    [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批"],
+  ]) {
+    h.context.thread.requests = requests;
+    h.context.renderSidebar();
+    const state = row().querySelector(".thread-state");
+    assert.equal(state.dataset.icon, "chatQuestion");
+    assert.equal(state.title, label);
+    assert.equal(state.getAttribute("aria-label"), label);
+  }
   h.context.thread.requests = [];
   h.context.renderSidebar();
   assert.equal(row().querySelector(".thread-state"), null);
@@ -10147,6 +10185,33 @@ function loadSidebarStateSources(h) {
   ].join("\n"), h.context);
 }
 
+test("主列表占用锁优先于审批和未读，详情确认释放后所有重复行恢复且旧目录失效", () => {
+  const h = recentSidebarHarness();
+  loadSidebarStateSources(h);
+  h.context.sidebarVersion = 10;
+  h.context.selectedId = h.unread.id;
+  h.context.thread = { id: h.unread.id, requests: [{ method: "item/tool/requestUserInput" }] };
+  assert.equal(h.context.applySidebarThreadOwnership({ id: h.unread.id, externalWriter: true }), true);
+  h.context.renderSidebar();
+  const rows = () => h.root.querySelectorAll(".thread-row").filter(node => node.dataset.threadId === h.unread.id);
+  for (const row of rows()) {
+    assert.equal(row.querySelector(".thread-state").dataset.icon, "lock");
+    assert.match(row.querySelector(".thread-link").title, /当前仅可查看/);
+  }
+  assert.equal(h.context.sidebarVersion, 11);
+  assert.equal(h.context.applySidebarThreadOwnership({ id: h.unread.id, externalWriter: null }), false);
+  assert.equal(h.unread.externalWriter, true, "未知不能充当确认释放");
+  assert.equal(h.context.applySidebarThreadOwnership({ id: h.unread.id, externalWriter: false }), true);
+  h.context.renderSidebar();
+  assert.equal(h.context.sidebarVersion, 12);
+  for (const row of rows()) assert.equal(row.querySelector(".thread-state").dataset.icon, "chatQuestion");
+  h.context.thread.requests = [];
+  h.context.renderSidebar();
+  for (const row of rows()) assert.equal(row.querySelector(".thread-state").classList.contains("unread"), true);
+  assert.equal(h.unread.hasUnreadTurn, true);
+  assert.deepEqual(h.selected, []);
+});
+
 test("从其他会话点进未读会话：已读回执成功后选中会话的蓝点立即消失，不被会话详情里旧的 priority 留住", () => {
   const h = recentSidebarHarness();
   loadSidebarStateSources(h);
@@ -10164,7 +10229,6 @@ test("从其他会话点进未读会话：已读回执成功后选中会话的�
   assert.deepEqual(selectedRowStates(h, target.id).filter(state => state !== "none"), [],
     "已读回执成功后，选中会话不能再显示蓝点；以前要切换到别的会话才会消失");
   // 切换到其他会话后同样没有蓝点（旧行为：此时才消失）。
-    sourceSection("function scheduledTimeLabel("),
   h.context.selectedId = h.regular.id; h.context.thread = { id: h.regular.id, requests: [] };
   h.context.renderSidebar();
   assert.deepEqual(selectedRowStates(h, target.id).filter(state => state !== "none"), []);
@@ -10189,20 +10253,6 @@ test("当前会话执行时留在原会话：完成后不残留旧的执行圈�
   // 已读确认成功后：蓝点消失，即使此时会话详情里还是读取时的旧快照。
   h.context.markSidebarThreadReadLocally(id);
   h.context.renderSidebar();
-  assert.equal(row().querySelector(".thread-state").getAttribute("aria-hidden"), null);
-  assert.match(row().querySelector(".thread-link").title, /等待你的回复$/);
-  for (const [requests, label] of [
-    [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批"],
-    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批"],
-    [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批"],
-  ]) {
-    h.context.thread.requests = requests;
-    h.context.renderSidebar();
-    const state = row().querySelector(".thread-state");
-    assert.equal(state.dataset.icon, "chatQuestion");
-    assert.equal(state.title, label);
-    assert.equal(state.getAttribute("aria-label"), label);
-  }
   assert.deepEqual(selectedRowStates(h, id).filter(state => state !== "none"), [], "已读确认后没有蓝点也没有执行圈");
 });
 
@@ -10245,6 +10295,62 @@ test("完成会话的侧栏状态互斥，不同时显示执行圈和未读蓝�
   assert.equal(state.classList.contains("active"), true, "执行态优先于旧未读快照");
   assert.equal(state.classList.contains("unread"), false, "同一节点不得叠加 active 和 unread");
   assert.equal(state.title, "正在运行");
+});
+
+test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {
+  const h = recentSidebarHarness(), item = h.regular;
+  item.scheduledMessageSummary = { count: 2, nextSendAtMs: Date.now() + 60_000 };
+  const state = () => {
+    h.context.renderSidebar();
+    return h.root.querySelectorAll(".thread-row")
+      .find(row => row.dataset.threadId === item.id).querySelector(".thread-state");
+  };
+  assert.equal(state().dataset.icon, "clock");
+  assert.equal(state().classList.contains("scheduled"), true);
+  assert.equal(state().classList.contains("unread"), false);
+  assert.match(state().title, /^待定时发送 2 条，最近：/);
+  assert.equal(h.ids(h.section("优先事项")).includes(item.id), false, "定时不会自动提升到优先事项");
+  item.hasUnreadTurn = true;
+  assert.equal(state().classList.contains("unread"), true, "未读覆盖定时");
+  item.lastTurnOutcome = { status: "failed" };
+  assert.equal(state().classList.contains("error"), true);
+  item.priority = { attentionState: "active", active: true };
+  assert.equal(state().classList.contains("active"), true);
+  item.requests = [{ method: "item/tool/requestUserInput" }];
+  assert.equal(state().dataset.icon, "chatQuestion");
+  item.requests = []; item.priority = { attentionState: "idle", active: false };
+  item.lastTurnOutcome = null; item.hasUnreadTurn = false;
+  item.scheduledMessageSummary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+  assert.match(state().title, /^待定时发送 · /);
+  h.context.sidebar.recentPriorityIds.push(item.id);
+  h.context.sidebar.recentPriorityClearableIds = [item.id];
+  state();
+  assert.ok(h.node("clear-recent-priority"), "时钟不阻止清除服务已确认空闲且已读的会话");
+  for (const summary of [null, { count: 0, nextSendAtMs: null }, { count: 1, nextSendAtMs: null }]) {
+    item.scheduledMessageSummary = summary;
+    assert.equal(state(), null, "取消、取回、到期或缺少可靠摘要时不残留时钟");
+  }
+  item.scheduledAtMs = Date.now() + 60_000;
+  assert.equal(state(), null, "未提交的草稿时间不能作为定时状态");
+});
+
+test("任意会话的定时变化均刷新列表，只有当前会话补读定时消息正文", () => {
+  let refreshes = 0;
+  const reloads = [], context = nodeVm.createContext({
+    selectedId: "current", handleRemoteChannelEvent: () => false,
+    sessionMenu: null,
+    scheduleSidebarRefresh: () => refreshes++,
+    reloadScheduledMessages: id => reloads.push(id)
+  });
+  nodeVm.runInContext(sourceSection("function receive(event) {\n  if (handleRemoteChannelEvent(event))"), context);
+  for (const reason of ["created", "updated", "withdrawn", "canceled", "sending", "triggered", "failed"]) {
+    context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "other", reason } });
+  }
+  assert.equal(refreshes, 7);
+  assert.deepEqual(reloads, []);
+  context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "current", reason: "created" } });
+  assert.equal(refreshes, 8);
+  assert.deepEqual(reloads, ["current"]);
 });
 
 test("完成事件先清除旧运行态，迟到的同轮 started 不得复活会话", () => {
@@ -10308,61 +10414,6 @@ test("最近会话更名优先事项，双滑杆固定为最后一个操作，�
 
 test("另一端冷启动保留已读优先事项，同步清除后不因本地已读恢复或旧目录重新加入", async () => {
   const desktop = recentSidebarHarness(), mobile = recentSidebarHarness();
-test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {
-  const h = recentSidebarHarness(), item = h.regular;
-  item.scheduledMessageSummary = { count: 2, nextSendAtMs: Date.now() + 60_000 };
-  const state = () => {
-    h.context.renderSidebar();
-    return h.root.querySelectorAll(".thread-row")
-      .find(row => row.dataset.threadId === item.id).querySelector(".thread-state");
-  };
-  assert.equal(state().dataset.icon, "clock");
-  assert.equal(state().classList.contains("scheduled"), true);
-  assert.equal(state().classList.contains("unread"), false);
-  assert.match(state().title, /^待定时发送 2 条，最近：/);
-  assert.equal(h.ids(h.section("优先事项")).includes(item.id), false, "定时不会自动提升到优先事项");
-  item.hasUnreadTurn = true;
-  assert.equal(state().classList.contains("unread"), true, "未读覆盖定时");
-  item.lastTurnOutcome = { status: "failed" };
-  assert.equal(state().classList.contains("error"), true);
-  item.priority = { attentionState: "active", active: true };
-  assert.equal(state().classList.contains("active"), true);
-  item.requests = [{ method: "item/tool/requestUserInput" }];
-  assert.equal(state().dataset.icon, "chatQuestion");
-  item.requests = []; item.priority = { attentionState: "idle", active: false };
-  item.lastTurnOutcome = null; item.hasUnreadTurn = false;
-  item.scheduledMessageSummary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
-  assert.match(state().title, /^待定时发送 · /);
-  h.context.sidebar.recentPriorityIds.push(item.id);
-  h.context.sidebar.recentPriorityClearableIds = [item.id];
-  state();
-  assert.ok(h.node("clear-recent-priority"), "时钟不阻止清除服务已确认空闲且已读的会话");
-  for (const summary of [null, { count: 0, nextSendAtMs: null }, { count: 1, nextSendAtMs: null }]) {
-    item.scheduledMessageSummary = summary;
-    assert.equal(state(), null, "取消、取回、到期或缺少可靠摘要时不残留时钟");
-  }
-  item.scheduledAtMs = Date.now() + 60_000;
-  assert.equal(state(), null, "未提交的草稿时间不能作为定时状态");
-});
-
-test("任意会话的定时变化均刷新列表，只有当前会话补读定时消息正文", () => {
-  let refreshes = 0;
-  const reloads = [], context = nodeVm.createContext({
-    selectedId: "current", handleRemoteChannelEvent: () => false,
-    scheduleSidebarRefresh: () => refreshes++,
-    reloadScheduledMessages: id => reloads.push(id)
-  });
-  nodeVm.runInContext(sourceSection("function receive(event) {\n  if (handleRemoteChannelEvent(event))"), context);
-  for (const reason of ["created", "updated", "withdrawn", "canceled", "sending", "triggered", "failed"]) {
-    context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "other", reason } });
-  }
-  assert.equal(refreshes, 7);
-  assert.deepEqual(reloads, []);
-  context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "current", reason: "created" } });
-  assert.equal(refreshes, 8);
-  assert.deepEqual(reloads, ["current"]);
-});
-
   desktop.running.priority = { attentionState: "idle", active: false };
   desktop.running.hasUnreadTurn = false;
   const server = structuredClone(desktop.context.sidebar);
@@ -15138,13 +15189,15 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
   assert.equal(context.thread.requests.length, 2);
   assert.equal(context.notifiedQuestions[0].id, question.id);
   assert.equal(context.sidebarAttentionState(row), "waiting");
-  assert.equal(sent.at(-1).unread, true);
+  assert.equal(sent.at(-1).unread, false);
+  assert.equal(sent.at(-1).displayStatus.state, "waiting");
   assert.equal(sent.at(-1).running, false);
   assert.equal(context.sidebarAttentionState(context.sidebar.pinnedThreads[0]), "waiting");
   assert.equal(context.sidebarAttentionState(context.sidebar.projects[0].threads[0]), "waiting");
   context.thread.hasUnreadTurn = false;
   context.syncWorkspaceSidePanelState(true);
-  assert.equal(sent.at(-1).unread, true, "正文已读不能消除审批、问答提醒");
+  assert.equal(sent.at(-1).unread, false, "等待请求不借用正文未读");
+  assert.equal(sent.at(-1).displayStatus.state, "waiting", "正文已读不能消除审批、问答提醒");
   context.applyBlockingRequestsSnapshot(row.id, [question], snapshot(2));
   const late = { id: row.id, requests: [approval, question], ...snapshot(1) };
   context.mergeBlockingRequestsRead(row.id, late, 0);
@@ -16761,6 +16814,13 @@ test("侧边 turn/completed 与主会话共用可见跟随未读规则", () => {
   } });
   assert.equal(outcomes[1][2].unread, true, "侧边滚离底部后保留未读");
   assert.equal(context.thread.hasUnreadTurn, true);
+  context.applySidebarThreadReadState = () => false;
+  const beforeRead = renders.length;
+  context.receive({ method: "thread/readState/changed", params: {
+    threadId: "side", readState: { firstUnread: null, revision: "read-1" }
+  } });
+  assert.equal(context.thread.hasUnreadTurn, false);
+  assert.equal(renders.length, beforeRead + 1, "其他端已读事件也立即同步侧边标签，不等待目录补读");
 });
 
 test("侧边标签未读状态尊重正文已读和审批优先级", () => {
@@ -16772,7 +16832,9 @@ test("侧边标签未读状态尊重正文已读和审批优先级", () => {
   assert.equal(context.sidePanelUnread("unread"), false, "明确的正文已读不显示蓝点");
   context.thread.hasUnreadTurn = true;
   assert.equal(context.sidePanelUnread("unread"), true, "正文未读保留蓝点");
-  assert.equal(context.sidePanelUnread("waiting"), true, "待处理请求优先于正文已读");
+  assert.equal(context.sidePanelUnread("waiting"), true, "等待期间仍保留真实正文未读记录");
+  context.thread.hasUnreadTurn = false;
+  assert.equal(context.sidePanelUnread("waiting"), false, "审批使用问号气泡，不制造正文未读蓝点");
 });
 
 test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复之后", () => {
@@ -18072,7 +18134,8 @@ test("旧服务缓存去除合成项目后仍保留无项目会话及已有项�
   vm.runInContext(sourceSection("function sidebarSnapshot(", "function clearReadViews("), context);
   const snapshot = context.sidebarSnapshot({
     nativeBridge: "harness",
-    recent: [{ id: "loose", projectId: "workspace-old" }, { id: "assigned", projectId: "saved-z" }],
+    recent: [{ id: "loose", projectId: "workspace-old", externalWriter: true,
+      displayStatus: { state: "occupied", label: "旧占用状态" } }, { id: "assigned", projectId: "saved-z" }],
     pinnedThreads: [{ id: "pinned-loose", projectId: "workspace-old" }],
     projects: [
       { id: "saved-z", name: "已保存项目", threads: [{ id: "assigned", projectId: "saved-z" }] },
@@ -18082,6 +18145,8 @@ test("旧服务缓存去除合成项目后仍保留无项目会话及已有项�
   });
   assert.deepEqual(Array.from(snapshot.projects, project => project.id), ["saved-z", "saved-a"]);
   assert.equal(snapshot.recent[0].projectId, null);
+  assert.equal(snapshot.recent[0].externalWriter, undefined);
+  assert.equal(snapshot.recent[0].displayStatus, undefined);
   assert.equal(snapshot.recent[1].projectId, "saved-z");
   assert.equal(snapshot.pinnedThreads[0].projectId, null);
   assert.equal(snapshot.projects[0].name, "已保存项目");

@@ -4,7 +4,7 @@ import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
-import { closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
+import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
 import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -344,6 +344,13 @@ export async function reloadScheduledMessages(threadId = selectedId, { onlyIfNee
           scheduledLoadedThread = threadId;
           scheduledLoadedScope = scope;
           renderScheduledMessages();
+          if (thread?.id === threadId && Number.isSafeInteger(result.revision)
+              && result.revision >= (thread.scheduledMessageRevision ?? -1)) {
+            // 定时摘要更新后立即同步侧边标签；旧读取不能复活已撤回或已派发的时钟。
+            thread.scheduledMessageSummary = result.summary;
+            thread.scheduledMessageRevision = result.revision;
+            renderSidebar();
+          }
         } catch (error) {
           if (!current()) return;
           // 在途期间已收到真实变更时，旧快照及其错误都不展示，改以补读结果为准。

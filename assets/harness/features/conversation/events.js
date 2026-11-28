@@ -185,6 +185,7 @@ export function receive(event) {
   if (event.method === "remote/scheduledMessagesChanged") {
     // 用户要求列表时钟随定时新增、撤回、取消和到期更新，未打开的会话也要补读服务端摘要。
     scheduleSidebarRefresh();
+    scheduleRelatedMenuRefresh(event);
     if (rawParams.threadId === selectedId) void reloadScheduledMessages(selectedId);
     return;
   }
@@ -336,6 +337,8 @@ export function receive(event) {
       && applySidebarThreadOutcome(eventThreadId, failedTurn, { unread: true })) || sidebarChanged;
     if (eventThreadId === selectedId && thread) {
       thread.lastTurnOutcome = normalizeTurnOutcome(failedTurn);
+      thread.status = "failed";
+      thread.priority = { ...(thread.priority || {}), active: false, attentionState: "error" };
       if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
       if (typeof rememberThreadDisplay === "function")
         rememberThreadDisplay({ id: eventThreadId, lastTurnOutcome: thread.lastTurnOutcome });
@@ -360,6 +363,7 @@ export function receive(event) {
     if (eventThreadId === selectedId && thread) {
       thread.readState = params.readState;
       thread.hasUnreadTurn = params.readState?.firstUnread != null;
+      if (thread.viewKind === "side") sidebarChanged = true;
     }
   }
   if (event.method === "turn/completed" && typeof eventThreadId === "string") {
@@ -375,6 +379,10 @@ export function receive(event) {
     if (eventThreadId === selectedId && thread) {
       if (thread.viewKind === "side") thread.hasUnreadTurn = unread;
       thread.lastTurnOutcome = normalizeTurnOutcome(params.turn);
+      // 侧边没有可依赖的主侧栏行，完成事件须同时结束详情里的旧执行快照，再同步七种状态。
+      thread.status = params.turn?.status || "completed";
+      thread.priority = { ...(thread.priority || {}), active: false,
+        attentionState: thread.lastTurnOutcome.status === "failed" ? "error" : thread.hasUnreadTurn ? "unread" : "idle" };
       if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
       if (typeof rememberThreadDisplay === "function")
         rememberThreadDisplay({ id: eventThreadId, lastTurnOutcome: thread.lastTurnOutcome });
@@ -385,6 +393,13 @@ export function receive(event) {
   }
   if (event.method === "turn/started" && typeof eventThreadId === "string") {
     sidebarChanged = applySidebarThreadStarted(eventThreadId, params.turn) || sidebarChanged;
+    if (eventThreadId === selectedId && thread && !(thread.lastTurnOutcome?.turnId === params.turn?.id
+        && ["completed", "failed", "interrupted"].includes(thread.lastTurnOutcome?.status))) {
+      thread.status = params.turn?.status || { type: "active" };
+      thread.lastTurnOutcome = null;
+      thread.priority = { ...(thread.priority || {}), active: true, attentionState: "active" };
+      sidebarChanged = true;
+    }
   }
   if (sidebarChanged) renderSidebar();
   if (event.method === "thread/settings/updated" && typeof params.fastMode === "boolean") {
@@ -483,9 +498,15 @@ export function receive(event) {
     if (event.method === "thread/status/changed") {
       setNotifiedStatus(params.status); setStatusVersion(statusVersion + 1);
       if (thread) thread.status = notifiedStatus;
-      updateComposer(); scheduleMessages();
       const status = params.status?.status || params.status;
       const statusType = typeof status === "string" ? status : status?.type;
+      if (thread && ["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) {
+        // 原生状态事件比详情快照新；去掉旧 attentionState，让共用判断结合当前请求、结果及未读重新投影。
+        const { attentionState, ...priority } = thread.priority || {};
+        thread.priority = { ...priority, active: ["active", "inProgress", "running"].includes(statusType) };
+      }
+      updateComposer(); scheduleMessages();
+      syncWorkspaceSidePanelState();
       if (!["active", "inProgress", "running", "pending"].includes(statusType))
         scheduleReload();
     }
@@ -623,6 +644,8 @@ export function scheduleRelatedMenuRefresh(event, { suppressReadRefresh = false 
   const params = event.params || {}, id = params.threadId ?? params.conversationId ?? params.thread?.id;
   if (!["thread/started", "thread/deleted", "turn/started", "turn/completed",
     "thread/status/changed", "thread/name/updated", "remote/sidebarChanged", "remote/relatedThreadsChanged",
+    "remote/scheduledMessagesChanged", "remote/requestsChanged", "serverRequest/resolved",
+    "thread/readState/updated", "thread/readState/changed",
     "remote/resync", "remote/reconnected",
     "item/started", "item/completed"].includes(event.method)
     || event.method.startsWith("item/") && !isSubagentItem(params.item || {})) return;

@@ -503,8 +503,8 @@ export function appearanceThemeColors(theme, palette) {
     "user-message-bg": appearanceAlphaColor(foreground, .05), "user-message-text": foreground,
     "notice-bg": noticeBg, "notice-text": noticeText, "notice-border": noticeBorder, "notice-accent": accent,
     "notice-error-bg": noticeErrorBg, "notice-error-text": noticeErrorText, "notice-error-border": noticeErrorBorder,
-    // 等待回复／审批使用独立琥珀色；按实际侧栏底色校正到非文本图标的 3:1，不跟随用户强调色变成未读蓝点。
-    warning: appearanceAccessibleColor(dark ? "#f4bb4f" : "#a56200", side, 3),
+    // 等待回复／审批共用独立琥珀色；按主侧栏、侧边标签和菜单表面校正到非文本图标的 3:1。
+    warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
     danger, "on-danger": dark ? "#171717" : "#ffffff",
     green: dark ? "#77c7a0" : "#168350",
   };

@@ -283,6 +283,7 @@ impl Conversation {
         let queue = self.remote_queue.snapshot(&self.id, queue_epoch);
         let mut view = json!({
             "id": self.id,
+            "nativeId": self.native_id,
             "backend": self.backend,
             "instanceId": instance_id,
             "instanceLabel": instance_label,
@@ -830,17 +831,49 @@ impl Antigravity {
             .filter(|(_, map)| !map.is_empty())
             .map(|(id, _)| id.clone())
             .collect();
+        let live: HashSet<_> = self.runtimes.lock().await.iter()
+            .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
         let saved = self.saved.lock().await;
+        let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
         let mut rows: Vec<Value> = saved
             .conversations
             .values()
             .filter(|c| {
                 !c.deleted && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
             })
-            .map(|c| c.view(waiting.contains(&c.id), &self.epoch))
+            .map(|c| {
+                if !live.contains(&c.id) && local_store::valid_native_id(&c.native_id) {
+                    instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
+                        .1.push(c.native_id.clone());
+                }
+                c.view(waiting.contains(&c.id), &self.epoch)
+            })
             .collect();
+        drop(saved);
+        // 用户要求已确认的外部占用在列表显示锁；Elves 自己的 ACP 不算占用，同一实例批量读取避免逐行启动 WSL。
+        let mut ownership = HashMap::new();
+        for (instance, (config, ids)) in instances {
+            if config.is_local() {
+                if let Some(root) = self.resolve_gemini_root(&config).await {
+                    let states = tokio::task::spawn_blocking(move ||
+                        local_store::local_session_occupancy(&root, &ids)).await.unwrap_or_default();
+                    ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                }
+            } else {
+                for chunk in ids.chunks(128) {
+                    if let Some(states) = local_store::wsl_session_occupancy(&config.distribution, &config.user, chunk).await {
+                        ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                    }
+                }
+            }
+        }
         rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
         for mut row in rows {
+            row["externalWriter"] = if live.contains(row["id"].as_str().unwrap_or("")) { json!(false) }
+                else { json!(ownership.get(&(
+                    row["instanceId"].as_str().unwrap_or("").to_owned(),
+                    row["nativeId"].as_str().unwrap_or("").to_owned(),
+                ))) };
             if row["projectId"].is_null()
                 && let Some(cwd) = row["cwd"].as_str()
             {

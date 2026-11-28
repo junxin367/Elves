@@ -909,6 +909,11 @@ impl CodexHarness {
             }
         };
         let (persistent_views, persistent_errors) = self.persistent_views(parent).await;
+        let owned = self.loaded.lock().await.clone();
+        let ownership = self.runtime.external_thread_writers(
+            persistent_views.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect(),
+            &owned,
+        ).await.unwrap_or_default();
         related["sideThreadsComplete"] = json!(persistent_errors.is_empty());
         related["sideThreadsError"] = if persistent_errors.is_empty() { Value::Null }
             else { json!(persistent_errors.join("；")) };
@@ -918,8 +923,15 @@ impl CodexHarness {
             rows.push(json!({"id":detail["id"],"title":detail["title"],"createdAtMs":detail["createdAt"],
                 "ephemeral":false,"parentThreadId":parent,
                 "running":detail["priority"]["active"] == true && detail["priority"]["attentionState"] != "waiting",
-                "hasUnreadTurn":detail["priority"]["attentionState"] == "waiting"
-                    || detail["hasUnreadTurn"] == true && detail["priority"]["active"] != true}));
+                "hasUnreadTurn":detail["hasUnreadTurn"]}));
+            // 侧边列表保留正文真实未读与完整状态，不能把审批合并为蓝点，也不能在执行时丢掉未读记录。
+            let row = rows.last_mut().unwrap();
+            row["externalWriter"] = json!(ownership.get(detail["id"].as_str().unwrap_or("")));
+            for key in ["status", "priority", "lastTurnOutcome"] {
+                row[key] = detail[key].clone();
+            }
+            row["requests"] = json!(detail["requests"].as_array().into_iter().flatten()
+                .map(|request| json!({"method":request["method"]})).collect::<Vec<_>>());
         }
         for (id, side) in &projection.sides.threads {
             if side.parent != parent || side.closed {
@@ -928,7 +940,16 @@ impl CodexHarness {
             let detail = projection.thread(id, side.view()?);
             rows.push(json!({"id":id,"title":detail["title"],"createdAtMs":side.metadata["createdAt"],
                 "ephemeral":true,"running":detail["priority"]["active"] == true && detail["priority"]["attentionState"] != "waiting",
-                "hasUnreadTurn":side.unread && detail["priority"]["active"] != true && detail["priority"]["attentionState"] != "waiting"}));
+                "hasUnreadTurn":side.unread}));
+            let row = rows.last_mut().unwrap();
+            // 临时侧边只存在于当前 Harness 内存，不会被其他客户端持有原生持久写入锁。
+            row["externalWriter"] = json!(false);
+            row["parentThreadId"] = json!(parent);
+            for key in ["status", "priority", "lastTurnOutcome"] {
+                row[key] = detail[key].clone();
+            }
+            row["requests"] = json!(detail["requests"].as_array().into_iter().flatten()
+                .map(|request| json!({"method":request["method"]})).collect::<Vec<_>>());
         }
         rows.sort_by_key(|row| row["createdAtMs"].as_u64().unwrap_or(0));
         related["sideThreads"] = json!(rows);

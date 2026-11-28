@@ -1739,7 +1739,7 @@ impl Claude {
         Ok(())
     }
 
-    pub async fn merge_sidebar(&self, sidebar: &mut Value) {
+    pub async fn merge_sidebar(self: &Arc<Self>, sidebar: &mut Value) {
         let ids: Vec<_> = self
             .config()
             .ok()
@@ -1749,20 +1749,41 @@ impl Claude {
         self.merge_sidebar_instances(sidebar, Some(&ids)).await;
     }
 
-    pub async fn merge_sidebar_instances(&self, sidebar: &mut Value, enabled: Option<&[String]>) {
+    pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
         let waiting: std::collections::HashSet<_> = self.requests.lock().await.iter()
             .filter(|(_, requests)| !requests.is_empty()).map(|(id, _)| id.clone()).collect();
         let saved = self.saved.lock().await;
+        let mut instances = BTreeMap::<String, (WslConfig, Vec<String>)>::new();
         let mut rows: Vec<_> = saved
             .conversations
             .values()
             .filter(|c| {
                 !c.deleted && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
             })
-            .map(Conversation::view)
+            .map(|c| {
+                if c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
+                    instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
+                        .1.push(c.native_id.clone());
+                }
+                c.view()
+            })
             .collect();
+        drop(saved);
+        // 用户要求列表无需先打开正文即可显示占用；每实例批量只读核对，不持有会话存储锁等待 WSL。
+        let mut ownership = HashMap::new();
+        for (instance, (config, ids)) in instances {
+            for chunk in ids.chunks(4096) {
+                if let Ok(states) = self.external_writers_for_sidebar(&config, chunk).await {
+                    ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                }
+            }
+        }
         rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
         for mut row in rows {
+            row["externalWriter"] = json!(ownership.get(&(
+                row["instanceId"].as_str().unwrap_or("").to_owned(),
+                row["nativeId"].as_str().unwrap_or("").to_owned(),
+            )));
             if row["id"].as_str().is_some_and(|id| waiting.contains(id)) {
                 // 侧栏只需要知道还有待处理请求，不发送审批参数；不能把这类会话当作已读空闲项清出。
                 row["priority"]["attentionState"] = json!("waiting");
@@ -2130,6 +2151,23 @@ impl Claude {
     /// 只读核对 CLI 的进程登记，不恢复会话、不抢占、不停止对方；本程序自己的宿主和 CLI 不算在内。
     async fn external_holders(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Vec<Value>> {
         self.holders(c, true).await
+    }
+
+    async fn external_writers_for_sidebar(
+        self: &Arc<Self>, config: &WslConfig, ids: &[String],
+    ) -> anyhow::Result<HashMap<String, bool>> {
+        #[cfg(test)]
+        if self.test_skip_holders.load(Ordering::Relaxed) {
+            return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
+        }
+        let scripts = self.sdk_scripts(config).await?;
+        let reader = self.native_reader(config).await?;
+        let response = reader.control(json!({
+            "subtype":"holders", "native_ids":ids, "own":[scripts.host, scripts.reader]
+        }), None).await?;
+        let states = response["externalWriters"].as_object().context("Claude 会话占用摘要格式无效")?;
+        Ok(ids.iter().filter_map(|id| states.get(id).and_then(Value::as_bool)
+            .map(|held| (id.clone(), held))).collect())
     }
 
     /// 登记为这个原生会话的全部 CLI 进程；`exclude_own` 为真时去掉 Elves 自己的宿主、CLI 和它们的子进程。
@@ -6415,7 +6453,12 @@ mod tests {
                             .into_iter()
                             .filter(|holder| !(own && holder["mine"] == true))
                             .collect();
-                        Ok(json!({"holders":holders}))
+                        if let Some(ids) = request["native_ids"].as_array() {
+                            Ok(json!({"externalWriters":ids.iter().filter_map(Value::as_str)
+                                .map(|id| (id.to_owned(), json!(!holders.is_empty()))).collect::<serde_json::Map<_, _>>()}))
+                        } else {
+                            Ok(json!({"holders":holders}))
+                        }
                     }
                     Some("release_holders") => {
                         // 假读取器的“关闭其他占用”：结束所有不属于本程序的持有者；标记 stubborn 的不肯退出，留在 remaining 里。
@@ -7004,6 +7047,30 @@ mod tests {
         assert_eq!(sidebar["projects"][0]["threads"][1]["id"], c.id);
         assert_eq!(sidebar["pinnedThreads"][0]["id"], c.id);
         assert_eq!(sidebar["projects"][0]["name"], "原项目");
+    }
+
+    #[tokio::test]
+    async fn claude_sidebar_projects_external_ownership_and_release_without_opening_history() {
+        let (_directory, service, mut c) = fixture();
+        c.resumed = true;
+        c.pinned = true;
+        service.saved.lock().await.conversations.insert(c.id.clone(), c.clone());
+        let calls = discovery_fixture(&service, json!([]), json!({})).await;
+        for (holders, expected) in [
+            (vec![json!({"pid":7,"mine":true})], false),
+            (vec![json!({"pid":7,"mine":true}), json!({"pid":4242,"mine":false})], true),
+            (vec![], false),
+        ] {
+            *service.test_holders.lock().unwrap() = holders;
+            let mut sidebar = json!({"recent":[],"pinnedThreads":[],
+                "projects":[{"id":c.project_id,"threads":[]}]});
+            service.merge_sidebar(&mut sidebar).await;
+            for row in [&sidebar["recent"][0], &sidebar["pinnedThreads"][0], &sidebar["projects"][0]["threads"][0]] {
+                assert_eq!(row["externalWriter"], expected);
+                assert_eq!(row["id"], c.id);
+            }
+        }
+        assert!(calls.lock().await.is_empty(), "列表占用检查不读历史、不启动或控制 CLI");
     }
 
     #[test]

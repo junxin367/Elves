@@ -385,20 +385,47 @@ impl Runtime {
         id: &str,
         owned_generation: Option<&str>,
     ) -> anyhow::Result<bool> {
+        let owned = owned_generation.map(|generation| (id.to_owned(), generation.to_owned()))
+            .into_iter().collect();
+        self.external_thread_writers(vec![id.to_owned()], &owned).await?
+            .remove(id).context("无法确认 Codex 会话写入锁")
+    }
+
+    pub(super) async fn external_thread_writers(
+        &self,
+        ids: Vec<String>,
+        owned: &HashMap<String, String>,
+    ) -> anyhow::Result<HashMap<String, bool>> {
+        if ids.is_empty() { return Ok(HashMap::new()); }
         let connection = self.connection().await?;
-        // 用户要求其他 Codex 持有时隐藏输入框；本服务同代次的原生 writer 不能误判为外部占用。
-        if owned_generation == Some(connection.generation.as_str()) {
-            return Ok(false);
+        let mut result = HashMap::new();
+        // 用户要求列表也显示外部占用；同一批只枚举一次私有服务归属，不能逐行发 RPC。
+        let mut unchecked = Vec::new();
+        for id in ids {
+            if owned.get(&id) == Some(&connection.generation) {
+                result.insert(id, false);
+            } else {
+                unchecked.push(id);
+            }
         }
         let Some(home) = connection.codex_home.clone() else {
-            return Ok(false);
+            result.extend(unchecked.into_iter().map(|id| (id, false)));
+            return Ok(result);
         };
-        let lock_id = id.to_owned();
-        let locked = tokio::task::spawn_blocking(move || thread_writer_locked(&home, &lock_id))
+        let locks = tokio::task::spawn_blocking(move || unchecked.into_iter()
+            .map(|id| { let locked = thread_writer_locked(&home, &id); (id, locked) }).collect::<Vec<_>>())
             .await
-            .context("检查 Codex 会话占用失败")??;
-        if !locked || connection.transport != ServiceTransport::PrivateServer {
-            return Ok(locked);
+            .context("检查 Codex 会话占用失败")?;
+        let mut locked = HashSet::new();
+        for (id, state) in locks {
+            // 无法读取锁的会话保持未知；不能用错误推定它被占用或已释放。
+            if let Ok(state) = state {
+                if state { locked.insert(id.clone()); }
+                result.insert(id, state);
+            }
+        }
+        if locked.is_empty() || connection.transport != ServiceTransport::PrivateServer {
+            return Ok(result);
         }
         // 用户要求重启、升级或重连后，Elves 私有服务保留的会话不能误报为外部占用。
         // loaded 只证明本连接已应用写入配置；缺少记录时须只读核对当前私有服务的真实归属，
@@ -422,7 +449,6 @@ impl Runtime {
             let rows = page["data"]
                 .as_array()
                 .context("Elves 私有服务的已加载会话列表格式无效")?;
-            let mut owned = false;
             for row in rows {
                 let loaded_id = row
                     .as_str()
@@ -430,15 +456,15 @@ impl Runtime {
                     .or_else(|| row["threadId"].as_str())
                     .filter(|id| !id.is_empty())
                     .context("Elves 私有服务返回了无效的已加载会话 ID")?;
-                owned |= loaded_id == id;
+                if locked.remove(loaded_id) {
+                    result.insert(loaded_id.to_owned(), false);
+                }
             }
-            if owned {
-                return Ok(false);
-            }
+            if locked.is_empty() { return Ok(result); }
             // 只有完整查完仍未找到目标，才能把原生锁判为外部持有；失败或分页异常保留真实错误。
             let cursor = match page.get("nextCursor") {
-                None | Some(Value::Null) => return Ok(true),
-                Some(Value::String(cursor)) if cursor.is_empty() => return Ok(true),
+                None | Some(Value::Null) => return Ok(result),
+                Some(Value::String(cursor)) if cursor.is_empty() => return Ok(result),
                 Some(Value::String(cursor)) => cursor,
                 _ => bail!("Elves 私有服务的已加载会话分页游标无效"),
             };
@@ -883,6 +909,29 @@ input.on('line', line => {
                 "归属查询不完整时不能假定锁属于外部或本服务：{pages}"
             );
         }
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sidebar_writers_batch_ownership_and_recheck_released_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mine = uuid::Uuid::new_v4().to_string();
+        let external = uuid::Uuid::new_v4().to_string();
+        let free = uuid::Uuid::new_v4().to_string();
+        let _mine = hold_writer(directory.path(), &mine);
+        let held = hold_writer(directory.path(), &external);
+        let runtime = runtime_with_home(ServiceTransport::PrivateServer, Some(directory.path().to_owned())).await;
+        runtime.request("test/loadedPages", json!({"":{"data":[mine],"nextCursor":null}}), None).await.unwrap();
+        let ids = vec![mine.clone(), external.clone(), free.clone()];
+        let states = runtime.external_thread_writers(ids.clone(), &HashMap::new()).await.unwrap();
+        assert_eq!(states[&mine], false);
+        assert_eq!(states[&external], true);
+        assert_eq!(states[&free], false);
+        let reads = runtime.request("test/reads", json!({}), None).await.unwrap();
+        assert_eq!(reads.as_array().unwrap().len(), 1, "同一批只读取一次归属列表");
+        held.unlock().unwrap();
+        let states = runtime.external_thread_writers(ids, &HashMap::new()).await.unwrap();
+        assert_eq!(states[&external], false, "释放后重新检查，不缓存占用状态");
         runtime.shutdown().await;
     }
 

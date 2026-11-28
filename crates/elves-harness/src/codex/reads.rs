@@ -177,16 +177,23 @@ impl CodexHarness {
             rows.retain(|row| !thread_pins.contains(row["id"].as_str().unwrap_or("")));
             rows.extend(pins);
         }
+        let owned = self.loaded.lock().await.clone();
+        let ownership = self.runtime.external_thread_writers(
+            rows.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect(),
+            &owned,
+        ).await.unwrap_or_default();
         let mut recent = Vec::new();
         let (persistent, persistent_errors) = self.persistent_sidebar_rows().await;
         let projection = self.projection.lock().await;
         let mut side_ids = Vec::new();
+        let mut side_parents = serde_json::Map::new();
         let mut unread_sides = Vec::new();
         let mut side_attention = std::collections::HashMap::<String, Value>::new();
         for summary in persistent {
             let id = summary["id"].as_str().unwrap_or("");
             let parent = summary["parentThreadId"].as_str().unwrap_or("");
             side_ids.push(id.to_owned());
+            side_parents.insert(id.to_owned(), json!(parent));
             let active = summary["priority"]["active"] == true;
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = summary["hasUnreadTurn"] == true && !active && !waiting;
@@ -198,6 +205,7 @@ impl CodexHarness {
             flags["active"] = json!(flags["active"] == true || active);
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
+            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
         }
         for (id, side) in &projection.sides.threads {
             if side.closed {
@@ -208,6 +216,7 @@ impl CodexHarness {
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = side.unread && !active && !waiting;
             side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(side.parent));
             if unread {
                 unread_sides.push(json!({"id":id,"parentThreadId":side.parent}));
             }
@@ -217,6 +226,7 @@ impl CodexHarness {
             flags["active"] = json!(flags["active"] == true || active);
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
+            flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
         }
         for row in rows {
             if projection.is_deleted(row["id"].as_str().unwrap_or("")) {
@@ -231,6 +241,8 @@ impl CodexHarness {
                 .unwrap_or(Value::Null);
             thread["pinned"] = json!(thread_pins.contains(thread["id"].as_str().unwrap_or("")));
             thread = projection.thread(thread["id"].as_str().unwrap_or(""), thread.clone());
+            // 仅后台已核对的外部写入者显示锁；核对失败为 null，不阻断整个目录，也不当作确认释放。
+            thread["externalWriter"] = json!(ownership.get(thread["id"].as_str().unwrap_or("")));
             if let Some(attention) = side_attention.get(thread["id"].as_str().unwrap_or("")) {
                 thread["sideThreadAttention"] = attention.clone();
             }
@@ -276,7 +288,7 @@ impl CodexHarness {
         Ok(
             json!({"ok":true,"nativeBridge":"harness","complete":complete,"projects":projects,
             "recent":recent,"pinnedThreads":pins,"pinnedThreadsComplete":pinned_threads_complete,
-            "nextCursor":null,"sideThreadIds":side_ids,"projectPreferencesWarning":project_warning,
+            "nextCursor":null,"sideThreadIds":side_ids,"sideThreadParents":side_parents,"projectPreferencesWarning":project_warning,
             "sideThreadsComplete":persistent_errors.is_empty(),
             "sideThreadsError":if persistent_errors.is_empty() {Value::Null} else {json!(persistent_errors.join("；"))},
             "unreadSideThreads":unread_sides,"creationAvailable":true,"preferences":preferences}),

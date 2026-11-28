@@ -2,7 +2,7 @@
 
 import { selectedId, session, sidebar } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
-import { scheduledTimeLabel } from "../composer/scheduled-state.js";
+import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
 
 export let collapsed = new Set(), search = "";
 export function setSearch(value) { return search = value; }
@@ -57,6 +57,17 @@ function updateSidebarThread(id, callback) {
     if (item.id !== id) return;
     changed = callback(item) || changed;
   });
+  return changed;
+}
+export function applySidebarThreadOwnership(detail) {
+  if (typeof detail?.externalWriter !== "boolean") return false;
+  const changed = updateSidebarThread(detail.id, item => {
+    if (item.externalWriter === detail.externalWriter) return false;
+    item.externalWriter = detail.externalWriter;
+    return true;
+  });
+  // 用户要求解除占用后立即恢复图标；详情已核对时同步所有重复行，并使更早发出的列表读取失效。
+  if (changed) ++sidebarVersion;
   return changed;
 }
 export function normalizeTurnOutcome(turn) {
@@ -231,49 +242,11 @@ export function markSidebarThreadReadLocally(id, value = sidebar) {
   value.projects.forEach(project => project.threads.forEach(update));
 }
 export function sidebarAttentionState(item) {
-  const side = item.sideThreadAttention;
-  const requests = Array.isArray(item.requests) && item.requests.length > 0;
-  // 用户要求主会话和侧边会话的审批、问答均触发待处理提示，不能等待下一次目录状态更新。
-  // 正文已读不能撤销仍存在的请求。
-  const own = item.priority?.attentionState;
-  const status = item.status?.status || item.status;
-  const type = typeof status === "string" ? status : status?.type;
-  if (requests || side?.waiting || own === "waiting" || !own && (type === "waiting" || (status?.activeFlags || []).some(flag =>
-    flag === "waitingOnApproval" || flag === "waitingOnUserInput"))) return "waiting";
-  // 用户要求侧栏按等待、运行、异常、未读、待定时发送、空闲的优先级互斥展示；
-  // 执行态优先于旧阅读快照，直到完成事件清除 active 后才允许显示蓝色未读点。
-  if (side?.active || own === "active" || item.priority?.active === true
-      || !own && (type === "active" || type === "inProgress")) return "active";
-  if (item.lastTurnOutcome?.status === "failed"
-      || ["failed", "rateLimit"].includes(item.lastTurnOutcome?.kind)) return "error";
-  if (side?.unread || own === "unread" || item.hasUnreadTurn) return "unread";
-  // 定时必须位于未读之下，只认服务端已保存摘要；输入框时间标记不能提前点亮时钟。
-  const scheduled = item.scheduledMessageSummary;
-  if (Number.isSafeInteger(scheduled?.count) && scheduled.count > 0
-      && Number.isSafeInteger(scheduled.nextSendAtMs) && scheduled.nextSendAtMs > 0) return "scheduled";
-  return "idle";
+  return sessionAttentionState(item);
 }
 export function sidebarScheduledLabel(item) {
-  const summary = item.scheduledMessageSummary;
-  const time = scheduledTimeLabel(summary.nextSendAtMs);
-  return summary.count > 1 ? `待定时发送 ${summary.count} 条，最近：${time}` : `待定时发送 · ${time}`;
+  return sessionScheduledLabel(item);
 }
 export function sidebarWaitingLabel(item) {
-  // 用户要求等待图标区分回复与审批；只用明确请求或原生标记，侧边聚合未提供类型时保留合并提示。
-  const requests = Array.isArray(item.requests) ? item.requests : [];
-  const status = item.status?.status || item.status;
-  const flags = Array.isArray(status?.activeFlags) ? status.activeFlags : [];
-  let reply = false, approval = false, unknown = item.sideThreadAttention?.waiting === true;
-  for (const request of requests) {
-    if (["item/tool/requestUserInput", "remote/requestUserInputAsync"].includes(request?.method)) reply = true;
-    else if (["item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-      "item/permissions/requestApproval"].includes(request?.method)) approval = true;
-    else unknown = true;
-  }
-  if (!requests.length) {
-    reply = flags.includes("waitingOnUserInput");
-    approval = flags.includes("waitingOnApproval");
-  }
-  if (unknown || reply === approval) return "等待你的回复或审批";
-  return approval ? "等待你的审批" : "等待你的回复";
+  return sessionWaitingLabel(item);
 }

@@ -1730,6 +1730,13 @@ impl HarnessController {
         {
             self.publish_event(json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}));
         }
+        // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
+        if action == "sidebar" && value["ok"] == true {
+            self.scheduled_messages.annotate_sidebar(&mut value).await;
+        }
+        if matches!(action, "thread" | "history" | "relatedThreads") && value["ok"] == true {
+            self.scheduled_messages.annotate_response(action, &mut value).await;
+        }
         // 没有首轮的主会话分支也应出现在所有端；仅浏览和恢复旧会话不产生创建回执。
         if value["ok"] == true
             && matches!(action, "create" | "forkThread")
@@ -1743,10 +1750,6 @@ impl HarnessController {
                 .accepted(action, &input, &value, &authorization.device.id);
         }
         if codex_request && action == "models" {
-        // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
-        if action == "sidebar" && value["ok"] == true {
-            self.scheduled_messages.annotate_sidebar(&mut value).await;
-        }
             instance_settings::filter_models(
                 &mut value,
                 instance_settings::ultra_enabled(&self.state_dir, &creation_instance)?,
@@ -13731,6 +13734,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .unwrap();
         assert_eq!(list["sideThreads"][0]["id"], id);
         assert_eq!(list["sideThreads"][0]["title"], "wait 侧边专属内容");
+        assert!(list["sideThreads"][0]["priority"].is_object(), "侧边列表保留七种状态所需的原生投影");
+        assert_eq!(list["sideThreads"][0]["externalWriter"], false);
+        assert!(list["sideThreads"][0]["requests"].is_array());
+        assert_eq!(list["sideThreads"][0]["scheduledMessageSummary"]["count"], 0);
         let closed = controller
             .call_authorized(
                 "closeSideThread",

@@ -1022,10 +1022,16 @@ def native_session_holders(root, native_id, own=()):
     `own` 是本程序宿主和读取器脚本的 WSL 路径；属于它们（含子进程）的 CLI 是本程序自己持有的，不算在内。
     登记文件在进程退出后会被清理，残留文件靠 PID 存活和启动标识核对，防止复用 PID 造成永久误报。
     """
-    holders = []
+    return native_session_holders_by_id(root, {native_id}, own)[native_id]
+
+
+def native_session_holders_by_id(root, native_ids, own=()):
+    # 用户要求会话列表显示外部占用：同一实例只枚举一次登记，沿用详情的存活、启动标识及本程序排除规则。
+    holders = {native_id: [] for native_id in native_ids}
     for path in (Path(root) / "sessions").glob("*.json"):
         record = native_json(path)
-        if record.get("sessionId") != native_id:
+        native_id = record.get("sessionId")
+        if not isinstance(native_id, str) or native_id not in holders:
             continue
         try:
             pid = int(record.get("pid", path.stem))
@@ -1048,11 +1054,11 @@ def native_session_holders(root, native_id, own=()):
         if native_owned_by(pid, own):
             continue
         job = str(record.get("jobId") or record.get("parkedJobId") or "")
-        holders.append({"pid": pid, "entrypoint": str(record.get("entrypoint") or "")[:40],
+        holders[native_id].append({"pid": pid, "entrypoint": str(record.get("entrypoint") or "")[:40],
                         "kind": str(record.get("kind") or "")[:40], "started": started,
                         # 只接受原生后台任务的 8 位十六进制短 ID，登记里的其他内容不会变成 claude stop 的参数。
                         "job": job if re.fullmatch(r"[0-9a-f]{8}", job) else ""})
-    return sorted(holders, key=lambda holder: holder["pid"])
+    return {native_id: sorted(rows, key=lambda holder: holder["pid"]) for native_id, rows in holders.items()}
 
 
 # 回退前等持有者退出的最长时间，见 NativeSession.wait_for_no_holders。
@@ -1242,10 +1248,17 @@ class NativeDiscovery:
             return {"sessions": self.scan(force=True)}
         if subtype == "holders":
             # 只读核对别的进程是否持有某个原生会话；不 initialize、不恢复会话、不启动 CLI。
-            native = str(uuid.UUID(request["native_id"]))
             own = request.get("own", [])
             if not isinstance(own, list) or len(own) > 8:
                 raise RuntimeError("本程序脚本标记无效")
+            if "native_ids" in request:
+                ids = request["native_ids"]
+                if not isinstance(ids, list) or len(ids) > 4096:
+                    raise RuntimeError("会话占用查询范围无效")
+                ids = {str(uuid.UUID(value)) for value in ids}
+                return {"externalWriters": {native: bool(rows) for native, rows in
+                                            native_session_holders_by_id(self.root, ids, own).items()}}
+            native = str(uuid.UUID(request["native_id"]))
             return {"holders": native_session_holders(self.root, native, own)}
         if subtype == "release_holders":
             # 用户在会话里确认“关闭其他占用”后才会收到；持有者由这里重新枚举，不信任调用方给出的 PID。

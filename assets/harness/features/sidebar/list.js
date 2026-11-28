@@ -33,10 +33,11 @@ import {
   collapsedSidebarSections, markSidebarThreadReadLocally, mergeIncompleteSidebar,
   projectVisibleThreadCounts, recentLimit, search,
   setClientUnreadBadgeRequest, setClientUnreadBadgeTimer, setRecentLimit, setSidebarFilterDeviceId, setSidebarRequest,
-  setSidebarVersion, sidebarAttentionState, sidebarWaitingLabel, sidebarScheduledLabel, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
+  setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
   sidebarRecentDateGroups, sidebarRequest, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
 } from "./list-state.js";
 import { checkThreadDeletion, deleteSidebarThread, threadDeletionConflict } from "./thread-deletion.js";
+import { sessionStatusPresentation } from "../../session-status.js";
 
 let priorityClearRequest = null;
 
@@ -356,18 +357,15 @@ export function renderSidebar() {
     if (attention !== "idle") {
       const active = attention === "active";
       // 用户要求等待回复／审批改用静态问号气泡，不能再复用未读蓝点；各会话分组共用此入口。
-      const state = attention === "waiting" ? icon("chatQuestion") : attention === "scheduled" ? icon("clock")
-        : attention === "error" ? icon("warning")
+      const presentation = sessionStatusPresentation(attentionItemFor(item));
+      const state = presentation.icon ? icon(presentation.icon)
         : element("span", `thread-state${active ? " active" : " unread"}`);
       state.classList.add("thread-state", attention);
-      state.title = attention === "waiting" ? sidebarWaitingLabel(attentionItemFor(item))
-        : attention === "scheduled" ? sidebarScheduledLabel(item)
-        : attention === "error" ? item.lastTurnOutcome?.kind === "rateLimit" ? "触发流量限制" : "执行失败"
-        : active ? "正在运行" : "有未读消息";
+      state.title = presentation.label;
       state.removeAttribute("aria-hidden");
       state.setAttribute("role", "img"); state.setAttribute("aria-label", state.title);
       // 状态位悬停会让出给“…”按钮；等待类型和定时时间同步到标题提示，鼠标仍可查看。
-      if (["waiting", "scheduled"].includes(attention)) title.title = `${item.title} · ${state.title}`;
+      if (["occupied", "waiting", "scheduled"].includes(attention)) title.title = `${item.title} · ${state.title}`;
       container.append(state);
     }
     if (!session.readOnly) {
@@ -474,7 +472,7 @@ export function renderSidebar() {
     // 旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
     const priorityIds = new Set(Array.isArray(sidebar.recentPriorityIds) ? sidebar.recentPriorityIds
       : mergedRecent.filter(item => item.priority?.eligible !== false
-        && !["idle", "scheduled"].includes(attentionFor(item))).map(item => item.id));
+        && !["idle", "scheduled"].includes(sidebarAttentionState({ ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
     // 日期分组始终按原生最近活动展示；仅打开旧会话不重排，也不继承桌面的手动会话顺序。
     const recent = sortThreads(mergedRecent.filter(matches), "updated_at");
     const recentById = new Map(recent.map(item => [item.id, item]));
@@ -482,7 +480,8 @@ export function renderSidebar() {
     const knownClearable = new Set(sidebar.recentPriorityClearableIds || []);
     const clearIds = new Set(mergedRecent.filter(item => priorityIds.has(item.id)
       // 定时尚未派发仍是空闲：只增加状态图标，不改变已有“清除已读会话”的服务端判定。
-      && knownClearable.has(item.id) && ["idle", "scheduled"].includes(attentionFor(item))).map(item => item.id));
+      && knownClearable.has(item.id) && ["idle", "scheduled"].includes(sidebarAttentionState({
+        ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
     const actions = element("span", "priority-section-actions");
     const scope = privateInputScope(session);
     if (priority.some(item => clearIds.has(item.id))) {

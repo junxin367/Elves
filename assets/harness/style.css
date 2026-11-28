@@ -751,10 +751,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-state{width:10px;height:10px;flex-shrink:0;margin-right:4px;border-radius:50%}
 .thread-state.active{border:1.5px solid var(--muted);border-top-color:transparent;animation:thread-spin 1s linear infinite}
 .thread-state.unread{width:6px;height:6px;background:#3076df}
-/* 用户选定问号气泡和未读之后的定时时钟均为 14px 静态图标；外框与 SVG 同步，
+/* 用户选定占用锁、问号气泡和未读之后的定时时钟均为 14px 静态图标；外框与 SVG 同步，
    行选择器避免被后面的通用 12px 图标规则缩小，不套用未读的 6px 蓝点或执行动画。 */
-.thread-row>.thread-state.waiting,.thread-row>.thread-state.scheduled{width:14px;height:14px;border-radius:0}
-.thread-state.waiting>svg,.thread-state.scheduled>svg{width:14px;height:14px}
+.thread-row>.thread-state:is(.occupied,.waiting,.scheduled){width:14px;height:14px;border-radius:0}
+.thread-state:is(.occupied,.waiting,.scheduled)>svg{width:14px;height:14px}
+.thread-state.occupied{color:var(--muted)}
 .thread-state.error{width:14px;height:14px;color:var(--danger);border-radius:0}
 .thread-state.error>svg{width:14px;height:14px}
 .thread-state-header{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;color:var(--danger)}
@@ -1696,6 +1697,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace-reader-tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace-reader-tab-icon{display:inline-flex;flex-shrink:0;width:14px;height:14px;color:var(--muted)}
 .workspace-reader-tab-icon>svg{width:100%;height:100%}
+/* 用户要求侧边标签与主列表共用七种状态：占用锁为中性灰色静态线框，14px 占位不变。 */
+.workspace-reader-tab-icon.waiting{color:var(--warning)}
+.workspace-reader-tab-icon.error{color:var(--danger)}
+.workspace-reader-tab-icon:is(.occupied,.scheduled){color:var(--muted)}
 /* 用户要求侧边执行时替换标签图标；复用 spinner 的旋转与主题配色，保持原标签图标的 14px 占位。 */
 .workspace-reader-tab-icon.spinner>svg{display:none}
 /* 用户要求侧边未读以 6px 蓝点替换原图标；保留 14px 占位避免标题跳动，颜色与会话栏未读蓝点一致。 */
@@ -1909,6 +1914,13 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-background-task>.ui-icon{flex:0 0 1em;width:1em;height:1em;color:var(--muted)}
 .session-related-menu-unread{flex:0 0 auto;width:.45em;height:.45em;border-radius:50%;background:var(--accent-indicator)}
 .session-related-menu-running{width:.85em;height:.85em}
+/* 侧边列表与左侧列表统一状态图标；未读保持 6px 蓝点，占用/等待/异常/定时保持 14px 线框。 */
+.session-related-menu-state:is(.occupied,.waiting,.error,.scheduled){width:14px;height:14px;flex:0 0 14px}
+.session-related-menu-state>svg{width:14px;height:14px}
+.session-related-menu-state.waiting{color:var(--warning)}
+.session-related-menu-state.error{color:var(--danger)}
+.session-related-menu-state:is(.occupied,.scheduled){color:var(--muted)}
+.session-related-menu-state.unread{width:6px;height:6px;background:#3076df}
 @media(prefers-reduced-motion:reduce){.session-related-menu-running{animation:none}}
 .session-related-menu-completed,.session-related-menu-status{margin:0;padding:6px 9px;color:var(--muted);font-size:inherit;line-height:1.6;text-align:left;overflow-wrap:anywhere}
 .session-related-menu-completed{display:flex;align-items:center;gap:6px;min-height:32px;padding:4px 9px}

@@ -44,7 +44,7 @@ import { discardPersistentThreadDisplay, readScope, threadDisplayKey, threadDisp
 import { syncRelatedModelDisplay } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionMenu, syncRelatedSidebarLayout } from "../shell-state.js";
 import { filterSideThreadSidebar } from "../sidebar/actions.js";
-import { markSidebarThreadReadLocally, sidebarReadRefreshSuppressions } from "../sidebar/list-state.js";
+import { applySidebarThreadOwnership, markSidebarThreadReadLocally, sidebarReadRefreshSuppressions } from "../sidebar/list-state.js";
 
 function rememberRelatedView(id, kind, parentThreadId, name = "", { openedFromThreadId = null, ephemeral } = {}) {
   const known = normalizeRelatedView(relatedThreadViews.get(id), id);
@@ -186,6 +186,7 @@ export function animateRelatedSessionExit(transition) {
 }
 export function applyRelatedThreadMetadata(value) {
   if (!value || value.id !== selectedId) return;
+  if (applySidebarThreadOwnership(value)) renderSidebar();
   const previous = normalizeRelatedView(relatedSessionView, value.id);
   const inferred = validRelatedThreadId(value.parentThreadId) && value.parentThreadId !== value.id
     && ["subagent", "side"].includes(value.viewKind)
@@ -393,6 +394,7 @@ export function adoptRelatedMenu(result) {
       { openedFromThreadId: parentThreadId, ephemeral: item.ephemeral });
     // 关联列表补齐的名称也同步已打开标签，不必关闭重开侧边页面。
     sessionTools?.updateThreadTitle?.(item.id, item.title, "related");
+    sessionTools?.updateThreadStatus?.(item.id, item);
   }
   filterSideThreadSidebar(sidebar);
   renderSidebar();

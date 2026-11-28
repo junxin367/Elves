@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
+import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
 const wrapper = source.slice(source.indexOf("export function mountSessionTools("),
   source.indexOf("function mountSessionToolPages(")).replace(/^export /gm, "");
 
 function harness({ desktop = true, android = false, sidePanel = false, parentWindow, createSideThread, openImagePreview, openVideoPreview,
-  onSideThreadRead } = {}) {
+  onSideThreadRead, onSideThreadState } = {}) {
   const renderers = [], disk = new Map(), observers = [], messageListeners = new Set();
   const documentListeners = new Map();
   const document = { activeElement: null, hidden: false, querySelector: () => null,
@@ -108,6 +109,7 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
   }
   const context = vm.createContext({
     node, control, document, URL, URLSearchParams, icon: () => node("span","ui-icon"),
+    normalizeSessionStatus, sessionStatusPresentation,
     window: { matchMedia: () => media, location: { href: "http://127.0.0.1:45222/" },
       addEventListener: (name, callback) => { if (name === "message") messageListeners.add(callback); },
       removeEventListener: (name, callback) => { if (name === "message") messageListeners.delete(callback); } },
@@ -126,7 +128,7 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
   context.window.parent = parentWindow || context.window;
   vm.runInContext(wrapper, context);
   const api = context.mountSessionTools({ workspace, trigger, getContext: () => state, sidePanel,
-    createSideThread, openImagePreview, openVideoPreview, onSideThreadRead });
+    createSideThread, openImagePreview, openVideoPreview, onSideThreadRead, onSideThreadState });
   const dock = workspace.children.at(-1), [separator, toolbar, views, empty] = dock.children;
   const tablist = toolbar.children[0], toggle = header.children[1];
   const visibleTabs = () => tablist.children.filter(tab => !tab.hidden);
@@ -458,7 +460,7 @@ test("PC 子智能体与侧边会话共用标签，重复打开和切换主会�
   assert.equal(agentView.hidden, true);
   assert.equal(frame.isConnected, true);
   h.state.threadId = "thread-a"; h.api.updateContext();
-  assert.equal(h.selected().children[0].getAttribute("aria-label"), "子智能体 A，正在执行");
+  assert.equal(h.selected().children[0].getAttribute("aria-label"), "子智能体 A，正在运行");
   assert.equal(agentView.children[0], frame);
   assert.equal(frame.savedScrollTop, 456);
   h.state.cacheScope = "scope-b"; h.api.updateContext();
@@ -490,13 +492,13 @@ test("侧边名称变化原位同步标签、提示与 iframe 标题，后台标
   assert.equal(tab.children[0].children[1].textContent, "旧名称");
   h.message(event);
   assert.equal(tab.children[0].children[1].textContent, "命名后的侧边");
-  assert.equal(tab.children[0].getAttribute("aria-label"), "命名后的侧边，有未读消息或待处理请求");
+  assert.equal(tab.children[0].getAttribute("aria-label"), "命名后的侧边，有未读消息");
   assert.equal(tab.children[1].getAttribute("aria-label"), "关闭命名后的侧边");
   assert.equal(frame.title, "命名后的侧边");
   h.state.threadId = "thread-b"; h.api.updateContext(); h.api.openFile("other.md");
   const selected = h.selected();
   h.message({ ...event, data: { ...event.data, title: "后台新名称", unread: false, running: true } });
-  assert.equal(tab.children[0].getAttribute("aria-label"), "后台新名称，正在执行");
+  assert.equal(tab.children[0].getAttribute("aria-label"), "后台新名称，正在运行");
   assert.equal(h.selected(), selected);
   h.state.threadId = "thread-a"; h.api.updateContext();
   assert.equal(view.children[0], frame);
@@ -524,14 +526,14 @@ test("侧边名称事件能更新其他主会话下的标签，旧授权与子�
   assert.equal(h.api.updateThreadTitle("side-a", "原名称", "related"), false,
     "切回主会话时重复的菜单缓存名称不能回退已收到的命名事件");
   h.message({ ...stateEvent, data: { ...stateEvent.data, running: true } });
-  assert.equal(tab.children[0].getAttribute("aria-label"), "事件名称，正在执行",
+  assert.equal(tab.children[0].getAttribute("aria-label"), "事件名称，正在运行",
     "只变化执行状态的旧标题快照不能回退新名称");
   h.message({ ...stateEvent, data: { ...stateEvent.data, title: "事件名称" } });
   h.message({ ...stateEvent, data: { ...stateEvent.data, title: "后续名称" } });
   assert.equal(tab.children[0].children[1].textContent, "后续名称", "后续真实改名仍须同步");
   assert.equal(h.api.updateThreadTitle("side-a", "后续列表名称", "related"), true);
   h.message({ ...stateEvent, data: { ...stateEvent.data, title: "后续名称", running: true } });
-  assert.equal(tab.children[0].getAttribute("aria-label"), "后续列表名称，正在执行");
+  assert.equal(tab.children[0].getAttribute("aria-label"), "后续列表名称，正在运行");
   assert.equal(h.visibleTabs().length, 0);
   assert.equal(h.api.updateThreadTitle("agent-a", "不应修改"), false);
   assert.equal(agent.children[0].children[1].textContent, "原子智能体");
@@ -803,7 +805,7 @@ test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转�
   const frame = h.views.children[0].children[0];
   frame.contentWindow = { postMessage() {} };
   assert.equal(symbol.classList.contains("spinner"), true);
-  assert.match(button.getAttribute("aria-label"), /正在执行/);
+  assert.match(button.getAttribute("aria-label"), /正在运行/);
   const event = { source: frame.contentWindow, origin: "http://127.0.0.1:45222",
     data: { type: "codex-elves-side-panel-state", threadId: "side-a", running: false } };
   h.message({ ...event, source: {} });
@@ -826,7 +828,7 @@ test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转�
   assert.equal(h.messageListeners.size, 0);
 });
 
-test("侧边未读蓝点替换原图标，隐藏标签和切换主会话保持独立并只接受自身已读确认", async () => {
+test("侧边执行优先于未读，隐藏标签和切换主会话保持独立并只接受自身已读确认", async () => {
   const h = harness();
   h.api.openSideThread({ id: "side-a", title: "侧边 A", running: true, hasUnreadTurn: true });
   const button = h.tablist.children[0].children[0], symbol = button.children[0];
@@ -834,17 +836,17 @@ test("侧边未读蓝点替换原图标，隐藏标签和切换主会话保持�
   frame.contentWindow = { postMessage() {} };
   const event = { source: frame.contentWindow, origin: "http://127.0.0.1:45222",
     data: { type: "codex-elves-side-panel-state", threadId: "side-a", running: true, unread: false } };
-  assert.equal(symbol.classList.contains("unread"), true);
-  assert.equal(symbol.classList.contains("spinner"), false);
+  assert.equal(symbol.classList.contains("unread"), false);
+  assert.equal(symbol.classList.contains("spinner"), true);
   assert.equal(button.children[1].textContent, "侧边 A");
-  assert.match(button.getAttribute("aria-label"), /未读消息或待处理请求/);
+  assert.match(button.getAttribute("aria-label"), /正在运行/);
   h.api.openSideThread({ id: "side-b", title: "侧边 B" });
   h.api.close();
   h.message({ ...event, source: {} });
   h.message({ ...event, origin: "https://other.example" });
   h.message({ ...event, data: { ...event.data, threadId: "side-b" } });
   h.message({ ...event, data: { ...event.data, unread: "false" } });
-  assert.equal(symbol.classList.contains("unread"), true);
+  assert.equal(symbol.classList.contains("unread"), false);
   h.state.threadId = "thread-b"; h.api.updateContext();
   h.message(event);
   assert.equal(symbol.classList.contains("unread"), false);
@@ -890,16 +892,112 @@ test("侧边 iframe 的已读确认转交给外层，只认自身 iframe 与线�
   assert.deepEqual(read, ["side-a", "side-a"], "释放后监听已移除");
 });
 
-test("侧边初次打开已有审批或问答时直接显示未读蓝点，普通文件标签保持图标", () => {
+test("侧边初次打开已有审批或问答时显示问号气泡，普通文件标签保持图标", () => {
   for (const extra of [{ priority: { attentionState: "waiting" } },
     { requests: [{ id: "question", method: "remote/requestUserInputAsync" }] }]) {
     const h = harness();
     h.api.openSideThread({ id: "side-a", title: "待处理", ...extra });
-    assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("unread"), true);
+    assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("waiting"), true);
+    assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("unread"), false);
     h.api.openFile("src/app.js");
     assert.equal(h.tablist.children[1].children[0].children[0].classList.contains("unread"), false);
     h.api.dispose();
   }
+});
+
+test("侧边标签按统一七状态显示，后台异常与定时更新保留原页面和选中项", () => {
+  const updates = [], h = harness({ onSideThreadState: (id, value) => updates.push({ id, value }) });
+  const schedule = { count: 2, nextSendAtMs: Date.now() + 60_000 };
+  const cases = [
+    ["waiting", { running: true, hasUnreadTurn: true, requests: [{ method: "item/permissions/requestApproval" }] }],
+    ["active", { running: true, hasUnreadTurn: true, scheduledMessageSummary: schedule }],
+    ["error", { lastTurnOutcome: { status: "failed", kind: "rateLimit" }, hasUnreadTurn: true }],
+    ["unread", { hasUnreadTurn: true, scheduledMessageSummary: schedule }],
+    ["scheduled", { scheduledMessageSummary: schedule }],
+    ["occupied", { externalWriter: true, running: true, hasUnreadTurn: true,
+      requests: [{ method: "item/permissions/requestApproval" }], scheduledMessageSummary: schedule }],
+    ["idle", {}],
+  ];
+  for (const [state, detail] of cases) {
+    h.api.openSideThread({ id: `side-${state}`, title: state, ...detail });
+    const symbol = h.tablist.children.at(-1).children[0].children[0];
+    assert.equal(symbol.getAttribute("data-state"), state);
+    assert.equal(symbol.classList.contains("spinner"), state === "active");
+    assert.equal(symbol.classList.contains("unread"), state === "unread");
+  }
+  const tab = h.tablist.children[0], frame = h.views.children[0].children[0];
+  frame.contentWindow = { postMessage() {} }; frame.savedDraft = "保留草稿";
+  h.state.threadId = "other-parent"; h.api.updateContext(); h.api.openFile("other.md");
+  const selected = h.selected();
+  const event = { source: frame.contentWindow, origin: "http://127.0.0.1:45222",
+    data: { type: "codex-elves-side-panel-state", threadId: "side-waiting", running: false, unread: false,
+      displayStatus: { state: "error", label: "触发流量限制" } } };
+  h.message(event);
+  assert.equal(tab.children[0].children[0].getAttribute("data-state"), "error");
+  assert.match(tab.children[0].title, /触发流量限制/);
+  assert.equal(updates.at(-1).id, "side-waiting");
+  assert.equal(h.selected(), selected);
+  assert.equal(frame.savedDraft, "保留草稿");
+  h.message({ ...event, data: { ...event.data, displayStatus: { state: "unknown", label: "非法状态" } } });
+  assert.equal(tab.children[0].children[0].getAttribute("data-state"), "error");
+  assert.equal(updates.length, 1);
+  h.api.dispose();
+});
+
+test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏标签同步菜单", () => {
+  for (const detail of [{ readOnly: true }, { externalWriter: "true" }, { externalWriter: null },
+    { sideThreadAttention: { externalWriter: true } }])
+    assert.equal(sessionStatusPresentation(detail).state, "idle");
+  const schedule = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+  for (const [detail, expected] of [
+    [{ requests: [{ method: "item/tool/requestUserInput" }] }, "waiting"],
+    [{ running: true }, "active"], [{ lastTurnOutcome: { status: "failed" } }, "error"],
+    [{ hasUnreadTurn: true }, "unread"], [{ scheduledMessageSummary: schedule }, "scheduled"], [{}, "idle"],
+  ]) {
+    assert.equal(sessionStatusPresentation({ ...detail, externalWriter: true }).state, "occupied");
+    assert.equal(sessionStatusPresentation({ ...detail, externalWriter: false }).state, expected);
+  }
+  const updates = [], h = harness({ onSideThreadState: (id, value) => updates.push([id, value]) });
+  h.api.openSideThread({ id: "held-side", title: "占用的侧边", externalWriter: true, hasUnreadTurn: true });
+  const tab = h.tablist.children[0], symbol = tab.children[0].children[0], frame = h.views.children[0].children[0];
+  frame.contentWindow = { postMessage() {} };
+  assert.equal(symbol.getAttribute("data-state"), "occupied");
+  assert.equal(symbol.classList.contains("spinner"), false);
+  assert.match(tab.children[0].title, /已在另一个应用中打开，当前仅可查看/);
+  h.api.openFile("keep.md");
+  const selected = h.selected();
+  h.message({ source: frame.contentWindow, origin: "http://127.0.0.1:45222",
+    data: { type: "codex-elves-side-panel-state", threadId: "held-side", running: false, unread: true,
+      displayStatus: { state: "unread", label: "有未读消息" } } });
+  assert.equal(symbol.getAttribute("data-state"), "unread");
+  assert.equal(symbol.classList.contains("occupied"), false);
+  assert.equal(updates.at(-1)[1].displayStatus.state, "unread");
+  assert.equal(h.selected(), selected);
+  h.api.dispose();
+});
+
+test("侧边定时摘要按版本更新，取消后的旧 iframe 和旧目录不能恢复时钟", () => {
+  const h = harness(), summary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+  h.api.openSideThread({ id: "side-clock", title: "定时侧边",
+    scheduledMessageSummary: summary, scheduledMessageRevision: 10 });
+  const symbol = h.tablist.children[0].children[0].children[0], frame = h.views.children[0].children[0];
+  frame.contentWindow = { postMessage() {} };
+  assert.equal(symbol.getAttribute("data-state"), "scheduled");
+  h.api.updateThreadStatus("side-clock", { scheduledMessageSummary: { count: 0, nextSendAtMs: null },
+    scheduledMessageRevision: 11 });
+  assert.equal(symbol.getAttribute("data-state"), "idle");
+  const event = { source: frame.contentWindow, origin: "http://127.0.0.1:45222",
+    data: { type: "codex-elves-side-panel-state", threadId: "side-clock", running: false, unread: false,
+      displayStatus: { state: "scheduled", label: "旧定时消息" },
+      scheduledMessageSummary: summary, scheduledMessageRevision: 10 } };
+  h.message(event);
+  assert.equal(symbol.getAttribute("data-state"), "idle");
+  h.message({ ...event, data: { ...event.data, scheduledMessageRevision: 12 } });
+  assert.equal(symbol.getAttribute("data-state"), "scheduled");
+  h.api.updateThreadStatus("side-clock", { scheduledMessageSummary: { count: 0, nextSendAtMs: null },
+    scheduledMessageRevision: 11 });
+  assert.equal(symbol.getAttribute("data-state"), "scheduled");
+  h.api.dispose();
 });
 
 test("手机、Android 和侧边页面本身不嵌套会话标签，非法目标不创建页面", () => {

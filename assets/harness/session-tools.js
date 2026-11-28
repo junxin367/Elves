@@ -3,6 +3,7 @@ import { createWorkspaceBranch, createWorkspaceLocation, displayWorkspaceName, d
 import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
 import { icon } from "./ui/icons.js";
+import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
 
 const sections = [
@@ -312,6 +313,7 @@ export function mountSessionTools(options) {
     const key = tabKey(item), existing = tabs.get(key);
     const replaced = replace?.item.kind === "launcher" && tabs.get(replace.key) === replace ? replace : null;
     if (existing) {
+      if (item.kind === "side") existing.updateState?.(item, "related");
       selectTab(existing);
       if (item.kind === "file") void existing.renderer.openFile(item.path, item.line);
       else if (item.kind === "change") void existing.renderer.openChange(item.file, item.list);
@@ -350,19 +352,44 @@ export function mountSessionTools(options) {
         ? '<rect x="4" y="2.5" width="12" height="15" rx="2"/><path d="M7 7h6M10 4v6M7 13h6"/>'
         : '<path d="M11.5 2.5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7z"/><path d="M11 2.5V7h5"/>'}</svg>`;
     symbol.setAttribute("aria-hidden", "true");
-    let threadRunning = false, threadUnread = false;
+    const originalSymbol = symbol.innerHTML;
+    let threadRunning = item.running === true, threadUnread = item.unread === true;
+    let presentation = sessionStatusPresentation(item);
+    let scheduledSummary = item.scheduledMessageSummary, scheduledRevision = item.scheduledMessageRevision ?? -1;
+    const observedStates = new Map([["related", JSON.stringify(presentation)]]);
     const observedTitles = new Map([["iframe", title], ["related", title]]);
-    const updateThreadState = state => {
+    const updateThreadState = (state, source = "iframe") => {
+      const previous = JSON.stringify([presentation, threadRunning, threadUnread, scheduledSummary, scheduledRevision]);
       if (typeof state.running === "boolean") threadRunning = state.running;
       if (typeof state.unread === "boolean") threadUnread = state.unread;
-      // 用户要求未读时以蓝点原位替换图标；蓝点优先于执行旋转，已读后恢复真实执行状态或原 SVG。
-      // 隐藏标签继续接收所属 iframe 状态，不能因选中或收起标签而在父页面直接清除未读。
-      symbol.classList.toggle("unread", threadUnread);
-      symbol.classList.toggle("spinner", threadRunning && !threadUnread);
-      button.title = threadUnread ? `${title}，有未读消息或待处理请求` : threadRunning ? `${title}，正在执行` : title;
+      else if (typeof state.hasUnreadTurn === "boolean") threadUnread = state.hasUnreadTurn;
+      if (Number.isSafeInteger(state.scheduledMessageRevision) && state.scheduledMessageRevision >= scheduledRevision) {
+        scheduledRevision = state.scheduledMessageRevision;
+        scheduledSummary = state.scheduledMessageSummary;
+      }
+      let next = normalizeSessionStatus(state.displayStatus);
+      if (!next && (typeof state.running === "boolean" || typeof state.unread === "boolean"))
+        next = sessionStatusPresentation({ running: threadRunning, hasUnreadTurn: threadUnread });
+      if (next && ["idle", "scheduled"].includes(next.state) && scheduledRevision >= 0)
+        next = sessionStatusPresentation({ scheduledMessageSummary: scheduledSummary });
+      if (next) {
+        const signature = JSON.stringify(next);
+        // 目录重复返回旧状态时不覆盖 iframe 新状态；新读取还会由菜单的请求代次校验保护。
+        if (observedStates.get(source) !== signature) {
+          observedStates.set(source, signature); presentation = next;
+        }
+      }
+      // 用户要求标签共用七种状态：外部占用锁优先；空闲恢复会话图标，其他状态只显示一枚指示。
+      symbol.innerHTML = presentation.icon ? icon(presentation.icon).innerHTML : originalSymbol;
+      for (const name of ["occupied", "waiting", "error", "scheduled", "unread"])
+        symbol.classList.toggle(name, presentation.state === name);
+      symbol.classList.toggle("spinner", presentation.state === "active");
+      symbol.setAttribute("data-state", presentation.state);
+      button.title = presentation.state === "idle" ? title : `${title}，${presentation.label}`;
       button.setAttribute("aria-label", button.title);
+      return previous !== JSON.stringify([presentation, threadRunning, threadUnread, scheduledSummary, scheduledRevision]);
     };
-    if (threadTab) updateThreadState({ running: item.running === true, unread: item.unread === true });
+    if (threadTab) updateThreadState(item, "initial");
     const labelNode = node("span", "workspace-reader-tab-label", label);
     button.append(symbol, labelNode);
     const remove = control("×", `关闭${label}`, () => { if (ownsTab()) closeTab(key); }, "workspace-reader-tab-close");
@@ -401,7 +428,11 @@ export function mountSessionTools(options) {
       // 用户要求侧边确认关闭后移除对应标签；后台标签也释放，保留其他会话、文件及当前焦点。
       if (item.kind === "side" && state.closed === true) { closeTab(key, false, context); return; }
       record.updateTitle(state.title, "iframe");
-      updateThreadState(state);
+      const changed = updateThreadState(state);
+      if (changed && item.kind === "side") options.onSideThreadState?.(item.threadId, {
+        displayStatus: presentation, running: threadRunning, hasUnreadTurn: threadUnread,
+        ...(scheduledRevision >= 0 ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision } : {})
+      });
     }, (trigger, resource) => {
       if (!ownsTab() || !desktop() || context.active !== key) return;
       return resource.kind === "video"
@@ -427,6 +458,10 @@ export function mountSessionTools(options) {
       ? mountSessionToolPages({ ...rendererOptions, cache: item.kind === "changes" ? options.cache : null })
       : mountSessionFiles(rendererOptions);
     const record = { key, item, tab, button, view, renderer,
+      updateState(value, source = "related") {
+        if (item.kind === "side" && retainsTab())
+          updateThreadState({ ...value, displayStatus: sessionStatusPresentation(value) }, source);
+      },
       updateTitle(value, source) {
         if (item.kind !== "side" || !retainsTab() || typeof value !== "string") return false;
         const next = value.trim();
@@ -503,9 +538,11 @@ export function mountSessionTools(options) {
     // 按会话类型和 ID 复用已有标签，不切换主会话、不重载或重发，手机和 Android 继续走整页。
     const title = kind === "subagent" ? item.name || item.title || "子智能体" : item.title || item.name || "侧边会话";
     openTab({ kind, threadId: item.id, title: String(title),
-      unread: item.hasUnreadTurn === true || item.unread === true || item.requests?.length > 0
-        || ["waiting", "unread"].includes(item.priority?.attentionState),
-      running: item.running === true || kind === "subagent" && item.status === "active" }, { reveal });
+      unread: item.hasUnreadTurn === true || item.unread === true,
+      running: item.running === true || kind === "subagent" && item.status === "active",
+      displayStatus: sessionStatusPresentation(item),
+      scheduledMessageSummary: item.scheduledMessageSummary,
+      scheduledMessageRevision: item.scheduledMessageRevision }, { reveal });
     return true;
   }
   function openSideThread(item, options) { return openThreadTab(item, "side", options); }
@@ -610,6 +647,13 @@ export function mountSessionTools(options) {
       }
       return changed;
     },
+    updateThreadStatus(threadId, snapshot) {
+      if (disposed || authorizationKey !== authorizationIdentity()) return;
+      for (const context of contexts.values()) {
+        if (authorizationIdentity(context.value) !== authorizationKey) continue;
+        context.tabs.get(tabKey({ kind: "side", threadId }))?.updateState(snapshot, "related");
+      }
+    },
     closeThread(threadId, kind = "side", parentThreadId = getContext()?.threadId) {
       if (disposed || authorizationKey !== authorizationIdentity()) return;
       // 关闭回执可能在用户切换主会话后到达，只释放原所属主会话的标签，不能借用当前上下文。
@@ -676,6 +720,9 @@ function mountWorkspaceSideThread(workspace, item, createSideThread, updateThrea
     if (event.source !== frame.contentWindow || event.origin !== address.origin) return;
     if (event.data?.type === "codex-elves-side-panel-state" && event.data.threadId === item.threadId
         && typeof event.data.running === "boolean"
+        && (event.data.displayStatus === undefined || normalizeSessionStatus(event.data.displayStatus) !== null)
+        && (event.data.scheduledMessageRevision === undefined
+          || Number.isSafeInteger(event.data.scheduledMessageRevision) && event.data.scheduledMessageRevision >= 0)
         && (event.data.unread === undefined || typeof event.data.unread === "boolean")
         && (event.data.title === undefined || typeof event.data.title === "string")
         && (event.data.closed === undefined || typeof event.data.closed === "boolean")) {

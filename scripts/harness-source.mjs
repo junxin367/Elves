@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js"];
+  const files = ["app.js", "session-status.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -123,6 +123,14 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     const definitions = [];
+    if (missing("applySidebarThreadOwnership")) {
+      if (!Object.hasOwn(context, "sidebar")) context.sidebar = null;
+      if (!Object.hasOwn(context, "sidebarVersion")) context.sidebarVersion = 0;
+      definitions.push(section("function forEachSidebarThread(", "function normalizeTurnOutcome("));
+    }
+    if (["sessionAttentionState", "sessionScheduledLabel", "sessionWaitingLabel", "sessionStatusPresentation",
+      "sessionScheduledTimeLabel", "normalizeSessionStatus"].some(missing))
+      definitions.push(moduleText("session-status.js"));
     if (missing("localAppearance")) definitions.push(section("function localAppearance(", "function legacySharedAppearance("));
     if (missing("formatDuration")) definitions.push(section("function formatDuration("));
     // 接入 Antigravity 后，被截取片段会引用下列跨区间辅助函数；默认装入真实实现，用例显式提供的同名桩优先。

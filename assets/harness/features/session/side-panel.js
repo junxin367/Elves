@@ -9,6 +9,7 @@ import { api } from "../api.js";
 import { privateInputScope, threadReadOnly } from "./capabilities.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
+import { sessionStatusPresentation } from "../../session-status.js";
 
 // 用户要求 PC 子会话参照侧边会话使用右侧标签内的独立页面；外层标签已提供名称，
 // 因此面板内隐藏整段顶部信息、主侧栏与返回入口，子智能体仍沿用原生只读限制。
@@ -62,7 +63,7 @@ let workspaceSidePanelStateSignature = "";
 function sidePanelUnread(attention) {
   const hasUnreadTurn = typeof thread.hasUnreadTurn === "boolean"
     ? thread.hasUnreadTurn : attention === "unread";
-  return attention === "waiting" || hasUnreadTurn;
+  return hasUnreadTurn;
 }
 function sideComposerEditor(id) {
   if (!session || !id || id !== selectedId || thread?.id !== id || thread.viewKind !== "side"
@@ -103,7 +104,8 @@ export function syncWorkspaceSidePanelState(force = false) {
   const status = thread.status?.status || thread.status;
   const type = typeof status === "string" ? status : status?.type;
   const attention = sidebarAttentionState(thread);
-  // 用户要求侧边有审批或问答时显示未读蓝点；待处理请求不能因查看正文的已读回执而消失。
+  // 用户要求侧边完整同步七种状态；外部占用优先显示锁，等待使用问号气泡，不借正文未读表达。
+  const displayStatus = sessionStatusPresentation(thread);
   const unread = sidePanelUnread(attention);
   const title = typeof thread.title === "string" ? thread.title : undefined;
   const closed = thread.sideThreadClosed === true;
@@ -112,11 +114,13 @@ export function syncWorkspaceSidePanelState(force = false) {
     && attention !== "waiting";
   const composerReady = !!sideComposerEditor(selectedId);
   // 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。
-  const signature = JSON.stringify([selectedId, running, unread, composerReady, title, closed]);
+  const scheduled = Number.isSafeInteger(thread.scheduledMessageRevision)
+    ? { scheduledMessageSummary: thread.scheduledMessageSummary, scheduledMessageRevision: thread.scheduledMessageRevision } : {};
+  const signature = JSON.stringify([selectedId, running, unread, displayStatus, scheduled, composerReady, title, closed]);
   if (!force && signature === workspaceSidePanelStateSignature) return;
   workspaceSidePanelStateSignature = signature;
   window.parent.postMessage({ type: "codex-elves-side-panel-state", threadId: selectedId,
-    running, unread, composerReady, title, closed }, location.origin);
+    running, unread, displayStatus, ...scheduled, composerReady, title, closed }, location.origin);
 }
 // PC 侧边面板接收外层标签的显隐通知，只对实际显示的标签确认已读。
 export function installSidePanelMessageListener() {

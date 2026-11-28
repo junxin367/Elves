@@ -125,12 +125,30 @@ impl ScheduledMessages {
                 message["createdAtMs"].as_u64().unwrap_or(u64::MAX),
             )
         });
-        Ok(json!({"ok":true,"threadId":thread_id,"messages":messages}))
+        let pending = state
+            .stored
+            .messages
+            .iter()
+            .filter(|message| {
+                message.thread_id == thread_id
+                    && message.status == "scheduled"
+                    && !message.dispatch_started
+            })
+            .collect::<Vec<_>>();
+        let summary = json!({"count":pending.len(),"nextSendAtMs":pending.iter().map(|message| message.send_at_ms).min()});
+        Ok(
+            json!({"ok":true,"threadId":thread_id,"messages":messages,"summary":summary,
+            "revision":state.stored.revision}),
+        )
     }
 
     pub(crate) async fn annotate_sidebar(&self, sidebar: &mut Value) {
+        self.annotate_response("sidebar", sidebar).await;
+    }
+
+    pub(crate) async fn annotate_response(&self, action: &str, sidebar: &mut Value) {
         let state = self.state.lock().await;
-        let mut summaries: HashMap<&str, (usize, u64)> = HashMap::new();
+        let mut summaries: HashMap<String, (usize, u64)> = HashMap::new();
         // 用户要求会话列表显示已保存的待定时发送：只统计尚未派发的记录，不含草稿、失败或重启后待核对的发送。
         // 只输出数量与最近时间，不把正文、附件或设备身份带进列表；三个分组使用同一份存储快照。
         for message in state
@@ -140,10 +158,39 @@ impl ScheduledMessages {
             .filter(|message| message.status == "scheduled" && !message.dispatch_started)
         {
             let summary = summaries
-                .entry(&message.thread_id)
+                .entry(message.thread_id.clone())
                 .or_insert((0, message.send_at_ms));
             summary.0 += 1;
             summary.1 = summary.1.min(message.send_at_ms);
+        }
+        // 用户要求侧边与主会话统一六种状态；父列表只聚合已确认关联的侧边，不能把其他会话的定时消息算进来。
+        if action == "sidebar" {
+            let parents = sidebar["sideThreadParents"]
+                .as_object()
+                .map(|parents| {
+                    parents
+                        .iter()
+                        .filter_map(|(id, parent)| {
+                            parent
+                                .as_str()
+                                .map(|parent| (id.clone(), parent.to_owned()))
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .unwrap_or_default();
+            for (id, own) in summaries.clone() {
+                let mut current = id.clone();
+                let mut visited = HashSet::from([id]);
+                while let Some(parent) = parents.get(&current) {
+                    if !visited.insert(parent.clone()) {
+                        break;
+                    }
+                    let summary = summaries.entry(parent.clone()).or_insert((0, own.1));
+                    summary.0 += own.0;
+                    summary.1 = summary.1.min(own.1);
+                    current = parent.clone();
+                }
+            }
         }
         let annotate = |row: &mut Value| {
             let Some(row) = row.as_object_mut() else {
@@ -163,14 +210,31 @@ impl ScheduledMessages {
                     "nextSendAtMs":summary.map(|value| value.1)})
                 },
             );
+            row.insert(
+                "scheduledMessageRevision".into(),
+                json!(state.stored.revision),
+            );
         };
-        for key in ["recent", "pinnedThreads"] {
-            for row in sidebar[key].as_array_mut().into_iter().flatten() {
-                annotate(row);
+        if action == "sidebar" {
+            for key in ["recent", "pinnedThreads"] {
+                for row in sidebar[key].as_array_mut().into_iter().flatten() {
+                    annotate(row);
+                }
+            }
+            for project in sidebar["projects"].as_array_mut().into_iter().flatten() {
+                for row in project["threads"].as_array_mut().into_iter().flatten() {
+                    annotate(row);
+                }
             }
         }
-        for project in sidebar["projects"].as_array_mut().into_iter().flatten() {
-            for row in project["threads"].as_array_mut().into_iter().flatten() {
+        // 详情与关联列表同样带摘要，侧边无需依赖隐藏的左侧目录或先打开输入区才能显示时钟。
+        if matches!(action, "thread" | "history")
+            && let Some(row) = sidebar.get_mut("thread")
+        {
+            annotate(row);
+        }
+        if action == "relatedThreads" {
+            for row in sidebar["sideThreads"].as_array_mut().into_iter().flatten() {
                 annotate(row);
             }
         }
@@ -1049,6 +1113,66 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("无法确认")
+        );
+    }
+
+    #[tokio::test]
+    async fn side_summaries_follow_identity_and_only_aggregate_verified_parents() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store_with(
+            directory.path(),
+            vec![
+                message(1, "parent", 300, 1, 1),
+                message(2, "side", 100, 2, 1),
+                message(3, "other", 50, 3, 1),
+            ],
+        );
+        let mut sidebar = json!({"recent":[{"id":"parent"},{"id":"side"}],
+            "pinnedThreads":[],"projects":[],"sideThreadParents":{"side":"parent"}});
+        store.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(
+            sidebar["recent"][0]["scheduledMessageSummary"],
+            json!({"count":2,"nextSendAtMs":100})
+        );
+        assert_eq!(
+            sidebar["recent"][1]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":100})
+        );
+        let mut related = json!({"sideThreads":[{"id":"side"}]});
+        store
+            .annotate_response("relatedThreads", &mut related)
+            .await;
+        assert_eq!(
+            related["sideThreads"][0]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":100})
+        );
+        assert!(
+            related.get("recent").is_none(),
+            "关联接口不能混入主侧栏字段"
+        );
+        let mut detail = json!({"thread":{"id":"side"}});
+        store.annotate_response("thread", &mut detail).await;
+        assert_eq!(
+            detail["thread"]["scheduledMessageSummary"],
+            related["sideThreads"][0]["scheduledMessageSummary"]
+        );
+        assert_eq!(
+            detail["thread"]["scheduledMessageRevision"],
+            related["sideThreads"][0]["scheduledMessageRevision"]
+        );
+        let first = store.snapshot("side").await.unwrap();
+        assert_eq!(
+            first["summary"],
+            detail["thread"]["scheduledMessageSummary"]
+        );
+        store.remove_thread("side").await;
+        let next = store.snapshot("side").await.unwrap();
+        assert_eq!(next["summary"], json!({"count":0,"nextSendAtMs":null}));
+        assert!(next["revision"].as_u64() > first["revision"].as_u64());
+        store.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(
+            sidebar["recent"][0]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":300})
         );
     }
 

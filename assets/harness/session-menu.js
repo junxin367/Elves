@@ -1,5 +1,6 @@
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
+import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, updateSessionMenuAria } from "./background-tasks.js";
 
 let menuSequence = 0;
@@ -553,14 +554,18 @@ export function mountSessionMenu({
     for (const item of context?.sideThreadsEnabled === false ? [] : data?.sideThreads || []) {
       const button = itemButton(nonempty(item.title) ? item.title : "新建侧边会话", openSideThread, [item], "", item, { keepMenu: true });
       button.classList.add("session-related-menu-thread");
-      if (item.running === true) {
-        const running = element("span", "spinner session-related-menu-running");
-        running.setAttribute("role", "img"); running.setAttribute("aria-label", "正在执行");
-        button.append(running);
-      } else if (item.hasUnreadTurn === true) {
-        const unread = element("span", "session-related-menu-unread");
-        unread.setAttribute("role", "img"); unread.setAttribute("aria-label", "有未读消息");
-        button.append(unread);
+      const status = sessionStatusPresentation(item);
+      // 用户要求侧边列表与主列表统一七种状态，占用优先显示锁，审批不能再合并成未读。
+      if (status.state !== "idle") {
+        const mark = status.icon ? icon(status.icon) : element("span");
+        mark.classList.add("session-related-menu-state", status.state);
+        if (status.state === "active") mark.classList.add("spinner", "session-related-menu-running");
+        if (status.state === "unread") mark.classList.add("session-related-menu-unread");
+        mark.removeAttribute("aria-hidden");
+        mark.setAttribute("role", "img"); mark.setAttribute("aria-label", status.label);
+        mark.title = status.label; button.title = `${item.title || "侧边会话"}，${status.label}`;
+        button.setAttribute("aria-label", button.title);
+        button.append(mark);
       }
       button.dataset.menuKey = `side:${item.id}`; sides.append(button);
     }
@@ -917,13 +922,30 @@ export function mountSessionMenu({
         applySnapshot(entry, { data: { ...entry.snapshot.data, sideThreads }, loadedAtMs: entry.snapshot.loadedAtMs }, true);
       }
     },
+    updateSideThreadState(threadId, snapshot) {
+      if (!normalizeSessionStatus(snapshot?.displayStatus)) return;
+      for (const entry of entries.values()) {
+        if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId)) continue;
+        // iframe 的实时状态先于在途目录读取；推进本页代次，迟到旧快照不能把新图标回退。
+        ++entry.revision; entry.request = null; entry.dirty = true;
+        const sideThreads = entry.snapshot.data.sideThreads.map(item => item.id === threadId
+          ? { ...item, ...snapshot, id: item.id } : item);
+        applySnapshot(entry, { ...entry.snapshot, data: { ...entry.snapshot.data, sideThreads } }, false);
+      }
+    },
     markSideThreadRead(threadId) {
       for (const entry of entries.values()) {
         if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId && item.hasUnreadTurn === true)) continue;
         ++entry.revision; entry.request = null; entry.dirty = true;
         applySnapshot(entry, { ...entry.snapshot, data: { ...entry.snapshot.data,
-          sideThreads: entry.snapshot.data.sideThreads.map(item =>
-            item.id === threadId ? { ...item, hasUnreadTurn: false } : item) } }, true);
+          sideThreads: entry.snapshot.data.sideThreads.map(item => {
+            if (item.id !== threadId) return item;
+            const next = { ...item, hasUnreadTurn: false, unread: false };
+            if (next.displayStatus?.state === "unread") delete next.displayStatus;
+            if (next.priority?.attentionState === "unread")
+              next.priority = { ...next.priority, attentionState: next.priority.active ? "active" : "idle" };
+            return next;
+          }) } }, true);
       }
     },
     removeThread(threadId) {

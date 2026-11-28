@@ -146,7 +146,9 @@ export function sidebarSnapshot(value) {
   const projects = value.projects.filter(project => !project.synthetic);
   const projectIds = new Set(projects.map(project => project.id));
   const displayThread = item => {
-    const { status, priority, hasUnreadTurn, sideThreadAttention, requests, queuedMessages, queuedEdits, ...display } = item;
+    // 占用必须由本次后台读取确认，冷启动缓存不能恢复旧锁图标或跨 iframe 的旧状态投影。
+    const { status, priority, hasUnreadTurn, sideThreadAttention, requests, queuedMessages, queuedEdits,
+      externalWriter, displayStatus, ...display } = item;
     if (value.nativeBridge === "harness" && display.projectId && !projectIds.has(display.projectId))
       display.projectId = null;
     return display;

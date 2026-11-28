@@ -1934,6 +1934,19 @@ class SessionHoldersTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 discovery.control({"subtype": "holders", "native_id": self.NATIVE, "own": ["x"] * 9})
 
+    def test_batch_occupancy_keeps_session_identity_and_refreshes_after_release(self):
+        other = "99999999-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as root:
+            self.register(root, os.getpid())
+            discovery = NativeDiscovery(root)
+            request = {"subtype": "holders", "native_ids": [self.NATIVE, other], "own": []}
+            self.assertEqual(discovery.control(request)["externalWriters"], {self.NATIVE: True, other: False})
+            (Path(root) / "sessions" / f"{os.getpid()}.json").unlink()
+            self.assertEqual(discovery.control(request)["externalWriters"], {self.NATIVE: False, other: False})
+            for invalid in ["not-an-array", ["not-a-uuid"], [self.NATIVE] * 4097]:
+                with self.assertRaises((ValueError, RuntimeError)):
+                    discovery.control({**request, "native_ids": invalid})
+
 
 
 class ReleaseHoldersTests(unittest.TestCase):

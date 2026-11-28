@@ -169,40 +169,61 @@ pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> 
     false
 }
 
+pub(crate) fn local_session_occupancy(
+    gemini_root: &Path, native_ids: &[String],
+) -> std::collections::BTreeMap<String, bool> {
+    native_ids.iter().filter(|id| valid_native_id(id)).map(|id|
+        (id.clone(), is_local_session_occupied(gemini_root, id))).collect()
+}
+
 /// WSL 内只读核对指定 Antigravity 会话是否正被其他进程占用（检查 `presence/<id>.lock` 的 `flock` 与 `/proc/*/fd` 打开的 `.db`）。
 pub(crate) async fn is_wsl_session_occupied(
     distribution: &str,
     user: &str,
     native_id: &str,
 ) -> bool {
+    wsl_session_occupancy(distribution, user, &[native_id.to_owned()]).await
+        .and_then(|states| states.get(native_id).copied()).unwrap_or(false)
+}
+
+pub(crate) async fn wsl_session_occupancy(
+    distribution: &str,
+    user: &str,
+    native_ids: &[String],
+) -> Option<std::collections::BTreeMap<String, bool>> {
     if !cfg!(windows)
-        || !valid_native_id(native_id)
+        || native_ids.is_empty() || native_ids.len() > 128
+        || native_ids.iter().any(|id| !valid_native_id(id))
         || !super::super::preferences::valid_distribution_name(distribution)
         || user.is_empty()
         || user.contains('\0')
     {
-        return false;
+        return None;
     }
-    const SCRIPT: &str = r#"import fcntl, os, sys
-nid = sys.argv[1]
+    // 用户要求列表显示占用；每批最多 128 个、各不超过 128 字符的 ID，避免超过 Windows 命令行长度，并只扫描一次 /proc。
+    // 与单会话详情共用锁/句柄判定；不创建锁、不读取正文或凭据，失败保持未知。
+    const SCRIPT: &str = r#"import fcntl, json, os, sys
+nids = sys.argv[1:]
+states = dict.fromkeys(nids, False)
 home = os.path.expanduser("~")
 dirs = ("antigravity", "antigravity-cli", "antigravity-ide")
-for d in dirs:
-    lp = os.path.join(home, ".gemini", d, "presence", nid + ".lock")
-    if os.path.isfile(lp) and not os.path.islink(lp):
-        try:
-            fd = os.open(lp, os.O_RDWR)
+for nid in nids:
+    for d in dirs:
+        lp = os.path.join(home, ".gemini", d, "presence", nid + ".lock")
+        if os.path.isfile(lp) and not os.path.islink(lp):
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except BlockingIOError:
-                print("OCCUPIED:lock")
-                sys.exit(0)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-targets = {os.path.realpath(os.path.join(home, ".gemini", d, "conversations", nid + ".db")) for d in dirs}
+                fd = os.open(lp, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    states[nid] = True
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+targets = {os.path.realpath(os.path.join(home, ".gemini", d, "conversations", nid + ".db")): nid
+           for nid in nids if not states[nid] for d in dirs}
 my_pid = str(os.getpid())
 for pid in os.listdir("/proc"):
     if not pid.isdigit() or pid == my_pid:
@@ -213,13 +234,12 @@ for pid in os.listdir("/proc"):
             try:
                 dest = os.path.realpath(os.readlink(os.path.join(fd_dir, name)))
                 if dest in targets:
-                    print("OCCUPIED:fd")
-                    sys.exit(0)
+                    states[targets[dest]] = True
             except OSError:
                 continue
     except OSError:
         continue
-print("FREE")
+print(json.dumps(states))
 "#;
     let mut command = tokio::process::Command::new("wsl.exe");
     command
@@ -232,8 +252,8 @@ print("FREE")
             "python3",
             "-c",
             SCRIPT,
-            native_id,
         ])
+        .args(native_ids)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -243,12 +263,9 @@ print("FREE")
     let Ok(Ok(output)) =
         tokio::time::timeout(std::time::Duration::from_secs(4), command.output()).await
     else {
-        return false;
+        return None;
     };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .starts_with("OCCUPIED")
+    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
 }
 
 /// 查找某原生会话 ID 对应的本地 JSONL 转录文件（优先完整版 `transcript_full.jsonl`，超限时回退紧凑版）。
@@ -1625,9 +1642,13 @@ mod tests {
             .unwrap();
         owner.lock().unwrap();
         assert!(is_local_session_occupied(&gemini, "app-sess-1"));
+        let ids = vec!["app-sess-1".into(), "free-sess".into(), "../escape".into()];
+        assert_eq!(local_session_occupancy(&gemini, &ids),
+            [("app-sess-1".into(), true), ("free-sess".into(), false)].into_iter().collect());
         owner.unlock().unwrap();
         drop(owner);
         assert!(!is_local_session_occupied(&gemini, "app-sess-1"));
+        assert_eq!(local_session_occupancy(&gemini, &ids)["app-sess-1"], false);
 
         // 2) Windows 下其他进程持有 conversations/<id>.db 句柄时也应判定为外部占用
         let db_path = convs.join("cli-sess-2.db");

@@ -481,6 +481,10 @@ export function shell() {
       syncSideThreadUnread();
       renderSidebar();
     },
+    onSideThreadState: (threadId, snapshot) => {
+      // 仅接收已核对来源 iframe 的展示摘要；同步侧边菜单，不触发写操作或重建标签。
+      sessionMenu?.updateSideThreadState(threadId, snapshot);
+    },
     openImagePreview,
     openVideoPreview: (trigger, source, poster, name) => openVideoPreview(trigger, source, poster, name, prepareRemoteTunnelAccess),
     copyText
