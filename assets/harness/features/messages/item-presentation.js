@@ -39,12 +39,14 @@ function claudeEventText(item) {
 }
 export function renderTranscriptEvent(item, previous) {
   const node = previous || element("div");
+  const compaction = item.type === "contextCompaction";
+  const view = compaction && item.id && node.compactionView?.id === item.id ? node.compactionView : null;
   const notification = (item.type === "claudeTaskNotification" || item.type === "backgroundTaskContinuation")
     && taskNoticeText(item);
   const claudeEvent = ["claudeLocalCommand", "claudeNotice"].includes(item.type);
   node.className = `transcript-event muted ${item.type === "contextCompaction" ? "context-compaction"
     : notification ? "task-notification" : claudeEvent ? "claude-event" : "model-change"}`;
-  const symbol = icon(item.type === "contextCompaction" ? "compaction" : notification ? "play"
+  const symbol = view?.symbol || icon(item.type === "contextCompaction" ? "compaction" : notification ? "play"
     : item.type === "claudeLocalCommand" ? "terminal" : claudeEvent ? "info" : "model");
   symbol.classList.add("transcript-event-icon");
   // 用户要求切回会话仍显示压缩状态；服务历史可能只有起止时间，不能等下一条实时消息补 completed。
@@ -120,16 +122,25 @@ export function renderTranscriptEvent(item, previous) {
       ? `已根据 Claude 原生实际请求确认${item.remoteInlineEvent ? "，从此处开始使用此配置" : "，此配置用于下方消息"}。`
       : `模型切换可能触发上下文压缩。${item.reason ? ` 原因：${item.reason}` : ""}`;
   }
-  const text = element("span", `transcript-event-label${compacting && item.status !== "failed" ? " working-label" : ""}`, label);
+  const text = view?.text || element("span");
+  text.className = `transcript-event-label${compacting && item.status !== "failed" ? " working-label" : ""}`;
+  if (text.textContent !== label) text.textContent = label;
   // 用户要求压缩信息图标可点击查看原悬停内容，触屏与键盘也能展开；其他事件保持原交互。
-  const compaction = item.type === "contextCompaction";
-  const info = button("", description, event => {
+  const info = view?.info || button("", description, event => {
     event.stopPropagation();
     if (compaction) composerTooltips?.toggleCompaction(event.currentTarget);
   }, "transcript-event-info");
-  if (compaction) info.setAttribute("aria-expanded", "false");
-  info.append(icon("info"));
-  node.replaceChildren(symbol, text, info);
+  // 同一次压缩刷新或进入终态时，必须保留点击固定的原按钮；replaceChildren 即使重新放回同一按钮也会使其失焦。
+  // 仅原位更新文字和提示，不重置 aria-expanded；换事件或首次渲染才重新创建节点。
+  if (!view) {
+    if (compaction) info.setAttribute("aria-expanded", "false");
+    info.append(icon("info"));
+    node.replaceChildren(symbol, text, info);
+    node.compactionView = compaction ? { id: item.id, symbol, text, info } : null;
+  }
+  info.setAttribute("title", description);
+  info.setAttribute("aria-label", description);
+  if (compaction) composerTooltips?.update(info, description);
   node.setAttribute("role", compacting && item.status !== "failed" ? "status" : "note");
   node.setAttribute("aria-label", `${label}。${description}`);
   return node;

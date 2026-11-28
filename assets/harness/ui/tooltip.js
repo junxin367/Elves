@@ -10,6 +10,25 @@ export function installComposerTooltips() {
   const contents = new WeakMap();
   const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]")
     && document.documentElement.dataset.workspaceSidePanelVisible !== "false";
+  const pinnedCompaction = () => pending?.pinned && pending.trigger.closest(".context-compaction");
+  function repositionCompaction() {
+    if (!node || !pinnedCompaction()) return false;
+    const { trigger } = pending;
+    if (!available(trigger)) { close(); return true; }
+    const anchor = trigger.getBoundingClientRect(), view = window.visualViewport;
+    const left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
+    const right = left + (view?.width || window.innerWidth), bottom = top + (view?.height || window.innerHeight);
+    const messages = trigger.closest("#messages")?.getBoundingClientRect();
+    // 固定的压缩气泡随自动滚动和布局更新重新定位；只有原事件真正离开会话可见区时才收起。
+    // 同时检查消息滚动区与 visualViewport，避免侧边 iframe、手机缩放时把已离开的事件钳回屏幕。
+    if (anchor.width <= 0 || anchor.height <= 0
+        || anchor.top >= Math.min(bottom, messages?.bottom ?? bottom)
+        || anchor.bottom <= Math.max(top, messages?.top ?? top)
+        || anchor.left >= Math.min(right, messages ? messages.left + messages.width : right)
+        || anchor.left + anchor.width <= Math.max(left, messages?.left ?? left)) close();
+    else position();
+    return true;
+  }
   function position() {
     if (!pending || !node) return;
     const view = window.visualViewport, left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
@@ -112,7 +131,7 @@ export function installComposerTooltips() {
     if (node.hasAttribute("popover")) node.showPopover();
     position();
     observer = new MutationObserver(() => {
-      if (!available(trigger)) close();
+      if (!repositionCompaction() && !available(trigger)) close();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-workspace-side-panel-visible"] });
@@ -166,6 +185,8 @@ export function installComposerTooltips() {
   });
   document.addEventListener("focusout", event => {
     if (!pending) return;
+    // 同一压缩行被移动或浏览器自动调整焦点时，没有新的聚焦目标不代表用户离开；真实移除由观察器确认。
+    if (pinnedCompaction() && (!event.relatedTarget || node?.contains(event.relatedTarget))) return;
     // 点击固定后的统计允许选择文本；点到卡片内普通文字导致按钮失焦时不能把卡片关闭。
     if (pending.pinned && pending.content) return;
     if (pending.content && (node?.contains(event.relatedTarget) || pending.trigger.contains(event.relatedTarget))) return;
@@ -179,7 +200,7 @@ export function installComposerTooltips() {
   });
   document.addEventListener("pointerdown", event => {
     if (event.target?.closest?.("#session-metrics")) return;
-    if (pending?.content && node?.contains(event.target)) return;
+    if ((pending?.content || pinnedCompaction()) && node?.contains(event.target)) return;
     if (pending?.trigger.closest(".context-compaction") && pending.trigger.contains(event.target)) return;
     close();
   }, true);
@@ -195,13 +216,14 @@ export function installComposerTooltips() {
   }, true);
   document.addEventListener("keydown", () => { if (!pending?.pinned) close(); });
   document.addEventListener("scroll", event => {
-    if (pending?.content && node?.contains(event.target)) return;
-    close();
+    if ((pending?.content || pinnedCompaction()) && node?.contains(event.target)) return;
+    if (!repositionCompaction()) close();
   }, true);
-  window.addEventListener("resize", close);
+  const viewportChanged = () => { if (!repositionCompaction()) close(); };
+  window.addEventListener("resize", viewportChanged);
   window.addEventListener("blur", close);
-  window.visualViewport?.addEventListener("resize", close);
-  window.visualViewport?.addEventListener("scroll", close);
+  window.visualViewport?.addEventListener("resize", viewportChanged);
+  window.visualViewport?.addEventListener("scroll", viewportChanged);
   return { close, update, toggleCompaction, togglePinned,
     clearContent(trigger) { contents.delete(trigger); if (pending?.trigger === trigger) close(); } };
 }

@@ -9400,9 +9400,11 @@ function compactionRenderer(composerTooltips = null) {
       replaceChildren(...nodes) { this.children = nodes; },
       setAttribute(name, value) { this.attributes[name] = value; },
       get textContent() { return this.ownText + this.children.map(node => node.textContent || "").join(""); },
+      set textContent(value) { this.ownText = String(value); this.children = []; },
     };
   }
-  const context = { element, icon: () => element("svg"), composerTooltips,
+  const context = { element, icon: () => element("svg"),
+    composerTooltips: composerTooltips ? { update() {}, ...composerTooltips } : null,
     button: (text, label, action, className) => {
       const control = element("button", className, text);
       control.setAttribute("title", label);
@@ -9439,6 +9441,25 @@ test("Claude 压缩沿用同一正文行，状态和说明不写死执行器且�
   assert.match(node.textContent, /失败/);
   render({ ...base, status: "completed", completed: true, outcome: "noop" }, node);
   assert.match(node.textContent, /无需压缩/);
+});
+
+test("同次压缩刷新和结束复用信息按钮，原位更新固定详情且不重置展开状态", () => {
+  const updates = [], render = compactionRenderer({ update: (trigger, text) => updates.push({ trigger, text }) });
+  const item = { id: "compact-live", type: "contextCompaction", status: "inProgress", completed: false };
+  const row = render(item), [symbol, label, info] = row.children;
+  info.setAttribute("aria-expanded", "true");
+  render({ ...item, compactionModel: "compression-model", preTokens: 20000 }, row);
+  assert.deepEqual(row.children, [symbol, label, info], "刷新不得移除再放回原按钮，否则浏览器仍会触发失焦");
+  assert.equal(info.attributes["aria-expanded"], "true");
+  assert.equal(updates.at(-1).trigger, info);
+  assert.match(updates.at(-1).text, /compression-model[\s\S]*20,000 Token/);
+  render({ ...item, status: "completed", completed: true, preTokens: 20000, postTokens: 1000 }, row);
+  assert.equal(row.children[2], info);
+  assert.equal(info.attributes["aria-expanded"], "true", "压缩完成只更新详情，不等同用户关闭");
+  assert.match(updates.at(-1).text, /已缩短[\s\S]*压缩后：1,000 Token/);
+  render({ ...item, id: "another-compaction" }, row);
+  assert.notEqual(row.children[2], info, "不同压缩事件不能沿用旧气泡身份");
+  assert.equal(row.children[2].attributes["aria-expanded"], "false");
 });
 
 test("压缩提示分行保留同次实际模型和统计，缺失字段不借用当前模型", () => {
@@ -18667,6 +18688,19 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   leave(compaction);
   assert.deepEqual(nodes, [hover], "点击悬停中的图标固定同一提示，移出后保留");
   assert.equal(compaction.getAttribute("aria-expanded"), "true");
+  listeners.get("focusout")({ target: compaction, relatedTarget: null });
+  assert.deepEqual(nodes, [hover], "布局调整造成的无目标失焦不能关闭固定压缩详情");
+  tooltip.update(compaction, `${details}\n压缩后：100 Token`);
+  assert.equal(hover.textContent, `${details}\n压缩后：100 Token`);
+  const fixedTop = hover.style.top, originalCompactionRect = compaction.getBoundingClientRect;
+  compaction.getBoundingClientRect = () => ({ left: 100, top: 240, bottom: 268, width: 120, height: 28 });
+  listeners.get("scroll:capture")({ target: document });
+  assert.deepEqual(nodes, [hover], "自动跟随滚动时复用气泡");
+  assert.notEqual(hover.style.top, fixedTop, "固定气泡跟随仍可见的原事件重新定位");
+  observers.at(-1).callback();
+  assert.deepEqual(nodes, [hover], "正文内容刷新不关闭仍可见的固定气泡");
+  compaction.getBoundingClientRect = originalCompactionRect;
+  tooltip.update(compaction, details);
   listeners.get("pointerover")({ target: trigger, pointerType: "mouse" }); flush();
   assert.deepEqual(nodes, [hover], "展开详情后经过其他提示不抢占");
   press(compaction); tooltip.toggleCompaction(compaction);
@@ -18690,6 +18724,11 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   assert.equal(escape.prevented, true);
   assert.equal(escape.stopped, true);
   assert.equal(nodes.length, 0);
+  tooltip.toggleCompaction(compaction);
+  compaction.getBoundingClientRect = () => ({ left: 100, top: 700, bottom: 728, width: 120, height: 28 });
+  listeners.get("scroll:capture")({ target: document });
+  assert.equal(nodes.length, 0, "原压缩事件滚出可见区域后关闭，而非把旧详情钳回屏幕");
+  compaction.getBoundingClientRect = originalCompactionRect;
   tooltip.toggleCompaction(compaction);
   compaction.isConnected = false; observers.at(-1).callback();
   assert.equal(nodes.length, 0);
