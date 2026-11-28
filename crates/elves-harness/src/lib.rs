@@ -1730,6 +1730,10 @@ impl HarnessController {
                 .accepted(action, &input, &value, &authorization.device.id);
         }
         if codex_request && action == "models" {
+        // 定时消息属于 Harness 自有存储；在三类实例目录合并后统一补摘要，不改变原优先事项名单。
+        if action == "sidebar" && value["ok"] == true {
+            self.scheduled_messages.annotate_sidebar(&mut value).await;
+        }
             instance_settings::filter_models(
                 &mut value,
                 instance_settings::ultra_enabled(&self.state_dir, &creation_instance)?,

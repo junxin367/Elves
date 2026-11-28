@@ -10054,7 +10054,7 @@ function recentSidebarHarness({ disk = storage(), showPinned = false } = {}) {
   return { context, root, sections, section, ids, node, selected, renders, running, pinned, unread, regular, disk };
 }
 
-test("当前主会话收到问答立即显示未读提醒，处理完成后恢复图标且不切换会话", () => {
+test("当前主会话的问答与审批使用独立问号气泡，处理完成后恢复图标且不切换会话", () => {
   const h = recentSidebarHarness();
   h.context.selectedId = h.regular.id;
   h.context.thread = { ...h.regular, requests: [{ id: "question", method: "remote/requestUserInputAsync" }] };
@@ -10062,12 +10062,14 @@ test("当前主会话收到问答立即显示未读提醒，处理完成后恢�
   h.context.syncWorkspaceSidePanelState = () => ++syncs;
   h.context.renderSidebar();
   const row = () => h.root.querySelectorAll(".thread-row").find(node => node.dataset.threadId === h.regular.id);
-  assert.equal(row().querySelector(".thread-state").classList.contains("unread"), true);
+  assert.equal(row().querySelector(".thread-state").classList.contains("waiting"), true);
+  assert.equal(row().querySelector(".thread-state").classList.contains("unread"), false);
+  assert.equal(row().querySelector(".thread-state").dataset.icon, "chatQuestion");
   assert.equal(row().querySelector(".thread-state").title, "等待你的回复");
   h.context.thread.requests = [];
   h.context.renderSidebar();
   assert.equal(row().querySelector(".thread-state"), null);
-  assert.equal(syncs, 2, "包括已读刷新在内的侧栏渲染同步侧边状态");
+  assert.equal(syncs, 5, "包括已读刷新在内的侧栏渲染同步侧边状态");
   assert.equal(h.context.selectedId, h.regular.id);
   assert.deepEqual(h.selected, []);
 });
@@ -10101,6 +10103,7 @@ test("从其他会话点进未读会话：已读回执成功后选中会话的�
   assert.deepEqual(selectedRowStates(h, target.id).filter(state => state !== "none"), [],
     "已读回执成功后，选中会话不能再显示蓝点；以前要切换到别的会话才会消失");
   // 切换到其他会话后同样没有蓝点（旧行为：此时才消失）。
+    sourceSection("function scheduledTimeLabel("),
   h.context.selectedId = h.regular.id; h.context.thread = { id: h.regular.id, requests: [] };
   h.context.renderSidebar();
   assert.deepEqual(selectedRowStates(h, target.id).filter(state => state !== "none"), []);
@@ -10125,6 +10128,20 @@ test("当前会话执行时留在原会话：完成后不残留旧的执行圈�
   // 已读确认成功后：蓝点消失，即使此时会话详情里还是读取时的旧快照。
   h.context.markSidebarThreadReadLocally(id);
   h.context.renderSidebar();
+  assert.equal(row().querySelector(".thread-state").getAttribute("aria-hidden"), null);
+  assert.match(row().querySelector(".thread-link").title, /等待你的回复$/);
+  for (const [requests, label] of [
+    [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批"],
+    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批"],
+    [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批"],
+  ]) {
+    h.context.thread.requests = requests;
+    h.context.renderSidebar();
+    const state = row().querySelector(".thread-state");
+    assert.equal(state.dataset.icon, "chatQuestion");
+    assert.equal(state.title, label);
+    assert.equal(state.getAttribute("aria-label"), label);
+  }
   assert.deepEqual(selectedRowStates(h, id).filter(state => state !== "none"), [], "已读确认后没有蓝点也没有执行圈");
 });
 
@@ -10230,6 +10247,61 @@ test("最近会话更名优先事项，双滑杆固定为最后一个操作，�
 
 test("另一端冷启动保留已读优先事项，同步清除后不因本地已读恢复或旧目录重新加入", async () => {
   const desktop = recentSidebarHarness(), mobile = recentSidebarHarness();
+test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {
+  const h = recentSidebarHarness(), item = h.regular;
+  item.scheduledMessageSummary = { count: 2, nextSendAtMs: Date.now() + 60_000 };
+  const state = () => {
+    h.context.renderSidebar();
+    return h.root.querySelectorAll(".thread-row")
+      .find(row => row.dataset.threadId === item.id).querySelector(".thread-state");
+  };
+  assert.equal(state().dataset.icon, "clock");
+  assert.equal(state().classList.contains("scheduled"), true);
+  assert.equal(state().classList.contains("unread"), false);
+  assert.match(state().title, /^待定时发送 2 条，最近：/);
+  assert.equal(h.ids(h.section("优先事项")).includes(item.id), false, "定时不会自动提升到优先事项");
+  item.hasUnreadTurn = true;
+  assert.equal(state().classList.contains("unread"), true, "未读覆盖定时");
+  item.lastTurnOutcome = { status: "failed" };
+  assert.equal(state().classList.contains("error"), true);
+  item.priority = { attentionState: "active", active: true };
+  assert.equal(state().classList.contains("active"), true);
+  item.requests = [{ method: "item/tool/requestUserInput" }];
+  assert.equal(state().dataset.icon, "chatQuestion");
+  item.requests = []; item.priority = { attentionState: "idle", active: false };
+  item.lastTurnOutcome = null; item.hasUnreadTurn = false;
+  item.scheduledMessageSummary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
+  assert.match(state().title, /^待定时发送 · /);
+  h.context.sidebar.recentPriorityIds.push(item.id);
+  h.context.sidebar.recentPriorityClearableIds = [item.id];
+  state();
+  assert.ok(h.node("clear-recent-priority"), "时钟不阻止清除服务已确认空闲且已读的会话");
+  for (const summary of [null, { count: 0, nextSendAtMs: null }, { count: 1, nextSendAtMs: null }]) {
+    item.scheduledMessageSummary = summary;
+    assert.equal(state(), null, "取消、取回、到期或缺少可靠摘要时不残留时钟");
+  }
+  item.scheduledAtMs = Date.now() + 60_000;
+  assert.equal(state(), null, "未提交的草稿时间不能作为定时状态");
+});
+
+test("任意会话的定时变化均刷新列表，只有当前会话补读定时消息正文", () => {
+  let refreshes = 0;
+  const reloads = [], context = nodeVm.createContext({
+    selectedId: "current", handleRemoteChannelEvent: () => false,
+    scheduleSidebarRefresh: () => refreshes++,
+    reloadScheduledMessages: id => reloads.push(id)
+  });
+  nodeVm.runInContext(sourceSection("function receive(event) {\n  if (handleRemoteChannelEvent(event))"), context);
+  for (const reason of ["created", "updated", "withdrawn", "canceled", "sending", "triggered", "failed"]) {
+    context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "other", reason } });
+  }
+  assert.equal(refreshes, 7);
+  assert.deepEqual(reloads, []);
+  context.receive({ method: "remote/scheduledMessagesChanged", params: { threadId: "current", reason: "created" } });
+  assert.equal(refreshes, 8);
+  assert.deepEqual(reloads, ["current"]);
+});
+
   desktop.running.priority = { attentionState: "idle", active: false };
   desktop.running.hasUnreadTurn = false;
   const server = structuredClone(desktop.context.sidebar);

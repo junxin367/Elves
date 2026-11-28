@@ -183,6 +183,8 @@ export function receive(event) {
     return;
   }
   if (event.method === "remote/scheduledMessagesChanged") {
+    // 用户要求列表时钟随定时新增、撤回、取消和到期更新，未打开的会话也要补读服务端摘要。
+    scheduleSidebarRefresh();
     if (rawParams.threadId === selectedId) void reloadScheduledMessages(selectedId);
     return;
   }

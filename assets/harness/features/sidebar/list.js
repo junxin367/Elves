@@ -33,7 +33,7 @@ import {
   collapsedSidebarSections, markSidebarThreadReadLocally, mergeIncompleteSidebar,
   projectVisibleThreadCounts, recentLimit, search,
   setClientUnreadBadgeRequest, setClientUnreadBadgeTimer, setRecentLimit, setSidebarFilterDeviceId, setSidebarRequest,
-  setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
+  setSidebarVersion, sidebarAttentionState, sidebarWaitingLabel, sidebarScheduledLabel, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
   sidebarRecentDateGroups, sidebarRequest, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
 } from "./list-state.js";
 import { checkThreadDeletion, deleteSidebarThread, threadDeletionConflict } from "./thread-deletion.js";
@@ -189,6 +189,8 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
       filterDeletedSidebar(result, deviceId);
       if (result.projectPreferencesWarning && result.projectPreferencesWarning !== sidebar?.projectPreferencesWarning)
         notice(result.projectPreferencesWarning, true);
+      if (result.scheduledMessagesError && result.scheduledMessagesError !== sidebar?.scheduledMessagesError)
+        notice(result.scheduledMessagesError, true);
       if (JSON.stringify(sidebar) !== JSON.stringify(result)) {
         setSidebar(result);
         cacheDisplayData("sidebar", "main", sidebarSnapshot(result));
@@ -274,8 +276,9 @@ export function renderSidebar() {
   // 而 thread.priority 只是上一次读取会话详情时的快照，不会跟着更新。用户要求进入会话后蓝点立即消失、
   // 当前会话执行完成不留蓝点；以前这里用 thread.priority 覆盖，已读回执成功后选中会话的蓝点（或执行圈）
   // 会一直停在旧快照上，直到切换到别的会话才消失。Codex 会话详情带 priority，Claude 没有，所以只有 Codex 复现。
-  const attentionFor = item => sidebarAttentionState(item.id === thread?.id && Array.isArray(thread.requests)
-    ? { ...item, requests: thread.requests } : item);
+  const attentionItemFor = item => item.id === thread?.id && Array.isArray(thread.requests)
+    ? { ...item, requests: thread.requests } : item;
+  const attentionFor = item => sidebarAttentionState(attentionItemFor(item));
   restoreSidebarPreferences();
   filterDeletedSidebar(sidebar);
   filterSideThreadSidebar(sidebar);
@@ -352,13 +355,19 @@ export function renderSidebar() {
     container.append(title);
     if (attention !== "idle") {
       const active = attention === "active";
-      const state = attention === "error" ? icon("warning")
+      // 用户要求等待回复／审批改用静态问号气泡，不能再复用未读蓝点；各会话分组共用此入口。
+      const state = attention === "waiting" ? icon("chatQuestion") : attention === "scheduled" ? icon("clock")
+        : attention === "error" ? icon("warning")
         : element("span", `thread-state${active ? " active" : " unread"}`);
       state.classList.add("thread-state", attention);
-      state.title = attention === "waiting" ? "等待你的回复"
+      state.title = attention === "waiting" ? sidebarWaitingLabel(attentionItemFor(item))
+        : attention === "scheduled" ? sidebarScheduledLabel(item)
         : attention === "error" ? item.lastTurnOutcome?.kind === "rateLimit" ? "触发流量限制" : "执行失败"
         : active ? "正在运行" : "有未读消息";
+      state.removeAttribute("aria-hidden");
       state.setAttribute("role", "img"); state.setAttribute("aria-label", state.title);
+      // 状态位悬停会让出给“…”按钮；等待类型和定时时间同步到标题提示，鼠标仍可查看。
+      if (["waiting", "scheduled"].includes(attention)) title.title = `${item.title} · ${state.title}`;
       container.append(state);
     }
     if (!session.readOnly) {
@@ -464,14 +473,16 @@ export function renderSidebar() {
     // 用户要求独立客户端、网页和 Android 共用优先事项。冷启动/恢复只投影服务名单；
     // 旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
     const priorityIds = new Set(Array.isArray(sidebar.recentPriorityIds) ? sidebar.recentPriorityIds
-      : mergedRecent.filter(item => item.priority?.eligible !== false && attentionFor(item) !== "idle").map(item => item.id));
+      : mergedRecent.filter(item => item.priority?.eligible !== false
+        && !["idle", "scheduled"].includes(attentionFor(item))).map(item => item.id));
     // 日期分组始终按原生最近活动展示；仅打开旧会话不重排，也不继承桌面的手动会话顺序。
     const recent = sortThreads(mergedRecent.filter(matches), "updated_at");
     const recentById = new Map(recent.map(item => [item.id, item]));
     const priority = [...priorityIds].flatMap(id => recentById.has(id) ? [recentById.get(id)] : []);
     const knownClearable = new Set(sidebar.recentPriorityClearableIds || []);
     const clearIds = new Set(mergedRecent.filter(item => priorityIds.has(item.id)
-      && knownClearable.has(item.id) && attentionFor(item) === "idle").map(item => item.id));
+      // 定时尚未派发仍是空闲：只增加状态图标，不改变已有“清除已读会话”的服务端判定。
+      && knownClearable.has(item.id) && ["idle", "scheduled"].includes(attentionFor(item))).map(item => item.id));
     const actions = element("span", "priority-section-actions");
     const scope = privateInputScope(session);
     if (priority.some(item => clearIds.has(item.id))) {

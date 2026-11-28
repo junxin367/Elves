@@ -1,6 +1,6 @@
 //! 已有会话的一次性定时消息：独立保存，到期后复用普通 send 流程。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -126,6 +126,60 @@ impl ScheduledMessages {
             )
         });
         Ok(json!({"ok":true,"threadId":thread_id,"messages":messages}))
+    }
+
+    pub(crate) async fn annotate_sidebar(&self, sidebar: &mut Value) {
+        let state = self.state.lock().await;
+        let mut summaries: HashMap<&str, (usize, u64)> = HashMap::new();
+        // 用户要求会话列表显示已保存的待定时发送：只统计尚未派发的记录，不含草稿、失败或重启后待核对的发送。
+        // 只输出数量与最近时间，不把正文、附件或设备身份带进列表；三个分组使用同一份存储快照。
+        for message in state
+            .stored
+            .messages
+            .iter()
+            .filter(|message| message.status == "scheduled" && !message.dispatch_started)
+        {
+            let summary = summaries
+                .entry(&message.thread_id)
+                .or_insert((0, message.send_at_ms));
+            summary.0 += 1;
+            summary.1 = summary.1.min(message.send_at_ms);
+        }
+        let annotate = |row: &mut Value| {
+            let Some(row) = row.as_object_mut() else {
+                return;
+            };
+            let summary = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| summaries.get(id))
+                .copied();
+            row.insert(
+                "scheduledMessageSummary".into(),
+                if state.load_failed {
+                    Value::Null
+                } else {
+                    json!({"count":summary.map_or(0, |value| value.0),
+                    "nextSendAtMs":summary.map(|value| value.1)})
+                },
+            );
+        };
+        for key in ["recent", "pinnedThreads"] {
+            for row in sidebar[key].as_array_mut().into_iter().flatten() {
+                annotate(row);
+            }
+        }
+        for project in sidebar["projects"].as_array_mut().into_iter().flatten() {
+            for row in project["threads"].as_array_mut().into_iter().flatten() {
+                annotate(row);
+            }
+        }
+        // 定时存储故障不阻断会话目录；页面明确报告缺失状态，也不能把旧时钟当作仍在等待发送。
+        sidebar["scheduledMessagesError"] = if state.load_failed {
+            json!("定时消息存储暂不可用，无法确认待定时发送状态，请重启 Harness 后重试")
+        } else {
+            Value::Null
+        };
     }
 
     pub(crate) async fn action(
@@ -917,6 +971,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sidebar_summary_counts_only_saved_messages_awaiting_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut running = message(4, "thread-a", 50, 4, 1);
+        running.status = "running".into();
+        let mut unknown = message(5, "thread-a", 50, 5, 1);
+        unknown.status = "unknown".into();
+        let mut failed = message(6, "thread-a", 50, 6, 1);
+        failed.status = "error".into();
+        let mut recovering = message(7, "thread-a", 50, 7, 1);
+        recovering.dispatch_started = true;
+        let store = store_with(
+            directory.path(),
+            vec![
+                message(1, "thread-a", 100, 1, 1),
+                message(2, "thread-a", 200, 2, 1),
+                message(3, "thread-b", 300, 3, 1),
+                running,
+                unknown,
+                failed,
+                recovering,
+            ],
+        );
+        let mut sidebar = json!({
+            "recent":[{"id":"thread-a"},{"id":"thread-b"},{"id":"thread-empty"}],
+            "pinnedThreads":[{"id":"thread-a"}],
+            "projects":[{"threads":[{"id":"thread-a"}]}]
+        });
+        store.annotate_sidebar(&mut sidebar).await;
+        let expected = json!({"count":2,"nextSendAtMs":100});
+        assert_eq!(sidebar["recent"][0]["scheduledMessageSummary"], expected);
+        assert_eq!(
+            sidebar["pinnedThreads"][0]["scheduledMessageSummary"],
+            expected
+        );
+        assert_eq!(
+            sidebar["projects"][0]["threads"][0]["scheduledMessageSummary"],
+            expected
+        );
+        assert_eq!(
+            sidebar["recent"][1]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":300})
+        );
+        assert_eq!(
+            sidebar["recent"][2]["scheduledMessageSummary"],
+            json!({"count":0,"nextSendAtMs":null})
+        );
+        store
+            .remove("thread-a", &Uuid::from_bytes([1; 16]).to_string())
+            .await
+            .unwrap();
+        store.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(
+            sidebar["recent"][0]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":200})
+        );
+        store.remove_thread("thread-a").await;
+        store.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(sidebar["recent"][0]["scheduledMessageSummary"]["count"], 0);
+        assert_eq!(store.claim_due(300).await.len(), 1);
+        store.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(
+            sidebar["recent"][1]["scheduledMessageSummary"]["count"], 0,
+            "派发中不再显示待定时发送"
+        );
+        let recovered = ScheduledMessages::new(directory.path()).unwrap();
+        recovered.annotate_sidebar(&mut sidebar).await;
+        assert_eq!(
+            sidebar["recent"][1]["scheduledMessageSummary"]["count"], 0,
+            "重启后待核对的发送不能变回时钟"
+        );
+        recovered.state.lock().await.load_failed = true;
+        recovered.annotate_sidebar(&mut sidebar).await;
+        assert!(sidebar["recent"][0]["scheduledMessageSummary"].is_null());
+        assert!(
+            sidebar["scheduledMessagesError"]
+                .as_str()
+                .unwrap()
+                .contains("无法确认")
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_waits_for_its_running_batch_and_running_messages_cannot_be_canceled() {
         let directory = tempfile::tempdir().unwrap();
         let store = store_with(
@@ -1178,6 +1314,11 @@ mod tests {
             if action == "send" && self.send_fails.load(Ordering::SeqCst) {
                 return Err(ApiError::new(409, "会话已被其他应用打开").into());
             }
+            if action == "sidebar" {
+                return Ok(json!({"ok":true,"complete":true,"recent":[
+                    {"id":"01234567-89ab-4cde-8123-456789abcdef"}],
+                    "pinnedThreads":[],"projects":[]}));
+            }
             Ok(json!({"ok":true,"threadId":payload["threadId"]}))
         }
     }
@@ -1254,6 +1395,15 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(created["state"], "completed", "{created}");
+        let authorization = controller.authorization(device.clone(), None);
+        let sidebar = controller
+            .call_authorized("sidebar", json!({}), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(
+            sidebar["recent"][0]["scheduledMessageSummary"],
+            json!({"count":1,"nextSendAtMs":send_at})
+        );
         let original = &created["result"]["message"];
         let mut edit_headers = axum::http::HeaderMap::new();
         edit_headers.insert(
@@ -1281,6 +1431,14 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(edited["state"], "completed", "{edited}");
+        let sidebar = controller
+            .call_authorized("sidebar", json!({}), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(
+            sidebar["recent"][0]["scheduledMessageSummary"]["nextSendAtMs"],
+            edited["result"]["message"]["sendAtMs"]
+        );
         assert_eq!(
             edited["result"]["message"]["id"], original["id"],
             "编辑原位保存，不删除再创建"
@@ -1291,6 +1449,11 @@ mod tests {
         );
         let due = store.claim_due(crate::now_ms() + 120_000).await;
         assert_eq!(due.len(), 1);
+        let sidebar = controller
+            .call_authorized("sidebar", json!({}), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(sidebar["recent"][0]["scheduledMessageSummary"]["count"], 0);
         store.dispatch(&controller, due[0].clone()).await;
         let sends = || {
             bridge

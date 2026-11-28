@@ -46,6 +46,7 @@
 @property --notice-error-bg{syntax:"<color>";inherits:true;initial-value:#fdecec}
 @property --notice-error-text{syntax:"<color>";inherits:true;initial-value:#991b1b}
 @property --notice-error-border{syntax:"<color>";inherits:true;initial-value:#dc2626}
+@property --warning{syntax:"<color>";inherits:true;initial-value:#a56200}
 @property --danger{syntax:"<color>";inherits:true;initial-value:#b42318}
 @property --green{syntax:"<color>";inherits:true;initial-value:#168350}
 /* 用户要求卡片、页面、侧栏和控件同帧过渡。300ms 是原有整页时长，JS 等实际过渡结束；期间不叠加控件自己的颜色动效。 */
@@ -56,7 +57,7 @@ html.theme-transition{
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
-    --notice-error-bg,--notice-error-text,--notice-error-border,--danger,--green;
+    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green;
   transition-duration:300ms;
   transition-timing-function:linear
 }
@@ -73,6 +74,8 @@ html.theme-transition{
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
+/* 等待回复／审批的琥珀色由 appearanceThemeColors 按侧栏底色派生；启动阶段使用浅色基准。 */
+:root{--warning:#a56200}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -748,6 +751,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-state{width:10px;height:10px;flex-shrink:0;margin-right:4px;border-radius:50%}
 .thread-state.active{border:1.5px solid var(--muted);border-top-color:transparent;animation:thread-spin 1s linear infinite}
 .thread-state.unread{width:6px;height:6px;background:#3076df}
+/* 用户选定问号气泡和未读之后的定时时钟均为 14px 静态图标；外框与 SVG 同步，
+   行选择器避免被后面的通用 12px 图标规则缩小，不套用未读的 6px 蓝点或执行动画。 */
+.thread-row>.thread-state.waiting,.thread-row>.thread-state.scheduled{width:14px;height:14px;border-radius:0}
+.thread-state.waiting>svg,.thread-state.scheduled>svg{width:14px;height:14px}
 .thread-state.error{width:14px;height:14px;color:var(--danger);border-radius:0}
 .thread-state.error>svg{width:14px;height:14px}
 .thread-state-header{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;color:var(--danger)}
@@ -755,6 +762,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-row>.ui-icon,.project-header>.ui-icon{width:12px;height:12px;color:var(--muted);margin-right:4px}
 /* 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。 */
 .thread-row>.thread-state.error{color:var(--danger)}
+.thread-row>.thread-state.waiting{color:var(--warning)}
+.thread-row>.thread-state.scheduled{color:var(--muted)}
 .project-header{margin-top:0;border-radius:var(--radius-control)}
 .project-title{display:flex;gap:8px;align-items:center;min-height:32px;padding:6px 8px;font-weight:400;line-height:20px}
 .project-title>.ui-icon{width:16px;height:16px;color:var(--muted)}
