@@ -1,4 +1,6 @@
-import { fitMediaPreview, bindMediaPreviewDismiss, openVideoPreview } from "./attachments.js";
+import { mediaPreviewContainsPoint } from "./attachments.js";
+import { enableImagePreviewZoom } from "./ui/image-zoom.js";
+import { bindImageContextMenu } from "./ui/media-menu.js";
 // 工作区预览只接受服务端声明的结构；本页不提供原文件下载，也不把远程路径当作宿主机命令。
 const tag = (name, text = "") => Object.assign(document.createElement(name), { textContent: text });
 const button = (name, act, disabled = false) => {
@@ -107,24 +109,52 @@ export function formatNav(v,bar,load) {
     button("下一页",()=>load({sheet,page:index+1}),p ? !p.more : index+1>=pages));
   if(v.kind==="pdfPage"&&v.textAvailable)bar.append(button("提取文字",()=>load({representation:"text"})));
 }
-export function mountPicture(v,body) {
-  const img=tag("img");img.alt=v.path;img.className="file-page-picture";
-  let enlarged=null;
-  if(v.kind==="pdfPage") {img.src=v.dataUrl;body.append(img);return ()=>{img.removeAttribute("src");};}
-  if(v.localOriginal || v.thumbnail){img.src=v.localOriginal?v.resource:v.thumbnail;body.append(img);}
-  else body.append(tag("p","没有可用的静态缩略图。"));
-  const open=button("查看原图",()=>{
-    if(enlarged)return;
-    const d=tag("dialog"),panel=tag("div"),full=tag("img"),close=button("关闭",()=>d.close());
-    d.className="image-preview-dialog";d.setAttribute("aria-label","原图");panel.className="video-preview-panel";close.className="image-preview-close";
-    full.alt=v.path;full.src=v.resource;panel.append(close,full);d.append(panel);document.body.append(d);d.showModal();
-    const layout=fitMediaPreview(d,panel,full,()=>({width:v.width,height:v.height}));
-    const dismiss=bindMediaPreviewDismiss(d,full);
-    enlarged=()=>{layout.dispose();dismiss();full.removeAttribute("src");d.remove();enlarged=null;};
-    d.onclose=()=>enlarged?.();full.onerror=()=>{full.alt="原图载入失败，请重新打开文件核对授权";};layout.resize();
-  });
-  img.onclick=()=>open.click();body.append(open);
-  return ()=>{img.removeAttribute("src");enlarged?.();};
+export function mountPicture(v, body, invalidate = () => {}) {
+  const img = tag("img"); img.alt = v.path; img.className = "file-page-picture";
+  if (v.kind === "pdfPage") { img.src = v.dataUrl; body.append(img); return () => img.removeAttribute("src"); }
+  // 用户要求本机与远程都直接在文件标签看图；打开文件即读取已授权原图，取消中转按钮和放大弹窗。
+  const stage = tag("div"); stage.className = "file-preview-stage";
+  const viewport = tag("div"); viewport.className = "file-image-viewport image-preview-viewport";
+  viewport.tabIndex = 0; viewport.setAttribute("role", "group");
+  viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
+  viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
+  img.className = "image-preview-image"; img.draggable = false; img.decoding = "async";
+  img.originalImageSource = v.resource;
+  const status = tag("p"); status.className = "file-preview-status"; status.setAttribute("role", "status");
+  const controller = new AbortController();
+  let retired = false, disposeZoom = null, attempt = 0;
+  const load = () => {
+    ++attempt; disposeZoom?.(); disposeZoom = null;
+    viewport.hidden = true; status.hidden = false; status.textContent = "正在加载图片…";
+    img.classList.remove("image-preview-ready"); img.src = v.resource;
+  };
+  img.onload = () => {
+    if (retired) return;
+    if (!img.naturalWidth || !img.naturalHeight) { status.textContent = "无法确认图片尺寸，请重新打开文件。"; return; }
+    status.hidden = true; viewport.hidden = false;
+    disposeZoom?.(); disposeZoom = enableImagePreviewZoom(viewport, img, mediaPreviewContainsPoint);
+    img.classList.add("image-preview-ready");
+  };
+  img.onerror = async () => {
+    if (retired) return;
+    const current = attempt;
+    if (validResource(v)) {
+      try {
+        const reply = await fetch(v.resource, { method: "HEAD", credentials: "same-origin", cache: "no-store",
+          redirect: "error", signal: controller.signal });
+        if (retired || current !== attempt) return;
+        if ([401, 403, 404, 409, 410].includes(reply.status)) { invalidate(reply.status); return; }
+      } catch { if (retired || current !== attempt) return; }
+    }
+    viewport.hidden = true; status.hidden = false; status.textContent = "图片载入失败，请检查线路后重试。";
+    status.append(button("重试", load));
+  };
+  bindImageContextMenu(viewport, img);
+  viewport.append(img); stage.append(viewport, status); body.append(stage); load();
+  return () => {
+    retired = true; controller.abort(); disposeZoom?.();
+    img.onload = img.onerror = null; img.removeAttribute("src");
+  };
 }
 export function renderArchive(v,body) {
   const list=tag("dl");list.className="file-archive-list";
@@ -132,73 +162,108 @@ export function renderArchive(v,body) {
   if(!v.count)list.append(tag("dt","空压缩包"));body.append(list);
 }
 export function mountFileMedia(v, body, view, invalidate) {
-  const video=v.mime.startsWith("video/"), caption=video?"播放视频":"播放音频";
-  let active=null, retired=false;
-  const trigger=button(caption,()=>{
-    if(retired || active || !validResource(v))return;
-    if(video) {
-      const controller=new AbortController();
-      const handle=openVideoPreview(trigger,v.resource,null,v.path,()=>{},{
-        position:view.mediaVersion===v.fileVersion?view.mediaTime:0,
-        onStop: time=>{if(Number.isFinite(time)){view.mediaTime=time;view.mediaVersion=v.fileVersion;}},
-        onClose: ()=>{controller.abort();active=null;},
-        onFailure: async code=>{
-          try {
-            const reply=await fetch(v.resource,{method:"HEAD",credentials:"same-origin",cache:"no-store",redirect:"error",signal:controller.signal});
-            if(controller.signal.aborted)return "";
-            if([401,403,404,409,410].includes(reply.status)){active?.stop();invalidate(reply.status);return "";}
-            if(reply.status===429)return "当前设备已有两个播放请求，请暂停其他媒体后重试。";
-            return code===4?"当前设备不支持这种视频格式或编码。":code===3?"视频解码失败，可能已损坏或编码不受支持。":"播放中断，请检查线路后重试。";
-          } catch {return "播放线路暂不可用，请重试。";}
-        }
-      });
-      if(handle)active={stop:()=>{controller.abort();handle.close();}};
-      return;
-    }
-    const dialog=tag("dialog");dialog.className="image-preview-dialog video-preview-dialog file-media-dialog";dialog.setAttribute("aria-label",caption);
-    const panel=tag("div");panel.className="video-preview-panel";
-    const close=button("×",()=>dialog.close());close.className="image-preview-close";close.setAttribute("aria-label","关闭预览");
-    const media=tag("audio");media.controls=true;media.preload="none";media.playsInline=true;
-    media.disablePictureInPicture=true;media.disableRemotePlayback=true;media.setAttribute("controlsList","nodownload noremoteplayback");
-    media.className="file-audio-player";
-    media.addEventListener("contextmenu",e=>e.preventDefault());
-    const status=tag("p","正在加载…");status.setAttribute("role","status");status.className="video-preview-status";
-    const controller=new AbortController();
-    let unbind=null,alive=true;
-    const remember=()=>{if(Number.isFinite(media.currentTime) && media.currentTime>0 && !media.ended){
-      view.mediaTime=media.currentTime;view.mediaVersion=v.fileVersion;
-    }};
-    const stop=()=>{
-      if(!alive)return;alive=false;controller.abort();remember();
-      media.pause();media.removeAttribute("src");media.load();unbind?.();dialog.remove();active=null;
-    };
-    active={dialog,stop};
-    dialog.addEventListener("close",stop,{once:true});
-    panel.append(close,media,status);dialog.append(panel);document.body.append(dialog);dialog.showModal();
-    unbind=bindMediaPreviewDismiss(dialog,media);
-    media.addEventListener("loadedmetadata",()=>{if(view.mediaVersion===v.fileVersion&&view.mediaTime>0)media.currentTime=Math.min(view.mediaTime,media.duration||view.mediaTime);});
-    media.addEventListener("playing",()=>{status.textContent="";});
-    media.addEventListener("timeupdate",remember);
-    media.addEventListener("ended",()=>{view.mediaTime=0;});
-    media.addEventListener("error",async()=>{
-      if(!alive)return;
-      remember();
-      let reason=media.error?.code===4?"当前设备不支持这种媒体格式或编码。":media.error?.code===3?"媒体解码失败，可能已损坏或编码不受支持。":"播放中断，请检查线路后重试。";
-      try {
-        const check=await fetch(v.resource,{method:"HEAD",credentials:"same-origin",cache:"no-store",redirect:"error",signal:controller.signal});
-        if(!alive)return;
-        if([401,403,404,409,410].includes(check.status)){stop();invalidate(check.status);return;}
-        if(check.status===429)reason="当前设备的播放请求过多，请暂停其他媒体后重试。";
-      } catch{if(!alive)return;}
-      status.textContent=reason;status.append(button("重试",()=>{stop();trigger.click();}));
+  const video = v.mime.startsWith("video/");
+  const stage = tag("div"); stage.className = "file-preview-stage";
+  const viewport = tag("div"); viewport.className = "file-media-viewport";
+  const media = tag(video ? "video" : "audio");
+  // 用户要求播放器直接位于文件标签内，按标签剩余宽高适配；不弹窗、不自动播放，也不预取媒体正文。
+  media.className = video ? "file-video-player" : "file-audio-player";
+  media.controls = true; media.preload = "none"; media.playsInline = true; media.tabIndex = 0;
+  media.setAttribute("aria-label", `${video ? "视频" : "音频"}：${v.path}`);
+  media.disablePictureInPicture = true; media.disableRemotePlayback = true;
+  media.setAttribute("controlsList", "nodownload noremoteplayback");
+  media.addEventListener("contextmenu", event => event.preventDefault());
+  const status = tag("p"); status.className = "file-preview-status";
+  status.setAttribute("role", "status"); status.hidden = true;
+  let retired = false, suspended = true, probe = null, attempt = 0, waitingTimer = null;
+  let mediaWidth = 16, mediaHeight = 9;
+  const resize = () => {
+    if (!video || retired || !viewport.clientWidth || !viewport.clientHeight) return;
+    // 未播放时按 16:9 预留播放器；得到真实尺寸后按面板宽高取较小缩放比，控件与实际画面同宽高。
+    // 隐藏会卸载媒体源；保留已确认比例，切回暂停的竖屏视频时不跳回横屏占位。
+    if (media.videoWidth > 0 && media.videoHeight > 0) { mediaWidth = media.videoWidth; mediaHeight = media.videoHeight; }
+    const scale = Math.min(viewport.clientWidth / mediaWidth, viewport.clientHeight / mediaHeight);
+    media.style.width = `${mediaWidth * scale}px`; media.style.height = `${mediaHeight * scale}px`;
+  };
+  const resizeObserver = new ResizeObserver(resize);
+  const visible = () => !document.hidden && body.isConnected && !body.closest("[hidden],[inert]");
+  const remember = () => {
+    if (!media.readyState || !Number.isFinite(media.currentTime)) return;
+    view.mediaTime = media.ended ? 0 : media.currentTime; view.mediaVersion = v.fileVersion;
+  };
+  const clearWaiting = () => { clearTimeout(waitingTimer); waitingTimer = null; };
+  const unload = () => {
+    ++attempt; probe?.abort(); clearWaiting(); remember(); suspended = true;
+    media.pause(); media.removeAttribute("src"); media.load();
+  };
+  const load = () => {
+    if (retired || !visible() || !validResource(v) || !suspended) return;
+    ++attempt; suspended = false; status.hidden = true; status.replaceChildren();
+    // preload=none 保留播放器自身的播放控件，直到用户播放才读取这个已授权同源资源。
+    media.src = v.resource;
+  };
+  const retry = () => {
+    unload(); load();
+    if (!suspended) void media.play().catch(error => {
+      if (!retired && !suspended && !media.error && error.name !== "AbortError")
+        failure("请点击播放器中的播放按钮继续。");
     });
-    // 只在明确点播放后设置同源资源地址；无自动跨 Origin 兜底或下载代替播放。
-    media.src=v.resource;void media.play().catch(()=>{if(alive&&!media.error)status.textContent="请点击播放继续。";});
+  };
+  const failure = reason => {
+    clearWaiting(); status.textContent = reason; status.hidden = false;
+    status.append(button("重试", retry));
+  };
+  media.addEventListener("loadedmetadata", () => {
+    if (retired || suspended) return;
+    resize();
+    if (view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0)
+      media.currentTime = Math.min(view.mediaTime, Number.isFinite(media.duration) ? media.duration : view.mediaTime);
   });
-  body.append(trigger);
-  const hidden=()=>{if(document.hidden || !body.isConnected || body.closest("[hidden],[inert]"))active?.stop();};
-  const watcher=typeof MutationObserver==="function"?new MutationObserver(hidden):null;
-  for(let e=body;e&&watcher;e=e.parentElement)watcher.observe(e,{attributes:true,attributeFilter:["hidden","inert","class"]});
-  document.addEventListener("visibilitychange",hidden);
-  return ()=>{retired=true;watcher?.disconnect();document.removeEventListener("visibilitychange",hidden);active?.stop();};
+  media.addEventListener("play", () => {
+    if (!visible()) { unload(); return; }
+    status.hidden = true;
+  });
+  media.addEventListener("waiting", () => {
+    if (retired || suspended || media.paused) return;
+    status.textContent = "正在加载…"; status.hidden = false; clearWaiting();
+    // 与正文播放器相同：15 秒无进度后提供原地重试，避免网络中断永久停在加载中。
+    waitingTimer = setTimeout(() => {
+      if (!retired && !suspended && !media.paused) failure("播放暂时中断，请检查线路后重试。");
+    }, 15_000);
+  });
+  media.addEventListener("playing", () => { clearWaiting(); status.hidden = true; });
+  media.addEventListener("pause", () => { clearWaiting(); remember(); });
+  media.addEventListener("timeupdate", remember);
+  media.addEventListener("ended", () => { view.mediaTime = 0; });
+  media.addEventListener("error", async () => {
+    if (retired || suspended) return;
+    remember(); clearWaiting();
+    const current = ++attempt;
+    probe?.abort(); probe = new AbortController();
+    let reason = media.error?.code === 4 ? "当前设备不支持这种媒体格式或编码。"
+      : media.error?.code === 3 ? "媒体解码失败，可能已损坏或编码不受支持。" : "播放中断，请检查线路后重试。";
+    try {
+      const check = await fetch(v.resource, { method: "HEAD", credentials: "same-origin", cache: "no-store",
+        redirect: "error", signal: probe.signal });
+      if (retired || current !== attempt) return;
+      if ([401, 403, 404, 409, 410].includes(check.status)) { unload(); invalidate(check.status); return; }
+      if (check.status === 429) reason = "当前设备的播放请求过多，请暂停其他媒体后重试。";
+    } catch { if (retired || current !== attempt) return; }
+    failure(reason);
+  });
+  viewport.append(media); stage.append(viewport, status); body.append(stage);
+  resizeObserver.observe(viewport); resize();
+  const visibility = () => {
+    if (retired) return;
+    if (visible()) load();
+    else if (!suspended) unload();
+  };
+  const watcher = new MutationObserver(visibility);
+  for (let element = body; element; element = element.parentElement)
+    watcher.observe(element, { attributes: true, attributeFilter: ["hidden", "inert", "class"] });
+  document.addEventListener("visibilitychange", visibility); visibility();
+  return () => {
+    retired = true; watcher.disconnect(); resizeObserver.disconnect();
+    document.removeEventListener("visibilitychange", visibility); unload();
+  };
 }

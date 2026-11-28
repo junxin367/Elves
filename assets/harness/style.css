@@ -2484,7 +2484,16 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 .file-preview-paging:not([hidden]),.session-files-range:not([hidden]){display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .file-page-picture{display:block;max-width:100%;max-height:75dvh;object-fit:contain;margin:0 auto}
-.file-media-dialog audio{max-width:100%;width:320px}
+/* 用户要求本机、远程图片和视频直接在文件标签内展示：标题与信息行之外的剩余宽高就是预览边界。
+   不使用窗口 vw/vh；拖动面板或改变窗口时由弹性容器重新分配，图片缩放同步观察这个容器。 */
+.session-files-content.session-files-media-content{display:flex;overflow:hidden}
+.file-preview-stage{display:flex;flex:1;flex-direction:column;position:relative;min-width:0;min-height:0;width:100%;overflow:hidden}
+.file-image-viewport.image-preview-viewport{flex:1;min-width:0;min-height:0;height:auto}
+.file-preview-status{flex-shrink:0;max-width:100%;margin:auto 0;padding:12px 16px;text-align:center;color:var(--muted);font-size:var(--control-font-size-sm);overflow-wrap:anywhere}
+.file-preview-status>button{margin-left:8px}
+.file-media-viewport{position:relative;display:grid;place-items:center;flex:1;min-width:0;min-height:0;width:100%;overflow:hidden}
+.file-video-player{display:block;max-width:100%;max-height:100%;min-width:0;min-height:0;object-fit:contain;background:transparent}
+.file-audio-player{display:block;width:min(100%,480px);max-width:100%}
 .file-archive-list{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px}
 .file-archive-list dt{overflow-wrap:anywhere}
 .file-archive-list dd{margin:0;text-align:end;color:var(--muted)}

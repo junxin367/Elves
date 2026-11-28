@@ -2,6 +2,8 @@
 
 2026-11-28。**用户已确认按下列顺序实施；本机和远程文件面板均不提供“下载原文件”入口。** 下表保留设计目标，不把源码接入或本机自动化测试等同于公网、安装版或 Android 真机验收。
 
+后续用户调整了图片和音视频的交互：直接在文件页内显示并按标签可用宽高适配，不再通过独立按钮进入预览弹窗。当前规则以[文件页内的图片与媒体](product-standards/core/product-behavior.md#文件页内的图片与媒体)为准；下文关于“查看原图”与播放入口的描述保留为首版方案记录。
+
 ## 用户打开的到底是哪份文件
 
 | 入口 | 计划中的行为 |
@@ -72,3 +74,14 @@ HTML、XML 和脚本在“查看源码”里仍是文本，不在已授权工作
 后续设备验证应使用隔离测试项目，不为验收而打开用户正式远程入口；按[工作区工具的内容查看规则](product-standards/sessions/workspace-tools-and-side-sessions.md#内容查看)分别记录实际使用的客户端、线路和编码。
 
 当前实现和既有规则：[文件面板](../assets/harness/session-files.js)、[项目范围与文件读取](../crates/elves-harness/src/workspace.rs)、[Office 与 PDF 解析预算](../crates/elves-harness/src/document_preview.rs)、[图片缩略图](../crates/elves-harness/src/image_preview.rs)、[工作区工具](product-standards/sessions/workspace-tools-and-side-sessions.md#文件与正文引用)、[视频交互](product-standards/core/product-behavior.md#会话视频预览)、[本机窗口](product-standards/clients/windows-workspace.md#启动与本机工作区)。
+
+## 后续页内媒体调整与验证
+
+用户要求本机与远程都直接在文件页查看图片、播放视频，并随标签大小适配。规则已归入[文件页内的图片与媒体](product-standards/core/product-behavior.md#文件页内的图片与媒体)。实现移除了中转按钮和文件媒体弹窗，复用图片缩放手势，播放器按容器与真实画面比例计算尺寸；聊天正文预览继续使用原有弹窗。
+
+参考本机安装的 Codex App `26.1120.6357.0`，不是对全网最新版本或运行界面的判断。包内 `webview/assets/async/696149.6964b1f770.js` 的文件预览分支直接挂载图片，并向媒体组件传入 `videoSizing:"container"`；`429508.1427cfcd51.js` 的 `i3yT` 图片组件使用 `max-h-full max-w-full object-contain`。两份脚本的实际 SHA-256 均与 ASAR 记录一致。REA 清单沿用该安装包的摘要 `c524092e7df40f372081771fe2afe1b2fdf4920c6df014c5432b4517a5330ba0`，清单记录的 8 项外置原生文件摘要矛盾未用于本次界面判断。没有执行或接入 Codex App 内部对象。
+
+- 网页资源门禁通过：160 个资源、153 个 JS 模块的语法、导入导出、分层、循环依赖与预加载校验有效。
+- 现有图片、视频、文件预览相关前端回归 64 项通过。
+- 隔离 Chrome 中 136 项断言通过：使用真实生产文件页与样式、本机／远程元数据夹具和合成 PNG、GIF、SVG、MP4、WAV，覆盖 320px／800px 宽面板、260px 高面板、390px 手机视口、浅深主题截图、横竖画面比例、图片缩放及菜单、播放前零媒体请求、切走释放与返回续播、竖屏切回保持比例、授权失败及迟到结果隔离。这里的本机／远程是响应夹具，不代表已安装客户端、真实远程线路或 Android 真机验收。
+- 修改只在源码工作区，未生成安装包或安装；临时浏览器和测试服务已关闭，临时测试脚本已删除。合成媒体、截图与浏览器日志的删除被本机自动审批拒绝，仍留在本机临时目录，未纳入 Git。

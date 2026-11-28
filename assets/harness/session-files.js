@@ -801,6 +801,7 @@ export function mountSessionFiles({
       if (!enhanced || !windowRequest) retain(key, value); return value;
     } catch (error) {
       if (current() && error.code === 401 && !error.secondaryChannel) {
+        releasePreview?.(); releasePreview = null;
         responses.clear(); views.clear(); body.replaceChildren(); list.replaceChildren(); onUnauthorized?.();
       }
       if (current() && [403, 404, 409, 422].includes(error.code)) responses.delete(key);
@@ -997,7 +998,7 @@ export function mountSessionFiles({
     } catch (error) {
       if (epoch !== fileEpoch || error.name === "AbortError") return;
       if ([401, 403, 404, 409, 422].includes(error.code)) {
-        contentResponse = null; body.replaceChildren(); content.location.set(path);
+        contentResponse = null; renderContent(); content.location.set(path);
       }
       message(fileStatus, `${contentResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
       fileStatus.append(control("重试", () => void openFile(path, line, { recordHistory: false })));
@@ -1025,6 +1026,8 @@ export function mountSessionFiles({
     richRange.replaceChildren(); richRange.hidden = true;
     pageNav.replaceChildren();pageNav.hidden=true;
     const value = contentResponse;
+    // 用户要求媒体直接占用文件标签剩余区域；按容器宽高适配，不借用全窗口弹窗的 vw/vh 上限。
+    body.classList.toggle("session-files-media-content", ["picture", "image", "media"].includes(value?.kind));
     const isSpreadsheet = value?.kind === "spreadsheet", compact = richView.layout !== "original";
     contentControls.classList.toggle("session-files-spreadsheet-controls", isSpreadsheet);
     contentControls.hidden = !value;
@@ -1039,18 +1042,19 @@ export function mountSessionFiles({
     if (!value) return;
     metadata.textContent = [bytesLabel(value.size), value.format].filter(Boolean).join(" · ");
     message(fileStatus, value.message);
+    const invalidatePreview = status => {
+      if (contentResponse !== value) return;
+      responses.clear(); contentResponse = null; renderContent();
+      message(fileStatus, status === 401 || status === 403 ? "文件访问授权已失效" : "文件已变化或不可用，请重新打开", true);
+      if (status === 401) onUnauthorized?.();
+    };
     formatNav(value,pageNav,readWindow);
     if (value.kind === "archive") {
       renderArchive(value,body);
     } else if (value.kind === "picture" || value.kind === "pdfPage") {
-      releasePreview=mountPicture(value,body);
+      releasePreview=mountPicture(value,body,invalidatePreview);
     } else if (value.kind === "media") {
-      releasePreview=mountFileMedia(value,body,richView,status=>{
-        if(contentResponse!==value)return;
-        responses.clear();contentResponse=null;renderContent();
-        message(fileStatus,status===401||status===403?"文件访问授权已失效":"文件已变化或不可用，请重新打开",true);
-        if(status===401)onUnauthorized?.();
-      });
+      releasePreview=mountFileMedia(value,body,richView,invalidatePreview);
     } else if (value.kind === "textWindow") {
       releasePreview = renderTextWindow(value,body,richRange,readWindow,route?.line);
     } else if (["spreadsheet", "document"].includes(value.kind)) {
@@ -1112,10 +1116,8 @@ export function mountSessionFiles({
         message(fileStatus, "图片预览数据无效，请刷新后重试。", true);
         return;
       }
-      const link = node("a", "session-files-image"); link.href = source;
-      const image = node("img"); image.src = source; image.alt = displayWorkspaceName(fileName(value.path));
-      link.append(image); link.onclick = event => { event.preventDefault(); openImagePreview?.(link, image); };
-      body.append(link);
+      // 安全 SVG 与旧服务返回的图片也使用页内查看器，不因响应格式而恢复中转弹窗。
+      releasePreview = mountPicture({ ...value, resource: source }, body, invalidatePreview);
     }
   }
   async function readWindow(options) {
