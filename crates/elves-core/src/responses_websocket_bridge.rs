@@ -291,34 +291,6 @@ pub async fn handle_responses_websocket_connection(
         reject_upgrade(&mut stream, StatusCode::UPGRADE_REQUIRED, message).await?;
         return Ok(());
     }
-    let websocket_endpoint = crate::responses_websocket::responses_websocket_url(
-        crate::responses_websocket::relay_responses_base_url(&relay),
-    );
-    if let Some(endpoint) = websocket_endpoint.as_deref()
-        && let Some(remaining_ms) =
-            crate::protocol_proxy::rate_limit_cooldown_remaining_for_relay(&relay.id, endpoint)
-    {
-        let seconds = remaining_ms.div_ceil(1000).max(1);
-        let message = format!(
-            "上游刚返回 429，本地代理已暂停 Responses WebSocket 建连，请在 {seconds} 秒后重试。"
-        );
-        log_websocket_event(
-            "helper.responses_websocket_rate_limit_cooldown",
-            &relay,
-            remote_addr.as_deref(),
-            &connection_context,
-            Some(&message),
-        );
-        reject_upgrade_with_retry_after(
-            &mut stream,
-            StatusCode::TOO_MANY_REQUESTS,
-            &message,
-            seconds,
-        )
-        .await?;
-        return Ok(());
-    }
-
     let upstream = match open_responses_websocket_upstream_with_initial_retries(
         &relay,
         &request_context,
@@ -331,17 +303,15 @@ pub async fn handle_responses_websocket_connection(
                 .downcast_ref::<crate::responses_websocket::ResponsesWebsocketRateLimitError>()
                 .is_some() =>
         {
-            let seconds = websocket_endpoint
-                .as_deref()
-                .and_then(|endpoint| {
-                    crate::protocol_proxy::rate_limit_cooldown_remaining_for_relay(
-                        &relay.id, endpoint,
-                    )
-                })
-                .map(|remaining_ms| remaining_ms.div_ceil(1000).max(1))
-                .unwrap_or(1);
-            let message =
-                format!("上游返回 429，本地代理已停止重复建连，请在 {seconds} 秒后重试。");
+            // 用户要求（2026-11-29）：上游限流原样交给客户端（状态码、`Retry-After`、正文），
+            // 代理不记录冷却，客户端下一次建连照常打到上游。
+            let rate_limit = error
+                .downcast_ref::<crate::responses_websocket::ResponsesWebsocketRateLimitError>()
+                .expect("guard checked the rate limit error");
+            let message = format!(
+                "Responses WebSocket 上游返回 HTTP {}",
+                rate_limit.status_code
+            );
             log_websocket_event(
                 "helper.responses_websocket_rate_limited",
                 &relay,
@@ -349,11 +319,26 @@ pub async fn handle_responses_websocket_connection(
                 &connection_context,
                 Some(&message),
             );
-            reject_upgrade_with_retry_after(
+            // 握手库可能只读到部分正文；能完整解析为 JSON 时才原样转发。
+            let body = if serde_json::from_slice::<Value>(&rate_limit.body).is_ok() {
+                rate_limit.body.clone()
+            } else {
+                upgrade_rejection_body(&message)?
+            };
+            record_rejected_handshake(
+                &relay,
+                &request_context,
+                request.uri().path(),
+                remote_addr.clone(),
+                rate_limit.status_code,
+                &body,
+                &message,
+            );
+            write_upgrade_rejection(
                 &mut stream,
                 StatusCode::TOO_MANY_REQUESTS,
-                &message,
-                seconds,
+                &body,
+                rate_limit.retry_after.as_deref(),
             )
             .await?;
             return Ok(());
@@ -710,41 +695,6 @@ async fn bridge_responses_websockets(
                     if let (Some(request_payload), Message::Text(text)) =
                         (request_payload.as_ref(), &message)
                     {
-                        if let Some(remaining_ms) = request_payload
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .and_then(|model| request_logger.rate_limit_cooldown_remaining(model))
-                        {
-                            // 用户要求：同一 WS 连接也必须尊重 HTTP/WS 共享的 429 冷却，
-                            // 在本地生成终态而不是把下一条 response.create 再送到已限流线路。
-                            crate::session_transport::observe_native_request(
-                                &relay,
-                                &request_context,
-                                request_payload,
-                                text.len(),
-                            );
-                            let log_id = request_logger.record_request(request_payload, text.as_str());
-                            let seconds = remaining_ms.div_ceil(1000).max(1);
-                            let failure = websocket_rate_limit_failure_message(
-                                request_payload
-                                    .get("model")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                                seconds,
-                            );
-                            if forward_downstream_response(
-                                &mut downstream,
-                                failure,
-                                &request_logger,
-                                log_id.as_deref(),
-                            )
-                            .await?
-                            {
-                                downstream_closed = true;
-                                break 'bridge;
-                            }
-                            continue;
-                        }
                         crate::session_transport::observe_native_request(
                             &relay, &request_context, request_payload, text.len(),
                         );
@@ -2033,10 +1983,9 @@ fn handle_validated_compaction_websocket_message(
         .and_then(|payload| payload.get("type"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let rate_limited = payload.as_ref().is_some_and(|payload| {
-        let body = payload.to_string();
-        crate::protocol_proxy::is_rate_limit_response(None, body.as_bytes())
-    });
+    let rate_limited = payload
+        .as_ref()
+        .is_some_and(crate::protocol_proxy::is_rate_limit_error_payload);
     let transport_failure =
         malformed || closed || matches!(event_type, "response.failed" | "error");
     log_compaction_attempt(
@@ -2643,18 +2592,6 @@ impl WebSocketRequestLogger {
                 .all(|tracked| tracked.record.first_token_ms.is_none())
     }
 
-    fn rate_limit_cooldown_remaining(&self, model: &str) -> Option<u64> {
-        let Ok(state) = self.state.lock() else {
-            return None;
-        };
-        let endpoint = state.endpoint.as_deref()?;
-        crate::protocol_proxy::rate_limit_cooldown_remaining_for_model(
-            &state.relay_id,
-            endpoint,
-            model,
-        )
-    }
-
     fn upstream_replay_block_reason(&self) -> Option<&'static str> {
         let Ok(state) = self.state.lock() else {
             return Some("request_state_unavailable");
@@ -3039,8 +2976,7 @@ impl WebSocketRequestLogger {
         let response_id = websocket_response_id(&payload);
         let terminal = is_terminal_websocket_response_event(event_type);
         let failed = matches!(event_type, "response.failed" | "error");
-        let rate_limited = failed
-            && crate::protocol_proxy::is_rate_limit_response(None, text.as_bytes());
+        let rate_limited = failed && crate::protocol_proxy::is_rate_limit_error_payload(&payload);
         let mut update = None;
         let mut completed_cache_observer = None;
         let Ok(mut state) = self.state.lock() else {
@@ -3053,8 +2989,6 @@ impl WebSocketRequestLogger {
         let Some(log_id) = log_id else {
             return;
         };
-        let relay_id = state.relay_id.clone();
-        let endpoint = state.endpoint.clone();
         if let Some(response_id) = response_id.as_deref() {
             state.has_received_application_response = true;
             state
@@ -3116,18 +3050,6 @@ impl WebSocketRequestLogger {
             }
             tracked.record.error = websocket_response_error(&payload, event_type);
             tracked.log_after_transport_timeout("terminal_response", Some(event_type));
-            if rate_limited {
-                if let Some(endpoint) = endpoint.as_deref() {
-                    let _ = crate::protocol_proxy::record_rate_limit_from_upstream(
-                        &relay_id,
-                        endpoint,
-                        tracked.record.model.as_deref().unwrap_or_default(),
-                        Some(429),
-                        None,
-                        text.as_bytes(),
-                    );
-                }
-            }
             update = Some(tracked.record.clone());
             let observer = tracked.cache_observer.take();
             if !failed {
@@ -3521,29 +3443,63 @@ fn websocket_response_error(payload: &Value, event_type: &str) -> Option<String>
         .or_else(|| Some(format!("Responses WebSocket 返回 {event_type}")))
 }
 
-fn websocket_rate_limit_failure_message(model: &str, retry_after_seconds: u64) -> Message {
-    Message::Text(
-        serde_json::json!({
-            "type": "response.failed",
-            "response": {
-                "id": format!("resp_codex_elves_rate_limit_{}", uuid::Uuid::new_v4()),
-                "object": "response",
-                "status": "failed",
-                "model": model,
-                "error": {
-                    "type": "rate_limit_error",
-                    "code": "local_proxy_rate_limit_cooldown",
-                    "status_code": 429,
-                    "message": format!(
-                        "上游刚返回 429，本地代理已暂停向该线路发送请求，请在 {retry_after_seconds} 秒后重试。"
-                    ),
-                    "retry_after_seconds": retry_after_seconds
-                }
-            }
-        })
-        .to_string()
-        .into(),
-    )
+/// 握手阶段被上游拒绝时还没有 `response.create`；用户要求在请求记录里也留下一条，界面上才看得到原因。
+fn record_rejected_handshake(
+    relay: &crate::settings::RelayProfile,
+    request_context: &crate::request_headers::RequestContext,
+    path: &str,
+    remote_addr: Option<String>,
+    status_code: u16,
+    response_body: &[u8],
+    message: &str,
+) {
+    let metadata = crate::proxy_log::extract_request_metadata_with_context(None, request_context);
+    let mut audit = metadata.audit;
+    audit.record_attempt("", Some(status_code), Some(message.to_string()));
+    audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
+    append_websocket_proxy_log_record(&crate::proxy_log::ProxyRequestRecord {
+        audit,
+        id: format!("local-{}", uuid::Uuid::new_v4()),
+        state: crate::proxy_log::ProxyRequestState::Completed,
+        transport: crate::proxy_log::ProxyRequestTransport::Ws,
+        timestamp_ms: crate::proxy_log::current_timestamp_ms(),
+        method: "WS".to_string(),
+        path: path.to_string(),
+        remote_addr,
+        model: None,
+        upstream_request_model: None,
+        upstream_response_model: None,
+        independent_compaction_model: None,
+        independent_compaction_usage: None,
+        reasoning_tokens: None,
+        reasoning_effort: None,
+        reasoning_source: None,
+        remote_compaction_triggered: false,
+        layered_compaction_triggered: false,
+        compaction_requested: false,
+        layered_compaction_retain_tokens: None,
+        layered_compaction_retained_items: None,
+        layered_compaction_retained_chars: None,
+        layered_compaction_before_response_body: None,
+        service_tier: None,
+        relay_id: Some(relay.id.clone()),
+        relay_name: Some(relay.name.clone()),
+        endpoint: crate::responses_websocket::responses_websocket_url(
+            crate::responses_websocket::relay_responses_base_url(relay),
+        ),
+        response_protocol: Some("responses".to_string()),
+        status_code: Some(status_code),
+        first_token_ms: None,
+        duration_ms: None,
+        stream: true,
+        request_bytes: 0,
+        response_bytes: Some(response_body.len()),
+        response_captured_bytes: Some(response_body.len()),
+        response_truncated: false,
+        request_body: String::new(),
+        response_body: String::from_utf8_lossy(response_body).into_owned(),
+        error: Some(message.to_string()),
+    });
 }
 
 fn append_websocket_proxy_log_record(record: &crate::proxy_log::ProxyRequestRecord) {
@@ -4227,21 +4183,26 @@ async fn reject_upgrade(
     status: StatusCode,
     message: &str,
 ) -> anyhow::Result<()> {
-    reject_upgrade_with_retry_after(stream, status, message, 0).await
+    let body = upgrade_rejection_body(message)?;
+    write_upgrade_rejection(stream, status, &body, None).await
 }
 
-async fn reject_upgrade_with_retry_after(
-    stream: &mut TcpStream,
-    status: StatusCode,
-    message: &str,
-    retry_after_seconds: u64,
-) -> anyhow::Result<()> {
-    let body = serde_json::to_vec(&serde_json::json!({
+fn upgrade_rejection_body(message: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
         "status": "failed",
         "message": message,
-    }))?;
-    let retry_after = (retry_after_seconds > 0)
-        .then(|| format!("Retry-After: {retry_after_seconds}\r\n"))
+    }))?)
+}
+
+/// `retry_after` 只传上游给出的原值。
+async fn write_upgrade_rejection(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    body: &[u8],
+    retry_after: Option<&str>,
+) -> anyhow::Result<()> {
+    let retry_after = retry_after
+        .map(|value| format!("Retry-After: {value}\r\n"))
         .unwrap_or_default();
     let response = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4250,7 +4211,7 @@ async fn reject_upgrade_with_retry_after(
         body.len(),
     );
     stream.write_all(response.as_bytes()).await?;
-    stream.write_all(&body).await?;
+    stream.write_all(body).await?;
     stream.shutdown().await?;
     Ok(())
 }

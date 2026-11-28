@@ -19,9 +19,12 @@ pub(crate) const RESPONSES_UPSTREAM_WEBSOCKET_SAFE_MAX_BYTES: usize = 16 * 1024 
 pub type UpstreamResponsesWebsocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// 上游在握手阶段返回 429。用户要求（2026-11-29）原样交给客户端，所以带上上游的等待值和正文。
 #[derive(Debug)]
 pub(crate) struct ResponsesWebsocketRateLimitError {
     pub(crate) status_code: u16,
+    pub(crate) retry_after: Option<String>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl std::fmt::Display for ResponsesWebsocketRateLimitError {
@@ -136,22 +139,6 @@ pub async fn probe_responses_websocket(profile: &RelayProfile) -> ResponsesWebso
             classify_probe_http_status(endpoint, response.status())
         }
         Ok(Err(WebsocketError::Http(response))) => {
-            let status_code = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok());
-            let body = response.body().as_deref().unwrap_or_default();
-            if crate::protocol_proxy::is_rate_limit_response(Some(status_code), body) {
-                let _ = crate::protocol_proxy::record_rate_limit_from_upstream(
-                    &profile.id,
-                    &endpoint,
-                    "",
-                    Some(status_code),
-                    retry_after,
-                    body,
-                );
-            }
             classify_probe_http_status(endpoint, response.status())
         }
         Ok(Err(error)) => unknown_probe_result(endpoint, websocket_error_message(&error)),
@@ -171,8 +158,6 @@ pub async fn open_responses_websocket_upstream_with_request_context(
     request_context: &RequestContext,
 ) -> anyhow::Result<UpstreamResponsesWebsocket> {
     let request = responses_websocket_request(profile, Some(request_context))?;
-    let endpoint = responses_websocket_url(relay_responses_base_url(profile))
-        .unwrap_or_else(|| "responses-websocket".to_string());
     let result = tokio::time::timeout(
         PROBE_TIMEOUT,
         tokio_tungstenite::connect_async_with_config(
@@ -187,22 +172,15 @@ pub async fn open_responses_websocket_upstream_with_request_context(
         Ok(pair) => pair,
         Err(WebsocketError::Http(response)) => {
             let status_code = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok());
-            let body = response.body().as_deref().unwrap_or_default();
-            if crate::protocol_proxy::is_rate_limit_response(Some(status_code), body) {
-                let _ = crate::protocol_proxy::record_rate_limit_from_upstream(
-                    &profile.id,
-                    &endpoint,
-                    "",
-                    Some(status_code),
-                    retry_after,
-                    body,
-                );
+            if status_code == 429 {
                 return Err(anyhow::Error::new(ResponsesWebsocketRateLimitError {
                     status_code,
+                    retry_after: response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .map(ToString::to_string),
+                    body: response.into_body().unwrap_or_default(),
                 }));
             }
             return Err(anyhow::anyhow!(

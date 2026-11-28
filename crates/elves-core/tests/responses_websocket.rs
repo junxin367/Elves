@@ -309,28 +309,33 @@ async fn authentication_and_temporary_http_failures_remain_unknown() {
 }
 
 #[tokio::test]
-async fn local_websocket_handshake_429_cools_down_without_repeating_upstream_connection() {
+async fn local_websocket_handshake_429_is_passed_through_without_a_local_cooldown() {
     let _settings_lock = websocket_settings_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream_listener.local_addr().unwrap();
     let upstream_connections = Arc::new(AtomicUsize::new(0));
     let upstream_count = Arc::clone(&upstream_connections);
     let upstream = tokio::spawn(async move {
-        let (mut stream, _) = upstream_listener.accept().await.unwrap();
-        upstream_count.fetch_add(1, Ordering::SeqCst);
-        let mut request = vec![0_u8; 4096];
-        let _ = stream.read(&mut request).await.unwrap();
-        let body =
-            br#"{"error":{"type":"usage_limit_reached","message":"usage limit reached"}}"#;
-        let response = format!(
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-        stream.shutdown().await.unwrap();
+        // 连续两次建连都要打到上游：上游给出再长的等待时间，代理也不能替它拦截。
+        for _ in 0..2 {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            upstream_count.fetch_add(1, Ordering::SeqCst);
+            let mut request = vec![0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body =
+                br#"{"error":{"type":"usage_limit_reached","message":"usage limit reached"}}"#;
+            let mut response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 86400\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            stream.write_all(&response).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
     });
 
     save_supported_websocket_settings(upstream_address, "gpt-websocket-429");
@@ -339,54 +344,123 @@ async fn local_websocket_handshake_429_cools_down_without_repeating_upstream_con
     settings.active_relay_id = "relay-websocket-429".to_string();
     SettingsStore::default().save(&settings).unwrap();
 
-    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let first_address = first_listener.local_addr().unwrap();
-    let first_server = tokio::spawn(async move {
-        let (mut stream, remote_addr) = first_listener.accept().await.unwrap();
-        let request_bytes = read_upgrade_request(&mut stream).await;
-        handle_responses_websocket_connection(stream, request_bytes, Some(remote_addr))
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, remote_addr) = listener.accept().await.unwrap();
+            let request_bytes = read_upgrade_request(&mut stream).await;
+            handle_responses_websocket_connection(stream, request_bytes, Some(remote_addr))
+                .await
+                .unwrap();
+        });
+        let result = connect_async(format!("ws://{address}/v1/responses")).await;
+        let Err(WebSocketError::Http(response)) = result else {
+            panic!("the upstream 429 must be returned to the client as HTTP 429");
+        };
+        assert_eq!(response.status().as_u16(), 429);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("86400")
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(response.body().as_deref().unwrap_or_default()).unwrap();
+        assert_eq!(body["error"]["type"], "usage_limit_reached");
+        server.await.unwrap();
+    }
+
+    assert_eq!(upstream_connections.load(Ordering::SeqCst), 2);
+    upstream.await.unwrap();
+    // 握手阶段的限流也要出现在请求记录里，界面上才看得到原因。
+    elves_core::proxy_log::flush_pending_records().unwrap();
+    let records = elves_core::proxy_log::read_summaries(10).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|record| record.status_code == Some(429)
+        && record.relay_id.as_deref() == Some("relay-websocket-429")));
+}
+
+#[tokio::test]
+async fn http_429_is_passed_through_and_the_next_request_still_reaches_upstream() {
+    let _settings_lock = websocket_settings_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream_listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        // 第一次限流并要求等一天，第二次额度已恢复：代理不能替上游继续拦截。
+        for (status, body) in [
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"type":"usage_limit_reached","message":"usage limit reached"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"id":"resp_ok","status":"completed","output":[]}"#,
+            ),
+        ] {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let _ = read_upgrade_request(&mut stream).await;
+            let retry_after = if status.starts_with("429") {
+                "Retry-After: 86400\r\n"
+            } else {
+                ""
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+
+    save_supported_websocket_settings(upstream_address, "gpt-http-429");
+    let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = local_listener.local_addr().unwrap().port();
+    drop(local_listener);
+    let _proxy =
+        elves_core::protocol_server::start_on_port(&SettingsStore::default().load().unwrap(), port)
             .await
             .unwrap();
-    });
-    let first_result = connect_async(format!("ws://{first_address}/v1/responses")).await;
-    let Err(WebSocketError::Http(response)) = first_result else {
-        panic!("the first upstream 429 must be returned as a local HTTP 429");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = || async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            http.post(format!("http://127.0.0.1:{port}/v1/responses"))
+                .json(&serde_json::json!({"model": "gpt-http-429", "input": "hi"}))
+                .send(),
+        )
+        .await
+        .expect("the proxy must answer")
+        .unwrap()
     };
-    assert_eq!(response.status().as_u16(), 429);
+
+    let limited = send().await;
+    assert_eq!(limited.status().as_u16(), 429);
     assert_eq!(
-        response
+        limited
             .headers()
             .get("retry-after")
             .and_then(|value| value.to_str().ok()),
-        Some("17")
+        Some("86400")
     );
-    first_server.await.unwrap();
+    let limited: serde_json::Value = limited.json().await.unwrap();
+    assert_eq!(limited["error"]["type"], "usage_limit_reached");
 
-    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second_address = second_listener.local_addr().unwrap();
-    let second_server = tokio::spawn(async move {
-        let (mut stream, remote_addr) = second_listener.accept().await.unwrap();
-        let request_bytes = read_upgrade_request(&mut stream).await;
-        handle_responses_websocket_connection(stream, request_bytes, Some(remote_addr))
-            .await
-            .unwrap();
-    });
-    let second_result = connect_async(format!("ws://{second_address}/v1/responses")).await;
-    let Err(WebSocketError::Http(response)) = second_result else {
-        panic!("the cooldown must reject the next local websocket without dialing upstream");
-    };
-    assert_eq!(response.status().as_u16(), 429);
-    second_server.await.unwrap();
-
-    assert_eq!(upstream_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(send().await.status().as_u16(), 200);
     upstream.await.unwrap();
 }
 
 #[tokio::test]
-async fn local_websocket_terminal_429_blocks_the_next_same_model_request() {
+async fn local_websocket_terminal_429_does_not_block_the_next_request() {
     let _settings_lock = websocket_settings_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream_listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move {
@@ -418,11 +492,24 @@ async fn local_websocket_terminal_429_blocks_the_next_same_model_request() {
             ))
             .await
             .unwrap();
-        let next = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
-        assert!(
-            next.is_err() || matches!(next.unwrap(), Some(Ok(Message::Close(_))) | None),
-            "the second same-model request must not reach the rate-limited upstream"
-        );
+        let second = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the next request must reach the upstream")
+            .unwrap()
+            .unwrap();
+        assert!(second.to_text().unwrap().contains("second"));
+        socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "response.completed",
+                    "response": {"id": "resp-after-rate-limit", "status": "completed", "output": []}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
     });
 
     save_supported_websocket_settings(upstream_address, "gpt-websocket-terminal-429");
@@ -470,15 +557,11 @@ async fn local_websocket_terminal_429_blocks_the_next_same_model_request() {
         .unwrap();
     let second = client.next().await.unwrap().unwrap();
     let Message::Text(second) = second else {
-        panic!("expected local cooldown response.failed");
+        panic!("expected the upstream completion for the second request");
     };
     let second: serde_json::Value = serde_json::from_str(second.as_str()).unwrap();
-    assert_eq!(second["type"], "response.failed");
-    assert_eq!(
-        second["response"]["error"]["code"],
-        "local_proxy_rate_limit_cooldown"
-    );
-    assert_eq!(second["response"]["error"]["status_code"], 429);
+    assert_eq!(second["type"], "response.completed");
+    assert_eq!(second["response"]["id"], "resp-after-rate-limit");
 
     client.close(None).await.unwrap();
     local_server.await.unwrap();

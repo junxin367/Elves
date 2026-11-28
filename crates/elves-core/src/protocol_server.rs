@@ -914,6 +914,7 @@ async fn handle_protocol_proxy_connection_inner(
         let response_protocol_label = response_protocol_label(response_protocol);
         let status_code = upstream.status_code;
         let bridge_remote_compaction_v2 = upstream.bridge_remote_compaction_v2;
+        let upstream_retry_after = upstream.upstream_retry_after();
         let upstream_body = match upstream
             .into_body_bytes_with_idle_timeout(upstream_idle_timeout)
             .await
@@ -1018,7 +1019,7 @@ async fn handle_protocol_proxy_connection_inner(
             } else {
                 upstream_content_type
             };
-            let retry_after = (status_code == 429)
+            let body_wait_seconds = (status_code == 429)
                 .then(|| crate::protocol_proxy::rate_limit_retry_after_seconds(&upstream_body))
                 .flatten();
             let body = if status_code == 429 {
@@ -1027,7 +1028,7 @@ async fn handle_protocol_proxy_connection_inner(
                     &content_type,
                     &upstream_body,
                 );
-                if let Some(seconds) = retry_after {
+                if let Some(seconds) = body_wait_seconds {
                     error["error"]["retryAfterSeconds"] = serde_json::json!(seconds);
                 }
                 serde_json::to_vec(&error)?
@@ -1039,7 +1040,7 @@ async fn handle_protocol_proxy_connection_inner(
                 &status,
                 &content_type,
                 &body,
-                retry_after,
+                upstream_retry_after.as_deref(),
             )
             .await?;
             log_helper_response(
@@ -1078,15 +1079,12 @@ async fn handle_protocol_proxy_connection_inner(
             &upstream_body,
         );
         let body = serde_json::to_vec(&error)?;
-        let retry_after = (status_code == 429)
-            .then(|| crate::protocol_proxy::rate_limit_retry_after_seconds(&upstream_body))
-            .flatten();
         write_http_response_with_retry_after(
             stream,
             &status,
             "application/json; charset=utf-8",
             &body,
-            retry_after,
+            upstream_retry_after.as_deref(),
         )
         .await?;
         log_helper_response(
@@ -2996,6 +2994,7 @@ async fn handle_chat_completions_proxy_connection(
         return Ok(());
     }
 
+    let upstream_retry_after = upstream.upstream_retry_after();
     let body = upstream
         .into_body_bytes_with_idle_timeout(upstream_idle_timeout)
         .await?;
@@ -3005,15 +3004,12 @@ async fn handle_chat_completions_proxy_connection(
             observed_upstream_model(&body, response_protocol, false),
         );
     }
-    let retry_after = (status_code == 429)
-        .then(|| crate::protocol_proxy::rate_limit_retry_after_seconds(&body))
-        .flatten();
     write_http_response_with_retry_after(
         stream,
         &status,
         &content_type,
         &body,
-        retry_after,
+        upstream_retry_after.as_deref(),
     )
     .await?;
     log_helper_response(
@@ -3408,15 +3404,16 @@ async fn write_http_response(
     write_http_response_with_retry_after(stream, status, content_type, body, None).await
 }
 
+/// `retry_after` 只传上游给出的原值（秒数或 HTTP 日期）；代理不自行推算等待时间。
 async fn write_http_response_with_retry_after(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     status: &str,
     content_type: &str,
     body: &[u8],
-    retry_after_seconds: Option<u64>,
+    retry_after: Option<&str>,
 ) -> anyhow::Result<()> {
-    let retry_after = retry_after_seconds
-        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+    let retry_after = retry_after
+        .map(|value| format!("Retry-After: {value}\r\n"))
         .unwrap_or_default();
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n",
