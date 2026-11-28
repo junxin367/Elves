@@ -85,27 +85,51 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId) {
   chevron.classList.add("turn-plan-chevron");
   title.append(chevron);
   const list = existing?.list || element("ul", "turn-plan");
-  // 用户要求任务更新时保留清单自身的滚动位置；只替换条目，不重建滚动容器。
-  const scrollTop = list.scrollTop;
-  list.replaceChildren(...plan.map(step => element("li", step.status,
-    `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)));
-  list.scrollTop = scrollTop;
-  const scrollToLatest = () => {
-    if (block.open && list.isConnected) list.scrollTop = list.scrollHeight;
-  };
+  const view = existing || { block, title, list, scrollTop: 0, followLatest: true, restorePending: false };
   if (!existing) {
     block.append(title, list);
+    // 用户要求默认看到底部待办；切换会话会让离线节点的 scrollTop 归零，因此独立保存位置，
+    // 等节点重新挂载且取得实际尺寸后再恢复。用户上滚查看旧任务时保留其位置，不强制跟随更新。
+    view.rememberScroll = () => {
+      if (view.restorePending || !block.open || !list.isConnected || !(list.clientHeight > 0)) return;
+      view.scrollTop = list.scrollTop;
+      // scrollTop 可含小数，scrollHeight/clientHeight 为整数；1px 仅用于吸收尺寸舍入误差。
+      view.followLatest = list.scrollHeight - list.clientHeight - list.scrollTop <= 1;
+    };
+    view.restoreScroll = () => {
+      if (view.restorePending || !block.open) return;
+      view.restorePending = true;
+      const restore = () => {
+        view.restorePending = false;
+        if (!block.open || !list.isConnected || !(list.clientHeight > 0)) return;
+        list.scrollTop = view.followLatest ? list.scrollHeight : view.scrollTop;
+        view.scrollTop = list.scrollTop;
+      };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
+      else if (typeof queueMicrotask === "function") queueMicrotask(restore);
+      else restore();
+    };
+    list.addEventListener("scroll", view.rememberScroll, { passive: true });
     block.addEventListener("toggle", () => {
       turnPlanExpansion.set(key, block.open);
-      // 用户要求展开任务列表时默认显示底部最新任务；保持展开期间的后续更新位置不变。
-      scrollToLatest();
+      if (block.open) {
+        // 明确展开时重新定位最新任务；仅切回会话仍沿用此前的跟随状态或手动阅读位置。
+        view.followLatest = true;
+        view.restoreScroll();
+      }
     });
-    turnPlanNodes.set(key, { block, title, list });
-    if (block.open) {
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(scrollToLatest);
-      else if (typeof queueMicrotask === "function") queueMicrotask(scrollToLatest);
+    // 首次布局或从隐藏区域恢复可能晚于首帧；真实尺寸出现时补做定位，不在零高度时记下顶部。
+    if (typeof ResizeObserver === "function") {
+      view.resizeObserver = new ResizeObserver(() => view.restoreScroll());
+      view.resizeObserver.observe(list);
     }
+    turnPlanNodes.set(key, view);
   }
+  view.rememberScroll();
+  // 更新只替换任务条目；原来贴底时继续贴底，手动上滚时保留清单自身的阅读位置。
+  list.replaceChildren(...plan.map(step => element("li", step.status,
+    `${step.status === "completed" ? "✓" : step.status === "inProgress" ? "◌" : "○"} ${step.step}`)));
+  view.restoreScroll();
   return block;
 }
 export function legacySentDisplayTurn(turn) {
