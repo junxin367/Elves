@@ -106,6 +106,9 @@ pub(super) struct SideThread {
     pub generation: String,
     pub metadata: Value,
     pub turns: Vec<Value>,
+    // 首条确认接收的文字与默认名来源独立保存，正文事件迟到不能误判成手动命名。
+    naming_prompt: Option<String>,
+    default_title: bool,
     pub metrics: CodexSideMetrics,
     pub closed: bool,
     pub expired: bool,
@@ -132,6 +135,8 @@ mod tests {
             generation: "engine".into(),
             metadata: json!({"id":"side","cwd":"test","name":"侧边聊天","ephemeral":true,"status":{"type":"idle"}}),
             turns: Vec::new(),
+            naming_prompt: None,
+            default_title: true,
             metrics: CodexSideMetrics::default(),
             closed: false,
             expired: false,
@@ -145,6 +150,43 @@ mod tests {
                 "sandboxPolicy":{"type":"readOnly"}}),
             collaboration_mode: json!({"mode":"default","settings":{"developer_instructions":null}}),
         }
+    }
+
+    #[test]
+    fn harness_service_side_naming_remembers_first_accepted_text_without_history() {
+        let mut side = side();
+        for text in ["", "  ", "/compact 保留任务", "/status", "Side conversation boundary.\nparent"] {
+            side.accept_naming_input(text);
+        }
+        assert!(side.naming_prompt.is_none());
+        assert_eq!(side.metadata["name"], "侧边聊天");
+
+        let prompt = format!("  核对  侧边首次命名\n{}  ", "字".repeat(2500));
+        side.accept_naming_input(&prompt);
+        let initial = side.naming_context(true).unwrap();
+        assert!(side.turns.is_empty(), "保存命名输入不能伪造会话正文");
+        assert_eq!(initial["eligible"], true);
+        assert_eq!(initial["titleSource"], "default");
+        assert_eq!(initial["firstUserMessage"].as_str().unwrap().chars().count(), 2000);
+        assert_eq!(initial["title"], crate::conversation_naming::side_title_from_message(&prompt));
+
+        side.accept_naming_input("后续文字不能替换首次命名输入");
+        side.observe(&json!({"method":"turn/started","params":{"turn":{
+            "id":"first","items":[{"id":"native-input","type":"userMessage","text":"迟到的原生包装文字"}]
+        }}}));
+        assert_eq!(side.naming_context(true).unwrap(), initial);
+    }
+
+    #[test]
+    fn harness_service_side_naming_finds_text_after_image_only_turns() {
+        let mut side = side();
+        side.turns = (0..9).map(|index| json!({"id":index.to_string(),"items":[
+            {"type":"userMessage","content":[{"type":"image","url":"image"}]}
+        ]})).collect();
+        side.turns.push(json!({"id":"text","items":[
+            {"type":"userMessage","text":"图片之后的首条有效文字"}
+        ]}));
+        assert_eq!(side.naming_context(true).unwrap()["firstUserMessage"], "图片之后的首条有效文字");
     }
 
     #[test]
@@ -395,6 +437,38 @@ pub(super) struct SideState {
 }
 
 impl SideThread {
+    fn accept_naming_input(&mut self, text: &str) {
+        if self.naming_prompt.is_some() {
+            return;
+        }
+        let Some(prompt) = crate::conversation_naming::first_user_text(text) else {
+            return;
+        };
+        // 默认名和首次命名必须使用同一份已接受的用户文字；控制输入、附件路径和迟到正文不替换它。
+        if self.default_title {
+            self.metadata["name"] =
+                json!(crate::conversation_naming::side_title_from_message(text));
+        }
+        self.naming_prompt = Some(prompt);
+    }
+
+    fn naming_context(&self, initial: bool) -> anyhow::Result<Value> {
+        let first = if initial {
+            self.naming_prompt.clone().or_else(|| {
+                crate::conversation_naming::first_side_user_message(&self.turns)
+            })
+        } else {
+            None
+        };
+        let recent = &self.turns[self.turns.len().saturating_sub(8)..];
+        Ok(json!({
+            "title":self.view()?["title"],"expectedName":self.metadata["name"],
+            "eligible":self.default_title,"titleSource":if self.default_title {"default"} else {"external"},
+            "side":true,"firstUserMessage":first,
+            "messages":if initial {Vec::new()} else {crate::conversation_naming::messages(recent)}
+        }))
+    }
+
     pub fn view(&self) -> anyhow::Result<Value> {
         let mut view = crate::codex_service::normalize_thread_metadata(&self.metadata)?;
         view["viewKind"] = json!("side");
@@ -863,16 +937,16 @@ impl CodexHarness {
         Ok(json!({"ok":true,"thread":thread,"nativeBridge":"harness"}))
     }
 
-    pub(super) async fn naming_turns(&self, id: &str) -> anyhow::Result<Vec<Value>> {
+    pub(super) async fn side_naming_context(&self, id: &str, initial: bool) -> anyhow::Result<Value> {
         let projection = self.projection.lock().await;
         let side = projection
             .sides
             .threads
             .get(id)
             .ok_or_else(|| error(409, "此会话不是服务创建的侧边会话"))?;
-        // 临时侧边不支持原生 thread/turns/list；命名只读取 Harness 已接收的自身轮次，
-        // 不使用父会话历史，也不把内部边界消息写入正文或命名输入。
-        Ok(side.turns.iter().take(8).cloned().collect())
+        // 临时侧边不支持原生历史查询；同一快照只读自身默认名来源和已接受输入，
+        // 不用父会话历史或内部边界，不把命名输入合成会话正文。
+        side.naming_context(initial)
     }
 
     pub(super) async fn side_history(&self, payload: &Value) -> anyhow::Result<Value> {
@@ -1156,6 +1230,8 @@ impl CodexHarness {
             generation: connection.generation.clone(),
             metadata,
             turns: Vec::new(),
+            naming_prompt: None,
+            default_title: true,
             metrics: CodexSideMetrics::default(),
             closed: false,
             expired: false,
@@ -1392,12 +1468,14 @@ impl CodexHarness {
             return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
         }
         permit.commit(|| {
-            projection
+            let side = projection
                 .sides
                 .threads
                 .get_mut(id)
-                .ok_or_else(|| error(409, "此会话不是服务创建的侧边会话"))?
-                .metadata["name"] = json!(title);
+                .ok_or_else(|| error(409, "此会话不是服务创建的侧边会话"))?;
+            side.metadata["name"] = json!(title);
+            // 显式或模型改名后不再是系统默认名，即使文字恰好相同也不能由后续发送覆盖。
+            side.default_title = false;
             Ok(())
         })?;
         projection.side_changed(id);
@@ -1640,17 +1718,8 @@ impl CodexHarness {
         if let Some(sent) = side.sent.get_mut(client) {
             sent.1 = result.clone();
         }
-        // 沿用 Codex App 侧边命名约定：首条已接受的有效文字取 15 个 Unicode 码点，后续消息不覆盖默认名。
-        if side.metadata["name"] == "侧边聊天" {
-            if let Some(text) = payload["prompt"]
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-            {
-                side.metadata["name"] = json!(
-                    super::super::conversation_naming::side_title_from_message(text)
-                );
-            }
-        }
+        // 首条已接受的有效文字取 15 个 Unicode 码点；仅在送达确认后登记，不依赖正文事件到达顺序。
+        side.accept_naming_input(crate::queue_input::prompt(payload).as_str().unwrap_or(""));
         if active.is_none() {
             for key in ["model", "reasoningEffort", "serviceTier"] {
                 if payload[key].is_string() {

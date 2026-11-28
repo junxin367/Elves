@@ -8343,7 +8343,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    result={thread:t,model:'gpt-6.1-sol',reasoningEffort:'high'};break;
  case 'thread/turns/list':
    if(t?.ephemeral&&related.ephemeralHistoryUnavailable){output({id:q.id,error:{code:-32600,message:'ephemeral threads do not support thread/turns/list'}});return;}
-   result=pageRows(t?.turns||[],p,'turns');break;
+    result=pageRows(t?.turns||[],p,'turns');
+    if(sidePolicy.sideUserMessagePending&&(t?.ephemeral||t?.attachedToThreadId))
+      result.data=result.data.map(turn=>({...turn,items:turn.items.filter(item=>item.type!=='userMessage')}));
+    break;
  case 'thread/items/list':{
    result=pageRows(t.turns.find(turn=>turn.id===p.turnId)?.items||[],p,'items');
    result.data=result.data.map(item=>({turnId:t.foreignHistoryTurn?'unrelated-turn':p.turnId,item}));
@@ -8377,7 +8380,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(t.path)fs.appendFileSync(t.path,JSON.stringify({type:'turn_context',payload:{turn_id:turn.id,
      collaboration_mode:p.collaborationMode||{mode:'default',settings:{developer_instructions:null}}}})+'\n');
    t.turns.push(turn);t.status={type:'active'};logTurn(t,'task_started',turn);
-   event('turn/started',{threadId:p.threadId,turn});result={turn};
+    // 侧边回执可能先到、正文条目仍未同步；回归测试不能总在 turn/started 中提前提供完整用户输入。
+    const started=(t.ephemeral||t.attachedToThreadId)&&sidePolicy.sideUserMessagePending?{...turn,items:[]}:turn;
+    event('turn/started',{threadId:p.threadId,turn:started});result={turn:started};
    const prompt=p.input.find(i=>i.type==='text')?.text||'';
    if(prompt.includes('uncertain')){
      setTimeout(()=>finish(p.threadId),20);

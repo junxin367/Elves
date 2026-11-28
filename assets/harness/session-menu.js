@@ -46,7 +46,7 @@ function menuSignature(data) {
 
 export function mountSessionMenu({
   trigger, getContext, getBackgroundTasks, load, openChanges, openBrowser, openFiles, openSubagent, createSideThread, openSideThread,
-  closeSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks
+  closeSideThread, renameSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks
 }) {
   let disposed = false, opened = false, owner = "", authorization = "", context = null, cached = null;
   let suspended = false;
@@ -65,6 +65,7 @@ export function mountSessionMenu({
   const layer = element("div", "session-related-menu-layer");
   const menu = element("div", "session-related-menu");
   const actionMenu = element("div", "session-related-menu session-related-menu-context");
+  const renameAction = element("button", "session-related-menu-item", "重命名");
   const closeAction = element("button", "session-related-menu-item session-related-menu-danger", "关闭会话");
   const id = `session-related-menu-${++menuSequence}`;
   layer.hidden = true;
@@ -72,8 +73,12 @@ export function mountSessionMenu({
   menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "会话菜单");
   actionMenu.hidden = true; actionMenu.setAttribute("role", "menu");
   actionMenu.setAttribute("aria-label", "侧边会话操作");
-  closeAction.type = "button"; closeAction.tabIndex = -1; closeAction.setAttribute("role", "menuitem");
-  actionMenu.append(closeAction); layer.append(menu, actionMenu);
+  for (const action of [renameAction, closeAction]) {
+    action.type = "button"; action.tabIndex = -1; action.setAttribute("role", "menuitem");
+  }
+  // 侧边复用同一重命名弹窗，旧命名保护通过显式“恢复自动命名”解除，不在读取列表时自动清除。
+  renameAction.hidden = typeof renameSideThread !== "function";
+  actionMenu.append(renameAction, closeAction); layer.append(menu, actionMenu);
   trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", id);
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches;
@@ -273,6 +278,7 @@ export function mountSessionMenu({
       button.disabled = !canMutate(context) || (kind === "create"
         && (context.createPending || cached?.data.canCreateSideThread === false || typeof createSideThread !== "function"));
     }
+    renameAction.disabled = !canMutate(context) || typeof renameSideThread !== "function";
     closeAction.disabled = !canMutate(context) || typeof closeSideThread !== "function";
     if (closeAction.disabled) hideContext();
   }
@@ -678,8 +684,9 @@ export function mountSessionMenu({
     // 操作子菜单也按行内偏移跟随，不能在主菜单移动后停留于旧的屏幕坐标。
     contextPosition = position ? { x: position.x - box.left, y: position.y - box.top } : null;
     button.setAttribute("aria-expanded", "true");
-    actionMenu.hidden = false; closeAction.disabled = false; fit();
-    if (opened && !actionMenu.hidden) closeAction.focus();
+    actionMenu.hidden = false; closeAction.disabled = false;
+    renameAction.disabled = typeof renameSideThread !== "function"; fit();
+    if (opened && !actionMenu.hidden) (renameAction.hidden ? closeAction : renameAction).focus();
   }
   function bindSideThread(button, item, expected) {
     button.setAttribute("aria-haspopup", "menu"); button.setAttribute("aria-expanded", "false");
@@ -812,6 +819,13 @@ export function mountSessionMenu({
     event.preventDefault(); event.stopPropagation(); close(true);
   });
   listen(layer, "contextmenu", event => { if (event.target === layer) event.preventDefault(); });
+  listen(renameAction, "click", event => {
+    event.preventDefault(); event.stopPropagation();
+    const item = contextItem, expected = owner;
+    if (!item || renameAction.disabled) return;
+    hideContext(true);
+    invoke(renameSideThread, [item], expected, true);
+  });
   listen(closeAction, "click", event => {
     event.preventDefault(); event.stopPropagation();
     const item = contextItem, expected = owner;

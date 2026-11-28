@@ -8,14 +8,10 @@ impl CodexHarness {
             .run(async {
                 // 首条消息接收后即后台命名；复用本连接新会话的元数据只读重试，不等待首轮完成，
                 // 也不重放创建、发送或标题生成请求。重试范围与时限统一由 runtime::Connection::read 控制。
-                let known_side = self.known_side(id).await;
-                let (thread, name, turns, side) = if known_side {
-                    let detail = self.side_detail(id).await?;
-                    let thread = detail["thread"].clone();
-                    let name = thread["title"].as_str().unwrap_or("").to_owned();
-                    let turns = self.naming_turns(id).await?;
-                    (thread, name, turns, true)
-                } else {
+                if self.known_side(id).await {
+                    return self.side_naming_context(id, initial).await;
+                }
+                let (thread, name, turns, side) = {
                     let raw = self.runtime.read("thread/read", json!({"threadId":id,"includeTurns":false})).await?;
                     let side = crate::codex_service::attached_parent_id(&raw["thread"]).is_some();
                     let thread = if side {
@@ -59,7 +55,9 @@ impl CodexHarness {
                 } else {
                     name.trim().is_empty()
                 };
-                Ok(json!({"title":thread["title"],"expectedName":name,"eligible":eligible,
+                // 持久侧边的正文可能晚于默认名写回；缺少首条文字时只等待同步，不能登记外部或手动保护。
+                let source = if eligible {"default"} else if side && first.is_none() {"unknown"} else {"external"};
+                Ok(json!({"title":thread["title"],"expectedName":name,"eligible":eligible,"titleSource":source,
                     "side":side,"firstUserMessage":if initial { first } else { None },
                     "messages":if initial { Vec::new() } else { super::super::conversation_naming::messages(&turns) }}))
             }).await

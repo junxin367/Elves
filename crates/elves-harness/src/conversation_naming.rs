@@ -356,14 +356,15 @@ pub(super) fn first_user_message(turns: &[Value]) -> Option<String> {
         .iter()
         .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
         .filter(|item| item["type"] == "userMessage")
-        .find_map(|item| {
-            ordinary_text(&item_text(item))
-                .map(|text| text.chars().take(FIRST_INPUT_CHARS).collect())
-        })
+        .find_map(|item| first_user_text(&item_text(item)))
 }
 
 pub(super) fn first_side_user_message(turns: &[Value]) -> Option<String> {
     first_user_message(turns)
+}
+
+pub(super) fn first_user_text(text: &str) -> Option<String> {
+    ordinary_text(text).map(|text| text.chars().take(FIRST_INPUT_CHARS).collect())
 }
 
 fn ordinary_text(text: &str) -> Option<&str> {
@@ -438,6 +439,7 @@ pub(super) async fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn conversation_naming_defaults_and_validation() {
@@ -1080,7 +1082,7 @@ mod tests {
         wait_idle(service).await;
         std::fs::write(
             directory.path().join("side-policy.json"),
-            serde_json::to_vec(&json!({"ephemeralHistoryUnavailable":true})).unwrap(),
+            serde_json::to_vec(&json!({"ephemeralHistoryUnavailable":true,"sideUserMessagePending":true})).unwrap(),
         )
         .unwrap();
         let side_generation = TestGeneration {
@@ -1099,7 +1101,7 @@ mod tests {
             .await
             .unwrap();
         let side_id = side["threadId"].as_str().unwrap().to_owned();
-        controller
+        let sent = controller
             .call_authorized(
                 "send",
                 json!({"threadId":side_id,"prompt":"wait 侧边首次命名","clientUserMessageId":"side-naming"}),
@@ -1116,6 +1118,20 @@ mod tests {
         wait_idle(service).await;
         assert_eq!(native_title(&authorization, &side_id).await, "侧边自动标题");
         assert_eq!(side_generation.inputs.lock().unwrap().len(), 1);
+        assert_eq!(side_generation.inputs.lock().unwrap()[0]["firstUserMessage"], "wait 侧边首次命名");
+        let history = controller.call_authorized("history", json!({"threadId":side_id}), &authorization)
+            .await.unwrap();
+        assert!(first_side_user_message(history["data"].as_array().unwrap()).is_none(),
+            "原生用户正文尚未到达，也应按已接受输入完成首次命名");
+        {
+            let state = service.runtime.lock().unwrap();
+            assert!(!state.saved.records[&side_id].manual);
+            assert_eq!(state.saved.records[&side_id].title_source, "auto");
+        }
+        controller.harness.seed_test_history(json!({"threadId":side_id,"events":[{
+            "method":"item/completed","params":{"threadId":side_id,"turnId":sent["turnId"],
+                "item":{"id":"late-user","type":"userMessage","text":"wait 侧边首次命名"}}
+        }]})).await.unwrap();
         controller.publish_event(compaction(&side_id, "side-boundary", "side-compact"));
         for index in 0..8 {
             controller.publish_event(completed_turn(&side_id, &format!("side-turn-{index}")));
@@ -1126,6 +1142,111 @@ mod tests {
             1,
             "侧边会话不应执行压缩后的标题更新"
         );
+        release_engine(&authorization).await;
+    }
+
+    #[tokio::test]
+    async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_resume() {
+        let (directory, authorization, parent, _) = naming_fixture(false, false).await;
+        let controller = &authorization.controller;
+        let service = &controller.conversation_naming;
+        wait_idle(service).await;
+        let generation = TestGeneration {
+            text: r#"{"title":"恢复侧边自动命名","description":"侧边命名恢复"}"#.into(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: None,
+            inputs: Arc::default(),
+        };
+        *service.test_generation.lock().unwrap() = Some(generation.clone());
+        for (index, legacy) in [false, true].into_iter().enumerate() {
+            let side = controller.call_authorized("createSideThread", json!({"threadId":parent}),
+                &authorization).await.unwrap();
+            let id = side["threadId"].as_str().unwrap();
+            if legacy {
+                let mut state = service.runtime.lock().unwrap();
+                state.saved.records.insert(id.into(), serde_json::from_value(json!({
+                    "manual":true,"side":true,"attempted":false,"owner":authorization.device.id
+                })).unwrap());
+                service.persist(&state).unwrap();
+            } else {
+                controller.call_authorized("rename", json!({"threadId":id,"title":"侧边聊天"}),
+                    &authorization).await.unwrap();
+            }
+            let prompt = "wait 核对手动保护后的首条输入";
+            controller.call_authorized("send", json!({"threadId":id,"prompt":prompt,
+                "clientUserMessageId":"protected-first"}), &authorization).await.unwrap();
+            accepted_for_test(&authorization, id, "protected-first", prompt).await;
+            assert_eq!(generation.inputs.lock().unwrap().len(), index);
+            assert_eq!(native_title(&authorization, id).await,
+                if legacy {side_title_from_message(prompt)} else {"侧边聊天".into()});
+            let reopened = ConversationNaming::new(directory.path()).unwrap();
+            {
+                let state = reopened.runtime.lock().unwrap();
+                let record = &state.saved.records[id];
+                assert!(record.manual, "没有操作来源的旧标记不能自动解除");
+                assert!(!record.attempted);
+                assert_eq!(record.title_source, if legacy {""} else {"manual"});
+            }
+            controller.call_authorized("nameConversation", json!({"threadId":id,"mode":"resume"}),
+                &authorization).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), generation.started.notified()).await.unwrap();
+            wait_idle(service).await;
+            assert_eq!(native_title(&authorization, id).await, "恢复侧边自动命名");
+            assert_eq!(generation.inputs.lock().unwrap().len(), index + 1);
+            assert!(!service.runtime.lock().unwrap().saved.records[id].manual);
+        }
+        release_engine(&authorization).await;
+    }
+
+    #[tokio::test]
+    async fn conversation_naming_persistent_side_waits_for_first_text_without_protection() {
+        let (directory, authorization, parent, _) = naming_fixture(false, false).await;
+        let controller = &authorization.controller;
+        let service = &controller.conversation_naming;
+        wait_idle(service).await;
+        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+            r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
+        let policy = directory.path().join("side-policy.json");
+        std::fs::write(&policy, r#"{"sideUserMessagePending":true}"#).unwrap();
+        let generation = TestGeneration {
+            text: r#"{"title":"持久侧边自动标题","description":"首条正文同步后重试"}"#.into(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: None,
+            inputs: Arc::default(),
+        };
+        *service.test_generation.lock().unwrap() = Some(generation.clone());
+        let side = controller.call_authorized("createSideThread", json!({"threadId":parent}),
+            &authorization).await.unwrap();
+        let id = side["threadId"].as_str().unwrap();
+        let prompt = "wait 持久侧边首条文字";
+        let sent = controller.call_authorized("send", json!({"threadId":id,"prompt":prompt,
+            "clientUserMessageId":"persistent-first"}), &authorization).await.unwrap();
+        accepted_for_test(&authorization, id, "persistent-first", prompt).await;
+        assert!(generation.inputs.lock().unwrap().is_empty());
+        {
+            let state = service.runtime.lock().unwrap();
+            let record = &state.saved.records[id];
+            assert_eq!(record.phase, "retry");
+            assert!(record.retry_at.is_some());
+            assert!(!record.manual);
+            assert!(!record.attempted);
+            assert_ne!(record.title_source, "external");
+        }
+        std::fs::write(&policy, "{}").unwrap();
+        // 正文同步会产生原生事件并使只读缓存失效；仅改夹具文件会在 200ms 缓存内再次读到旧空正文。
+        controller.harness.seed_test_history(json!({"threadId":id,"events":[{
+            "method":"item/completed","params":{"threadId":id,"turnId":sent["turnId"],
+                "item":{"id":"persistent-user","type":"userMessage","text":prompt}}
+        }]})).await.unwrap();
+        assert_eq!(controller.harness.naming_context(id, true).await.unwrap()["firstUserMessage"], prompt);
+        service.runtime.lock().unwrap().saved.records.get_mut(id).unwrap().retry_at = None;
+        accepted_for_test(&authorization, id, "persistent-first", prompt).await;
+        tokio::time::timeout(Duration::from_secs(5), generation.started.notified()).await.unwrap();
+        wait_idle(service).await;
+        assert_eq!(native_title(&authorization, id).await, "持久侧边自动标题");
+        assert_eq!(generation.inputs.lock().unwrap().len(), 1);
+        assert_eq!(generation.inputs.lock().unwrap()[0]["firstUserMessage"], prompt);
+        assert_eq!(service.runtime.lock().unwrap().saved.records[id].messages, 1);
         release_engine(&authorization).await;
     }
 

@@ -4156,6 +4156,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
       sideThreads: [{ id: "old-side", title: "旧侧边缓存" }], canCreateSideThread: false, subagentsComplete: true } },
     entries: new Map([["owner", { subagentsExpanded: true, completedSubagentsExpanded: true }]]),
     owner: "owner", id: "menu", opened: false, message: "",
+    renameAction: new MenuNode(), renameSideThread: undefined,
     closeAction: new MenuNode(), createSideThread() {}, closeSideThread() {}, openSideThread() {}, openSubagent() {},
     openChanges() {}, openFiles() {}, openBrowser() {}, renderSubagentIcon: () => null,
     nonempty: value => typeof value === "string" && !!value,
@@ -5413,6 +5414,7 @@ function sessionMenuPositionHarness({ width = 1200, height = 800, related = fals
       setAttribute: (name, value) => attributes.set(name, value), focus() {} },
     layer: { hidden: false, hasAttribute: () => false, classList: { add() {}, remove() {} } },
     actionMenu: { hidden: true, style: {}, getBoundingClientRect: () => ({ width: 180, height: 40 }) },
+    renameAction: { hidden: true, disabled: true, focus() {} }, renameSideThread: undefined,
     closeAction: { disabled: false, focus() {} },
     listen(_target, name, handler) { listeners.set(name, handler); },
   });
@@ -5570,6 +5572,39 @@ test("侧边会话操作子菜单随所属菜单行移动，保留右键位置�
   assert.equal(context.actionMenu.style.top, "334px");
   context.close(false, true);
   assert.equal(context.actionMenu.hidden, true);
+});
+
+test("侧边重命名入口把目标侧边交给共享弹窗，不因当前主会话不同而改名其他会话", () => {
+  const { context } = sessionMenuPositionHarness(), opened = [];
+  let click, focused = false;
+  Object.assign(context, {
+    owner: "owner", renameSideThread: item => opened.push(item),
+    renameAction: { hidden: false, disabled: false, focus() { focused = true; } },
+    report: error => { throw error; },
+    listen: (target, name, handler) => { assert.equal(target, context.renameAction); assert.equal(name, "click"); click = handler; }
+  });
+  nodeVm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf("  function invoke("),
+    sessionMenuSource.indexOf("  function itemButton("))
+    + sessionMenuSource.slice(sessionMenuSource.indexOf('  listen(renameAction, "click"'),
+      sessionMenuSource.indexOf('  listen(closeAction, "click"')), context);
+  const item = { id: "target-side", title: "原侧边名称" };
+  context.showContext({ setAttribute() {}, getBoundingClientRect: () => ({ left: 900, top: 200, right: 1050, bottom: 232 }) },
+    item, "owner");
+  assert.equal(focused, true);
+  click({ preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(opened, [item]);
+  assert.equal(context.actionMenu.hidden, true);
+  assert.equal(context.contextItem, null);
+  for (const reject of [
+    () => { context.renameAction.disabled = true; },
+    () => { context.owns = () => false; },
+    () => { context.canMutate = () => false; }
+  ]) {
+    context.contextItem = item; context.renameAction.disabled = false;
+    context.owns = () => true; context.canMutate = () => true;
+    reject(); click({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(opened.length, 1, "禁用、授权切换或只读后不能打开写入弹窗");
+  }
 });
 
 test("三个 Claude 与两个 Codex 实例独立迁移、启用和筛选，新类型沿用同一逻辑", () => {

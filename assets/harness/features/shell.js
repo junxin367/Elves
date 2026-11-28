@@ -96,7 +96,7 @@ import {
   setMessagesResizeObserver, setSessionMenu, setSessionTools, setSidebarLayoutCleanup,
   setSyncRelatedSidebarLayout, setTaskPlanScroll, setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, taskPlanScroll, workspaceOpenIn
 } from "./shell-state.js";
-import { changeSidebar, openWorkspaceFileContextMenu, sidebarFilters } from "./sidebar/actions.js";
+import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
 import { markSidebarThreadReadLocally, setSearch } from "./sidebar/list-state.js";
 
@@ -534,6 +534,7 @@ export function shell() {
     openSubagent: item => openRelatedThread(item, "subagent"),
     createSideThread: () => runRelatedOperation("createSideThread"),
     openSideThread: item => openRelatedThread(item, "side"),
+    renameSideThread: item => renameSidebarThread(item),
     closeSideThread: item => runRelatedOperation("closeSideThread", item),
     beforeOpen: () => {
       closePopup(); closeComposerMenus(); closeMobileSidebar({ focus: false }); rememberTransientHistory();
