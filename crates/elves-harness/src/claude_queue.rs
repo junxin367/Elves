@@ -152,22 +152,7 @@ fn image_source(image: &Value) -> String {
 }
 
 fn edit_fingerprint(action: &str, payload: &Value) -> String {
-    let images: Vec<_> = payload["images"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|i| json!([i["name"], i["mime"], i["dataUrl"], i["size"]]))
-        .collect();
-    fingerprint(&json!([
-        action,
-        if action == "editQueued" {
-            payload["prompt"].as_str().map(str::trim)
-        } else {
-            None
-        },
-        payload["retainedImageSources"],
-        images
-    ]))
+    crate::queue_input::operation_fingerprint(action, payload)
 }
 
 fn required<'a>(payload: &'a Value, key: &str) -> anyhow::Result<&'a str> {
@@ -187,7 +172,7 @@ impl Message {
             .collect();
         json!({"id":self.id,"clientUserMessageId":self.payload["clientUserMessageId"],
             "action":if self.compact {"compact"} else {"send"},
-            "text":if self.compact {json!("压缩上下文")} else {self.payload["prompt"].clone()},
+            "text":if self.compact {json!("压缩上下文")} else {crate::queue_input::prompt(&self.payload).clone()},
             "createdAt":self.created_at,"remoteQueueSource":"remote",
             "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
             "pausedReason":if self.reason.is_empty() {
@@ -196,13 +181,18 @@ impl Message {
             "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
             "submission":{"status":match self.state.as_str() {
                 "sending"=>"sending","unknown"=>"outcome-unknown",_=>"queued"}},
-            "context":{"prompt":self.payload["prompt"],"imageAttachments":images},
+            "context":{"prompt":crate::queue_input::prompt(&self.payload),"imageAttachments":images,
+                "fileAttachments":crate::queue_input::files(&self.payload),"skills":self.payload["skills"],
+                "composerDraft":self.payload["composerDraft"],"completeInput":true},
             "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
                 "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})
     }
 }
 
 impl RemoteQueue {
+    pub(super) fn delivery_pending(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+    }
     pub(super) fn is_awaiting_compaction(&self) -> bool {
         self.awaiting_compaction.is_some()
     }
@@ -479,7 +469,8 @@ impl RemoteQueue {
             .filter(|(_, e)| e.state == "editing")
             .map(|(id, e)| {
                 json!({"editId":id,"messageId":e.original.id,"state":e.state,
-                "originalText":e.original.payload["prompt"],"createdAt":e.original.created_at})
+                "originalText":crate::queue_input::prompt(&e.original.payload),"createdAt":e.original.created_at,
+                "message":e.original.view(self.paused)})
             })
             .collect()
     }
@@ -628,6 +619,7 @@ impl Claude {
         result["operationPending"] = json!(false);
         result["operationFingerprint"] = edit.and_then(|e| e.fingerprint.clone()).into();
         result["result"] = edit.map(|e| e.result.clone()).unwrap_or(Value::Null);
+        result["message"] = edit.filter(|e| e.state == "editing").map(|e| e.original.view(c.remote_queue.paused)).unwrap_or(Value::Null);
         Ok(result)
     }
 
@@ -1201,30 +1193,32 @@ impl RemoteQueue {
     fn edit(&mut self, action: &str, payload: &Value) -> anyhow::Result<Value> {
         let mut response = json!({"ok":true});
         if action == "reorderQueued" {
+            let visible: Vec<_> = self.messages.iter().filter(|m| m.state != "editing").collect();
             let ids = payload["messageIds"].as_array().context("队列顺序无效")?;
             let expected = payload["expectedMessageIds"]
                 .as_array()
                 .context("缺少队列顺序基线")?;
             anyhow::ensure!(
-                ids.len() == self.messages.len()
-                    && expected.len() == self.messages.len()
-                    && self
-                        .messages
+                ids.len() == visible.len()
+                    && expected.len() == visible.len()
+                    && visible
                         .iter()
                         .zip(expected)
                         .all(|(m, id)| id == &json!(m.id))
                     && ids.iter().collect::<HashSet<_>>().len() == ids.len()
-                    && self
-                        .messages
+                    && visible
                         .iter()
                         .all(|m| matches!(m.state.as_str(), "queued" | "paused"))
                     && ids
                         .iter()
-                        .all(|id| self.messages.iter().any(|m| id == &json!(m.id))),
+                        .all(|id| visible.iter().any(|m| id == &json!(m.id))),
                 "队列顺序已变化，请刷新后重试"
             );
-            self.messages
-                .sort_by_key(|m| ids.iter().position(|id| id == &json!(m.id)).unwrap());
+            let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
+            reordered.sort_by_key(|m| ids.iter().position(|id| id == &json!(m.id)).unwrap());
+            for (slot, message) in self.messages.iter_mut().filter(|m| m.state != "editing").zip(reordered) {
+                *slot = message;
+            }
             return Ok(response);
         }
         if matches!(
@@ -1261,13 +1255,7 @@ impl RemoteQueue {
             if action == "cancelQueuedEdit" {
                 *message = edit.original.clone();
             } else {
-                let mut edited = message.payload.clone();
-                edited["prompt"] = json!(
-                    payload["prompt"]
-                        .as_str()
-                        .context("消息正文格式无效")?
-                        .trim()
-                );
+                let mut edited = crate::queue_input::edit_content(&message.payload, payload, true)?;
                 let original: Vec<_> = edit.original.payload["images"]
                     .as_array()
                     .into_iter()
@@ -1322,6 +1310,16 @@ impl RemoteQueue {
                     result: response.clone(),
                 },
             );
+            if action == "editQueued" && self.paused {
+                // 用户再次发送只授权这条编辑稿；原任务失败/停止留下的其他消息继续暂停。
+                for other in &mut self.messages {
+                    if other.id != response["messageId"].as_str().unwrap_or("") && other.state == "queued" {
+                        other.state = "paused".into();
+                        other.reason = "原队列已暂停，请手动重试".into();
+                    }
+                }
+                self.paused = false;
+            }
             return Ok(response);
         }
         let message_id = required(payload, "messageId")?;
@@ -1343,7 +1341,7 @@ impl RemoteQueue {
             "排队压缩不能编辑，只能删除或调整顺序"
         );
         anyhow::ensure!(
-            payload["originalText"] == self.messages[index].payload["prompt"]
+            &payload["originalText"] == crate::queue_input::prompt(&self.messages[index].payload)
                 && payload["clientUserMessageId"]
                     == self.messages[index].payload["clientUserMessageId"]
                 && payload["createdAt"] == self.messages[index].created_at,
@@ -1376,7 +1374,8 @@ impl RemoteQueue {
                 result: Value::Null,
             },
         );
-        Ok(json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing"}))
+        Ok(json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
+            "message":self.edits[edit_id].original.view(self.paused)}))
     }
 }
 
@@ -2154,7 +2153,7 @@ mod tests {
             compact: false,
             id: "images".into(),
             payload: json!({"prompt":"原图","clientUserMessageId":"images",
-            "images":[images[0],images[1]]}),
+            "images":[images[0],images[1]],"files":[{"kind":"file","name":"old.txt","path":"/tmp/old.txt","size":1}]}),
             created_at: 1,
             device_id: "device".into(),
             key_id: "key".into(),
@@ -2185,13 +2184,19 @@ mod tests {
             .edit(
                 "editQueued",
                 &json!({"editId":"edit-images","prompt":"修改",
-            "retainedImageSources":[image_source(&images[1])],"images":[images[2]]}),
+            "retainedImageSources":[image_source(&images[1])],"images":[images[2]],
+            "skills":[],"files":[{"kind":"file","name":"new.txt","path":"/tmp/new.txt","size":1}],"retainedFileSources":[]}),
             )
             .unwrap();
         assert_eq!(
             queue.messages[0].payload["images"],
             json!([images[1], images[2]])
         );
+        assert_eq!(queue.messages[0].payload["files"].as_array().unwrap().len(), 1);
+        assert!(!queue.messages[0].payload["prompt"].as_str().unwrap().contains("old.txt"));
+        assert_eq!(queue.messages[0].view(false)["text"], "修改");
+        assert!(queue.edit("editQueued", &json!({"editId":"edit-images","prompt":"修改","skills":[],"files":[]})).is_err(),
+            "终态回执不能忽略附件差异");
     }
 
     #[test]

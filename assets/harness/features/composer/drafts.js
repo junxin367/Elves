@@ -162,7 +162,8 @@ export function persistQueuedEditDraft(edit, remove = false) {
       job.again = false;
       if (generation !== recoveryGeneration || scope !== recoveryScope) return;
       // 普通草稿和队列编辑使用不同记录；编辑文字时不能覆盖其他窗口后来保存的普通输入。
-      const value = { ...job.edit, message: { ...job.edit.message }, backup: { ...job.edit.backup }, recoveryScope: scope };
+      const { hydrating, completing, ...savedEdit } = job.edit;
+      const value = { ...savedEdit, message: { ...job.edit.message }, backup: { ...job.edit.backup }, recoveryScope: scope };
       if (job.remove) await recoveryStore.remove(scope, "queue-edit", edit.editId);
       else await recoveryStore.put(scope, [{ kind: "queue-edit", id: edit.editId, value }]);
       draftStorageError = "";
@@ -179,7 +180,8 @@ export function persistQueuedEditDraft(edit, remove = false) {
 }
 export function persistQueuedEdits(required = false) {
   try {
-    if (queuedEdits.size) sessionStorage.setItem("codex-elves-queue-edits", JSON.stringify([...queuedEdits.values()]));
+    if (queuedEdits.size) sessionStorage.setItem("codex-elves-queue-edits",
+      JSON.stringify([...queuedEdits.values()].map(({ hydrating, completing, ...edit }) => edit)));
     else sessionStorage.removeItem("codex-elves-queue-edits");
   } catch {
     if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
@@ -192,8 +194,23 @@ export function persistQueuedEdits(required = false) {
 export function rememberQueuedMessageEdit(required = false) {
   if (editingQueuedMessage?.state !== "editing" || !$("#prompt")) return;
   editingQueuedMessage.text = $("#prompt").value;
+  // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
+  editingQueuedMessage.skills = selectedSkills.map(skill => ({ ...skill }));
   editingQueuedMessage.attachments = composerAttachmentSnapshot();
+  editingQueuedMessage.draftRevision = (editingQueuedMessage.draftRevision || 0) + 1;
   persistQueuedEdits(required);
+}
+export async function preserveEndedQueuedDraft(edit, draft) {
+  // 另一窗口结束编辑不等于本页修改已经提交；独立保存为可恢复输入，不覆盖普通草稿。
+  const record = { id: `queue-${randomId()}`, action: "send", payload: { threadId: edit.threadId },
+    deviceId: edit.deviceId, recoveryScope: recoveryScope || privateInputScope(session),
+    draft, recoveryReason: "queue-edit-ended", time: Date.now() };
+  failedInputRecoveries.set(record.id, record);
+  try { await recoveryStore.put(record.recoveryScope, [{ kind: "failed", id: record.id, value: record }]); }
+  catch (error) {
+    record.sessionRecovery = true;
+    persistSmallInputRecoveries();
+  }
 }
 export function matchingDraft(draft, payload) {
   // Skill 跨过空白时可能得到相同 prompt，回执还需核对提交时的实际位置。

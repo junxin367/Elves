@@ -16,6 +16,7 @@ export function validQueuedMessageEdit(edit) {
   return !!edit && typeof edit.threadId === "string" && typeof edit.editId === "string"
     && typeof edit.deviceId === "string" && typeof edit.message?.id === "string"
     && typeof edit.originalText === "string" && typeof edit.text === "string"
+    && validSkillSelection(edit.skills)
     && typeof edit.backup?.text === "string" && validSkillSelection(edit.backup.skills)
     && (edit.backup.goalMode == null || typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))
     && (!(edit.imageRemoval === true || edit.imageEditing === true)
@@ -34,10 +35,16 @@ export function restoreQueuedEdits() {
   } catch {}
 }
 export async function queuedEditFingerprint(action, payload) {
-  const value = JSON.stringify([action, action === "editQueued" ? payload.prompt.trim() : null,
+  const parts = [action, action === "editQueued" ? payload.prompt.trim() : null,
     payload.retainedImageSources ?? null,
-    (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size])]);
-  return sha256Hex(value);
+    (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size])];
+  if (["skills", "files", "retainedFileSources", "composerDraft"].some(key => Object.hasOwn(payload, key)))
+    parts.push({ skills: payload.skills ?? null, files: payload.files ?? null,
+      retainedFileSources: payload.retainedFileSources ?? null, composerDraft: payload.composerDraft ?? null,
+      stagedImages: (payload.images || []).map(image => image.staged ?? null) });
+  const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+  return sha256Hex(JSON.stringify(canonical(parts)));
 }
 export function syncEditableMessageMetadata() {
   // 任意历史编辑能力由逐条原生元数据提供；不能再用“最后一条”的单值覆盖全部消息。

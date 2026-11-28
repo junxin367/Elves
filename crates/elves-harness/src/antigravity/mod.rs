@@ -266,6 +266,7 @@ impl Conversation {
             "remoteQueue": true,
             "queueEditRecovery": true,
             "queuedImageEditing": true,
+            "queuedDraftEditing": true,
             "queuedImageRemoval": true,
             "compact": true,
             "sessionPermissions": true,
@@ -1318,12 +1319,15 @@ impl Antigravity {
                 "ok": true,
                 "threadId": id,
                 "editId": edit_id,
-                "state": edit.state,
+                "editState": edit.state, "operationPending": false,
+                "operationFingerprint": edit.fingerprint,
+                "canResume":edit.state == "editing", "canDismiss":edit.state != "editing",
                 "message": edit.original.view(c.remote_queue.paused),
                 "result": edit.result,
             }));
         }
-        Ok(json!({ "ok": true, "threadId": id, "editId": edit_id, "state": "missing" }))
+        Ok(json!({ "ok": true, "threadId": id, "editId": edit_id, "editState": "missing",
+            "operationPending":false,"canResume":false,"canDismiss":true }))
     }
 
     pub(crate) async fn queue_send_state(&self, payload: &Value) -> anyhow::Result<Value> {
@@ -3497,7 +3501,7 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    let res = conv.remote_queue.begin_edit(message_id, edit_id)?;
+                    let res = conv.remote_queue.begin_edit(message_id, edit_id, payload)?;
                     self.persist_locked(&saved, None).await?;
                     res
                 };
@@ -3527,7 +3531,7 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    let res = conv.remote_queue.cancel_edit(edit_id)?;
+                    let res = conv.remote_queue.cancel_edit(edit_id, payload)?;
                     self.persist_locked(&saved, None).await?;
                     res
                 };
@@ -3542,6 +3546,9 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if payload["confirmed"] != true || conv.remote_queue.edits.get(edit_id).is_some_and(|e| e.state == "editing") {
+                        return Err(error(409, "编辑尚未结束，不能清除取回草稿"));
+                    }
                     let res = conv.remote_queue.dismiss_edit(edit_id);
                     self.persist_locked(&saved, None).await?;
                     res
@@ -3909,7 +3916,7 @@ impl Antigravity {
                 Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
             }
             "deleteThread" => {
-                if c.active() {
+                if c.active() || c.remote_queue.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
                     return Err(error(409, "请先停止 Antigravity 当前任务后再移除会话"));
                 }
                 // 参考 Claude CLI 处理：关闭活跃连接并从 Elves 列表及缓存中移除，原生本地会话历史安全保留。
@@ -3984,6 +3991,7 @@ impl Antigravity {
                 "deleteThread" => {
                     c.deleted = true;
                     c.turns.clear();
+                    c.remote_queue = AntigravityQueue::default();
                 }
                 _ => unreachable!(),
             }
@@ -5337,11 +5345,15 @@ mod tests {
         assert_eq!(m2.id, "m2");
         q.reorder(&["m2".into(), "m1".into()]).unwrap();
         assert_eq!(q.messages[0].id, "m2");
-        q.begin_edit("m2", "edit-1").unwrap();
-        assert_eq!(q.messages.len(), 1);
+        q.begin_edit("m2", "edit-1", &json!({"originalText":"second","clientUserMessageId":"m2","createdAt":20})).unwrap();
+        assert_eq!(q.snapshot("thread", "epoch")["queuedMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(q.next_ready().unwrap().id, "m1", "取回草稿不能阻塞其他消息");
+        q.reorder(&["m1".into()]).unwrap();
         q.commit_edit("edit-1", &json!({ "prompt": "second edited" }))
             .unwrap();
         assert_eq!(q.messages[0].payload["prompt"], "second edited");
+        assert!(q.commit_edit("edit-1", &json!({"prompt":"second edited","skills":[]})).is_err(),
+            "完成后的不同输入不得当作同一次提交");
         let next = q.next_ready().unwrap();
         assert_eq!(next.id, "m2");
         q.mark_sending(&next.id).unwrap();
@@ -5356,7 +5368,7 @@ mod tests {
         let view = compact_item.view(false);
         assert_eq!(view["action"], "compact");
         assert_eq!(view["text"], "压缩上下文");
-        let err = cq.begin_edit(&compact_item.id, "edit-compact").unwrap_err();
+        let err = cq.begin_edit(&compact_item.id, "edit-compact", &json!({"originalText":null,"clientUserMessageId":null,"createdAt":30})).unwrap_err();
         assert_eq!(err.code, 400);
     }
 

@@ -13,7 +13,8 @@ import { api } from "../api.js";
 import {
   approvalDrafts, approvalReplies, blockingRequestStates, questionDrafts, questionReplyReceipts
 } from "../approval-state.js";
-import { deleteDraft, persistQueuedEdits, recoveryScope } from "../composer/drafts.js";
+import { deleteDraft, failedInputRecoveries, persistQueuedEditDraft, persistQueuedEdits,
+  persistSmallInputRecoveries, recoveryScope } from "../composer/drafts.js";
 import { cancelPromptOptimization, promptOptimizations } from "../composer/prompt-optimization.js";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction.js";
 import { allReceipts, receiptForPayload } from "../conversation/receipt-registry.js";
@@ -54,6 +55,13 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   }
   // showWelcome 会先保存当前草稿；永久删除后再清理，避免把草稿重新留在内存。
   deleteDraft(id);
+  for (const [recoveryId, record] of failedInputRecoveries) {
+    if (record.deviceId !== deviceId || record.payload?.threadId !== id) continue;
+    failedInputRecoveries.delete(recoveryId);
+    if (recoveryScope && !record.sessionRecovery)
+      void recoveryStore.remove(recoveryScope, "failed", recoveryId).catch(error => notice(error.message, true));
+  }
+  try { persistSmallInputRecoveries(); } catch (error) { notice(error.message, true); }
   const removedGoalRecovery = goalComposerRecoveries.get(id);
   goalComposerRecoveries.delete(id);
   if (persistGoalComposerRecoveries() && removedGoalRecovery?.recoveryRef && recoveryScope)
@@ -62,7 +70,10 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
     if (JSON.parse(scope)[0] === id) { cancelPromptOptimization(record); promptOptimizations.delete(scope); }
   readMarkRequests.delete(id);
   const queuedEdit = queuedEdits.get(id);
-  if (queuedEdit) queuedEditChecks.delete(queuedEdit.editId);
+  if (queuedEdit) {
+    queuedEditChecks.delete(queuedEdit.editId);
+    void persistQueuedEditDraft(queuedEdit, true).catch(error => notice(error.message, true));
+  }
   queuedEdits.delete(id); persistQueuedEdits();
   compactions.delete(id); persistCompactions();
   blockingRequestStates.delete(key);
@@ -95,7 +106,8 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
 export function threadDeletionConflict(id) {
   // busy/stopping 只属于当前选中的会话；删除其它空闲会话不能被另一会话的执行状态误禁用。
   return selectedId === id && (busy || stopping) || sidebarBusy || !!receiptForPayload({ threadId: id })
-    || compactionLocked(id) || queuedEdits.has(id)
+    // 用户要求取回后的普通草稿不锁住删除；取回请求尚未完成及未知回执仍保留保护。
+    || compactionLocked(id) || queuedEdits.get(id)?.state === "starting"
     || goalEditPending?.deviceId === session?.device.id && goalEditPending.payload.threadId === id
     || [...queuedActionBusy].some(key => key.startsWith(`${id}:`))
     || [...approvalReplies.values()].some(reply => reply.deviceId === session?.device.id && reply.threadId === id
@@ -120,10 +132,11 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
     // Claude 与 Antigravity 均仅从 Elves 会话列表移除并清理 Elves 缓存，原生本地历史保持不变。
     const confirmed = alreadyConfirmed || await confirmAction(
       claude ? "移除 Claude 会话" : antigravity ? "移除 Antigravity 会话" : "删除会话",
-      claude ? `将从远程列表移除“${record.title}”。Claude 原生会话历史仍保留，项目文件不受影响。`
+      (claude ? `将从远程列表移除“${record.title}”。Claude 原生会话历史仍保留，项目文件不受影响。`
         : antigravity ? `将从远程列表移除“${record.title}”。Antigravity 原生会话历史仍保留，项目文件不受影响。`
         // 用户要求全部侧边空闲才允许删除；确认文案同时说明自动关闭侧边及执行中限制。
-        : `将永久删除“${record.title}”、其会话记录、原生子智能体及持久侧边会话，并关闭所属临时侧边会话，项目文件不受影响。此操作不可恢复。主会话或任一侧边会话执行中的任务需先停止，其他客户端占用的会话需在对应客户端处理。确定删除吗？`,
+        : `将永久删除“${record.title}”、其会话记录、原生子智能体及持久侧边会话，并关闭所属临时侧边会话，项目文件不受影响。此操作不可恢复。主会话或任一侧边会话执行中的任务需先停止，其他客户端占用的会话需在对应客户端处理。确定删除吗？`)
+        + " 未发送草稿、取回编辑及待发队列也会一并清理。",
       claude || antigravity ? "移除会话" : "删除会话", true);
     if (!confirmed || session?.device.id !== deviceId || session.readOnly || !connected) return;
     if (threadDeletions.get(key) !== record || threadDeletionConflict(item.id)) return;

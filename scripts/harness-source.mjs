@@ -129,6 +129,12 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     const define = (name, start, end) => {
       if (!Object.hasOwn(context, name)) definitions.push(section(start, end));
     };
+    if (missing("composerInputContent") || missing("queuedMessageInputDraft")) {
+      define("composerPrompt", "function composerPrompt(", "function resizeEditorInput(");
+      if (!Object.hasOwn(context, "composerRemoteAttachmentSources")) context.composerRemoteAttachmentSources = () => [];
+      if (!Object.hasOwn(context, "composerRemoteFileSources")) context.composerRemoteFileSources = () => [];
+      definitions.push(moduleText("features/composer/input-content.js"));
+    }
     if (missing("operationErrorState")) define("operationErrorState", "function operationErrorState(", "function receiptResultState(");
     if (missing("receiptResultState")) define("receiptResultState", "function receiptResultState(", "async function api(");
     if (missing("conversationBackend") || missing("antigravityThreadId")) {

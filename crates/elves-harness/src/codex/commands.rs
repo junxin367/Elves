@@ -967,26 +967,32 @@ impl CodexHarness {
         let change = |data: &mut super::store::Data| {
             let queue = data.queues.entry(id.to_owned()).or_default();
             if action == "reorderQueued" {
+                let visible: Vec<_> = queue.iter().filter(|q| q.state != "editing").collect();
                 let ids = payload["messageIds"]
                     .as_array()
                     .ok_or_else(|| error(400, "队列顺序无效"))?;
                 let expected = payload["expectedMessageIds"]
                     .as_array()
                     .ok_or_else(|| error(400, "缺少队列顺序基线"))?;
-                if ids.len() != queue.len()
-                    || expected.len() != queue.len()
-                    || queue.iter().zip(expected).any(|(q, id)| id != &json!(q.id))
+                if ids.len() != visible.len()
+                    || expected.len() != visible.len()
+                    || visible.iter().zip(expected).any(|(q, id)| id != &json!(q.id))
                     || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
-                    || queue
+                    || visible
                         .iter()
                         .any(|q| !["queued", "paused"].contains(&q.state.as_str()))
                     || ids
                         .iter()
-                        .any(|id| !queue.iter().any(|q| id == &json!(q.id)))
+                        .any(|id| !visible.iter().any(|q| id == &json!(q.id)))
                 {
                     return Err(error(409, "队列顺序已变化"));
                 }
-                queue.sort_by_key(|q| ids.iter().position(|id| id == &json!(q.id)).unwrap());
+                // 只重排仍可见的待发项，取回草稿的槽位留在原处。
+                let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
+                reordered.sort_by_key(|q| ids.iter().position(|id| id == &json!(q.id)).unwrap());
+                for (slot, message) in queue.iter_mut().filter(|q| q.state != "editing").zip(reordered) {
+                    *slot = message;
+                }
                 return Ok(());
             }
             if matches!(
@@ -1012,9 +1018,7 @@ impl CodexHarness {
                 }
                 if edit.state != "editing" {
                     if edit.terminal_fingerprint.as_deref()
-                        != Some(&super::super::hash(&serde_json::to_string(&json!([
-                            action, payload
-                        ]))?))
+                        != Some(&crate::queue_input::operation_fingerprint(action, payload))
                     {
                         return Err(error(409, "这次编辑已按其他内容完成"));
                     }
@@ -1026,8 +1030,13 @@ impl CodexHarness {
                     .find(|q| q.id == edit.message_id && q.state == "editing")
                     .ok_or_else(|| error(409, "编辑中的队列消息已变化"))?;
                 if action == "editQueued" {
-                    message.payload["prompt"] = payload["prompt"].clone();
+                    message.payload = crate::queue_input::edit_content(&message.payload, payload, false)?;
                     let retained = payload["retainedImageSources"].as_array();
+                    if retained.is_some_and(|sources| sources.iter().any(|source|
+                        !edit.original.payload["images"].as_array().into_iter().flatten()
+                            .any(|image| *source == json!(image_source(image))))) {
+                        return Err(error(409, "保留图片的来源已变化"));
+                    }
                     let mut images: Vec<_> = edit.original.payload["images"]
                         .as_array()
                         .into_iter()
@@ -1076,10 +1085,7 @@ impl CodexHarness {
                 response["editState"] = json!(&edit.state);
                 response["messageId"] = json!(&message.id);
                 edit.result = response.clone();
-                edit.terminal_fingerprint =
-                    Some(super::super::hash(&serde_json::to_string(&json!([
-                        action, payload
-                    ]))?));
+                edit.terminal_fingerprint = Some(crate::queue_input::operation_fingerprint(action, payload));
                 if action == "editQueued" {
                     data.authorize_queue_edit(
                         id,
@@ -1143,6 +1149,7 @@ impl CodexHarness {
                 response["editId"] = json!(edit_id);
                 response["editState"] = json!("editing");
                 response["messageId"] = json!(message_id);
+                response["message"] = data.edits[edit_id].original.view();
             } else {
                 queue[index].payload["prompt"] = payload["prompt"].clone();
                 inputs(&queue[index].payload)?;

@@ -583,6 +583,7 @@ function attachmentName(value, fallback = "图片") {
 
 function copyAttachment(entry) {
   if (isLocalInput(entry)) return copyLocalInput(entry);
+  if (isQueuedFile(entry)) return { kind: entry.kind, name: entry.name, size: entry.size, source: entry.source };
   if (entry.kind === "staged-image") return { ...imageAttachmentPayload(entry), kind: entry.kind };
   return entry.kind === "inline"
     ? {
@@ -602,6 +603,13 @@ function copyAttachment(entry) {
         mime: entry.mime || ""
       };
 }
+
+function isQueuedFile(entry) {
+  return ["remote-file", "remote-folder"].includes(entry?.kind)
+    && typeof entry.name === "string" && /^[a-f0-9]{64}$/u.test(entry.source || "");
+}
+
+function isFileAttachment(entry) { return isLocalInput(entry) || isQueuedFile(entry); }
 
 function safeRemoteImages(value) {
   if (!Array.isArray(value)) return [];
@@ -840,14 +848,15 @@ function renderComposerAttachments() {
   for (const [index, entry] of attachments.entries()) {
     const item = document.createElement("figure");
     item.className = "composer-attachment";
-    if (isLocalInput(entry)) {
+    if (isFileAttachment(entry)) {
       // 用户要求文件/文件夹与现有图片同为 40×40；中间分别放两种图标，名称显示在下方。
       item.classList.add("composer-local-attachment");
       const preview = document.createElement("span");
       preview.className = "composer-attachment-preview composer-local-attachment-icon";
-      preview.title = `${entry.kind === "folder" ? "文件夹" : "文件"}：${entry.name}`;
+      const folder = ["folder", "remote-folder"].includes(entry.kind);
+      preview.title = `${folder ? "文件夹" : "文件"}：${entry.name}`;
       preview.setAttribute("aria-label", preview.title);
-      preview.append(icon(entry.kind === "folder" ? "folderClosed" : "document"));
+      preview.append(icon(folder ? "folderClosed" : "document"));
       const caption = document.createElement("figcaption");
       caption.textContent = entry.name; caption.title = entry.name;
       item.append(preview, caption);
@@ -877,7 +886,7 @@ function renderComposerAttachments() {
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "composer-attachment-remove";
-      const label = isLocalInput(entry) ? entry.kind === "folder" ? "文件夹" : "文件" : "图片";
+      const label = isFileAttachment(entry) ? ["folder", "remote-folder"].includes(entry.kind) ? "文件夹" : "文件" : "图片";
       remove.setAttribute("aria-label", `移除${label} ${entry.name}`);
       remove.title = `移除${label}`;
       remove.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>';
@@ -906,7 +915,7 @@ async function addFiles(files) {
       : "当前不能添加图片", true);
     return true;
   }
-  if (attachments.filter(entry => !isLocalInput(entry)).length + candidates.length > MAX_IMAGE_COUNT) {
+  if (attachments.filter(entry => !isFileAttachment(entry)).length + candidates.length > MAX_IMAGE_COUNT) {
     showNotice(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`, true);
     return true;
   }
@@ -1061,7 +1070,7 @@ async function addLocalInputs(read, fallback = null, classifyImages = false) {
 function validateAttachmentBatch(inputs, images) {
   const files = [...attachments.filter(isLocalInput), ...inputs];
   validateLocalInputs(files, { allowStaged: files.some(entry => entry.staged) && desktopStagedInputsSupported() });
-  if (attachments.filter(entry => !isLocalInput(entry)).length + images.length > MAX_IMAGE_COUNT)
+  if (attachments.filter(entry => !isFileAttachment(entry)).length + images.length > MAX_IMAGE_COUNT)
     throw new Error(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`);
   const total = [...attachments, ...images].reduce((sum, entry) => sum + (entry.kind === "inline" ? entry.size : 0), 0);
   if (total > MAX_TOTAL_BYTES) throw new Error("图片总大小不能超过 12 MiB");
@@ -1209,6 +1218,10 @@ export function composerRemoteAttachmentSources() {
     entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : []);
 }
 
+export function composerRemoteFileSources() {
+  return attachments.filter(isQueuedFile).map(entry => entry.source);
+}
+
 export function setComposerAttachments(value = [], { readOnly = false, removableRemote = false } = {}) {
   attachmentVersion += 1;
   localInputUpload?.abort();
@@ -1216,6 +1229,7 @@ export function setComposerAttachments(value = [], { readOnly = false, removable
   readingFiles = false;
   let imageCount = 0;
   attachments = Array.isArray(value) ? value.flatMap(entry => {
+    if (isQueuedFile(entry)) return [copyAttachment(entry)];
     if (isLocalInput(entry)) {
       try { return validateLocalInputs([entry], { allowStaged: desktopStagedInputsSupported() }); } catch { return []; }
     }
@@ -1253,8 +1267,10 @@ export async function attachmentsFromQueuedMessage(message) {
   const images = message?.context?.imageAttachments;
   const files = Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments : [];
   const attachments = files
-    .filter(file => file?.staged && ["file", "folder"].includes(file.kind))
-    .map(file => ({
+    .filter(file => (file?.source || file?.staged) && ["file", "folder"].includes(file.kind))
+    .map(file => file.source ? {
+      kind: `remote-${file.kind}`, name: file.name, size: file.size || 0, source: file.source
+    } : ({
       kind: file.kind, name: file.name, size: Number.isSafeInteger(file.size) ? file.size : 0,
       staged: { ...file.staged }
     }));

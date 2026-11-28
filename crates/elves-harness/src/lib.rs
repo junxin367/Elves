@@ -80,6 +80,7 @@ mod frp_recovery;
 mod frp_tunnel;
 mod image_preview;
 mod input_files;
+mod queue_input;
 mod instance_settings;
 mod instances;
 mod local_proof;
@@ -776,6 +777,15 @@ impl HarnessController {
     }
 
     fn attach_queue_images(&self, value: &mut Value) {
+        // 取回回执和重启恢复摘要也要登记图片；本机原图不能仅在可见队列中可读。
+        for pointer in ["/message", "/params/message", "/result/message"] {
+            if let Some(message) = value.pointer_mut(pointer) { self.attach_queue_message_images(message); }
+        }
+        for pointer in ["/queuedEdits", "/thread/queuedEdits", "/params/queuedEdits", "/result/queuedEdits"] {
+            for edit in value.pointer_mut(pointer).and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(message) = edit.get_mut("message") { self.attach_queue_message_images(message); }
+            }
+        }
         for pointer in [
             "/queuedMessages",
             "/thread/queuedMessages",
@@ -1911,6 +1921,12 @@ impl HarnessController {
         if self.closing.load(Ordering::Acquire) {
             return Err(ApiError::new(503, "远程服务正在关闭，操作尚未派发").into());
         }
+        if matches!(action, "send" | "create" | "editQueued") {
+            queue_input::validate_draft(&payload)?;
+        }
+        if matches!(action, "editQueued" | "cancelQueuedEdit") {
+            payload["_queueEditFingerprint"] = json!(queue_input::fingerprint(action, &payload));
+        }
         let instance_id = payload
             .get("instanceId")
             .map(|value| {
@@ -2022,6 +2038,7 @@ impl HarnessController {
                     })?
                     ;
                 // Claude 原生 CLI 当前仍通过正文接收目标 WSL 路径；Codex 走下方结构化 mention。
+                input_files::replace_paths(&mut payload, target_paths.iter().map(PathBuf::from).collect())?;
                 input_files::append_paths(&mut payload, target_paths);
             } else if antigravity_thread || requested == Some("antigravity") {
                 let config = if !antigravity_thread {
@@ -2043,6 +2060,7 @@ impl HarnessController {
                         )
                     })?;
                 // Antigravity ACP 协议中通过正文携带映射后的文件路径，保持纯 ACP 协议边界。
+                input_files::replace_paths(&mut payload, target_paths.iter().map(PathBuf::from).collect())?;
                 input_files::append_paths(&mut payload, target_paths);
             } else {
                 input_files::replace_paths(&mut payload, paths)?;
@@ -4560,6 +4578,7 @@ async fn session(
         // 用户要求仅本机开放宿主机应用启动；远程 PC、手机与 Android 不声明此能力。
         "sessionMetrics":true,"workspaceOpenIn":cfg!(windows) && open_in::available(&state, &device),
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
+    response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
     response["antigravityAllowApprovals"] = json!(policy.allow_approvals);
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
@@ -5201,6 +5220,7 @@ fn validate_scheduled_message_payload(payload: &Value) -> Result<(), ApiError> {
             "threadId",
             "sendAtMs",
             "scheduledAtMs",
+            "composerDraft",
             "prompt",
             "clientUserMessageId",
             "skills",
@@ -5219,6 +5239,7 @@ fn validate_scheduled_message_payload(payload: &Value) -> Result<(), ApiError> {
     if payload["goalMode"] == true {
         return Err(ApiError::new(400, "目标模式不支持定时发送"));
     }
+    queue_input::validate_draft(payload)?;
     if payload["sendAtMs"].as_u64().is_none()
         || notification_thread_id(&payload["threadId"]).is_none()
     {
@@ -5594,6 +5615,9 @@ fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), A
             "retainedImageSources",
             "images",
             "files",
+            "skills",
+            "composerDraft",
+            "retainedFileSources",
         ]
     } else if editing {
         &[
@@ -5727,6 +5751,7 @@ fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), A
             return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
         }
         if session_editing {
+            queue_input::validate_draft(payload)?;
             validate_input_images(payload)?;
             let retained_count = object
                 .get("retainedImageSources")
@@ -5747,6 +5772,7 @@ fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), A
                 && !payload["files"]
                     .as_array()
                     .is_some_and(|files| !files.is_empty())
+                && !payload["retainedFileSources"].as_array().is_some_and(|files| !files.is_empty())
             {
                 return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
             }
@@ -17198,6 +17224,67 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             other["data"][0]["questionAnswers"][0]["images"][0]["url"],
             data_url
         );
+    }
+
+    #[test]
+    fn queue_input_edit_roundtrips_skills_files_and_rejects_foreign_retention() {
+        let first = json!({"kind":"file","name":"first.txt","size":3,"path":"/tmp/first.txt"});
+        let second = json!({"kind":"folder","name":"资料","size":4,"path":"/tmp/资料"});
+        let added = json!({"kind":"file","name":"new.txt","size":2,"path":"/tmp/new.txt"});
+        let original = json!({"prompt":"旧正文","skills":[{"name":"old","path":"/skills/old/SKILL.md"}],
+            "files":[first,second],"model":"original-model","reasoningEffort":"high"});
+        let edit = json!({"prompt":"新正文","skills":[],"files":[added],
+            "retainedFileSources":[queue_input::file_source(&second)],
+            "composerDraft":{"text":"新正文","skills":[]}});
+        for native in [false, true] {
+            let updated = queue_input::edit_content(&original, &edit, native).unwrap();
+            assert_eq!(updated["skills"], json!([]));
+            assert_eq!(updated["files"], json!([second,added]));
+            assert_eq!(queue_input::prompt(&updated), "新正文");
+            assert_eq!(updated["model"], "original-model");
+            assert_eq!(updated["reasoningEffort"], "high");
+            if native {
+                let prompt = updated["prompt"].as_str().unwrap();
+                assert!(!prompt.contains("first.txt"));
+                assert!(prompt.contains("/tmp/资料") && prompt.contains("/tmp/new.txt"));
+            }
+            let cleared = queue_input::edit_content(&updated, &json!({"prompt":"只剩正文",
+                "skills":[],"files":[],"retainedFileSources":[]}), native).unwrap();
+            assert_eq!(cleared["files"], json!([]));
+            assert_eq!(cleared["prompt"], "只剩正文");
+        }
+        let mut invalid = edit.clone();
+        invalid["retainedFileSources"] = json!(["a".repeat(64)]);
+        assert!(queue_input::edit_content(&original, &invalid, false).is_err());
+        let legacy = queue_input::edit_content(&original, &json!({"prompt":"旧版仅修改文字"}), false).unwrap();
+        assert_eq!(legacy["files"], original["files"]);
+        assert_eq!(legacy["skills"], original["skills"]);
+    }
+
+    #[test]
+    fn queue_input_fingerprint_covers_skill_and_file_changes_and_survives_path_mapping() {
+        let original = json!({"threadId":"thread","editId":"edit","prompt":" 编辑 ",
+            "skills":[{"name":"review","path":"/skills/review/SKILL.md"}],"files":[],
+            "retainedFileSources":[],"retainedImageSources":[],
+            "composerDraft":{"text":"编辑","skills":[]}});
+        let fingerprint = queue_input::fingerprint("editQueued", &original);
+        for (field, value) in [
+            ("skills", json!([])), ("retainedFileSources", json!(["b".repeat(64)])),
+            ("files", json!([{"kind":"file","name":"new.txt","path":"/new.txt"}])),
+            ("composerDraft", json!({"text":"另一草稿","skills":[]})),
+        ] {
+            let mut other = original.clone(); other[field] = value;
+            assert_ne!(queue_input::fingerprint("editQueued", &other), fingerprint);
+        }
+        let mut prepared = original.clone();
+        prepared["_queueEditFingerprint"] = json!(&fingerprint);
+        input_files::append_paths(&mut prepared, vec!["/tmp/mapped.txt".into()]);
+        assert_eq!(queue_input::operation_fingerprint("editQueued", &prepared), fingerprint);
+        let mut valid = original;
+        valid["prompt"] = json!("编辑");
+        assert!(validate_queued_action_payload("editQueued", &valid).is_ok());
+        valid["skills"][0]["path"] = json!("");
+        assert!(validate_queued_action_payload("editQueued", &valid).is_err());
     }
 
     #[test]

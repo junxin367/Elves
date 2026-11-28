@@ -866,6 +866,8 @@ impl CodexHarness {
         snapshot["canResume"] = json!(edit.is_some_and(|e| e.state == "editing"));
         snapshot["canDismiss"] = json!(edit.is_none_or(|e| e.state != "editing"));
         snapshot["operationPending"] = json!(false);
+        snapshot["operationFingerprint"] = edit.and_then(|e| e.terminal_fingerprint.clone()).into();
+        snapshot["message"] = edit.filter(|e| e.state == "editing").map(|e| e.original.view()).unwrap_or(Value::Null);
         snapshot["draftText"] = edit
             .map(|e| e.original.payload["prompt"].clone())
             .unwrap_or(json!(""));

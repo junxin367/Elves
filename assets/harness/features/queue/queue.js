@@ -169,16 +169,11 @@ function reconcileQueuedEditRecovery(threadId, edits) {
   if (!Array.isArray(edits)) return;
   const activeIds = new Set(edits.map(edit => edit?.editId).filter(id => typeof id === "string"));
   for (const [id, edit] of queuedEdits) {
-    if (id !== threadId || activeIds.has(edit.editId)) continue;
-    const current = pending;
+    if (id !== threadId || activeIds.has(edit.editId) || edit.completing) continue;
+    const current = receiptForPayload({ threadId });
     if (queuedEditActions.has(current?.action) && current.deviceId === session?.device?.id
         && current.payload?.threadId === threadId && current.payload?.editId === edit.editId) continue;
-    if (editingQueuedMessage === edit) finishQueuedMessageEdit(edit);
-    else {
-      queuedEdits.delete(id);
-      persistQueuedEdits();
-      if (typeof persistQueuedEditDraft === "function") void persistQueuedEditDraft(edit, true).catch(() => {});
-    }
+    finishQueuedMessageEdit(edit, { preserveDraft: true });
   }
 }
 export function applyQueueSnapshot(id, messages, edits, snapshot = null, { authoritative = false, readVersion = null } = {}) {

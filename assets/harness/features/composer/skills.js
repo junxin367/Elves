@@ -48,7 +48,7 @@ import { goalCommandMatches, selectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { claudeCommandSupported } from "../session/action-capabilities.js";
-import { backendCapability, isAntigravity, isClaude, privateInputScope, temporarySideThread, threadForkAllowed, threadReadOnly } from "../session/capabilities.js";
+import { backendCapability, isAntigravity, isClaude, privateInputScope, queueCapability, temporarySideThread, threadForkAllowed, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { cacheDisplayData, currentThreadDisplay, optionalCachedRead, readScope } from "../session/thread-cache.js";
 
@@ -367,7 +367,9 @@ export async function refreshSkillCatalog({ reload = true } = {}) {
   if (context) await loadSkillChoices(context.scope, context.payload, { force: true });
 }
 export async function updateSkillMenu() {
-  if (editingMessage || editingQueuedMessage) { closeSkillMenu(); return; }
+  // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
+  if (editingMessage || editingQueuedMessage && (editingQueuedMessage.state !== "editing"
+      || !editingQueuedMessage.completeInput || !queueCapability("queuedDraftEditing"))) { closeSkillMenu(); return; }
   const query = slashQuery(), prompt = $("#prompt");
   if (!query || !session || threadReadOnly() || document.activeElement !== prompt) { closeSkillMenu(); return; }
   const context = activeSkillCatalogContext();

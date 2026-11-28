@@ -13,7 +13,8 @@ export function validSkillSelection(value) {
       && typeof skill.path === "string" && skill.path.length > 0 && skill.path.length <= 4096));
 }
 export function validQueuedImageSources(value) {
-  return Array.isArray(value) && value.length <= 4
+  // 与 attachments.js 及服务端单条 8 张上限同步，不能在取回时把第 5 张起误判为不可编辑。
+  return Array.isArray(value) && value.length <= 8
     && value.every(source => typeof source === "string" && source.length > 0 && source.length <= 32_767
       && !/[\u0000-\u001f\u007f]/u.test(source))
     && new Set(value).size === value.length;

@@ -198,8 +198,9 @@ export function restoreQueuedMessageEdit() {
   setEditingQueuedMessage(edit?.deviceId === session?.device.id ? edit : null);
   if (!editingQueuedMessage) return;
   $("#prompt").value = edit.state === "editing" ? edit.text : edit.backup.text;
-  setSelectedSkills(edit.state === "editing" ? [] : edit.backup.skills || []);
+  setSelectedSkills((edit.state === "editing" ? edit.skills || [] : edit.backup.skills || []).map(skill => ({ ...skill })));
   setSelectedGoal(edit.state === "editing" ? null : edit.backup.goalMode || null);
+  setSelectedScheduledAt(edit.state === "editing" ? null : edit.backup.scheduledAtMs || null);
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
   edit.modelChoiceVersion = modelChoiceVersion;
   setComposerAttachments(edit.state === "editing" ? edit.attachments || [] : edit.backup.attachments || [],

@@ -36,6 +36,8 @@ pub(crate) struct QueuedEdit {
     pub original: QueuedMessage,
     pub state: String,
     pub result: Value,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 impl QueuedMessage {
@@ -55,7 +57,7 @@ impl QueuedMessage {
             "id": self.id,
             "clientUserMessageId": self.payload["clientUserMessageId"],
             "action": if self.compact { "compact" } else { "send" },
-            "text": if self.compact { json!("压缩上下文") } else { self.payload["prompt"].clone() },
+            "text": if self.compact { json!("压缩上下文") } else { crate::queue_input::prompt(&self.payload).clone() },
             "createdAt": self.created_at,
             "remoteQueueSource": "remote",
             "canSendNow": matches!(self.state.as_str(), "queued" | "paused" | ""),
@@ -69,8 +71,10 @@ impl QueuedMessage {
             "remoteDeliveryState": if status == "outcome-unknown" { "outcome-unknown" } else { "queued" },
             "submission": { "status": status },
             "context": {
-                "prompt": self.payload["prompt"],
+                "prompt": crate::queue_input::prompt(&self.payload),
                 "imageAttachments": images,
+                "fileAttachments": crate::queue_input::files(&self.payload),
+                "skills": self.payload["skills"], "composerDraft": self.payload["composerDraft"], "completeInput": true,
             },
             "submissionOptions": {
                 "clientUserMessageId": self.payload["clientUserMessageId"],
@@ -148,7 +152,7 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn next_ready(&self) -> Option<QueuedMessage> {
-        if self.paused || self.edits.values().any(|e| e.state == "editing")
+        if self.paused
             || self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
             return None;
         }
@@ -188,18 +192,6 @@ impl AntigravityQueue {
         if self.messages.len() != before { self.revision += 1; }
     }
 
-    pub(crate) fn take_by_id(&mut self, id: &str) -> Result<QueuedMessage, ApiError> {
-        self.ready_by_id(id)?;
-        let idx = self
-            .messages
-            .iter()
-            .position(|m| m.id == id)
-            .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
-        let msg = self.messages.remove(idx);
-        self.revision += 1;
-        Ok(msg)
-    }
-
     pub(crate) fn remove(&mut self, id: &str) -> Result<(), ApiError> {
         self.ready_by_id(id)?;
         let before = self.messages.len();
@@ -212,30 +204,31 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn reorder(&mut self, ordered_ids: &[String]) -> Result<(), ApiError> {
-        if ordered_ids.len() != self.messages.len() {
+        let visible: Vec<_> = self.messages.iter().filter(|m| m.state != "editing").collect();
+        if ordered_ids.len() != visible.len() {
             return Err(ApiError::new(409, "队列内容已变化，请刷新后重试排序"));
         }
         // 先完整校验再重排，重复/失效标识不得改变用户原顺序。
         let unique: std::collections::HashSet<_> = ordered_ids.iter().collect();
-        if unique.len() != self.messages.len()
-            || self.messages.iter().any(|m| !unique.contains(&m.id)) {
+        if unique.len() != visible.len()
+            || visible.iter().any(|m| !unique.contains(&m.id)
+                || !matches!(m.state.as_str(), "" | "queued" | "paused")) {
             return Err(ApiError::new(409, "队列排序标识无效或已变化"));
         }
-        let mut by_id: BTreeMap<String, QueuedMessage> = self
-            .messages
-            .drain(..)
+        let mut by_id: BTreeMap<String, QueuedMessage> = visible
+            .into_iter().cloned()
             .map(|m| (m.id.clone(), m))
             .collect();
         let mut next = Vec::with_capacity(ordered_ids.len());
         for id in ordered_ids {
             let Some(msg) = by_id.remove(id) else {
-                // 还原
-                self.messages = next.into_iter().chain(by_id.into_values()).collect();
                 return Err(ApiError::new(409, "队列排序标识无效或已变化"));
             };
             next.push(msg);
         }
-        self.messages = next;
+        for (slot, message) in self.messages.iter_mut().filter(|m| m.state != "editing").zip(next) {
+            *slot = message;
+        }
         self.revision += 1;
         Ok(())
     }
@@ -244,20 +237,39 @@ impl AntigravityQueue {
         &mut self,
         message_id: &str,
         edit_id: &str,
+        payload: &Value,
     ) -> Result<Value, ApiError> {
         if let Some(existing) = self.edits.get(edit_id) {
+            if existing.original.id != message_id {
+                return Err(ApiError::new(409, "编辑标识已属于另一条消息"));
+            }
             return Ok(json!({
                 "ok": true,
                 "editId": edit_id,
-                "state": existing.state,
+                "editState": existing.state,
                 "message": existing.original.view(self.paused),
             }));
         }
         let ready = self.ready_by_id(message_id)?;
+        if &payload["originalText"] != crate::queue_input::prompt(&ready.payload)
+            || payload["clientUserMessageId"] != ready.payload["clientUserMessageId"]
+            || payload["createdAt"] != ready.created_at {
+            return Err(ApiError::new(409, "队列消息的内容或身份已变化"));
+        }
+        if self.edits.values().any(|edit| edit.state == "editing") {
+            return Err(ApiError::new(409, "请先完成当前队列编辑"));
+        }
+        if let Some(expected) = payload["expectedImageSources"].as_array() {
+            let sources: Vec<_> = ready.payload["images"].as_array().into_iter().flatten()
+                .map(|image| json!(crate::queue_input::inline_image_source(image))).collect();
+            if expected != &sources { return Err(ApiError::new(409, "队列图片已变化")); }
+        }
         if ready.compact {
             return Err(ApiError::new(400, "压缩操作不支持编辑"));
         }
-        let msg = self.take_by_id(message_id)?;
+        // 用户要求取回只暂停该条，后续消息可继续；保留槽位供编辑完成后按剩余原位置续发。
+        let msg = ready;
+        self.messages.iter_mut().find(|m| m.id == message_id).unwrap().state = "editing".into();
         let view = msg.view(self.paused);
         self.edits.insert(
             edit_id.to_owned(),
@@ -265,53 +277,76 @@ impl AntigravityQueue {
                 original: msg,
                 state: "editing".into(),
                 result: Value::Null,
+                fingerprint: None,
             },
         );
         self.revision += 1;
         Ok(json!({
             "ok": true,
             "editId": edit_id,
-            "state": "editing",
+            "editState": "editing",
             "message": view,
         }))
     }
 
-    pub(crate) fn commit_edit(&mut self, edit_id: &str, payload: &Value) -> Result<Value, ApiError> {
+    pub(crate) fn commit_edit(&mut self, edit_id: &str, payload: &Value) -> anyhow::Result<Value> {
         let Some(edit) = self.edits.get_mut(edit_id) else {
-            return Err(ApiError::new(404, "队列编辑会话已失效，请重新编辑"));
+            return Err(ApiError::new(404, "队列编辑会话已失效，请重新编辑").into());
         };
+        let fingerprint = crate::queue_input::operation_fingerprint("editQueued", payload);
         if edit.state != "editing" {
+            if edit.fingerprint.as_ref() != Some(&fingerprint) {
+                return Err(ApiError::new(409, "此次编辑已按其他内容完成，修改已保留").into());
+            }
             return Ok(edit.result.clone());
         }
         let mut updated = edit.original.clone();
-        if let Some(prompt) = payload["prompt"].as_str() {
-            updated.payload["prompt"] = json!(prompt);
+        updated.payload = crate::queue_input::edit_content(&updated.payload, payload, true)?;
+        let original: Vec<_> = edit.original.payload["images"].as_array().into_iter().flatten().collect();
+        let retained = payload["retainedImageSources"].as_array();
+        if retained.is_some_and(|sources| sources.iter().any(|source|
+            !original.iter().any(|image| *source == json!(crate::queue_input::inline_image_source(image))))) {
+            return Err(ApiError::new(409, "保留图片的来源已变化").into());
         }
-        if let Some(images) = payload.get("images").filter(|v| v.is_array()) {
-            updated.payload["images"] = images.clone();
-        }
+        let mut images: Vec<_> = original.into_iter().filter(|image| retained.is_none_or(|sources|
+            sources.contains(&json!(crate::queue_input::inline_image_source(image))))).cloned().collect();
+        images.extend(payload["images"].as_array().into_iter().flatten().cloned());
+        updated.payload["images"] = json!(images);
+        crate::validate_input_images(&updated.payload)?;
         updated.state = "queued".into();
         updated.reason.clear();
         let view = updated.view(self.paused);
-        self.messages.insert(0, updated);
-        let result = json!({ "ok": true, "editId": edit_id, "state": "saved", "message": view });
-        edit.state = "saved".into();
+        let slot = self.messages.iter_mut().find(|m| m.id == updated.id && m.state == "editing")
+            .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
+        *slot = updated;
+        let result = json!({ "ok": true, "editId": edit_id, "editState": "committed", "message": view });
+        edit.state = "committed".into();
+        edit.fingerprint = Some(fingerprint);
         edit.result = result.clone();
+        // 明确提交只恢复本条，其他已暂停消息仍保持 paused。
+        self.paused = false;
         self.compact_edits();
         self.revision += 1;
         Ok(result)
     }
 
-    pub(crate) fn cancel_edit(&mut self, edit_id: &str) -> Result<Value, ApiError> {
+    pub(crate) fn cancel_edit(&mut self, edit_id: &str, payload: &Value) -> Result<Value, ApiError> {
         let Some(edit) = self.edits.get_mut(edit_id) else {
-            return Ok(json!({ "ok": true, "editId": edit_id, "state": "cancelled" }));
+            return Err(ApiError::new(409, "队列编辑已失效"));
         };
+        let fingerprint = crate::queue_input::operation_fingerprint("cancelQueuedEdit", payload);
+        if edit.state != "editing" && edit.fingerprint.as_ref() != Some(&fingerprint) {
+            return Err(ApiError::new(409, "此次编辑已按其他内容完成"));
+        }
         let mut needs_compact = false;
         if edit.state == "editing" {
             let original = edit.original.clone();
-            self.messages.insert(0, original);
-            edit.state = "cancelled".into();
-            edit.result = json!({ "ok": true, "editId": edit_id, "state": "cancelled" });
+            let slot = self.messages.iter_mut().find(|m| m.id == original.id && m.state == "editing")
+                .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
+            *slot = original;
+            edit.state = "canceled".into();
+            edit.fingerprint = Some(fingerprint);
+            edit.result = json!({ "ok": true, "editId": edit_id, "editState": "canceled" });
             needs_compact = true;
         }
         let result = edit.result.clone();
@@ -343,7 +378,7 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn snapshot(&self, thread_id: &str, epoch: &str) -> Value {
-        let messages: Vec<Value> = self.messages.iter().map(|m| m.view(self.paused)).collect();
+        let messages: Vec<Value> = self.messages.iter().filter(|m| m.state != "editing").map(|m| m.view(self.paused)).collect();
         let edits: Vec<Value> = self
             .edits
             .iter()
@@ -353,6 +388,7 @@ impl AntigravityQueue {
                     "editId": id,
                     "messageId": e.original.id,
                     "state": e.state,
+                    "originalText": crate::queue_input::prompt(&e.original.payload),
                     "message": e.original.view(self.paused),
                 })
             })

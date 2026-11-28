@@ -6,6 +6,7 @@ import {
   composerLocalInputsPayload, composerLocalInputsSupported, setComposerAttachmentsDisabled
 } from "../../attachments.js";
 import { validateRemoteReceipt } from "../../channels.js";
+import { composerInputContent } from "./input-content.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { confirmAction } from "../../ui/dialog.js";
@@ -316,7 +317,8 @@ export function updateComposer({ followEnd = false } = {}) {
   }
   // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮。
   setComposerAttachmentsDisabled(threadReadOnly() || deleting || busy || stopping
-    || !!editingMessage || editing && !!pending || editingQueuedMessage?.state === "starting" || (!creating && !selectedId));
+    || !!editingMessage || editing && !!pending || editingQueuedMessage?.state === "starting"
+    || !!editingQueuedMessage?.hydrating || (!creating && !selectedId));
   const add = $("#composer-add");
   const usage = contextUsage(currentThreadDisplay()?.tokenUsage);
   // 用户指定左侧“+”菜单从上到下为定时发送、压缩、目标、文件和文件夹、图片；本机文件入口仍仅在支持原生选择器的独立客户端显示。
@@ -387,7 +389,7 @@ export function updateComposer({ followEnd = false } = {}) {
   if (unsupportedProjectless) send.title = "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目";
   send.setAttribute("aria-busy", String(busy || stopping || receiptSending));
   const blockedBy = !sessionTypeEnabled && action !== "stop" ? "backend-disabled"
-    : editingMessage ? "message-edit" : editingQueuedMessage?.state === "starting" ? "queue-edit-loading"
+    : editingMessage ? "message-edit" : editingQueuedMessage?.state === "starting" || editingQueuedMessage?.hydrating ? "queue-edit-loading"
     : deleting ? "delete" : busy ? "busy" : stopping ? "stopping"
     // 保存档位仅防止新消息抢先提交，停止当前任务无需等待 Fast 请求。
     : action !== "stop" && $("#permission-button")?.dataset?.saving === "true" ? "permissions-saving"
@@ -537,7 +539,9 @@ function renderFailedInputRecovery(root) {
     && record.recoveryScope === scope && (record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId)) === key);
   if (!record) return;
   const empty = !editingQueuedMessage && !editingMessage && inputDraftEmpty(snapshotDraft());
-  const box = element("div", "pending-banner", record.action === "editMessage"
+  const box = element("div", "pending-banner", record.recoveryReason === "queue-edit-ended"
+    ? "排队消息已在其他操作中完成，本页修改已保留。清空当前输入后可恢复；原队列附件需重新添加，不会自动重发。"
+    : record.action === "editMessage"
     ? empty ? "上次历史编辑未完成，修改文字已保留；恢复后请核对当前历史和原附件。"
       : "上次历史编辑未完成，修改文字已保留；清空当前输入后可恢复，当前草稿不会被覆盖。"
     : empty
@@ -628,9 +632,11 @@ export async function sendMessage() {
     notice("定时发送时间已失效，请重新选择未来 24 小时内的时间。", true);
     return;
   }
-  const prompt = composerPrompt(draft.text, draft.skills, goalMode);
-  const images = composerAttachmentsPayload();
-  const files = composerLocalInputsPayload();
+  const { prompt, images, files, composerDraft } = composerInputContent(draft, { goalMode });
+  if ((draft.attachments || []).some(entry => ["remote", "remote-file", "remote-folder"].includes(entry.kind))) {
+    notice("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
+    return;
+  }
   if (images.some(image => image.staged) && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
     notice("草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
     return;
@@ -684,6 +690,7 @@ export async function sendMessage() {
     } : {}),
     ...(modelChoiceApplies && reasoningEffort ? { reasoningEffort } : {}),
     ...(draft.skills.length ? { skills: draft.skills.map(({ name, path }) => ({ name, path })) } : {}),
+    ...(!goalMode && session.capabilities?.queuedDraftEditing === true ? { composerDraft } : {}),
     ...(images.length ? { images } : {}),
     ...(files.length ? { files } : {})
   };

@@ -244,6 +244,10 @@ pub(super) fn replace_paths(payload: &mut Value, paths: Vec<PathBuf>) -> Result<
                     value.insert(key.to_owned(), field.clone());
                 }
             }
+            let entries = file["staged"]["entries"].as_u64().unwrap_or_else(||
+                (file["files"].as_array().map_or(0, Vec::len)
+                    + file["directories"].as_array().map_or(0, Vec::len)) as u64);
+            value.insert("entries".into(), json!(entries));
             // Codex 使用结构化 mention 输入；路径来自服务端已核对的暂存目录，
             // 不再把它拼入用户正文。保留 staged 引用供本机草稿和队列继续核对。
             value.insert(
@@ -726,6 +730,10 @@ pub(super) async fn stage(
 }
 
 pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
+    // 用户要求取回时可完整编辑附件；原始正文与已核对路径分开保存，不能把旧路径留在新正文中。
+    let prompt = super::queue_input::prompt(payload).as_str().unwrap_or("").to_owned();
+    payload["inputPrompt"] = json!(&prompt);
+    payload["prompt"] = json!(&prompt);
     if paths.is_empty() {
         return;
     }
@@ -735,11 +743,9 @@ pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
         .map(|path| serde_json::to_string(path).unwrap())
         .collect::<Vec<_>>()
         .join("\n");
-    let prompt = payload["prompt"].as_str().unwrap_or("");
     payload["prompt"] = serde_json::json!(format!(
         "{prompt}\n\n附加的本地文件和文件夹：\n{references}"
     ));
-    payload.as_object_mut().unwrap().remove("files");
 }
 
 #[cfg(test)]
@@ -859,7 +865,8 @@ mod tests {
         let mut value = sample();
         value["prompt"] = json!("请处理");
         append_paths(&mut value, vec!["/tmp/含 空格/a.txt".into()]);
-        assert!(value.get("files").is_none());
+        assert_eq!(value["inputPrompt"], "请处理");
+        assert_eq!(value["files"], sample()["files"], "保留附件身份用于队列取回");
         assert!(value["prompt"].as_str().unwrap().starts_with("请处理\n\n"));
         assert!(
             value["prompt"]

@@ -416,7 +416,7 @@ impl Conversation {
             "messageEditHistory":self.shared,"messageEditModelSettings":self.shared,
             "queue":self.shared,"queueSendNow":false,
             "remoteQueue":self.shared,"queueEditRecovery":self.shared,
-            "queuedImageEditing":self.shared,"queuedImageRemoval":self.shared,
+            "queuedImageEditing":self.shared,"queuedImageRemoval":self.shared,"queuedDraftEditing":self.shared,
             "compact":self.shared && self.native_control["capabilities"]["compact"] == true});
         json!({"id":self.id,"backend":self.backend,"title":self.title,"cwd":self.cwd,
             "projectId":self.project_id,"model":self.model,"reasoningEffort":self.effort,
@@ -3086,7 +3086,7 @@ impl Claude {
             "releaseExternalHolders" => self.release_external_holders(&c, authorization).await,
             "approve" | "answer" => self.respond(id, payload, authorization).await,
             "markRead" | "pinThread" | "rename" | "deleteThread" => {
-                if action == "deleteThread" && c.active() {
+                if action == "deleteThread" && (c.active() || c.remote_queue.delivery_pending()) {
                     return Err(error(409, "请先停止 Claude 当前任务后再删除会话"));
                 }
                 self.change_metadata(action, id, payload, authorization)
@@ -3187,6 +3187,9 @@ impl Claude {
                 "deleteThread" => {
                     c.deleted = true;
                     c.turns.clear();
+                    // 用户确认移除时一并清理未发送草稿和队列；不改写 Claude 原生历史。
+                    c.remote_queue = RemoteQueue::default();
+                    c.queued_messages.clear();
                 }
                 _ => unreachable!(),
             }
