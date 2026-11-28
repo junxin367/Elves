@@ -1719,7 +1719,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace-reader-new{flex:none;width:32px;height:32px;padding:0;color:var(--text-secondary);font-size:1.3rem}
 /* 新标签入口随面板宽度分栏；终端待接入，不能将打开标签或查看输出当作创建终端。 */
 .task-launcher,.task-view{container-type:inline-size;min-width:0;max-height:100%;overflow:auto;padding:18px 20px}
-.task-launcher h2,.task-field h3{font-size:var(--menu-font-size);color:var(--text-secondary);font-weight:500;margin:0 0 8px}
+.task-launcher h2{font-size:var(--menu-font-size);color:var(--text-secondary);font-weight:500;margin:0 0 8px}
 /* 按新标签页内容区而非窗口宽度分栏：3 个 110px 入口加 2 个 8px 间距共 346px，
    容器查询已扣除左右内边距。更宽仍为三列，拖至面板下限时保持两列。 */
 .task-launcher-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -1728,17 +1728,65 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-launcher-action-head{display:flex;align-items:center;justify-content:space-between;width:100%;color:var(--text-secondary)}
 .task-launcher-action-head .ui-icon{width:16px;height:16px}.task-launcher-action-head small{font-size:var(--menu-description-font-size)}
 .task-launcher-action:disabled{background:transparent;color:var(--text-secondary);opacity:.75}
-.task-view-heading,.task-record-title,.task-facts,.task-stop{display:flex;align-items:center;gap:8px}
+.task-view-heading,.task-record-title,.task-facts{display:flex;align-items:center;gap:8px}
 .task-view-heading{justify-content:space-between}.task-view-heading h2{font-size:1.1rem;margin:0;overflow-wrap:anywhere;min-width:0}
-.task-stop{white-space:nowrap;padding:4px 8px;border:1px solid var(--line);border-radius:6px;color:var(--danger);font-size:var(--menu-font-size)}
-.task-stop .ui-icon,.task-record-title .ui-icon{width:14px;height:14px}
+.task-record-title .ui-icon{width:14px;height:14px}
 .task-facts{flex-wrap:wrap;gap:4px 10px;font-size:var(--menu-description-font-size);color:var(--text-secondary);margin:5px 0;font-variant-numeric:tabular-nums}
 .task-running,.task-completed{color:var(--green)}.task-failed{color:var(--danger)}
-.task-view-body{margin-top:12px}.task-field{margin:16px 0}.task-field pre{padding:10px 12px;background:var(--code);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:none}
+.task-view-body{margin-top:12px}
 .task-record{display:block;width:100%;padding:9px 4px;text-align:start;border:0;border-bottom:1px solid var(--line);border-radius:0;font-size:var(--menu-font-size)}
 .task-record-title{overflow-wrap:anywhere}.task-record .task-facts{margin-inline-start:22px}
 .task-view-note{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);font-size:var(--menu-font-size)}
 .task-mobile-body{min-height:0;flex:1;overflow:auto}.task-mobile .task-view{max-height:none}
+/* 用户确认的任务详情：名称独占最多两行；PC 由外层标签提供页名，手机只保留“任务详情”和返回。
+   详情占满标签高度，仅正文滚动；不改变启动页、记录列表原有滚动方式。 */
+.task-view.task-detail{container-name:task-detail;display:flex;flex-direction:column;height:100%;max-height:100%;min-height:0;padding:0;overflow:hidden}
+.task-detail-summary{flex:none;min-width:0;padding:16px}
+.task-detail-name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;min-width:0;margin:0;font-size:1.14286rem;line-height:1.5;font-weight:600}
+/* 按钮和退出码共用右侧槽位，默认 108 × 36px；字号放大时按最长五字文案扩展。
+   宽度的 42px = 图标 14 + 间距 6 + 左右内边距 20 + 边框 2，须与 .task-stop 同步。 */
+.task-detail-meta{--task-action-width:max(108px,calc(var(--menu-font-size) * 5 + 42px));--task-action-height:max(36px,calc(var(--menu-font-size) * 1.2 + 10px));display:grid;grid-template-columns:minmax(0,1fr) var(--task-action-width);align-items:center;gap:12px;min-height:var(--task-action-height);margin-top:12px;font-size:var(--menu-search-font-size);font-variant-numeric:tabular-nums;white-space:nowrap}
+.task-detail-facts{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;scrollbar-width:none;line-height:20px;color:var(--text-secondary)}
+.task-detail-facts::-webkit-scrollbar{display:none}
+.task-detail-facts>.task-state,.task-detail-duration{flex:none}
+.task-detail-facts>.task-state{display:inline-flex;align-items:center;gap:4px}
+.task-detail-state-dot{width:6px;height:6px;margin-inline:3px;border-radius:50%;background:currentColor}
+.task-detail-facts .task-state>.ui-icon{width:12px;height:12px;padding:1px;border:1px solid currentColor;border-radius:50%}
+.task-detail-separator{flex:none;width:1px;height:10px;background:var(--line)}
+.task-detail-started{display:flex;align-items:center;gap:4px;min-width:0;flex:none}
+.task-detail-started time{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.task-detail-start-label{flex:none;color:var(--muted)}
+.task-detail-date,.task-detail-short-date{display:none}
+.task-detail-action{display:flex;align-items:center;justify-content:flex-end;width:var(--task-action-width);height:var(--task-action-height);min-width:0}
+.task-stop{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;height:100%;padding:0 10px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:6px;background:color-mix(in srgb,var(--danger) 9%,transparent);color:var(--danger);font-size:var(--menu-font-size);line-height:1.2;white-space:nowrap}
+.task-stop .ui-icon{flex:none;width:14px;height:14px}
+.task-stop:not(:disabled):hover{background:color-mix(in srgb,var(--danger) 16%,transparent)}
+.task-stop:disabled{opacity:1;color:var(--text-secondary);border-color:var(--line);background:var(--code);cursor:default}
+.task-detail-exit{display:flex;align-items:center;justify-content:flex-end;gap:6px;width:100%;height:100%;min-width:0;overflow:auto;scrollbar-width:none}
+.task-detail-exit-label{color:var(--muted)}
+.task-detail>.task-view-note{flex:0 1 auto;min-height:0;max-height:25%;overflow:auto;margin:0;padding:0 16px 12px}
+.task-detail-viewer{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;border-top:1px solid var(--line)}
+.task-detail-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;min-height:46px;flex:none;padding:0 12px 0 16px}
+.task-detail-tabs{display:flex;align-self:stretch;align-items:stretch;gap:18px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.task-detail-tab{flex:none;display:flex;align-items:center;gap:5px;padding:6px 1px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--text-secondary);font-size:var(--menu-font-size);white-space:nowrap}
+.task-detail-tab[aria-selected=true]{border-bottom-color:var(--text);color:var(--text);font-weight:600}
+.task-detail-truncated{font-size:var(--menu-description-font-size);font-weight:400;color:var(--muted)}
+.task-detail-controls{display:flex;align-items:center;gap:4px;flex:none}
+.task-detail-control{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:32px;padding:4px 7px;border:0;border-radius:5px;background:transparent;color:var(--text-secondary);font-size:var(--menu-search-font-size);white-space:nowrap}
+.task-detail-control .ui-icon{width:14px;height:14px}
+.task-detail-wrap{width:32px;padding:0}.task-detail-wrap[aria-pressed=true]{color:var(--text)}
+.task-detail-control:not(:disabled):hover{background:var(--hover)}
+.task-stop:focus-visible,.task-detail-tab:focus-visible,.task-detail-control:focus-visible,.task-detail-content:focus-visible,.task-detail-facts:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
+.task-detail-content{flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:14px 16px;border-top:1px solid var(--line);background:var(--code);color:var(--text-secondary);font-family:var(--code-font-family,Consolas,monospace);font-size:var(--menu-font-size);line-height:1.85;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;scrollbar-width:thin}
+.task-detail-content.task-detail-no-wrap{white-space:pre;overflow-wrap:normal}
+.task-detail-content.task-detail-empty{color:var(--muted);font-family:inherit}
+/* 断点按任务面板实际宽度：500px 起完整日期，384～499px 月日，较窄仅时分秒；
+   完整开始时间仍留在 title / 读屏标签。大字号和超长耗时只在左侧滚动，不挤占右侧槽位；
+   开始时间自身不再收缩，避免窄屏放大字号后只剩“开始”而看不到时间，也可用键盘横向阅读。 */
+@container task-detail (min-width:500px){.task-detail-date{display:inline}}
+@container task-detail (min-width:384px) and (max-width:499px){.task-detail-short-date{display:inline}}
+@container task-detail (max-width:499px){.task-detail-meta{gap:8px}.task-detail-facts{gap:6px}}
+@container task-detail (max-width:383px){.task-detail-meta{gap:8px}.task-detail-facts{gap:4px}.task-detail-summary,.task-detail-content{padding-inline:12px}.task-detail-toolbar{padding-inline:12px}.task-detail-tabs{gap:12px}}
 .workspace-reader-view{position:absolute;inset:0;min-width:0;min-height:0;overflow:hidden}
 .workspace-side-thread{display:block;width:100%;height:100%;border:0;background:transparent;color-scheme:inherit}
 /* 用户要求 PC 侧边会话不显示重复顶部信息：外层标签提供会话名，内页整段标题/路径/按钮均隐藏。

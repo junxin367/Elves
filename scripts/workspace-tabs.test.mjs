@@ -1059,49 +1059,267 @@ test("PC 标签开关位于会话菜单右侧，展开移到右侧栏同一窗�
   assert.equal(h.toggle.isConnected, false);
 });
 
-test("后台任务能力失效时清除旧记录与详情，不再展示停止按钮或轮询", async () => {
-  const source = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
-  for (const detail of [false, true]) {
-    const timers = new Map(), listeners = new Map(); let serial = 0, calls = 0;
-    const node = (tag, className = "", textContent = "") => ({
-      tag, className, textContent, children: [], hidden: false,
-      append(...items) { this.children.push(...items); },
-      replaceChildren(...items) { this.children = [...items]; },
-      setAttribute() {}, remove() {}
-    });
-    const context = vm.createContext({
-      AbortController, element: node, icon: () => node("svg"),
-      button: (text, label, click, className) => ({ ...node("button", className, text), click }),
-      document: { hidden: false, addEventListener: (name, action) => listeners.set(name, action),
-        removeEventListener: name => listeners.delete(name) },
-      setTimeout: action => { const id = ++serial; timers.set(id, action); return id; },
-      clearTimeout: id => timers.delete(id)
-    });
-    vm.runInContext(source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
-    const host = node("main"), identity = { deviceId: "device", threadId: "thread-a", connected: true };
-    const item = detail ? { kind: "task", taskId: "legacy" } : { kind: "records" };
-    const legacy = { id: "legacy", name: "git status", status: detail ? "running" : "completed",
-      canStop: true, token: "old", command: "git status", outputKind: "live", output: "原工具输出" };
-    let reply = { ok: true, threadId: identity.threadId, ...(detail ? { taskId: "legacy", task: legacy } : { records: [legacy] }) };
-    const page = context.mountTaskView(host, { item, getContext: () => identity,
-      read: async () => { ++calls; return reply; }, stop: () => assert.fail("不能派发停止"),
-      pending: new Map(), openTask() {} });
-    page.setVisible(true);
-    await new Promise(resolve => setImmediate(resolve));
-    const [heading, note, body] = host.children[0].children;
-    assert.ok(body.children.length > 0);
-    assert.equal(timers.size, 1);
-    if (detail) assert.equal(heading.children[1].hidden, false);
-    reply = { ...reply, supported: false, reason: "无法区分后台任务与普通命令" };
-    page.open();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(calls, 2);
-    assert.equal(body.children.length, 0, "不能保留升级前误收的任务、输出或运行状态");
-    assert.equal(heading.children[1].hidden, true);
-    assert.match(note.textContent, /普通命令/);
-    assert.equal(timers.size, 0);
-    page.dispose(); assert.equal(listeners.size, 0);
+const taskViewSource = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
+const settleTask = () => new Promise(resolve => setImmediate(resolve));
+function taskHarness({ detail = true, mobile = false } = {}) {
+  const timers = new Map(), listeners = new Map(), windowListeners = new Map(), copies = [], reads = [], stops = [];
+  let serial = 0;
+  const document = { hidden: false, activeElement: null,
+    addEventListener: (name, action) => listeners.set(name, action),
+    removeEventListener: name => listeners.delete(name) };
+  class Node {
+    constructor(tag, className = "", text = "") {
+      this.tag = tag; this.className = className; this.children = []; this.textContent = text;
+      this.hidden = this.disabled = this.inert = false; this.attributes = new Map(); this.events = new Map();
+      this.clientHeight = 200; this.scrollHeight = 1000; this.scrollTop = this.scrollLeft = 0;
+      this.classList = {
+        contains: name => this.className.split(" ").includes(name),
+        toggle: (name, force) => { const names = new Set(this.className.split(" ").filter(Boolean));
+          const active = force ?? !names.has(name); if (active) names.add(name); else names.delete(name);
+          this.className = [...names].join(" "); return active; }
+      };
+    }
+    get textContent() { return this.text + this.children.map(node => node.textContent).join(""); }
+    set textContent(value) { this.text = String(value); this.children = []; this.writes = (this.writes || 0) + 1; }
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    replaceChildren(...nodes) { this.textContent = ""; this.append(...nodes); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); }
+    setAttribute(key, value) { this.attributes.set(key, String(value)); }
+    getAttribute(key) { return this.attributes.get(key) ?? null; }
+    removeAttribute(key) { this.attributes.delete(key); }
+    addEventListener(name, action) { this.events.set(name, action); }
+    focus() { document.activeElement = this; }
+    emit(name, input = {}) { const event = { preventDefault() {}, ...input };
+      if (name !== "click" || !this.disabled) this.events.get(name)?.(event); return event; }
   }
+  const node = (tag, className, text) => new Node(tag, className, text);
+  const historyStack = [null], history = { state: null, pushState(state) { historyStack.push(state); this.state = state; },
+    back() { historyStack.pop(); this.state = historyStack.at(-1); windowListeners.get("popstate")?.({ state: this.state }); } };
+  const context = vm.createContext({ AbortController, element: node, icon: () => node("svg"), document, history,
+    crypto: { randomUUID: () => "task-test-view" }, copyText: async text => copies.push(text),
+    window: { addEventListener: (name, action) => windowListeners.set(name, action), removeEventListener: name => windowListeners.delete(name) },
+    button: (text, label, action, className) => { const b = node("button", className, text);
+      b.title = label; b.setAttribute("aria-label", label); b.addEventListener("click", action); return b; },
+    setTimeout: (action, delay) => { const id = ++serial; timers.set(id, { action, delay }); return id; },
+    clearTimeout: id => timers.delete(id)
+  });
+  vm.runInContext(taskViewSource.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+  const host = node("main"), pending = new Map();
+  const h = { host, timers, listeners, windowListeners, copies, reads, stops, pending, document,
+    identity: { deviceId: "device", cacheScope: "scope-a", connectionVersion: 1, threadId: "thread-a", connected: true },
+    row: { id: "task-a", name: "验证后台任务的原生命令", status: detail ? "running" : "completed", canStop: true, token: "run-a",
+      command: "node ./scripts/example.mjs\n--mode sample", outputKind: "live", output: "第一行\n第二行\n", outputTruncated: true,
+      elapsedMs: 92345, startedAtMs: Date.UTC(2026, 10, 28, 14, 32, 12) },
+    response: () => ({ ok: true, threadId: "thread-a", ...(detail ? { taskId: "task-a", task: { ...h.row } } : { records: [{ ...h.row }] }) }),
+    reader: () => h.response(),
+    stopper: () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }) };
+  const options = { item: detail ? { kind: "task", taskId: "task-a", title: h.row.name } : { kind: "records" },
+    getContext: () => h.identity, read: async (...args) => { reads.push(args); return h.reader(...args); },
+    stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask() {} };
+  h.page = mobile ? context.mountMobileTaskView(host, options) : context.mountTaskView(host, options);
+  const flatten = root => [root, ...root.children.flatMap(flatten)];
+  h.all = className => flatten(host).filter(node => node.classList.contains(className));
+  h.find = className => h.all(className)[0];
+  h.start = async () => { if (mobile) h.page.open(options.item); else h.page.setVisible(true); await settleTask(); };
+  h.refresh = async () => { h.page.open(); await settleTask(); };
+  h.update = async () => { h.page.updateContext(); await settleTask(); };
+  h.tab = name => h.all("task-detail-tab").find(tab => tab.id.endsWith(`-${name}`));
+  return h;
+}
+
+test("后台任务能力失效时清除旧记录、名称与详情内容，不再展示停止按钮或轮询", async () => {
+  for (const detail of [false, true]) {
+    const h = taskHarness({ detail }); await h.start();
+    assert.equal(h.timers.size, 1);
+    if (detail) { assert.equal(h.find("task-stop").hidden, false); assert.ok(h.find("task-detail-content").textContent); }
+    else assert.equal(h.all("task-record").length, 1);
+    h.reader = () => ({ ...h.response(), supported: false, reason: "无法区分后台任务与普通命令" });
+    await h.refresh();
+    assert.equal(h.reads.length, 2);
+    if (detail) {
+      assert.equal(h.find("task-detail-name").textContent, "");
+      assert.equal(h.find("task-detail-content").textContent, "");
+      assert.equal(h.find("task-stop").hidden, true);
+      assert.equal(h.find("task-detail-viewer").hidden, true);
+    } else assert.equal(h.all("task-record").length, 0);
+    assert.match(h.find("task-view-note").textContent, /普通命令/);
+    assert.equal(h.timers.size, 0); assert.equal(h.stops.length, 0);
+    h.page.dispose(); assert.equal(h.listeners.size, 0);
+  }
+});
+
+test("任务详情保留完整原名，元数据按状态、耗时、开始时间排列，结束后原位显示真实退出码", async () => {
+  const h = taskHarness(); h.row.name = "<script>原生命令</script>\n" + "很长的任务名称".repeat(40); await h.start();
+  assert.equal(h.find("task-detail-name").textContent, h.row.name);
+  assert.equal(h.find("task-detail-name").title, h.row.name);
+  assert.equal(h.all("task-view-heading").length, 0, "PC 内容不重复提供任务详情页头");
+  const left = h.find("task-detail-facts");
+  assert.equal(left.tabIndex, 0, "窄面板的执行信息可用键盘横向阅读");
+  assert.deepEqual(left.children.filter(node => !node.classList.contains("task-detail-separator")).map(node => node.className),
+    ["task-state task-running", "task-detail-duration", "task-detail-started"]);
+  assert.equal(h.find("task-detail-duration").textContent, "1分32秒");
+  assert.match(h.find("task-detail-started").textContent, /开始$/);
+  assert.equal(h.find("task-detail-exit").hidden, true);
+  const slot = h.find("task-detail-action");
+  h.row = { ...h.row, status: "completed", exitCode: 0, outputKind: "final" }; await h.refresh();
+  assert.equal(h.find("task-detail-action"), slot); assert.equal(h.find("task-stop").hidden, true);
+  assert.equal(h.find("task-state").textContent, "已完成");
+  assert.equal(h.find("task-detail-exit").textContent, "退出码0"); assert.equal(h.find("task-detail-exit").hidden, false);
+  assert.equal(h.timers.size, 0);
+  h.row = { ...h.row, exitCode: null, elapsedMs: -1, startedAtMs: NaN }; await h.refresh();
+  assert.equal(h.find("task-detail-exit").hidden, true);
+  assert.equal(h.find("task-detail-duration").hidden, true);
+  assert.equal(h.find("task-detail-started").hidden, true);
+  h.page.dispose();
+});
+
+test("任务详情停止在途与已受理保持原生执行状态，重复点击不重发，原生终态接替右侧按钮", async () => {
+  const h = taskHarness(); let finish; h.stopper = () => new Promise(resolve => { finish = resolve; }); await h.start();
+  const action = h.find("task-stop"); action.emit("click");
+  assert.equal(action.textContent, "请求中…"); assert.equal(action.disabled, true);
+  assert.equal(h.find("task-state").textContent, "执行中"); action.emit("click"); assert.equal(h.stops.length, 1);
+  finish({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }); await settleTask();
+  assert.equal(action.textContent, "已请求停止"); assert.equal(action.disabled, true); assert.equal(action.hidden, false);
+  assert.equal(h.find("task-state").textContent, "执行中"); assert.equal(h.pending.size, 1);
+  h.row = { ...h.row, status: "stopped", exitCode: 130 }; await h.refresh();
+  assert.equal(h.find("task-state").textContent, "已停止"); assert.equal(action.hidden, true);
+  assert.equal(h.find("task-detail-exit").textContent, "退出码130"); assert.equal(h.pending.size, 0);
+  assert.equal(h.stops[0].threadId, "thread-a"); assert.equal(h.stops[0].token, "run-a"); h.page.dispose();
+});
+
+test("任务详情自然完成先于停止回执时保留完成结果，迟到失败也不重建停止状态", async () => {
+  for (const failure of [false, true]) {
+    const h = taskHarness(); let resolve, reject;
+    h.stopper = () => new Promise((ok, fail) => { resolve = ok; reject = fail; }); await h.start();
+    h.find("task-stop").emit("click"); h.row = { ...h.row, status: "completed", exitCode: 0 }; await h.refresh();
+    if (failure) reject(new Error("迟到传输失败")); else resolve({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    await settleTask();
+    assert.equal(h.find("task-state").textContent, "已完成"); assert.equal(h.find("task-stop").hidden, true);
+    assert.equal(h.pending.size, 0); assert.equal(h.find("task-view-note").textContent, ""); h.page.dispose();
+  }
+});
+
+test("任务详情明确停止失败保留错误并允许主动重试，未知回执禁用按钮且不重发", async () => {
+  for (const outcomeUnknown of [false, true]) {
+    const h = taskHarness(); h.stopper = () => { throw Object.assign(new Error("原生停止失败详情"), { code: 409, outcomeUnknown }); }; await h.start();
+    h.find("task-stop").emit("click"); await settleTask(); await h.refresh();
+    assert.match(h.find("task-view-note").textContent, /原生停止失败详情/);
+    assert.equal(h.find("task-state").textContent, "执行中");
+    assert.equal(h.pending.size, outcomeUnknown ? 1 : 0);
+    const action = h.find("task-stop");
+    assert.equal(action.disabled, outcomeUnknown);
+    assert.equal(action.textContent, outcomeUnknown ? "结果待确认" : "停止任务");
+    h.stopper = () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" });
+    action.emit("click"); await settleTask();
+    assert.equal(h.stops.length, outcomeUnknown ? 1 : 2); h.page.dispose();
+  }
+});
+
+test("任务详情停止响应身份不匹配保留未知回执，原生已请求停止不会再派发", async () => {
+  const h = taskHarness(); h.stopper = () => ({ ok: true, threadId: "another", taskId: "task-a", status: "requested" }); await h.start();
+  h.find("task-stop").emit("click"); await settleTask();
+  assert.equal(h.find("task-stop").textContent, "结果待确认"); assert.equal(h.pending.size, 1); h.page.dispose();
+  const native = taskHarness(); native.row.stopRequested = true; await native.start();
+  assert.equal(native.find("task-stop").textContent, "已请求停止"); assert.equal(native.find("task-stop").disabled, true);
+  native.find("task-stop").emit("click"); assert.equal(native.stops.length, 0); native.page.dispose();
+});
+
+test("任务详情只读、断线、缺少停止能力和状态不可靠时不能停止，最近输出不冒充实时输出", async () => {
+  for (const kind of ["readonly", "disconnected", "no-capability", "no-token", "unknown", "reason"]) {
+    const h = taskHarness(); await h.start();
+    if (kind === "readonly") h.identity.readOnly = true;
+    if (kind === "disconnected") h.identity.connected = false;
+    if (kind === "no-capability") h.row.canStop = false;
+    if (kind === "no-token") h.row.token = "";
+    if (kind === "unknown") h.row.status = "unknown";
+    if (kind === "reason") h.reader = () => ({ ...h.response(), reason: "原生身份待核对" });
+    if (["readonly", "disconnected"].includes(kind)) await h.update(); else await h.refresh();
+    assert.equal(h.find("task-stop").hidden, true, kind); h.find("task-stop").emit("click"); assert.equal(h.stops.length, 0);
+    if (kind === "disconnected") {
+      assert.equal(h.tab("output").title, "最近输出"); assert.equal(h.find("task-detail-content").textContent, h.row.output);
+      assert.match(h.find("task-view-note").textContent, /断开/); assert.equal(h.timers.size, 0);
+    }
+    h.page.dispose();
+  }
+});
+
+test("任务详情标签、换行和复制保留原文，刷新不抢选中标签与阅读位置", async () => {
+  const h = taskHarness(); h.row.summary = "原生执行摘要"; await h.start();
+  const content = h.find("task-detail-content"), output = h.tab("output"), command = h.tab("command");
+  assert.equal(output.getAttribute("aria-selected"), "true"); assert.equal(h.find("task-detail-truncated").hidden, false);
+  assert.equal(output.getAttribute("aria-label"), "实时输出（已截取）");
+  content.scrollTop = 137; content.scrollLeft = 29; const writes = content.writes; await h.refresh();
+  assert.equal(h.find("task-detail-content"), content); assert.equal(content.writes, writes); assert.equal(content.scrollTop, 137);
+  command.emit("click"); assert.equal(content.textContent, h.row.command); content.scrollTop = 45; content.scrollLeft = 11;
+  h.row.output += "新输出\n"; await h.refresh();
+  assert.equal(command.getAttribute("aria-selected"), "true"); assert.equal(content.scrollTop, 45);
+  h.find("task-detail-wrap").emit("click"); assert.equal(content.classList.contains("task-detail-no-wrap"), true);
+  h.all("task-detail-control").find(node => node.title === "复制命令").emit("click"); await settleTask();
+  assert.equal(h.copies.at(-1), h.row.command);
+  output.emit("click"); assert.equal(content.scrollTop, 137); assert.equal(content.scrollLeft, 29);
+  assert.equal(content.textContent, h.row.output);
+  h.all("task-detail-control").find(node => node.title === "复制实时输出").emit("click"); await settleTask();
+  assert.equal(h.copies.at(-1), h.row.output, "复制原始输出，不包含截取标签或空状态文字");
+  content.scrollTop = content.scrollHeight - content.clientHeight; h.row.output += "底部更新\n"; await h.refresh();
+  assert.equal(content.scrollTop, content.scrollHeight, "处于底部才继续跟随输出，真实浏览器会约束到最大 scrollTop");
+  output.emit("keydown", { key: "End" }); assert.equal(h.tab("summary").getAttribute("aria-selected"), "true");
+  assert.equal(content.textContent, "原生执行摘要"); assert.equal(h.document.activeElement, h.tab("summary"));
+  h.page.dispose();
+});
+
+test("任务详情保留原生摘要和输出错误，结束输出未补齐时保留最近输出及真实截取标记", async () => {
+  const h = taskHarness(); await h.start();
+  const original = h.row.output;
+  h.row.outputError = "实时读取失败"; await h.refresh();
+  assert.equal(h.tab("output").title, "最近输出");
+  h.row = { ...h.row, status: "completed", output: undefined, outputKind: "final", outputPending: true, outputError: "原生输出暂不可读", summary: "任务已完成" };
+  await h.refresh();
+  assert.equal(h.find("task-detail-content").textContent, original);
+  assert.equal(h.tab("output").title, "最近输出"); assert.equal(h.find("task-detail-truncated").hidden, false);
+  assert.equal(h.tab("summary").hidden, false); assert.match(h.find("task-view-note").textContent, /暂不可读/);
+  assert.equal([...h.timers.values()][0].delay, 1000);
+  h.row = { ...h.row, output: "最终原文", outputTruncated: false, outputPending: false, outputError: "" }; await h.refresh();
+  assert.equal(h.tab("output").title, "输出"); assert.equal(h.find("task-detail-truncated").hidden, true);
+  assert.equal(h.find("task-detail-content").textContent, "最终原文"); assert.equal(h.timers.size, 0); h.page.dispose();
+});
+
+test("任务详情空输出不伪造退出码或复制占位，原生运行代次变化清掉旧输出", async () => {
+  const h = taskHarness(); await h.start();
+  h.row = { ...h.row, token: "run-b", output: undefined, command: "", outputKind: undefined, elapsedMs: undefined, startedAtMs: undefined };
+  await h.refresh();
+  assert.equal(h.find("task-detail-content").textContent, "暂无输出"); assert.equal(h.find("task-detail-exit").hidden, true);
+  assert.equal(h.find("task-detail-truncated").hidden, true);
+  const copy = h.all("task-detail-control").find(node => node.title === "复制输出"); assert.equal(copy.disabled, true);
+  copy.emit("click"); assert.equal(h.copies.length, 0); h.page.dispose();
+});
+
+test("任务详情隐藏和关闭只取消读取，迟到读取或停止回执不能污染新授权", async () => {
+  const h = taskHarness(); await h.start(); let readDone, stopDone;
+  h.find("task-detail-content").scrollTop = 80;
+  h.stopper = () => new Promise(resolve => { stopDone = resolve; }); h.find("task-stop").emit("click");
+  h.reader = () => new Promise(resolve => { readDone = resolve; }); h.page.open();
+  h.page.setVisible(false); assert.equal(h.reads.at(-1)[2].aborted, true); assert.equal(h.timers.size, 0);
+  h.identity.cacheScope = "scope-b"; h.pending.clear(); h.page.updateContext();
+  assert.equal(h.find("task-detail-name").textContent, ""); assert.equal(h.find("task-detail-content").textContent, "");
+  readDone(h.response()); stopDone({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }); await settleTask();
+  assert.equal(h.find("task-detail-content").textContent, ""); assert.equal(h.pending.size, 0); assert.equal(h.stops.length, 1);
+  h.reader = () => h.response(); h.page.setVisible(true); await settleTask(); assert.equal(h.find("task-state").textContent, "执行中");
+  h.page.dispose(); assert.equal(h.listeners.size, 0); assert.equal(h.timers.size, 0); assert.equal(h.stops.length, 1);
+});
+
+test("任务详情读取身份错配时禁用停止，未通知刷新前更换会话身份也不能派发", async () => {
+  const h = taskHarness(); await h.start(); h.reader = () => ({ ...h.response(), taskId: "wrong-task" }); await h.refresh();
+  assert.equal(h.find("task-stop").hidden, true); assert.match(h.find("task-view-note").textContent, /身份/);
+  h.reader = () => h.response(); await h.refresh(); h.identity.cacheScope = "scope-other";
+  h.find("task-stop").emit("click"); assert.equal(h.stops.length, 0); h.page.dispose();
+});
+
+test("手机任务详情页头固定显示任务详情与返回，不带原生长名称，返回仅释放视图", async () => {
+  const h = taskHarness({ mobile: true }); h.row.name = "很长的原生命令".repeat(40); await h.start();
+  const head = h.find("session-tools-heading"); assert.equal(head.children[0].textContent, "任务详情");
+  assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
+  h.page.back(); assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
+  assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
 });
 
 test("新标签入口原位替换、记录按会话复用，失效标签不能借用当前身份",()=>{
@@ -1118,6 +1336,8 @@ test("新标签入口原位替换、记录按会话复用，失效标签不能�
   assert.equal(h.selected(),record);assert.equal(h.visibleTabs().length,2);assert.equal(view.readingPosition,47);
   records.options.openTask({id:"A",name:"原生命令"});
   assert.equal(h.renderers.at(-1).kind,"task");
+  assert.equal(h.selected().children[0].getAttribute("aria-label"),"原生命令");
+  assert.equal(h.selected().children[0].children.at(-1).textContent,"任务详情");
   h.state.threadId="thread-b";h.api.updateContext();records.options.openTask({id:"A",name:"旧会话"});
   assert.equal(h.visibleTabs().length,0);h.state.threadId="thread-a";h.api.updateContext();
   assert.equal(h.visibleTabs().length,3);h.api.dispose();

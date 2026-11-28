@@ -88,6 +88,7 @@ export function icon(name) {
     laptop: '<path d="M5 4h14v12H5ZM2 20h20l-3-4H5Z"/>',
     smartphone: '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/>',
     copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/>',
+    wrapText: '<path d="M3 6h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/>',
     edit: '<path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m13 6 5 5"/>',
     pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',
     play: '<path d="m8 4 12 8-12 8Z"/>',

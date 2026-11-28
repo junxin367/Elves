@@ -1,20 +1,137 @@
 // 后台任务详情和新标签页。只接受所属标签的会话身份；页面关闭或隐藏只取消读取，不停止任务。
 import { icon } from "./ui/icons.js";
 import { element, button } from "./ui/dom.js";
+import { copyText } from "./ui/clipboard.js";
 
 const states = { running:"执行中",completed:"已完成",failed:"失败",stopped:"已停止",cancelled:"已取消",unknown:"状态待核对" };
 const ended = s => ["completed","failed","stopped","cancelled"].includes(s);
 const title = r => r?.name || r?.command || (/shell|bash|command/.test(r?.kind) ? "后台命令" : /agent/.test(r?.kind) ? "后台子代理" : /monitor/.test(r?.kind) ? "监控" : "后台任务");
 const seconds = ms => { const n=Math.floor(ms/1000); return n<60?`${n}秒`:n<3600?`${Math.floor(n/60)}分 ${n%60}秒`:`${Math.floor(n/3600)}时 ${Math.floor(n%3600/60)}分`; };
+const elapsedTime = row => Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.isFinite(row.completedAtMs)&&Number.isFinite(row.startedAtMs)?row.completedAtMs-row.startedAtMs:null;
+let detailSequence=0;
 function facts(row, status, started) {
   const line=element("div","task-facts");
   line.append(element("span",`task-state task-${row.status}`,status || states[row.status] || states.unknown));
-  const elapsed=Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.isFinite(row.completedAtMs)&&Number.isFinite(row.startedAtMs)?row.completedAtMs-row.startedAtMs:null;
+  const elapsed=elapsedTime(row);
   if (elapsed!==null && elapsed>=0) line.append(element("span","",seconds(elapsed)));
   const stamp=started?row.startedAtMs:row.completedAtMs;
   if (Number.isFinite(stamp) && stamp>0) line.append(element("time","",`${new Date(stamp).toLocaleString()}${started?" 开始":""}`));
   if (Number.isInteger(row.exitCode)) line.append(element("span","",`退出码 ${row.exitCode}`));
   return line;
+}
+
+function mountTaskDetail(section,note,onStop,owned) {
+  // 用户确认：原生名称最多两行，PC 不重复显示“任务详情”页头；状态、耗时、开始时间同排，
+  // 停止按钮与退出码共用右侧固定槽位，不能被长名称挤压。尺寸与容器断点见 .task-detail 样式。
+  const summary=element("div","task-detail-summary"), name=element("h2","task-detail-name");
+  const meta=element("div","task-detail-meta"), left=element("div","task-detail-facts"), right=element("div","task-detail-action");
+  left.tabIndex=0;left.setAttribute("aria-label","执行信息");
+  const status=element("span","task-state"), duration=element("span","task-detail-duration");
+  const statusDot=element("span","task-detail-state-dot"),statusCheck=icon("check"),statusText=element("span");
+  statusDot.setAttribute("aria-hidden","true");status.append(statusDot,statusCheck,statusText);
+  duration.setAttribute("aria-label","耗时");
+  const separator=()=>{const node=element("span","task-detail-separator");node.setAttribute("aria-hidden","true");return node;};
+  const durationSeparator=separator(),startSeparator=separator(),started=element("span","task-detail-started"),stamp=element("time");
+  const fullDate=element("span","task-detail-date"),shortDate=element("span","task-detail-short-date"),time=element("span");
+  stamp.append(fullDate,shortDate,time);started.append(stamp,element("span","task-detail-start-label","开始"));
+  const action=button("","停止任务",onStop,"task-stop"),actionText=element("span","","停止任务");
+  action.append(icon("stop"),actionText);
+  const exit=element("span","task-detail-exit"),exitLabel=element("span","task-detail-exit-label","退出码"),exitValue=element("span");
+  exit.append(exitLabel,exitValue);right.append(action,exit);left.append(status,durationSeparator,duration,startSeparator,started);
+  meta.append(left,right);summary.append(name,meta);
+
+  const viewer=element("div","task-detail-viewer"),toolbar=element("div","task-detail-toolbar"),tabs=element("div","task-detail-tabs");
+  tabs.setAttribute("role","tablist");tabs.setAttribute("aria-label","任务内容");
+  const controls=element("div","task-detail-controls"),content=element("pre","task-detail-content");
+  const contentId=`task-detail-content-${++detailSequence}`;
+  content.id=contentId;content.tabIndex=0;content.setAttribute("role","tabpanel");
+  const truncated=element("span","task-detail-truncated","已截取"),tabLabels=new Map(),tabButtons=new Map();
+  let entries=new Map(),selected=null,wrapping=true;
+  const positions=new Map();
+  function remember() {
+    if(selected&&content.clientHeight>0)positions.set(selected,{top:content.scrollTop,left:content.scrollLeft,
+      following:content.scrollHeight-content.clientHeight-content.scrollTop<=2});
+  }
+  function showContent() {
+    const entry=entries.get(selected);if(!entry)return;
+    for(const [key,b] of tabButtons){const active=key===selected;b.setAttribute("aria-selected",String(active));b.tabIndex=active?0:-1;}
+    content.setAttribute("aria-labelledby",tabButtons.get(selected).id);
+    const text=entry.text || entry.empty;
+    // 轮询只更新有变化的原文；每个标签保留阅读位置，上翻阅读时不被新输出拉回底部。
+    if(content.textContent!==text)content.textContent=text;
+    content.classList.toggle("task-detail-empty",!entry.text);
+    const position=positions.get(selected);
+    content.scrollTop=selected==="output"&&position?.following?content.scrollHeight:position?.top || 0;
+    content.scrollLeft=position?.left || 0;
+    copy.disabled=!entry.text;copy.title=`复制${entry.label}`;
+    copy.setAttribute("aria-label",copy.title);
+  }
+  function select(key) {
+    if(!entries.has(key)||key===selected)return;
+    remember();selected=key;showContent();
+  }
+  for(const [key,label] of [["output","输出"],["command","命令"],["summary","结果摘要"]]){
+    const b=button("",label,()=>select(key),"task-detail-tab"),text=element("span","",label);
+    b.id=`${contentId}-${key}`;b.setAttribute("role","tab");b.setAttribute("aria-controls",contentId);b.append(text);
+    if(key==="output")b.append(truncated);
+    b.addEventListener("keydown",event=>{
+      if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;
+      const available=[...entries.keys()],index=available.indexOf(key);
+      const next=event.key==="Home"?0:event.key==="End"?available.length-1:
+        (index+(event.key==="ArrowRight"?1:-1)+available.length)%available.length;
+      event.preventDefault();select(available[next]);tabButtons.get(available[next])?.focus();
+    });
+    tabButtons.set(key,b);tabLabels.set(key,text);tabs.append(b);
+  }
+  const wrap=button("","自动换行",()=>{
+    remember();wrapping=!wrapping;content.classList.toggle("task-detail-no-wrap",!wrapping);
+    wrap.setAttribute("aria-pressed",String(wrapping));showContent();
+  },"task-detail-control task-detail-wrap");
+  wrap.append(icon("wrapText"));wrap.setAttribute("aria-pressed","true");
+  const copy=button("","复制输出",()=>{const text=entries.get(selected)?.text;if(owned()&&text)void copyText(text);},"task-detail-control");
+  copy.append(icon("copy"),element("span","","复制"));controls.append(wrap,copy);toolbar.append(tabs,controls);viewer.append(toolbar,content);
+  section.append(summary,note,viewer);
+  function clear() {
+    summary.hidden=viewer.hidden=true;action.hidden=exit.hidden=true;action.disabled=true;
+    name.textContent=name.title=content.textContent="";entries.clear();positions.clear();selected=null;copy.disabled=true;
+  }
+  clear();
+  return {clear,remember,paint(row,{state,canStop,output,caption,cut}){
+    summary.hidden=viewer.hidden=false;name.textContent=title(row);name.title=title(row);
+    status.className=`task-state task-${Object.hasOwn(states,row.status)?row.status:"unknown"}`;
+    // 停止请求回执不能覆盖原生状态；自然完成仍是“已完成”，不能显示为“已停止”。
+    statusText.textContent=states[row.status] || states.unknown;
+    statusCheck.hidden=row.status!=="completed";statusDot.hidden=row.status==="completed";
+    const elapsed=elapsedTime(row);duration.hidden=durationSeparator.hidden=elapsed===null||elapsed<0;
+    duration.textContent=duration.hidden?"":seconds(elapsed).replaceAll(" ","");
+    duration.title=duration.hidden?"":`耗时 ${duration.textContent}`;
+    const date=new Date(row.startedAtMs),valid=Number.isFinite(row.startedAtMs)&&row.startedAtMs>0&&Number.isFinite(date.getTime());
+    started.hidden=startSeparator.hidden=!valid;
+    if(valid){
+      const pad=n=>String(n).padStart(2,"0"),day=`${pad(date.getMonth()+1)}/${pad(date.getDate())}`;
+      const clock=`${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,full=`${date.getFullYear()}/${day} ${clock}`;
+      fullDate.textContent=`${date.getFullYear()}/${day} `;shortDate.textContent=`${day} `;time.textContent=clock;
+      stamp.dateTime=date.toISOString();stamp.title=full;stamp.setAttribute("aria-label",full);
+    }else{fullDate.textContent=shortDate.textContent=time.textContent="";stamp.removeAttribute("datetime");stamp.removeAttribute("aria-label");stamp.title="";}
+    left.title=[status.textContent,duration.textContent,valid?`${stamp.title} 开始`:""].filter(Boolean).join(" | ");
+    const requested=!ended(row.status)&&(state || row.stopRequested);
+    action.hidden=ended(row.status)||!canStop&&!requested;action.disabled=!canStop||!!requested;
+    const label=state?.label || (row.stopRequested?"已请求停止":"停止任务");
+    actionText.textContent=label==="正在请求停止"?"请求中…":label==="停止结果待核对"?"结果待确认":label;
+    action.title=label;action.setAttribute("aria-label",label);
+    exit.hidden=!ended(row.status)||!Number.isInteger(row.exitCode);
+    exitValue.textContent=exit.hidden?"":String(row.exitCode);exit.title=exit.hidden?"":`退出码 ${row.exitCode}`;
+    exit.setAttribute("aria-label",exit.title);exitLabel.hidden=exitValue.textContent.length>6;
+    entries=new Map([["output",{label:caption,text:typeof output==="string"?output:"",empty:row.outputPending?"正在读取输出…":"暂无输出"}]]);
+    if(typeof row.command==="string"&&row.command.length)entries.set("command",{label:"命令",text:row.command});
+    if(typeof row.summary==="string"&&row.summary.length&&row.summary!==output)entries.set("summary",{label:"结果摘要",text:row.summary});
+    if(!entries.has(selected))selected=entries.get("output").text?"output":entries.has("summary")?"summary":entries.has("command")?"command":"output";
+    for(const [key,b] of tabButtons){b.hidden=!entries.has(key);if(!b.hidden){
+      tabLabels.get(key).textContent=entries.get(key).label;b.title=entries.get(key).label;
+      b.setAttribute("aria-label",`${b.title}${key==="output"&&cut?"（已截取）":""}`);
+    }}
+    truncated.hidden=!cut;showContent();
+  }};
 }
 
 export function mountTaskLauncher(host, context, choose) {
@@ -40,49 +157,38 @@ export function mountTaskLauncher(host, context, choose) {
 }
 
 export function mountTaskView(host,{item,getContext,read,stop,pending,openTask}) {
-  const section=element("div","task-view"), heading=element("div","task-view-heading");
-  const h=element("h2","",item.title || "任务记录"), body=element("div","task-view-body");
-  const note=element("p","task-view-note muted"); note.setAttribute("role","status");
-  const action=button("","停止任务",()=>void stopOne(),"task-stop");action.append(icon("stop"),element("span","","停止任务"));action.hidden=true;
-  heading.append(h,action);section.append(heading,note,body);host.append(section);
   const id=getContext().threadId, task=item.taskId, isDetail=!!task;
+  const section=element("div",isDetail?"task-view task-detail":"task-view"),body=element("div","task-view-body");
+  const note=element("p","task-view-note muted"); note.setAttribute("role","status");
+  const detail=isDetail?mountTaskDetail(section,note,()=>void stopOne(),owned):null;
+  if(!isDetail){const heading=element("div","task-view-heading");heading.append(element("h2","","任务记录"));section.append(heading,note,body);}
+  host.append(section);note.hidden=true;
   let visible=false,disposed=false,controller=null,timer=null,epoch=0,latest=null,signature=null,inFlight=false;
-  let liveOutput=null,lastScope=null,lastIdentity=null,readFailed=false;
+  let liveOutput=null,lastScope=null,lastIdentity=null,readFailed=false,readReason="",stopFailure="";
   const scope=()=>{const c=getContext();return JSON.stringify([c.deviceId,c.cacheScope,c.threadId,c.connectionVersion]);};
   function owned(){return !disposed && visible && !document.hidden && getContext().threadId===id;}
-  function writable(){const c=getContext();return owned()&&c.connected===true&&!c.readOnly&&!readFailed&&latest?.status==="running"&&latest?.canStop===true&&!!latest?.token;}
+  function writable(){const c=getContext();return owned()&&scope()===lastIdentity&&c.connected===true&&!c.readOnly&&!readFailed&&!readReason&&typeof stop==="function"&&latest?.status==="running"&&!latest.stopRequested&&latest?.canStop===true&&!!latest?.token;}
   function key(){return JSON.stringify([id,task,latest?.token]);}
   function noteText(s){note.textContent=s||"";note.hidden=!s;}
   function schedule(ms){clearTimeout(timer);if(owned())timer=setTimeout(refresh,ms);}
   function message(text){body.replaceChildren(element("p","task-view-note",text));}
-  function field(label,value) {
-    if(typeof value!=="string"||!value.length)return;
-    const wrap=element("section","task-field");wrap.append(element("h3","",label),element("pre","tool-output",value));body.append(wrap);
-  }
   function paint(row){
     const state=pending.get(key());
-    const stateLabel=ended(row.status)?null:state?.label || (row.stopRequested?"已请求停止":null);
-    h.textContent=title(row);action.hidden=!writable()||!!state;
-    body.replaceChildren(facts(row,stateLabel,true));
-    field("命令",row.command);
     // 原始输出与摘要独立；实时读取失败或任务刚结束时保留最后成功读到的输出，绝不把它标成最终 stdout。
-    if(row.outputKind==="live"&&typeof row.output==="string")liveOutput={text:row.output,truncated:row.outputTruncated};
+    if(!readFailed&&row.outputKind==="live"&&typeof row.output==="string")liveOutput={text:row.output,truncated:row.outputTruncated};
     const hasOutput=typeof row.output==="string";
     const output=hasOutput?row.output:liveOutput?.text;
-    const live=row.status==="running"&&row.outputKind==="live";
-    const caption=live?"实时输出":row.outputKind==="final"?"输出":"最近输出";
-    field(`${caption}${row.outputTruncated || (!hasOutput && liveOutput?.truncated)?"（已截取）":""}`,output);
-    if(live&&!output)body.append(element("p","task-view-note","暂无输出"));
-    if(row.summary!==output)field("结果摘要",row.summary);
-    noteText([row.outputError,state?.error].filter(Boolean).join("\n"));
+    const live=!readFailed&&!readReason&&!row.outputError&&getContext().connected===true&&row.status==="running"&&row.outputKind==="live";
+    const caption=live?"实时输出":hasOutput&&row.outputKind==="final"?"输出":output!==undefined?"最近输出":"输出";
+    // 在错误提示或名称改变可用高度前记录阅读位置，避免提示出现时误判用户已离开输出底部。
+    detail?.remember();
+    noteText([readReason,row.outputError,!ended(row.status)&&state?.error,stopFailure].filter(Boolean).join("\n"));
+    detail?.paint(row,{state,canStop:writable(),output,caption,cut:hasOutput?row.outputTruncated===true:liveOutput?.truncated===true});
   }
   function unavailable(reason){
-    readFailed=true;signature=null;action.hidden=true;
-    if(latest&&!ended(latest.status)){
-      latest={...latest,status:"unknown",canStop:false,outputKind:"recent"};
-      paint(latest);
-    }
-    noteText(reason);
+    readFailed=true;signature=null;readReason=reason;
+    if(latest){if(!ended(latest.status))latest={...latest,status:"unknown",canStop:false,outputKind:"recent"};paint(latest);}
+    else noteText(reason);
   }
   function records(rows,reason) {
     body.replaceChildren();noteText(reason);
@@ -95,6 +201,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   }
   async function refresh(){
     if(!owned()||inFlight)return;
+    clearTimeout(timer);timer=null;
     if(getContext().connected===false){unavailable("连接已断开，任务状态待核对");return;}
     if(!id || typeof read!=="function"){noteText("当前会话无法读取后台任务");return;}
     const seq=++epoch,identity=scope();const abort=controller=new AbortController();inFlight=true;
@@ -106,19 +213,18 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
           ||!isDetail&&(!Array.isArray(r.records)||r.records.some(x=>!x?.id||!ended(x.status))))throw Error("后台任务响应身份或内容无效");
       if(r.supported===false){
         // 旧 Codex 终端记录缺少转后台证据；刷新或升级后清除页面旧结果和停止入口，不删除原会话历史。
-        clearTimeout(timer);timer=null;latest=null;liveOutput=null;signature=null;readFailed=true;action.hidden=true;body.replaceChildren();
+        latest=null;liveOutput=null;signature=null;readFailed=true;stopFailure="";detail?.clear();body.replaceChildren();
         noteText(r.reason || "当前实例不支持后台任务");return;
       }
       if(isDetail){
         const row=r.task;
         if(!row){unavailable(r.reason || "未取得此任务的原生状态");schedule(4500);return;}
-        readFailed=false;
-        if(latest?.token && row.token && latest.token!==row.token)liveOutput=null;
+        readFailed=false;readReason=r.reason || "";
+        if(latest?.token && row.token && latest.token!==row.token){liveOutput=null;stopFailure="";detail.clear();}
         const oldKey=key();latest=row;
-        if(ended(row.status))pending.delete(oldKey);
+        if(ended(row.status)){pending.delete(oldKey);pending.delete(key());stopFailure="";}
         const sig=JSON.stringify([row,pending.get(key()),getContext().readOnly,r.reason]);
         if(signature!==sig){signature=sig;paint(row);}
-        if(r.reason && !ended(row.status)){action.hidden=true;noteText(r.reason);}
         if(!ended(row.status)||row.outputPending)schedule(row.outputPending?1000:row.status==="running"?2000:4500);
       }else{
         const sig=JSON.stringify([r.records,r.reason]);
@@ -132,27 +238,29 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   }
   async function stopOne(){
     if(!writable()||!stop||pending.has(key()))return;
-    const k=key(),token=latest.token, marker={label:"正在请求停止"}; pending.set(k,marker);
+    const k=key(),token=latest.token,identity=scope(),marker={label:"正在请求停止"};pending.set(k,marker);stopFailure="";
     signature=null;paint(latest);
     try{
       const r=await stop({threadId:id,taskId:task,token});
+      // 自然结束、身份变化或另一视图已核对终态后，迟到停止回执不能重建按钮或污染新会话。
+      if(scope()!==identity||pending.get(k)!==marker)return;
       if(r?.ok!==true||r.threadId!==id||r.taskId!==task||r.status!=="requested")throw Error("停止结果待核对");
       marker.label="已请求停止";
     }catch(e){
-      if(e.notSubmitted===true || !e.outcomeUnknown && (e.operationState==="failed" || [400,403,404,409].includes(e.code))){pending.delete(k);marker.error=e.message;}
-      else {marker.label="停止结果待核对";marker.error=e.message;}
+      if(scope()!==identity||pending.get(k)!==marker)return;
+      if(e.notSubmitted===true || !e.outcomeUnknown && (e.operationState==="failed" || [400,403,404,409].includes(e.code))){pending.delete(k);stopFailure=e.message || "停止请求失败";}
+      else {marker.label="停止结果待核对";marker.error=e.message || "停止结果待核对";}
     }
-    if(owned()&&latest?.token===token){signature=null;paint(latest);if(marker.error)noteText(marker.error);void refresh();}
+    if(owned()&&scope()===identity&&latest?.token===token){signature=null;paint(latest);void refresh();}
   }
   function pause(){++epoch;controller?.abort();controller=null;inFlight=false;clearTimeout(timer);timer=null;}
   function updateContext(){
     const s=scope(),c=getContext();
-    action.hidden=!writable()||pending.has(key());
     const next=JSON.stringify([s,c.connected,c.readOnly]);
     if(lastScope!==next){
-      lastScope=next;pause();readFailed=true;signature=null;action.hidden=true;
-      if(lastIdentity!==null && lastIdentity!==s){liveOutput=null;latest=null;body.replaceChildren();}
-      lastIdentity=s;if(owned())void refresh();
+      lastScope=next;pause();readFailed=true;signature=null;
+      if(lastIdentity!==null && lastIdentity!==s){liveOutput=null;latest=null;stopFailure="";readReason="";detail?.clear();body.replaceChildren();noteText("");}
+      lastIdentity=s;if(latest)paint(latest);if(owned())void refresh();
     }
   }
   function visibility(){pause();if(owned())void refresh();}
@@ -171,7 +279,8 @@ export function mountMobileTaskView(workspace,options) {
   const inert=[...workspace.children].map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
   let stack=[],view=null,gone=false;
   function paint(){const item=stack.at(-1);if(!item){dispose();return;}
-    view?.dispose();body.replaceChildren();label.textContent=item.title || "任务记录";
+    // 手机只保留“任务详情”和返回；原生名称在内容区，不能挤压外层返回按钮。
+    view?.dispose();body.replaceChildren();label.textContent=item.taskId?"任务详情":"任务记录";
     view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
     view.setVisible(true);backButton.focus({preventScroll:true});
   }
