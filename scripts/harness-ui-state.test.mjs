@@ -12694,10 +12694,35 @@ test("删除主会话的确认文案明确包含侧边关闭和执行中限制",
   h.context.loadSidebar = async () => {};
   const deletion = h.context.deleteSidebarThread(h.target);
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(confirmation, /并关闭所属临时侧边会话/);
-  assert.match(confirmation, /主会话或任一侧边会话执行中的任务需先停止/);
+  assert.match(confirmation, /所属临时侧边会话将一并关闭/);
+  assert.match(confirmation, /主会话或关联子会话执行中的任务需先停止/);
   h.reply.resolve({ ok: true, threadId: h.target.id, deleted: true, status: "local_deleted" });
   await deletion;
+});
+
+test("Claude 和 Antigravity 删除须由新服务声明能力且确认永久删除", async () => {
+  for (const kind of ["claude", "antigravity"]) {
+    const h = sidebarDeletionHarness(), c = h.context;
+    c.claudeThreadId = () => kind === "claude";
+    c.antigravityThreadId = () => kind === "antigravity";
+    await c.deleteSidebarThread(h.target);
+    assert.equal(h.calls.length, 0);
+    assert.match(h.notices.at(-1).message, /更新 Elves/);
+    c.session.capabilities = { nativePermanentDeletion: true };
+    let confirmation;
+    c.confirmAction = async (title, body, label) => { confirmation = { title, body, label }; return true; };
+    c.loadSidebar = async () => {};
+    const operation = c.deleteSidebarThread(h.target);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(confirmation.title, "删除会话");
+    assert.equal(confirmation.label, "删除会话");
+    assert.match(confirmation.body, /原生会话历史/);
+    assert.match(confirmation.body, /项目文件不受影响/);
+    assert.equal(h.calls[0].payload.permanent, true);
+    h.reply.resolve({ ok: true, threadId: h.target.id, deleted: true, status: "permanently_deleted" });
+    await operation;
+    assert.equal(h.notices.at(-1).message, "会话已永久删除");
+  }
 });
 
 test("确认删除清理取回及冲突草稿的持久记录，只作用于准确会话", async () => {

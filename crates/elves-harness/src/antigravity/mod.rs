@@ -11,6 +11,7 @@ mod quota_identity;
 mod task_notices;
 mod transcript_metrics;
 pub(crate) mod usage;
+mod deletion;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -367,6 +368,7 @@ pub(crate) struct Antigravity {
     #[allow(dead_code)]
     weak: Weak<Self>,
     directory: PathBuf,
+    pub(crate) deletions: crate::session_deletion::Store,
     saved: Mutex<SavedStore>,
     runtimes: Mutex<HashMap<String, Arc<ActiveRuntime>>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -433,9 +435,11 @@ impl Antigravity {
                 conversation.goal["updatedAt"] = json!(now_ms());
             }
         }
+        let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             directory: directory.to_owned(),
+            deletions,
             saved: Mutex::new(saved),
             runtimes: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
@@ -532,6 +536,7 @@ impl Antigravity {
     }
 
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
+        if self.deletions.confirmed_thread(id) { return Err(error(404, "Antigravity 会话已永久删除")); }
         self.saved
             .lock()
             .await
@@ -721,6 +726,7 @@ impl Antigravity {
             let Some(native_id) = entry["sessionId"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
+            if self.deletions.deleted(&config.instance_id(), native_id) { continue; }
             let id = format!("antigravity-{native_id}");
             let raw_cwd = entry["cwd"].as_str().unwrap_or("");
             let normalized_cwd = projection::normalize_acp_cwd(raw_cwd, !config.is_local());
@@ -839,7 +845,8 @@ impl Antigravity {
             .conversations
             .values()
             .filter(|c| {
-                !c.deleted && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                    && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
             })
             .map(|c| {
                 if !live.contains(&c.id) && local_store::valid_native_id(&c.native_id) {
@@ -1596,12 +1603,14 @@ impl Antigravity {
     /// 后台同步从 `session/list` 发现且本地尚无转录文件的外部会话：经 ACP `session/load` 补齐元数据和回放历史。
     async fn sync_discovered_if_needed(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
         let c = self.conversation(id).await?;
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
         if !c.discovered || c.history_loaded || self.is_externally_occupied(&c).await {
             return Ok(false);
         }
         let lock = self.lock(id).await;
         let _guard = lock.lock().await;
         let c = self.conversation(id).await?;
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
         if !c.discovered || c.history_loaded || self.is_externally_occupied(&c).await {
             return Ok(false);
         }
@@ -1888,6 +1897,7 @@ impl Antigravity {
         create_new: bool,
         system_prompt_append: Option<&str>,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
         let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
         // 克隆后立即释放表锁；后续切换启动参数会移除旧连接，不能在同一分支重复持锁。
         let existing = self.runtimes.lock().await.get(&c.id).cloned();
@@ -1963,6 +1973,7 @@ impl Antigravity {
     }
 
     async fn handle_session_update(&self, thread_id: &str, update: &Value) {
+        if self.deletions.confirmed_thread(thread_id) { return; }
         // ACP 没有独立接收回执；空闲发送只有当前原生执行的输出/工具证据或最终成功才能进入正文。
         if matches!(update["sessionUpdate"].as_str(),
             Some("agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought" | "tool_call"))
@@ -3011,6 +3022,7 @@ impl Antigravity {
     }
 
     async fn finish_turn(&self, thread_id: &str, turn_id: &str, result: anyhow::Result<Value>) {
+        if self.deletions.confirmed_thread(thread_id) { return; }
         // 引导复用原轮次；前一个 prompt 提前返回时仍等待所有在途 prompt，避免把继续执行显示为空闲。
         let result = {
             let mut saved = self.saved.lock().await;
@@ -3444,8 +3456,18 @@ impl Antigravity {
         let id = payload["threadId"]
             .as_str()
             .context("缺少 Antigravity 会话 ID")?;
+        if action == "deleteThread" && payload["permanent"] != true {
+            return Err(error(409, "永久删除需要新版确认，请刷新页面后重新确认；本次未删除"));
+        }
         authorization.check().await?;
 
+        let _deletion_serial = if action == "deleteThread" {
+            Some(self.deletions.serial.lock().await)
+        } else { None };
+        if action == "deleteThread" && let Some(record) = self.deletions.get(id) {
+            return self.reconcile_deletion(record).await;
+        }
+        self.check_permanent_deletion(id).await?;
         if matches!(action, "markRead" | "pinThread" | "rename") {
             return self.change_metadata(action, id, payload).await;
         }
@@ -3974,18 +3996,7 @@ impl Antigravity {
                 }));
                 Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
             }
-            "deleteThread" => {
-                if c.active() || c.remote_queue.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
-                    return Err(error(409, "请先停止 Antigravity 当前任务后再移除会话"));
-                }
-                // 参考 Claude CLI 处理：关闭活跃连接并从 Elves 列表及缓存中移除，原生本地会话历史安全保留。
-                if let Some(rt) = self.runtimes.lock().await.remove(id) {
-                    let _ = rt.client.session_close(&rt.native_session_id).await;
-                    rt.client.close().await;
-                }
-                self.requests.lock().await.remove(id);
-                self.change_metadata("deleteThread", id, payload).await
-            }
+            "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
             "warmSession" => Ok(json!({ "ok": true, "threadId": id, "warm": false })),
             "compact" => {
                 if c.compacting() {
@@ -4031,6 +4042,7 @@ impl Antigravity {
                 .get_mut(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
             match action {
                 "markRead" => c.unread = false,
                 "pinThread" => c.pinned = payload["pinned"] == true,
@@ -4047,19 +4059,11 @@ impl Antigravity {
                     c.title = title.to_owned();
                     renamed_title = Some(c.title.clone());
                 }
-                "deleteThread" => {
-                    c.deleted = true;
-                    c.turns.clear();
-                    c.remote_queue = AntigravityQueue::default();
-                }
                 _ => unreachable!(),
             }
             self.persist_locked(&saved, None).await?;
         }
-        if action == "deleteThread" {
-            let _ = std::fs::remove_file(self.directory.join(TURNS_DIR).join(format!("{id}.json")));
-            self.publish(json!({ "method": "thread/deleted", "params": { "threadId": id } }));
-        } else {
+        {
             if let Some(title) = renamed_title {
                 self.publish(json!({
                     "method": "thread/name/updated",
@@ -4074,8 +4078,7 @@ impl Antigravity {
         Ok(json!({
             "ok": true,
             "threadId": id,
-            "deleted": action == "deleteThread",
-            "status": if action == "deleteThread" { "local_deleted" } else { "ok" },
+            "status": "ok",
         }))
     }
 }

@@ -1,0 +1,297 @@
+use super::*;
+use crate::session_deletion::{self as permanent, Record};
+
+impl Antigravity {
+    pub(super) async fn check_permanent_deletion(&self, id: &str) -> anyhow::Result<()> {
+        let saved = self.saved.lock().await;
+        let c = saved
+            .conversations
+            .get(id)
+            .filter(|c| !c.deleted)
+            .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+        self.deletions
+            .barrier(&c.config.instance_id(), &c.native_id)
+    }
+
+    async fn native_delete_call(
+        &self,
+        config: &EnvConfig,
+        mut request: Value,
+    ) -> anyhow::Result<Value> {
+        config.validate()?;
+        if config.is_local() {
+            let root = directories::BaseDirs::new()
+                .context("无法确定本机用户目录")?
+                .home_dir()
+                .join(".gemini");
+            tokio::task::spawn_blocking(move || permanent::agy::call(&root, request))
+                .await
+                .context("本机会话清理任务异常结束")
+        } else {
+            request["executable"] = json!(config.executable);
+            permanent::wsl(&config.distribution, &config.user, request).await
+        }
+    }
+
+    async fn deletion_plan(&self, c: &Conversation, check_idle: bool) -> anyhow::Result<Value> {
+        let reply = self
+            .native_delete_call(
+                &c.config,
+                json!({"backend":"antigravity","action":if check_idle {"prepare"} else {"discover"},"nativeId":c.native_id}),
+            )
+            .await
+            .map_err(|e| error(503, format!("无法准备原生会话删除，本次未删除：{e}")))?;
+        permanent::checked(reply)
+    }
+
+    async fn deletion_idle(&self, c: &Conversation) -> anyhow::Result<()> {
+        if c.active()
+            || c.compacting()
+            || c.remote_queue
+                .messages
+                .iter()
+                .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+            || c.remote_queue
+                .edits
+                .values()
+                .any(|e| !matches!(e.state.as_str(), "editing" | "committed" | "canceled"))
+            || self
+                .requests
+                .lock()
+                .await
+                .get(&c.id)
+                .is_some_and(|r| !r.is_empty())
+        {
+            return Err(error(
+                409,
+                "会话或关联子会话仍在执行、等待交互或存在待核对操作，本次未删除",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn delete_permanently(
+        self: &Arc<Self>,
+        c: &Conversation,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        self.deletion_idle(c).await?;
+        // 先只读发现关联范围；本服务已确认空闲的 CLI 尚未退出时，磁盘状态可能尚未刷新。
+        let initial = self.deletion_plan(c, false).await?;
+        let native_ids = permanent::ids(&initial)?;
+        for id in &native_ids {
+            self.deletions.barrier(&c.config.instance_id(), id)?;
+        }
+        let mut affected: Vec<Conversation> = self
+            .saved
+            .lock()
+            .await
+            .conversations
+            .values()
+            .filter(|child| {
+                !child.deleted
+                    && child.config.instance_id() == c.config.instance_id()
+                    && native_ids.contains(&child.native_id)
+            })
+            .cloned()
+            .collect();
+        affected.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut locks = Vec::new();
+        for child in &affected {
+            if child.id != c.id {
+                locks.push(self.lock(&child.id).await.lock_owned().await);
+            }
+        }
+        for child in &affected {
+            self.deletion_idle(&self.conversation(&child.id).await?)
+                .await?;
+        }
+        let owned: HashSet<String> = {
+            let runtimes = self.runtimes.lock().await;
+            affected
+                .iter()
+                .filter(|child| {
+                    runtimes.get(&child.id).is_some_and(|rt| {
+                        rt.client.is_live() && rt.native_session_id == child.native_id
+                    })
+                })
+                .map(|child| child.native_id.clone())
+                .collect()
+        };
+        let busy: Vec<String> = serde_json::from_value(initial["busyIds"].clone())?;
+        if busy.iter().any(|id| !owned.contains(id)) {
+            return Err(error(
+                409,
+                "关联范围存在执行中或状态未知的原生会话，本次未删除",
+            ));
+        }
+        // 只关闭本服务持有、已确认空闲的连接。关闭失败不进入历史删除；不使用官方 clean 的工作区清理副作用。
+        for child in &affected {
+            let runtime = self.runtimes.lock().await.get(&child.id).cloned();
+            if let Some(runtime) = runtime {
+                if runtime.native_session_id != child.native_id {
+                    return Err(error(409, "原生连接身份已变化，本次未删除"));
+                }
+                if runtime.client.is_live() {
+                    runtime
+                        .client
+                        .session_close(&runtime.native_session_id)
+                        .await
+                        .map_err(|e| {
+                            error(503, format!("无法关闭空闲原生连接，本次未删除：{e}"))
+                        })?;
+                }
+                runtime
+                    .client
+                    .close_idle_for_deletion()
+                    .await
+                    .map_err(|e| {
+                        error(
+                            503,
+                            format!("无法确认空闲原生连接已保存退出，本次未删除：{e}"),
+                        )
+                    })?;
+                self.runtimes.lock().await.remove(&child.id);
+            }
+        }
+        let plan = self.deletion_plan(c, true).await?;
+        if permanent::ids(&plan)? != native_ids {
+            return Err(error(409, "关联子会话范围已变化，本次未删除，请重新核对"));
+        }
+        for child in &affected {
+            self.deletion_idle(&self.conversation(&child.id).await?)
+                .await?;
+        }
+        let mut record = Record {
+            thread_id: c.id.clone(),
+            instance_id: c.config.instance_id(),
+            thread_ids: affected.iter().map(|c| c.id.clone()).collect(),
+            native_ids,
+            device_id: authorization.device.id.clone(),
+            request_id: authorization.request_id.clone(),
+            state: "pending".into(),
+            plan,
+            environment: serde_json::to_value(&c.config)?,
+            payload_hash: crate::hash(&json!(["deleteThread", payload]).to_string()),
+        };
+        authorization.check().await?;
+        self.deletions
+            .save(record.clone())
+            .map_err(|e| error(503, format!("无法保存删除意图，本次未删除：{e}")))?;
+        let reply = self
+            .native_delete_call(
+                &c.config,
+                json!({"backend":"antigravity","action":"delete","plan":record.plan}),
+            )
+            .await
+            .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?;
+        if reply["ok"] != true || reply["deleted"] != true {
+            if reply["changed"] == false {
+                self.deletions
+                    .remove_unsent(&c.id)
+                    .map_err(|e| permanent::unknown(e.to_string()))?;
+                return Err(error(
+                    409,
+                    reply["message"].as_str().unwrap_or("原生会话未删除"),
+                ));
+            }
+            return Err(permanent::unknown(
+                reply["message"].as_str().unwrap_or("原生删除结果未知"),
+            ));
+        }
+        record.state = "deleted".into();
+        self.deletions
+            .save(record.clone())
+            .map_err(|e| permanent::unknown(e.to_string()))?;
+        Ok(self.finish_permanent_deletion(record).await)
+    }
+
+    async fn finish_permanent_deletion(&self, mut record: Record) -> Value {
+        let mut saved = self.saved.lock().await;
+        let ids: Vec<String> = saved
+            .conversations
+            .values()
+            .filter(|c| {
+                c.config.instance_id() == record.instance_id
+                    && record.native_ids.contains(&c.native_id)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for id in &ids {
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.deleted = true;
+            c.turns.clear();
+            c.remote_queue = queue::AntigravityQueue::default();
+            c.goal = Value::Null;
+            c.active_turn_id = None;
+            c.compaction = Value::Null;
+        }
+        let mut partial = self.persist_locked(&saved, None).await.is_err();
+        drop(saved);
+        for id in &ids {
+            match std::fs::remove_file(self.directory.join(TURNS_DIR).join(format!("{id}.json"))) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => partial = true,
+            }
+            self.runtimes.lock().await.remove(id);
+            self.requests.lock().await.remove(id);
+            self.syncing_discovered.lock().await.remove(id);
+            self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
+        }
+        if !partial {
+            record.state = "cleaned".into();
+            partial = self.deletions.save(record.clone()).is_err();
+        }
+        permanent::result(&record.thread_id, partial)
+    }
+
+    pub(super) async fn reconcile_deletion(&self, mut record: Record) -> anyhow::Result<Value> {
+        if record.state == "pending" {
+            let config: EnvConfig = serde_json::from_value(record.environment.clone())?;
+            anyhow::ensure!(
+                config.instance_id() == record.instance_id,
+                "删除回执所属实例不匹配"
+            );
+            let value = self
+                .native_delete_call(
+                    &config,
+                    json!({"backend":"antigravity","action":"verify","plan":record.plan}),
+                )
+                .await?;
+            if value["ok"] != true || value["deleted"] != true {
+                return Err(permanent::unknown(
+                    value["message"]
+                        .as_str()
+                        .unwrap_or("原生删除尚未全部确认，请核对原会话；不会重发删除"),
+                ));
+            }
+            record.state = "deleted".into();
+            self.deletions.save(record.clone())?;
+        }
+        Ok(self.finish_permanent_deletion(record).await)
+    }
+
+    pub(crate) async fn recover_delete_receipt(
+        &self,
+        receipt: &crate::Receipt,
+        value: Value,
+    ) -> Value {
+        if self.deletions.receipt_record(receipt).is_none() {
+            return value;
+        }
+        let Ok(_serial) = self.deletions.serial.try_lock() else {
+            return value;
+        };
+        let Some(record) = self.deletions.receipt_record(receipt) else {
+            return value;
+        };
+        match self.reconcile_deletion(record).await {
+            Ok(result) => {
+                json!({"requestId":receipt.request_id,"state":"completed","result":result})
+            }
+            Err(_) => value,
+        }
+    }
+}

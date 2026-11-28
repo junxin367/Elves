@@ -797,6 +797,7 @@ impl Claude {
         authorization: &HarnessAuthorization,
         remove_if_unsent: bool,
     ) -> anyhow::Result<Value> {
+        self.check_permanent_deletion(id).await?;
         let admission = async {
             authorization.check().await?;
             self.change(|saved| {

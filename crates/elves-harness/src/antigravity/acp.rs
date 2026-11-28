@@ -89,6 +89,7 @@ pub(crate) struct AcpIncomingRequest {
 /// 单条活跃的 `agy acp` JSON-RPC 2.0 进程连接。
 pub(crate) struct AcpClient {
     writer: mpsc::Sender<WriteFrame>,
+    writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>>,
     live: Arc<AtomicBool>,
@@ -176,7 +177,7 @@ impl AcpClient {
         let stdout = child.stdout.take().context("Antigravity ACP stdout 不可用")?;
         let stderr = child.stderr.take().context("Antigravity ACP stderr 不可用")?;
 
-        let (writer, _) = spawn_writer(stdin, WRITE_TIMEOUT);
+        let (writer, writer_task) = spawn_writer(stdin, WRITE_TIMEOUT);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let live = Arc::new(AtomicBool::new(true));
@@ -284,6 +285,7 @@ impl AcpClient {
         Ok((
             Arc::new(Self {
                 writer,
+                writer_task: Mutex::new(Some(writer_task)),
                 next_id: AtomicU64::new(1),
                 pending,
                 live,
@@ -312,6 +314,7 @@ impl AcpClient {
         drop(receiver);
         Arc::new(Self {
             writer,
+            writer_task: Mutex::new(None),
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             live: Arc::new(AtomicBool::new(true)),
@@ -328,6 +331,24 @@ impl AcpClient {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+    }
+
+    /// 删除只用于已确认空闲的连接。实测 session/close 回执后磁盘摘要仍可能是 RUNNING，
+    /// 原生 CLI 收到 stdin EOF 并正常退出才落盘 IDLE；直接 kill 会留下过期状态，不能据此放宽执行保护。
+    pub(crate) async fn close_idle_for_deletion(&self) -> anyhow::Result<()> {
+        self.live.store(false, Ordering::Release);
+        if let Some(task) = self.writer_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let mut slot = self.child.lock().await;
+        if let Some(child) = slot.as_mut() {
+            // 退出码不是原生历史的完成证据；退出后仍必须严格核对落盘状态和全部文件占用。
+            let _status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await.context("原生空闲连接未确认退出，本次未删除")??;
+        }
+        slot.take();
+        Ok(())
     }
 
     async fn write_frame(&self, frame: &Value) -> anyhow::Result<()> {

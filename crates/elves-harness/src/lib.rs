@@ -94,6 +94,7 @@ mod recent_priority;
 mod scheduled_messages;
 mod scheduled_tasks;
 mod session_metrics;
+mod session_deletion;
 mod generation_metrics;
 mod session_metrics_cost;
 mod shared_settings;
@@ -2892,7 +2893,9 @@ impl HarnessController {
         let key = format!("{}:{request_id}", device.id);
         let digest = hash(&serde_json::to_string(&json!([action, payload])).unwrap());
         // 未完成删除清理仍依赖原成功回执；换设备或原授权过期不能先淘汰唯一的持久确认。
-        let protected_deletions = self.harness.protected_delete_receipts().await;
+        let mut protected_deletions = self.harness.protected_delete_receipts().await;
+        protected_deletions.extend(self.claude.deletions.protected_receipts());
+        protected_deletions.extend(self.antigravity.deletions.protected_receipts());
         {
             let desktop = self.desktop_device.lock().await;
             let mut auth = self.auth.lock().await;
@@ -2926,6 +2929,8 @@ impl HarnessController {
                 let value = receipt_value(&receipt);
                 drop(auth);
                 let value = self.harness.recover_delete_receipt(&receipt, value).await;
+                let value = self.claude.recover_delete_receipt(&receipt, value).await;
+                let value = self.antigravity.recover_delete_receipt(&receipt, value).await;
                 self.authorization(device, None)
                     .check()
                     .await
@@ -4604,6 +4609,8 @@ async fn session(
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
     response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
     response["capabilities"]["conversationNamingMessages"] = json!(true);
+    // 老页面的 Claude/AGY 删除确认只承诺移出列表，必须经新版永久删除确认才能改变原生历史。
+    response["capabilities"]["nativePermanentDeletion"] = json!(true);
     response["antigravityAllowApprovals"] = json!(policy.allow_approvals);
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
@@ -5529,12 +5536,18 @@ fn validate_goal_update_payload(payload: &Value) -> Result<(), ApiError> {
 fn validate_delete_thread_payload(payload: &Value) -> Result<(), ApiError> {
     let object = payload
         .as_object()
-        .filter(|object| object.len() == 1 && object.contains_key("threadId"))
-        .ok_or_else(|| ApiError::new(400, "永久删除参数只允许包含 threadId"))?;
+        .filter(|object| object.contains_key("threadId")
+            && (object.len() == 1 || object.len() == 2 && object.get("permanent") == Some(&Value::Bool(true))))
+        .ok_or_else(|| ApiError::new(400, "永久删除参数只允许包含 threadId 和显式 permanent=true"))?;
     let thread_id = object
         .get("threadId")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(400, "永久删除需要已创建完成的本机会话 ID"))?;
+    if object.contains_key("permanent") && !claude::Claude::owns_id(thread_id)
+        && !antigravity::Antigravity::owns_id(thread_id)
+    {
+        return Err(ApiError::new(400, "Codex 删除参数只允许包含 threadId"));
+    }
     if !claude::Claude::owns_id(thread_id)
         && !antigravity::Antigravity::owns_id(thread_id)
         && (thread_id.len() != 36 || uuid::Uuid::parse_str(thread_id).is_err())
@@ -6045,6 +6058,8 @@ async fn receipt(
         .harness
         .recover_delete_receipt(&receipt, value)
         .await;
+    let value = state.controller.claude.recover_delete_receipt(&receipt, value).await;
+    let value = state.controller.antigravity.recover_delete_receipt(&receipt, value).await;
     state
         .controller
         .authorization(device, None)
@@ -7096,6 +7111,223 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn permanent_proto_entry(id: &str) -> Vec<u8> {
+        let mut value = vec![10, id.len() as u8];
+        value.extend_from_slice(id.as_bytes());
+        value.extend_from_slice(&[18, 2, 8, 7]);
+        let mut entry = vec![10, value.len() as u8];
+        entry.extend(value);
+        entry
+    }
+
+    fn permanent_agy_fixture(product: &str) -> (tempfile::TempDir, PathBuf, [String; 3]) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gemini");
+        let data = root.join(product);
+        std::fs::create_dir_all(data.join("conversations")).unwrap();
+        std::fs::create_dir_all(data.join("annotations")).unwrap();
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        let ids = [uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string()];
+        let db = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,not_fully_idle INTEGER,
+            status TEXT,step_count INTEGER,app_data_dir TEXT)").unwrap();
+        let mut cache = json!({"version":7,"conversations":{}});
+        let mut proto = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            db.execute("INSERT INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,?)",
+                rusqlite::params![id, if index == 1 { ids[0].as_str() } else { "" }, product]).unwrap();
+            std::fs::write(data.join("conversations").join(format!("{id}.db")), format!("native history {id}")).unwrap();
+            let brain = data.join("brain").join(id);
+            std::fs::create_dir_all(&brain).unwrap();
+            std::fs::write(brain.join("transcript.jsonl"), format!("message {id}")).unwrap();
+            std::fs::write(data.join("annotations").join(format!("{id}.pbtxt")), id).unwrap();
+            cache["conversations"][id] = json!({"summary":{"ID":id,"Title":"保留原字段"}});
+            proto.extend(permanent_proto_entry(id));
+        }
+        std::fs::write(data.join("jetbox_summaries_proto.pb"), proto).unwrap();
+        std::fs::write(data.join("cache/conversation_metadata.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        std::fs::write(temp.path().join("workspace/keep.txt"), b"project unchanged").unwrap();
+        (temp, root, ids)
+    }
+
+    #[test]
+    fn permanent_deletion_removes_native_tree_and_preserves_unrelated_data() {
+        for product in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+            let (temp, root, ids) = permanent_agy_fixture(product);
+            let data = root.join(product);
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            assert_eq!(prepared["plan"]["ids"].as_array().unwrap().len(), 2);
+            let deleted = session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+            assert_eq!(deleted["ok"], true, "{deleted}");
+            let checked = session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+            assert_eq!(checked["deleted"], true, "{checked}");
+            for id in &ids[..2] {
+                assert!(!data.join("conversations").join(format!("{id}.db")).exists());
+                assert!(!data.join("brain").join(id).exists());
+            }
+            assert_eq!(std::fs::read(data.join("jetbox_summaries_proto.pb")).unwrap(), permanent_proto_entry(&ids[2]));
+            assert!(data.join("conversations").join(format!("{}.db", ids[2])).exists());
+            let cache: Value = serde_json::from_slice(&std::fs::read(data.join("cache/conversation_metadata.json")).unwrap()).unwrap();
+            assert_eq!(cache["version"], 7);
+            assert_eq!(cache["conversations"].as_object().unwrap().len(), 1);
+            assert_eq!(cache["conversations"][&ids[2]]["summary"]["Title"], "保留原字段");
+            assert_eq!(std::fs::read(temp.path().join("workspace/keep.txt")).unwrap(), b"project unchanged");
+            // 只看数据库消失不足以确认删除；旧摘要迟到写回必须使原范围核对失败。
+            std::fs::write(data.join("jetbox_summaries_proto.pb"), permanent_proto_entry(&ids[0])).unwrap();
+            assert_eq!(session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], false);
+        }
+    }
+
+    #[test]
+    fn permanent_deletion_rejects_busy_children_changed_files_and_invalid_scope() {
+        let (_temp, root, ids) = permanent_agy_fixture("antigravity");
+        let data = root.join("antigravity");
+        let db = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+        db.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap();
+        assert_eq!(session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["ok"], false);
+        let discovery = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        assert_eq!(discovery["ok"], true);
+        assert_eq!(discovery["plan"]["busyIds"], json!([ids[1]]));
+        let blocked = session_deletion::agy::call(&root, json!({"action":"delete","plan":discovery["plan"]}));
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["changed"], false);
+        db.execute("UPDATE conversation_summaries SET not_fully_idle=0", []).unwrap();
+        drop(db);
+        let plan = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"].clone();
+        let changed = data.join("brain").join(&ids[1]).join("transcript.jsonl");
+        std::fs::write(&changed, b"new child activity").unwrap();
+        let reply = session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}));
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["changed"], false);
+        assert!(data.join("conversations").join(format!("{}.db", ids[0])).exists());
+        let mut plan = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"].clone();
+        plan["paths"] = json!(["../workspace/keep.txt"]);
+        assert_eq!(session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}))["ok"], false);
+        std::fs::write(data.join("jetbox_summaries_proto.pb"), [0xff, 0xff]).unwrap();
+        assert_eq!(session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["ok"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permanent_deletion_holds_windows_handles_before_any_history_mutation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, root, ids) = permanent_agy_fixture("antigravity");
+        let data = root.join("antigravity");
+        let plan = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"].clone();
+        let before = std::fs::read(data.join("jetbox_summaries_proto.pb")).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(data.join("conversations").join(format!("{}.db", ids[1]))).unwrap();
+        let result = session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["changed"], false);
+        assert_eq!(std::fs::read(data.join("jetbox_summaries_proto.pb")).unwrap(), before);
+        drop(held);
+        assert_eq!(session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}))["ok"], true);
+    }
+
+    #[test]
+    fn permanent_deletion_journal_survives_restart_and_binds_original_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let native = uuid::Uuid::new_v4().to_string();
+        let thread_id = format!("antigravity-{native}");
+        let payload_hash = hash(&json!(["deleteThread", {"threadId":thread_id,"permanent":true}]).to_string());
+        let mut record = session_deletion::Record {
+            thread_id:thread_id.clone(), thread_ids:vec![thread_id.clone()], instance_id:"antigravity:local".into(),
+            native_ids:vec![native.clone()], device_id:"owner".into(), request_id:Some("request".into()),
+            state:"pending".into(), plan:json!({"ids":[native]}), environment:json!({}), payload_hash:payload_hash.clone(),
+        };
+        session_deletion::Store::new(temp.path(), "antigravity").unwrap().save(record.clone()).unwrap();
+        let store = session_deletion::Store::new(temp.path(), "antigravity").unwrap();
+        assert!(store.barrier("antigravity:local", &native).is_err());
+        assert!(store.barrier("other-instance", &native).is_ok());
+        assert_eq!(store.protected_receipts(), vec!["owner:request"]);
+        let mut receipt = Receipt { device_id:"owner".into(),request_id:"request".into(),payload_hash,
+            created_at_ms:1,state:"unknown".into(),result:None };
+        assert!(store.receipt_record(&receipt).is_some());
+        receipt.device_id = "other".into();
+        assert!(store.receipt_record(&receipt).is_none());
+        record.state = "deleted".into();
+        store.save(record.clone()).unwrap();
+        assert!(store.confirmed_thread(&thread_id));
+        record.state = "cleaned".into();
+        store.save(record).unwrap();
+        assert!(store.protected_receipts().is_empty());
+        assert!(store.barrier("antigravity:local", &native).is_err());
+        std::fs::write(temp.path().join("antigravity-permanent-deletions.json"), b"{").unwrap();
+        assert!(session_deletion::Store::new(temp.path(), "antigravity").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "显式 WSL 传输验收：只读查询独立 Claude 测试实例中不存在的 UUID"]
+    async fn permanent_deletion_native_wsl_transport() {
+        let reply = session_deletion::wsl("codex-elves-claude-test", "elves-test",
+            json!({"backend":"claude","action":"prepare","nativeId":uuid::Uuid::new_v4().to_string()}))
+            .await.unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["changed"], false);
+        assert!(reply["message"].as_str().unwrap().contains("无法唯一定位"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "显式原生验收：仅在隔离目录创建测试会话并调用本机官方 agy CLI"]
+    async fn permanent_deletion_native_agy_end_to_end() {
+        async fn connect(executable: &FsPath, root: &FsPath, project: &FsPath, product: &str)
+            -> (Arc<antigravity::acp::AcpClient>, antigravity::acp::AcpChannels) {
+            let mut cmd = tokio::process::Command::new(executable);
+            cmd.args(["acp","--disable-telemetry","--include-default-customizations=false","--gemini-dir"])
+                .arg(root).args(["--app-data-dir",product]).current_dir(project)
+                .creation_flags(crate::windows_create_hidden_process())
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()).kill_on_drop(true);
+            let pair = antigravity::acp::AcpClient::spawn_command(cmd).await.unwrap();
+            pair.0.initialize().await.unwrap();
+            pair
+        }
+        let executable = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("agy/bin/agy.exe");
+        assert!(executable.is_file());
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+        std::fs::create_dir_all(&parent).unwrap();
+        let temp = tempfile::Builder::new().prefix("permanent-native-").tempdir_in(parent).unwrap();
+        for product in ["antigravity-cli", "antigravity"] {
+            let root = temp.path().join(product).join("gemini");
+            let project = temp.path().join(product).join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("keep.txt"), b"preserve").unwrap();
+            let (client, _channels) = connect(&executable, &root, &project, product).await;
+            let target = client.session_new(project.to_str().unwrap(), None).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+            let prompt = vec![json!({"type":"text","text":"这是会话删除的隔离验收。只回复 DELETE_TEST_OK 后结束，不调用工具或修改文件。"})];
+            tokio::time::timeout(Duration::from_secs(60), client.session_prompt(&target, prompt)).await.unwrap().unwrap();
+            let control = client.session_new(project.to_str().unwrap(), None).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+            let observed = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":target}));
+            assert_eq!(observed["ok"], true, "{observed}");
+            assert!(observed["plan"]["ids"].as_array().unwrap().iter().any(|id| id == &target));
+            client.session_close(&target).await.unwrap();
+            client.session_close(&control).await.unwrap();
+            client.close_idle_for_deletion().await.unwrap();
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":target}));
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            let reply = session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            for _ in 0..2 {
+                let (fresh, _channels) = connect(&executable, &root, &project, product).await;
+                let rows = fresh.request_with_timeout("session/list", json!({}), Some(Duration::from_secs(20))).await.unwrap();
+                assert!(rows["sessions"].as_array().unwrap().iter().all(|row| row["sessionId"] != target));
+                let failure = fresh.session_load(&target, project.to_str().unwrap()).await.unwrap_err();
+                assert!(failure.to_string().contains("Session not found"), "{failure}");
+                fresh.session_load(&control, project.to_str().unwrap()).await.unwrap();
+                fresh.close_idle_for_deletion().await.unwrap();
+                assert_eq!(session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], true);
+            }
+            assert_eq!(std::fs::read(project.join("keep.txt")).unwrap(), b"preserve");
+        }
+    }
 
     #[tokio::test]
     async fn receipt_http_rejection_preserves_not_sent_and_unknown_evidence() {
@@ -16443,6 +16675,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 
     #[test]
     fn delete_thread_payload_requires_a_single_real_thread_uuid() {
+        for backend in ["claude", "antigravity"] {
+            assert!(validate_delete_thread_payload(&json!({
+                "threadId":format!("{backend}-01234567-89ab-4cde-8123-456789abcdef"),
+                "permanent":true
+            })).is_ok());
+        }
         assert!(
             validate_delete_thread_payload(
                 &json!({"threadId":"01234567-89ab-4cde-8123-456789abcdef"})
@@ -16460,6 +16698,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             json!({"threadId":"0123456789ab4cde8123456789abcdef"}),
             json!({"threadId":"01234567-89ab-4cde-8123-456789abcdef","hostId":"local"}),
             json!({"threadId":"01234567-89ab-4cde-8123-456789abcdef","force":true}),
+            json!({"threadId":"01234567-89ab-4cde-8123-456789abcdef","permanent":true}),
+            json!({"threadId":"claude-01234567-89ab-4cde-8123-456789abcdef","permanent":false}),
         ] {
             assert_eq!(
                 validate_delete_thread_payload(&payload).unwrap_err().code,

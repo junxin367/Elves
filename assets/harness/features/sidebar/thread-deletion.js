@@ -129,28 +129,28 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
   threadDeletions.set(key, record);
   try {
     const claude = claudeThreadId(item.id), antigravity = antigravityThreadId(item.id);
-    // Claude 与 Antigravity 均仅从 Elves 会话列表移除并清理 Elves 缓存，原生本地历史保持不变。
+    const nativePermanent = claude || antigravity;
+    // 用户要求所有实例均永久删除原生历史；旧服务不能把仅移出列表的成功回执冒充永久删除。
+    if (nativePermanent && session.capabilities?.nativePermanentDeletion !== true) {
+      throw new Error("当前服务尚不支持该实例的永久删除，请更新 Elves 后重试。");
+    }
     const confirmed = alreadyConfirmed || await confirmAction(
-      claude ? "移除 Claude 会话" : antigravity ? "移除 Antigravity 会话" : "删除会话",
-      (claude ? `将从远程列表移除“${record.title}”。Claude 原生会话历史仍保留，项目文件不受影响。`
-        : antigravity ? `将从远程列表移除“${record.title}”。Antigravity 原生会话历史仍保留，项目文件不受影响。`
-        // 用户要求全部侧边空闲才允许删除；确认文案同时说明自动关闭侧边及执行中限制。
-        : `将永久删除“${record.title}”、其会话记录、原生子智能体及持久侧边会话，并关闭所属临时侧边会话，项目文件不受影响。此操作不可恢复。主会话或任一侧边会话执行中的任务需先停止，其他客户端占用的会话需在对应客户端处理。确定删除吗？`)
+      "删除会话",
+      `将永久删除“${record.title}”、其原生会话历史、关联子会话记录及 Elves 缓存。${nativePermanent ? "" : "所属临时侧边会话将一并关闭。"}项目文件不受影响，此操作不可恢复。主会话或关联子会话执行中的任务需先停止，其他客户端占用的会话需先释放。确定删除吗？`
         + " 未发送草稿、取回编辑及待发队列也会一并清理。",
-      claude || antigravity ? "移除会话" : "删除会话", true);
+      "删除会话", true);
     if (!confirmed || session?.device.id !== deviceId || session.readOnly || !connected) return;
     if (threadDeletions.get(key) !== record || threadDeletionConflict(item.id)) return;
     record = { ...record, state: "submitting" };
     setThreadDeletion(key, record, true);
     renderSidebar(); updateComposer();
-    const result = await mutate("deleteThread", { threadId: item.id }, { receiptId: record.id });
+    const result = await mutate("deleteThread", { threadId: item.id,
+      ...(nativePermanent ? { permanent: true } : {}) }, { receiptId: record.id });
     if (result?.ok !== true || result.deleted !== true || result.threadId !== item.id || result.outcomeUnknown === true)
       throw Object.assign(new Error(result?.message || "删除结果尚未确认，请核对回执，勿重复删除。"), { outcomeUnknown: true });
     applyThreadDeletion(item.id, deviceId);
     if (session?.device.id === deviceId) {
-      notice(claude ? "已从远程列表移除 Claude 会话"
-        : antigravity ? "已从远程列表移除 Antigravity 会话"
-        : result.status === "partial" ? result.message || "会话已永久删除，部分列表清理未完成。" : "会话已永久删除",
+      notice(result.status === "partial" ? result.message || "会话已永久删除，部分列表清理未完成。" : "会话已永久删除",
         result.status === "partial");
       void loadSidebar(null, { fresh: true }).catch(() => {});
     }

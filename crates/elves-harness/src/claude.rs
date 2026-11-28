@@ -44,6 +44,8 @@ mod sdk;
 #[path = "claude_store.rs"]
 mod store;
 use store::{Conversations, Turns};
+#[path = "claude_deletion.rs"]
+mod deletion;
 
 // 用户要求会话被其他应用持有时，在会话内提示“已在另一个应用中打开”；与 Codex 的占用提示同文案，前端按 externalWriter 展示。
 const HELD_ELSEWHERE: &str = "已在另一个应用中打开";
@@ -586,6 +588,7 @@ struct DiscoveryState {
 
 pub(super) struct Claude {
     directory: PathBuf,
+    pub(crate) deletions: crate::session_deletion::Store,
     discovery: Mutex<HashMap<String, Arc<Mutex<DiscoveryState>>>>,
     saved: Mutex<Saved>,
     processes: Mutex<HashMap<String, Arc<Process>>>,
@@ -703,12 +706,14 @@ impl Claude {
                 json!({"error":failure.to_string()}),
             );
         }
+        let deletions = crate::session_deletion::Store::new(directory, "claude")?;
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             writer: store::Writer::default(),
             flush_scheduled: AtomicBool::new(false),
             flush_cost_ms: AtomicU64::new(0),
             directory: directory.to_owned(),
+            deletions,
             discovery: Mutex::new(HashMap::new()),
             saved: Mutex::new(saved),
             processes: Mutex::new(HashMap::new()),
@@ -1151,6 +1156,7 @@ impl Claude {
     }
 
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
+        if self.deletions.confirmed_thread(id) { return Err(error(404, "Claude 会话已永久删除")); }
         self.saved
             .lock()
             .await
@@ -1465,6 +1471,7 @@ impl Claude {
             let Some(linux_cwd) = row["cwd"].as_str().filter(|cwd| cwd.starts_with('/')) else {
                 continue;
             };
+            if self.deletions.deleted(&config.instance_id(), native) { continue; }
             let (project_id, cwd) = native_project(sidebar, config, linux_cwd);
             let title = row["title"]
                 .as_str()
@@ -1758,7 +1765,8 @@ impl Claude {
             .conversations
             .values()
             .filter(|c| {
-                !c.deleted && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                    && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
             })
             .map(|c| {
                 if c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
@@ -2112,6 +2120,7 @@ impl Claude {
     /// 用户要求改用 Claude Agent SDK 对接，新版本不再有 daemon 后台任务和终端画面识别，也不兼容旧版本遗留的后台任务：
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
         let mut catalog = self.sdk_catalog(c).await?;
         catalog["permissionModes"] = json!(super::permissions::claude_modes(&c.config).await);
         let scripts = self.sdk_scripts(&c.config).await?;
@@ -2904,6 +2913,17 @@ impl Claude {
         let id = payload["threadId"]
             .as_str()
             .context("缺少 Claude 会话 ID")?;
+        if action == "deleteThread" && payload["permanent"] != true {
+            return Err(error(409, "永久删除需要新版确认，请刷新页面后重新确认；本次未删除"));
+        }
+        // 删除串行锁先于会话锁；其他写入和自动队列也必须遵守跨重启删除保护。
+        let _deletion_serial = if action == "deleteThread" {
+            Some(self.deletions.serial.lock().await)
+        } else { None };
+        if action == "deleteThread" && let Some(record) = self.deletions.get(id) {
+            return self.reconcile_deletion(record).await;
+        }
+        self.check_permanent_deletion(id).await?;
         if payload
             .get("backend")
             .is_some_and(|backend| backend != "claude")
@@ -3126,10 +3146,8 @@ impl Claude {
             // 与发送、编辑共用上面取得的会话锁，关闭期间不会有新的写入同时进行。
             "releaseExternalHolders" => self.release_external_holders(&c, authorization).await,
             "approve" | "answer" => self.respond(id, payload, authorization).await,
-            "markRead" | "pinThread" | "rename" | "deleteThread" => {
-                if action == "deleteThread" && (c.active() || c.remote_queue.delivery_pending()) {
-                    return Err(error(409, "请先停止 Claude 当前任务后再删除会话"));
-                }
+            "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
+            "markRead" | "pinThread" | "rename" => {
                 self.change_metadata(action, id, payload, authorization)
                     .await
             }
@@ -3210,6 +3228,8 @@ impl Claude {
                 .conversations
                 .get_mut(id)
                 .context("Claude 会话不存在")?;
+            // 元数据快路径不取会话锁，仍须在真正写入时复核删除保护。
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
             match action {
                 "markRead" => c.unread = false,
                 "pinThread" => c.pinned = payload["pinned"] == true,
@@ -3225,28 +3245,13 @@ impl Claude {
                     }
                     c.title = title.into();
                 }
-                "deleteThread" => {
-                    c.deleted = true;
-                    c.turns.clear();
-                    // 用户确认移除时一并清理未发送草稿和队列；不改写 Claude 原生历史。
-                    c.remote_queue = RemoteQueue::default();
-                    c.queued_messages.clear();
-                }
                 _ => unreachable!(),
             }
             Ok(())
         })
         .await?;
-        if action == "deleteThread" {
-            self.processes.lock().await.remove(id);
-            self.requests.lock().await.remove(id);
-            self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
-        } else {
-            self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
-        }
-        Ok(
-            json!({"ok":true,"threadId":id,"deleted":action=="deleteThread","status":"local_deleted"}),
-        )
+        self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
+        Ok(json!({"ok":true,"threadId":id,"status":"ok"}))
     }
 
     pub async fn permission_selection(
@@ -3388,6 +3393,7 @@ impl Claude {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        self.check_permanent_deletion(id).await?;
         if process.shared {
             return self
                 .enqueue_shared(id, process, payload, authorization)
@@ -3460,6 +3466,7 @@ impl Claude {
     }
 
     async fn ingest(&self, id: &str, generation: &str, mut frame: Value) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
         if id.is_empty() {
             return Ok(());
         } // 模型能力探测没有用户会话，不产生列表记录。
@@ -3640,6 +3647,7 @@ impl Claude {
     }
 
     async fn ingest_shared(&self, id: &str, generation: &str, frame: &Value) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
         let initialization = {
             let processes = self.processes.lock().await;
             let Some(process) = processes
@@ -3662,6 +3670,7 @@ impl Claude {
         mut initialization: Value,
         track_unread: bool,
     ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
         // 用户要求重连及配置变化后容量同步更新；只使用本代 WSL 桥接报告，空配置也明确清除旧值，不能串到其他模型/环境。
         if let Some(context) = frame.get("context_configuration") {
             initialization["contextConfiguration"] = context.clone();
@@ -4042,6 +4051,7 @@ impl Claude {
         interrupted: bool,
         generation: Option<&str>,
     ) -> anyhow::Result<()> {
+        if self.deletions.confirmed_thread(id) { return Ok(()); }
         if id.is_empty() {
             return Ok(());
         }
