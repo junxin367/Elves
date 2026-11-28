@@ -14,17 +14,24 @@ export function installComposerTooltips() {
     if (!pending || !node) return;
     const view = window.visualViewport, left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
     const width = view?.width || window.innerWidth, height = view?.height || window.innerHeight;
-    const { trigger, point } = pending;
-    if (pending.content) {
-      node.style.maxWidth = `${Math.max(0, width - 16)}px`;
+    const { trigger } = pending, metrics = trigger.id === "session-metrics";
+    const point = metrics ? null : pending.point, anchor = trigger.getBoundingClientRect();
+    // 用户要求 Token 统计点击、hover 都从底部统计文字左侧向右展开，主会话、手机与侧边一致。
+    // 取第一组文字的位置，包含普通统计的 2px / 侧边统计的 14px 内边距；不以容器中心或鼠标点定位。
+    const metricsLeft = metrics
+      ? Math.max(left + 8, Math.min(trigger.querySelector(".composer-metric-group")?.getBoundingClientRect().left
+        ?? anchor.left, left + width - 8)) : null;
+    if (pending.content || metrics) {
+      // 从对齐位置到可视区域右边缘保留 8px；窄屏缩窄卡片，避免重新居中或向左移动而破坏对齐。
+      node.style.maxWidth = `${Math.max(0, metrics ? left + width - metricsLeft - 8 : width - 16)}px`;
       node.style.maxHeight = `${Math.max(0, height - 16)}px`;
     }
-    const anchor = trigger.getBoundingClientRect(), box = node.getBoundingClientRect();
-    // 用户要求侧边 hover 以悬停点为锚；沿用 6px 上下间距和 8px 视口留白，键盘及固定详情仍按控件定位。
+    const box = node.getBoundingClientRect();
+    // Token 统计始终按底部入口定位；其他侧边 hover 仍以悬停点为锚。均保留 6px 上下间距及 8px 视口留白。
     const x = point?.x ?? anchor.left + anchor.width / 2;
     const above = (point?.y ?? anchor.top) - box.height - 6;
     const below = (point?.y ?? anchor.bottom) + 6;
-    node.style.left = `${Math.max(left + 8, Math.min(x - box.width / 2, left + width - box.width - 8))}px`;
+    node.style.left = `${metricsLeft ?? Math.max(left + 8, Math.min(x - box.width / 2, left + width - box.width - 8))}px`;
     node.style.top = `${Math.max(top + 8, Math.min(above >= top + 8 ? above : below, top + height - box.height - 8))}px`;
   }
   function renderContent() {

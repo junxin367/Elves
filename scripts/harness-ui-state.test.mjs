@@ -18224,6 +18224,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       setAttribute: (name, value) => attrs.set(name, value),
       getAttribute: name => attrs.get(name) ?? null,
       hasAttribute: name => attrs.has(name), removeAttribute: name => attrs.delete(name),
+      querySelector() { return null; },
       contains(other) { return other === this; },
       closest(selector) { return selector === "[title]" ? attrs.has("title") ? this : null
         : selector === "[hidden],[inert]" ? this.hidden ? this : null
@@ -18281,8 +18282,12 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   assert.equal(trigger.getAttribute("title"), "本会话 Fast 已开启，点击关闭");
   const metrics = element("span");
   metrics.id = "session-metrics"; metrics.setAttribute("title", "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
+  metrics.querySelector = selector => selector === ".composer-metric-group"
+    ? { getBoundingClientRect: () => ({ left: 114 }) } : null;
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 1, "点击 Token 统计立即显示提示");
+  assert.equal(nodes[0].style.left, "114px", "卡片左侧边框与统计文字对齐，包含控件内边距");
+  assert.equal(nodes[0].style.maxWidth, "678px", "最大宽度从统计文字左侧算到视口右侧 8px");
   assert.equal(metrics.getAttribute("aria-expanded"), "true");
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "再次点击收起固定提示");
@@ -18295,19 +18300,45 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("pointerover")({ target: metrics, pointerType: "mouse", clientX: 114, clientY: 203 });
   listeners.get("pointermove")({ target: metrics, pointerType: "mouse", clientX: 204, clientY: 226 });
   flush();
-  assert.equal(nodes[0].style.left, "144px", "用侧边页最后一次悬停的鼠标横坐标居中");
-  assert.equal(nodes[0].style.top, "192px", "鼠标上方 6px，不使用控件上边缘");
+  assert.equal(nodes[0].style.left, "114px", "侧边统计 hover 也沿文字左边缘向右展开，不跟随悬停点");
+  assert.equal(nodes[0].style.top, "166px", "统计 hover 与点击共用底部入口上边缘和 6px 间距");
   listeners.get("pointermove")({ target: metrics, pointerType: "mouse", clientX: 130, clientY: 220 });
-  assert.equal(nodes[0].style.left, "144px", "气泡显示后不随鼠标抖动");
+  assert.equal(nodes[0].style.left, "114px", "气泡显示后不随鼠标抖动");
   listeners.get("pointerdown:capture")({ target: metrics });
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 1, "侧边 Token 提示点击后固定");
+  assert.equal(nodes[0].style.left, "114px");
+  assert.equal(nodes[0].style.top, "166px", "从 hover 切换到固定不会改变定位锚点");
   listeners.get("pointerdown:capture")({ target: metrics });
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "侧边 Token 提示点击后可再次收起");
   side.workspaceSidePanelVisible = "false"; observers.at(-1).callback();
   assert.equal(nodes.length, 0, "隐藏侧边标签时收起原气泡");
   side.workspaceSidePanelVisible = "true";
+  context.window.visualViewport = { offsetLeft: 50, offsetTop: 30, width: 320, height: 260 };
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes[0].style.left, "114px", "窄视口仍左对齐，不按卡片宽度向左挪动");
+  assert.equal(nodes[0].style.maxWidth, "248px", "右边界使用 visualViewport 偏移及 8px 留白");
+  assert.equal(nodes[0].style.maxHeight, "244px");
+  listeners.get("click")({ target: metrics });
+  const originalMetricsRect = metrics.getBoundingClientRect;
+  metrics.getBoundingClientRect = () => ({ left: 100, top: 40, bottom: 68, width: 120, height: 28 });
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes[0].style.top, "74px", "上方不足时继续在入口下方留 6px");
+  listeners.get("click")({ target: metrics });
+  metrics.querySelector = () => null;
+  metrics.getBoundingClientRect = () => ({ left: 20, top: 200, bottom: 228, width: 120, height: 28 });
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes[0].style.left, "58px", "文字结构缺失时回退入口，并保留可视区域左边 8px");
+  listeners.get("click")({ target: metrics });
+  metrics.getBoundingClientRect = originalMetricsRect;
+  context.window.visualViewport = null;
+  listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
+  listeners.get("pointermove")({ target: trigger, pointerType: "mouse", clientX: 204, clientY: 226 });
+  flush();
+  assert.equal(nodes[0].style.left, "144px", "非统计类侧边 hover 保留按鼠标点居中");
+  assert.equal(nodes[0].style.top, "192px", "非统计类侧边 hover 保留鼠标上方 6px");
+  listeners.get("pointerout")({ target: trigger, relatedTarget: null });
   const compaction = element("button");
   const details = "压缩模型：actual-model\n压缩前：1,000 Token";
   compaction.isCompaction = true; compaction.setAttribute("title", details);
