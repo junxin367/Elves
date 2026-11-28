@@ -2,7 +2,7 @@ import { requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
-  validFormat, formatNav, mountPicture, renderArchive } from "./file-preview.js";
+  validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
 
 const node = (tag, className = "", text = "") => {
   const result = document.createElement(tag);
@@ -992,8 +992,10 @@ export function mountSessionFiles({
       const scroll = body.scrollTop;
       if (value !== contentResponse) { contentResponse = value; renderContent(); body.scrollTop = scroll; }
       content.location.set(`${value.root}/${value.path}`, value.git);
-      message(fileStatus, !getContext()?.workspaceFilePreview && value.truncated && value.size>4*1024*1024
-        ? `${value.message || "仅显示部分内容"}；更新 Harness 后可使用分块预览。` : value.message);
+      // 与 renderContent 的缺省分支一致：异步读取完成后不能再把同一原因补回顶部，造成重复提示。
+      if (!["unsupported", "binary"].includes(value.kind))
+        message(fileStatus, !getContext()?.workspaceFilePreview && value.truncated && value.size>4*1024*1024
+          ? `${value.message || "仅显示部分内容"}；更新 Harness 后可使用分块预览。` : value.message);
       if (line) body.querySelector(`[data-line="${line}"]`)?.scrollIntoView({ block: "center" });
     } catch (error) {
       if (epoch !== fileEpoch || error.name === "AbortError") return;
@@ -1026,6 +1028,8 @@ export function mountSessionFiles({
     richRange.replaceChildren(); richRange.hidden = true;
     pageNav.replaceChildren();pageNav.hidden=true;
     const value = contentResponse;
+    const unavailable = ["unsupported", "binary"].includes(value?.kind);
+    body.classList.toggle("session-files-unavailable-content", unavailable);
     // 用户要求媒体直接占用文件标签剩余区域；按容器宽高适配，不借用全窗口弹窗的 vw/vh 上限。
     body.classList.toggle("session-files-media-content", ["picture", "image", "media"].includes(value?.kind));
     const isSpreadsheet = value?.kind === "spreadsheet", compact = richView.layout !== "original";
@@ -1041,7 +1045,7 @@ export function mountSessionFiles({
     wrapButton.setAttribute("aria-pressed", String(isSpreadsheet ? richView.wrap === true : wrap));
     if (!value) return;
     metadata.textContent = [bytesLabel(value.size), value.format].filter(Boolean).join(" · ");
-    message(fileStatus, value.message);
+    message(fileStatus, unavailable ? "" : value.message);
     const invalidatePreview = status => {
       if (contentResponse !== value) return;
       responses.clear(); contentResponse = null; renderContent();
@@ -1049,7 +1053,11 @@ export function mountSessionFiles({
       if (status === 401) onUnauthorized?.();
     };
     formatNav(value,pageNav,readWindow);
-    if (value.kind === "archive") {
+    if (unavailable) {
+      renderUnavailableFile(value, body, {
+        legacyLargeFile: !getContext()?.workspaceFilePreview && value.truncated && value.size > 4 * 1024 * 1024
+      });
+    } else if (value.kind === "archive") {
       renderArchive(value,body);
     } else if (value.kind === "picture" || value.kind === "pdfPage") {
       releasePreview=mountPicture(value,body,invalidatePreview);

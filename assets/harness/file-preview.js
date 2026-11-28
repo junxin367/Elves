@@ -109,6 +109,39 @@ export function formatNav(v,bar,load) {
     button("下一页",()=>load({sheet,page:index+1}),p ? !p.more : index+1>=pages));
   if(v.kind==="pdfPage"&&v.textAvailable)bar.append(button("提取文字",()=>load({representation:"text"})));
 }
+export function renderUnavailableFile(v, body, { legacyLargeFile = false } = {}) {
+  const rawFormat = typeof v.format === "string" ? v.format
+    : String(v.path || "").match(/\.([a-z0-9]{1,6})$/iu)?.[1] || "";
+  const format = /^[a-z0-9]{1,6}$/iu.test(rawFormat) ? rawFormat.toUpperCase() : "";
+  const original = typeof v.message === "string" ? v.message.trim() : "";
+  const general = !original || [
+    "仅提供文件信息，不展开或执行此类型的文件",
+    "此文件类型暂不支持内容预览",
+    "此文件为二进制格式，暂不支持内容预览"
+  ].includes(original.replace(/[。.]$/u, ""));
+  // 用户确认不支持预览使用居中缺省态；只改写通用格式提示，超限、加密、解析失败等实际原因必须保留。
+  const reason = general ? format ? `当前不支持 ${format} 格式的内容预览。`
+    : "当前暂不支持此文件的内容预览。" : original;
+  const hint = legacyLargeFile ? "更新 Harness 后可使用分块预览。"
+    : v.pdfTextAvailable ? "可尝试上方的“提取文字”。"
+      : v.tableTextAvailable ? "可尝试上方的“按文本查看”。"
+        : general ? "可使用支持该格式的应用打开。" : "";
+  const state = tag("section"); state.className = "file-unavailable-preview"; state.setAttribute("role", "status");
+  const illustration = tag("div"); illustration.className = "file-unavailable-icon"; illustration.setAttribute("aria-hidden", "true");
+  illustration.innerHTML = `<svg viewBox="0 0 48 56" fill="none">
+    <path d="M12 4h17l9 9v37a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M29 4v9h9" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M17 21h14M17 27h10" stroke="currentColor" stroke-opacity=".45" stroke-width="1.5" stroke-linecap="round"/>
+    <rect x="3" y="34" width="42" height="17" rx="4" fill="var(--bg)" stroke="currentColor" stroke-opacity=".5"/>
+    <text x="24" y="46" text-anchor="middle" font-family="Arial,sans-serif" font-size="10" font-weight="600" fill="currentColor"></text>
+  </svg>`;
+  illustration.querySelector("text").textContent = format || "FILE";
+  const copy = tag("div"); copy.className = "file-unavailable-copy";
+  const description = tag("p", reason);
+  if (hint) description.append(tag("br"), document.createTextNode(hint));
+  copy.append(tag("h2", "暂不支持预览此文件"), description);
+  state.append(illustration, copy); body.append(state);
+}
 export function mountPicture(v, body, invalidate = () => {}) {
   const img = tag("img"); img.alt = v.path; img.className = "file-page-picture";
   if (v.kind === "pdfPage") { img.src = v.dataUrl; body.append(img); return () => img.removeAttribute("src"); }
