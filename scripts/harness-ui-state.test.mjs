@@ -13386,20 +13386,22 @@ test("发送成功完整保留图片和技能，原生身份先到正文后到�
 });
 
 test("重进成功消息缓存后原生跨轮接替，正文和附件保留且只显示一次", () => {
-  const { context } = idleSendDisplayHarness();
-  const cached = { id: "cached-input", type: "userMessage", clientId: "cache-client",
-    remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
-    content: [{ type: "text", text: "已成功消息" }, { type: "image", url: "data:image/png;base64,AA==" }] };
-  context.turns.set("cached-turn", { id: "cached-turn", status: "completed", items: [cached] });
-  context.turns.set("native-turn", { id: "native-turn", status: "completed", items: [
-    { id: "native-input", type: "userMessage", clientId: "cache-client", content: [] }
-  ] });
-  const messages = displayedUserMessages(context);
-  assert.equal(messages.length, 1);
-  assert.equal(messages[0].id, "native-input");
-  assert.equal(messages[0].content.length, 2);
-  context.turns.clear();
-  assert.equal(displayedUserMessages(context).length, 1, "原生接替后短暂空历史也不能删除已显示消息");
+  for (const remoteHistoryContext of [false, true]) {
+    const { context } = idleSendDisplayHarness();
+    const cached = { id: "cached-input", type: "userMessage", clientId: "cache-client",
+      remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
+      content: [{ type: "text", text: "已成功消息" }, { type: "image", url: "data:image/png;base64,AA==" }] };
+    context.turns.set("cached-turn", { id: "cached-turn", status: "completed", items: [cached] });
+    context.turns.set("native-turn", { id: "native-turn", status: "completed", items: [
+      { id: "native-input", type: "userMessage", clientId: "cache-client", remoteHistoryContext, content: [] }
+    ] });
+    const messages = displayedUserMessages(context);
+    assert.equal(messages.length, 1, "分页补回的原生输入也应接替缓存中的成功副本");
+    assert.equal(messages[0].id, "native-input");
+    assert.equal(messages[0].content.length, 2);
+    context.turns.clear();
+    assert.equal(displayedUserMessages(context).length, 1, "原生接替后短暂空历史也不能删除已显示消息");
+  }
 });
 
 test("历史同步空档内连续成功的消息按确认顺序显示，队列登记顺序不能把正文倒排", () => {
@@ -13430,6 +13432,86 @@ function sentDisplayWindowHarness() {
     .filter(item => item.type === "userMessage"), item => item.content[0].text);
   return { context, user, turn, texts };
 }
+
+test("主会话和侧边会话的长轮次分页输入接替发送副本，附件、回复顺序与分页锚点保持一致", () => {
+  for (const kind of ["main", "side"]) for (const withImage of [false, true])
+    for (const receiptFirst of [false, true]) {
+      const { context } = sentDisplayWindowHarness();
+      Object.assign(context, {
+        selectedId: kind, relatedSessionView: kind === "side" ? { kind: "side", parentId: "parent" } : null,
+        transcriptEvents: new Map(), itemVersions: new Map(), turnVersions: new Map(),
+        turnFieldVersions: new Map(), partialItems: new Set(),
+      });
+      vm.runInContext([
+        sourceSection("const transcriptEventTyp", "function mergeRe"),
+        sourceSection("function mergeLi"), sourceSection("function mergeRe"),
+        sourceSection("function mergeHi", "async functi"),
+      ].join("\n"), context);
+      const image = { url: "data:image/png;base64,AA==" };
+      const payload = { threadId: kind, clientUserMessageId: "page-client", prompt: "生成效果图",
+        images: withImage ? [image] : [] };
+      const receipt = { ok: true, threadId: kind, turnId: "long-turn",
+        clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" };
+      const input = { id: "native-input", type: "userMessage", clientId: payload.clientUserMessageId,
+        content: [{ type: "text", text: payload.prompt },
+          ...(withImage ? [{ type: "image", url: image.url }] : [])] };
+      const items = [input, ...Array.from({ length: 82 }, (_, index) => ({
+        id: `tool-${index}`, type: "commandExecution", status: "completed", command: "echo check",
+      })), { id: "final", type: "agentMessage", text: "效果图已生成", phase: "final_answer" }];
+      context.rememberSendDisplay(payload);
+      if (receiptFirst) context.confirmSendDisplay(payload, receipt);
+      // 主会话和侧边历史都按最新 40 条记录返回，并额外补回被分页截走的原生首条输入。
+      let turn = context.mergeHistoryTurn({ id: "long-turn", status: "completed",
+        items: [{ ...input, remoteHistoryContext: true }, ...items.slice(-40)],
+        itemsPageComplete: true, itemsComplete: false, itemsNextCursor: "older-page" }, 0);
+      context.turns.set(turn.id, turn);
+      if (!receiptFirst) {
+        context.withSentMessageDisplays();
+        context.confirmSendDisplay(payload, receipt);
+      }
+      const checkDisplay = () => {
+        const displayed = context.withSentMessageDisplays()[0].items;
+        const messages = displayed.filter(item => item.type === "userMessage");
+        assert.equal(messages.length, 1, `${kind} 的分页输入不能在回复后再显示一份`);
+        assert.equal(messages[0].id, input.id);
+        assert.equal(messages[0].remotePendingInput, undefined);
+        assert.equal(messages[0].content.filter(part => part.type === "image").length, withImage ? 1 : 0);
+        assert.equal(displayed[0].id, input.id);
+        assert.equal(displayed.at(-1).id, "final");
+      };
+      checkDisplay();
+      assert.equal(turn.items.length, 41, "发送副本接替不修改历史源数组");
+      assert.equal(turn.items[0].remoteHistoryContext, true, "保留分页标记，不能把补回输入当作游标");
+      assert.equal(turn.itemsCursorAnchor, items.at(-40).id);
+      for (const [page, next] of [[items.slice(4, 44), "first-page"], [items.slice(0, 4), null]]) {
+        turn = context.mergeHistoryTurn({ id: turn.id, items: page, itemsPageComplete: true,
+          itemsComplete: next === null, itemsNextCursor: next }, 0,
+        { older: true, beforeId: turn.itemsCursorAnchor });
+        context.turns.set(turn.id, turn);
+        checkDisplay();
+      }
+      assert.deepEqual(Array.from(turn.items, item => item.id), items.map(item => item.id));
+      assert.equal(turn.itemsComplete, true);
+      assert.equal(turn.itemsNextCursor, null);
+    }
+});
+
+test("分页补回输入只按稳定身份接替，不合并同文新消息或确认未送达输入", () => {
+  for (const confirmed of [false, true]) {
+    const { context, user } = sentDisplayWindowHarness();
+    const payload = { threadId: "main", clientUserMessageId: "new-client", prompt: "继续" };
+    context.turns.set("old-turn", { id: "old-turn", status: "completed", items: [
+      user("old", "old-client", payload.prompt, { remoteHistoryContext: true }),
+      { id: "old-final", type: "agentMessage", text: "上一轮已完成" },
+    ] });
+    context.rememberSendDisplay(payload);
+    if (confirmed) context.confirmSendDisplay(payload, { ok: true, threadId: "main", deliveryState: "accepted" });
+    const messages = displayedUserMessages(context);
+    assert.deepEqual(Array.from(messages, item => item.clientId),
+      confirmed ? ["old-client", "new-client"] : ["old-client"]);
+    assert.equal([...context.sentMessageDisplays.values()][0].confirmed, confirmed);
+  }
+});
 
 test("切换会话后只读到最新几轮时，已被原生接替的旧消息不按旧窗口位置补插", () => {
   const { context, turn, texts } = sentDisplayWindowHarness();

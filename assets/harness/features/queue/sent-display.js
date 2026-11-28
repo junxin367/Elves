@@ -171,7 +171,10 @@ export function withSentMessageDisplays(source = [...turns.values()]) {
   const received = new Set();
   for (const [turnIndex, turn] of displayed.entries()) {
     for (const [itemIndex, item] of turn.items.entries()) {
-      if (item.type !== "userMessage" || !item.id || item.remoteCompactionInput || item.remoteHistoryContext
+      // 用户要求主会话和侧边会话的已发送输入只显示一次。remoteHistoryContext 是分页补回的真实消息，
+      // 仅不能作为分页游标，仍须按原生身份接替成功副本；跳过会在最终回复后再次补插文字和附件。
+      // 保留该标记，分页锚点继续由 history.js 的 mergeHistoryTurn 单独处理。
+      if (item.type !== "userMessage" || !item.id || item.remoteCompactionInput
           || item.remotePendingInput && !item.remoteConfirmedInput) continue;
       let record = sentMessageIdentities(item).map(identity => byIdentity.get(identity)).find(Boolean);
       // 只保留本次发送/引导及缓存中已有成功标记的输入；原生显式退役的内部摘要继续按原规则清理。
