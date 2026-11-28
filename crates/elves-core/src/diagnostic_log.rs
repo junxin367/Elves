@@ -243,10 +243,13 @@ fn start_log_writer() -> SyncSender<LogWrite> {
                             .iter()
                             .map(|write| write.line.len() as u64 + 1)
                             .sum();
-                        crate::log_limits::clear_if_append_would_exceed(
+                        if let Some(error) = crate::log_limits::rotate_if_append_would_exceed(
                             file.get_mut(),
+                            &batch[index].path,
                             incoming_bytes,
-                        )?;
+                        )? {
+                            writeln!(file, "{}", rotation_failed_line(&error))?;
+                        }
                         for write in &batch[index..end] {
                             writeln!(file, "{}", write.line)?;
                         }
@@ -273,10 +276,24 @@ fn start_log_writer() -> SyncSender<LogWrite> {
 fn write_log_line(path: &PathBuf, line: &str) -> std::io::Result<()> {
     let mut file = open_log_file(path)?;
     lock_log_file(&file)?;
-    crate::log_limits::clear_if_append_would_exceed(&mut file, line.len() as u64 + 1)?;
+    if let Some(error) =
+        crate::log_limits::rotate_if_append_would_exceed(&mut file, path, line.len() as u64 + 1)?
+    {
+        writeln!(file, "{}", rotation_failed_line(&error))?;
+    }
     writeln!(file, "{line}")?;
     file.unlock()?;
     Ok(())
+}
+
+fn rotation_failed_line(error: &std::io::Error) -> String {
+    json!({
+        "timestamp_ms": now_ms(),
+        "pid": std::process::id(),
+        "event": "diagnostic_log.history_write_failed",
+        "detail": { "message": error.to_string() }
+    })
+    .to_string()
 }
 
 fn lock_log_file(file: &std::fs::File) -> std::io::Result<()> {
@@ -394,26 +411,39 @@ mod tests {
     }
 
     #[test]
-    fn write_log_line_clears_existing_log_when_append_would_exceed_limit() {
-        let path = std::env::temp_dir().join(format!(
-            "codex-elves-diagnostic-log-limit-{}-{}.log",
-            std::process::id(),
-            super::now_ms()
-        ));
-        std::fs::write(
-            &path,
-            vec![b'x'; crate::log_limits::MAX_LOG_FILE_BYTES as usize - 2],
-        )
-        .expect("seed oversized diagnostic log");
+    fn write_log_line_keeps_history_when_append_would_exceed_limit() {
+        let directory = tempfile::tempdir().expect("log directory");
+        let path = directory.path().join("diagnostic.log");
+        let seed = |fill: u8| {
+            std::fs::write(
+                &path,
+                vec![fill; crate::log_limits::MAX_LOG_FILE_BYTES as usize - 2],
+            )
+            .expect("seed full diagnostic log");
+        };
+        // 另一进程长期持有的句柄：轮转后它必须仍写进当前日志，而不是历史文件。
+        seed(b'a');
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("long-lived writer");
+        super::write_log_line(&path, "first").expect("rotate once");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\n");
+        std::io::Write::write_all(&mut &held, b"held\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nheld\n");
 
-        super::write_log_line(&path, "small").expect("append diagnostic log line");
-
-        let metadata = std::fs::metadata(&path).expect("read diagnostic log metadata");
-        assert!(metadata.len() <= crate::log_limits::MAX_LOG_FILE_BYTES);
-        let text = std::fs::read_to_string(&path).expect("read diagnostic log");
-        assert_eq!(text, "small\n");
-
-        let _ = std::fs::remove_file(path);
+        let first_byte = |index| {
+            std::fs::read(crate::log_limits::history_path(&path, index)).expect("history file")[0]
+        };
+        assert_eq!(first_byte(1), b'a');
+        for fill in [b'b', b'c'] {
+            seed(fill);
+            super::write_log_line(&path, "next").expect("rotate again");
+        }
+        // 只保留最近两份历史，不留下临时副本。
+        assert_eq!((first_byte(1), first_byte(2)), (b'c', b'b'));
+        assert!(!crate::log_limits::history_path(&path, 0).exists());
+        assert!(!crate::log_limits::history_path(&path, 3).exists());
     }
 
     #[test]

@@ -24,6 +24,14 @@ const PROXY_INDEX_COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PROXY_INDEX_UPDATES: usize = RUNTIME_RETAINED_RECORDS * 3;
 const LARGE_LOG_RECORD_SAFETY_BYTES: usize = 1024;
 const MAX_RETAINED_REQUEST_BODY_BYTES: usize = 64 * 1024;
+/// 用户要求（2026-11-29）：请求记录不能无限占盘（实测请求正文每条约 2 MB，500 条超过 1 GB）。
+/// 最新记录在这个总量内保留完整内容，更早的只缩短请求正文；返回内容、结果和 Token 字段不动，
+/// 因为读取时要从返回内容推导结果状态。
+const FULL_DETAIL_BUDGET_BYTES: u64 = 200 * 1024 * 1024;
+const OLD_REQUEST_BODY_BYTES: usize = 32 * 1024;
+/// 每次写入最多缩短的旧记录数，避免升级后首次写入长时间占着索引锁。
+const MAX_DETAILS_TRIMMED_PER_WRITE: usize = 16;
+const OLD_REQUEST_BODY_MARKER: &str = "\n…[较早的请求记录只保留请求正文开头]";
 const MAX_SUMMARY_ERROR_BYTES: usize = 4 * 1024;
 const PROXY_LOG_QUEUE_CAPACITY: usize = 512;
 const PROXY_LOG_BATCH_SIZE: usize = 64;
@@ -1179,6 +1187,12 @@ fn append_records_at_path(path: &Path, records: &[ProxyRequestRecord]) -> std::i
             );
         }
         remove_detail_records(path, &removed)?;
+        if records
+            .iter()
+            .any(|record| record.state == ProxyRequestState::Completed)
+        {
+            trim_old_request_bodies(path, &summaries, FULL_DETAIL_BUDGET_BYTES);
+        }
         Ok(())
     })();
     let unlock_result = lock.unlock();
@@ -1649,6 +1663,53 @@ fn write_detail_record(path: &Path, record: &ProxyRequestRecord) -> std::io::Res
     let line = serialize_record_for_log(record).map_err(std::io::Error::other)?;
     crate::settings::atomic_write(&detail_record_path(path, &record.id), line.as_bytes())
         .map_err(std::io::Error::other)
+}
+
+/// `summaries` 按新到旧排列。单条读写失败只记日志，不能让本次请求记录写入失败。
+fn trim_old_request_bodies(path: &Path, summaries: &[ProxyRequestSummary], budget_bytes: u64) {
+    let mut total = 0_u64;
+    let mut trimmed = 0;
+    for summary in summaries {
+        let Ok(metadata) = fs::metadata(detail_record_path(path, &summary.id)) else {
+            continue;
+        };
+        total = total.saturating_add(metadata.len());
+        // 已经缩短或本来就小的记录不再读取。
+        if total <= budget_bytes
+            || summary.state != ProxyRequestState::Completed
+            || metadata.len() <= (OLD_REQUEST_BODY_BYTES * 4) as u64
+        {
+            continue;
+        }
+        let result = (|| -> std::io::Result<bool> {
+            let Some(mut record) = read_detail_record_at_path(path, &summary.id)? else {
+                return Ok(false);
+            };
+            if record.request_body.len() <= OLD_REQUEST_BODY_BYTES + OLD_REQUEST_BODY_MARKER.len() {
+                return Ok(false);
+            }
+            record.request_body =
+                truncate_to_utf8_byte_limit(&record.request_body, OLD_REQUEST_BODY_BYTES)
+                    + OLD_REQUEST_BODY_MARKER;
+            let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
+            crate::settings::atomic_write(&detail_record_path(path, &record.id), line.as_bytes())
+                .map_err(std::io::Error::other)?;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => trimmed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "helper.local_proxy_log_trim_failed",
+                    serde_json::json!({ "id": summary.id, "error": error.to_string() }),
+                );
+            }
+        }
+        if trimmed >= MAX_DETAILS_TRIMMED_PER_WRITE {
+            break;
+        }
+    }
 }
 
 fn remove_detail_records(path: &Path, summaries: &[ProxyRequestSummary]) -> std::io::Result<()> {
@@ -3563,6 +3624,57 @@ data: [DONE]
                 .thread_id,
             None
         );
+    }
+
+    #[test]
+    fn only_old_request_bodies_are_trimmed_once_details_exceed_the_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("proxy-requests.jsonl");
+        let large = "请".repeat(100 * 1024);
+        let records: Vec<_> = ["oldest", "middle", "newest"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut record = sample_proxy_record(id);
+                record.timestamp_ms = index as u64 + 1;
+                record.request_body = large.clone();
+                record.response_body = r#"{"id":"resp","status":"completed"}"#.to_string();
+                super::write_detail_record(&path, &record).unwrap();
+                record
+            })
+            .collect();
+        let mut summaries: Vec<_> = records
+            .iter()
+            .map(super::ProxyRequestSummary::from)
+            .collect();
+        super::sort_summaries(&mut summaries);
+        let one = std::fs::metadata(super::detail_record_path(&path, "newest"))
+            .unwrap()
+            .len();
+
+        super::trim_old_request_bodies(&path, &summaries, one + 1);
+
+        let read = |id| {
+            super::read_detail_record_at_path(&path, id)
+                .unwrap()
+                .expect("detail stays readable")
+        };
+        assert_eq!(read("newest").request_body, large);
+        for id in ["middle", "oldest"] {
+            let record = read(id);
+            assert!(
+                record
+                    .request_body
+                    .ends_with(super::OLD_REQUEST_BODY_MARKER)
+            );
+            assert!(record.request_body.len() < 40 * 1024);
+            assert_eq!(record.response_body, records[0].response_body);
+            assert_eq!(record.status_code, Some(200));
+        }
+        // 再次执行不重复改写。
+        let before = read("oldest").request_body;
+        super::trim_old_request_bodies(&path, &summaries, one + 1);
+        assert_eq!(read("oldest").request_body, before);
     }
 
     fn sample_proxy_record(id: &str) -> ProxyRequestRecord {
