@@ -74,6 +74,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | --- | --- | --- |
 | `ui/dom.js` | `$`、`element`、`button`、`escape` | DOM 查询与创建 |
 | `ui/icons.js` | `icon` | 内置图标 |
+| `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
 | `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型菜单宽度配置及搜索显示判断，不持有业务状态 |
 | `ui/popup.js` | `openPopup`、`togglePopup`、`closePopup`、`renderPopup`、`fitPopup`、`activePopup`、`registerAppMenuCloser`、`registerSelectCommitter` | Select 与按钮菜单共用的弹层宿主：定位、搜索、键盘导航、焦点恢复与 dialog 顶层规则 |
 | `ui/select.js` | `selectControl`、`setSelectValue`、`setSelectOptions`、`commitSelectValue`、`createSelectComponent` | 主题化 Select；页面使用默认实例，`createSelectComponent` 保留依赖注入供测试替换 DOM |

@@ -1952,24 +1952,10 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-files-twist[data-expanded=true] .session-files-folder-chevron{transform:rotate(90deg)}
 .session-files-icon:not(.session-files-icon-folder)>svg{width:16px;height:16px}
 .session-files-icon-folder>svg{width:14px;height:14px}
-.session-files-icon-folder{color:#d69b35}
-.session-files-twist[data-expanded=true] + .session-files-icon-folder{color:#e5b64d}
-.session-files-icon-javascript,.session-files-icon-typescript{color:#d3a52e}
-.session-files-icon-style{color:#5c9bd5}
-.session-files-icon-html{color:#dd6b4a}
-.session-files-icon-json,.session-files-icon-config,.session-files-icon-package{color:#cb8b45}
-.session-files-icon-image{color:#58a86b}
-.session-files-icon-document{color:#5e8ec5}
-.session-files-icon-rust{color:#c66b3d}
-.session-files-icon-python{color:#4d94be}
-.session-files-icon-java{color:#b86b4b}
-.session-files-icon-go{color:#55a8b6}
-.session-files-icon-shell{color:#78a85a}
-.session-files-icon-lock{color:#b17ac5}
-.session-files-icon-git{color:#e26d52}
-.session-files-icon-docker{color:#4b9bd1}
-.session-files-icon-component{color:#55a89b}
-.session-files-icon-data{color:#8e9fd2}
+/* 用户要求保留彩色轻填充并沿用原线宽：普通文件 16px、文件夹/标签 14px 的占位不变。
+   图形与浅深色由 ui/file-icons.js 共用，主题切换只换色，不重建文件页或标签。 */
+.workspace-file-icon{color:var(--file-icon-light,var(--muted))}
+html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--muted))}
 .session-files-metadata{flex-shrink:0;max-width:7em;overflow:hidden;color:var(--muted);font-size:.71429rem;line-height:1;text-overflow:ellipsis;white-space:nowrap}
 .session-files-screen .session-files-metadata{margin-right:auto}
 /* 用户要求文件列表分支标签更紧凑：图标 10px、图文间距 2px、左右内边距 4px，上下不加内边距；
@@ -2065,8 +2051,6 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-files-document-section>h3{font-size:1.15em;margin:2px 0}
 .session-files-document-section>.session-files-table-group{margin:2px 0}
 .session-files-empty{color:var(--muted);margin:8px 0;white-space:pre-wrap}
-.session-files-icon-spreadsheet{color:#29945d}
-.session-files-icon-presentation{color:#ca7141}
 @media(pointer:coarse),(max-width:760px){
   .session-files-list .session-tools-file{min-height:30px;height:30px}
 }

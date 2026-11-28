@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
+import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
@@ -108,7 +109,7 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
     disconnect() { this.disconnected = true; }
   }
   const context = vm.createContext({
-    node, control, document, URL, URLSearchParams, icon: () => node("span","ui-icon"),
+    node, control, document, URL, URLSearchParams, icon: () => node("span","ui-icon"), applyWorkspaceFileIcon,
     normalizeSessionStatus, sessionStatusPresentation,
     window: { matchMedia: () => media, location: { href: "http://127.0.0.1:45222/" },
       addEventListener: (name, callback) => { if (name === "message") messageListeners.add(callback); },
@@ -138,6 +139,28 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
     tablist, header, toolbar, toggle, empty, renderers, document, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
     message: event => { for (const callback of [...messageListeners]) callback(event); } };
 }
+
+test("文件标签按类型显示共用图标，专用文件名优先且不改变工具入口图标", () => {
+  const h = harness();
+  for (const [path, kind] of [
+    ["assets/PHOTO.PNG", "image"], ["assets/demo.mp4", "video"], ["sounds/record.wav", "audio"],
+    ["docs/guide.pdf", "pdf"], ["src/app.ts", "typescript"], ["config/settings.json", "config"],
+    ["package.json", "package"], ["pnpm-lock.yaml", "lock"], ["Dockerfile", "docker"],
+    ["files/unknown.bin", "file"],
+  ]) {
+    h.api.openFile(path);
+    const symbol = h.selected().children[0].children[0];
+    assert.equal(symbol.getAttribute("data-file-icon"), kind);
+    assert.equal(symbol.getAttribute("aria-hidden"), "true");
+    assert.match(symbol.innerHTML, /stroke-width="1\.3"/);
+    assert.match(symbol.style.values.get("--file-icon-light"), /^#[a-f0-9]{6}$/);
+    assert.match(symbol.style.values.get("--file-icon-dark"), /^#[a-f0-9]{6}$/);
+  }
+  h.api.open("files");
+  assert.equal(h.selected().children[0].children[0].getAttribute("data-file-icon"), null);
+  h.api.open("changes");
+  assert.equal(h.selected().children[0].children[0].getAttribute("data-file-icon"), null);
+});
 
 test("桌面文件、变更与详情保留多个标签，重复路径复用，切换保留原视图", () => {
   const h = harness();

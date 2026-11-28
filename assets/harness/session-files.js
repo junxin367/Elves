@@ -1,6 +1,7 @@
 import { requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
+import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
 
@@ -395,6 +396,7 @@ const fileSort = (left, right) => {
     || left.path.localeCompare(right.path, "zh-CN", { numeric: true, sensitivity: "base" });
 };
 const sortedFiles = files => [...(files || [])].sort(fileSort);
+// 旧分类继续用于语法高亮；文件图标使用 ui/file-icons.js，避免新增媒体类型改变语言识别。
 const fileIconKind = path => {
   const name = fileName(path).toLowerCase(), lower = path.toLowerCase();
   if (name === "package.json" || name === "tsconfig.json" || name === "cargo.toml") return "package";
@@ -539,35 +541,9 @@ function highlightSourceLine(source, language, state) {
   flushPlain();
   return fragment;
 }
-const fileIconPaths = {
-  folder: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h4.5A1.5 1.5 0 0 1 17 8.5v7A1.5 1.5 0 0 1 15.5 17h-11A1.5 1.5 0 0 1 3 15.5Z"/>',
-  document: '<path d="M5 2.5h6l4 4v11H5z"/><path d="M11 2.5v4h4M7.5 11h5M7.5 14h4"/>',
-  spreadsheet: '<path d="M3 3h14v14H3zM3 7h14M3 11h14M3 14h14M7 3v14M12 3v14"/>',
-  presentation: '<path d="M3 4h14v10H3zM10 14v4M6 18l4-4 4 4M6 8h3M6 11h7"/>',
-  file: '<path d="M5 2.5h6l4 4v11H5z"/><path d="M11 2.5v4h4"/>',
-  image: '<path d="M4 3h12v14H4z"/><circle cx="8" cy="8" r="1.2"/><path d="m5.5 14 3.5-3 2.2 2 1.5-1.5 2.3 2.5"/>',
-  javascript: '<path d="M4 3h12v14H4z"/><path d="M8 13.5c.5 1 2.5 1 2.5-.2 0-1.6-2.5-.8-2.5-2.4 0-1.2 2-1.5 2.8-.5M12.5 10.5h2M13.5 10.5v4"/>',
-  typescript: '<path d="M4 3h12v14H4z"/><path d="M7 11h6M10 11v4M13 13c0 1.6-2.5 1.6-2.5 0"/>',
-  style: '<path d="M4 3h12v14H4z"/><path d="m7 7 3 3-3 3M11.5 13H14"/>',
-  html: '<path d="M4 3h12v14H4z"/><path d="m7 8-2 2 2 2M13 8l2 2-2 2M11.5 6l-3 8"/>',
-  config: '<path d="M4 3h12v14H4z"/><path d="M7 7h6M7 10h6M7 13h4"/>',
-  package: '<path d="m4 6 6-3 6 3-6 3zM4 6v8l6 3 6-3V6M10 9v8"/>',
-  lock: '<path d="M5 8h10v9H5zM7 8V6a3 3 0 0 1 6 0v2"/>',
-  git: '<path d="M10 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM5 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM7 10h6M10 7v6"/>',
-  docker: '<path d="M3 12h13a3 3 0 0 1-3 3H7a4 4 0 0 1-4-3ZM6 8h2v2H6zM9 8h2v2H9zM12 8h2v2h-2zM8 5h2v2H8zM11 5h2v2h-2z"/>',
-  rust: '<path d="m10 3 1 2 2-.3.5 2 2 .7-1 1.8 1 1.7-2 .7-.5 2-2-.3-1 2-1-2-2 .3-.5-2-2-.7 1-1.8-1-1.7 2-.7.5-2 2 .3z"/><circle cx="10" cy="10" r="2.2"/>',
-  python: '<path d="M10 3H7a2 2 0 0 0-2 2v3h5V6H7.5M10 3v6h3a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zM10 17h3a2 2 0 0 0 2-2v-3h-5v2h2.5M10 17v-6H7a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2z"/>',
-  java: '<path d="M8 4c3 2-1 2 1 4 2 2 4 0 2-2M6 10c-1 2 1 3 4 3s5-1 4-3M7 15c2 1 6 1 8 0M9 17h2"/>',
-  go: '<path d="M3 10c2-4 12-4 14 0-2 4-12 4-14 0Z"/><path d="M7 10h6M10 7v6"/>',
-  native: '<path d="M4 3h12v14H4z"/><path d="m7 8 2 2-2 2M10.5 12H13"/>',
-  shell: '<path d="M4 3h12v14H4z"/><path d="m7 8 2 2-2 2M10 13h3"/>',
-  data: '<path d="M5 4c0-1 2-2 5-2s5 1 5 2-2 2-5 2-5-1-5-2ZM5 4v5c0 1 2 2 5 2s5-1 5-2V4M5 9v5c0 1 2 2 5 2s5-1 5-2V9"/>',
-  component: '<path d="m10 2 7 4v8l-7 4-7-4V6z"/><path d="M10 2v8m7-4-7 4-7-4"/>'
-};
-function fileIcon(kind) {
-  const result = node("span", `session-files-icon session-files-icon-${kind === "folder" ? "folder" : kind}`);
-  result.dataset.icon = kind;
-  result.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${kind === "folder" ? fileIconPaths.folder : fileIconPaths[kind] || fileIconPaths.file}</svg>`;
+function fileIcon(path, folder = false, expanded = false) {
+  const result = node("span", `session-files-icon${folder ? " session-files-icon-folder" : ""}`);
+  result.dataset.icon = applyWorkspaceFileIcon(result, path, { folder, expanded });
   return result;
 }
 function fileTwisty(isFolder, expanded = false) {
@@ -905,7 +881,7 @@ export function mountSessionFiles({
     button.setAttribute("aria-selected", String(!isFolder && renderedFile === file.path));
     if (isFolder) button.setAttribute("aria-expanded", String(isExpanded));
     button.classList.toggle("session-files-selected", !isFolder && renderedFile === file.path);
-    button.append(fileTwisty(isFolder, isExpanded), fileIcon(isFolder ? "folder" : fileIconKind(file.path)));
+    button.append(fileTwisty(isFolder, isExpanded), fileIcon(file.path, isFolder, isExpanded));
     const copy = node("span", "session-tools-file-copy");
     copy.append(node("strong", "session-tools-file-name", displayWorkspaceName(file.name)));
     if (searchResult) copy.append(node("span", "session-tools-file-directory", displayWorkspacePath(parentPath(file.path)) || "项目根目录"));

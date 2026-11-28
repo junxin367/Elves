@@ -3,6 +3,7 @@ import { createWorkspaceBranch, createWorkspaceLocation, displayWorkspaceName, d
 import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
 import { icon } from "./ui/icons.js";
+import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
 
@@ -352,6 +353,8 @@ export function mountSessionTools(options) {
         ? '<rect x="4" y="2.5" width="12" height="15" rx="2"/><path d="M7 7h6M10 4v6M7 13h6"/>'
         : '<path d="M11.5 2.5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V7z"/><path d="M11 2.5V7h5"/>'}</svg>`;
     symbol.setAttribute("aria-hidden", "true");
+    // 用户要求普通文件标签与文件树同形同色；文件导航、变更、任务与会话状态仍使用各自图标。
+    if (item.kind === "file") applyWorkspaceFileIcon(symbol, item.path, { tab: true });
     const originalSymbol = symbol.innerHTML;
     let threadRunning = item.running === true, threadUnread = item.unread === true;
     let presentation = sessionStatusPresentation(item);
