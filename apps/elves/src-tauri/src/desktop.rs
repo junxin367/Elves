@@ -20,6 +20,8 @@ use crate::settings::{self, Settings, WindowState};
 const TITLE: &str = "Elves";
 const WINDOW_LABEL: &str = "main";
 const CONTENT_LABEL: &str = "elves-content";
+// 代理管理器与客户端安装在同一目录。
+const MANAGER_EXECUTABLE: &str = "elves-manager.exe";
 // 原生窗口标题长度上限（字符数）；任务栏本身会截断，这里只防止异常页面标题无限增长。
 const MAX_WINDOW_TITLE_CHARS: usize = 200;
 
@@ -970,13 +972,20 @@ fn layout_webviews(window: &tauri::Window) -> tauri::Result<()> {
 
 fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开 Elves", true, None::<&str>)?;
+    // 用户要求（2026-11-29）托盘菜单提供代理管理器入口，与“打开 Elves”相邻。
+    let manager = MenuItem::with_id(app, "open_manager", "打开代理管理器", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "最小化到托盘", true, None::<&str>)?;
     let maximize = MenuItem::with_id(app, "maximize", "最大化 / 还原", true, None::<&str>)?;
 
     let refresh = MenuItem::with_id(app, "refresh", "刷新页面", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &hide, &maximize, &refresh, &separator, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show, &manager, &hide, &maximize, &refresh, &separator, &quit,
+        ],
+    )?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -1347,6 +1356,7 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
             }
         }
         "show" => show_window(app),
+        "open_manager" => open_manager(app),
         "hide" => {
             if let Some(window) = app.get_window(WINDOW_LABEL) {
                 remember_window(&window, true);
@@ -1370,6 +1380,50 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
         }
         "quit" => quit_app(app),
         _ => {}
+    }
+}
+
+fn manager_executable_beside(client: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let manager = client.with_file_name(MANAGER_EXECUTABLE);
+    anyhow::ensure!(
+        manager.is_file(),
+        "未找到代理管理器：{}。便携版不附带代理管理器，请使用安装版。",
+        manager.display()
+    );
+    Ok(manager)
+}
+
+/// 是否已经打开由管理器自身判断（再次启动只唤回原窗口后退出），客户端不跟踪它的进程，
+/// 客户端退出也不关闭管理器。
+fn launch_manager() -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let manager = manager_executable_beside(&std::env::current_exe()?)?;
+    // 管理器是图形程序，不会弹终端；仍按项目约定带无控制台标志启动。
+    let child = Command::new(&manager)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(elves_core::windows_create_hidden_process())
+        .spawn()
+        .with_context(|| format!("启动失败：{}", manager.display()))?;
+    // 点击托盘菜单时客户端持有前台权限，转给新进程后，管理器窗口（含已打开的那个）才能弹到最前。
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()) };
+    Ok(())
+}
+
+fn open_manager(app: &tauri::AppHandle) {
+    let Err(error) = launch_manager() else {
+        return;
+    };
+    let message = format!("无法打开代理管理器：{error:#}");
+    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+        "elves.manager_open_failed",
+        serde_json::json!({ "message": message }),
+    );
+    if let Some(window) = app.get_window(WINDOW_LABEL) {
+        report_native_error(&window, &message);
     }
 }
 
@@ -1767,6 +1821,17 @@ mod window_title_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_is_resolved_beside_the_client_executable() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("elves.exe");
+        let missing = manager_executable_beside(&client).unwrap_err();
+        assert!(missing.to_string().contains(MANAGER_EXECUTABLE));
+        let manager = directory.path().join(MANAGER_EXECUTABLE);
+        std::fs::write(&manager, b"").unwrap();
+        assert_eq!(manager_executable_beside(&client).unwrap(), manager);
+    }
 
     #[test]
     fn restore_geometry_preserves_same_monitor_size_and_position() {

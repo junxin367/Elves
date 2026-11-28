@@ -4,10 +4,12 @@ use anyhow::Context;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 use tauri::Manager;
 
 static COMMAND_SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+const WINDOW_LOCK_FILE: &str = "manager-window.lock";
 
 fn command_serial() -> &'static tokio::sync::Mutex<()> {
     COMMAND_SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -180,8 +182,95 @@ pub fn run_proxy_service() -> anyhow::Result<()> {
     elves_core::local_proxy_service::run_service_process()
 }
 
+// 用户要求（2026-11-29）：同一时间只能打开一个代理管理器，托盘、开始菜单等任何入口再次打开都只唤回原窗口。
+// 单实例插件负责唤回；它靠命名互斥量识别已有实例，而安装完成页拉起的提权实例会让普通权限进程打不开
+// 该互斥量，所以再用状态目录里的文件锁兜底。`--proxy-service` 模式不经过 `run()`，不受这两者限制。
+struct WindowInstanceLock {
+    _file: fs::File,
+}
+
+/// `Ok(None)` 表示另一个管理器窗口进程正持有锁。
+fn try_lock_window_instance(directory: &Path) -> std::io::Result<Option<fs::File>> {
+    fs::create_dir_all(directory)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join(WINDOW_LOCK_FILE))?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(error.raw_os_error(), Some(32 | 33)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 插件按注册顺序在任何窗口创建前初始化，这里发现重复实例可以直接退出而不闪窗口。
+fn window_instance_lock_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("manager-window-lock")
+        .setup(|app, _| {
+            match try_lock_window_instance(&elves_core::paths::default_app_state_dir()) {
+                Ok(Some(file)) => {
+                    app.manage(WindowInstanceLock { _file: file });
+                }
+                Ok(None) => {
+                    // 单实例插件没认出已有实例时才会走到这里，无法代它唤回窗口，只能说明原因。
+                    report_already_open();
+                    std::process::exit(0);
+                }
+                // 锁文件本身不可用时不能因此打不开管理器。
+                Err(error) => {
+                    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                        "manager.window_lock_failed",
+                        json!({ "message": error.to_string() }),
+                    );
+                }
+            }
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(windows)]
+fn report_already_open() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            windows_sys::core::w!("代理管理器已经打开，请从任务栏切换到已打开的窗口。"),
+            windows_sys::core::w!("Elves 代理管理器"),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn report_already_open() {
+    eprintln!("Elves 代理管理器已经打开。");
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // 须最先注册：第二次启动在这里把前台权限交给已打开的实例后退出。
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            focus_main_window(app)
+        }))
+        .plugin(window_instance_lock_plugin())
         .invoke_handler(tauri::generate_handler![manager_command, ensure_proxy_service])
         .setup(|app| {
             // Tauri 配置已声明 main 窗口；启动钩子只能复用它，不能再次创建同一 label。
@@ -194,4 +283,29 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("Elves 代理管理器启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_manager_window_can_hold_the_instance_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = try_lock_window_instance(directory.path())
+            .unwrap()
+            .expect("first instance takes the lock");
+        assert!(
+            try_lock_window_instance(directory.path())
+                .unwrap()
+                .is_none()
+        );
+        // 进程退出（文件关闭）后下一次打开可以重新取得。
+        drop(first);
+        assert!(
+            try_lock_window_instance(directory.path())
+                .unwrap()
+                .is_some()
+        );
+    }
 }

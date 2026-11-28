@@ -176,7 +176,7 @@ Harness 共享工作区中的以下 9 类弹出菜单统一视觉、内容组件
 
 ### Elves 安装、启动与 Harness
 
-安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；旧 launcher、任务看板和 Codex App 注入代码继续删除。
+安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。代理管理器也可从 Elves 托盘菜单“打开代理管理器”启动，同一时间只运行一个，再次打开唤回原窗口，规则见 [Windows 客户端“原生窗口与生命周期”](../clients/windows-workspace.md#原生窗口与生命周期)。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；旧 launcher、任务看板和 Codex App 注入代码继续删除。
 
 安装包仅在用户明确要求时构建。普通修改、检查、提交推送或单独编译程序，不自动附带安装包构建。
 
