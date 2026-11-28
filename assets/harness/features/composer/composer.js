@@ -75,6 +75,7 @@ import {
   currentCompaction, renderCompactionBanner
 } from "../conversation/compaction.js";
 import { historyInitialized, setFollowMessages, updateScrollControl } from "../conversation/history-state.js";
+import { taskPlanScrollHandled } from "../conversation/task-plan-scroll.js";
 import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt, syncReceiptSelection } from "../conversation/receipt-registry.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptInView, receiptNotice } from "../conversation/receipt-context.js";
@@ -836,7 +837,7 @@ export function mountComposerScroll() {
     setReveal(reveal + delta / distance);
   };
   const onWheel = event => {
-    if (event.ctrlKey || event.defaultPrevented || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+    if (event.ctrlKey || event.defaultPrevented || taskPlanScrollHandled(event) || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? messages.clientHeight : 1;
     scroll(event.deltaY * unit, event.target);
   };
@@ -846,7 +847,7 @@ export function mountComposerScroll() {
   const onTouchMove = event => {
     const previous = touch;
     onTouchStart(event);
-    if (!previous || !touch || event.defaultPrevented) return;
+    if (!previous || !touch || event.defaultPrevented || taskPlanScrollHandled(event)) return;
     const delta = previous.y - touch.y;
     if (Math.abs(delta) >= Math.abs(previous.x - touch.x)) scroll(delta, event.target);
   };
@@ -867,6 +868,8 @@ export function mountComposerScroll() {
   mobile.addEventListener("change", onMediaChange);
   return {
     expand,
+    // 任务清单交接只按实际进入会话的位移联动输入区，不能重复消费清单内的手势。
+    scrollConversation: delta => scroll(delta, messages),
     get collapsed() { return mobile.matches && reveal < 1; },
     dispose() {
       messages.removeEventListener("wheel", onWheel);

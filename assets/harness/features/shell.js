@@ -22,7 +22,7 @@ import { composerTooltips, installComposerTooltips, setComposerTooltips } from "
 import {
   closeComposerMenus, loadModels, renderSidebar, requireAuthentication, updateComposer, mutate
 } from "../core/actions.js";
-import { app, connected, creating, nativeConnectionVersion, selectedId, session, sidebar, thread } from "../core/state.js";
+import { app, connected, creating, nativeConnectionVersion, selectedId, selectionVersion, session, sidebar, thread } from "../core/state.js";
 import { api } from "./api.js";
 import { disposeMainNavigation, isElvesClient, mountMainNavigation } from "./main-navigation.js";
 import { mountSettingsPage } from "./appearance/dialog.js";
@@ -61,6 +61,7 @@ import { savePending } from "./conversation/pending-store.js";
 import { syncReceiptNotices } from "./conversation/receipt-context.js";
 import { welcomeNode } from "./conversation/selection-state.js";
 import { startNewChat } from "./conversation/selection.js";
+import { mountTaskPlanScroll } from "./conversation/task-plan-scroll.js";
 import { selectGoalCommand } from "./goal/composer.js";
 import { openImagePreview } from "./messages/media-state.js";
 import { editingMessage } from "./messages/message-edit.js";
@@ -93,7 +94,7 @@ import {
   announceAppReady, closeMobileSidebar, composerScroll, desktopSidebarOpen, messagesResizeObserver,
   sessionMenu, sessionTools, setCloseMobileSidebar, setComposerScroll, setDesktopSidebarOpen,
   setMessagesResizeObserver, setSessionMenu, setSessionTools, setSidebarLayoutCleanup,
-  setSyncRelatedSidebarLayout, setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, workspaceOpenIn
+  setSyncRelatedSidebarLayout, setTaskPlanScroll, setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, taskPlanScroll, workspaceOpenIn
 } from "./shell-state.js";
 import { changeSidebar, openWorkspaceFileContextMenu, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
@@ -113,6 +114,7 @@ export function shell() {
   setApprovalSignature(null);
   setSearch("");
   composerScroll?.dispose(); setComposerScroll(null);
+  taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); setCloseMobileSidebar(() => {});
   app.innerHTML = `<div class="workspace">
     <div class="sidebar-backdrop"></div>
@@ -174,6 +176,13 @@ export function shell() {
     allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activeBackend() === "codex"
   });
   setComposerScroll(mountComposerScroll());
+  setTaskPlanScroll(mountTaskPlanScroll($("#messages"), {
+    getScope: () => JSON.stringify([privateInputScope(session), selectedId, selectionVersion]),
+    onConversationScroll: delta => {
+      if (delta < 0) setFollowMessages(false);
+      composerScroll?.scrollConversation(delta);
+    }
+  }));
   announceAppReady();
   const add = $("#composer-add");
   add.append(icon("plus"));

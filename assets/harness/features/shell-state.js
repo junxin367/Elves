@@ -10,6 +10,8 @@ export let messagesResizeObserver = null;
 export function setMessagesResizeObserver(value) { return messagesResizeObserver = value; }
 export let composerScroll = null;
 export function setComposerScroll(value) { return composerScroll = value; }
+export let taskPlanScroll = null;
+export function setTaskPlanScroll(value) { return taskPlanScroll = value; }
 export let desktopSidebarOpen = true, sidebarLayoutCleanup = null, closeMobileSidebar = () => {};
 export function setDesktopSidebarOpen(value) { return desktopSidebarOpen = value; }
 export function setSidebarLayoutCleanup(value) { return sidebarLayoutCleanup = value; }

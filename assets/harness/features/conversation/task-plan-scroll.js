@@ -1,0 +1,177 @@
+// 任务清单保留内部滚动；手势只在清单与所属会话之间交接，不接管正文中的代码、表格等滚动区。
+const handledTaskPlanScrollEvents = new WeakSet();
+export function taskPlanScrollHandled(event) { return handledTaskPlanScrollEvents.has(event); }
+
+export function mountTaskPlanScroll(messages, { getScope = () => "", onConversationScroll = () => {} } = {}) {
+  // 用户要求连续滚动不因清单经过鼠标而换层；250ms 无新滚轮事件视为下一轮，不按速度或滚动量猜意图。
+  const wheelPauseMs = 250;
+  // 8px 用于滤除触摸点击抖动；惯性仅取末 80ms 的实际位移，180ms 为速度衰减时间常数。
+  const touchSlop = 8, velocityWindowMs = 80, inertiaDecayMs = 180;
+  let wheel = null, touch = null, inertiaFrame = null, disposed = false;
+  let scrollPositions = new WeakMap();
+  const usable = node => node?.isConnected && messages.contains(node) && node.clientHeight > 0;
+  const current = gesture => !disposed && !document.hidden && messages.isConnected && gesture.scope === getScope();
+  const planAt = target => {
+    const node = target instanceof Element ? target : target?.parentElement;
+    const list = node?.closest(".turn-plan-block > .turn-plan");
+    return usable(list) && list.parentElement.open ? list : null;
+  };
+  const limit = node => Math.max(0, node.scrollHeight - node.clientHeight);
+  const boundedTop = node => Math.max(0, Math.min(limit(node), node.scrollTop));
+  const consume = (node, delta) => {
+    const actual = boundedTop(node), previous = scrollPositions.get(node);
+    // 触控板与惯性会产生小数像素；累计尚未显示的小数，避免每次设置 scrollTop 的像素舍入吞掉慢速滚动。
+    // 键盘、原生滚动或任务更新已改动实际位置时，以新的实际位置重新开始累计。
+    const before = previous?.actual === actual ? Math.max(0, Math.min(limit(node), previous.desired)) : actual;
+    const after = Math.max(0, Math.min(limit(node), before + delta));
+    const used = after - before;
+    if (used) {
+      // 先通知会话输入区，向上滚动时及时退出跟随；随后原有 onscroll 保存阅读位置和处理历史分页。
+      if (node === messages) onConversationScroll(used);
+      node.scrollTop = after;
+      scrollPositions.set(node, { desired: after, actual: boundedTop(node) });
+    }
+    return used;
+  };
+  const distribute = (gesture, delta, innerAllowance = Math.abs(delta)) => {
+    let remaining = delta;
+    if (gesture.owner !== messages) {
+      if (!usable(gesture.owner)) gesture.owner = messages;
+      else {
+        const inner = Math.sign(delta) * Math.min(Math.abs(delta), innerAllowance);
+        remaining -= consume(gesture.owner, inner);
+        // 到达清单边界或手指越出起始区域后，余量只交给会话一次；同一手势不再反复换层。
+        if (Math.abs(remaining) > 0.001) gesture.owner = messages;
+      }
+    }
+    if (gesture.owner === messages) remaining -= consume(messages, remaining);
+    return delta - remaining;
+  };
+  const stopInertia = () => {
+    if (inertiaFrame !== null) cancelAnimationFrame(inertiaFrame);
+    inertiaFrame = null;
+  };
+  const reset = () => { wheel = null; touch = null; scrollPositions = new WeakMap(); stopInertia(); };
+  const nativeNestedScroll = target => {
+    for (let node = target instanceof Element ? target : target?.parentElement;
+      node && node !== messages; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)) return true;
+    }
+    return false;
+  };
+  const onWheel = event => {
+    stopInertia();
+    // 缩放和横向滚动沿用原生行为；不能用任务清单规则影响这些操作。
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
+        || Math.abs(event.deltaX) > Math.abs(event.deltaY) || !Number.isFinite(event.deltaY) || !event.deltaY) {
+      wheel = null; return;
+    }
+    const list = planAt(event.target), now = performance.now();
+    if (!list && nativeNestedScroll(event.target)) { wheel = null; return; }
+    if (!wheel || !current(wheel) || now - wheel.time > wheelPauseMs) {
+      wheel = { owner: list || messages, scope: getScope(), time: now };
+      scrollPositions = new WeakMap();
+    }
+    wheel.time = now;
+    if (!list) {
+      // 从普通正文开始的滚动由浏览器执行，只记录归属；后续清单移到指针下时仍滚动会话。
+      wheel.owner = messages;
+      return;
+    }
+    if (!current(wheel) || !event.cancelable) return;
+    if (wheel.owner !== list) wheel.owner = messages;
+    const target = wheel.owner;
+    const style = getComputedStyle(target);
+    const lineHeight = Number.parseFloat(style.lineHeight) || Number.parseFloat(style.fontSize) * 1.5 || 16;
+    const unit = event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? target.clientHeight : 1;
+    event.preventDefault();
+    handledTaskPlanScrollEvents.add(event);
+    distribute(wheel, event.deltaY * unit);
+  };
+  const onTouchStart = event => {
+    reset();
+    if (event.touches.length !== 1) return;
+    const list = planAt(event.target);
+    if (!list) return;
+    const point = event.touches[0], rect = list.getBoundingClientRect(), now = performance.now();
+    touch = { owner: list, list, scope: getScope(), identifier: point.identifier,
+      startX: point.clientX, startY: point.clientY, lastY: point.clientY,
+      top: Math.max(rect.top, messages.getBoundingClientRect().top),
+      bottom: Math.min(rect.bottom, messages.getBoundingClientRect().bottom),
+      started: false, lastMove: now, distance: 0, samples: [{ time: now, distance: 0 }] };
+  };
+  const onTouchMove = event => {
+    if (!touch) return;
+    if (!current(touch) || !usable(touch.list) || event.touches.length !== 1 || event.defaultPrevented) {
+      touch = null; return;
+    }
+    const point = event.touches[0];
+    if (point.identifier !== touch.identifier) { touch = null; return; }
+    const dx = point.clientX - touch.startX, dy = touch.startY - point.clientY;
+    if (!touch.started) {
+      handledTaskPlanScrollEvents.add(event);
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < touchSlop) return;
+      // 横向手势、双指缩放和长按选字交给浏览器；不以 preventDefault 抢占这些原生操作。
+      if (Math.abs(dx) > Math.abs(dy) || window.getSelection()?.isCollapsed === false) { touch = null; return; }
+      touch.started = true;
+    }
+    handledTaskPlanScrollEvents.add(event);
+    const delta = touch.lastY - point.clientY;
+    // 以按下时的可见边界判断“穿过清单”，不使用会话滚动后移动的矩形，也不重复应用前段位移。
+    const untilEdge = delta > 0 ? Math.max(0, touch.lastY - touch.top) : Math.max(0, touch.bottom - touch.lastY);
+    const moved = distribute(touch, delta, untilEdge), now = performance.now();
+    touch.lastY = point.clientY;
+    touch.lastMove = now;
+    touch.distance += moved;
+    touch.samples.push({ time: now, distance: touch.distance });
+    while (touch.samples.length > 1 && touch.samples[0].time < now - velocityWindowMs) touch.samples.shift();
+  };
+  const onTouchEnd = event => {
+    if (!touch) return;
+    const gesture = touch; touch = null;
+    if (event.touches.length || !gesture.started || !current(gesture)) return;
+    const now = performance.now(), first = gesture.samples[0], last = gesture.samples.at(-1);
+    if (now - gesture.lastMove > velocityWindowMs || last.time <= first.time) return;
+    let velocity = (last.distance - first.distance) / (last.time - first.time), previous = now;
+    // 手动纵向交接仍保留松手惯性；每帧至多按 40ms 推进，避免卡帧后跳位。
+    // 速度低于 0.02px/ms 或达到 800ms 即结束，避免长期后台动画。
+    const step = time => {
+      inertiaFrame = null;
+      if (!current(gesture) || !usable(gesture.list) || time - now >= 800 || Math.abs(velocity) < 0.02) return;
+      const elapsed = Math.min(40, time - previous);
+      previous = time;
+      const decay = Math.exp(-elapsed / inertiaDecayMs);
+      const delta = velocity * inertiaDecayMs * (1 - decay);
+      velocity *= decay;
+      const used = distribute(gesture, delta);
+      if (Math.abs(used) < 0.01) return;
+      inertiaFrame = requestAnimationFrame(step);
+    };
+    inertiaFrame = requestAnimationFrame(step);
+  };
+  const cancelTouch = () => { touch = null; stopInertia(); };
+  const onPointerDown = () => { wheel = null; stopInertia(); };
+  messages.classList.add("task-plan-scroll-enabled");
+  messages.addEventListener("wheel", onWheel, { passive: false, capture: true });
+  messages.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
+  messages.addEventListener("touchmove", onTouchMove, { passive: true, capture: true });
+  messages.addEventListener("touchend", onTouchEnd, { passive: true, capture: true });
+  messages.addEventListener("touchcancel", cancelTouch, { passive: true, capture: true });
+  window.addEventListener("pointerdown", onPointerDown, { passive: true });
+  window.addEventListener("blur", reset);
+  document.addEventListener("visibilitychange", reset);
+  return {
+    dispose() {
+      disposed = true; reset();
+      messages.classList.remove("task-plan-scroll-enabled");
+      messages.removeEventListener("wheel", onWheel, true);
+      messages.removeEventListener("touchstart", onTouchStart, true);
+      messages.removeEventListener("touchmove", onTouchMove, true);
+      messages.removeEventListener("touchend", onTouchEnd, true);
+      messages.removeEventListener("touchcancel", cancelTouch, true);
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("blur", reset);
+      document.removeEventListener("visibilitychange", reset);
+    }
+  };
+}

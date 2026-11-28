@@ -21659,3 +21659,113 @@ test("Token 明细按当前轮次更新，切换会话和等待新轮统计时�
   c.resetComposerMetrics();
   assert.equal(cleared.at(-1), h.node);
 });
+
+function taskPlanScrollHarness() {
+  class Node {
+    constructor(parent = null) {
+      this.parentElement = parent; this.isConnected = true; this.open = true;
+      this.clientHeight = 120; this.scrollHeight = 600; this.top = 0; this.listeners = new Map();
+      const classes = new Set();
+      this.classList = { add: value => classes.add(value), remove: value => classes.delete(value), contains: value => classes.has(value) };
+    }
+    get scrollTop() { return this.top; }
+    set scrollTop(value) { this.top = Math.round(Math.max(0, Math.min(this.scrollHeight - this.clientHeight, value))); }
+    addEventListener(name, callback) { this.listeners.set(name, callback); }
+    removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name); }
+    contains(node) { for (; node; node = node.parentElement) if (node === this) return true; return false; }
+    closest() { for (let node = this; node; node = node.parentElement) if (node.plan) return node; return null; }
+    getBoundingClientRect() { return this.plan ? { top: 150, bottom: 270 } : { top: 0, bottom: 300 }; }
+  }
+  let now = 0, scope = 1, frameId = 0;
+  const root = new Node(), list = new Node(new Node(root)), frames = new Map(), deltas = [];
+  root.clientHeight = 300; root.scrollHeight = 1800; root.scrollTop = 500;
+  list.plan = true; list.scrollTop = 160;
+  const window = new Node(), document = new Node(); document.hidden = false;
+  window.getSelection = () => ({ isCollapsed: true });
+  const context = rawVm.createContext({
+    Element: Node, window, document, performance: { now: () => now },
+    getComputedStyle: node => ({ overflowY: node.overflow || "visible", lineHeight: "20px", fontSize: "14px" }),
+    requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId; },
+    cancelAnimationFrame: id => frames.delete(id)
+  });
+  rawVm.runInContext(remoteSource.moduleText("features/conversation/task-plan-scroll.js"), context);
+  const controller = context.mountTaskPlanScroll(root, { getScope: () => scope, onConversationScroll: delta => deltas.push(delta) });
+  const wheel = (deltaY, options = {}) => {
+    const event = { target: list, deltaY, deltaX: 0, deltaMode: 0, cancelable: true, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; }, ...options };
+    root.listeners.get("wheel")?.(event); return event;
+  };
+  const touch = (type, y, options = {}) => {
+    const event = { target: list, touches: type === "touchend" ? [] : [{ identifier: 1, clientX: 80, clientY: y }],
+      defaultPrevented: false, ...options };
+    root.listeners.get(type)?.(event); return event;
+  };
+  return { root, list, window, document, frames, deltas, controller, wheel, touch,
+    advance: ms => { now += ms; }, nextScope: () => { ++scope; },
+    frame() { now += 16; const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(now)); },
+    handled: event => context.taskPlanScrollHandled(event), node: parent => new Node(parent) };
+}
+
+test("任务清单滚轮交接保持位移总量，交接后固定会话，停顿和换会话重新判断", () => {
+  const h = taskPlanScrollHarness();
+  h.list.scrollTop = 460;
+  assert.equal(h.wheel(80).defaultPrevented, true);
+  assert.equal(h.list.scrollTop, 480); assert.equal(h.root.scrollTop, 560);
+  assert.deepEqual(h.deltas, [60]);
+  h.wheel(-40);
+  assert.equal(h.list.scrollTop, 480); assert.equal(h.root.scrollTop, 520);
+  h.advance(251); h.wheel(-40);
+  assert.equal(h.list.scrollTop, 440); assert.equal(h.root.scrollTop, 520);
+  h.list.scrollTop = 460; h.wheel(80);
+  h.nextScope(); h.wheel(-40);
+  assert.equal(h.list.scrollTop, 440, "新会话不能继承前次交给外层的状态");
+  h.controller.dispose();
+});
+
+test("任务清单累计触控板小数像素，按行和页换算，保留缩放与其他滚动控件", () => {
+  const h = taskPlanScrollHarness();
+  for (let index = 0; index < 4; index++) h.wheel(0.25);
+  assert.equal(h.list.scrollTop, 161, "不能把四次小数位移都舍入丢弃");
+  h.wheel(2, { deltaMode: 1 }); assert.equal(h.list.scrollTop, 201);
+  h.wheel(1, { deltaMode: 2 }); assert.equal(h.list.scrollTop, 321);
+  for (const options of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true },
+    { deltaX: 100 }, { cancelable: false }, { defaultPrevented: true }]) {
+    const before = h.list.scrollTop;
+    const event = h.wheel(40, options);
+    assert.equal(h.list.scrollTop, before); assert.equal(h.handled(event), false);
+  }
+  const code = h.node(h.root); code.overflow = "auto";
+  assert.equal(h.wheel(50, { target: code }).defaultPrevented, false);
+  assert.equal(h.root.scrollTop, 500);
+  h.controller.dispose();
+});
+
+test("任务清单触摸越过起始边界只交接后段位移，惯性不能跨会话继续", () => {
+  const h = taskPlanScrollHarness();
+  h.touch("touchstart", 240); h.advance(16);
+  const first = h.touch("touchmove", 200);
+  assert.equal(h.list.scrollTop, 200); assert.equal(h.root.scrollTop, 500);
+  assert.equal(h.handled(first), true);
+  h.advance(16); h.touch("touchmove", 100);
+  assert.equal(h.list.scrollTop, 250); assert.equal(h.root.scrollTop, 550);
+  assert.deepEqual(h.deltas, [50]);
+  h.advance(16); h.touch("touchmove", 120);
+  assert.equal(h.list.scrollTop, 250); assert.equal(h.root.scrollTop, 530);
+  h.touch("touchend"); assert.equal(h.frames.size, 1);
+  h.nextScope(); h.frame();
+  assert.equal(h.frames.size, 0); assert.equal(h.root.scrollTop, 530);
+  h.controller.dispose();
+});
+
+test("任务清单正文起始滚动不被清单接管，释放后撤销所有手势监听", () => {
+  const h = taskPlanScrollHarness();
+  const event = h.wheel(40, { target: h.root });
+  assert.equal(event.defaultPrevented, false);
+  h.root.scrollTop += 40; h.wheel(80);
+  assert.equal(h.list.scrollTop, 160); assert.equal(h.root.scrollTop, 620);
+  h.controller.dispose();
+  assert.equal(h.root.classList.contains("task-plan-scroll-enabled"), false);
+  assert.equal(h.root.listeners.size, 0);
+  assert.equal(h.window.listeners.size, 0);
+  assert.equal(h.document.listeners.size, 0);
+});

@@ -47,7 +47,8 @@ import { openPendingNativeProject } from "./native-projects.js";
 import { resetRelatedSessions } from "./related.js";
 import {
   announceAppReady, composerScroll, sessionTools, setCloseMobileSidebar, setComposerScroll,
-  setSessionTools, setSidebarLayoutCleanup, setWorkspaceOpenIn, sidebarLayoutCleanup, workspaceOpenIn
+  setSessionTools, setSidebarLayoutCleanup, setTaskPlanScroll, setWorkspaceOpenIn, sidebarLayoutCleanup,
+  taskPlanScroll, workspaceOpenIn
 } from "../shell-state.js";
 import { setSidebarBusy, setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
@@ -78,6 +79,7 @@ export function showLogin() {
   stopGoalLiveTimer();
   closePopup(); closeContextUsageTip();
   composerScroll?.dispose(); setComposerScroll(null);
+  taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); setCloseMobileSidebar(() => {});
   setEditingMessage(null); setEditingQueuedMessage(null);
   setSession(null);

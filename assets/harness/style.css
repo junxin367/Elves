@@ -1091,7 +1091,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-plan-chevron{width:14px;height:14px;transition:transform var(--duration-control)}
 .turn-plan-block[open] .turn-plan-chevron{transform:rotate(180deg)}
 /* 用户要求任务列表明细固定最多 120px；隐藏滚动条但保留滚轮、触控板和触摸滚动，标题行始终可见。 */
-.turn-plan-block>.turn-plan{max-height:120px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;-ms-overflow-style:none}
+.turn-plan-block>.turn-plan{max-height:120px;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:none;-ms-overflow-style:none}
+/* 保留 120px 内部滚动；控制器预先接管清单纵向滑动，手指越界后可交给会话，横滑和双指缩放仍由浏览器处理。
+   只在控制器已挂载时限制原生纵向手势，未挂载或已释放时沿用原生滚动。 */
+.task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
 .turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}
 .send-button[data-action=stop] .ui-icon{width:18px;height:18px}
 /* 240% 背景从 150% 移至 -50%，亮带仍从左向右扫过，重置时两端都是 muted 底色。 */
