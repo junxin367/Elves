@@ -119,6 +119,16 @@ fn main() {
             );
         }
     }
+    // 用户要求（2026-11-29）：代理进程中途退出后自动拉起，只在客户端进程存活期间守护。
+    #[cfg(windows)]
+    if let Ok(executable) = std::env::current_exe()
+        && let Err(error) = elves_core::local_proxy_service::spawn_supervisor(executable)
+    {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "elves.local_proxy_supervisor_failed",
+            serde_json::json!({"message":format!("{error}")}),
+        );
+    }
     #[cfg(windows)]
     if let Err(error) = elves::desktop::run() {
         elves::desktop::show_startup_error(&error.to_string());

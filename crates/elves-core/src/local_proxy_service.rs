@@ -21,6 +21,10 @@ const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const MONITOR_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const SYNC_WAIT_TIMEOUT: Duration = Duration::from_millis(2500);
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 用户要求（2026-11-29）：代理进程中途退出后由 Elves 客户端重新拉起。连续两次检查都不在才动手，
+/// 避免安装器 `taskkill /IM elves.exe` 逐个结束进程的瞬间又拉起一个占用程序文件的代理。
+const SUPERVISE_INTERVAL: Duration = Duration::from_secs(5);
+const SUPERVISE_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 static LAN_LISTENING: AtomicBool = AtomicBool::new(false);
 static ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -198,6 +202,95 @@ pub async fn ensure_service_process_for_settings(
     })
 }
 
+/// 守护节奏：第一次发现代理不在只做记号，下一次仍不在才拉起；反复拉起时间隔加倍，避免崩溃循环。
+#[derive(Debug)]
+struct Supervision {
+    missing: bool,
+    delay: Duration,
+}
+
+impl Default for Supervision {
+    fn default() -> Self {
+        Self {
+            missing: false,
+            delay: SUPERVISE_INTERVAL,
+        }
+    }
+}
+
+impl Supervision {
+    /// 传入本次检查结果（应运行但没在运行为 `true`），返回是否现在拉起。
+    fn should_start(&mut self, missing: bool) -> bool {
+        if !missing {
+            // 稳定运行后恢复默认节奏。
+            if !self.missing {
+                self.delay = SUPERVISE_INTERVAL;
+            }
+            self.missing = false;
+            return false;
+        }
+        if !self.missing {
+            self.missing = true;
+            return false;
+        }
+        self.missing = false;
+        self.delay = (self.delay * 2).min(SUPERVISE_MAX_BACKOFF);
+        true
+    }
+}
+
+async fn service_is_missing(state_dir: &Path, settings: &BackendSettings) -> bool {
+    desired_state(settings).0
+        && !service_lock_is_held(state_dir)
+        && !crate::ports::loopback_listener_is_running(
+            crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
+        )
+        .await
+}
+
+/// 由 Elves 客户端启动一次：客户端存活期间守护代理进程，随客户端进程结束而结束。
+/// 只在“随 Elves 启动”策略要求运行时拉起，不改变任何设置。
+pub fn spawn_supervisor(executable: std::path::PathBuf) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("elves-local-proxy-supervisor".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let state_dir = crate::paths::default_app_state_dir();
+                let mut supervision = Supervision::default();
+                loop {
+                    tokio::time::sleep(supervision.delay).await;
+                    let Ok(settings) = SettingsStore::default().load() else {
+                        continue;
+                    };
+                    let missing = service_is_missing(&state_dir, &settings).await;
+                    if !supervision.should_start(missing) {
+                        continue;
+                    }
+                    let (event, detail) =
+                        match ensure_service_process_for_settings(&executable, &settings).await {
+                            Ok(EnsureServiceResult::Started { process_id }) => (
+                                "local_proxy.restarted",
+                                serde_json::json!({ "processId": process_id }),
+                            ),
+                            Ok(_) => continue,
+                            Err(error) => (
+                                "local_proxy.restart_failed",
+                                serde_json::json!({ "message": format!("{error:#}") }),
+                            ),
+                        };
+                    let _ = crate::diagnostic_log::append_diagnostic_log(event, detail);
+                }
+            });
+        })?;
+    Ok(())
+}
+
 /// 在管理器保存代理/供应商设置后同步独立代理服务状态：
 /// - 期望运行时确保 `--proxy-service` 已启动；
 /// - 短暂等待独立代理完成重绑（例如 127.0.0.1 ↔ 0.0.0.0 切换或启停），使管理器界面立即看到真实结果。
@@ -278,9 +371,11 @@ pub fn run_service_process() -> anyhow::Result<()> {
             monitor.shutdown().await;
             return Ok::<(), anyhow::Error>(());
         }
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
+        // 监视任务正常情况下不会结束；一旦异常结束就退出进程释放锁，交给客户端守护重新拉起。
+        let ProxyMonitor { shutdown, task } = monitor;
+        let result = task.await;
+        drop(shutdown);
+        Err(anyhow::anyhow!("本地代理监视任务意外结束：{result:?}"))
     })
 }
 
@@ -416,6 +511,25 @@ mod tests {
         settings.local_proxy_startup_enabled = false;
         assert_eq!(desired_state(&settings), (false, false));
         assert!(settings.active_relay_uses_protocol_proxy());
+    }
+
+    #[test]
+    fn supervisor_restarts_only_after_two_misses_and_backs_off() {
+        let mut supervision = Supervision::default();
+        // 只缺一次（例如安装器正在逐个结束进程、代理刚在重绑端口）不拉起。
+        assert!(!supervision.should_start(true));
+        assert!(!supervision.should_start(false));
+        assert!(!supervision.should_start(true));
+        assert!(supervision.should_start(true));
+        assert_eq!(supervision.delay, SUPERVISE_INTERVAL * 2);
+        for _ in 0..6 {
+            supervision.should_start(true);
+            supervision.should_start(true);
+        }
+        assert_eq!(supervision.delay, SUPERVISE_MAX_BACKOFF);
+        // 拉起后第一次看到运行中即恢复默认节奏。
+        assert!(!supervision.should_start(false));
+        assert_eq!(supervision.delay, SUPERVISE_INTERVAL);
     }
 
     #[test]
