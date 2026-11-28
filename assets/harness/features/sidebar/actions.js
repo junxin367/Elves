@@ -234,6 +234,34 @@ export function renameSidebarThread(item) {
   const save = element("button", "primary", "保存"); save.type = "submit";
   actions.append(cancel, save); form.append(heading, field, error, actions); dialog.append(form);
   let saving = false;
+  const automaticButtons = [];
+  if (session.capabilities?.conversationNamingMessages === true && sharedSettingsState.settings.conversationNaming?.enabled) {
+    // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
+    const automatic = element("div", "thread-rename-automatic");
+    const runNaming = async mode => {
+      if (saving || !currentAuthorization() || !connected || session.readOnly
+          || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
+      saving = true; error.hidden = true; form.setAttribute("aria-busy", "true");
+      for (const control of [input, save, cancel, ...automaticButtons]) control.disabled = true;
+      try {
+        const result = await mutate("nameConversation", { threadId: item.id, mode });
+        if (!currentAuthorization()) { dialog.close("cancel"); return; }
+        if (result?.ok !== true) throw new Error("命名请求尚未确认，请稍后核对。");
+        dialog.close("automatic");
+        notice(mode === "resume" ? "已恢复自动命名，正在生成标题。" : "正在重新生成标题。");
+      } catch (failure) {
+        if (currentAuthorization() && dialog.open) { error.textContent = failure.message; error.hidden = false; }
+      } finally {
+        saving = false; form.removeAttribute("aria-busy");
+        for (const control of [input, save, cancel, ...automaticButtons]) control.disabled = false;
+      }
+    };
+    automaticButtons.push(
+      button("重新生成标题", "重新生成标题", () => void runNaming("regenerate"), "text-button"),
+      button("恢复自动命名", "恢复自动命名", () => void runNaming("resume"), "text-button")
+    );
+    automatic.append(...automaticButtons); field.after(automatic);
+  }
   input.oninput = () => { error.hidden = true; input.removeAttribute("aria-invalid"); };
   // 用户要求从左侧菜单弹窗改名；沿用后端 1–200 字符限制，只有成功回执才能更新各列表和当前标题。
   form.onsubmit = async event => {
@@ -249,6 +277,7 @@ export function renameSidebarThread(item) {
     }
     if (title === item.title) { dialog.close("unchanged"); return; }
     saving = true; error.hidden = true; input.disabled = true; save.disabled = true; cancel.disabled = true;
+    for (const control of automaticButtons) control.disabled = true;
     save.textContent = "保存中…"; form.setAttribute("aria-busy", "true");
     try {
       const result = await mutate("rename", { threadId: item.id, title });
@@ -268,6 +297,7 @@ export function renameSidebarThread(item) {
       if (currentAuthorization() && dialog.open) showError(failure.message || "重命名失败，请重试。");
     } finally {
       saving = false; input.disabled = false; save.disabled = false; cancel.disabled = false;
+      for (const control of automaticButtons) control.disabled = false;
       save.textContent = "保存"; form.removeAttribute("aria-busy");
       if (dialog.open) input.focus();
     }

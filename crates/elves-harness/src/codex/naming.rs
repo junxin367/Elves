@@ -23,13 +23,23 @@ impl CodexHarness {
                     } else {
                         crate::codex_service::normalize_thread_response(&raw)?
                     };
-                    let page = self.runtime.read("thread/turns/list", json!({
+                    let mut params = json!({
                         "threadId":id,
-                        "limit":if initial { if side {8} else {1} } else {8},
+                        "limit":if initial {16} else {8},
                         "itemsView":"full",
                         "sortDirection":if initial {"asc"} else {"desc"}
-                    })).await?;
-                    let mut turns = page["data"].as_array().cloned().unwrap_or_default();
+                    });
+                    let mut turns = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        let page = self.runtime.read("thread/turns/list", params.clone()).await?;
+                        turns.extend(page["data"].as_array().into_iter().flatten().cloned());
+                        // 用户要求首条只有图片时等待后续首条文字，不能被第一页或内部侧边边界永久挡住。
+                        if !initial || super::super::conversation_naming::first_user_message(&turns).is_some() { break }
+                        let Some(cursor) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else { break };
+                        anyhow::ensure!(seen.insert(cursor.to_owned()), "命名历史分页游标重复");
+                        params["cursor"] = json!(cursor);
+                    }
                     if !initial { turns.reverse(); }
                     let name = raw["thread"]["name"].as_str().unwrap_or("").to_owned();
                     (thread, name, turns, side)

@@ -1440,6 +1440,10 @@ impl CodexHarness {
         } else {
             self.start_turn(id, &message.payload, authorization).await
         };
+        // 普通队列实际送达后与直接发送共用命名计数；压缩、取回编辑和未确认的回执不计。
+        if !message.compact && let Ok(response) = &result {
+            self.accept_queued_conversation_naming(&message.payload, response, authorization);
+        }
         self.store.lock().await.commit(|data| {
             match &result {
                 Ok(response) => {

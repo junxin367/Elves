@@ -53,10 +53,14 @@ async fn rpc(
             continue;
         }
         if frame.get("error").is_some() {
-            bail!(
-                "命名引擎拒绝请求：{}",
-                frame["error"]["message"].as_str().unwrap_or("原生请求失败")
-            );
+            return Err(crate::ApiError::new(
+                502,
+                format!(
+                    "命名引擎拒绝请求：{}",
+                    frame["error"]["message"].as_str().unwrap_or("原生请求失败")
+                ),
+            )
+            .into());
         }
         return Ok(frame["result"].clone());
     }
@@ -93,6 +97,8 @@ async fn codex_with_service(
     effort: Option<&str>,
     authorization: &HarnessAuthorization,
 ) -> anyhow::Result<String> {
+    let mut submitted = false;
+    let mut terminal = false;
     let outcome = tokio::time::timeout(TIMEOUT, async {
         rpc(&mut service, 1, "initialize", json!({"clientInfo":{"name":crate::protocol_proxy::CONVERSATION_NAMING_CLIENT,
             "version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), authorization, None).await?;
@@ -122,6 +128,7 @@ async fn codex_with_service(
         }), authorization, None).await?;
         let id = thread["thread"]["id"].as_str().context("命名引擎未返回临时会话 ID")?.to_owned();
         let mut early = std::collections::VecDeque::new();
+        submitted = true;
         let started = rpc(&mut service, 4, "turn/start", json!({
             "threadId":id,"model":settings.model,"effort":effort,"outputSchema":schema(),
             "input":[{"type":"text","text":format!("{}{}",crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX,input),
@@ -138,6 +145,7 @@ async fn codex_with_service(
             // 原生完成事件可先于 turn/start 回执；必须按接收顺序处理，不能漏掉已完成的标题结果。
             let frame = if let Some(frame) = early.pop_front() { frame } else { frame(&mut service).await? };
             if frame.get("id").is_some() && frame.get("method").is_some() {
+                terminal = true;
                 bail!("命名模型请求了交互或工具，已停止本次命名");
             }
             if frame["params"]["threadId"] != id { continue; }
@@ -149,9 +157,11 @@ async fn codex_with_service(
                 }
             }
             if frame["method"] == "turn/plan/updated" {
+                terminal = true;
                 bail!("命名模型试图执行原任务，已停止本次命名");
             }
             if frame["method"] == "turn/completed" {
+                terminal = true;
                 anyhow::ensure!(frame["params"]["turn"]["status"] == "completed", "命名模型未成功完成");
                 anyhow::ensure!(!text.is_empty(), "命名模型未返回标题");
                 return Ok(text);
@@ -160,7 +170,19 @@ async fn codex_with_service(
     }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Codex 会话命名超时")));
     let _ = service.child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), service.child.wait()).await;
-    outcome
+    // 用户要求明确失败才自动补试；模型已派发后超时、断流等未知结果不能当作失败重新调用。
+    outcome.map_err(|error| {
+        if submitted
+            && !terminal
+            && error
+                .downcast_ref::<crate::ApiError>()
+                .is_none_or(|e| e.outcome_unknown)
+        {
+            super::workflow::unknown(error)
+        } else {
+            error
+        }
+    })
 }
 
 fn ensure_naming_item(item: &Value) -> anyhow::Result<()> {
@@ -212,8 +234,11 @@ pub(super) async fn claude(
             .kill_on_drop(true)
             .spawn()?)
     })?;
+    let mut submitted = false;
+    let mut terminal = false;
     let outcome = tokio::time::timeout(TIMEOUT, async {
         let mut writer = child.stdin.take().context("Claude 命名输入不可用")?;
+        submitted = true;
         writer.write_all(input.to_string().as_bytes()).await?;
         writer.shutdown().await?;
         drop(writer);
@@ -221,7 +246,9 @@ pub(super) async fn claude(
         let mut bytes = Vec::new();
         output.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
         anyhow::ensure!(bytes.len() as u64 <= MAX_OUTPUT, "Claude 命名输出超过限制");
-        anyhow::ensure!(child.wait().await?.success(), "Claude 命名进程未成功结束");
+        let status = child.wait().await?;
+        terminal = true;
+        anyhow::ensure!(status.success(), "Claude 命名进程未成功结束");
         let value: Value = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(value["is_error"] != true, "Claude 命名返回失败");
         if value["structured_output"].is_object() {
@@ -237,7 +264,13 @@ pub(super) async fn claude(
     .unwrap_or_else(|_| Err(anyhow::anyhow!("Claude 会话命名超时")));
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    outcome
+    outcome.map_err(|error| {
+        if submitted && !terminal {
+            super::workflow::unknown(error)
+        } else {
+            error
+        }
+    })
 }
 
 const ANTIGRAVITY_NAMING_BLOCKED: bool = true;
@@ -365,12 +398,16 @@ pub(super) async fn antigravity(
                 let cli_root = root.join("antigravity-cli");
                 for ext in ["db", "pb"] {
                     let p = cli_root.join("conversations").join(format!("{cid}.{ext}"));
-                    if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+                    if std::fs::symlink_metadata(&p)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    {
                         let _ = std::fs::remove_file(&p);
                     }
                 }
                 let brain = cli_root.join("brain").join(&cid);
-                if std::fs::symlink_metadata(&brain).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+                if std::fs::symlink_metadata(&brain)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
                     let _ = std::fs::remove_dir_all(&brain);
                 }
             })

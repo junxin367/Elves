@@ -1414,6 +1414,9 @@ impl HarnessController {
         mut payload: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        if action == "nameConversation" {
+            return self.conversation_naming.request(&payload, authorization).await;
+        }
         // 手动命名与自动标题写回共用锁；用户开始手动改名即停止该会话的后续自动更新。
         let _naming_serial = if action == "rename" {
             let id = payload["threadId"].as_str().unwrap_or("");
@@ -1695,7 +1698,17 @@ impl HarnessController {
             .then(|| payload["threadId"].as_str().map(str::to_owned))
             .flatten();
         let naming_input = matches!(action, "create" | "send")
-            .then(|| json!({"threadId":payload["threadId"],"prompt":payload["prompt"]}));
+            .then(|| json!({"threadId":payload["threadId"],"prompt":queue_input::prompt(&payload),
+                "clientUserMessageId":payload["clientUserMessageId"]}));
+        if naming_input.is_some() && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+            self.conversation_naming.remember_owner(id, &authorization.device.id);
+        }
+        if naming_input.is_some() && (payload["backend"] == "antigravity"
+            || payload["threadId"].as_str().is_some_and(antigravity::Antigravity::owns_id))
+        {
+            // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
+            payload["_namingInput"] = json!(true);
+        }
         let priority = &self.harness.recent_priority;
         let observed_priority = (action == "sidebar").then(|| priority.revision());
         // 临时侧边关闭即释放内容，和删除会话一样要清掉它的定时消息。
@@ -4587,6 +4600,7 @@ async fn session(
         "sessionMetrics":true,"workspaceOpenIn":cfg!(windows) && open_in::available(&state, &device),
         "claudeSessions":true,"claudeProjectTrust":true,"claudeSubscriptionUsage":true}});
     response["capabilities"]["queuedDraftEditing"] = json!(native_write_available);
+    response["capabilities"]["conversationNamingMessages"] = json!(true);
     response["antigravityAllowApprovals"] = json!(policy.allow_approvals);
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
@@ -5845,6 +5859,7 @@ async fn action(
             | "warmSession"
             | "sort"
             | "rename"
+            | "nameConversation"
             | "approve"
             | "answer"
             | "createScheduledTask"

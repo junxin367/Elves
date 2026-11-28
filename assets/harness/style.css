@@ -2295,6 +2295,19 @@ body{font-weight:var(--ui-font-weight,400)}
 .conversation-naming-target-selectors{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:8px;flex:0 1 480px;min-width:0;max-width:65%}
 .instance-settings-content .conversation-naming-target-selectors>.select-trigger{flex:1 1 0;max-width:none;min-width:0}
 .conversation-naming-target-selectors .select-label{flex:1;text-align:left}
+/* 用户确认命名页按首次命名/后续更新分组；两个条件是“或”，只保留短说明，不加主题保持解释块。
+   数值控件沿用统一 100px 宽、36px 高，单位占 28px 保持两行右侧对齐；与命名页 unitControl 联动。 */
+.conversation-naming-check-heading{display:flex;align-items:center;gap:12px;margin:0;padding:16px 16px 4px;font-size:.92857rem}
+.conversation-naming-check-heading>small{color:var(--text-secondary);font-size:.85714rem}
+.conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0}
+.conversation-naming-thresholds[aria-disabled=true]{opacity:.45}
+.conversation-naming-thresholds[aria-disabled=true] input:disabled{opacity:1}
+.conversation-naming-number>input{text-align:right;font-variant-numeric:tabular-nums}
+.conversation-naming-number>span{min-width:28px;color:var(--text-secondary);font-size:.92857rem}
+.conversation-naming-failure{display:flex;align-items:center;gap:12px}
+.conversation-naming-failure>.appearance-hint{margin:0;flex:1}
+.conversation-naming-failure[hidden]{display:none}
+.thread-rename-automatic{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0 12px}
 .shortcut-setting-row>kbd{border:1px solid var(--line);border-radius:6px;padding:3px 8px;background:var(--side);font:inherit;font-size:.85714rem;white-space:normal;text-align:right}
 @media(max-width:760px){
  /* 手机沿用 104px 导航，说明文字收缩换行，保留 32px 开关和选择器；不能被后面的通用卡片换行规则覆盖。 */

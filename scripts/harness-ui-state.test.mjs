@@ -15,6 +15,67 @@ import { defaultSharedSettings } from "../assets/harness/features/settings/share
 import { messageActionState, renderMessageActions } from "../assets/harness/message-actions.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, taskNoticeText, updateSessionMenuAria, visibleTaskTurn } from "../assets/harness/background-tasks.js";
 
+test("会话命名设置保存消息或文字门槛，关闭后保留数值且不显示主题解释块", async () => {
+  const source = await loadHarnessAppSource(), nodes = [], saves = [];
+  const element = (tag, className = "", textContent = "") => {
+    const node = { tag, className, textContent, children: [], attrs: {}, isConnected: true,
+      classList: { add() {} }, append(...children) { this.children.push(...children); },
+      setAttribute(key, value) { this.attrs[key] = value; }, closest() { return null; } };
+    nodes.push(node); return node;
+  };
+  const button = (text, label, onclick, className = "") => {
+    const node = element("button", className, text); node.onclick = onclick; node.attrs["aria-label"] = label; return node;
+  };
+  const state = { ready: true, revision: 1, epoch: "naming-settings", settings: defaultSharedSettings() };
+  Object.assign(state.settings.conversationNaming, { enabled: true, model: "fixture", systemPrompt: "fixture" });
+  const context = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Promise, Error, structuredClone,
+    element, button, icon: () => element("span"), connected: true,
+    session: { readOnly: false, capabilities: { conversationNamingMessages: true } },
+    privateInputScope: () => "local", sharedSettingsState: state, sharedSettingsWritable: () => true,
+    subscribeSharedSettings: () => () => {}, notice() {}, confirmAction: async () => true,
+    openSettingsPrompt() {}, configureModelMenuWidth() {}, settingsEnvironments: async () => {},
+    availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    selectControl: (id, label) => {
+      const node = element("button"); node.id = id; node.selectOptions = []; node.attrs["aria-label"] = label; return node;
+    },
+    setSelectOptions: (node, options, value) => { node.selectOptions = options; node.value = value; },
+    settingsPageCache: name => ({
+      identity: id => `${name}:${id}`, peek: () => null,
+      read: async () => name === "naming-models" ? { data: [{ model: "fixture" }] }
+        : { defaults: state.settings.conversationNaming, status: {} },
+    }),
+    saveSharedSettings: async (patch, base) => {
+      saves.push(structuredClone({ patch, base }));
+      Object.assign(state.settings.conversationNaming, patch.conversationNaming); state.revision++;
+      return { settings: state.settings };
+    },
+    mutate: async () => ({ ok: true }),
+  });
+  rawVm.runInContext(source.moduleText("features/settings/conversation-naming.js"), context);
+  const page = element("div"), mounted = context.mountConversationNaming(page);
+  await mounted.show();
+  const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
+  const messages = byLabel("新增用户消息"), chars = byLabel("新增用户文字");
+  assert.equal(messages.value, "20"); assert.equal(chars.value, "6000");
+  assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
+  messages.value = "30"; messages.oninput(); chars.value = "8000"; chars.oninput();
+  const refresh = byLabel("自动更新标题"); refresh.checked = false; refresh.onchange();
+  assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
+  assert.equal(messages.value, "30"); assert.equal(chars.value, "8000");
+  refresh.checked = true; refresh.onchange();
+  assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
+  const enabled = byLabel("自动命名"); enabled.checked = false; enabled.onchange();
+  assert.equal(refresh.disabled, true); assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
+  enabled.checked = true; enabled.onchange();
+  await byLabel("保存会话命名设置").onclick();
+  assert.deepEqual(saves[0].patch, { conversationNaming: { refreshEveryMessages: 30, refreshAfterChars: 8000 } });
+  assert.equal(saves[0].base.expectedRevision, 1);
+  assert.match(nodes.map(node => node.textContent).join(" "), /满足任一条件时检查/);
+  assert.doesNotMatch(nodes.map(node => node.textContent).join(" "), /主题未变|压缩后|保留原标题/);
+  mounted.dispose();
+});
+
 async function navigationFixture(native = false, transport = native ? "desktop" : "remote",
   { mobile = false, android = false, desktopRemoteAccess = native && transport === "desktop" } = {}) {
   const source = await loadHarnessAppSource();

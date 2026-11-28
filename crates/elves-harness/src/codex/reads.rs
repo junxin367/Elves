@@ -735,6 +735,9 @@ impl CodexHarness {
                     })
             });
             if let Some(result) = evidence {
+                let naming_message = side.queue.queues.get(id).into_iter().flatten()
+                    .find(|message| !message.compact && message.payload["clientUserMessageId"] == client
+                        && matches!(message.state.as_str(), "sending" | "unknown")).cloned();
                 if let Some(sent) = side.sent.get_mut(client) {
                     sent.1 = result.clone();
                 }
@@ -746,6 +749,10 @@ impl CodexHarness {
                         side.queue_revision += 1;
                         projection.side_changed(id);
                     }
+                }
+                if let Some(message) = naming_message
+                    && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
+                    controller.conversation_naming.accepted("send", &message.payload, &result, &message.device_id);
                 }
                 return Ok(result);
             }
@@ -825,6 +832,11 @@ impl CodexHarness {
                             Ok(())
                         })?;
                         self.queue_changed(id).await;
+                        // 同一待核对消息补到原生接收证据后才计数；这里只核对，不重放原消息。
+                        if !message.compact
+                            && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
+                            controller.conversation_naming.accepted("send", &message.payload, &result, &message.device_id);
+                        }
                         return Ok(result);
                     }
                 }

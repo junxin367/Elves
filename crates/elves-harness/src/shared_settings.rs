@@ -216,9 +216,13 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
             put(&mut result, &path, value);
         }
     }
-    if result["conversationNaming"]["systemPrompt"]
-        == super::conversation_naming::PREVIOUS_DEFAULT_PROMPT
-    {
+    // 用户已将“压缩后轮次”改为消息数或文字量。旧间隔不再具有相同含义，采用新默认 20/6000；
+    // 只忽略旧字段，保留原开关、实例、模型、自定义提示词及已经保存的新门槛。
+    if let Some(naming) = result["conversationNaming"].as_object_mut() {
+        naming.remove("refreshEveryTurns");
+    }
+    if [super::conversation_naming::PREVIOUS_DEFAULT_PROMPT, super::conversation_naming::PREVIOUS_TASK_PROMPT]
+        .iter().any(|prompt| result["conversationNaming"]["systemPrompt"] == *prompt) {
         result["conversationNaming"]["systemPrompt"] =
             json!(super::conversation_naming::DEFAULT_PROMPT);
     }
@@ -321,6 +325,9 @@ impl SharedSettings {
         authorization: &HarnessAuthorization,
     ) -> Result<Value, ApiError> {
         let patch = &payload["patch"];
+        if patch["conversationNaming"].get("refreshEveryTurns").is_some() {
+            return Err(ApiError::new(409, "标题更新条件已升级，请刷新设置页后重新保存"));
+        }
         if !patch.as_object().is_some_and(|object| !object.is_empty())
             || serde_json::to_vec(patch).unwrap().len() > MAX_BYTES
         {
@@ -471,6 +478,23 @@ pub(super) async fn write(
 mod shared_settings_development {
     use super::*;
 
+    #[test]
+    fn conversation_naming_legacy_interval_uses_new_defaults_and_keeps_explicit_values() {
+        let old = effective(&json!({"conversationNaming":{
+            "enabled":true,"instanceId":"codex:local","model":"fixture","refreshEveryTurns":50,
+            "systemPrompt":"自定义提示词"
+        }})).unwrap();
+        assert_eq!(old["conversationNaming"]["refreshEveryMessages"], 20);
+        assert_eq!(old["conversationNaming"]["refreshAfterChars"], 6000);
+        assert_eq!(old["conversationNaming"]["systemPrompt"], "自定义提示词");
+        assert!(old["conversationNaming"].get("refreshEveryTurns").is_none());
+        let current = effective(&json!({"conversationNaming":{
+            "refreshEveryTurns":5,"refreshEveryMessages":30,"refreshAfterChars":8000
+        }})).unwrap();
+        assert_eq!(current["conversationNaming"]["refreshEveryMessages"], 30);
+        assert_eq!(current["conversationNaming"]["refreshAfterChars"], 8000);
+    }
+
     async fn fixture() -> (tempfile::TempDir, HarnessAuthorization) {
         let (directory, auth) = super::super::tests::service_dispatch_fixture().await;
         let authorization = auth
@@ -595,8 +619,8 @@ mod shared_settings_development {
             moved["settings"]["conversationNaming"]
         );
         assert_eq!(
-            first["settings"]["conversationNaming"]["refreshEveryTurns"],
-            5
+            first["settings"]["conversationNaming"]["refreshEveryMessages"],
+            20
         );
     }
 

@@ -420,6 +420,15 @@ impl RemoteQueue {
         }
     }
 
+    pub(super) fn naming_confirmations(&self, clients: &BTreeMap<String, String>, pending: &[Value]) -> Vec<(Value, String)> {
+        // 只补同一待核对消息的已接收证据，不把读取到的旧历史或编辑回放计为新输入。
+        self.messages.iter().filter(|m| !m.compact && m.native_edit.is_none()
+            && matches!(m.state.as_str(), "sending" | "unknown"))
+            .filter(|m| clients.values().any(|id| id == &m.id)
+                || pending.iter().any(|p| p["clientUserMessageId"] == m.id && p["deliveryConfirmed"] != false))
+            .map(|m| (m.payload.clone(), m.device_id.clone())).collect()
+    }
+
     pub(super) fn mark_steer(&mut self, id: &str) -> anyhow::Result<()> {
         let message = self
             .messages
@@ -1057,6 +1066,12 @@ impl Claude {
         response["deliveryState"] = json!(if deferred { "queued" } else { "accepted" });
         response["executionTransport"] = json!("claude-wsl-shared");
         response["nativeId"] = json!(c.native_id);
+        // 用户要求队列实际接收才累计命名输入；历史编辑和压缩均不成为新的普通消息。
+        if !message.compact && message.native_edit.is_none()
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
+        {
+            controller.conversation_naming.accepted("send", &message.payload, &response, &authorization.device.id);
+        }
         Ok(response)
     }
 

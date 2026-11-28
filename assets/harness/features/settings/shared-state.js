@@ -6,7 +6,7 @@ export function defaultSharedSettings() {
     sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false },
     newChat: {}, notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
     conversationNaming: { enabled: false, instanceId: "codex:local", model: "", systemPrompt: "",
-      maxTitleChars: 36, refreshEnabled: true, refreshEveryTurns: 5 }
+      maxTitleChars: 36, refreshEnabled: true, refreshEveryMessages: 20, refreshAfterChars: 6000 }
   };
 }
 export const sharedSettingsState = {

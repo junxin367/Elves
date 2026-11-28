@@ -1814,8 +1814,10 @@ impl Claude {
             .chars()
             .take(30)
             .collect::<String>();
+        let eligible = c.native_title.is_empty() && (c.title.is_empty() || c.title == fallback);
         Ok(json!({"title":c.title,"expectedName":c.title,
-        "eligible":c.native_title.is_empty() && (c.title.is_empty() || c.title == fallback),
+        "eligible":eligible,
+        "titleSource":if eligible {"preview"} else if c.native_title.is_empty() && first.is_none() {"unknown"} else {"external"},
         "firstUserMessage":if initial { first } else { None },
         "messages":if initial { Vec::new() } else {
             super::conversation_naming::messages(&c.turns[c.turns.len().saturating_sub(8)..])
@@ -3684,6 +3686,7 @@ impl Claude {
                 c.token_usage = usage.clone();
                 c.native_clients = native_clients;
                 let pending = frame["pending"].as_array().cloned().unwrap_or_default();
+                let naming_accepted = c.remote_queue.naming_confirmations(&c.native_clients, &pending);
                 c.remote_queue.reconcile(&c.native_clients, &pending);
                 let accepted: Vec<_> = pending
                     .into_iter()
@@ -3802,14 +3805,6 @@ impl Claude {
                 if !generation.starts_with("native-history-") {
                     c.discovered = false;
                 }
-                // 用户要求标题只按本次压缩后的新轮次更新；只接收实时原生快照的增量，不因读取旧历史开新一轮。
-                let naming_activity = if history_changed && !initial_import && !reverted
-                    && !generation.starts_with("native-history-")
-                {
-                    super::conversation_naming::claude_refresh_activity(&c.turns, &projected)
-                } else {
-                    Vec::new()
-                };
                 // 冷启动时所有轮次的内部进程代次都会改变。已结束正文完全相同时，不为它重传旧消息。
                 let changed_turns: Vec<_> = if history_changed {
                     projected.iter().rev().take(20).filter(|t| {
@@ -3868,7 +3863,7 @@ impl Claude {
                     update,
                     usage_changed,
                     reverted,
-                    naming_activity,
+                    naming_accepted,
                     ledger_changed,
                     needs_compaction_restore,
                 ))
@@ -3878,17 +3873,20 @@ impl Claude {
             update,
             usage_changed,
             reverted,
-            naming_activity,
+            naming_accepted,
             ledger_changed,
             needs_compaction_restore,
         ) = update;
         if reverted || ledger_changed {
             self.flush_or_retry_later().await;
         }
-        if !naming_activity.is_empty()
-            && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
-        {
-            controller.conversation_naming.observe_refresh(id, naming_activity);
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            for (payload, owner) in naming_accepted {
+                controller.conversation_naming.accepted("send", &payload, &json!({
+                    "ok":true,"threadId":id,"clientUserMessageId":payload["clientUserMessageId"],
+                    "deliveryState":"accepted","confirmed":true
+                }), &owner);
+            }
         }
         self.observed
             .lock()

@@ -5,7 +5,7 @@ import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { notice } from "../../ui/notice.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
-import { saveSharedSettings } from "../../core/actions.js";
+import { mutate, saveSharedSettings } from "../../core/actions.js";
 import { connected, session } from "../../core/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
@@ -18,12 +18,13 @@ let latestNamingStatus = null;
 // 用户要求可见名称与无障碍名称共用，提示词统一称为“会话命名提示词”；自动更新标题仍是自动命名的子设置。
 const namingLabels = {
   enabled: "自动命名", refresh: "自动更新标题", instance: "命名实例", model: "命名模型",
-  maxTitleChars: "标题长度上限", refreshEveryTurns: "标题更新间隔", systemPrompt: "会话命名提示词"
+  maxTitleChars: "标题长度上限", refreshEveryMessages: "新增用户消息", refreshAfterChars: "新增用户文字",
+  systemPrompt: "会话命名提示词"
 };
 export function receiveConversationNaming(value) {
   latestNamingStatus = { owner: namingInfoCache.identity(""), value };
   for (const listener of namingListeners) listener(value);
-  if (value?.state === "failed") notice(value.message || "自动命名未完成，请检查会话命名设置。", true);
+  if (["failed", "unknown"].includes(value?.state)) notice(value.message || "自动命名未完成，请检查会话命名设置。", true);
 }
 
 export function mountConversationNaming(page) {
@@ -33,12 +34,18 @@ export function mountConversationNaming(page) {
   let defaultsOwner = "", promptEditor = null;
   let revision = -1, epoch = "", generation = 0, loadedModels = [], catalogOwner = "", showing = null, modelReading = null;
   const alive = () => !disposed && page.isConnected && privateInputScope(session) === scope;
-  const supported = () => session?.capabilities?.conversationNaming === true && sharedSettingsState.ready;
+  const supported = () => session?.capabilities?.conversationNamingMessages === true && sharedSettingsState.ready;
   const dirty = () => draft && base && JSON.stringify(draft) !== JSON.stringify(base.conversationNaming);
   const writable = () => alive() && connected && supported() && sharedSettingsWritable(session) && !saving;
   const catalogReady = () => !!draft && catalogOwner === namingModelCache.identity(draft.instanceId)
     && !namingModelCache.peek(draft.instanceId)?.blocked && loadedModels.length > 0;
   const card = element("div", "appearance-card");
+  const refreshCard = element("div", "appearance-card");
+  const thresholds = element("div", "conversation-naming-thresholds");
+  const section = (label, content) => {
+    const node = element("section", "appearance-section");
+    node.append(element("h4", "", label), content); return node;
+  };
   const switchControl = label => {
     const input = element("input", "appearance-notification-switch");
     input.type = "checkbox"; input.setAttribute("role", "switch"); input.setAttribute("aria-label", label);
@@ -58,41 +65,63 @@ export function mountConversationNaming(page) {
     input.max = String(max); input.step = "1"; input.setAttribute("aria-label", label); return input;
   };
   const length = numberControl(namingLabels.maxTitleChars, 10, 120);
-  const interval = numberControl(namingLabels.refreshEveryTurns, 1, 50);
-  const row = (label, description, control, tag = "label") => {
+  // 用户确认两个可编辑门槛，20 条或 6000 个 Unicode 字符满足任一项检查；与服务端 Settings 同步。
+  const interval = numberControl(namingLabels.refreshEveryMessages, 1, 1000);
+  const characters = numberControl(namingLabels.refreshAfterChars, 1, 1000000);
+  const row = (label, description, control, tag = "label", parent = card) => {
     const field = element(tag, "appearance-field"), copy = element("span", "appearance-field-copy");
     copy.append(element("span", "", label));
     if (description) copy.append(element("small", "", description));
-    field.append(copy, control); card.append(field);
+    field.append(copy, control); parent.append(field);
     return field;
   };
-  row(namingLabels.enabled, "首条普通消息成功接收后自动生成标题，对同一 Harness 的所有实例（Codex、Claude、Antigravity）主会话及 Codex 侧边会话生效，无需单独开启。", enabled);
+  row(namingLabels.enabled, "首条文字消息成功接收后生成标题。", enabled);
   // 用户要求实例与模型是关联选择：同一行从左到右先实例、后模型；切换实例后清空旧模型并重新读取目录。
   const targetSelectors = element("div", "conversation-naming-target-selectors");
   targetSelectors.append(instances, models);
-  row("命名实例与模型", "先选择命名实例，再选择其命名模型；所有主会话共用此组合，不改变原会话的模型。",
+  row("命名实例与模型", "所有会话共用，不改变原会话的模型。",
     targetSelectors, "div").classList.add("conversation-naming-target-row");
-  const lengthBox = element("span", "appearance-number"); lengthBox.append(length);
-  const intervalBox = element("span", "appearance-number"); intervalBox.append(interval);
-  row(namingLabels.maxTitleChars, "默认 36 个字符，可设置为 10～120 个字符。", lengthBox);
-  row(namingLabels.refresh, "仅在自动命名开启后生效；每次成功压缩后最多检查一次，主题未变时保留原标题。手动重命名后停止更新。", refresh);
-  // 标题更新间隔只累计最新一次成功压缩之后的成功对话，压缩所在轮不计入默认的 5 轮。
-  row(namingLabels.refreshEveryTurns, "从最近一次成功压缩后开始计数，默认满 5 个成功轮次检查标题。压缩所在轮、失败、中断和重复轮次不计。", intervalBox);
+  const unitControl = (input, unit) => {
+    const box = element("span", "appearance-number conversation-naming-number");
+    box.append(input, element("span", "", unit)); return box;
+  };
+  row(namingLabels.maxTitleChars, "", unitControl(length, "字符"));
   const promptSettings = button("设置", `设置${namingLabels.systemPrompt}`, openNamingPrompt);
   promptSettings.setAttribute("aria-haspopup", "dialog");
   row(namingLabels.systemPrompt, "", promptSettings, "div");
+  row(namingLabels.refresh, "手动命名的会话不自动更新。", refresh, "label", refreshCard);
+  // 用户要求按确认稿分组，但不显示“主题未变保留原标题”及底部解释块；仅保留必要的条件和单位。
+  const condition = element("p", "conversation-naming-check-heading");
+  condition.append(element("span", "", "检查条件"), element("small", "", "满足任一条件时检查"));
+  thresholds.append(condition);
+  row(namingLabels.refreshEveryMessages, "仅统计已接收的用户文字消息。", unitControl(interval, "条"), "label", thresholds);
+  row(namingLabels.refreshAfterChars, "不包含助手回复和工具输出。", unitControl(characters, "字符"), "label", thresholds);
+  refreshCard.append(thresholds);
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   const recent = element("p", "appearance-hint");
+  const failure = element("div", "conversation-naming-failure"); failure.hidden = true;
+  let recentFailure = null, retrying = false;
+  const retry = button("重试", "重试会话命名", async () => {
+    if (!recentFailure?.threadId || retrying || !writable()) return;
+    retrying = true; sync();
+    try {
+      await mutate("nameConversation", { threadId: recentFailure.threadId,
+        mode: recentFailure.state === "unknown" ? "regenerate" : "retry" });
+      if (alive()) { status.textContent = "已开始重新生成标题。"; failure.hidden = true; }
+    } catch (error) { if (alive()) status.textContent = error.message; }
+    finally { retrying = false; if (alive()) sync(); }
+  }, "text-button");
+  failure.append(recent, retry);
   const actions = element("div", "appearance-action-buttons");
   const reload = button("重新读取", "重新读取会话命名设置", () => void show(true), "text-button");
   const save = button("保存", "保存会话命名设置", () => void persist(), "primary");
   actions.append(reload, save);
-  page.append(card, status, actions);
+  page.append(section("自动命名", card), section("后续标题更新", refreshCard), failure, status, actions);
 
   function sync() {
     const canWrite = writable();
-    for (const control of [enabled, instances, models, length, refresh, interval])
+    for (const control of [enabled, instances, models, length, refresh, interval, characters])
       control.disabled = !canWrite || !draft;
     models.disabled ||= !catalogReady();
     promptSettings.disabled = !alive() || !connected || !supported() || !defaults?.systemPrompt
@@ -100,6 +129,9 @@ export function mountConversationNaming(page) {
     // 主开关关闭时子设置不生效，禁用控件并保留原选择，避免呈现为两个互相独立的命名开关。
     refresh.disabled ||= !draft?.enabled;
     interval.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
+    characters.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
+    thresholds.setAttribute("aria-disabled", String(!draft?.enabled || !draft?.refreshEnabled));
+    retry.disabled = !canWrite || retrying || recentFailure?.canRetry === false;
     save.disabled = !canWrite || draft?.enabled && !catalogReady() || !dirty();
     reload.disabled = saving || loading || !alive();
     if (promptEditor) alive() ? promptEditor.sync() : promptEditor.close();
@@ -108,7 +140,8 @@ export function mountConversationNaming(page) {
     base = structuredClone(sharedSettingsState.settings); draft = structuredClone(base.conversationNaming);
     revision = sharedSettingsState.revision; epoch = sharedSettingsState.epoch;
     enabled.checked = draft.enabled; refresh.checked = draft.refreshEnabled;
-    length.value = String(draft.maxTitleChars); interval.value = String(draft.refreshEveryTurns);
+    length.value = String(draft.maxTitleChars); interval.value = String(draft.refreshEveryMessages);
+    characters.value = String(draft.refreshAfterChars);
     renderInstances(); renderModels(); sync();
   }
   function openNamingPrompt() {
@@ -213,8 +246,12 @@ export function mountConversationNaming(page) {
     return request.promise;
   }
   function renderRecent(value) {
-    recent.textContent = value?.state === "failed" ? value.message
-      : value?.state === "completed" ? `最近自动命名结果：${value.title}` : "";
+    recentFailure = ["failed", "unknown"].includes(value?.state) ? value : null;
+    recent.textContent = recentFailure?.message || "";
+    failure.hidden = !recentFailure;
+    retry.textContent = value?.state === "unknown" ? "重新生成" : "重试";
+    retry.setAttribute("aria-label", value?.state === "unknown" ? "重新生成会话标题" : "重试会话命名");
+    sync();
   }
   async function show(force = false) {
     if (!alive() || saving) return;
@@ -256,9 +293,10 @@ export function mountConversationNaming(page) {
       status.textContent = "请选择可用的命名实例和命名模型后开启自动命名。"; return;
     }
     if (!Number.isInteger(draft.maxTitleChars) || draft.maxTitleChars < 10 || draft.maxTitleChars > 120
-        || !Number.isInteger(draft.refreshEveryTurns) || draft.refreshEveryTurns < 1 || draft.refreshEveryTurns > 50
+        || !Number.isInteger(draft.refreshEveryMessages) || draft.refreshEveryMessages < 1 || draft.refreshEveryMessages > 1000
+        || !Number.isInteger(draft.refreshAfterChars) || draft.refreshAfterChars < 1 || draft.refreshAfterChars > 1000000
         || !draft.systemPrompt.trim() || Array.from(draft.systemPrompt).length > 10000) {
-      status.textContent = `请核对标题长度上限、标题更新间隔和${namingLabels.systemPrompt}。`; return;
+      status.textContent = `请核对标题长度上限、检查条件和${namingLabels.systemPrompt}。`; return;
     }
     const patch = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== base.conversationNaming[key]));
     saving = true; status.textContent = "正在同步到所有客户端…"; sync();
@@ -277,7 +315,8 @@ export function mountConversationNaming(page) {
   };
   models.onchange = () => { draft.model = models.value; sync(); };
   length.oninput = () => { draft.maxTitleChars = Number(length.value); sync(); };
-  interval.oninput = () => { draft.refreshEveryTurns = Number(interval.value); sync(); };
+  interval.oninput = () => { draft.refreshEveryMessages = Number(interval.value); sync(); };
+  characters.oninput = () => { draft.refreshAfterChars = Number(characters.value); sync(); };
   const unsubscribe = subscribeSharedSettings(change => {
     if (!alive() || !supported()) { sync(); return; }
     if (draft && !saving) {

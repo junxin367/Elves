@@ -1748,6 +1748,7 @@ impl Antigravity {
             "title": c.title,
             "expectedName": c.title,
             "eligible": eligible,
+            "titleSource": if eligible { "preview" } else if first.is_none() { "unknown" } else { "external" },
             "firstUserMessage": if initial { first } else { None },
             "messages": if initial {
                 Vec::new()
@@ -2753,6 +2754,9 @@ impl Antigravity {
             "params": { "threadId": id, "thread": thread_view },
         }));
 
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.remember_owner(&id, &authorization.device.id);
+        }
         let mut started = self.dispatch_turn(&id, &runtime, &dispatch_payload).await?;
         started["conversationId"] = json!(id);
         started["threadId"] = json!(id);
@@ -2792,7 +2796,7 @@ impl Antigravity {
                 user_content.push(json!({ "type": "image", "url": url }));
             }
         }
-        let user_item = json!({
+        let mut user_item = json!({
             "id": format!("{turn_id}-user"),
             "clientId": client_msg_id,
             "type": "userMessage",
@@ -2804,6 +2808,10 @@ impl Antigravity {
                 "editable": true,
             }
         });
+        if payload["_namingInput"] == true {
+            // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
+            user_item["_namingPrompt"] = crate::queue_input::prompt(payload).clone();
+        }
         let mut turn = json!({
             "id": turn_id,
             "status": "inProgress",
@@ -2956,6 +2964,13 @@ impl Antigravity {
         };
         self.publish(json!({"method":"item/updated",
             "params":{"threadId":thread_id,"turnId":turn_id,"item":item}}));
+        if let Some(prompt) = item["_namingPrompt"].as_str()
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.accepted_existing(thread_id,
+                &json!({"threadId":thread_id,"clientUserMessageId":item["clientId"],"prompt":prompt}),
+                &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
+                    "confirmed":true,"deliveryState":"accepted"}));
+        }
         if let Some(sender) = self.prompt_confirmations.lock().await.remove(turn_id) {
             let _ = sender.send(Ok(()));
         }
@@ -3237,6 +3252,9 @@ impl Antigravity {
             response["clientUserMessageId"] = json!(msg.id);
             response["confirmed"] = json!(true);
             response["deliveryState"] = json!("accepted");
+            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+                controller.conversation_naming.accepted_existing(id, &msg.payload, &response);
+            }
             Ok(response)
         }.await;
         if let Err(failure) = &result {
