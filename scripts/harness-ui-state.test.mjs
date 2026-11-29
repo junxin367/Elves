@@ -19272,6 +19272,89 @@ test("Token 减少动态效果时直接更新，等待新轮次数据也不会�
   assert.equal(h.text(), "48tk/s  本轮 21步 1.1m  总 5m");
 });
 
+function promptEndFocusHarness() {
+  const listeners = new Map(), restores = [], resized = [];
+  const events = {
+    addEventListener(name, action) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(action);
+    },
+    removeEventListener(name, action) { listeners.get(name)?.delete(action); }
+  };
+  const document = { ...events, activeElement: null, hidden: false, documentElement: { dataset: {} },
+    hasFocus: () => true, querySelector: () => context.dialog ? {} : null };
+  const prompt = { value: "保留的多行草稿\n接着编辑", isConnected: true, disabled: false, focusCalls: 0,
+    querySelector: () => context.tokenOnly ? {} : null,
+    closest: () => context.inert ? {} : null,
+    focus(options) { ++this.focusCalls; this.focusOptions = options; document.activeElement = this; } };
+  const context = nodeVm.createContext({ document, window: events, selectedId: "thread-b", selectionVersion: 2,
+    session: { device: { id: "device", createdAtMs: 1 } }, pageLeaving: false, dialog: false, inert: false, tokenOnly: false,
+    $: () => prompt, privateInputScope: value => JSON.stringify(value.device),
+    setPromptSelection: (...values) => restores.push(values),
+    resizeEditorInput: (...values) => resized.push(values) });
+  nodeVm.runInContext(sourceSection("function promptHasContent(", "function skillTokenIcon("), context);
+  return { context, prompt, document, restores, resized, listeners,
+    emit(name) { for (const action of [...listeners.get(name) || []]) action(); } };
+}
+
+test("切换到有草稿的会话后只定位末尾一次，普通刷新不覆盖用户新选区", () => {
+  const h = promptEndFocusHarness();
+  h.context.requestPromptEndFocus();
+  assert.equal(h.prompt.focusCalls, 1);
+  assert.equal(h.prompt.focusOptions.preventScroll, true);
+  assert.equal(h.restores[0][1], h.prompt.value.length);
+  assert.equal(h.resized[0][1].followEnd, true);
+  assert.equal(h.prompt.value, "保留的多行草稿\n接着编辑");
+  h.context.syncRequestedPromptEndFocus();
+  assert.equal(h.restores.length, 1);
+  assert.ok([...h.listeners.values()].every(items => items.size === 0), "成功定位后释放监听");
+  const empty = promptEndFocusHarness();
+  empty.prompt.value = "";
+  empty.context.requestPromptEndFocus();
+  assert.equal(empty.prompt.focusCalls, 0, "空编辑框保持原焦点行为");
+  empty.context.tokenOnly = true;
+  empty.context.requestPromptEndFocus();
+  assert.equal(empty.restores[0][1], 0, "仅标签也按正文末尾定位，由选区函数越过不可编辑标记");
+});
+
+test("会话输入框延迟启用后才定位，等待期间的新操作和归属变化取消旧请求", () => {
+  const delayed = promptEndFocusHarness();
+  delayed.prompt.disabled = true;
+  delayed.context.requestPromptEndFocus();
+  assert.equal(delayed.restores.length, 0);
+  delayed.prompt.disabled = false;
+  delayed.context.syncRequestedPromptEndFocus();
+  assert.equal(delayed.restores.length, 1);
+  for (const cancel of [
+    h => h.emit("pointerdown"), h => h.emit("keydown"), h => h.emit("beforeinput"),
+    h => h.emit("compositionstart"), h => h.emit("visibilitychange"), h => h.emit("blur"), h => h.emit("pagehide"),
+    h => { h.context.selectedId = "thread-c"; }, h => { h.context.selectionVersion++; },
+    h => { h.context.session.device.createdAtMs++; }, h => { h.context.pageLeaving = true; },
+    h => { h.context.dialog = true; }, h => { h.document.hidden = true; },
+    h => { h.document.documentElement.dataset.workspaceSidePanelVisible = "false"; },
+  ]) {
+    const h = promptEndFocusHarness();
+    h.prompt.disabled = true; h.context.requestPromptEndFocus();
+    cancel(h);
+    h.prompt.disabled = false; h.context.syncRequestedPromptEndFocus();
+    assert.equal(h.restores.length, 0);
+    assert.ok([...h.listeners.values()].every(items => items.size === 0), "取消后释放全部旧监听");
+  }
+});
+
+test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷新不新增请求", async () => {
+  const h = sideCreationNavigationHarness(), requests = [];
+  Object.assign(h.context, { threadEphemeralState: () => false, isMissingThreadError: () => false,
+    notifiedQueue: null, notifiedQueueEdits: null });
+  h.context.requestPromptEndFocus = () => requests.push(h.prompt.value);
+  h.context.syncRequestedPromptEndFocus = () => {};
+  h.context.restoreQueuedMessageEdit = () => { h.prompt.value = "排队编辑的最新内容"; };
+  await h.context.selectThread("other");
+  assert.deepEqual(requests, ["排队编辑的最新内容"], "必须在普通草稿被排队编辑接替后取最终内容");
+  await h.context.selectThread("other", { force: true });
+  assert.equal(requests.length, 1, "强制补读当前会话也不能重置光标");
+});
+
 test("独立客户端切回前台时恢复编辑框焦点和光标，其他控件不抢焦点", () => {
   const selection = { start: 4, end: 4, startTokens: new Set(), endTokens: new Set() }, restores = [];
   const prompt = { isConnected: true, disabled: false, focusCalls: 0,

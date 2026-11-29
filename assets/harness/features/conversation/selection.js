@@ -32,6 +32,7 @@ import { draftKey, rememberDraft } from "../composer/drafts.js";
 import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { resetComposerOptions } from "../composer/new-chat.js";
 import { fastModeVersion } from "../composer/options-state.js";
+import { requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
@@ -129,6 +130,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
 export async function selectThread(id, { closeSidebar = true, force = false, relatedView = undefined, replaceHistory = false,
   initialThread = null, preparedView = false, onViewReady = null, focusSideInput = false } = {}) {
   if (!validRelatedThreadId(id) || !session) return;
+  const switchedThread = selectedId !== id || creating;
   setSuppressAutomaticNewChat(false);
   const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
   const nextRelatedView = relatedView === undefined ? relatedViewForThread(id) : normalizeRelatedView(relatedView, id);
@@ -236,6 +238,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const readTranscript = !force && !initialSide && !preparedView && !cached;
   updateComposer();
   if (closeSidebar) closeMobileSidebar();
+  // 用户要求切换会话后有内容就从末尾续写；普通草稿与排队编辑都恢复完成后再定位，同会话刷新不重置选区。
+  if (switchedThread) requestPromptEndFocus();
   if ((readDisplay || readTranscript) && readScope && threadEphemeralState(id) !== true) {
     const owner = readScope;
     const [display, snapshot] = await optionalCachedRead(Promise.all([
@@ -277,6 +281,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   }
   syncThreadHash(id, { replace: replaceHistory });
   onViewReady?.();
+  syncRequestedPromptEndFocus();
   if (focusRelatedInput) syncRequestedSideInput();
   if (returningToParent && sessionMenu?.isSuspended() && !relatedSessionView && selectedId === id) {
     sessionMenu.resume();

@@ -122,6 +122,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/menu-parts.js")}\nreturn { ${menuParts.join(", ")} };\n})()`, context);
       for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    // 会话切换与侧边聚焦片段共用真实的一次性末尾定位；请求状态在同一 VM 内共享，不用空桩掩盖异步焦点问题。
+    const promptFocus = ["focusPromptEnd", "requestPromptEndFocus", "syncRequestedPromptEndFocus"];
+    if (promptFocus.some(missing) && !code.includes("function focusPromptEnd(")) {
+      const implementations = runInContext(`(() => {\n${section("function promptHasContent(", "function skillTokenIcon(")}
+        return { ${promptFocus.join(", ")} };\n})()`, context);
+      for (const name of promptFocus) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     const definitions = [];
     if (missing("applySidebarThreadOwnership")) {
       if (!Object.hasOwn(context, "sidebar")) context.sidebar = null;

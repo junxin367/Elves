@@ -10,6 +10,7 @@ import { privateInputScope, threadReadOnly } from "./capabilities.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
 import { sessionStatusPresentation } from "../../session-status.js";
+import { focusPromptEnd } from "../composer/prompt-editor.js";
 
 // 用户要求 PC 子会话参照侧边会话使用右侧标签内的独立页面；外层标签已提供名称，
 // 因此面板内隐藏整段顶部信息、主侧栏与返回入口，子智能体仍沿用原生只读限制。
@@ -74,9 +75,10 @@ function sideComposerEditor(id) {
     && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]") ? prompt : null;
 }
 function focusSideComposer(id) {
-  // 用户要求主动打开可写侧边后就能输入；不改变草稿内容、选区或正文滚动位置。
+  // 用户要求切换到有草稿的侧边也从末尾续写；空输入沿用原聚焦行为，正文阅读位置保持不变。
   if (workspaceSidePanel && document.documentElement.dataset.workspaceSidePanelVisible !== "true") return;
-  sideComposerEditor(id)?.focus({ preventScroll: true });
+  const prompt = sideComposerEditor(id);
+  if (prompt && !focusPromptEnd(prompt)) prompt.focus({ preventScroll: true });
 }
 let requestedSideInput = null;
 export function requestSideComposerFocus(id) {
@@ -97,7 +99,7 @@ export function syncRequestedSideInput() {
   const prompt = sideComposerEditor(request.id);
   if (!prompt) return;
   requestedSideInput = null;
-  prompt.focus({ preventScroll: true });
+  if (!focusPromptEnd(prompt)) prompt.focus({ preventScroll: true });
 }
 export function syncWorkspaceSidePanelState(force = false) {
   if (!workspaceSidePanel || window.parent === window || creating || !selectedId || thread?.id !== selectedId) return;

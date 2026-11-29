@@ -56,7 +56,7 @@ import {
   remoteFastState, remoteFastWriting, selectedDraftFast, selectedEffort, selectedModel
 } from "./options-state.js";
 import { loadInstancePermissionCatalog, updateComposerPermissions } from "./permissions.js";
-import { composerPrompt, effortLabels, resizeComposerInput } from "./prompt-editor.js";
+import { composerPrompt, effortLabels, resizeComposerInput, syncRequestedPromptEndFocus } from "./prompt-editor.js";
 import { updatePromptOptimization } from "./prompt-optimization.js";
 import {
   claudeGiveUpDelayMs, clearPendingFeedbackTimer, composerDiagnosticState, pendingFeedbackReady,
@@ -416,6 +416,7 @@ export function updateComposer({ followEnd = false } = {}) {
   $("#prompt").disabled = !sessionTypeEnabled || threadReadOnly() || deleting || !!editingMessage || editing && (busy || !!pending)
     || editingQueuedMessage?.state === "starting" || (!creating && !selectedId);
   syncRequestedSideInput();
+  syncRequestedPromptEndFocus();
   syncWorkspaceSidePanelState();
   // 外部占用只限制当前会话，仍允许新建其他聊天及使用侧栏菜单。
   $("#new-chat").disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere()

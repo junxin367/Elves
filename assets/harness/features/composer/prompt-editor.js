@@ -2,9 +2,11 @@
 
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { pageLeaving, selectedId, selectionVersion, session } from "../../core/state.js";
 import { goalComposerIcon, selectedSkills, setSelectedSkills } from "./skill-catalog.js";
 import { selectedGoal, setSelectedGoal } from "../goal/state.js";
 import { scheduledTimeLabel, selectedScheduledAt, setSelectedScheduledAt } from "./scheduled-state.js";
+import { privateInputScope } from "../session/capabilities.js";
 
 // 用户要求统一称“思考深度”；设置、输入区、提示词优化与模型切换提示共用此选项名称映射。
 export const effortLabels = { none: "无", minimal: "最低", low: "轻度", medium: "中", high: "高", xhigh: "极高", max: "Max", ultra: "Ultra" };
@@ -169,6 +171,57 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
   const last = promptPoint(prompt, end, afterSkills?.endTokens ?? afterSkills);
   range.setStart(first.node, first.offset); range.setEnd(last.node, last.offset);
   selection.removeAllRanges(); selection.addRange(range);
+}
+function promptHasContent(prompt) {
+  return !!prompt && (!!prompt.value || !!prompt.querySelector?.(".inline-skill,.inline-goal,.inline-scheduled"));
+}
+export function focusPromptEnd(prompt = $("#prompt")) {
+  if (!prompt?.isConnected || prompt.disabled || !promptHasContent(prompt)
+      || prompt.closest("[hidden],[inert]") || document.querySelector("dialog[open]")) return false;
+  // 用户要求切换到有内容的会话后从末尾续写；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿。
+  prompt.focus({ preventScroll: true });
+  if (document.activeElement !== prompt) return false;
+  setPromptSelection(prompt, prompt.value.length);
+  resizeEditorInput(prompt, { followEnd: true });
+  return true;
+}
+let requestedPromptEndFocus = null;
+export function requestPromptEndFocus() {
+  requestedPromptEndFocus?.cancel();
+  const prompt = $("#prompt");
+  if (!prompt?.isConnected || !promptHasContent(prompt)) return;
+  const scope = privateInputScope(session);
+  if (!scope || !selectedId) return;
+  const request = { prompt, scope, threadId: selectedId, version: selectionVersion, cancel: null };
+  const cancel = () => {
+    if (requestedPromptEndFocus === request) requestedPromptEndFocus = null;
+    for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"])
+      document.removeEventListener(name, cancel, true);
+    window.removeEventListener("blur", cancel);
+    window.removeEventListener("pagehide", cancel);
+  };
+  request.cancel = cancel;
+  requestedPromptEndFocus = request;
+  // 会话或实例补读可能晚于草稿恢复；等待可编辑时的新点击、键盘操作或离开页面优先，不能迟到抢回光标。
+  for (const name of ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"])
+    document.addEventListener(name, cancel, true);
+  window.addEventListener("blur", cancel);
+  window.addEventListener("pagehide", cancel);
+  syncRequestedPromptEndFocus();
+}
+export function syncRequestedPromptEndFocus() {
+  const request = requestedPromptEndFocus;
+  if (!request) return;
+  const prompt = $("#prompt");
+  if (request.prompt !== prompt || !prompt?.isConnected || request.threadId !== selectedId
+      || request.version !== selectionVersion || request.scope !== privateInputScope(session)
+      || pageLeaving || document.hidden || document.hasFocus?.() === false
+      || document.documentElement.dataset.workspaceSidePanelVisible === "false"
+      || document.querySelector("dialog[open]") || !promptHasContent(prompt)) {
+    request.cancel();
+    return;
+  }
+  if (focusPromptEnd(prompt)) request.cancel();
 }
 function skillTokenIcon() {
   const node = element("span", "inline-skill-icon");
@@ -355,7 +408,7 @@ export function resizeEditorInput(input, { followEnd = false } = {}) {
   input.style.height = `${Math.min(maxHeight, contentHeight)}px`;
   input.style.overflowY = contentHeight > maxHeight ? "auto" : "hidden";
   if (contentHeight <= maxHeight) input.scrollTop = 0;
-  // 用户要求手动滚动不被末尾光标拉回；仅实际输入请求跟随末尾，普通刷新、撤销和草稿恢复保留阅读位置。
+  // 用户要求手动滚动不被末尾光标拉回；仅实际输入或切换会话后的一次末尾定位请求跟随，普通刷新、撤销及其他草稿恢复保留阅读位置。
   // height=auto 的测量可能重置滚动位置，主输入框与历史消息编辑框都须在重算后恢复。
   else input.scrollTop = followCaret ? input.scrollHeight : scrollTop;
 }
