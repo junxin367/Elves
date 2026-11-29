@@ -4165,7 +4165,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   });
   vm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf("  function updatePermissions("),
     sessionMenuSource.indexOf("  function updateTimes("))
-    + sessionMenuSource.slice(sessionMenuSource.indexOf("  function render()"), sessionMenuSource.indexOf("  function viewport(")), context);
+    + sessionMenuSource.slice(sessionMenuSource.indexOf("  function render("), sessionMenuSource.indexOf("  function viewport(")), context);
   context.render();
   assert.ok(buttons.some(button => button.textContent === "工作中的子智能体" && !button.disabled));
   assert.ok(buttons.some(button => button.textContent === "已结束子智能体" && !button.disabled));
@@ -4913,22 +4913,26 @@ test("手机和 PC 会话菜单的普通操作保持展开，图标切换及生�
   }
 });
 
-test("手机点击普通页面隐藏会话菜单，侧边会话页面及菜单内部点击保持展开", () => {
+test("手机与 PC 点击正文、返回按钮或菜单内容均不自动隐藏会话菜单", () => {
   for (const desktop of [true, false]) {
     for (const sideThreadView of [true, false]) {
-      for (const target of ["page", "menu", "trigger"]) {
+      for (const target of ["page", "back", "menu", "trigger"]) {
         let closed = false;
+        const clickHandlers = [];
         const context = vm.createContext({ nativeConnectionVersion: 1,
-          opened: true, suspended: false, desktop: () => desktop,
+          opened: true, suspended: false, press: null, suppressedClick: null, blockedContext: null,
+          desktop: () => desktop, window: {}, Date, cancelPress() {}, hideContext() {},
+          actionMenu: { hidden: true },
+          listen(_target, type, handler) { if (type === "click") clickHandlers.push(handler); },
           readContext: () => ({ sideThreadView }),
           layer: { contains: value => value === "menu" },
           trigger: { contains: value => value === "trigger" },
           close: (_restoreFocus, force) => { assert.equal(force, true); closed = true; },
         });
-        vm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf("  function dismissForPageClick("),
-          sessionMenuSource.indexOf("  function suspend(")), context);
-        context.dismissForPageClick({ target });
-        assert.equal(closed, !desktop && !sideThreadView && target === "page",
+        vm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf('  listen(window, "pointerdown"'),
+          sessionMenuSource.indexOf('  listen(window, "scroll"')), context);
+        for (const handler of clickHandlers) handler({ target });
+        assert.equal(closed, false,
           JSON.stringify({ desktop, sideThreadView, target }));
       }
     }
@@ -5539,6 +5543,24 @@ test("会话菜单锚点隐藏、移除、禁用或移出视口时，即使 PC �
     assert.equal(h.attributes.get("aria-expanded"), "false");
     assert.equal(frames.size, 0, "失去锚点后不能留下重试帧");
   }
+});
+
+test("手机关联页进入动画中的临时移出视口不关闭菜单，动画结束后恢复定位", () => {
+  const h = sessionMenuPositionHarness({ width: 390, height: 844, related: true }), { context } = h;
+  const closest = context.trigger.closest;
+  let running = true;
+  context.trigger.closest = selector => selector === ".conversation"
+    ? { ...closest(selector), getAnimations: () => [{ animationName: "related-session-enter", playState: running ? "running" : "finished" }] }
+    : closest(selector);
+  h.move({ left: 710 });
+  context.fit();
+  assert.equal(context.opened, true, "进入动画不能被当作永久失去锚点");
+  running = false; h.move({ left: 328 });
+  context.fit();
+  assert.equal(context.opened, true);
+  assert.equal(context.menu.style.left, "124.5px");
+  h.move({ left: 710 }); context.fit();
+  assert.equal(context.opened, false, "没有导航动画时，真实移出视口仍按原规则清理");
 });
 
 test("首次打开时锚点不可见，不会在定位清理后重新显示弹层", async () => {

@@ -270,7 +270,11 @@ html.theme-transition{
 .workspace.related-session-view.related-session-prepared>.conversation{animation:none}
 .workspace.related-session-view.related-session-exiting>.conversation{animation:related-session-exit .22s ease-out forwards;will-change:transform;pointer-events:none}
 .related-session-exit-layer{position:fixed;inset:0;z-index:299;overflow:hidden;pointer-events:none}
-.workspace.related-session-view .conversation-header :is(#open-sidebar,#connection-state,#open-session-tools,.workspace-reader-toggle){display:none!important}
+.workspace.related-session-view .conversation-header :is(#open-sidebar,#connection-state,.workspace-reader-toggle){display:none!important}
+/* 用户要求手机关联详情页也保留会话菜单及手动开关；沿用手机导航标记，覆盖横屏与 Android，不改变 PC 嵌入页。 */
+.remote-shell:not([data-mobile-navigation=true]) .workspace.related-session-view .conversation-header #open-session-tools{display:none!important}
+/* 关联正文层为 201、返回快照层为 299；手机菜单使用已有提示层档位 300 保持可见，仍低于 500 的业务弹窗。 */
+:root:has(.remote-shell[data-mobile-navigation=true]>.workspace.related-session-view),:root:has(.remote-shell[data-mobile-navigation=true]):has(.related-session-exit-layer){--layer-session-menu:300}
 .workspace.related-session-readonly .composer-area{display:none!important}
 #related-session-back{flex-shrink:0;min-height:var(--control-menu-height);padding:6px 9px;border:0;font-size:var(--control-font-size-sm);white-space:nowrap}
 .related-session-model{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;min-width:0;max-width:min(320px,36vw);flex-shrink:1;font-size:.78571rem;line-height:1.3;white-space:nowrap}
@@ -2205,7 +2209,7 @@ body{font-weight:var(--ui-font-weight,400)}
 #appearance-instructions-page .instruction-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-shrink:0;margin-top:16px}
 #appearance-instructions-page .instruction-save-hint{flex:1 1 auto;min-width:0;margin:0;overflow-wrap:anywhere}
 #appearance-instructions-page .instruction-footer>.appearance-action-buttons{flex-shrink:0;margin:0}
-/* 手机和 PC 的固定菜单均不拦截页面点击，菜单自身仍可交互；手机普通页面点击隐藏由菜单模块处理，侧边会话除外。 */
+/* 手机和 PC 的固定菜单均不拦截页面点击，菜单自身仍可交互；点击正文或返回按钮不自动隐藏菜单。 */
 .session-related-menu-layer.session-menu-pinned{pointer-events:none}
 .session-menu-pinned>.session-related-menu{pointer-events:auto}
 @media(max-width:760px){

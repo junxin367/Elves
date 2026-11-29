@@ -82,7 +82,7 @@ export function mountSessionMenu({
   trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", id);
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches;
-  // 用户要求手机和 PC 的菜单功能点击后均保持展开；手机仅允许点普通页面隐藏，侧边会话页面除外。
+  // 用户要求手机和 PC 的会话菜单都保持展开；正文点击、关联页面进入及返回不自动收起，仅图标或生命周期清理关闭。
   const pinned = () => true;
 
   function listen(target, name, handler, options) {
@@ -122,13 +122,15 @@ export function mountSessionMenu({
       entries.clear();
     }
     if (next.owner !== owner) {
+      const previous = entries.get(owner);
+      if (previous && opened) previous.scrollTop = menu.scrollTop;
       owner = next.owner; cached = entries.get(owner)?.snapshot || null; message = "";
       times.length = 0; mutationButtons.clear();
       if (opened) close(false, authorizationChanged);
       menu.replaceChildren();
     }
     context = next;
-    if (changed && opened && pinned()) render();
+    if (changed && opened && pinned()) render({ restoreScroll: true });
     if (changed && cached) onData?.(cached.data);
     return next;
   }
@@ -224,7 +226,7 @@ export function mountSessionMenu({
     if (restoreFocus && source?.isConnected && opened) source.focus();
   }
   function close(restoreFocus = false, force = false) {
-    // 两端普通工具操作、切换会话和返回不自动关闭；图标、手机普通页面点击及生命周期清理显式关闭。
+    // 两端普通工具操作、页面点击、切换会话和返回不自动关闭；图标及生命周期清理显式关闭。
     if (!force && pinned()) return;
     stopPositionTracking();
     if (!opened) { cancelPress(); return; }
@@ -236,12 +238,6 @@ export function mountSessionMenu({
     layer.classList.remove("session-related-menu-suspended");
     layer.hidden = true;
     if (restoreFocus && trigger.isConnected && !trigger.disabled) trigger.focus();
-  }
-  function dismissForPageClick(event) {
-    // 只处理手机菜单外的真实点击，不拦截页面操作；侧边会话页面仍保持菜单展开。
-    if (!opened || suspended || desktop() || readContext().sideThreadView
-        || layer.contains(event.target) || trigger.contains(event.target)) return;
-    close(false, true);
   }
   function suspend() {
     if (!opened || suspended) return;
@@ -414,7 +410,10 @@ export function mountSessionMenu({
   function menuButtons(root = menu) {
     return [...root.querySelectorAll("button:not(:disabled)")].filter(node => !node.closest("[hidden]"));
   }
-  function render() {
+  function render({ restoreScroll = false } = {}) {
+    const entry = entries.get(owner), scrollTop = restoreScroll ? entry?.scrollTop || 0 : menu.scrollTop;
+    // 用户要求进入关联页再返回仍保留菜单；按所属会话保存阅读位置，重绘和切回不能把原列表拉回顶部。
+    if (entry && !restoreScroll) entry.scrollTop = scrollTop;
     const previousKey = menu.contains(document.activeElement) ? document.activeElement.dataset.menuKey : null;
     // 手机转为 PC 布局时，浏览器入口会移除；原焦点回到相邻的文件入口，避免键盘焦点落到页面外。
     const focusedKey = previousKey === "browser" && desktop() ? "files" : previousKey;
@@ -453,9 +452,10 @@ export function mountSessionMenu({
       sides.setAttribute("aria-disabled", "true");
       if (focusedKey) menuButtons().find(node => node.dataset.menuKey === focusedKey)?.focus();
       if (opened) fit();
+      menu.scrollTop = scrollTop;
       return;
     }
-    const data = cached?.data, entry = entries.get(owner), expected = owner;
+    const data = cached?.data, expected = owner;
     if (context?.subagentsEnabled !== false) {
     const toggleSubagents = element("button", "session-related-menu-item session-related-menu-heading-action session-related-menu-heading-toggle");
     toggleSubagents.type = "button"; toggleSubagents.tabIndex = -1;
@@ -594,6 +594,7 @@ export function mountSessionMenu({
       menuButtons().find(node => node.dataset.menuKey === focusedKey)?.focus();
     }
     if (opened) fit();
+    menu.scrollTop = scrollTop;
   }
   function stopPositionTracking() {
     if (positionFrame != null) {
@@ -643,6 +644,9 @@ export function mountSessionMenu({
   function fit() {
     if (!opened || suspended) return;
     if (!trigger.isConnected || trigger.disabled || trigger.hidden) { close(false, true); return; }
+    // 手机关联页从视口右侧进入时按钮暂时移出屏幕，不代表入口失效；动画结束后由现有逐帧跟踪重新定位。
+    if (trigger.closest(".conversation")?.getAnimations?.().some(animation =>
+      animation.animationName === "related-session-enter" && (animation.playState === "running" || animation.pending))) return;
     const view = viewport(), box = trigger.getBoundingClientRect(), bounds = menuBounds(view), padding = 8;
     if (box.width === 0 && box.height === 0) {
       close(false, true); return;
@@ -881,7 +885,6 @@ export function mountSessionMenu({
       suppressedClick = null; event.preventDefault(); event.stopImmediatePropagation();
     }
   }, true);
-  listen(window, "click", dismissForPageClick, true);
   listen(window, "scroll", event => {
     cancelPress({ suppress: true, blockContext: true });
     if (opened && !layer.contains(event.target)) fit();
