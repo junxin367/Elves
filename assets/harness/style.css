@@ -806,7 +806,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .menu-item-label{display:flex;flex-direction:column;gap:var(--menu-label-gap);flex:1;min-width:0;overflow-wrap:anywhere}
 .menu-item-name{font-weight:inherit}
 .menu-description{font-size:var(--menu-description-font-size);font-weight:var(--ui-font-weight,400);line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
-/* “＋”压缩、目标保留同行说明；排列由调用方显式选择，不再通过业务选择器另设字号。 */
+/* “＋”定时发送、压缩、目标使用同行说明；排列由调用方显式选择，不再通过业务选择器另设字号。 */
 .menu-item-label-inline{flex-direction:row;align-items:baseline;gap:var(--menu-item-gap);white-space:nowrap}
 .menu-item-label-inline>.menu-item-name{flex-shrink:0}
 .menu-item-label-inline>.menu-description{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

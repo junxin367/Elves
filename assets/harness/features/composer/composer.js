@@ -326,7 +326,9 @@ export function updateComposer({ followEnd = false } = {}) {
   add.menuOptions = [
     ...(scheduledMessagesSupported() ? [{
       value: "scheduled", label: "定时发送", icon: "recent",
+      // 用户要求定时发送的说明与“目标”一致，紧跟名称同行显示；未设置与已选时间都复用公共菜单排列。
       description: selectedScheduledAt ? scheduledTimeLabel(selectedScheduledAt) : "设置未来 24 小时内的发送时间",
+      descriptionPlacement: "inline",
       disabled: creating || !!selectedGoal || !!editingMessage || !!editingQueuedMessage || threadReadOnly()
         || !selectedId || !connected,
       action: openScheduledMessagePicker
