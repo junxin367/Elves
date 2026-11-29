@@ -82,6 +82,65 @@ fn executing_history_turn(status: &Value) -> bool {
     )
 }
 
+fn merge_side_waiting_kinds(flags: &mut Value, summary: &Value, waiting: bool) {
+    // 用户确认同父会话聚合后审批优先于回复；只聚合类型，不传递侧边的审批参数或问题正文。
+    let mut approval = false;
+    let mut reply = false;
+    let mut unknown = false;
+    let requests = summary["requests"].as_array();
+    for request in requests.into_iter().flatten() {
+        match request["method"].as_str() {
+            Some("item/tool/requestUserInput" | "remote/requestUserInputAsync") => reply = true,
+            Some("item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval") => approval = true,
+            _ => unknown = true,
+        }
+    }
+    if requests.is_none_or(Vec::is_empty) {
+        for flag in summary["status"]["activeFlags"].as_array().into_iter().flatten() {
+            approval |= flag == "waitingOnApproval";
+            reply |= flag == "waitingOnUserInput";
+        }
+    }
+    flags["approval"] = json!(flags["approval"] == true || approval);
+    flags["reply"] = json!(flags["reply"] == true || reply);
+    flags["waitingUnknown"] = json!(flags["waitingUnknown"] == true || unknown || waiting && !approval && !reply);
+}
+
+#[cfg(test)]
+mod session_status_tests {
+    use super::*;
+
+    #[test]
+    fn side_waiting_kinds_keep_approval_reply_and_unknown_without_request_payloads() {
+        let mut flags = json!({});
+        merge_side_waiting_kinds(&mut flags, &json!({"requests":[
+            {"method":"item/tool/requestUserInput","params":{"questions":["private"]}}
+        ]}), true);
+        assert_eq!(flags, json!({"approval":false,"reply":true,"waitingUnknown":false}));
+        merge_side_waiting_kinds(&mut flags, &json!({"requests":[
+            {"method":"item/permissions/requestApproval","params":{"command":"private"}}
+        ]}), true);
+        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":false}));
+        merge_side_waiting_kinds(&mut flags, &json!({"requests":[{"method":"new/request"}]}), true);
+        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":true}));
+    }
+
+    #[test]
+    fn side_waiting_kinds_use_native_flags_and_fresh_snapshots_clear_old_requests() {
+        let mut flags = json!({});
+        merge_side_waiting_kinds(&mut flags, &json!({
+            "status":{"activeFlags":["waitingOnApproval","waitingOnUserInput"]},"requests":[]
+        }), true);
+        assert_eq!(flags, json!({"approval":true,"reply":true,"waitingUnknown":false}));
+        let mut fresh = json!({});
+        merge_side_waiting_kinds(&mut fresh, &json!({"requests":[],"status":{"type":"idle"}}), false);
+        assert_eq!(fresh, json!({"approval":false,"reply":false,"waitingUnknown":false}));
+        merge_side_waiting_kinds(&mut fresh, &json!({}), true);
+        assert_eq!(fresh["waitingUnknown"], true);
+    }
+}
+
 impl CodexHarness {
     pub(crate) async fn folder_sidebar(&self) -> Value {
         let preferences = self.store.lock().await.data.preferences.clone();
@@ -204,6 +263,7 @@ impl CodexHarness {
                 .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
             flags["active"] = json!(flags["active"] == true || active);
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
+            merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
             flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
         }
@@ -225,6 +285,7 @@ impl CodexHarness {
                 .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
             flags["active"] = json!(flags["active"] == true || active);
             flags["waiting"] = json!(flags["waiting"] == true || waiting);
+            merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
             flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
         }

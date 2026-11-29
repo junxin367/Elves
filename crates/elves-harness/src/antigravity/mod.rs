@@ -829,13 +829,15 @@ impl Antigravity {
         sidebar: &mut Value,
         enabled: Option<&[String]>,
     ) {
-        let waiting: std::collections::HashSet<String> = self
+        let waiting: HashMap<String, Vec<Value>> = self
             .requests
             .lock()
             .await
             .iter()
             .filter(|(_, map)| !map.is_empty())
-            .map(|(id, _)| id.clone())
+            // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
+            .map(|(id, map)| (id.clone(), map.values()
+                .map(|pending| json!({"method":pending.mapped.elves_request["method"]})).collect()))
             .collect();
         let live: HashSet<_> = self.runtimes.lock().await.iter()
             .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
@@ -853,7 +855,9 @@ impl Antigravity {
                     instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
                         .1.push(c.native_id.clone());
                 }
-                c.view(waiting.contains(&c.id), &self.epoch)
+                let mut view = c.view(waiting.contains_key(&c.id), &self.epoch);
+                view["requests"] = json!(waiting.get(&c.id).cloned().unwrap_or_default());
+                view
             })
             .collect();
         drop(saved);

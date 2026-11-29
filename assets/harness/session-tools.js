@@ -383,9 +383,9 @@ export function mountSessionTools(options) {
           observedStates.set(source, signature); presentation = next;
         }
       }
-      // 用户要求标签共用七种状态：外部占用锁优先；空闲恢复会话图标，其他状态只显示一枚指示。
+      // 用户确认标签共用九种状态优先级；保留等待类型未知的兼容状态，低优先级信息不因显示被清除。
       symbol.innerHTML = presentation.icon ? icon(presentation.icon).innerHTML : originalSymbol;
-      for (const name of ["occupied", "waiting", "error", "scheduled", "unread"])
+      for (const name of ["occupied", "waiting", "approval", "reply", "error", "background", "scheduled", "unread"])
         symbol.classList.toggle(name, presentation.state === name);
       symbol.classList.toggle("spinner", presentation.state === "active");
       symbol.setAttribute("data-state", presentation.state);

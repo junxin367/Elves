@@ -49,6 +49,10 @@
 @property --warning{syntax:"<color>";inherits:true;initial-value:#a56200}
 @property --danger{syntax:"<color>";inherits:true;initial-value:#b42318}
 @property --green{syntax:"<color>";inherits:true;initial-value:#168350}
+@property --session-status-occupied{syntax:"<color>";inherits:true;initial-value:#9f4f84}
+@property --session-status-reply{syntax:"<color>";inherits:true;initial-value:#626b77}
+@property --session-status-scheduled{syntax:"<color>";inherits:true;initial-value:#7153c1}
+@property --session-status-background{syntax:"<color>";inherits:true;initial-value:#138564}
 /* 用户要求卡片、页面、侧栏和控件同帧过渡。300ms 是原有整页时长，JS 等实际过渡结束；期间不叠加控件自己的颜色动效。 */
 html.theme-transition{
   --duration-control-color:0s;
@@ -57,7 +61,8 @@ html.theme-transition{
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
-    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green;
+    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green,
+    --session-status-occupied,--session-status-reply,--session-status-scheduled,--session-status-background;
   transition-duration:300ms;
   transition-timing-function:linear
 }
@@ -74,8 +79,10 @@ html.theme-transition{
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
-/* 等待回复／审批的琥珀色由 appearanceThemeColors 按侧栏底色派生；启动阶段使用浅色基准。 */
+/* 审批保留琥珀色；其余新状态按用户确认的语义色区分。运行时由 appearanceThemeColors 按实际底色校正。 */
 :root{--warning:#a56200}
+:root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -753,11 +760,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-state{width:10px;height:10px;flex-shrink:0;margin-right:4px;border-radius:50%}
 .thread-state.active{border:1.5px solid var(--muted);border-top-color:transparent;animation:thread-spin 1s linear infinite}
 .thread-state.unread{width:6px;height:6px;background:#3076df}
-/* 用户选定占用锁、问号气泡和未读之后的定时时钟均为 14px 静态图标；外框与 SVG 同步，
-   行选择器避免被后面的通用 12px 图标规则缩小，不套用未读的 6px 蓝点或执行动画。 */
-.thread-row>.thread-state:is(.occupied,.waiting,.scheduled){width:14px;height:14px;border-radius:0}
-.thread-state:is(.occupied,.waiting,.scheduled)>svg{width:14px;height:14px}
-.thread-state.occupied{color:var(--muted)}
+/* 用户确认新线框对齐主列表已认可的异常图标实际 12px；SVG 与外框同步。
+   执行圈仍 10px、未读仍 6px；侧边标签保留 14px 占位，内部新图形同为 12px。 */
+.thread-row>.thread-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){width:12px;height:12px;border-radius:0}
+.thread-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+.thread-state.occupied{color:var(--session-status-occupied)}
 .thread-state.error{width:14px;height:14px;color:var(--danger);border-radius:0}
 .thread-state.error>svg{width:14px;height:14px}
 .thread-state-header{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;color:var(--danger)}
@@ -765,8 +772,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-row>.ui-icon,.project-header>.ui-icon{width:12px;height:12px;color:var(--muted);margin-right:4px}
 /* 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。 */
 .thread-row>.thread-state.error{color:var(--danger)}
-.thread-row>.thread-state.waiting{color:var(--warning)}
-.thread-row>.thread-state.scheduled{color:var(--muted)}
+.thread-row>.thread-state:is(.waiting,.reply){color:var(--session-status-reply)}
+.thread-row>.thread-state.approval{color:var(--warning)}
+.thread-row>.thread-state.occupied{color:var(--session-status-occupied)}
+.thread-row>.thread-state.scheduled{color:var(--session-status-scheduled)}
+.thread-row>.thread-state.background{color:var(--session-status-background)}
 .project-header{margin-top:0;border-radius:var(--radius-control)}
 .project-title{display:flex;gap:8px;align-items:center;min-height:32px;padding:6px 8px;font-weight:400;line-height:20px}
 .project-title>.ui-icon{width:16px;height:16px;color:var(--muted)}
@@ -1699,10 +1709,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace-reader-tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace-reader-tab-icon{display:inline-flex;flex-shrink:0;width:14px;height:14px;color:var(--muted)}
 .workspace-reader-tab-icon>svg{width:100%;height:100%}
-/* 用户要求侧边标签与主列表共用七种状态：占用锁为中性灰色静态线框，14px 占位不变。 */
-.workspace-reader-tab-icon.waiting{color:var(--warning)}
+/* 用户确认新状态图形在 14px 标签槽内居中显示为 12px；保留已认可的执行/未读/异常尺寸。 */
+.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){align-items:center;justify-content:center}
+.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+.workspace-reader-tab-icon:is(.waiting,.reply){color:var(--session-status-reply)}
+.workspace-reader-tab-icon.approval{color:var(--warning)}
 .workspace-reader-tab-icon.error{color:var(--danger)}
-.workspace-reader-tab-icon:is(.occupied,.scheduled){color:var(--muted)}
+.workspace-reader-tab-icon.occupied{color:var(--session-status-occupied)}
+.workspace-reader-tab-icon.scheduled{color:var(--session-status-scheduled)}
+.workspace-reader-tab-icon.background{color:var(--session-status-background)}
 /* 用户要求侧边执行时替换标签图标；复用 spinner 的旋转与主题配色，保持原标签图标的 14px 占位。 */
 .workspace-reader-tab-icon.spinner>svg{display:none}
 /* 用户要求侧边未读以 6px 蓝点替换原图标；保留 14px 占位避免标题跳动，颜色与会话栏未读蓝点一致。 */
@@ -1965,12 +1980,17 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-background-task>.ui-icon{flex:0 0 1em;width:1em;height:1em;color:var(--muted)}
 .session-related-menu-unread{flex:0 0 auto;width:.45em;height:.45em;border-radius:50%;background:var(--accent-indicator)}
 .session-related-menu-running{width:.85em;height:.85em}
-/* 侧边列表与左侧列表统一状态图标；未读保持 6px 蓝点，占用/等待/异常/定时保持 14px 线框。 */
-.session-related-menu-state:is(.occupied,.waiting,.error,.scheduled){width:14px;height:14px;flex:0 0 14px}
+/* 用户确认新线框统一 12px；执行、6px 未读蓝点与既有异常图标保持原样。 */
+.session-related-menu-state.error{width:14px;height:14px;flex:0 0 14px}
 .session-related-menu-state>svg{width:14px;height:14px}
-.session-related-menu-state.waiting{color:var(--warning)}
+.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){width:12px;height:12px;flex:0 0 12px}
+.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+.session-related-menu-state:is(.waiting,.reply){color:var(--session-status-reply)}
+.session-related-menu-state.approval{color:var(--warning)}
 .session-related-menu-state.error{color:var(--danger)}
-.session-related-menu-state:is(.occupied,.scheduled){color:var(--muted)}
+.session-related-menu-state.occupied{color:var(--session-status-occupied)}
+.session-related-menu-state.scheduled{color:var(--session-status-scheduled)}
+.session-related-menu-state.background{color:var(--session-status-background)}
 .session-related-menu-state.unread{width:6px;height:6px;background:#3076df}
 @media(prefers-reduced-motion:reduce){.session-related-menu-running{animation:none}}
 .session-related-menu-completed,.session-related-menu-status{margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);color:var(--muted);font-size:inherit;line-height:1.6;text-align:left;overflow-wrap:anywhere}

@@ -1775,8 +1775,11 @@ impl Claude {
     }
 
     pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
-        let waiting: std::collections::HashSet<_> = self.requests.lock().await.iter()
-            .filter(|(_, requests)| !requests.is_empty()).map(|(id, _)| id.clone()).collect();
+        // 用户要求列表区分审批与回复；只投影请求方法，不把命令、文件内容或问题正文带入目录。
+        let waiting: HashMap<String, Vec<Value>> = self.requests.lock().await.iter()
+            .filter(|(_, requests)| !requests.is_empty())
+            .map(|(id, requests)| (id.clone(), requests.values()
+                .map(|request| json!({"method":request["method"]})).collect())).collect();
         let saved = self.saved.lock().await;
         let mut instances = BTreeMap::<String, (WslConfig, Vec<String>)>::new();
         let mut rows: Vec<_> = saved
@@ -1810,8 +1813,9 @@ impl Claude {
                 row["instanceId"].as_str().unwrap_or("").to_owned(),
                 row["nativeId"].as_str().unwrap_or("").to_owned(),
             )));
-            if row["id"].as_str().is_some_and(|id| waiting.contains(id)) {
-                // 侧栏只需要知道还有待处理请求，不发送审批参数；不能把这类会话当作已读空闲项清出。
+            row["requests"] = json!(waiting.get(row["id"].as_str().unwrap_or("")).cloned().unwrap_or_default());
+            if row["requests"].as_array().is_some_and(|requests| !requests.is_empty()) {
+                // 保留 waiting 执行/删除保护；网页再按请求方法选择审批或回复图标。
                 row["priority"]["attentionState"] = json!("waiting");
             }
             // 用户要求共享 App 添加的项目；历史 Claude 记录中的 App 项目 ID 映射到同一目录的原生 ID。

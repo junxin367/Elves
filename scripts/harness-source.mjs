@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js", "session-status.js"];
+  const files = ["app.js", "session-status.js", "background-tasks.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -136,8 +136,14 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       definitions.push(section("function forEachSidebarThread(", "function normalizeTurnOutcome("));
     }
     if (["sessionAttentionState", "sessionScheduledLabel", "sessionWaitingLabel", "sessionStatusPresentation",
-      "sessionScheduledTimeLabel", "normalizeSessionStatus"].some(missing))
+      "sessionScheduledTimeLabel", "normalizeSessionStatus"].some(missing)) {
+      // 状态展示复用真实后台任务规范化，片段测试也装配同一依赖，不能用空桩隐藏后台优先级问题。
+      const background = runInContext(`(() => {${moduleText("background-tasks.js")}
+        return { normalizeBackgroundTasks, backgroundTaskCount };})()`, context);
+      for (const name of ["normalizeBackgroundTasks", "backgroundTaskCount"])
+        if (!Object.hasOwn(context, name)) context[name] = background[name];
       definitions.push(moduleText("session-status.js"));
+    }
     if (missing("localAppearance")) definitions.push(section("function localAppearance(", "function legacySharedAppearance("));
     if (missing("formatDuration")) definitions.push(section("function formatDuration("));
     // 接入 Antigravity 后，被截取片段会引用下列跨区间辅助函数；默认装入真实实现，用例显式提供的同名桩优先。

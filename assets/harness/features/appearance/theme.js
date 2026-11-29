@@ -466,6 +466,9 @@ export function appearanceThemeColors(theme, palette) {
     ? mixColor(background, accentText, .7 + .1 * contrast) : accent, background, 3);
   // 设置内描边同时邻接控件填充与卡片；独立校验实际表面，保留其他区域既有焦点和错误颜色。
   const settingsSurfaces = [background, card, surfaces["composer-bg"], surfaces["composer-hover"], surfaces["control-bg"]];
+  // 与 appearanceTextColors / appearanceAlphaColor 的侧栏选中层同步，以实际三位 alpha 合成底色。
+  const sidebarHighlight = Number(Math.min(1, Math.max(0, dark ? .06 + .03 * contrast : .04 + .03 * contrast)).toFixed(3));
+  const sessionStatusSurfaces = [side, background, surfaces["control-bg"], mixColor(side, foreground, sidebarHighlight)];
   const buttons = {};
   // 与 style.css 的审批/设置卡片及管理页的 card/popover 表面对齐；不改变发送、危险、强调按钮和无自定义色主题。
   for (const [prefix, surface] of Object.entries({ button: background, "button-side": side,
@@ -503,8 +506,15 @@ export function appearanceThemeColors(theme, palette) {
     "user-message-bg": appearanceAlphaColor(foreground, .05), "user-message-text": foreground,
     "notice-bg": noticeBg, "notice-text": noticeText, "notice-border": noticeBorder, "notice-accent": accent,
     "notice-error-bg": noticeErrorBg, "notice-error-text": noticeErrorText, "notice-error-border": noticeErrorBorder,
-    // 等待回复／审批共用独立琥珀色；按主侧栏、侧边标签和菜单表面校正到非文本图标的 3:1。
+    // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、定时蓝紫、后台青绿。
+    // 不改已认可的执行圈、未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
     warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
+    ...Object.fromEntries(Object.entries({
+      occupied: dark ? "#d68abb" : "#9f4f84",
+      reply: dark ? "#e6e8ed" : "#626b77",
+      scheduled: dark ? "#b4a1f4" : "#7153c1",
+      background: dark ? "#6bcba7" : "#138564"
+    }).map(([name, color]) => [`session-status-${name}`, appearanceSettingsStroke(color, sessionStatusSurfaces, 3)])),
     danger, "on-danger": dark ? "#171717" : "#ffffff",
     green: dark ? "#77c7a0" : "#168350",
   };

@@ -4183,11 +4183,13 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   const scheduled = { count: 1, nextSendAtMs: Date.now() + 60_000 };
   const rows = [
     { id: "occupied", externalWriter: true, running: true, requests: [{ method: "item/tool/requestUserInput" }] },
-    { id: "waiting", requests: [{ method: "item/commandExecution/requestApproval" }], running: true },
+    { id: "approval", requests: [{ method: "item/commandExecution/requestApproval" }], running: true },
+    { id: "reply", requests: [{ method: "item/tool/requestUserInput" }] },
     { id: "active", running: true, hasUnreadTurn: true },
     { id: "error", lastTurnOutcome: { kind: "rateLimit" }, hasUnreadTurn: true },
     { id: "unread", hasUnreadTurn: true, scheduledMessageSummary: scheduled },
     { id: "scheduled", scheduledMessageSummary: scheduled },
+    { id: "background", backgroundTaskItems: [{ id: "native-task", status: "running" }], scheduledMessageSummary: scheduled },
     { id: "idle" },
   ];
   context.cached.data.sideThreads = rows.map(item => ({ ...item, title: item.id }));
@@ -4197,8 +4199,10 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     if (item.id === "idle") assert.equal(mark, undefined);
     else assert.equal(mark.classList.contains(item.id), true, `侧边菜单的 ${item.id} 状态`);
   }
-  assert.equal(buttons.find(button => button.textContent === "waiting").children[0].iconName, "chatQuestion");
-  assert.equal(buttons.find(button => button.textContent === "occupied").children[0].iconName, "lock");
+  assert.equal(buttons.find(button => button.textContent === "approval").children[0].iconName, "textCheck");
+  assert.equal(buttons.find(button => button.textContent === "reply").children[0].iconName, "chatMore");
+  assert.equal(buttons.find(button => button.textContent === "occupied").children[0].iconName, "sessionLock");
+  assert.equal(buttons.find(button => button.textContent === "background").children[0].iconName, "terminal");
   assert.equal(buttons.find(button => button.textContent === "scheduled").children[0].iconName, "clock");
 });
 
@@ -10261,7 +10265,7 @@ function recentSidebarHarness({ disk = storage(), showPinned = false } = {}) {
   return { context, root, sections, section, ids, node, selected, renders, running, pinned, unread, regular, disk };
 }
 
-test("当前主会话的问答与审批使用独立问号气泡，处理完成后恢复图标且不切换会话", () => {
+test("当前主会话的回复用三点气泡、审批用文本加勾，处理后恢复图标且不切换会话", () => {
   const h = recentSidebarHarness();
   h.context.selectedId = h.regular.id;
   h.context.thread = { ...h.regular, requests: [{ id: "question", method: "remote/requestUserInputAsync" }] };
@@ -10271,19 +10275,19 @@ test("当前主会话的问答与审批使用独立问号气泡，处理完成�
   const row = () => h.root.querySelectorAll(".thread-row").find(node => node.dataset.threadId === h.regular.id);
   assert.equal(row().querySelector(".thread-state").classList.contains("waiting"), true);
   assert.equal(row().querySelector(".thread-state").classList.contains("unread"), false);
-  assert.equal(row().querySelector(".thread-state").dataset.icon, "chatQuestion");
+  assert.equal(row().querySelector(".thread-state").dataset.icon, "chatMore");
   assert.equal(row().querySelector(".thread-state").title, "等待你的回复");
   assert.equal(row().querySelector(".thread-state").getAttribute("aria-hidden"), null);
   assert.match(row().querySelector(".thread-link").title, /等待你的回复$/);
-  for (const [requests, label] of [
-    [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批"],
-    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批"],
-    [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批"],
+  for (const [requests, label, icon] of [
+    [[{ method: "item/commandExecution/requestApproval" }], "等待你的审批", "textCheck"],
+    [[{ method: "item/tool/requestUserInput" }, { method: "item/fileChange/requestApproval" }], "等待你的回复或审批", "textCheck"],
+    [[{ method: "mcpServer/elicitation/request" }], "等待你的回复或审批", "chatMore"],
   ]) {
     h.context.thread.requests = requests;
     h.context.renderSidebar();
     const state = row().querySelector(".thread-state");
-    assert.equal(state.dataset.icon, "chatQuestion");
+    assert.equal(state.dataset.icon, icon);
     assert.equal(state.title, label);
     assert.equal(state.getAttribute("aria-label"), label);
   }
@@ -10317,7 +10321,7 @@ test("主列表占用锁优先于审批和未读，详情确认释放后所有�
   h.context.renderSidebar();
   const rows = () => h.root.querySelectorAll(".thread-row").filter(node => node.dataset.threadId === h.unread.id);
   for (const row of rows()) {
-    assert.equal(row.querySelector(".thread-state").dataset.icon, "lock");
+    assert.equal(row.querySelector(".thread-state").dataset.icon, "sessionLock");
     assert.match(row.querySelector(".thread-link").title, /当前仅可查看/);
   }
   assert.equal(h.context.sidebarVersion, 11);
@@ -10326,7 +10330,7 @@ test("主列表占用锁优先于审批和未读，详情确认释放后所有�
   assert.equal(h.context.applySidebarThreadOwnership({ id: h.unread.id, externalWriter: false }), true);
   h.context.renderSidebar();
   assert.equal(h.context.sidebarVersion, 12);
-  for (const row of rows()) assert.equal(row.querySelector(".thread-state").dataset.icon, "chatQuestion");
+  for (const row of rows()) assert.equal(row.querySelector(".thread-state").dataset.icon, "chatMore");
   h.context.thread.requests = [];
   h.context.renderSidebar();
   for (const row of rows()) assert.equal(row.querySelector(".thread-state").classList.contains("unread"), true);
@@ -10439,7 +10443,7 @@ test("会话列表定时时钟位于未读之后，保留更高状态并随摘�
   item.priority = { attentionState: "active", active: true };
   assert.equal(state().classList.contains("active"), true);
   item.requests = [{ method: "item/tool/requestUserInput" }];
-  assert.equal(state().dataset.icon, "chatQuestion");
+  assert.equal(state().dataset.icon, "chatMore");
   item.requests = []; item.priority = { attentionState: "idle", active: false };
   item.lastTurnOutcome = null; item.hasUnreadTurn = false;
   item.scheduledMessageSummary = { count: 1, nextSendAtMs: Date.now() + 60_000 };
@@ -15337,15 +15341,16 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
   assert.equal(context.notifiedQuestions[0].id, question.id);
   assert.equal(context.sidebarAttentionState(row), "waiting");
   assert.equal(sent.at(-1).unread, false);
-  assert.equal(sent.at(-1).displayStatus.state, "waiting");
+  assert.equal(sent.at(-1).displayStatus.state, "approval");
   assert.equal(sent.at(-1).running, false);
   assert.equal(context.sidebarAttentionState(context.sidebar.pinnedThreads[0]), "waiting");
   assert.equal(context.sidebarAttentionState(context.sidebar.projects[0].threads[0]), "waiting");
   context.thread.hasUnreadTurn = false;
   context.syncWorkspaceSidePanelState(true);
   assert.equal(sent.at(-1).unread, false, "等待请求不借用正文未读");
-  assert.equal(sent.at(-1).displayStatus.state, "waiting", "正文已读不能消除审批、问答提醒");
+  assert.equal(sent.at(-1).displayStatus.state, "approval", "正文已读不能消除审批、问答提醒");
   context.applyBlockingRequestsSnapshot(row.id, [question], snapshot(2));
+  assert.equal(sent.at(-1).displayStatus.state, "reply", "审批处理后自动露出仍未回答的提问");
   const late = { id: row.id, requests: [approval, question], ...snapshot(1) };
   context.mergeBlockingRequestsRead(row.id, late, 0);
   assert.deepEqual(Array.from(late.requests, request => request.id), [question.id]);
@@ -18435,6 +18440,38 @@ test("主会话保留背景透明度与铺法，侧边页不重绘图片或叠�
 
 const appearanceColorModelSource = sourceSection("const appearanceContrastMin =", "const backgroundOpacityMin =")
   + sourceSection("function mix");
+
+test("会话状态语义色覆盖浅深与自定义主题，保持至少三比一且不改异常色", () => {
+  const context = nodeVm.createContext();
+  nodeVm.runInContext(appearanceColorModelSource, context);
+  const names = ["occupied", "reply", "scheduled", "background"];
+  const palettes = [
+    ["light", "#ffffff", "#3b3b3b", 45],
+    ["dark", "#1e1e1e", "#cccccc", 60],
+    ["light", "#e7dfca", "#353027", 0],
+    ["dark", "#3f293a", "#f8e8f2", 100],
+    ["light", "#222222", "#eeeeee", 100],
+    ["dark", "#fafafa", "#292929", 45]
+  ];
+  for (const [theme, background, foreground, contrast] of palettes) {
+    const palette = { background, foreground, contrast, accent: "#16a34a" };
+    const colors = context.appearanceThemeColors(theme, palette);
+    const alpha = Number(Math.min(1, Math.max(0,
+      (theme === "dark" ? .06 : .04) + .03 * context.appearanceContrast(theme, contrast))).toFixed(3));
+    const selected = context.mixColor(colors.side, foreground, alpha);
+    for (const name of names) {
+      const color = colors[`session-status-${name}`];
+      for (const surface of [colors.side, colors.bg, colors["control-bg"], selected])
+        assert.ok(context.appearanceContrastRatio(color, surface) >= 3,
+          `${theme} ${background} ${name} 对 ${surface} 可辨认`);
+    }
+    assert.equal(colors.danger, theme === "dark" ? "#ff9c97" : "#b42318");
+  }
+  const light = context.appearanceThemeColors("light", { background: "#ffffff", foreground: "#3b3b3b", contrast: 45 });
+  const dark = context.appearanceThemeColors("dark", { background: "#1e1e1e", foreground: "#cccccc", contrast: 60 });
+  assert.equal(light["session-status-reply"], "#626b77");
+  assert.equal(dark["session-status-reply"], "#e6e8ed");
+});
 
 test("普通主按钮保留按钮色并按程序背景选择文字", () => {
   const context = nodeVm.createContext();

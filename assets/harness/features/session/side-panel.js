@@ -106,7 +106,7 @@ export function syncWorkspaceSidePanelState(force = false) {
   const status = thread.status?.status || thread.status;
   const type = typeof status === "string" ? status : status?.type;
   const attention = sidebarAttentionState(thread);
-  // 用户要求侧边完整同步七种状态；外部占用优先显示锁，等待使用问号气泡，不借正文未读表达。
+  // 用户确认侧边完整同步审批、回复、后台任务等展示状态，不借正文未读表达待处理请求。
   const displayStatus = sessionStatusPresentation(thread);
   const unread = sidePanelUnread(attention);
   const title = typeof thread.title === "string" ? thread.title : undefined;

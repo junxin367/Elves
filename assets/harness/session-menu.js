@@ -565,7 +565,7 @@ export function mountSessionMenu({
       const button = itemButton(nonempty(item.title) ? item.title : "新建侧边会话", openSideThread, [item], "", item, { keepMenu: true });
       button.classList.add("session-related-menu-thread");
       const status = sessionStatusPresentation(item);
-      // 用户要求侧边列表与主列表统一七种状态，占用优先显示锁，审批不能再合并成未读。
+      // 用户确认侧边列表与主列表共用状态优先级；审批、回复及后台任务各用独立图形和主题配色。
       if (status.state !== "idle") {
         const mark = status.icon ? icon(status.icon) : element("span");
         mark.classList.add("session-related-menu-state", status.state);

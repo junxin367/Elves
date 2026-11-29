@@ -915,12 +915,13 @@ test("侧边 iframe 的已读确认转交给外层，只认自身 iframe 与线�
   assert.deepEqual(read, ["side-a", "side-a"], "释放后监听已移除");
 });
 
-test("侧边初次打开已有审批或问答时显示问号气泡，普通文件标签保持图标", () => {
-  for (const extra of [{ priority: { attentionState: "waiting" } },
-    { requests: [{ id: "question", method: "remote/requestUserInputAsync" }] }]) {
+test("侧边初次打开区分审批、回复及类型未知的等待，普通文件标签保持图标", () => {
+  for (const [state, extra] of [["waiting", { priority: { attentionState: "waiting" } }],
+    ["approval", { requests: [{ method: "item/permissions/requestApproval" }] }],
+    ["reply", { requests: [{ id: "question", method: "remote/requestUserInputAsync" }] }]]) {
     const h = harness();
     h.api.openSideThread({ id: "side-a", title: "待处理", ...extra });
-    assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("waiting"), true);
+    assert.equal(h.tablist.children[0].children[0].children[0].classList.contains(state), true);
     assert.equal(h.tablist.children[0].children[0].children[0].classList.contains("unread"), false);
     h.api.openFile("src/app.js");
     assert.equal(h.tablist.children[1].children[0].children[0].classList.contains("unread"), false);
@@ -928,15 +929,17 @@ test("侧边初次打开已有审批或问答时显示问号气泡，普通文�
   }
 });
 
-test("侧边标签按统一七状态显示，后台异常与定时更新保留原页面和选中项", () => {
+test("侧边标签按统一九状态显示，后台异常与定时更新保留原页面和选中项", () => {
   const updates = [], h = harness({ onSideThreadState: (id, value) => updates.push({ id, value }) });
   const schedule = { count: 2, nextSendAtMs: Date.now() + 60_000 };
   const cases = [
-    ["waiting", { running: true, hasUnreadTurn: true, requests: [{ method: "item/permissions/requestApproval" }] }],
+    ["approval", { running: true, hasUnreadTurn: true, requests: [{ method: "item/permissions/requestApproval" }] }],
+    ["reply", { requests: [{ method: "item/tool/requestUserInput" }] }],
     ["active", { running: true, hasUnreadTurn: true, scheduledMessageSummary: schedule }],
     ["error", { lastTurnOutcome: { status: "failed", kind: "rateLimit" }, hasUnreadTurn: true }],
     ["unread", { hasUnreadTurn: true, scheduledMessageSummary: schedule }],
     ["scheduled", { scheduledMessageSummary: schedule }],
+    ["background", { backgroundTaskItems: [{ id: "native-task", status: "running" }], scheduledMessageSummary: schedule }],
     ["occupied", { externalWriter: true, running: true, hasUnreadTurn: true,
       requests: [{ method: "item/permissions/requestApproval" }], scheduledMessageSummary: schedule }],
     ["idle", {}],
@@ -953,12 +956,12 @@ test("侧边标签按统一七状态显示，后台异常与定时更新保留�
   h.state.threadId = "other-parent"; h.api.updateContext(); h.api.openFile("other.md");
   const selected = h.selected();
   const event = { source: frame.contentWindow, origin: "http://127.0.0.1:45222",
-    data: { type: "codex-elves-side-panel-state", threadId: "side-waiting", running: false, unread: false,
+    data: { type: "codex-elves-side-panel-state", threadId: "side-approval", running: false, unread: false,
       displayStatus: { state: "error", label: "触发流量限制" } } };
   h.message(event);
   assert.equal(tab.children[0].children[0].getAttribute("data-state"), "error");
   assert.match(tab.children[0].title, /触发流量限制/);
-  assert.equal(updates.at(-1).id, "side-waiting");
+  assert.equal(updates.at(-1).id, "side-approval");
   assert.equal(h.selected(), selected);
   assert.equal(frame.savedDraft, "保留草稿");
   h.message({ ...event, data: { ...event.data, displayStatus: { state: "unknown", label: "非法状态" } } });
@@ -973,7 +976,7 @@ test("占用锁只认明确外部持有，解除后恢复剩余状态且隐藏�
     assert.equal(sessionStatusPresentation(detail).state, "idle");
   const schedule = { count: 1, nextSendAtMs: Date.now() + 60_000 };
   for (const [detail, expected] of [
-    [{ requests: [{ method: "item/tool/requestUserInput" }] }, "waiting"],
+    [{ requests: [{ method: "item/tool/requestUserInput" }] }, "reply"],
     [{ running: true }, "active"], [{ lastTurnOutcome: { status: "failed" } }, "error"],
     [{ hasUnreadTurn: true }, "unread"], [{ scheduledMessageSummary: schedule }, "scheduled"], [{}, "idle"],
   ]) {
@@ -1021,6 +1024,68 @@ test("侧边定时摘要按版本更新，取消后的旧 iframe 和旧目录不
     scheduledMessageRevision: 11 });
   assert.equal(symbol.getAttribute("data-state"), "scheduled");
   h.api.dispose();
+});
+
+test("九状态逐级回落：审批优先回复，未读优先后台，隐藏状态不被展示判断清除", () => {
+  const task = { id: "native-background", kind: "shell", status: "running" };
+  const item = {
+    externalWriter: true, running: true, hasUnreadTurn: true,
+    requests: [{ method: "item/tool/requestUserInput" }, { method: "item/permissions/requestApproval" }],
+    lastTurnOutcome: { status: "failed" }, backgroundTaskItems: [task],
+    scheduledMessageSummary: { count: 1, nextSendAtMs: Date.now() + 60_000 }
+  };
+  const state = expected => {
+    const before = structuredClone(item), shown = sessionStatusPresentation(item);
+    assert.equal(shown.state, expected);
+    assert.deepEqual(item, before, "展示不能消费未读、请求、后台任务或定时摘要");
+    return shown;
+  };
+  state("occupied"); item.externalWriter = false;
+  assert.equal(state("approval").label, "等待你的回复或审批");
+  item.requests.pop(); state("reply");
+  item.requests = []; state("active");
+  item.running = false; state("error");
+  item.lastTurnOutcome = null; state("unread");
+  item.hasUnreadTurn = false;
+  assert.equal(state("background").label, "后台任务运行中 · 1 项");
+  item.backgroundTaskItems = []; state("scheduled");
+  item.scheduledMessageSummary = null; state("idle");
+});
+
+test("后台图标只接受原生任务明细或摘要，空明细撤下旧摘要且不会覆盖未读", () => {
+  for (const item of [
+    { queuedMessages: [{ id: "queued" }], turns: [{ status: "completed" }] },
+    { backgroundTaskItems: [], backgroundTasks: "3 shells" },
+    { backgroundTaskItems: [{ id: "done", status: "completed" }] },
+    { backgroundTaskItems: [{ id: "ambient", status: "running", ambient: true }] },
+    { backgroundTasks: "0 shells" }
+  ]) assert.equal(sessionStatusPresentation(item).state, "idle");
+  assert.equal(sessionStatusPresentation({ backgroundTasks: "2 shells, 1 monitor" }).label, "后台任务运行中 · 3 项");
+  assert.equal(sessionStatusPresentation({ hasUnreadTurn: true, backgroundTasks: "1 shell" }).state, "unread");
+  const h = harness(), snapshot = { backgroundTaskItems: [{ id: "task", status: "running" }] };
+  h.api.openSideThread({ id: "background-side", title: "后台侧边", ...snapshot, hasUnreadTurn: true });
+  const symbol = h.tablist.children[0].children[0].children[0];
+  assert.equal(symbol.getAttribute("data-state"), "unread");
+  h.api.updateThreadStatus("background-side", { ...snapshot, hasUnreadTurn: false });
+  assert.equal(symbol.getAttribute("data-state"), "background");
+  assert.equal(symbol.classList.contains("unread"), false);
+  h.api.updateThreadStatus("background-side", { backgroundTaskItems: [] });
+  assert.equal(symbol.getAttribute("data-state"), "idle");
+  assert.equal(symbol.classList.contains("background"), false);
+  h.api.dispose();
+});
+
+test("父会话的回复不会盖住侧边审批，未知等待保留综合提示且 iframe 不能自选图标", () => {
+  const item = { requests: [{ method: "remote/requestUserInputAsync" }],
+    sideThreadAttention: { waiting: true, approval: true } };
+  assert.deepEqual(sessionStatusPresentation(item),
+    { state: "approval", label: "等待你的回复或审批", icon: "textCheck" });
+  item.sideThreadAttention = { waiting: true, reply: true };
+  assert.equal(sessionStatusPresentation(item).state, "reply");
+  assert.equal(sessionStatusPresentation(item).label, "等待你的回复");
+  assert.equal(sessionStatusPresentation({ priority: { attentionState: "waiting" } }).state, "waiting");
+  for (const [state, icon] of [["approval", "textCheck"], ["reply", "chatMore"], ["background", "terminal"]])
+    assert.equal(normalizeSessionStatus({ state, label: "说明", icon: "<script>" }).icon, icon);
 });
 
 test("手机、Android 和侧边页面本身不嵌套会话标签，非法目标不创建页面", () => {
