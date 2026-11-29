@@ -88,7 +88,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 
 ### 菜单内容组件
 
-菜单的适用范围、字号、尺寸、状态和业务例外统一遵循[统一菜单组件](../core/product-behavior.md#统一菜单组件)。`ui/menu-parts.js` 提供原生 DOM 内容组件，`style.css` 的 `.ui-menu`、`.menu-*` 类提供公共外观；只有显式接入的弹出内容采用这些规则，常驻分组菜单和其他信息浮层不受影响。
+菜单的适用范围、字号、尺寸、状态和业务例外统一遵循[统一菜单组件](../core/product-behavior.md#统一菜单组件)。`ui/menu-parts.js` 提供原生 DOM 内容组件，`style.css` 的 `.ui-menu`、`.menu-*` 类提供公共外观。常驻会话菜单保留独立结构和交互，尺寸直接复用 `--menu-padding`、`--menu-item-height`、`--menu-item-padding-block/inline`、`--menu-item-gap`；其他常驻分组菜单和信息浮层不受影响。
 
 - `createMenuSurface` 创建菜单表面；`createMenuGroup`、`createMenuSeparator`、`createMenuTitle`、`createMenuDescription`、`createMenuEmpty` 提供分组和文字结构。
 - `createMenuItem` 接收主文字、说明、`icon` / `renderIcon`、禁用、危险语义、子菜单标记与动作回调。`descriptionPlacement` 默认为 `below`，“＋”定时发送、压缩与目标显式传 `inline`。`role` 与 `selected` 表达选择语义，勾选保留等宽占位；Slash 传 `showCheck: false`，活动项及 `aria-activedescendant` 仍由编辑器管理。

@@ -1932,18 +1932,19 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 
 /* session-related-menu
  * 用户要求常驻会话菜单同样按统一比例取整缩放：容器及条目（含侧边右键关闭项）复用 --menu-font-size（92.86%），
- * 分组名称与标题动作按钮按规范最小比例 --menu-description-font-size（78.57%）处理，窄屏不再单独减 1px，容器宽度与布局不变。 */
+ * 分组名称与标题动作按钮按规范最小比例 --menu-description-font-size（78.57%）处理，窄屏不再单独减 1px。
+ * 用户要求浏览器、任务记录与其他条目统一尺寸：全端复用公共菜单的最小 32px 行高、5px 10px 内边距、8px 内容间距，
+ * 容器及分隔线上下留白复用 4px；大字号按公共菜单 1.4 行高自然撑高，标题操作图标、宽度、定位及层级行为保持各自规则。 */
 .session-related-menu-layer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;color:var(--text);z-index:var(--layer-session-menu);overflow:visible}
 .session-related-menu-layer[hidden],.session-related-menu-context[hidden]{display:none}
 .session-related-menu-suspended{display:none!important;pointer-events:none!important}
 .session-related-menu-layer::backdrop{background:transparent}
-.session-related-menu{position:fixed;inset:auto;display:block;width:300px;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;margin:0;padding:5px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup,12px);box-shadow:0 8px 28px #0002;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:var(--menu-font-size);line-height:1.5;text-align:left}
-.session-related-menu-group{min-width:0;margin:0;padding:0 0 5px}
-.session-related-menu-group+.session-related-menu-group{padding-top:5px;border-top:1px solid var(--line)}
+.session-related-menu{position:fixed;inset:auto;display:block;width:300px;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;margin:0;padding:var(--menu-padding);background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup,12px);box-shadow:0 8px 28px #0002;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:var(--menu-font-size);line-height:1.4;text-align:left}
+.session-related-menu-group{min-width:0;margin:0;padding:0}
+.session-related-menu-group+.session-related-menu-group{margin-top:var(--menu-padding);padding-top:var(--menu-padding);border-top:1px solid var(--line)}
 .session-related-menu-heading{flex:1;min-width:0;margin:0;color:var(--muted);font-size:var(--menu-description-font-size);font-weight:500;text-align:left}
-.session-related-menu-group-header{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;padding:7px 9px 4px}
-.session-related-menu-item{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;min-height:40px;margin:0;padding:8px 9px;border:0;border-radius:var(--radius-control,8px);background:transparent;color:var(--text);font:inherit;line-height:1.5;text-align:left;touch-action:pan-y;-webkit-touch-callout:none}
-.session-related-menu-item:is([data-menu-key="changes"],[data-menu-key="files"]),.session-related-menu-item.session-related-menu-thread{min-height:32px;padding:4px 9px}
+.session-related-menu-group-header{display:flex;align-items:center;justify-content:space-between;gap:var(--menu-item-gap);min-width:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline)}
+.session-related-menu-item{display:flex;align-items:center;justify-content:space-between;gap:var(--menu-item-gap);width:100%;min-width:0;min-height:var(--menu-item-height);margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control,8px);background:transparent;color:var(--text);font:inherit;line-height:1.4;text-align:left;touch-action:pan-y;-webkit-touch-callout:none}
 .session-related-menu-item:hover,.session-related-menu-item:focus-visible{background:var(--hover)}
 .session-related-menu-item:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
 .session-related-menu-item:disabled{opacity:.45;cursor:not-allowed}
@@ -1957,7 +1958,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-time{flex-shrink:0;color:var(--muted);font-size:inherit;font-variant-numeric:tabular-nums;white-space:nowrap}
 /* 用户要求任务名称前有图标、右侧仅显示执行时间；任务行是只读列表，不显示点击、停止或详情操作。 */
 .session-related-menu-background-count{flex-shrink:0;color:var(--muted);font-size:var(--menu-description-font-size);font-variant-numeric:tabular-nums}
-.session-related-menu-item.session-related-menu-background-task{min-height:32px;padding:4px 9px;gap:8px;cursor:default;user-select:text}
+.session-related-menu-item.session-related-menu-background-task{cursor:default;user-select:text}
 .session-related-menu-item.session-related-menu-background-task:hover{background:transparent}
 .session-related-menu-item.session-related-menu-background-task:is(button){cursor:pointer;user-select:none}
 .session-related-menu-item.session-related-menu-background-task:is(button):is(:hover,:focus-visible){background:var(--hover)}
@@ -1972,15 +1973,14 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-state:is(.occupied,.scheduled){color:var(--muted)}
 .session-related-menu-state.unread{width:6px;height:6px;background:#3076df}
 @media(prefers-reduced-motion:reduce){.session-related-menu-running{animation:none}}
-.session-related-menu-completed,.session-related-menu-status{margin:0;padding:6px 9px;color:var(--muted);font-size:inherit;line-height:1.6;text-align:left;overflow-wrap:anywhere}
-.session-related-menu-completed{display:flex;align-items:center;gap:6px;min-height:32px;padding:4px 9px}
+.session-related-menu-completed,.session-related-menu-status{margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);color:var(--muted);font-size:inherit;line-height:1.6;text-align:left;overflow-wrap:anywhere}
+.session-related-menu-completed{display:flex;align-items:center;gap:var(--menu-item-gap);min-height:var(--menu-item-height);line-height:1.4}
 .session-related-menu-completed-icons{display:inline-flex;align-items:center;gap:2px;min-width:0;overflow:hidden;line-height:1}
 .session-related-menu-agent-icon{width:1.1em;height:1.1em}
 .session-related-menu-completed-count{min-width:0;font-variant-numeric:tabular-nums}
-.session-related-menu-status{padding-top:9px;border-top:1px solid var(--line)}
-.session-related-menu-context{z-index:1;padding:4px}
+.session-related-menu-status{margin-top:var(--menu-padding);border-top:1px solid var(--line)}
+.session-related-menu-context{z-index:1;padding:var(--menu-padding)}
 .session-related-menu-danger{color:var(--danger)}
-@media(pointer:coarse){.session-related-menu-item{min-height:44px}}
 /* /session-related-menu */
 .session-files-screen .session-tools-page{min-height:0}
 .session-files-list{padding:2px 6px 12px}
