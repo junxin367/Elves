@@ -21,6 +21,7 @@ const STATE_FILES: &[&str] = &[
     "remote-access-receipts.journal",
     "remote-claude-sessions.json",
     "remote-harness-state.json",
+    "remote-harness-task-records.json",
     "remote-antigravity-sessions.json",
 ];
 const STATE_DIRECTORIES: &[&str] = &["claude-session-turns", "antigravity-session-turns"];

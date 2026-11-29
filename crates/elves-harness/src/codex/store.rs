@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 
 use super::super::{HarnessAuthorization, now_ms};
 
+/// 旧版误收为后台任务的终端记录（原主存档的 `taskRecords`）的单独存档，格式与原字段值相同，
+/// 回退旧版本时可手工放回主存档。规则见 `Data::task_records` 与 `Store::sync_task_records`。
+const TASK_RECORDS_FILE: &str = "remote-harness-task-records.json";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Queued {
@@ -158,6 +162,10 @@ pub(super) struct Data {
     /// 交接给下一个 Harness 的后台终端，键为 `会话ID:条目ID`；见 OpenCommand。
     pub background_commands: BTreeMap<String, OpenCommand>,
     /// 旧版曾把运行终端误收为后台任务。保留存档往返，但缺少转后台证据，不再新增或用于展示。
+    /// 用户要求（2026-11-29）这部分旧数据不再随每次提交复制、重写（实测占主存档 4.75 MB 中的 3.85 MB）：
+    /// 正文移到 `remote-harness-task-records.json`，主存档不再写出该字段。这里只作迁移入口：
+    /// 从旧主存档读到的、或测试写入的记录，在打开存档或下一次提交时并入单独存档后清空。
+    #[serde(skip_serializing)]
     pub task_records: BTreeMap<String, Vec<Value>>,
     /// 手动压缩临时切往独立压缩模型后待恢复的原会话模型，按会话持久化防止重启遗留。
     pub compaction_model_restores: BTreeMap<String, CompactionModelRestore>,
@@ -171,6 +179,10 @@ pub(super) struct Store {
     pub path: PathBuf,
     pub data: Data,
     pub revision: u64,
+    /// 旧后台任务记录单独存档的路径，以及其中有记录的会话 ID。平时不读不写该文件，
+    /// 只有迁移入口有内容或这些会话被删除时，才在同一次提交里改写。
+    task_records_path: PathBuf,
+    task_record_threads: BTreeSet<String>,
 }
 
 impl Store {
@@ -220,11 +232,67 @@ impl Store {
                 }
             }
         }
-        Ok(Self {
+        let task_records_path = directory.join(TASK_RECORDS_FILE);
+        let task_record_threads = match read_task_records(&task_records_path) {
+            Ok(records) => records.into_keys().collect(),
+            Err(error) => {
+                // 读不到单独存档只影响这些不展示的旧记录；不阻止启动，删除会话时会再读一次。
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.task_records_unreadable",
+                    json!({"path":task_records_path.display().to_string(),"error":format!("{error:#}")}),
+                );
+                BTreeSet::new()
+            }
+        };
+        let mut store = Self {
             path,
             data,
             revision: 1,
-        })
+            task_records_path,
+            task_record_threads,
+        };
+        if !store.data.task_records.is_empty() {
+            // 旧主存档内联的 taskRecords：并入单独存档并重写主存档。失败只记日志，迁移入口仍留在内存，
+            // 下一次提交会再试；不能因为这部分旧数据让 Harness 启动失败。
+            if let Err(error) = store.commit(|_| Ok(())) {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.task_records_migration_failed",
+                    json!({"error":format!("{error:#}")}),
+                );
+            }
+        }
+        Ok(store)
+    }
+
+    /// 有记录的会话数（内存观测用）。
+    pub fn task_record_thread_count(&self) -> usize {
+        self.task_record_threads.len()
+    }
+
+    /// 把迁移入口里的记录并入单独存档，并删掉已删除会话的记录；两者都没有时不读写文件。
+    /// 在写主存档之前调用：单独存档写失败时整个提交失败，内存与主存档都保持原样。
+    fn sync_task_records(&mut self, next: &mut Data) -> anyhow::Result<()> {
+        let deleted = |data: &Data, id: &str| {
+            data.deletions
+                .get(id)
+                .is_some_and(|deletion| deletion.state == "deleted")
+        };
+        let cleanup = self
+            .task_record_threads
+            .iter()
+            .any(|id| deleted(next, id));
+        if next.task_records.is_empty() && !cleanup {
+            return Ok(());
+        }
+        let mut records = read_task_records(&self.task_records_path)?;
+        merge_task_records(&mut records, &next.task_records);
+        // 已删除会话的记录不能留在磁盘上，迁移入口带来的同样剔除。
+        records.retain(|id, _| !deleted(next, id));
+        crate::settings::atomic_write(&self.task_records_path, &serde_json::to_vec(&records)?)
+            .context("保存旧后台任务记录失败")?;
+        self.task_record_threads = records.into_keys().collect();
+        next.task_records.clear();
+        Ok(())
     }
 
     pub fn commit<T>(
@@ -260,6 +328,7 @@ impl Store {
         while next.answered_questions.len() > 4096 {
             next.answered_questions.pop_first();
         }
+        self.sync_task_records(&mut next)?;
         let bytes = serde_json::to_vec(&next)?;
         anyhow::ensure!(
             bytes.len() <= 64 * 1024 * 1024,
@@ -273,6 +342,47 @@ impl Store {
 
     pub fn queue(&self, thread_id: &str, epoch: &str) -> Value {
         self.data.queue(thread_id, epoch, self.revision)
+    }
+}
+
+/// 读取旧后台任务记录的单独存档。文件不存在时为空；内容损坏时先另存原文件、再换成空存档，
+/// 原内容可从 `.corrupt-<时间戳>` 找回，之后的启动不会重复另存。
+fn read_task_records(path: &Path) -> anyhow::Result<BTreeMap<String, Vec<Value>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("读取旧后台任务记录 {} 失败", path.display()));
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(records) => Ok(records),
+        Err(error) => {
+            let copy = crate::settings::quarantine_corrupt_file(path)?;
+            crate::settings::atomic_write(path, b"{}")?;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.task_records_corrupt",
+                json!({"path":path.display().to_string(),"copy":copy.display().to_string(),
+                    "error":error.to_string()}),
+            );
+            Ok(BTreeMap::new())
+        }
+    }
+}
+
+/// 按会话合并记录，已有的相同记录不重复追加（迁移中断后重放时保持幂等）。
+fn merge_task_records(
+    target: &mut BTreeMap<String, Vec<Value>>,
+    inbox: &BTreeMap<String, Vec<Value>>,
+) {
+    for (thread, records) in inbox {
+        let existing = target.entry(thread.clone()).or_default();
+        for record in records {
+            if !existing.contains(record) {
+                existing.push(record.clone());
+            }
+        }
     }
 }
 
@@ -534,6 +644,113 @@ mod tests {
         );
         assert!(store.data.thread_pins.is_empty());
         assert_eq!(store.revision, revision);
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn legacy_inline_task_records_move_to_their_own_file_and_stay_out_of_commits() {
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("remote-harness-state.json");
+        let side = directory.path().join(TASK_RECORDS_FILE);
+        let legacy = json!({"a":[{"id":"A","status":"completed","command":"git status"}],
+            "b":[{"id":"B","status":"unknown"}]});
+        std::fs::write(
+            &main,
+            serde_json::to_vec(&json!({"threadPins":["pinned"],"taskRecords":legacy})).unwrap(),
+        )
+        .unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        assert_eq!(read_json(&side), legacy, "旧记录原样移到单独存档");
+        let rewritten = read_json(&main);
+        assert!(rewritten.get("taskRecords").is_none(), "打开时立即重写主存档");
+        assert_eq!(rewritten["threadPins"], json!(["pinned"]));
+        assert!(store.data.task_records.is_empty(), "内存不再保留旧记录正文");
+        assert_eq!(store.task_record_thread_count(), 2);
+        // 普通提交不读写单独存档：把它换成无效内容，提交后应原样不动。
+        std::fs::write(&side, b"not-json").unwrap();
+        store
+            .commit(|data| {
+                data.thread_pins.insert("other".into());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&side).unwrap(), b"not-json");
+        assert!(read_json(&main).get("taskRecords").is_none());
+        std::fs::write(&side, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let reopened = Store::open(directory.path()).unwrap();
+        assert_eq!(reopened.task_record_thread_count(), 2);
+        assert_eq!(read_json(&side), legacy, "重复打开保持幂等");
+    }
+
+    #[test]
+    fn deleting_a_thread_removes_its_legacy_task_records_from_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let side = directory.path().join(TASK_RECORDS_FILE);
+        let mut store = Store::open(directory.path()).unwrap();
+        store
+            .commit(|data| {
+                data.task_records.insert("a".into(), vec![json!({"id":"A"})]);
+                data.task_records.insert("b".into(), vec![json!({"id":"B"})]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read_json(&side), json!({"a":[{"id":"A"}],"b":[{"id":"B"}]}));
+        // 同一条记录再次进入迁移入口（如迁移中断后重放）不重复追加。
+        store
+            .commit(|data| {
+                data.task_records.insert("a".into(), vec![json!({"id":"A"})]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read_json(&side)["a"].as_array().unwrap().len(), 1);
+        store
+            .commit(|data| {
+                data.deletions.insert(
+                    "a".into(),
+                    Deletion {
+                        state: "deleted".into(),
+                        device_id: String::new(),
+                        request_id: None,
+                        cleanup_pending: false,
+                        attached_to_thread_id: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read_json(&side), json!({"b":[{"id":"B"}]}), "已删除会话的旧记录不能留在磁盘上");
+        assert_eq!(store.task_record_thread_count(), 1);
+    }
+
+    #[test]
+    fn corrupt_task_records_file_is_preserved_and_does_not_block_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let side = directory.path().join(TASK_RECORDS_FILE);
+        std::fs::write(&side, b"{broken").unwrap();
+        let copies = || {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{TASK_RECORDS_FILE}.corrupt-"))
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(store.task_record_thread_count(), 0);
+        let preserved = copies();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(std::fs::read(&preserved[0]).unwrap(), b"{broken");
+        assert_eq!(std::fs::read(&side).unwrap(), b"{}");
+        Store::open(directory.path()).unwrap();
+        assert_eq!(copies().len(), 1, "已另存过的损坏文件不会在每次启动重复另存");
     }
 
     #[test]

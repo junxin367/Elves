@@ -16,11 +16,6 @@ const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const USAGE_RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
-const PRICE_SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-const PRICE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-const PRICE_RETRY: Duration = Duration::from_secs(5 * 60);
-const MAX_PRICE_BYTES: usize = 16 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
 const TIMEZONE_PROBE: &str = r#"printf '__CODEX_ELVES_TZ__%s\n' "${TZ-}"; printf '__CODEX_ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__CODEX_ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
@@ -40,14 +35,6 @@ pub(super) struct CachedLocalUsage {
     windows: Value,
     // 同一窗口最近一次成功的统计及其采集时间（毫秒），保留 72 小时供普通读取附带。
     retained: Option<(u64, Value)>,
-}
-
-#[derive(Default)]
-pub(super) struct PriceCache {
-    loaded: bool,
-    fetched_at: u64,
-    attempted: Option<Instant>,
-    models: Value,
 }
 
 impl Claude {
@@ -280,8 +267,9 @@ impl Claude {
                 .await
                 .unwrap_or(Value::Null);
         }
-        let prices = self.local_usage_prices().await;
-        let metrics = local_metrics(config, windows.clone(), prices)
+        // 公开价格表由 public_prices.rs 统一下载与缓存（24 小时刷新，失败沿用旧表并 5 分钟后重试）。
+        let prices = crate::public_prices::load(&self.directory).await;
+        let metrics = local_metrics(config, windows.clone(), &prices)
             .await
             .unwrap_or(Value::Null);
         // 失败只让详情显示未知；不清空原生额度，不阻断会话或反复启动扫描，也不覆盖同窗口已保留的统计。
@@ -321,43 +309,6 @@ impl Claude {
             && cached.windows == metrics_scope(usage,&local_windows(usage))
             && within_retention(Some(*collected)))
         .then(|| metrics.clone())
-    }
-
-    async fn local_usage_prices(&self) -> Value {
-        let mut cache = self.usage_prices.lock().await;
-        let path = self.directory.join("claude-public-model-prices.json");
-        let now = now_ms();
-        if !cache.loaded {
-            cache.loaded = true;
-            if let Ok(bytes) = std::fs::read(&path)
-                && bytes.len() <= MAX_PRICE_BYTES
-                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-                && value["source"] == PRICE_SOURCE
-                && let Some(fetched) = value["fetchedAtMs"]
-                    .as_u64()
-                    .filter(|at| *at <= now + 30_000)
-                && let Some(models) = normalize_prices(&value["models"])
-            {
-                cache.fetched_at = fetched;
-                cache.models = models;
-            }
-        }
-        // 用户允许第三方价格表：只下载公开规则，绝不上传日志、Token、消息、账号或凭据。
-        // 每 24 小时刷新，失败最多每 5 分钟重试并沿用旧表；无价格时仍可统计 Token。
-        if (cache.models.is_null() || now.saturating_sub(cache.fetched_at) >= PRICE_TTL_MS)
-            && cache.attempted.is_none_or(|at| at.elapsed() >= PRICE_RETRY)
-        {
-            cache.attempted = Some(Instant::now());
-            if let Ok(models) = download_prices().await {
-                cache.fetched_at = now_ms();
-                cache.models = models;
-                let stored = json!({"source":PRICE_SOURCE,"fetchedAtMs":cache.fetched_at,"models":cache.models});
-                if let Ok(bytes) = serde_json::to_vec(&stored) {
-                    let _ = crate::settings::atomic_write(&path, &bytes);
-                }
-            }
-        }
-        cache.models.clone()
     }
 }
 
@@ -419,66 +370,11 @@ fn metrics_scope(usage: &Value, windows: &Value) -> Value {
         .unwrap_or_else(|| windows.clone())
 }
 
-fn normalize_prices(value: &Value) -> Option<Value> {
-    let mut models = serde_json::Map::new();
-    for (name, row) in value.as_object()? {
-        if name.len() > 256
-            || (!row["input_cost_per_token"].is_number()
-                && !row["output_cost_per_token"].is_number())
-        {
-            continue;
-        }
-        let mut prices = serde_json::Map::new();
-        for (key, value) in row.as_object()? {
-            if key.len() <= 160
-                && (key.starts_with("input_cost_per_token")
-                    || key.starts_with("output_cost_per_token")
-                    || key.starts_with("cache_read_input_token_cost")
-                    || key.starts_with("cache_creation_input_token_cost"))
-                && value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
-            {
-                prices.insert(key.clone(), value.clone());
-            } else if key == "provider_specific_entry"
-                && let Some(extra) = value.as_object()
-            {
-                let extra: serde_json::Map<String, Value> = extra
-                    .iter()
-                    .filter(|(key, value)| {
-                        key.len() <= 64 && value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                    })
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                prices.insert(key.clone(), Value::Object(extra));
-            }
-        }
-        if !prices.is_empty() {
-            models.insert(name.clone(), Value::Object(prices));
-        }
-    }
-    (!models.is_empty()).then_some(Value::Object(models))
-}
-
-async fn download_prices() -> anyhow::Result<Value> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(2))
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
-        .build()?;
-    let mut response = client.get(PRICE_SOURCE).send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len() + chunk.len() <= MAX_PRICE_BYTES,
-            "公开模型价格表过大"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    normalize_prices(&serde_json::from_slice::<Value>(&bytes)?)
-        .context("公开模型价格表不含可用价格")
-}
-
-async fn local_metrics(config: &WslConfig, windows: Value, prices: Value) -> anyhow::Result<Value> {
+async fn local_metrics(
+    config: &WslConfig,
+    windows: Value,
+    prices: &Value,
+) -> anyhow::Result<Value> {
     let mut command = Claude::wsl(config)?;
     // 独立只读 Python 采集器在目标 WSL 运行；不执行 Claude、不操作原生日志或配置。
     // 扫描预算 12 秒，外层 16 秒覆盖 WSL 启动；连同原生查询与价格下载不超过网页 60 秒读取上限。
@@ -1081,54 +977,7 @@ mod tests {
         assert_eq!(cached_usage(None, &config, false), (Some(empty), false));
     }
 
-    #[test]
-    fn public_prices_only_export_numeric_pricing_rules() {
-        let raw = json!({"sample-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000005,
-            "input_cost_per_token_above_100k_tokens_priority":0.000004,
-            "cache_creation_input_token_cost_above_1hr":0.000002,
-            "output_cost_per_token_flex":-1,"secret":"discard",
-            "provider_specific_entry":{"fast":2,"us":1.1,"unexpected":"discard"}},
-            "metadata":{"description":"discard"}});
-        let prices = normalize_prices(&raw).unwrap();
-        assert_eq!(prices["sample-model"]["provider_specific_entry"]["fast"], 2);
-        assert_eq!(
-            prices["sample-model"]["input_cost_per_token_above_100k_tokens_priority"],
-            0.000004
-        );
-        assert!(
-            prices["sample-model"]
-                .get("output_cost_per_token_flex")
-                .is_none()
-        );
-        assert!(!prices.to_string().contains("discard"));
-        assert!(normalize_prices(&json!({})).is_none());
-    }
-
-    #[tokio::test]
-    async fn public_prices_use_disk_cache_and_keep_previous_rules_during_retry_backoff() {
-        let directory = tempfile::tempdir().unwrap();
-        let models = json!({"sample-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000005}});
-        crate::settings::atomic_write(
-            &directory.path().join("claude-public-model-prices.json"),
-            &serde_json::to_vec(
-                &json!({"source":PRICE_SOURCE,"fetchedAtMs":now_ms(),"models":models}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let claude = Claude::new(directory.path()).unwrap();
-        assert_eq!(claude.local_usage_prices().await, models);
-        {
-            let mut cache = claude.usage_prices.lock().await;
-            cache.fetched_at = 1;
-            cache.attempted = Some(Instant::now());
-        }
-        assert_eq!(
-            claude.local_usage_prices().await,
-            models,
-            "失败重试期间沿用旧表，不能删除可用价格"
-        );
-    }
+    // 价格表精简、磁盘缓存与失败退避的用例随实现移到 public_prices.rs。
 
     #[tokio::test]
     async fn local_details_reuse_cache_without_scanning_and_stay_bound_to_instance_and_window() {
@@ -1192,7 +1041,7 @@ mod tests {
                 .is_null()
         );
         assert!(
-            claude.usage_prices.lock().await.attempted.is_none(),
+            !crate::public_prices::requested(directory.path()),
             "普通额度读取不下载价格、不扫描日志"
         );
         claude
@@ -1231,7 +1080,7 @@ mod tests {
             claude.local_usage(&config, &usage, true).await.is_null(),
             "已缓存的失败与从未读取必须区分，一分钟内不反复扫描"
         );
-        assert!(claude.usage_prices.lock().await.attempted.is_none());
+        assert!(!crate::public_prices::requested(directory.path()));
         assert!(
             claude.cached_local_usage(&config, &usage).await.is_none(),
             "失败不产生可随普通读取附带的详情"
@@ -1249,7 +1098,7 @@ mod tests {
             metrics,
             "失败退避期间仍返回同窗口保留的统计，且不重新扫描"
         );
-        assert!(claude.usage_prices.lock().await.attempted.is_none());
+        assert!(!crate::public_prices::requested(directory.path()));
         let changed = WslConfig {
             executable: "/other/claude".into(),
             ..config

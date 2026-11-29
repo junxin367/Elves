@@ -108,6 +108,7 @@ jobs:
         working-directory: apps/elves-management
         run: npm run vite:build
 
+      # 以下三步测试与 main-tests.yml（main 推送时运行）保持一致；增删测试命令或文件清单时两处同步修改。
       - name: Rust tests
         run: |
           cargo test --workspace --exclude elves-harness

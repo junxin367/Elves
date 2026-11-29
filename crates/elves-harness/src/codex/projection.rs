@@ -55,6 +55,8 @@ pub(super) struct Projection {
     notifications: VecDeque<Value>,
     pending_notifications: HashMap<String, Value>,
     notification_sequence: u64,
+    /// 每个主会话发出过多少次 `remote/relatedThreadsChanged`；关联子智能体缓存据此判断是否过期（见 subagents.rs）。
+    related_versions: HashMap<String, u64>,
 }
 
 impl Default for Projection {
@@ -87,6 +89,7 @@ impl Default for Projection {
             notifications: VecDeque::new(),
             pending_notifications: HashMap::new(),
             notification_sequence: 0,
+            related_versions: HashMap::new(),
         }
     }
 }
@@ -132,6 +135,11 @@ impl Projection {
         self.deleted_threads.contains(id)
     }
 
+    /// 主会话的关联版本：每次为它发出 `remote/relatedThreadsChanged` 都会递增。
+    pub fn related_version(&self, id: &str) -> u64 {
+        self.related_versions.get(id).copied().unwrap_or(0)
+    }
+
     pub fn forget_deleted_thread(&mut self, id: &str) {
         // 删除事实跨引擎重连保留；迟到的原生快照、状态和审批不能复活此 ID。
         if self.deleted_threads.insert(id.to_owned())
@@ -143,6 +151,7 @@ impl Projection {
             self.push(json!({"method":"remote/relatedThreadsChanged","params":{"threadId":parent,"closedThreadIds":[id]}}));
         }
         self.clear_side_runtime(id);
+        self.related_versions.remove(id);
         self.queue_turn_outcomes.remove(id);
         self.first_token_observations.remove(id);
         self.generation_timings.remove(id);
@@ -210,6 +219,11 @@ impl Projection {
     pub fn push(&mut self, event: Value) {
         if event["method"] == "thread/deleted" {
             self.forget_deleted_thread(event["params"]["threadId"].as_str().unwrap_or(""));
+        }
+        if event["method"] == "remote/relatedThreadsChanged"
+            && let Some(parent) = event["params"]["threadId"].as_str()
+        {
+            *self.related_versions.entry(parent.to_owned()).or_default() += 1;
         }
         self.sequence += 1;
         self.events.push_back((self.sequence, event));

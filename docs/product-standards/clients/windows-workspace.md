@@ -30,7 +30,7 @@ Harness 本机工作区默认只监听 `127.0.0.1:45223`，与网页远程入口
 
 ## 数据与资源
 
-共享配置与状态统一位于 `~/.elves/`，桌面客户端数据（窗口状态 `settings.json`、WebView2 缓存及公开资源缓存）位于 `~/.elves/desktop/`，CLI Wrapper 目录位于 `~/.elves/cli/`。客户端启动不再直接读写旧版目录；安装包阶段自动识别旧版目录（`~/.codex-session-delete/`、`%LOCALAPPDATA%\com.elves.app\` 或 `%LOCALAPPDATA%\com.codexelves.remote\`、`~/.codex-elves-cli/`）并将持久数据单向同步到 `~/.elves/`，跳过运行态锁/端点/套接字，且完整保留旧版目录不变。`desktop/settings.json` 只保存窗口状态，不保存服务地址。
+共享配置与状态统一位于 `~/.elves/`，桌面客户端数据（窗口状态 `settings.json`、WebView2 缓存及公开资源缓存）位于 `~/.elves/desktop/`，CLI Wrapper 目录位于 `~/.elves/cli/`。客户端启动不再直接读写旧版目录；安装包阶段自动识别旧版目录（`~/.codex-session-delete/`、`%LOCALAPPDATA%\com.elves.app\` 或 `%LOCALAPPDATA%\com.codexelves.remote\`、`~/.codex-elves-cli/`）并将持久数据单向同步到 `~/.elves/`，跳过运行态锁/端点/套接字，以及已删除功能留下的数据（旧版自动更新安装包 `updates/`、任务看板 WebView2 数据 `task-board-webview2/`、注入皮肤图片 `skin-images/`、旧产品名日志 `codex-plus.log`），且完整保留旧版目录不变。`desktop/settings.json` 只保存窗口状态，不保存服务地址。
 
 开发验收可用绝对路径环境变量 `ELVES_DATA_DIR` 隔离客户端数据，用 `ELVES_STATE_DIR` 隔离 Harness 状态。两者须同时设置，不能用隔离客户端目录代替隔离后台设置。
 

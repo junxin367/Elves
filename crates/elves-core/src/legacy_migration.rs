@@ -35,10 +35,21 @@ const STATE_SKIP_ROOT_DIRS: &[&str] = &[
     "remote-access-runtime",
     "desktop",
     "cli",
+    // 以下为已删除功能留下的数据，新版不读取。2026-11-29 架构检查实测：本机 `~/.elves` 中这几项与旧目录
+    // `~/.codex-session-delete` 的同名项大小完全一致，是迁移整份复制过来的，连同下方 `codex-plus.log` 约 0.6 GB。
+    // 旧目录原样保留，这里只是不再复制。
+    // 旧版自动更新下载的安装包（实测约 350 MB）；帮助菜单已不提供更新入口。
+    "updates",
+    // 已删除的任务看板窗口的 WebView2 数据（实测约 108 MB）。
+    "task-board-webview2",
+    // 已删除的 Codex App 注入皮肤图片。
+    "skin-images",
 ];
 
 /// 共享状态目录根部需要跳过的运行态端点、锁文件与内置临时脚本。
 const STATE_SKIP_ROOT_FILES: &[&str] = &[
+    // 旧产品名的日志（实测约 143 MB），新版不读取；原因见 `STATE_SKIP_ROOT_DIRS` 末尾的说明。
+    "codex-plus.log",
     "harness-service.json",
     "harness-service.lock",
     "remote-access-service.json",
@@ -1028,6 +1039,18 @@ mod tests {
         fs::write(legacy_state.join("locks").join("45221.lock"), "").unwrap();
         fs::write(legacy_state.join("tool-runtime").join("rg.exe"), "bin").unwrap();
         fs::write(legacy_state.join("desktop-input-files").join("tmp.bin"), "tmp").unwrap();
+        // 已删除功能留下的数据：旧更新安装包、任务看板 WebView2、注入皮肤和旧产品名日志。
+        for directory in ["updates", "task-board-webview2/EBWebView", "skin-images"] {
+            fs::create_dir_all(legacy_state.join(directory)).unwrap();
+        }
+        fs::write(legacy_state.join("updates/Elves-setup.exe"), "installer").unwrap();
+        fs::write(
+            legacy_state.join("task-board-webview2/EBWebView/Local State"),
+            "{}",
+        )
+        .unwrap();
+        fs::write(legacy_state.join("skin-images/skin.png"), "png").unwrap();
+        fs::write(legacy_state.join("codex-plus.log"), "old log").unwrap();
 
         // 构造旧版桌面客户端目录（含设置、WebView2 持久数据和应跳过的缓存）
         fs::create_dir_all(legacy_desktop.join("webview/EBWebView/Default/Local Storage")).unwrap();
@@ -1097,6 +1120,18 @@ mod tests {
         assert!(!target_state.join("locks").exists());
         assert!(!target_state.join("tool-runtime").exists());
         assert!(!target_state.join("desktop-input-files").exists());
+        for obsolete in [
+            "updates",
+            "task-board-webview2",
+            "skin-images",
+            "codex-plus.log",
+        ] {
+            assert!(!target_state.join(obsolete).exists(), "{obsolete} 不再复制");
+            assert!(
+                legacy_state.join(obsolete).exists(),
+                "{obsolete} 在旧目录原样保留"
+            );
+        }
 
         // 新版桌面目录已复制配置与 WebView2 持久存储，跳过缓存和锁
         assert_eq!(

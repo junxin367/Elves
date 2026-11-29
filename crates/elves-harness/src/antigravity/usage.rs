@@ -24,11 +24,6 @@ const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const USAGE_RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_USAGE_OUTPUT: u64 = 256 * 1024;
-const PRICE_SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-const PRICE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-const PRICE_RETRY: Duration = Duration::from_secs(5 * 60);
-const MAX_PRICE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
@@ -47,14 +42,6 @@ pub(super) struct CachedLocalQuotaMetrics {
     pub(super) checked: Instant,
     pub(super) windows: Value,
     pub(super) retained: Option<(u64, Value)>,
-}
-
-#[derive(Default)]
-pub(super) struct QuotaPriceCache {
-    loaded: bool,
-    fetched_at: u64,
-    attempted: Option<Instant>,
-    models: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +283,8 @@ impl Antigravity {
         let Some(gemini_root) = self.quota_gemini_root(config).await else {
             return Value::Null;
         };
-        let prices = self.quota_public_prices().await;
+        // 公开价格表由 public_prices.rs 统一下载与缓存，与 Claude 额度详情、会话费用共用同一份。
+        let prices = crate::public_prices::load(&self.directory).await;
         let now = now_ms();
         let metrics = tokio::task::spawn_blocking(move || {
             scan_local_transcript_windows(&gemini_root, &specs, &prices, now)
@@ -346,45 +334,6 @@ impl Antigravity {
             && cached.windows == windows_sig
             && within_retention(Some(*collected)))
         .then(|| metrics.clone())
-    }
-
-    async fn quota_public_prices(&self) -> Value {
-        let mut cache = self.quota_prices.lock().await;
-        let path = self.directory.join("claude-public-model-prices.json");
-        let now = now_ms();
-        if !cache.loaded {
-            cache.loaded = true;
-            if let Ok(bytes) = std::fs::read(&path)
-                && bytes.len() <= MAX_PRICE_BYTES
-                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-                && value["source"] == PRICE_SOURCE
-                && let Some(fetched) = value["fetchedAtMs"]
-                    .as_u64()
-                    .filter(|at| *at <= now + 30_000)
-                && let Some(models) = normalize_prices(&value["models"])
-            {
-                cache.fetched_at = fetched;
-                cache.models = models;
-            }
-        }
-        if (cache.models.is_null() || now.saturating_sub(cache.fetched_at) >= PRICE_TTL_MS)
-            && cache.attempted.is_none_or(|at| at.elapsed() >= PRICE_RETRY)
-        {
-            cache.attempted = Some(Instant::now());
-            if let Ok(models) = download_prices().await {
-                cache.fetched_at = now_ms();
-                cache.models = models;
-                let stored = json!({
-                    "source": PRICE_SOURCE,
-                    "fetchedAtMs": cache.fetched_at,
-                    "models": cache.models,
-                });
-                if let Ok(bytes) = serde_json::to_vec(&stored) {
-                    let _ = crate::settings::atomic_write(&path, &bytes);
-                }
-            }
-        }
-        cache.models.clone()
     }
 }
 
@@ -973,54 +922,6 @@ fn estimate_step_cost_usd(
         total += (output as f64) * rate("output_cost_per_token")?;
     }
     total.is_finite().then_some(total)
-}
-
-fn normalize_prices(value: &Value) -> Option<Value> {
-    let mut models = serde_json::Map::new();
-    for (name, row) in value.as_object()? {
-        if name.len() > 256
-            || (!row["input_cost_per_token"].is_number()
-                && !row["output_cost_per_token"].is_number())
-        {
-            continue;
-        }
-        let mut prices = serde_json::Map::new();
-        for (key, val) in row.as_object()? {
-            if key.len() <= 160
-                && (key.starts_with("input_cost_per_token")
-                    || key.starts_with("output_cost_per_token")
-                    || key.starts_with("cache_read_input_token_cost")
-                    || key.starts_with("cache_creation_input_token_cost"))
-                && val.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
-            {
-                prices.insert(key.clone(), val.clone());
-            }
-        }
-        if !prices.is_empty() {
-            models.insert(name.clone(), Value::Object(prices));
-        }
-    }
-    (!models.is_empty()).then_some(Value::Object(models))
-}
-
-async fn download_prices() -> anyhow::Result<Value> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(2))
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
-        .build()?;
-    let mut response = client.get(PRICE_SOURCE).send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len() + chunk.len() <= MAX_PRICE_BYTES,
-            "公开模型价格表过大"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    normalize_prices(&serde_json::from_slice::<Value>(&bytes)?)
-        .context("公开模型价格表不含可用价格")
 }
 
 fn valid_time_zone(value: &str) -> bool {

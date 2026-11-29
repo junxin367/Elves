@@ -1,16 +1,9 @@
 //! 本轮 Token 明细与公开价格估算；不访问账号、凭据或官方账单。
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const PRICE_SOURCE: &str =
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-const MAX_PRICE_BYTES: usize = 16 * 1024 * 1024;
-const PRICE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub(super) const MAX_PARTS: usize = 2048;
 const FIELDS: [(&str, &str); 6] = [
     ("inputTokens", "input"),
@@ -378,93 +371,10 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     metrics
 }
 
-#[derive(Default)]
-struct PriceState {
-    models: Arc<Value>,
-    checked: Option<Instant>,
-    refreshing: bool,
-}
-
+/// 用户要求统计不能影响发送：价格表由 public_prices.rs 统一缓存，这里只取内存中的表，
+/// 需要读盘或下载时在后台进行，统计响应不等待文件读取或网络。
 pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
-    static PRICES: OnceLock<Mutex<HashMap<PathBuf, PriceState>>> = OnceLock::new();
-    let cache = PRICES.get_or_init(|| Mutex::new(HashMap::new()));
-    let (models, refresh) = {
-        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-        let state = cache.entry(directory.to_owned()).or_default();
-        let refresh = !cfg!(test)
-            && !state.refreshing
-            && state
-                .checked
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(300));
-        if refresh {
-            state.refreshing = true;
-        }
-        (state.models.clone(), refresh)
-    };
-    if refresh {
-        let directory = directory.to_owned();
-        // 用户要求统计不能影响发送；价格表在后台复用/刷新，统计响应不等待文件读取或网络。
-        tokio::spawn(async move {
-            let result = load_prices(&directory).await;
-            let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-            let state = cache.entry(directory).or_default();
-            if let Ok(models) = result {
-                state.models = Arc::new(models);
-            }
-            state.checked = Some(Instant::now());
-            state.refreshing = false;
-        });
-    }
-    with_prices(metrics, &models)
-}
-
-async fn load_prices(directory: &Path) -> anyhow::Result<Value> {
-    // 沿用项目已有的公开价格缓存，仅保存价格规则，不上传用量、消息、实例或账号信息。
-    let path = directory.join("claude-public-model-prices.json");
-    let cached = if tokio::fs::metadata(&path)
-        .await
-        .is_ok_and(|meta| meta.len() <= MAX_PRICE_BYTES as u64)
-    {
-        tokio::fs::read(&path)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .filter(|value| value["source"] == PRICE_SOURCE && value["models"].is_object())
-    } else {
-        None
-    };
-    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    if let Some(value) = &cached
-        && value["fetchedAtMs"]
-            .as_u64()
-            .is_some_and(|at| at <= now + 30_000 && now.saturating_sub(at) < PRICE_TTL_MS)
-    {
-        return Ok(value["models"].clone());
-    }
-    let downloaded = async {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::limited(2))
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(6))
-            .build()?;
-        let mut response = client.get(PRICE_SOURCE).send().await?.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            anyhow::ensure!(
-                bytes.len() + chunk.len() <= MAX_PRICE_BYTES,
-                "公开价格表过大"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let models: Value = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(models.is_object(), "公开价格表格式无效");
-        let stored = json!({"source":PRICE_SOURCE,"fetchedAtMs":now,"models":models});
-        let _ = crate::settings::atomic_write(&path, &serde_json::to_vec(&stored)?);
-        anyhow::Ok(models)
-    }
-    .await;
-    downloaded.or_else(|error| cached.map(|value| value["models"].clone()).ok_or(error))
+    with_prices(metrics, &crate::public_prices::snapshot(directory))
 }
 
 #[cfg(test)]

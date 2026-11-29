@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
@@ -10,6 +12,82 @@ use crate::codex_service::{normalize_subagent_thread, normalize_thread, subagent
 // 只保留当前连接的少量子智能体元数据；正文通过只读接口读取，不在服务状态文件持久化临时会话。
 const MAX_OBSERVED_CHILDREN: usize = 512;
 const READ_CONCURRENCY: usize = 4;
+
+// 用户要求（2026-11-29）降低关联会话补读开销：网页查看子智能体或侧边会话时每 2 秒补读一次
+// （related.js，频率保留不变），原先每次都要发 5 个以上引擎请求，实测 90 分位 0.8 秒、最长 9.5 秒。
+// 现在按主会话缓存子智能体汇总：同一连接代次内，投影没有再为该主会话发出 `remote/relatedThreadsChanged`
+// （子智能体启动、结束、状态变化都会发出），且距上次重建不到 10 秒时直接返回缓存，执行时长按当前时间重算。
+// 结果不完整（部分读取失败）时不缓存，下一次补读照常重试；侧边会话部分每次仍实时读取。
+const RELATED_CACHE_TTL: Duration = Duration::from_secs(10);
+// 缓存只服务正在查看的少量主会话；超过此数时先丢掉已过期的条目，仍超出就整体清空。
+const MAX_RELATED_CACHE_ENTRIES: usize = 64;
+
+struct RelatedEntry {
+    generation: String,
+    version: u64,
+    built: Instant,
+    value: Value,
+}
+
+/// 关联子智能体汇总的服务端缓存，规则见 `RELATED_CACHE_TTL`。
+#[derive(Default)]
+pub(super) struct RelatedCache {
+    entries: HashMap<String, RelatedEntry>,
+    /// 同一主会话同一时间只重建一次；并发补读等这次重建完成后直接取用新结果。
+    builds: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl RelatedCache {
+    fn fresh(&self, root: &str, generation: &str, version: u64) -> Option<Value> {
+        let entry = self.entries.get(root)?;
+        (entry.generation == generation
+            && entry.version == version
+            && entry.built.elapsed() < RELATED_CACHE_TTL)
+            .then(|| entry.value.clone())
+    }
+
+    fn build_lock(&mut self, root: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.builds.entry(root.to_owned()).or_default().clone()
+    }
+
+    fn store(&mut self, root: &str, generation: String, version: u64, value: Value) {
+        if self.entries.len() >= MAX_RELATED_CACHE_ENTRIES && !self.entries.contains_key(root) {
+            self.entries
+                .retain(|_, entry| entry.built.elapsed() < RELATED_CACHE_TTL);
+            if self.entries.len() >= MAX_RELATED_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+            self.builds
+                .retain(|id, lock| self.entries.contains_key(id) || Arc::strong_count(lock) > 1);
+        }
+        self.entries.insert(
+            root.to_owned(),
+            RelatedEntry {
+                generation,
+                version,
+                built: Instant::now(),
+                value,
+            },
+        );
+    }
+
+    /// 测试向隔离引擎注入状态时不经事件通知，注入后清空，下一次读取按新状态重建。
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// 缓存的汇总按当前时间重算执行时长，与重新读取时的口径一致。
+fn refresh_elapsed(value: &mut Value, now_ms: u64) {
+    for key in ["subagents", "completedSubagents"] {
+        for item in value[key].as_array_mut().into_iter().flatten() {
+            if let Some(started) = item["startedAtMs"].as_u64() {
+                item["elapsedMs"] = json!(now_ms.saturating_sub(started));
+            }
+        }
+    }
+}
 
 pub(super) fn missing_thread_read(failure: &anyhow::Error) -> bool {
     failure
@@ -385,8 +463,62 @@ impl CodexHarness {
         }
     }
 
+    /// 子智能体状态只需要最近一轮的状态和开始时间：按 `itemsView: notLoaded` 读取，不拉取条目正文。
+    /// 协议保证该读法仍返回轮次的 id、status、startedAt、completedAt。
+    async fn latest_turn_meta(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let page = self
+            .runtime
+            .read(
+                "thread/turns/list",
+                json!({"threadId":id,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"}),
+            )
+            .await?;
+        Ok(page["data"]
+            .as_array()
+            .and_then(|turns| turns.first())
+            .cloned())
+    }
+
+    async fn cached_related_subagents(&self, root: &str) -> Option<Value> {
+        let (generation, version) = {
+            let projection = self.projection.lock().await;
+            (projection.generation.clone(), projection.related_version(root))
+        };
+        let mut value = self
+            .related_cache
+            .lock()
+            .await
+            .fresh(root, &generation, version)?;
+        refresh_elapsed(&mut value, super::super::now_ms());
+        Some(value)
+    }
+
     pub(super) async fn related_subagents(&self, payload: &Value) -> anyhow::Result<Value> {
         let root = required(payload, "threadId")?;
+        if let Some(value) = self.cached_related_subagents(root).await {
+            return Ok(value);
+        }
+        let build = self.related_cache.lock().await.build_lock(root);
+        let _building = build.lock().await;
+        if let Some(value) = self.cached_related_subagents(root).await {
+            return Ok(value);
+        }
+        // 版本在重建开始前取：重建期间若有新的关联事件，存下的结果版本已落后，下一次读取会再重建。
+        let (generation, version) = {
+            let projection = self.projection.lock().await;
+            (projection.generation.clone(), projection.related_version(root))
+        };
+        let value = self.build_related_subagents(root).await?;
+        if value["subagentsComplete"] == true {
+            self.related_cache
+                .lock()
+                .await
+                .store(root, generation, version, value.clone());
+        }
+        Ok(value)
+    }
+
+    async fn build_related_subagents(&self, root: &str) -> anyhow::Result<Value> {
         let generation = self.runtime.connection().await?.generation.clone();
         let root_read = self
             .runtime
@@ -532,7 +664,7 @@ impl CodexHarness {
             .all(|id| confirmed.iter().any(|row| row["id"] == *id));
         let summaries = stream::iter(confirmed).map(|raw| async move {
             let id = required(&raw, "id")?;
-            let latest = self.latest_turn(id).await;
+            let latest = self.latest_turn_meta(id).await;
             let turn = latest.as_ref().ok().and_then(Option::as_ref).unwrap_or(&raw["_latestTurn"]);
             let status = raw["status"].as_str().or_else(|| raw["status"]["type"].as_str()).unwrap_or("");
             let waiting = status == "waiting" || raw["status"]["activeFlags"].as_array()

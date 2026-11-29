@@ -92,6 +92,8 @@ pub(super) struct CodexHarness {
     queue_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     side_idle_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     side_idle: Arc<Mutex<side_idle::SideIdle>>,
+    /// 关联子智能体汇总的服务端缓存，见 subagents.rs 的 `RELATED_CACHE_TTL`。
+    related_cache: Mutex<subagents::RelatedCache>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     queue_recovery_after: Mutex<HashMap<String, std::time::Instant>>,
     loaded: Mutex<HashMap<String, String>>,
@@ -130,8 +132,8 @@ impl CodexHarness {
         let data = &store.data;
         json!({
             "sent":data.sent.len(),
-            "taskRecordThreads":data.task_records.len(),
-            "taskRecords":data.task_records.values().map(Vec::len).sum::<usize>(),
+            // 旧后台任务记录已移到单独存档，内存只保留有记录的会话 ID（见 store.rs）。
+            "taskRecordThreads":store.task_record_thread_count(),
             "compactionDetailThreads":data.compaction_details.len(),
             "compactionDetails":data.compaction_details.values().map(Vec::len).sum::<usize>(),
             "queuedMessages":data.queues.values().map(Vec::len).sum::<usize>(),
@@ -152,6 +154,7 @@ impl CodexHarness {
         self.runtime
             .request("test/seedHistory", payload, None)
             .await?;
+        self.related_cache.lock().await.clear();
         Ok(())
     }
     #[cfg(test)]
@@ -179,7 +182,13 @@ impl CodexHarness {
             .await?;
         self.runtime.invalidate_read("thread/list").await;
         self.runtime.invalidate_read("thread/loaded/list").await;
+        self.related_cache.lock().await.clear();
         Ok(())
+    }
+    /// 测试直接向投影推送一条事件（如关联变更通知），不经过隔离引擎。
+    #[cfg(test)]
+    pub async fn push_test_event(&self, event: Value) {
+        self.projection.lock().await.push(event);
     }
     pub fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
         let (events, receiver) = mpsc::channel(512);
@@ -220,6 +229,7 @@ impl CodexHarness {
             queue_worker: Mutex::new(None),
             side_idle_worker: Mutex::new(None),
             side_idle: Arc::new(Mutex::new(side_idle::SideIdle::default())),
+            related_cache: Mutex::new(subagents::RelatedCache::default()),
             locks: Mutex::new(HashMap::new()),
             queue_recovery_after: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),

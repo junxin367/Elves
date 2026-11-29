@@ -1125,12 +1125,34 @@ fn build_local_proxy_status_message(
     }
 }
 
+/// 代理页每 10 秒刷新一次状态。用户要求（2026-11-29）诊断日志降噪：原先每次刷新都写一条，
+/// 实测 10 小时 3,723 条、占诊断日志体积约 29%，故障记录因此被提前轮转。现在同一事件只在内容
+/// 与上一次写入不同时记录；进程重启后的第一次刷新仍会记录一条，作为当时状态的基线。
+fn log_local_proxy_status_change(event: &str, detail: Value) {
+    static LAST: OnceLock<std::sync::Mutex<BTreeMap<String, Value>>> = OnceLock::new();
+    let changed = {
+        let mut last = LAST
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if last.get(event) == Some(&detail) {
+            false
+        } else {
+            last.insert(event.to_owned(), detail.clone());
+            true
+        }
+    };
+    if changed {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(event, detail);
+    }
+}
+
 pub async fn local_proxy_status() -> CommandResult<LocalProxyStatusPayload> {
     let (settings, settings_load_error) = match SettingsStore::default().load() {
         Ok(settings) => (settings, None),
         Err(error) => {
             let message = error.to_string();
-            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            log_local_proxy_status_change(
                 "manager.local_proxy_status_settings_load_failed",
                 json!({
                     "message": message
@@ -1186,7 +1208,7 @@ pub async fn local_proxy_status() -> CommandResult<LocalProxyStatusPayload> {
         lan_listening,
         startup_error.as_deref(),
     );
-    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+    log_local_proxy_status_change(
         "manager.local_proxy_status",
         json!({
             "enabled": enabled,

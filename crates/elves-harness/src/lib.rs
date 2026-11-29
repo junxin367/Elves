@@ -91,6 +91,7 @@ mod permissions;
 mod preferences;
 mod primary_route;
 mod prompt_optimization;
+mod public_prices;
 mod receipts;
 mod recent_priority;
 mod scheduled_messages;
@@ -3213,6 +3214,8 @@ pub fn start_monitor() -> anyhow::Result<HarnessRuntime> {
             }
             controller.scheduled_tasks.tick(&controller).await;
             controller.scheduled_messages.tick(&controller).await;
+            // 执行记录的分钟汇总（见 execution.rs）：空闲时也按时写出已满一分钟的窗口。
+            execution::flush_summary(false);
             if tokio::time::Instant::now() >= next_memory_report {
                 next_memory_report = tokio::time::Instant::now() + memory_report::REPORT_INTERVAL;
                 controller.report_memory_usage().await;
@@ -3389,6 +3392,8 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
             json!({"error":format!("{error:#}")}),
         );
     }
+    // 退出前写出未满一分钟的执行汇总，最后一段时间的读取次数不丢。
+    execution::flush_summary(true);
     controller.shutdown_complete.store(true, Ordering::Release);
     let mut response = json!({"status":"stopped","cleanup":controller.claude.cleanup_report()});
     if plan.keeps_server() {
@@ -9098,10 +9103,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let stopped=ctrl.call_authorized("stopBackgroundTask",payload,&auth).await.unwrap_err();
         assert_eq!(stopped.downcast_ref::<ApiError>().unwrap().code,409);
         assert!(stopped.to_string().contains("普通命令"));
+        // 旧记录原样移到单独存档（2026-11-29），主存档不再携带，避免每次提交复制、重写。
         let saved:Value=serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
-        assert_eq!(saved["taskRecords"][t][0],legacy,"隔离旧记录不能删除或重写存档");
-        assert_eq!(saved["taskRecords"][t].as_array().unwrap().len(),2);
-        assert_eq!(saved["taskRecords"][other][0]["command"],"separate");
+        assert!(saved.get("taskRecords").is_none(),"主存档不再携带旧后台任务记录");
+        let kept:Value=serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-task-records.json")).unwrap()).unwrap();
+        assert_eq!(kept[t][0],legacy,"隔离旧记录不能删除或改写");
+        assert_eq!(kept[t].as_array().unwrap().len(),2);
+        assert_eq!(kept[other][0]["command"],"separate");
         let requests=harness_engine_requests(directory.path());
         assert!(!requests.iter().any(|q|q["method"].as_str().is_some_and(|m|
             m.starts_with("thread/backgroundTerminals/")||m=="thread/items/list"||m=="turn/interrupt")),
@@ -9350,6 +9358,14 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let (directory, authorization, id) =
             harness_history_fixture("inProgress", false, false).await;
         let controller = &authorization.controller;
+        // 侧边会话从主会话最近轮次的原生 turn_context 继承协作模式（5936c9c8），夹具补写这条记录，
+        // 否则下面的 createSideThread 会因缺少模式记录返回 503。
+        controller
+            .harness
+            .seed_test_history(json!({"threadId":id,"contexts":[{"turn_id":"history-turn",
+                "collaboration_mode":{"mode":"default","settings":{"developer_instructions":null}}}]}))
+            .await
+            .unwrap();
         for payload in [
             json!({"threadId":id,"turnId":"history-turn"}),
             json!({"threadId":id,"turnId":"foreign-turn"}),
@@ -12652,6 +12668,55 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .await
             .unwrap();
         (directory, authorization, root, seed)
+    }
+
+    #[tokio::test]
+    async fn harness_related_subagents_reuse_the_cached_summary_until_a_related_event() {
+        let (directory, authorization, root, _) = subagent_fixture().await;
+        let controller = &authorization.controller;
+        let turn_reads = || {
+            harness_engine_requests(directory.path())
+                .into_iter()
+                .filter(|frame| frame["method"] == "thread/turns/list")
+                .collect::<Vec<_>>()
+        };
+        let related = || async {
+            controller
+                .call_authorized("relatedThreads", json!({"threadId":root}), &authorization)
+                .await
+                .unwrap()
+        };
+        let summary = |value: &Value| {
+            value["subagents"]
+                .as_array()
+                .into_iter()
+                .chain(value["completedSubagents"].as_array())
+                .flatten()
+                .map(|row| (row["id"].clone(), row["status"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let first = related().await;
+        assert_eq!(first["subagentsComplete"], true);
+        let after_first = turn_reads();
+        // 子智能体状态只读最近一轮的状态与开始时间，不再拉取条目正文。
+        assert!(after_first.iter().any(|frame| frame["params"]["itemsView"] == "notLoaded"
+            && frame["params"]["threadId"] == "agent-done"));
+        assert!(!after_first.iter().any(|frame| frame["params"]["itemsView"] == "full"
+            && frame["params"]["threadId"] == "agent-done"));
+        // 等运行时读取缓存（200 毫秒）过期，确认第二次补读由关联汇总缓存直接返回。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let second = related().await;
+        assert_eq!(turn_reads().len(), after_first.len(), "没有关联事件时不重复读取引擎");
+        assert_eq!(summary(&second), summary(&first));
+        controller
+            .harness
+            .push_test_event(json!({"method":"remote/relatedThreadsChanged","params":{"threadId":root}}))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let third = related().await;
+        assert!(turn_reads().len() > after_first.len(), "关联事件后按最新状态重建");
+        assert_eq!(summary(&third), summary(&first));
+        controller.harness.release().await;
     }
 
     #[tokio::test]
@@ -17461,8 +17526,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             } else {
                 body.to_vec()
             };
+            // 历史读取统一补定时消息存储状态（d6b5df6a），压缩与否都必须带同一个字段。
+            let mut expected_response = expected.clone();
+            expected_response["scheduledMessagesError"] = Value::Null;
             assert!(
-                serde_json::from_slice::<Value>(&decoded).unwrap() == expected,
+                serde_json::from_slice::<Value>(&decoded).unwrap() == expected_response,
                 "压缩与未压缩响应必须保留完整相同的 JSON 正文"
             );
         }
@@ -17483,7 +17551,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         );
         assert_eq!(
             small.json::<Value>().await.unwrap(),
-            json!({"ok":true,"data":[]})
+            json!({"ok":true,"data":[],"scheduledMessagesError":null})
         );
         assert_eq!(native.calls.lock().await.len(), 4);
         server.abort();

@@ -613,7 +613,6 @@ pub(super) struct Claude {
     subscription_usage_cache: Mutex<HashMap<String, subscription_usage::CachedUsage>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
     local_usage_cache: Mutex<HashMap<String, subscription_usage::CachedLocalUsage>>,
-    usage_prices: Mutex<subscription_usage::PriceCache>,
     requests: Mutex<HashMap<String, BTreeMap<String, Value>>>,
     observed: Mutex<HashMap<String, String>>,
     controller: OnceLock<Weak<HarnessController>>,
@@ -732,7 +731,6 @@ impl Claude {
             subscription_usage_cache: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
             local_usage_cache: Mutex::new(HashMap::new()),
-            usage_prices: Mutex::new(subscription_usage::PriceCache::default()),
             requests: Mutex::new(HashMap::new()),
             observed: Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
@@ -6896,7 +6894,12 @@ mod tests {
             .await
             .insert(key.clone(), (Instant::now(), catalog.clone()));
         let available = service.session_models(&c.id, true, false).await.unwrap();
-        assert_eq!(available["data"], catalog["data"]);
+        // 返回视图按实例偏好叠加 hiddenByInstance（50af590d），原始目录缓存不带该字段；未隐藏的模型为 false。
+        let mut shown = catalog["data"].clone();
+        for row in shown.as_array_mut().unwrap() {
+            row["hiddenByInstance"] = json!(false);
+        }
+        assert_eq!(available["data"], shown);
         assert_eq!(available["defaultModel"], "fixture-opus");
         assert_eq!(available["defaultReasoningEffort"], "");
         let another_project = service
@@ -6909,7 +6912,7 @@ mod tests {
             (Instant::now() - Duration::from_secs(301), catalog.clone()),
         );
         let refreshed_history = service.session_models(&c.id, false, true).await.unwrap();
-        assert_eq!(refreshed_history["data"], catalog["data"]);
+        assert_eq!(refreshed_history["data"], shown);
         let saved = service.conversation(&c.id).await.unwrap();
         assert_eq!(saved.native_id, c.native_id);
         assert!(saved.config == c.config);
@@ -9898,10 +9901,15 @@ mod tests {
         assert!(!current.unread && current.pinned);
         assert_eq!(current.title, "新标题");
         // 删除仍与其他会话操作串行：会话锁被占用时必须等待。
+        // 永久删除须带 `permanent: true`（97a61d02 起缺少时取锁前直接 409），否则测不到等锁。
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(300),
-                service.command("deleteThread", &json!({"threadId":a.id}), &auth),
+                service.command(
+                    "deleteThread",
+                    &json!({"threadId":a.id,"permanent":true}),
+                    &auth
+                ),
             )
             .await
             .is_err(),

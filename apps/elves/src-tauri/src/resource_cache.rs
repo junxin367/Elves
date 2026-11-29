@@ -879,7 +879,6 @@ mod tests {
         let encoded = encoder.finish().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        cache.set_desktop_identity(&url, &"a".repeat(64)).unwrap();
         let server = std::thread::spawn(move || {
             for (route, bytes, extra) in [
                 ("/app-resources.json", encoded, "Content-Encoding: gzip\r\n"),
@@ -899,10 +898,9 @@ mod tests {
                 }
                 let headers = String::from_utf8(received).unwrap().to_ascii_lowercase();
                 assert!(headers.starts_with(&format!("get {route} ")));
-                assert_eq!(
-                    headers.contains(&format!("\r\ncookie: elves_desktop={}", "a".repeat(64))),
-                    route.starts_with("/management/")
-                );
+                // 管理页已改由独立管理器提供（9d4ada9d 删除了本机管理资源的 Cookie 授权），
+                // 资源缓存下载任何资源（含 /management/ 路径）都不能携带 Cookie 或授权头。
+                assert!(!headers.contains("\r\ncookie:"));
                 assert!(!headers.contains("\r\nauthorization:"));
                 write!(
                     stream,
