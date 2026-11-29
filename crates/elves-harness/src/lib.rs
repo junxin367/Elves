@@ -4381,10 +4381,13 @@ async fn access_boundary_response(
             "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; "
         )
     );
-    headers.insert(
-        "content-security-policy",
-        HeaderValue::from_str(&policy).expect("static frame policy must be a valid header"),
-    );
+    // 用户要求安卓浏览 HTML 保留内联样式和脚本；文件路由已设置隔离 CSP 时只能保留，
+    // 不能覆盖或追加全局策略（多个 CSP 同时生效仍会禁止内联内容）。其他响应沿用严格默认值。
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            HeaderValue::from_str(&policy).expect("static frame policy must be a valid header")
+        });
     if external_https {
         headers.insert(
             "strict-transport-security",

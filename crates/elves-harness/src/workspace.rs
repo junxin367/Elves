@@ -571,6 +571,8 @@ pub(super) async fn view(
         HeaderValue::from_static("no-referrer"),
     );
     if html {
+        // 安卓浏览器需要渲染文件自带的样式和脚本；此专用策略经全局中间件原样保留，
+        // 同时保留独立来源沙箱与禁止嵌套、连接和提交的边界，不向文件开放工作区身份。
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
@@ -579,7 +581,7 @@ pub(super) async fn view(
                  script-src 'self' 'unsafe-inline' 'unsafe-eval'; \
                  img-src 'self' data: blob:; font-src 'self' data:; \
                  connect-src 'none'; frame-src 'none'; object-src 'none'; \
-                 base-uri 'none'; form-action 'none'",
+                 base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         );
     }
@@ -4357,34 +4359,135 @@ mod tests {
     async fn project_file_browser_view_serves_sandboxed_html() {
         let (_fixture, _state, repo) = fixture_repo().await;
         std::fs::create_dir(repo.root.join("docs")).unwrap();
-        std::fs::write(
-            repo.root.join("docs/index.html"),
-            "<!doctype html><script>document.title='local'</script>",
-        )
-        .unwrap();
+        let html = "<!doctype html><style>body{display:grid}</style>\
+            <script>document.title='local'</script><p>preview</p>";
+        std::fs::write(repo.root.join("docs/index.html"), html).unwrap();
+        std::fs::write(repo.root.join("docs/style.css"), "body{color:green}").unwrap();
+        std::fs::write(repo.root.join("docs/script.js"), "window.preview=true").unwrap();
         let (state, headers) = fixture_web_state(&repo);
-        let response = view(
-            State(state.clone()),
-            headers.clone(),
-            AxumPath(("thread-1".to_owned(), "docs/index.html".to_owned())),
-        )
-        .await
-        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut settings = state.settings.clone();
+        settings.port = address.port();
+        settings.enabled = true;
+        // 安卓文件必须经过完整中间件后仍保留内联样式、脚本及沙箱；
+        // 直接调用 view 会漏掉全局 CSP 对文件响应的二次覆盖。
+        let router = crate::web_router(state.controller.clone(), settings);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        let base = format!("http://{address}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let file_url = format!("{base}/api/workspace/view/thread-1/docs/index.html");
+        let response = client
+            .get(&file_url)
+            .headers(headers.clone())
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
             "text/html; charset=utf-8"
         );
-        assert!(
-            response.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap()
-                .contains("sandbox allow-scripts")
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::CONTENT_SECURITY_POLICY)
+                .iter()
+                .count(),
+            1,
+            "不能追加全局 CSP；多个策略同时生效仍会阻止内联样式和脚本"
         );
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
             .unwrap();
-        assert!(bytes.starts_with(b"<!doctype html>"));
+        for directive in [
+            "sandbox allow-scripts",
+            "style-src 'self' 'unsafe-inline' data:",
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+            "connect-src 'none'",
+            "frame-src 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+            "form-action 'none'",
+        ] {
+            assert!(
+                policy.split("; ").any(|part| part == directive),
+                "{directive}: {policy}"
+            );
+        }
+        assert!(!policy.contains("allow-same-origin"));
+        assert_eq!(response.text().await.unwrap(), html);
+
+        // 关联文件继续要求自己的授权，服务端不因支持 HTML 内联效果放开文件读取。
+        for (file, mime, body) in [
+            ("style.css", "text/css; charset=utf-8", "body{color:green}"),
+            (
+                "script.js",
+                "application/javascript; charset=utf-8",
+                "window.preview=true",
+            ),
+        ] {
+            let response = client
+                .get(format!("{base}/api/workspace/view/thread-1/docs/{file}"))
+                .headers(headers.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            assert!(
+                !response.headers()[header::CONTENT_SECURITY_POLICY]
+                    .to_str()
+                    .unwrap()
+                    .contains("'unsafe-inline'")
+            );
+            assert_eq!(response.text().await.unwrap(), body);
+        }
+
+        for (path, ancestors) in [("/", "'none'"), ("/side-thread", "'self'")] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert!(policy.contains("script-src 'self';"));
+            assert!(policy.contains("style-src 'self';"));
+            assert!(policy.contains(&format!("frame-ancestors {ancestors}")));
+            assert!(!policy.contains("'unsafe-inline'"));
+            assert!(!policy.contains("sandbox allow-scripts"));
+        }
+        for (url, authorized, status) in [
+            (file_url.clone(), false, 401),
+            (
+                format!("{base}/api/workspace/view/thread-1/docs/missing.html"),
+                true,
+                404,
+            ),
+        ] {
+            let mut request = client.get(url);
+            if authorized {
+                request = request.headers(headers.clone());
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            assert!(
+                !response.headers()[header::CONTENT_SECURITY_POLICY]
+                    .to_str()
+                    .unwrap()
+                    .contains("'unsafe-inline'")
+            );
+        }
         assert!(
             view(
                 State(state),
@@ -4394,6 +4497,8 @@ mod tests {
             .await
             .is_err()
         );
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
