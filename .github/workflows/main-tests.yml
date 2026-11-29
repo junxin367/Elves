@@ -47,9 +47,14 @@ jobs:
         run: npm run check
 
       - name: Build frontend
-        # 代理管理器的 Tauri 壳编译时需要前端产物。
         working-directory: apps/elves-management
         run: npm run vite:build
+
+      - name: Build manager frontend
+        # elves-manager 的 tauri.conf.json 把 frontendDist 指向 dist/manager，tauri::generate_context! 编译时要求该目录存在；
+        # 全新检出只有 build:manager（vite --mode manager）会生成它，vite:build 输出到其他目录。缺这一步时 Rust tests 编译失败。
+        working-directory: apps/elves-management
+        run: npm run build:manager
 
       - name: Rust tests
         run: |

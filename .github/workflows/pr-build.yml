@@ -108,6 +108,12 @@ jobs:
         working-directory: apps/elves-management
         run: npm run vite:build
 
+      - name: Build manager frontend
+        # elves-manager 编译时要求 dist/manager 存在（tauri.conf.json 的 frontendDist），全新检出只有 build:manager 会生成；
+        # 与 main-tests.yml 同一步骤保持一致。
+        working-directory: apps/elves-management
+        run: npm run build:manager
+
       # 以下三步测试与 main-tests.yml（main 推送时运行）保持一致；增删测试命令或文件清单时两处同步修改。
       - name: Rust tests
         run: |

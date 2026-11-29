@@ -8803,7 +8803,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    if(prompt.includes('approval')){
      approval={threadId:p.threadId};output({id:q.id,method:'item/commandExecution/requestApproval',
        params:{threadId:p.threadId,turnId:turn.id,itemId:'command-a',command:'echo test',availableDecisions:['accept','decline']}});
-   }else if(!prompt.includes('wait'))setTimeout(()=>finish(p.threadId),20);
+   }else if(!prompt.includes('wait'))setTimeout(()=>finish(p.threadId),prompt.includes('linger')?500:20);
    break;
  }
  case 'turn/steer':result={turnId:t.turns.at(-1).id};break;
@@ -15982,10 +15982,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     async fn harness_uncertain_send_recovers_from_history_without_duplicate_turn() {
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;
+        // 本用例验证排队消息派发后结果未知、再从历史恢复的路径：发送时首轮必须仍在执行才会入队。
+        // 模拟引擎默认 20 毫秒结束一轮，机器繁忙时“创建返回到再次发送”可能超过 20 毫秒，消息改走直接发送并报错
+        // （2026-11-29 全量测试中出现；6 份并行时改动前的版本也失败 5 次）。`linger` 让首轮保持 500 毫秒。
         let created = controller
             .call_authorized(
                 "create",
-                json!({"projectId":"project-a","prompt":"initial"}),
+                json!({"projectId":"project-a","prompt":"initial linger"}),
                 &authorization,
             )
             .await
