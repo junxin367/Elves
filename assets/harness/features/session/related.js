@@ -83,6 +83,9 @@ export function syncRelatedSessionLayout() {
   }
   const sessionMenuTrigger = $("#open-session-tools");
   if (sessionMenuTrigger) sessionMenuTrigger.hidden = false;
+  // 用户要求关联整页盖住主会话菜单，返回时直接露出原菜单；退出快照移走前保持下层不可交互。
+  // PC 右侧标签不切换主会话视图，因此不会覆盖外层菜单。
+  sessionMenu?.setCovered?.(!!view || !!relatedExitTransition);
   const back = $("#related-session-back");
   if (back) { back.hidden = !view; back.disabled = relatedBackPending; }
   syncRelatedModelDisplay();

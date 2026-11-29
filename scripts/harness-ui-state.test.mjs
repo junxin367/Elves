@@ -4074,7 +4074,7 @@ test("服务子智能体刷新失败保留旧列表并明确标记未同步", as
   const value = { threadId: "parent", owner: "owner", connected: true };
   let applied;
   const context = vm.createContext({ nativeConnectionVersion: 1,
-    disposed: false, opened: true, cached: previous, context: value, message: "", refreshAgeMs: 30000,
+    disposed: false, opened: true, covered: false, cached: previous, context: value, message: "", refreshAgeMs: 30000,
     syncContext: () => value, entryFor: () => entry, restore() {}, updatePermissions() {}, render() {},
     accepts: () => true, owns: () => true,
     load: async () => { throw new Error("引擎暂时不可用"); },
@@ -4155,7 +4155,7 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
       completedSubagentCount: 1, completedSubagents: [{ id: "done", name: "已结束子智能体", outcome: "failed" }],
       sideThreads: [{ id: "old-side", title: "旧侧边缓存" }], canCreateSideThread: false, subagentsComplete: true } },
     entries: new Map([["owner", { subagentsExpanded: true, completedSubagentsExpanded: true }]]),
-    owner: "owner", id: "menu", opened: false, message: "",
+    owner: "owner", id: "menu", opened: false, covered: false, renderPending: false, message: "",
     renameAction: new MenuNode(), renameSideThread: undefined,
     closeAction: new MenuNode(), createSideThread() {}, closeSideThread() {}, openSideThread() {}, openSubagent() {},
     openChanges() {}, openFiles() {}, openBrowser() {}, renderSubagentIcon: () => null,
@@ -4890,7 +4890,7 @@ test("多选筛选持久恢复时去重，混入全部项时以全部为准，�
 test("手机和 PC 会话菜单的普通操作保持展开，图标切换及生命周期清理可关闭", async () => {
   for (const desktop of [true, false]) {
     const context = vm.createContext({ nativeConnectionVersion: 1,
-      opened: true, suspended: false, ticker: null, cached: null,
+      opened: true, suspended: false, covered: false, renderPending: false, ticker: null, cached: null,
       desktop: () => desktop, clearInterval() {}, cancelPress() {}, hideContext() {}, stopPositionTracking() {},
       trigger: { isConnected: true, disabled: false, setAttribute() {}, focus() {} },
       layer: { hidden: false, hasAttribute: () => false, classList: { remove() {} } },
@@ -5397,15 +5397,16 @@ function sessionMenuPositionHarness({ width = 1200, height = 800, related = fals
   let header = { ...conversation, height: 64 };
   const frames = new Map(), listeners = new Map(), writes = [], attributes = new Map();
   const rectangle = box => ({ ...box, right: box.left + box.width, bottom: box.top + box.height });
-  const menu = { style: new Proxy({}, { set(target, name, value) {
+  const menu = { scrollTop: 0, style: new Proxy({}, { set(target, name, value) {
     writes.push([name, value]); target[name] = value; return true;
   } }) };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    opened: true, suspended: false, disposed: false, ticker: null, cached: null,
+    opened: true, suspended: false, covered: false, renderPending: false, disposed: false, ticker: null, cached: null,
+    owner: "parent", entries: new Map([["parent", { scrollTop: 0 }]]),
     positionFrame: null, positionSignature: "", contextSource: null, contextItem: null, contextPosition: null,
     menu, menuHorizontalLeft, context: {}, owns: () => true, canMutate: () => true, closeSideThread() {},
     pinned: () => true, desktop: () => width > 760,
-    clearInterval() {}, cancelPress() {}, focusEdge() {},
+    clearInterval() {}, cancelPress() {}, focusEdge() {}, syncContext() {}, render() {},
     document: { hidden: false, body: { append() {} } },
     window: { innerWidth: width, innerHeight: height,
       requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
@@ -5416,7 +5417,7 @@ function sessionMenuPositionHarness({ width = 1200, height = 800, related = fals
         : selector === ".conversation-header" ? { getBoundingClientRect: () => rectangle(header) }
         : related && selector === ".related-session-view" ? {} : null,
       setAttribute: (name, value) => attributes.set(name, value), focus() {} },
-    layer: { hidden: false, hasAttribute: () => false, classList: { add() {}, remove() {} } },
+    layer: { hidden: false, contains: () => false, hasAttribute: () => false, classList: { add() {}, remove() {} } },
     actionMenu: { hidden: true, style: {}, getBoundingClientRect: () => ({ width: 180, height: 40 }) },
     renameAction: { hidden: true, disabled: true, focus() {} }, renameSideThread: undefined,
     closeAction: { disabled: false, focus() {} },
@@ -5545,22 +5546,65 @@ test("会话菜单锚点隐藏、移除、禁用或移出视口时，即使 PC �
   }
 });
 
-test("手机关联页进入动画中的临时移出视口不关闭菜单，动画结束后恢复定位", () => {
-  const h = sessionMenuPositionHarness({ width: 390, height: 844, related: true }), { context } = h;
-  const closest = context.trigger.closest;
-  let running = true;
-  context.trigger.closest = selector => selector === ".conversation"
-    ? { ...closest(selector), getAnimations: () => [{ animationName: "related-session-enter", playState: running ? "running" : "finished" }] }
-    : closest(selector);
-  h.move({ left: 710 });
-  context.fit();
-  assert.equal(context.opened, true, "进入动画不能被当作永久失去锚点");
-  running = false; h.move({ left: 328 });
-  context.fit();
+test("关联整页覆盖原菜单，入口不可见时不隐藏或重定位，返回后保留阅读位置", () => {
+  const h = sessionMenuPositionHarness({ width: 390, height: 844 }), { context, frames, writes } = h;
+  context.fit(); context.startPositionTracking();
+  context.menu.scrollTop = 86;
+  const initialWrites = writes.length;
+  context.setCovered(true);
   assert.equal(context.opened, true);
+  assert.equal(context.layer.hidden, false, "原菜单节点仍在主会话层显示，由详情页覆盖");
+  assert.equal(context.layer.inert, true, "下层菜单不得接收点击或键盘焦点");
+  assert.equal(context.entries.get("parent").scrollTop, 86);
+  assert.equal(frames.size, 0, "覆盖期间停止跟踪子页的入口和动画");
+  context.trigger.hidden = true;
+  h.move({ left: 0, top: 0, width: 0, height: 0 });
+  context.fit(); context.startPositionTracking();
+  h.visibility(true); h.visibility(false);
+  assert.equal(context.opened, true);
+  assert.equal(context.layer.hidden, false);
+  assert.equal(writes.length, initialWrites);
+  assert.equal(frames.size, 0);
+  context.trigger.hidden = false;
+  h.move({ left: 328, top: 20, width: 32, height: 32 });
+  context.setCovered(false);
+  assert.equal(context.layer.inert, false);
   assert.equal(context.menu.style.left, "124.5px");
-  h.move({ left: 710 }); context.fit();
-  assert.equal(context.opened, false, "没有导航动画时，真实移出视口仍按原规则清理");
+  assert.equal(context.menu.scrollTop, 86);
+  assert.equal(frames.size, 1);
+  context.close(false, true);
+  context.setCovered(true); context.setCovered(false);
+  assert.equal(context.opened, false, "原来关闭的菜单不因子页返回而打开");
+  assert.equal(context.layer.hidden, true);
+});
+
+test("菜单被覆盖时保留父会话归属并暂停读取，授权变化仍立即清理", async () => {
+  const parent = { owner: "parent", authorization: "auth", threadId: "parent", connected: true };
+  let next = { ...parent, owner: "child", threadId: "child" }, replacements = 0;
+  const context = nodeVm.createContext({
+    suspended: false, covered: true, opened: true, disposed: false,
+    owner: parent.owner, authorization: parent.authorization, context: parent, cached: { data: "parent-data" },
+    entries: new Map([["parent", { scrollTop: 86 }]]), times: [], mutationButtons: new Map(),
+    readContext: () => next,
+    menu: { scrollTop: 86, replaceChildren() { replacements++; } },
+    close() { context.opened = false; },
+    pinned: () => true, render: () => assert.fail("不能用子页内容重绘父菜单"), onData() {},
+    entryFor: () => assert.fail("被覆盖时不能发起子页或父菜单补读"),
+  });
+  nodeVm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf("  function syncContext("),
+    sessionMenuSource.indexOf("  const canRead"))
+    + sessionMenuSource.slice(sessionMenuSource.indexOf("  function refresh("),
+      sessionMenuSource.indexOf("  function open(")), context);
+  assert.equal(context.syncContext(), parent);
+  assert.equal(await context.refresh({ background: true }), "parent-data");
+  assert.equal(context.owner, "parent");
+  assert.equal(replacements, 0);
+  next = { ...next, authorization: "other-auth" };
+  context.syncContext();
+  assert.equal(context.opened, false);
+  assert.equal(context.entries.size, 0);
+  assert.equal(context.cached, null);
+  assert.equal(replacements, 1);
 });
 
 test("首次打开时锚点不可见，不会在定位清理后重新显示弹层", async () => {

@@ -49,7 +49,7 @@ export function mountSessionMenu({
   closeSideThread, renameSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks
 }) {
   let disposed = false, opened = false, owner = "", authorization = "", context = null, cached = null;
-  let suspended = false;
+  let suspended = false, covered = false, renderPending = false;
   let ticker = null, press = null, suppressedClick = null, blockedContext = null;
   let positionFrame = null, positionSignature = "";
   let backgroundSource = null, backgroundScope = "", backgroundSummary = "", backgroundConnected = false;
@@ -117,6 +117,8 @@ export function mountSessionMenu({
     const next = readContext();
     const changed = next.owner !== owner;
     const authorizationChanged = next.authorization !== authorization;
+    // 用户要求关联整页叠在原菜单上；被覆盖时保留主会话身份，不能改成子页菜单，授权变化仍立即清理。
+    if (covered && !authorizationChanged && context) return context;
     if (authorizationChanged) {
       authorization = next.authorization;
       entries.clear();
@@ -230,7 +232,7 @@ export function mountSessionMenu({
     if (!force && pinned()) return;
     stopPositionTracking();
     if (!opened) { cancelPress(); return; }
-    opened = false; suspended = false; clearInterval(ticker); ticker = null; cancelPress(); hideContext();
+    opened = false; suspended = false; renderPending = false; clearInterval(ticker); ticker = null; cancelPress(); hideContext();
     trigger.setAttribute("aria-expanded", "false");
     if (layer.hasAttribute("popover")) {
       try { layer.hidePopover(); } catch {}
@@ -265,7 +267,7 @@ export function mountSessionMenu({
       if (opened && !suspended) {
         fit();
         // 打开侧边时菜单保留原状态，但不能把焦点从侧边输入框移回菜单。
-        if (focus && opened && !suspended) focusEdge(false);
+        if (focus && opened && !suspended && !covered) focusEdge(false);
       }
     });
   }
@@ -411,6 +413,8 @@ export function mountSessionMenu({
     return [...root.querySelectorAll("button:not(:disabled)")].filter(node => !node.closest("[hidden]"));
   }
   function render({ restoreScroll = false } = {}) {
+    if (covered) { renderPending = true; return; }
+    renderPending = false;
     const entry = entries.get(owner), scrollTop = restoreScroll ? entry?.scrollTop || 0 : menu.scrollTop;
     // 用户要求进入关联页再返回仍保留菜单；按所属会话保存阅读位置，重绘和切回不能把原列表拉回顶部。
     if (entry && !restoreScroll) entry.scrollTop = scrollTop;
@@ -621,18 +625,18 @@ export function mountSessionMenu({
       bounds.left, bounds.top, bounds.right, bounds.bottom].join(",");
   }
   function startPositionTracking() {
-    if (positionFrame != null || disposed || !opened || suspended || document.hidden) return;
+    if (positionFrame != null || disposed || !opened || suspended || covered || document.hidden) return;
     // 用户要求主会话区域变化后仍保持 12px 间距；分栏、标题换行及动画不一定产生窗口 resize，
     // 因此可见时同时跟踪按钮、主会话和标题栏边界；静止不写样式，关闭、挂起及后台时取消跟踪。
     const requestFrame = callback => window.requestAnimationFrame
       ? window.requestAnimationFrame(callback) : setTimeout(callback, 16);
     const follow = () => {
       positionFrame = null;
-      if (disposed || !opened || suspended || document.hidden) return;
+      if (disposed || !opened || suspended || covered || document.hidden) return;
       const view = viewport();
       if (!trigger.isConnected || trigger.disabled || trigger.hidden
           || anchorPositionSignature(trigger.getBoundingClientRect(), view, menuBounds(view)) !== positionSignature) fit();
-      if (!disposed && opened && !suspended && !document.hidden) positionFrame = requestFrame(follow);
+      if (!disposed && opened && !suspended && !covered && !document.hidden) positionFrame = requestFrame(follow);
     };
     positionFrame = requestFrame(follow);
   }
@@ -643,10 +647,10 @@ export function mountSessionMenu({
   }
   function fit() {
     if (!opened || suspended) return;
-    if (!trigger.isConnected || trigger.disabled || trigger.hidden) { close(false, true); return; }
-    // 手机关联页从视口右侧进入时按钮暂时移出屏幕，不代表入口失效；动画结束后由现有逐帧跟踪重新定位。
-    if (trigger.closest(".conversation")?.getAnimations?.().some(animation =>
-      animation.animationName === "related-session-enter" && (animation.playState === "running" || animation.pending))) return;
+    if (!trigger.isConnected || trigger.disabled) { close(false, true); return; }
+    // 子页隐藏入口并播放位移动画时，原菜单留在下层原位；返回后再按主会话边界定位。
+    if (covered) return;
+    if (trigger.hidden) { close(false, true); return; }
     const view = viewport(), box = trigger.getBoundingClientRect(), bounds = menuBounds(view), padding = 8;
     if (box.width === 0 && box.height === 0) {
       close(false, true); return;
@@ -679,6 +683,25 @@ export function mountSessionMenu({
         ? Math.max(view.left + padding, Math.min(x, view.left + view.width - rect.width - padding))
         : menuHorizontalLeft(source, rect.width, view, padding)}px`;
       actionMenu.style.top = `${Math.max(view.top + padding, Math.min(y, view.top + view.height - rect.height - padding))}px`;
+    }
+  }
+  function setCovered(value) {
+    const next = value === true;
+    if (covered === next) return;
+    covered = next;
+    // 层级覆盖不关闭或隐藏菜单节点；inert 只阻止下层菜单接收点击、键盘及辅助技术焦点。
+    layer.inert = covered;
+    if (covered) {
+      const entry = entries.get(owner);
+      if (entry && opened) entry.scrollTop = menu.scrollTop;
+      stopPositionTracking(); cancelPress(); hideContext();
+      if (layer.contains(document.activeElement)) document.activeElement?.blur();
+      return;
+    }
+    syncContext();
+    if (opened && !suspended) {
+      if (renderPending) render({ restoreScroll: true });
+      fit(); startPositionTracking();
     }
   }
   function showContext(button, item, expected, position = null) {
@@ -729,6 +752,7 @@ export function mountSessionMenu({
   function refresh({ background = false } = {}) {
     if (disposed) return Promise.resolve(null);
     const value = syncContext();
+    if (covered) return Promise.resolve(cached?.data || null);
     if (!opened && !background) return Promise.resolve(null);
     const entry = entryFor(value);
     restore(entry);
@@ -777,7 +801,7 @@ export function mountSessionMenu({
     return job.promise;
   }
   function open(options = {}) {
-    if (disposed || trigger.disabled || !trigger.isConnected) return Promise.resolve(null);
+    if (disposed || covered || trigger.disabled || !trigger.isConnected) return Promise.resolve(null);
     if (suspended) { resume(); return Promise.resolve(cached?.data || null); }
     if (opened) return refresh();
     try { beforeOpen?.(); } catch (error) { report(error); return Promise.resolve(null); }
@@ -794,7 +818,7 @@ export function mountSessionMenu({
     startPositionTracking();
     ticker = setInterval(() => {
       syncContext();
-      if (opened) {
+      if (opened && !covered) {
         syncBackgroundTasks();
         updatePermissions(); updateTimes();
         if (context?.connected && !document.hidden && !suspended)
@@ -804,6 +828,7 @@ export function mountSessionMenu({
     return refresh();
   }
   function toggle() {
+    if (covered) return Promise.resolve(cached?.data || null);
     if (opened) {
       close(true, true); return Promise.resolve(null);
     }
@@ -837,7 +862,7 @@ export function mountSessionMenu({
     invoke(closeSideThread, [item], expected, true);
   });
   listen(window, "keydown", event => {
-    if (!opened || event.isComposing) return;
+    if (!opened || covered || event.isComposing) return;
     if (trigger.closest?.(".related-session-view")) return;
     if (event.key === "Escape") {
       if (pinned() && !layer.contains(event.target) && event.target !== trigger) return;
@@ -904,13 +929,15 @@ export function mountSessionMenu({
   });
   syncContext();
   syncBackgroundTasks();
-  return { toggle, open, close, suspend, resume, refresh, reposition: fit,
+  return { toggle, open, close, suspend, resume, setCovered, refresh, reposition: fit,
     isOpen: () => opened && !suspended, isSuspended: () => opened && suspended,
     canCreateSideThread() {
       return !disposed && canMutate(syncContext()) && cached?.data.canCreateSideThread !== false;
     },
     updateContext() {
-      const value = syncContext(), entry = entryFor(value);
+      const value = syncContext();
+      if (covered) return;
+      const entry = entryFor(value);
       syncBackgroundTasks();
       restore(entry);
       if (entry && value.connected && (!entry.snapshot || entry.dirty
