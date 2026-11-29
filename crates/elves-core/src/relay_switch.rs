@@ -25,7 +25,11 @@ pub fn switch_relay_profile_in_home(
         anyhow::bail!("供应商配置总开关已关闭，未写入 config.toml / auth.json。");
     }
 
-    let original_settings = store.load().unwrap_or_default();
+    // 用户要求（2026-11-29）：读不到当前设置时停止切换。原先读取失败会得到默认配置，切换失败回滚时
+    // 把默认配置写回，整份供应商配置随之丢失。
+    let original_settings = store
+        .load()
+        .context("读取当前设置失败，已停止切换以免回滚时覆盖原配置")?;
     if !previous_active_relay_id.trim().is_empty()
         && previous_active_relay_id != selected_settings.active_relay_id
     {

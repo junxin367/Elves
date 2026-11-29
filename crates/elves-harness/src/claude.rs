@@ -851,6 +851,24 @@ impl Claude {
         json!({"complete":true,"pending":[],"lastReport":Value::Null})
     }
 
+    /// 内存观测用的规模统计（见 memory_report.rs）：只在会话锁内计数，不复制正文、不写标题或内容。
+    pub(crate) async fn memory_stats(&self) -> Value {
+        let saved = self.saved.lock().await;
+        let (mut shared, mut deleted, mut turns, mut items) = (0usize, 0usize, 0usize, 0usize);
+        for conversation in saved.conversations.values() {
+            shared += usize::from(conversation.shared);
+            deleted += usize::from(conversation.deleted);
+            turns += conversation.turns.len();
+            items += conversation
+                .turns
+                .iter()
+                .map(|turn| turn["items"].as_array().map_or(0, Vec::len))
+                .sum::<usize>();
+        }
+        json!({"conversations":saved.conversations.len(),"shared":shared,"deleted":deleted,
+            "turns":turns,"turnItems":items})
+    }
+
     async fn shutdown_process(&self, process: &Arc<Process>) -> anyhow::Result<Value> {
         tokio::time::timeout(
             RELEASE_TIMEOUT,
@@ -9566,9 +9584,10 @@ mod tests {
             })
             .await
             .unwrap();
-        // 把主存档的临时文件位置占成目录，写入必然失败。
-        let blocker = directory.path().join("remote-claude-sessions.json.tmp");
-        std::fs::create_dir(&blocker).unwrap();
+        // 让主存档写入必然失败（临时文件名每次唯一，不能再靠占住固定临时路径）。
+        let blocker = crate::settings::block_atomic_writes_for_tests(
+            &directory.path().join("remote-claude-sessions.json"),
+        );
         let failure = service
             .change(|saved| {
                 let c = saved.conversations.get_mut(&a.id).unwrap();
@@ -9586,7 +9605,7 @@ mod tests {
         assert_eq!(current.turns[0]["status"], "completed");
         assert_eq!(service.saved.lock().await.conversations.len(), 1);
 
-        std::fs::remove_dir(&blocker).unwrap();
+        drop(blocker);
         service
             .change(|saved| {
                 saved.conversations.get_mut(&a.id).unwrap().pinned = true;

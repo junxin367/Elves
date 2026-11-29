@@ -54,6 +54,11 @@ impl PreviewCache {
         self.entries.insert(key, value);
         self.order.push_back(key);
     }
+
+    /// 内存观测用：条目数与缓存的派生图字节数，见 memory_report.rs。
+    pub(super) fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.bytes)
+    }
 }
 
 pub(super) fn thumbnail(source: &LoadedImage) -> Option<LoadedImage> {

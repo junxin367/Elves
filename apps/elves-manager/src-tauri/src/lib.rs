@@ -22,7 +22,11 @@ fn revision() -> anyhow::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    let settings = elves_core::settings::SettingsStore::default().load()?;
+    // 修订号只用于发现外部改动。设置文件无法解析时仍要能算出修订号，否则管理器所有命令（含读取设置）
+    // 都会失败、看不到原因；这里只用读取结果定位 config.toml / auth.json（2026-11-29）。
+    let settings = elves_core::settings::SettingsStore::default()
+        .load_or_last_good()
+        .unwrap_or_default();
     let home = elves_core::codex_home::codex_home_dir_for_settings(&settings);
     let mut hash = sha2::Sha256::new();
     use sha2::Digest;

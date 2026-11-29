@@ -3277,8 +3277,7 @@ data: [DONE]
             .collect();
         super::append_records_at_path(&path, &records).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let blocked_temp_path = path.with_extension("jsonl.tmp");
-        std::fs::create_dir(&blocked_temp_path).unwrap();
+        let blocked_temp_path = crate::settings::block_atomic_writes_for_tests(&path);
         let mut fresh = sample_proxy_record("fresh");
         fresh.timestamp_ms = super::RUNTIME_RETAINED_RECORDS as u64 + 1;
 
@@ -3289,7 +3288,7 @@ data: [DONE]
             read_summaries_at_path(&path, 1000).unwrap().len(),
             super::RUNTIME_RETAINED_RECORDS
         );
-        std::fs::remove_dir(&blocked_temp_path).unwrap();
+        drop(blocked_temp_path);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

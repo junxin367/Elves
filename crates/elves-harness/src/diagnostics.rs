@@ -729,9 +729,18 @@ fn prune_reports(directory: &FsPath, active: &[String]) -> anyhow::Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // Only clean files owned by this module.
-        let owned = name
-            .strip_suffix(".json")
-            .or_else(|| name.strip_suffix(".json.tmp"));
+        let owned = name.strip_suffix(".json").or_else(|| {
+            // atomic_write 中断留下的临时文件：`<摘要>.json.<进程号>-<序号>.tmp`，旧版本为 `<摘要>.json.tmp`。
+            let (stem, tag) = name.strip_suffix(".tmp")?.split_once(".json")?;
+            (tag.is_empty()
+                || tag.strip_prefix('.').is_some_and(|tag| {
+                    !tag.is_empty()
+                        && tag
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+                }))
+            .then_some(stem)
+        });
         if owned.is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
             && !allowed.contains(name.as_ref())
         {

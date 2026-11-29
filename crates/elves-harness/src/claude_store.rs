@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -31,9 +31,14 @@ pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// 会话正文。可变访问（`DerefMut`、`&mut` 迭代）都会递增 `rev`，`flushed` 记录已写入侧文件的版本，
 /// 两者不同即表示侧文件落后。`apart` 为真时主存档只写空数组，正文由侧文件保存。
+///
+/// 正文按写时复制共享（2026-11-29 内存优化）：`conversation(id)` 取副本、启动重连收集会话、持久修改保存回滚副本
+/// 都会克隆整个会话，原先每次都深拷贝全部正文（最大的会话侧文件 26 MB，解析后约为其数倍）。现在克隆只增加引用计数，
+/// 只有经 `DerefMut`、`untracked` 或 `&mut` 迭代真正修改、且正文仍被其他副本共享时才复制一次。
+/// 不要改回直接持有 `Vec<Value>`，也不要用 `Arc::get_mut` 之类在共享时静默失败的写法。
 #[derive(Default, Clone)]
 pub(super) struct Turns {
-    items: Vec<Value>,
+    items: Arc<Vec<Value>>,
     rev: u64,
     flushed: Option<u64>,
     apart: bool,
@@ -42,21 +47,21 @@ pub(super) struct Turns {
 impl Turns {
     /// 以新内容整体替换并记入改动；调用方已确认内容有变化时使用，省去再比较一遍整份正文。
     pub(super) fn set(&mut self, items: Vec<Value>) {
-        self.items = items;
+        self.items = Arc::new(items);
         self.rev += 1;
     }
 
     /// 不记入改动的可变访问：启动归一化（每次加载都会重复且幂等）和只补内存数字的统计回填使用，
     /// 它们自己不应触发写盘，改动会随后续任意一次落盘一并写出。
     pub(super) fn untracked(&mut self) -> &mut Vec<Value> {
-        &mut self.items
+        Arc::make_mut(&mut self.items)
     }
 }
 
 impl From<Vec<Value>> for Turns {
     fn from(items: Vec<Value>) -> Self {
         Self {
-            items,
+            items: Arc::new(items),
             ..Self::default()
         }
     }
@@ -73,7 +78,7 @@ impl Deref for Turns {
 impl DerefMut for Turns {
     fn deref_mut(&mut self) -> &mut Vec<Value> {
         self.rev += 1;
-        &mut self.items
+        Arc::make_mut(&mut self.items)
     }
 }
 
@@ -92,7 +97,7 @@ impl<'a> IntoIterator for &'a mut Turns {
 
     fn into_iter(self) -> Self::IntoIter {
         self.rev += 1;
-        self.items.iter_mut()
+        Arc::make_mut(&mut self.items).iter_mut()
     }
 }
 
@@ -104,13 +109,13 @@ impl PartialEq for Turns {
 
 impl PartialEq<Vec<Value>> for Turns {
     fn eq(&self, other: &Vec<Value>) -> bool {
-        &self.items == other
+        self.items.as_slice() == other.as_slice()
     }
 }
 
 impl PartialEq<Turns> for Vec<Value> {
     fn eq(&self, other: &Turns) -> bool {
-        self == &other.items
+        self.as_slice() == other.items.as_slice()
     }
 }
 
@@ -126,7 +131,7 @@ impl Serialize for Turns {
             // 旧版本要求 `turns` 字段必须存在；写空数组，回退后由原生历史重新投影。
             serializer.collect_seq(std::iter::empty::<&Value>())
         } else {
-            self.items.serialize(serializer)
+            self.items.as_slice().serialize(serializer)
         }
     }
 }
@@ -301,7 +306,7 @@ impl Conversations {
             conversation.turns.apart = true;
             match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
-                    Ok(items) => conversation.turns.items = items,
+                    Ok(items) => conversation.turns.items = Arc::new(items),
                     Err(failure) => {
                         // 侧文件只是缓存：损坏时按空正文处理，等原生历史重新投影后覆盖。
                         conversation.turns.flushed = None;
@@ -390,7 +395,7 @@ impl Saved {
             if !(moved || unconfirmed || dirty && only.is_none_or(|ids| ids.contains(key))) {
                 continue;
             }
-            let bytes = serde_json::to_vec(&conversation.turns.items)?;
+            let bytes = serde_json::to_vec(conversation.turns.items.as_slice())?;
             anyhow::ensure!(
                 bytes.len() <= MAX_FILE_BYTES,
                 "Claude 会话正文已达 64 MiB，未截断历史"
@@ -523,6 +528,48 @@ mod tests {
 
     fn turns(status: &str) -> Value {
         json!([{"id":"turn-1","status":status,"items":[{"id":"item-1","type":"agentMessage","text":"正文"}]}])
+    }
+
+    #[test]
+    fn cloned_turns_share_the_body_until_one_copy_is_written() {
+        let mut original = Turns::from(vec![json!({"id":"turn-1","status":"inProgress"})]);
+        let copy = original.clone();
+        assert!(
+            Arc::ptr_eq(&original.items, &copy.items),
+            "克隆只增加引用，不复制正文"
+        );
+
+        original.push(json!({"id":"turn-2"}));
+        assert_eq!(original.len(), 2);
+        assert_eq!(copy.len(), 1, "修改一份不能影响仍在使用的副本");
+        assert!(!Arc::ptr_eq(&original.items, &copy.items));
+        assert_eq!(original.rev, 1, "经 DerefMut 的修改仍记入改动");
+
+        let mut silent = copy.clone();
+        silent.untracked()[0]["status"] = json!("completed");
+        assert_eq!(copy[0]["status"], "inProgress", "不记改动的写入同样先复制");
+        assert_eq!(silent.rev, 0);
+
+        let mut iterated = copy.clone();
+        for turn in &mut iterated {
+            turn["status"] = json!("failed");
+        }
+        assert_eq!(copy[0]["status"], "inProgress");
+        assert_eq!(iterated.rev, 1);
+        assert_eq!(copy, vec![json!({"id":"turn-1","status":"inProgress"})]);
+    }
+
+    #[test]
+    fn rollback_restores_the_body_shared_with_the_undo_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
+        write_all(directory.path(), &mut saved);
+        let id = format!("claude-{A}");
+        saved.conversations.begin();
+        saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("completed");
+        assert_eq!(saved.conversations[&id].turns[0]["status"], "completed");
+        saved.conversations.rollback();
+        assert_eq!(saved.conversations[&id].turns[0]["status"], "inProgress");
     }
 
     fn state(conversations: Vec<Conversation>) -> Saved {
@@ -978,7 +1025,7 @@ mod tests {
     async fn writer_reports_failures_to_the_waiting_caller() {
         let directory = tempfile::tempdir().unwrap();
         let blocked = directory.path().join("blocked.json");
-        std::fs::create_dir(blocked.with_extension("json.tmp")).unwrap();
+        let _blocked = crate::settings::block_atomic_writes_for_tests(&blocked);
         let writer = Writer::default();
         let failure = writer
             .submit(vec![(blocked, b"x".to_vec())])

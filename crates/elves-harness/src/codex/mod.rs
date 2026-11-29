@@ -124,6 +124,21 @@ impl CodexHarness {
         self.runtime.install_test_process(process).await;
     }
 
+    /// 内存观测用的规模统计（见 memory_report.rs）：只在存档锁内计数，不复制记录内容。
+    pub(crate) async fn memory_stats(&self) -> Value {
+        let store = self.store.lock().await;
+        let data = &store.data;
+        json!({
+            "sent":data.sent.len(),
+            "taskRecordThreads":data.task_records.len(),
+            "taskRecords":data.task_records.values().map(Vec::len).sum::<usize>(),
+            "compactionDetailThreads":data.compaction_details.len(),
+            "compactionDetails":data.compaction_details.values().map(Vec::len).sum::<usize>(),
+            "queuedMessages":data.queues.values().map(Vec::len).sum::<usize>(),
+            "deletions":data.deletions.len(),
+        })
+    }
+
     pub(crate) async fn handoff_status(&self) -> HandoffStatus {
         self.runtime.handoff_status().await
     }

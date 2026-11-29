@@ -84,7 +84,10 @@ async fn handle_connection(
     }
 
     if remote_addr.is_some_and(|address| !address.ip().is_loopback()) {
-        let settings = SettingsStore::default().load().unwrap_or_default();
+        // 读取失败且没有可用快照时按局域网访问关闭处理（拒绝），不退回默认配置放行。
+        let settings = SettingsStore::default()
+            .load_or_last_good()
+            .unwrap_or_default();
         if let Err(error) = crate::lan_proxy::remote_request_access(
             remote_addr,
             settings.lan_proxy_enabled,
@@ -484,7 +487,7 @@ fn deferred_stream_target_protocol(
     }
 
     let settings = SettingsStore::default()
-        .load()
+        .load_or_last_good()
         .context("读取 deferred stream 供应商设置失败")?;
     let relay = crate::relay_rotation::select_relay_for_probe(&settings)?;
     Ok(match relay.resolve_protocol_for_model(model)? {
@@ -804,7 +807,7 @@ async fn handle_protocol_proxy_connection_inner(
                             request,
                             None,
                             SettingsStore::default()
-                                .load()
+                                .load_or_last_good()
                                 .unwrap_or_default()
                                 .layered_compaction_enabled,
                         )
@@ -1313,16 +1316,21 @@ async fn handle_protocol_proxy_connection_inner(
                     let request = logged_request_json
                         .as_ref()
                         .expect("只有可解析的上游请求才会进入模型繁忙重试");
-                    let settings = SettingsStore::default().load().unwrap_or_default();
                     // 用户要求删除 GPT 推理续接；这里只对模型繁忙错误重试原请求，不追加思考或工具调用。
-                    crate::protocol_proxy::retry_model_capacity_responses_stream(
-                        request,
-                        &settings,
-                        request_context,
-                        first_round_sse_text,
-                        &mut request_metadata.audit,
-                    )
-                    .await
+                    // 设置读取失败且本进程没有可用快照时不重试，避免按默认供应商重发请求（2026-11-29）。
+                    match SettingsStore::default().load_or_last_good() {
+                        Ok(settings) => {
+                            crate::protocol_proxy::retry_model_capacity_responses_stream(
+                                request,
+                                &settings,
+                                request_context,
+                                first_round_sse_text,
+                                &mut request_metadata.audit,
+                            )
+                            .await
+                        }
+                        Err(_) => first_round_sse_text,
+                    }
                 } else {
                     first_round_sse_text
                 };

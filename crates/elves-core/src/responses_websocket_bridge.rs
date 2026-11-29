@@ -188,7 +188,20 @@ pub async fn handle_responses_websocket_connection(
     let request_context =
         crate::request_headers::RequestContext::from_headers(request.headers().clone());
 
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    // 用户要求（2026-11-29）设置读取失败时不能按默认供应商继续：本进程没有可用快照就拒绝升级，
+    // 用 502 表示临时故障（426 会被 Codex 当成端点永久不支持 WebSocket）。
+    let settings = match SettingsStore::default().load_or_last_good() {
+        Ok(settings) => settings,
+        Err(error) => {
+            reject_upgrade(
+                &mut stream,
+                StatusCode::BAD_GATEWAY,
+                &format!("读取供应商设置失败：{error:#}"),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let relay = settings.active_relay_profile();
     let rejection = if !settings.relay_profiles_enabled {
         Some("供应商功能已关闭")
@@ -3690,7 +3703,7 @@ fn prepare_downstream_response_create_payload(
         return Ok((normalized.clone(), normalized, None));
     }
     let settings = SettingsStore::default()
-        .load()
+        .load_or_last_good()
         .context("读取 Responses WebSocket 上下文压缩设置失败")?;
     let (request_payload, forwarded_payload, options) =
         prepare_downstream_response_create_payload_with_settings(normalized, &settings);
@@ -4116,7 +4129,7 @@ fn current_websocket_settings(
     connected_relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<crate::settings::BackendSettings> {
     let settings = SettingsStore::default()
-        .load()
+        .load_or_last_good()
         .context("读取当前供应商设置失败")?;
     if !settings.relay_profiles_enabled || settings.active_aggregate_relay_profile().is_some() {
         anyhow::bail!("当前设置已不再允许 Responses WebSocket");

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use anyhow::Context;
 use elves_core::models::{DeleteResult, DeleteStatus, SessionRef};
 use elves_core::settings::{
     BackendSettings, RelayProfile, ResponsesWebsocketCapability, SettingsStore,
@@ -282,7 +283,10 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
 }
 
 fn backfill_model_catalog_websocket_preferences_after_load() -> String {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    // 设置读取失败时不补齐：加载结果已如实报错，不能按默认配置改写模型目录（2026-11-29）。
+    let Ok(settings) = SettingsStore::default().load() else {
+        return String::new();
+    };
     if !settings.relay_profiles_enabled || settings.active_aggregate_relay_profile().is_some() {
         return String::new();
     }
@@ -355,7 +359,19 @@ pub async fn save_settings(settings: BackendSettings) -> CommandResult<SettingsP
     let _guard = settings_write_mutex().lock().await;
     let store = SettingsStore::default();
     let mut settings = normalize_settings_before_save(settings);
-    let previous_settings = store.load().ok();
+    // 用户要求（2026-11-29）：当前设置文件读不出来时不保存。页面此时拿到的是默认配置，
+    // 整份写回会覆盖全部供应商配置和 API Key；由用户修复或主动删除该文件后再保存。
+    let previous_settings = match store.load() {
+        Ok(saved) => Some(saved),
+        Err(error) => {
+            return failed(
+                &format!(
+                    "设置文件无法读取，为避免用默认值覆盖已有配置，本次未保存：{error:#}。请修复该文件，或确认不再需要后删除它再重试。"
+                ),
+                settings_payload_value().unwrap_or_else(|(_, payload)| payload),
+            );
+        }
+    };
     if let Some(saved) = previous_settings.as_ref() {
         merge_saved_responses_websocket_capabilities(&mut settings, saved);
     }
@@ -884,7 +900,14 @@ pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
     };
 
     let store = SettingsStore::default();
-    let mut settings = store.load().unwrap_or_default();
+    // 用户要求（2026-11-29）：读不到现有设置时停止导入，不能在默认配置上追加后整份写回，抹掉已有供应商。
+    let mut settings = match store.load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            let payload = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
+            return failed(&format!("读取现有设置失败，未导入：{error:#}"), payload);
+        }
+    };
     let mut existing_keys: Vec<String> = settings
         .relay_profiles
         .iter()
@@ -999,7 +1022,19 @@ pub fn delete_local_session(
     let db_paths = if let Some(path) = request.db_path.filter(|value| !value.trim().is_empty()) {
         vec![PathBuf::from(path)]
     } else {
-        let home = saved_codex_home_dir();
+        let home = match saved_codex_home_dir_for_write() {
+            Ok(home) => home,
+            Err(error) => {
+                return failed(
+                    &format!("{error:#}"),
+                    DeleteResult {
+                        status: DeleteStatus::Failed,
+                        session_id: session.session_id.clone(),
+                        message: format!("{error:#}"),
+                    },
+                );
+            }
+        };
         elves_core::codex_sqlite::codex_session_db_paths_from_home(&home)
     };
     let result = elves_data::delete_local_from_paths(db_paths, &session);
@@ -1046,9 +1081,21 @@ fn dominant_session_db_path(sessions: &[elves_data::LocalSession], db_paths: &[P
         })
 }
 
+/// 只读展示用：设置读取失败时退回默认目录。写入类命令必须改用 `saved_codex_home_dir_for_write`。
 fn saved_codex_home_dir() -> PathBuf {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default()
+        .load_or_last_good()
+        .unwrap_or_default();
     elves_core::codex_home::codex_home_dir_for_settings(&settings)
+}
+
+/// 删除会话、保存 auth.json 等写入前确认 Codex 配置目录。用户要求（2026-11-29）设置读取失败时停止写入，
+/// 原先会退回默认目录，自定义了 Codex 目录的用户可能删错数据库或把 auth.json 写到别处。
+fn saved_codex_home_dir_for_write() -> anyhow::Result<PathBuf> {
+    SettingsStore::default()
+        .load()
+        .map(|settings| elves_core::codex_home::codex_home_dir_for_settings(&settings))
+        .context("读取设置失败，无法确认 Codex 配置目录，未执行写入")
 }
 
 fn build_local_proxy_status_message(
@@ -1356,7 +1403,21 @@ pub fn remove_env_conflicts(
 }
 
 pub fn save_relay_file(request: SaveRelayFileRequest) -> CommandResult<RelayFilesPayload> {
-    let home = saved_codex_home_dir();
+    let home = match saved_codex_home_dir_for_write() {
+        Ok(home) => home,
+        Err(error) => {
+            let home = saved_codex_home_dir();
+            return failed(
+                &format!("保存 auth.json 失败：{error:#}"),
+                relay_files_payload_from_home(&home).unwrap_or_else(|_| RelayFilesPayload {
+                    config_path: home.join("config.toml").to_string_lossy().to_string(),
+                    auth_path: home.join("auth.json").to_string_lossy().to_string(),
+                    config_contents: String::new(),
+                    auth_contents: String::new(),
+                }),
+            );
+        }
+    };
     match save_relay_file_in_home(&home, &request.kind, &request.contents)
         .and_then(|_| relay_files_payload_from_home(&home))
     {
@@ -1408,7 +1469,8 @@ pub async fn switch_relay_profile(
     let home = elves_core::codex_home::codex_home_dir_for_settings(&settings);
     if let Err(error) = persist_active_responses_websocket_capability(&store, &settings) {
         let status = elves_core::relay_config::relay_status_from_home(&home);
-        let persisted_settings = store.load().unwrap_or_default();
+        // 读不到已保存设置时回传本次请求的设置，不能把默认配置交给页面当作已保存状态。
+        let persisted_settings = store.load().unwrap_or_else(|_| settings.clone());
         return failed(
             &format!("保存 Responses WebSocket 探测结果失败：{error}"),
             relay_switch_payload(persisted_settings, status, None),
@@ -1421,6 +1483,7 @@ pub async fn switch_relay_profile(
             "targetRelayId": settings.active_relay_id
         }),
     );
+    let requested_settings = settings.clone();
     match elves_core::relay_switch::switch_relay_profile_in_home(
         &store,
         &home,
@@ -1459,7 +1522,7 @@ pub async fn switch_relay_profile(
         }
         Err(error) => {
             let status = elves_core::relay_config::relay_status_from_home(&home);
-            let settings = store.load().unwrap_or_default();
+            let settings = store.load().unwrap_or(requested_settings);
             log_manager_event(
                 "manager.switch_relay_profile.failed",
                 json!({
@@ -1521,7 +1584,8 @@ fn persist_active_responses_websocket_capability(
     else {
         return Ok(());
     };
-    let mut saved = store.load().unwrap_or_default();
+    // 读不到已保存设置时报错，不在默认配置上改动后整份写回（2026-11-29）。
+    let mut saved = store.load()?;
     let Some(target) = saved
         .relay_profiles
         .iter_mut()
@@ -1547,7 +1611,10 @@ pub async fn test_relay_profile(
     } else {
         profile.name.trim()
     };
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    // 只取全局测试模型作兜底；读取失败时沿用上一份快照，再不行才留空。
+    let settings = SettingsStore::default()
+        .load_or_last_good()
+        .unwrap_or_default();
     let requested_model = model.as_deref().unwrap_or("").trim();
     let test_model: String = if !requested_model.is_empty() {
         requested_model.to_string()
@@ -1712,7 +1779,8 @@ fn persist_relay_profile_responses_websocket_capability(
     profile_id: &str,
     capability: &ResponsesWebsocketCapability,
 ) -> anyhow::Result<()> {
-    let mut saved = store.load().unwrap_or_default();
+    // 读不到已保存设置时报错，不在默认配置上改动后整份写回（2026-11-29）。
+    let mut saved = store.load()?;
     let Some(target) = saved
         .relay_profiles
         .iter_mut()
@@ -1731,7 +1799,7 @@ fn sync_active_responses_websocket_after_probe(
     store: &SettingsStore,
     profile_id: &str,
 ) -> anyhow::Result<bool> {
-    let settings = store.load().unwrap_or_default();
+    let settings = store.load()?;
     if !settings.relay_profiles_enabled
         || settings.active_relay_id != profile_id
         || settings.active_aggregate_relay_profile().is_some()

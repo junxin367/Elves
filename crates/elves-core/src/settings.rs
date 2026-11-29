@@ -1,13 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item};
 
 pub const DEFAULT_DESKTOP_PORT: u16 = 45223;
+
+/// 设置文件格式版本，保存时写入顶层 `settingsVersion`。
+/// 用户要求（2026-11-29）升级配置与状态记录：旧版本把该字段当未知字段忽略，回退不受影响；
+/// 当前版本发现文件版本高于自身支持的版本时仍可读取，但拒绝覆盖，避免较旧的程序抹掉较新版本写入的配置。
+/// 以后改变设置文件的含义时递增此值，并补对应迁移。
+pub const SETTINGS_FORMAT_VERSION: u64 = 1;
+const SETTINGS_VERSION_KEY: &str = "settingsVersion";
+/// 进程内设置快照最多缓存的文件数；正式运行只有一两个设置文件，上限只防测试大量临时路径无限增长。
+const MAX_CACHED_SETTINGS_FILES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1205,23 +1217,44 @@ impl SettingsStore {
         Self { path }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 严格读取设置。文件不存在时返回默认配置；读取失败、不是有效 JSON、或含当前版本无法识别的内容时返回错误。
+    ///
+    /// 用户要求（2026-11-29）：设置文件损坏或含不认识的取值时必须如实报错，不能静默换成默认配置。
+    /// 否则协议代理会按默认供应商转发请求，管理器显示默认配置后再保存一次，就会覆盖全部供应商配置和 API Key。
+    /// 同一文件内容只解析一次：字节与进程内快照完全相同时直接返回快照副本，代理每个请求、监控循环反复读取时
+    /// 只读文件、不再重复解析和整理供应商配置。按字节比较而不是修改时间，避免同一时钟刻度内的改动读到旧内容。
     pub fn load(&self) -> anyhow::Result<BackendSettings> {
-        let contents = match fs::read_to_string(&self.path) {
-            Ok(contents) => contents,
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                forget_cached_settings(&self.path);
                 return Ok(BackendSettings::default());
             }
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("failed to read settings {}", self.path.display()));
+                    .with_context(|| format!("读取设置文件 {} 失败", self.path.display()));
             }
         };
-
-        let raw: Value = serde_json::from_str(&contents).unwrap_or_default();
-        let settings =
-            normalize_settings_config_sections(serde_json::from_value(raw).unwrap_or_default());
-        validate_relay_model_protocol_assignments(&settings)?;
+        if let Some(settings) = cached_settings(&self.path, &bytes) {
+            return Ok(settings);
+        }
+        let settings = parse_settings_bytes(&self.path, &bytes)?;
+        remember_settings(&self.path, bytes, &settings);
         Ok(settings)
+    }
+
+    /// 供协议代理、监控循环等不能因一次读取失败就中断的读取方使用：
+    /// 文件当前内容无法解析时，沿用本进程最后一次成功解析的结果，并按每种错误记录一次诊断；
+    /// 本进程从未成功读取过该文件时返回原错误，由调用方如实报告，不退回默认配置。
+    pub fn load_or_last_good(&self) -> anyhow::Result<BackendSettings> {
+        match self.load() {
+            Ok(settings) => Ok(settings),
+            Err(error) => last_good_settings(&self.path, &error).ok_or(error),
+        }
     }
 
     pub fn save(&self, settings: &BackendSettings) -> anyhow::Result<()> {
@@ -1231,8 +1264,41 @@ impl SettingsStore {
         settings
             .remote_access
             .validate_for_desktop_port(settings.harness.desktop_port)?;
-        let bytes = serde_json::to_vec_pretty(&settings)?;
-        atomic_write(&self.path, &bytes)
+        self.prepare_full_overwrite()?;
+        let Value::Object(mut object) =
+            serde_json::to_value(&settings).context("设置序列化失败，未写入配置文件")?
+        else {
+            anyhow::bail!("设置序列化结果不是 JSON 对象，未写入配置文件");
+        };
+        object.insert(
+            SETTINGS_VERSION_KEY.to_string(),
+            json!(SETTINGS_FORMAT_VERSION),
+        );
+        let bytes = serde_json::to_vec_pretty(&Value::Object(object))?;
+        let result = atomic_write(&self.path, &bytes);
+        forget_cached_settings(&self.path);
+        result
+    }
+
+    /// 整份覆盖前的保护：文件由更新版本写入时拒绝覆盖；当前内容无法解析时先另存一份，再允许覆盖。
+    /// 用户要求（2026-11-29）不能因保存把无法解析的原文件直接抹掉，便于人工找回手改内容。
+    fn prepare_full_overwrite(&self) -> anyhow::Result<()> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("读取设置文件 {} 失败，未写入配置文件", self.path.display())
+                });
+            }
+        };
+        if let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&bytes) {
+            ensure_settings_version_writable(&self.path, &object)?;
+        }
+        if parse_settings_bytes(&self.path, &bytes).is_err() {
+            quarantine_corrupt_file(&self.path)?;
+        }
+        Ok(())
     }
 
     pub fn update(&self, payload: Value) -> anyhow::Result<BackendSettings> {
@@ -1241,6 +1307,7 @@ impl SettingsStore {
         };
 
         let mut raw = self.load_raw_object()?;
+        ensure_settings_version_writable(&self.path, &raw)?;
         raw.remove("wsFailureFallbackToHttp");
         // 用户要求移除推理续接：局部保存时清除旧开关和次数，其他未知配置继续保留。
         raw.remove("gptReasoningContinuation");
@@ -1270,8 +1337,14 @@ impl SettingsStore {
             "relayContextConfigContents".to_string(),
             Value::String(settings.relay_context_config_contents.clone()),
         );
+        raw.insert(
+            SETTINGS_VERSION_KEY.to_string(),
+            json!(SETTINGS_FORMAT_VERSION),
+        );
         let bytes = serde_json::to_vec_pretty(&Value::Object(raw))?;
-        atomic_write(&self.path, &bytes)?;
+        let result = atomic_write(&self.path, &bytes);
+        forget_cached_settings(&self.path);
+        result?;
         Ok(settings)
     }
 
@@ -1297,6 +1370,133 @@ impl SettingsStore {
             ),
         }
     }
+}
+
+fn parse_settings_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<BackendSettings> {
+    let raw: Value = serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "设置文件 {} 不是有效的 JSON，未使用默认配置",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        raw.is_object(),
+        "设置文件 {} 必须是 JSON 对象，未使用默认配置",
+        path.display()
+    );
+    let settings = serde_json::from_value::<BackendSettings>(raw).with_context(|| {
+        format!(
+            "设置文件 {} 含当前版本无法识别的内容，未使用默认配置",
+            path.display()
+        )
+    })?;
+    let settings = normalize_settings_config_sections(settings);
+    validate_relay_model_protocol_assignments(&settings)?;
+    Ok(settings)
+}
+
+fn ensure_settings_version_writable(
+    path: &Path,
+    object: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let Some(version) = object.get(SETTINGS_VERSION_KEY) else {
+        return Ok(());
+    };
+    match version.as_u64() {
+        Some(version) if version <= SETTINGS_FORMAT_VERSION => Ok(()),
+        Some(version) => anyhow::bail!(
+            "设置文件 {} 由更新版本的 Elves 写入（格式版本 {version}，当前支持 {SETTINGS_FORMAT_VERSION}），当前版本不能覆盖；请升级后再修改设置",
+            path.display()
+        ),
+        None => anyhow::bail!("设置文件 {} 的格式版本无效，未写入配置文件", path.display()),
+    }
+}
+
+struct CachedSettings {
+    bytes: Vec<u8>,
+    settings: BackendSettings,
+    /// 最近一次已记录诊断的读取错误；同一错误只记一次，避免代理每个请求都写日志。
+    reported_failure: Option<String>,
+}
+
+fn settings_cache() -> &'static Mutex<HashMap<PathBuf, CachedSettings>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSettings>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_settings(path: &Path, bytes: &[u8]) -> Option<BackendSettings> {
+    let cache = settings_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .get(path)
+        .filter(|cached| cached.bytes == bytes)
+        .map(|cached| cached.settings.clone())
+}
+
+fn remember_settings(path: &Path, bytes: Vec<u8>, settings: &BackendSettings) {
+    let mut cache = settings_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_SETTINGS_FILES && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(
+        path.to_path_buf(),
+        CachedSettings {
+            bytes,
+            settings: settings.clone(),
+            reported_failure: None,
+        },
+    );
+}
+
+fn forget_cached_settings(path: &Path) {
+    settings_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(path);
+}
+
+fn last_good_settings(path: &Path, error: &anyhow::Error) -> Option<BackendSettings> {
+    let message = format!("{error:#}");
+    let settings = {
+        let mut cache = settings_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cached = cache.get_mut(path)?;
+        let report = cached.reported_failure.as_deref() != Some(message.as_str());
+        cached.reported_failure = Some(message.clone());
+        (cached.settings.clone(), report)
+    };
+    if settings.1 {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "settings.load_failed_using_last_good",
+            json!({"path":path.display().to_string(),"error":message}),
+        );
+    }
+    Some(settings.0)
+}
+
+/// 把无法解析的状态或配置文件另存为 `<文件名>.corrupt-<毫秒时间戳>`，返回副本路径；原文件保持不变。
+/// 用户要求（2026-11-29）损坏的记录要留存以便人工找回，不能被随后的保存或清空覆盖。
+pub fn quarantine_corrupt_file(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(
+        ".corrupt-{}",
+        crate::proxy_log::current_timestamp_ms()
+    ));
+    let copy = path.with_file_name(name);
+    fs::copy(path, &copy)
+        .with_context(|| format!("无法另存损坏的文件 {}，未覆盖原文件", path.display()))?;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "state.corrupt_file_preserved",
+        json!({"path":path.display().to_string(),"copy":copy.display().to_string()}),
+    );
+    Ok(copy)
 }
 
 fn validate_relay_model_protocol_assignments(settings: &BackendSettings) -> anyhow::Result<()> {
@@ -1658,23 +1858,104 @@ fn normalize_text_config(contents: String) -> String {
     }
 }
 
+/// 所有配置与状态文件（设置、回执、各会话存档、凭据等）共用的落盘入口。
+///
+/// 用户要求（2026-11-29）升级写盘底座，修改时逐条核对：
+/// 1. 临时文件名带进程号与序号：管理器、Harness 等多个进程或线程同时写同一文件时，不会互相覆盖临时文件；
+/// 2. 替换前把临时文件刷到磁盘（`sync_all`），断电或强制关机后要么是旧内容、要么是完整的新内容，
+///    不会留下空文件或半截文件；替换本身在 Windows 上使用 `MOVEFILE_WRITE_THROUGH`；
+/// 3. 写入或替换失败时删除本次临时文件，不留残片。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
+    if atomic_write_blocked_for_tests(path) {
+        anyhow::bail!(
+            "failed to write temp file for {}: blocked for tests",
+            path.display()
+        );
+    }
 
     let temp_path = temp_path_for(path);
-    fs::write(&temp_path, bytes)
-        .with_context(|| format!("failed to write temp file {}", temp_path.display()))?;
-    replace_file(&temp_path, path).with_context(|| {
-        format!(
-            "failed to replace {} with {}",
-            path.display(),
-            temp_path.display()
-        )
-    })?;
+    let written = (|| -> anyhow::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .with_context(|| format!("failed to write temp file {}", temp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush temp file {}", temp_path.display()))?;
+        drop(file);
+        replace_file(&temp_path, path).with_context(|| {
+            format!(
+                "failed to replace {} with {}",
+                path.display(),
+                temp_path.display()
+            )
+        })
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return written;
+    }
+    sync_parent_directory(path);
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) {
+    // 改名只有目录项落盘后才算持久；Windows 由 MOVEFILE_WRITE_THROUGH 保证，这里只处理 Unix。
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_path: &Path) {}
+
+static BLOCKED_ATOMIC_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+fn blocked_atomic_write_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    static PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn atomic_write_blocked_for_tests(path: &Path) -> bool {
+    BLOCKED_ATOMIC_WRITES.load(Ordering::Acquire) != 0
+        && blocked_atomic_write_paths()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(path)
+}
+
+/// 测试专用：在返回值存活期间，写入该路径的 `atomic_write` 一律失败（模拟磁盘写满或临时文件被占用）。
+/// 临时文件名改为每次唯一后，测试不能再靠预先占住固定临时路径制造失败。与 `paths::set_settings_path_for_tests`
+/// 一样对其他 crate 的测试公开；正式程序从不调用，未登记路径时只多一次原子计数读取。
+pub fn block_atomic_writes_for_tests(path: &Path) -> BlockedAtomicWrite {
+    blocked_atomic_write_paths()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path.to_path_buf());
+    BLOCKED_ATOMIC_WRITES.fetch_add(1, Ordering::AcqRel);
+    BlockedAtomicWrite(path.to_path_buf())
+}
+
+pub struct BlockedAtomicWrite(PathBuf);
+
+impl Drop for BlockedAtomicWrite {
+    fn drop(&mut self) {
+        blocked_atomic_write_paths()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.0);
+        BLOCKED_ATOMIC_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
@@ -1712,14 +1993,16 @@ fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 临时文件放在目标同目录（保证改名不跨卷），名为 `<文件名>.<进程号>-<序号>.tmp`。
 fn temp_path_for(path: &Path) -> PathBuf {
-    let mut temp_path = path.to_path_buf();
-    let extension = path.extension().and_then(|value| value.to_str());
-    temp_path.set_extension(match extension {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
-    });
-    temp_path
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{}-{sequence}.tmp", std::process::id()));
+    path.with_file_name(name)
 }
 
 #[cfg(test)]
@@ -1802,7 +2085,57 @@ mod tests {
         atomic_write(&path, b"new").unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(temporary_files(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn temporary_files(directory: &Path) -> Vec<String> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_interleave_or_leave_temp_files() {
+        // 用户要求多个进程或线程同时写同一文件时不能互相覆盖临时文件：最终内容必须是某一次完整写入。
+        let directory = temp_dir();
+        let path = directory.join("shared.json");
+        let payloads: Vec<Vec<u8>> = (0..8u8)
+            .map(|writer| vec![b'a' + writer; 256 * 1024])
+            .collect();
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..4 {
+                        // Windows 上目标正被另一线程替换时 MoveFileEx 可能短暂拒绝访问，与被占用时相同；
+                        // 这里只核对每次成功写入都完整，失败的那次不能留下临时文件。
+                        let _ = atomic_write(path, payload);
+                    }
+                });
+            }
+        });
+        let written = std::fs::read(&path).unwrap();
+        assert!(payloads.contains(&written), "最终内容必须是某一次完整写入");
+        assert_eq!(temporary_files(&directory), Vec::<String>::new());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn blocked_atomic_write_fails_without_touching_the_original() {
+        let directory = temp_dir();
+        let path = directory.join("blocked.json");
+        std::fs::write(&path, b"old").unwrap();
+        {
+            let _blocked = block_atomic_writes_for_tests(&path);
+            let error = atomic_write(&path, b"new").unwrap_err();
+            assert!(error.to_string().contains("temp file"), "{error:#}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -3085,13 +3418,109 @@ experimental_bearer_token = "sk-existing""#
     }
 
     #[test]
-    fn settings_store_load_bad_json_returns_default() {
+    fn settings_store_load_bad_json_reports_error_instead_of_defaults() {
+        // 用户要求（2026-11-29）：设置文件损坏时如实报错，不能静默换成默认配置。
         let dir = temp_dir();
         let path = dir.join("settings.json");
         std::fs::write(&path, "{bad json").unwrap();
-        let store = SettingsStore::new(path);
+        let store = SettingsStore::new(path.clone());
 
-        assert_eq!(store.load().unwrap(), BackendSettings::default());
+        let error = store.load().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("不是有效的 JSON"),
+            "{error:#}"
+        );
+        assert!(
+            store.load_or_last_good().is_err(),
+            "从未成功读取过时不能退回默认配置"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad json");
+    }
+
+    #[test]
+    fn settings_store_load_rejects_unknown_values_and_keeps_last_good_snapshot() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut settings = BackendSettings::default();
+        settings.relay_profiles[0].name = "已保存的供应商".into();
+        store.save(&settings).unwrap();
+        let good = store.load().unwrap();
+        assert_eq!(good.relay_profiles[0].name, "已保存的供应商");
+
+        // 模拟新版本写入了当前版本不认识的协议取值：整份读取失败，而不是悄悄变成默认配置。
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["relayProfiles"][0]["protocol"] = json!("futureProtocol");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(format!("{error:#}").contains("无法识别"), "{error:#}");
+        // 代理等读取方沿用本进程最后一次成功解析的结果，不会切换到默认供应商。
+        assert_eq!(store.load_or_last_good().unwrap(), good);
+    }
+
+    #[test]
+    fn settings_store_load_reparses_changed_bytes_even_with_same_length() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let mut settings = BackendSettings::default();
+        settings.remote_access.port = 45224;
+        store.save(&settings).unwrap();
+        assert_eq!(store.load().unwrap().remote_access.port, 45224);
+        // 同长度改动（端口 45224 → 45225）必须读到新值：快照按完整字节比较，不按长度或修改时间。
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("45224", "45225");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(store.load().unwrap().remote_access.port, 45225);
+    }
+
+    #[test]
+    fn settings_save_preserves_unparseable_file_before_overwriting() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{hand edited").unwrap();
+        let store = SettingsStore::new(path.clone());
+
+        store.save(&BackendSettings::default()).unwrap();
+
+        let copies: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "无法解析的原文件必须另存一份");
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "{hand edited");
+        assert!(store.load().is_ok());
+    }
+
+    #[test]
+    fn settings_written_by_newer_version_are_read_but_never_overwritten() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        store.save(&BackendSettings::default()).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["settingsVersion"], SETTINGS_FORMAT_VERSION);
+
+        let mut newer = saved.clone();
+        newer["settingsVersion"] = json!(SETTINGS_FORMAT_VERSION + 1);
+        let newer_bytes = serde_json::to_vec_pretty(&newer).unwrap();
+        std::fs::write(&path, &newer_bytes).unwrap();
+
+        assert!(store.load().is_ok(), "较新版本写入的文件仍可读取");
+        assert!(store.save(&BackendSettings::default()).is_err());
+        assert!(store.update(json!({"lanProxyEnabled": true})).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            newer_bytes,
+            "拒绝覆盖时原文件不变"
+        );
     }
 
     #[test]

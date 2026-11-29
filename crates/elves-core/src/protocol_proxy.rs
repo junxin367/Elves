@@ -537,7 +537,7 @@ pub fn local_responses_proxy_base_url(port: u16) -> String {
 }
 
 pub fn local_models_proxy_response() -> anyhow::Result<Option<ProxyHttpResponse>> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_or_last_good()?;
     let relay = settings.active_relay_profile();
     if !relay.local_proxy_enabled() {
         return Ok(None);
@@ -1393,7 +1393,9 @@ pub fn chat_completion_to_response(body: Value) -> anyhow::Result<Value> {
 }
 
 fn current_layered_compaction_options() -> LayeredCompactionOptions {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default()
+        .load_or_last_good()
+        .unwrap_or_default();
     LayeredCompactionOptions::from_settings(&settings)
 }
 
@@ -3958,7 +3960,7 @@ pub async fn open_responses_proxy_request_with_request_context(
     body: &str,
     request_context: &RequestContext,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_or_last_good()?;
     open_responses_proxy_request_with_settings_request_context_and_timeout(
         body,
         settings,
@@ -4010,7 +4012,7 @@ pub async fn open_responses_proxy_request_with_request_context_and_stream_header
     request_context: &RequestContext,
     stream_header_timeout: Duration,
 ) -> anyhow::Result<UpstreamProxyResponse> {
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_or_last_good()?;
     open_responses_proxy_request_with_settings_request_context_and_timeout(
         body,
         settings,
@@ -5606,7 +5608,7 @@ pub async fn open_models_proxy_request(
     original_user_agent: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let diagnostic_id = next_protocol_proxy_diagnostic_id();
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_or_last_good()?;
     let aggregate_enabled = settings.active_aggregate_relay_profile().is_some();
     let relay = if aggregate_enabled {
         crate::relay_rotation::select_relay_for_probe(&settings)?
@@ -5674,7 +5676,7 @@ pub async fn open_chat_completions_proxy_request(
     original_user_agent: Option<&str>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
     let diagnostic_id = next_protocol_proxy_diagnostic_id();
-    let settings = SettingsStore::default().load().unwrap_or_default();
+    let settings = SettingsStore::default().load_or_last_good()?;
     let aggregate_enabled = settings.active_aggregate_relay_profile().is_some();
     if !aggregate_enabled && !settings.active_relay_profile().local_proxy_enabled() {
         anyhow::bail!("当前中转未启用本地代理");
@@ -6430,7 +6432,7 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
                         &request_json,
                         None,
                         SettingsStore::default()
-                            .load()
+                            .load_or_last_good()
                             .unwrap_or_default()
                             .layered_compaction_enabled,
                     )

@@ -84,12 +84,14 @@ mod queue_input;
 mod instance_settings;
 mod instances;
 mod local_proof;
+mod memory_report;
 mod ngrok_tunnel;
 mod open_in;
 mod permissions;
 mod preferences;
 mod primary_route;
 mod prompt_optimization;
+mod receipts;
 mod recent_priority;
 mod scheduled_messages;
 mod scheduled_tasks;
@@ -119,7 +121,8 @@ use zrok_tunnel::ZrokTunnelService;
 const COOKIE_NAME: &str = "codex_elves_device";
 const HARNESS_READ_GUIDANCE: &str = "Harness 执行引擎暂时不可用，请稍后重试。";
 const MAX_DEVICES: usize = 32;
-const MAX_RECEIPTS: usize = 20_000;
+// 回执上限与保留规则见 receipts.rs（7 天完整结果、之后精简、超限淘汰最旧的已处理回执）。
+use receipts::MAX_RECEIPTS;
 const MAX_REMOTE_IMAGES: usize = 1_024;
 const MAX_REMOTE_INLINE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
@@ -190,6 +193,9 @@ struct Receipt {
     created_at_ms: u64,
     state: String,
     result: Option<Value>,
+    /// 超过 7 天后结果已精简（只留简短字段）；旧版本按未知字段忽略。规则见 receipts.rs。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compacted: bool,
 }
 
 #[derive(Default)]
@@ -513,6 +519,10 @@ pub struct HarnessController {
     desktop_runtime: Mutex<Option<desktop::DesktopRuntime>>,
     desktop_device: Arc<Mutex<Option<Device>>>,
     auth: Arc<Mutex<AuthState>>,
+    /// 回执落盘通道：改动在持有 `auth` 时提交、释放锁后等待刷盘，见 receipts.rs。
+    receipt_log: receipts::ReceiptLog,
+    /// 最近一次与内存授权状态同步时访问密钥文件与登录标记的长度和修改时间，见 `device_active`。
+    access_key_stamp: std::sync::Mutex<Option<AccessKeyStamp>>,
     access_policy: RwLock<AccessPolicy>,
     live: Mutex<LiveService>,
     running: AtomicBool,
@@ -537,8 +547,7 @@ pub struct HarnessController {
 
 impl HarnessController {
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
-        let devices =
-            read_json_or_default(&state_dir.join("remote-access-devices.json")).unwrap_or_default();
+        let devices = load_devices(&state_dir.join("remote-access-devices.json"));
         let (access_key, login_locked) = (|| -> anyhow::Result<_> {
             let mut store = lock_access_key_store(&state_dir)?;
             let key = store.load()?;
@@ -552,8 +561,7 @@ impl HarnessController {
             );
             (None, true)
         });
-        let mut receipts: HashMap<String, Receipt> =
-            read_json_or_default(&state_dir.join("remote-access-receipts.json"))?;
+        let (mut receipts, journal_dirty) = receipts::load(&state_dir)?;
         let mut recovered = false;
         for receipt in receipts
             .values_mut()
@@ -565,12 +573,9 @@ impl HarnessController {
             );
             recovered = true;
         }
-        if recovered {
-            crate::settings::atomic_write(
-                &state_dir.join("remote-access-receipts.json"),
-                &serde_json::to_vec(&receipts)?,
-            )?;
-        }
+        // 启动时把日志合并进主存档（含 pending → unknown 的恢复），之后每次改动只追加一行。
+        let receipt_log =
+            receipts::ReceiptLog::start(&state_dir, &receipts, recovered || journal_dirty)?;
         let (events, _) = broadcast::channel(512);
         let public_origin = Arc::new(RwLock::new(None));
         let zrok = ZrokTunnelService::new(state_dir.clone(), public_origin.clone());
@@ -611,6 +616,8 @@ impl HarnessController {
                 receipts,
                 ..AuthState::default()
             })),
+            receipt_log,
+            access_key_stamp: std::sync::Mutex::new(None),
             access_policy: RwLock::new(AccessPolicy::default()),
             live: Mutex::new(LiveService {
                 settings: None,
@@ -857,13 +864,6 @@ impl HarnessController {
         .await?
     }
 
-    async fn save_receipts(&self, state: &AuthState) -> anyhow::Result<()> {
-        crate::settings::atomic_write(
-            &self.state_dir.join("remote-access-receipts.json"),
-            &serde_json::to_vec(&state.receipts)?,
-        )
-    }
-
     async fn reload_access_key(&self) -> anyhow::Result<bool> {
         let mut auth = self.auth.lock().await;
         let (_store, key, locked) = self.access_key_snapshot().await?;
@@ -974,8 +974,26 @@ impl HarnessController {
             return false;
         }
 
-        if self.reload_access_key().await.is_err() {
-            return false;
+        // 用户要求（2026-11-29）降低手机端推送的开销：每条事件仍核对密钥文件（credentials.rs 要求每次都检查
+        // 文件与登录状态），但只比较密钥文件和登录锁定标记的长度与修改时间，没变就直接用内存中的授权状态；
+        // 变了才加跨进程文件锁完整重读。原先每条事件都持全局授权锁去加独占文件锁、读取并解析密钥文件。
+        // 文件戳在重读之前取：重读期间文件再变化，下一条事件会看到不同的文件戳并再次重读。
+        // 同一时钟刻度内同长度的改写理论上可能漏判，监控循环每 2 秒的 reconcile 仍会完整重读兜底。
+        let stamp = access_key_stamp(&self.state_dir);
+        let synced = self
+            .access_key_stamp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            == Some(&stamp);
+        if !synced {
+            if self.reload_access_key().await.is_err() {
+                return false;
+            }
+            *self
+                .access_key_stamp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(stamp);
         }
         let auth = self.auth.lock().await;
         auth.devices.iter().any(|device| {
@@ -1003,6 +1021,48 @@ impl HarnessController {
         }
         let _ = self.save_devices(&auth).await;
         self.publish_event(json!({"method":"remote/authorizationChanged"}));
+    }
+
+    /// 写一条内存观测诊断（规则见 memory_report.rs）。各模块只在自己的锁内计数后立即释放，不复制正文，
+    /// 也不同时持有两把锁；只记录数量和大小，不写会话内容、回执结果或设备信息。
+    async fn report_memory_usage(&self) {
+        let (devices, receipts) = {
+            let auth = self.auth.lock().await;
+            let mut states = std::collections::BTreeMap::<String, usize>::new();
+            let mut compacted = 0usize;
+            for receipt in auth.receipts.values() {
+                *states.entry(receipt.state.clone()).or_default() += 1;
+                compacted += usize::from(receipt.compacted);
+            }
+            (
+                auth.devices.len(),
+                json!({"total":auth.receipts.len(),"compacted":compacted,"states":states}),
+            )
+        };
+        let images = self
+            .images
+            .read()
+            .map(|images| json!({"count":images.images.len(),"inlineBytes":images.inline_bytes}))
+            .unwrap_or(Value::Null);
+        let image_previews = self
+            .image_previews
+            .lock()
+            .map(|cache| {
+                let (entries, bytes) = cache.stats();
+                json!({"entries":entries,"bytes":bytes})
+            })
+            .unwrap_or(Value::Null);
+        let detail = json!({
+            "process":memory_report::process_memory(),
+            "devices":devices,
+            "receipts":receipts,
+            "claude":self.claude.memory_stats().await,
+            "codex":self.harness.memory_stats().await,
+            "images":images,
+            "imagePreviews":image_previews,
+            "stateFiles":memory_report::state_file_sizes(&self.state_dir),
+        });
+        let _ = crate::diagnostic_log::append_diagnostic_log("harness.memory_usage", detail);
     }
 
     pub async fn reconcile(self: &Arc<Self>, mut settings: RemoteAccessSettings) {
@@ -2916,11 +2976,15 @@ impl HarnessController {
                 active_devices.insert(desktop.id.clone());
             }
             drop(desktop);
-            auth.receipts.retain(|key, receipt| {
-                receipt.state == "pending"
-                    || active_devices.contains(&receipt.device_id)
-                    || protected_deletions.contains(key)
-            });
+            // 用户要求（2026-11-29）回执不能堆满后让写操作全部失败：按 receipts.rs 的规则整理，
+            // 7 天后精简已处理回执，超限时淘汰最旧的已处理回执，为本次新增留出一个空位。
+            receipts::apply_retention(
+                &mut auth.receipts,
+                now_ms(),
+                &active_devices,
+                &protected_deletions,
+                1,
+            );
             if let Some(receipt) = auth.receipts.get(&key) {
                 if receipt.payload_hash != digest {
                     return Err(ApiError::new(409, "请求 ID 已用于不同操作"));
@@ -2938,21 +3002,41 @@ impl HarnessController {
                 return Ok(value);
             }
             if auth.receipts.len() >= MAX_RECEIPTS {
-                return Err(ApiError::new(429, "消息回执已达上限"));
+                // 整理后仍满，说明剩下的都是受理中、结果未知或受保护的删除回执，不能淘汰。
+                return Err(ApiError::new(
+                    429,
+                    "结果未确认的操作过多，暂停新的写操作，请先在会话中核对这些操作",
+                ));
             }
             auth.receipts.insert(
                 key.clone(),
                 Receipt {
                     device_id: device.id.clone(),
                     request_id: request_id.clone(),
-                    payload_hash: digest,
+                    payload_hash: digest.clone(),
                     created_at_ms: now_ms(),
                     state: "pending".into(),
                     result: None,
+                    compacted: false,
                 },
             );
-            if self.save_receipts(&auth).await.is_err() {
-                auth.receipts.remove(&key);
+            let written = self.receipt_log.append(&key, auth.receipts.get(&key));
+            self.receipt_log.compact_if_needed(&auth.receipts);
+            drop(auth);
+            // 受理回执刷盘后才派发：之后服务中断，重启会把它标成“结果未知”，客户端重试不会重复执行。
+            // 等待刷盘时不持有授权锁，其他请求和推送不再排在回执写盘后面。
+            if let Err(error) = written.finished().await {
+                let mut auth = self.auth.lock().await;
+                if auth.receipts.get(&key).is_some_and(|receipt| {
+                    receipt.state == "pending" && receipt.payload_hash == digest
+                }) {
+                    auth.receipts.remove(&key);
+                    drop(self.receipt_log.append(&key, None));
+                }
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.receipt_save_failed",
+                    json!({"action":action,"error":format!("{error:#}")}),
+                );
                 return Err(ApiError::new(503, "无法保存回执，操作未发送"));
             }
         }
@@ -3019,7 +3103,10 @@ impl HarnessController {
                 }
             }
             let response = receipt_value(receipt);
-            if controller.save_receipts(&auth).await.is_err() {
+            let written = controller.receipt_log.append(&key, auth.receipts.get(&key));
+            controller.receipt_log.compact_if_needed(&auth.receipts);
+            drop(auth);
+            if written.finished().await.is_err() {
                 let _ = sender.send(json!({"requestId":operation_id,"state":"unknown","result":{"message":"回执保存失败，请查看会话确认结果"}}));
             } else {
                 let _ = sender.send(response);
@@ -3098,14 +3185,38 @@ pub fn start_monitor() -> anyhow::Result<HarnessRuntime> {
     let controller = shared_controller()?;
     let (shutdown, mut receiver) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
+        // 内存观测：启动约 1 分钟后记第一条，之后每 10 分钟一条，见 memory_report.rs。
+        let mut next_memory_report =
+            tokio::time::Instant::now() + memory_report::FIRST_REPORT_DELAY;
+        let mut reported_settings_error = None::<String>;
         loop {
-            if !controller.closing.load(Ordering::Acquire)
-                && let Ok(settings) = SettingsStore::default().load()
-            {
-                controller.reconcile(settings.remote_access).await;
+            if !controller.closing.load(Ordering::Acquire) {
+                // 用户要求（2026-11-29）设置文件读取失败时不能退回默认配置：原先读坏的文件会得到默认设置，
+                // 随即按“远程会话关闭”收掉远程入口。现在沿用本进程最后一次成功读取的设置；从未读取成功时
+                // 不调整远程会话状态，同一错误只记录一次诊断。
+                match SettingsStore::default().load_or_last_good() {
+                    Ok(settings) => {
+                        reported_settings_error = None;
+                        controller.reconcile(settings.remote_access).await;
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        if reported_settings_error.as_deref() != Some(message.as_str()) {
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "harness.settings_unreadable",
+                                json!({"message":message}),
+                            );
+                            reported_settings_error = Some(message);
+                        }
+                    }
+                }
             }
             controller.scheduled_tasks.tick(&controller).await;
             controller.scheduled_messages.tick(&controller).await;
+            if tokio::time::Instant::now() >= next_memory_report {
+                next_memory_report = tokio::time::Instant::now() + memory_report::REPORT_INTERVAL;
+                controller.report_memory_usage().await;
+            }
             tokio::select! {
                 _ = &mut receiver => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -3266,6 +3377,17 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
                 json!({"processId":server.process_id,"error":format!("{error:#}")}),
             );
         }
+    }
+    // 正常退出前把回执日志合并进主存档：回退到不读日志的旧版本时仍能看到全部回执，避免重复执行。
+    let merged = {
+        let auth = controller.auth.lock().await;
+        controller.receipt_log.compact(&auth.receipts)
+    };
+    if let Err(error) = merged.finished().await {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_access.receipt_shutdown_merge_failed",
+            json!({"error":format!("{error:#}")}),
+        );
     }
     controller.shutdown_complete.store(true, Ordering::Release);
     let mut response = json!({"status":"stopped","cleanup":controller.claude.cleanup_report()});
@@ -7080,9 +7202,59 @@ fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
     path: &std::path::Path,
 ) -> anyhow::Result<T> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("远程访问授权文件损坏，已拒绝启动"),
+        // 用户要求（2026-11-29）报错写明是哪个文件，原先只说“远程访问授权文件损坏”无从排查。
+        // 是否拒绝启动由调用方决定（访问密钥损坏时服务照常启动、远程登录全部拒绝），文案不能写死“已拒绝启动”。
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "状态文件 {} 损坏，未使用其中内容（原文件未改动）",
+                path.display()
+            )
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).with_context(|| format!("读取状态文件 {} 失败", path.display())),
+    }
+}
+
+/// 远程设备清单。用户要求（2026-11-29）清单损坏时先另存原文件，再按空清单继续：
+/// 原先静默当成空清单，下次保存设备就覆盖原文件，已配对设备的记录无法找回。
+/// 远程设备需要重新配对；Elves 本机身份单独保存，不受影响。
+fn load_devices(path: &std::path::Path) -> Vec<Device> {
+    let failure = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(devices) => return devices,
+            Err(error) => {
+                let copy = crate::settings::quarantine_corrupt_file(path);
+                json!({"error":error.to_string(),
+                    "copy":copy.as_ref().ok().map(|copy| copy.display().to_string()),
+                    "copyError":copy.err().map(|error| format!("{error:#}"))})
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => json!({"error":error.to_string()}),
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "harness.remote_devices_unreadable",
+        json!({"path":path.display().to_string(),"detail":failure}),
+    );
+    Vec::new()
+}
+
+/// 访问密钥文件与登录锁定标记的长度和修改时间。两者都没变时，内存里的授权状态就是磁盘上的状态。
+#[derive(Clone, PartialEq, Eq)]
+struct AccessKeyStamp {
+    key: Option<(u64, Option<std::time::SystemTime>)>,
+    lock: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+fn access_key_stamp(state_dir: &std::path::Path) -> AccessKeyStamp {
+    let stamp = |name: &str| {
+        std::fs::metadata(state_dir.join(name))
+            .ok()
+            .map(|metadata| (metadata.len(), metadata.modified().ok()))
+    };
+    AccessKeyStamp {
+        key: stamp("remote-access-key.json"),
+        lock: stamp("remote-access-key.lock"),
     }
 }
 
@@ -7246,7 +7418,7 @@ mod tests {
         assert!(store.barrier("other-instance", &native).is_ok());
         assert_eq!(store.protected_receipts(), vec!["owner:request"]);
         let mut receipt = Receipt { device_id:"owner".into(),request_id:"request".into(),payload_hash,
-            created_at_ms:1,state:"unknown".into(),result:None };
+            created_at_ms:1,state:"unknown".into(),result:None,compacted:false };
         assert!(store.receipt_record(&receipt).is_some());
         receipt.device_id = "other".into();
         assert!(store.receipt_record(&receipt).is_none());
@@ -9516,10 +9688,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(first["result"]["deleted"], true);
         assert_eq!(first["result"]["status"], "local_deleted");
         assert_eq!(delete().await.unwrap(), first);
-        let persisted: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-access-receipts.json")).unwrap(),
-        )
-        .unwrap();
+        // 回执先追加到日志、定期合并进主存档；按重启后的加载方式读取磁盘上的回执。
+        let persisted = receipts::persisted(directory.path());
         let key = format!("{}:delete-service", authorization.device.id);
         assert_eq!(persisted[&key]["result"]["deleted"], true);
         let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
@@ -10417,6 +10587,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             created_at_ms: 1,
             state: "completed".into(),
             result: Some(json!({"ok":true,"threadId":id,"executionTransport":"app-server-stdio"})),
+            compacted: false,
         };
         assert_eq!(receipt_value(&receipt)["result"]["deleted"], true);
         assert_eq!(receipt_value(&receipt)["result"]["status"], "local_deleted");
@@ -19176,8 +19347,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         for _ in 0..3 {
             let _ = login_lock_attempt(&state, "wrong-login-key", "192.0.2.1:1000").await;
         }
-        let blocked_temp = directory.path().join("remote-access-key.json.tmp");
-        std::fs::create_dir(&blocked_temp).unwrap();
+        let blocked_temp = crate::settings::block_atomic_writes_for_tests(
+            &directory.path().join("remote-access-key.json"),
+        );
         let error = login_lock_attempt(&state, "wrong-login-key", "192.0.2.1:1000")
             .await
             .unwrap_err();
@@ -19205,7 +19377,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             access_credentials_status(directory.path()).unwrap()["loginLocked"],
             true
         );
-        std::fs::remove_dir(blocked_temp).unwrap();
+        drop(blocked_temp);
         configure_access_key(directory.path(), LOGIN_TEST_KEY).unwrap();
         assert_eq!(
             access_credentials_status(directory.path()).unwrap()["loginLocked"],

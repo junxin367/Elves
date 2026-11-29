@@ -549,7 +549,7 @@ zrok 没有独立启停开关，跟随「远程会话网页」启停。关闭该
 
 命令审批只展示和提交原生请求允许的决定；网络审批显示协议、目标主机和端口。询问答案只接受文本，MCP 外部登录等 URL 询问不能通过远程 API 回答，也不会转交 Codex App。
 
-访问密钥明文及哈希、授权设备及消息回执保存在 Elves 状态目录下的 `remote-access-key.json`、`remote-access-devices.json` 和 `remote-access-receipts.json`。这些文件尚未生成时不影响远程网页、公网入口或其他 Elves 功能启动；没有访问密钥时所有登录和设备授权都会被拒绝。升级后会清理旧 Quick Tunnel 的配置、冷却记录和受管程序目录；旧版 Named Tunnel 凭据 `remote-access-secrets/cloudflare-tunnel.json` 仍不再使用，可手动删除。损坏的授权文件会使远程服务拒绝启动，但不会使原有模型代理启动失败。
+访问密钥明文及哈希、授权设备及消息回执保存在 Elves 状态目录下的 `remote-access-key.json`、`remote-access-devices.json` 和 `remote-access-receipts.json`；回执的最近改动先追加到 `remote-access-receipts.journal`，启动、正常退出及日志积累到阈值时合并进 `remote-access-receipts.json`，保留期限见[会话操作回执的归属](../core/product-behavior.md#会话操作回执的归属)。这些文件尚未生成时不影响远程网页、公网入口或其他 Elves 功能启动；没有访问密钥时所有登录和设备授权都会被拒绝。升级后会清理旧 Quick Tunnel 的配置、冷却记录和受管程序目录；旧版 Named Tunnel 凭据 `remote-access-secrets/cloudflare-tunnel.json` 仍不再使用，可手动删除。损坏的授权文件会使远程服务拒绝启动，但不会使原有模型代理启动失败。
 
 Elves已移除只读访问选项；旧配置中的 `readOnly=true` 仍遵守原有权限，不因 UI 调整自动扩大已有设备权限。密钥栏目不再列出本机地址；固定公网地址在 zrok 栏目中查看及复制。旧 `funnelEnabled`、`cloudflareTunnelEnabled` 和 Quick Tunnel 配置不会控制 zrok，也不会自动完成 zrok 绑定。
 
