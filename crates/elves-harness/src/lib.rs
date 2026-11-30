@@ -7345,6 +7345,90 @@ mod tests {
         (temp, root, ids)
     }
 
+    fn permanent_agy_replica(root: &std::path::Path, owner: &str, mirror: &str) -> rusqlite::Connection {
+        let target = root.join(mirror);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::copy(root.join(owner).join("conversation_summaries.db"),
+            target.join("conversation_summaries.db")).unwrap();
+        rusqlite::Connection::open(target.join("conversation_summaries.db")).unwrap()
+    }
+
+    #[test]
+    fn permanent_deletion_replica_indexes_follow_owner_and_preserve_unrelated_rows() {
+        for (owner, mirror) in [("antigravity", "antigravity-cli"), ("antigravity-cli", "antigravity")] {
+            let (_temp, root, ids) = permanent_agy_fixture(owner);
+            let replica = permanent_agy_replica(&root, owner, mirror);
+            replica.execute("UPDATE conversation_summaries SET status='',step_count=step_count+100", []).unwrap();
+            // 无关会话的副本关联不同，不能阻止本次目标；原生目标的实际数据仍只有一个所属目录。
+            replica.execute("UPDATE conversation_summaries SET parent_conversation_id=?,not_fully_idle=1 WHERE conversation_id=?",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[2]]).unwrap();
+            let before: (String, i64) = replica.query_row(
+                "SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?",
+                [&ids[2]], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], true, "{prepared}");
+            assert_eq!(prepared["plan"]["ids"].as_array().unwrap().len(), 2);
+            assert_eq!(prepared["plan"]["busyIds"], json!([]));
+            let deleted = session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+            assert_eq!(deleted["ok"], true, "{deleted}");
+            assert_eq!(replica.query_row("SELECT count(*) FROM conversation_summaries", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            let after: (String, i64) = replica.query_row(
+                "SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?",
+                [&ids[2]], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!(after, before);
+            assert!(root.join(owner).join("conversations").join(format!("{}.db", ids[2])).exists());
+        }
+    }
+
+    #[test]
+    fn permanent_deletion_replica_indexes_keep_relation_ownership_and_activity_guards() {
+        for case in ["parent", "missing-owner", "multiple-owners", "owner-source", "mirror-busy", "mirror-status", "owner-unknown"] {
+            let (_temp, root, ids) = permanent_agy_fixture("antigravity");
+            let replica = permanent_agy_replica(&root, "antigravity", "antigravity-cli");
+            let owner = rusqlite::Connection::open(root.join("antigravity/conversation_summaries.db")).unwrap();
+            match case {
+                "parent" => { replica.execute("UPDATE conversation_summaries SET parent_conversation_id=? WHERE conversation_id=?",
+                    rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[1]]).unwrap(); }
+                "missing-owner" => { owner.execute("DELETE FROM conversation_summaries WHERE conversation_id=?", [&ids[0]]).unwrap(); }
+                "multiple-owners" => {
+                    let path = root.join("antigravity-cli/conversations");
+                    std::fs::create_dir_all(&path).unwrap();
+                    std::fs::write(path.join(format!("{}.db", ids[0])), b"ambiguous").unwrap();
+                }
+                "owner-source" => { owner.execute("UPDATE conversation_summaries SET app_data_dir='antigravity-cli' WHERE conversation_id=?", [&ids[0]]).unwrap(); }
+                "mirror-busy" => { replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap(); }
+                "mirror-status" => { replica.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id=?", [&ids[1]]).unwrap(); }
+                "owner-unknown" => { owner.execute("UPDATE conversation_summaries SET status='' WHERE conversation_id=?", [&ids[1]]).unwrap(); }
+                _ => unreachable!(),
+            }
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], false, "{case}: {prepared}");
+            assert_eq!(prepared["changed"], false);
+            if matches!(case, "mirror-busy" | "mirror-status" | "owner-unknown") {
+                let discovered = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+                assert_eq!(discovered["ok"], true, "{case}: {discovered}");
+                assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]));
+            }
+            assert!(root.join("antigravity/conversations").join(format!("{}.db", ids[0])).exists());
+        }
+    }
+
+    #[test]
+    fn permanent_deletion_replica_activity_is_rechecked_before_any_mutation() {
+        let (_temp, root, ids) = permanent_agy_fixture("antigravity");
+        let replica = permanent_agy_replica(&root, "antigravity", "antigravity-cli");
+        replica.execute("UPDATE conversation_summaries SET status='',step_count=99", []).unwrap();
+        let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap();
+        let before = std::fs::read(root.join("antigravity/jetbox_summaries_proto.pb")).unwrap();
+        let deleted = session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], false, "{deleted}");
+        assert_eq!(deleted["changed"], false);
+        assert_eq!(std::fs::read(root.join("antigravity/jetbox_summaries_proto.pb")).unwrap(), before);
+        assert!(root.join("antigravity/conversations").join(format!("{}.db", ids[0])).exists());
+    }
+
     #[test]
     fn permanent_deletion_removes_native_tree_and_preserves_unrelated_data() {
         for product in ["antigravity-cli", "antigravity", "antigravity-ide"] {

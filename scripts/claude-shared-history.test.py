@@ -2358,6 +2358,99 @@ class PermanentNativeDeletionTests(unittest.TestCase):
         self.sid = "a1111111-1111-4111-8111-111111111111"
         self.other = "b2222222-2222-4222-8222-222222222222"
 
+    def agy_replica_fixture(self, suffix=""):
+        import sqlite3
+        root = self.root / suffix if suffix else self.root
+        owner = root / "antigravity"
+        mirror = root / "antigravity-cli"
+        (owner / "conversations").mkdir(parents=True)
+        mirror.mkdir(parents=True)
+        child = "c3333333-3333-4333-8333-333333333333"
+        with contextlib.closing(sqlite3.connect(owner / "conversation_summaries.db")) as db:
+            db.execute("""CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,not_fully_idle INTEGER,
+                status TEXT,step_count INTEGER,app_data_dir TEXT)""")
+            for sid, parent in [(self.sid, ""), (child, self.sid), (self.other, "")]:
+                db.execute("INSERT INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,'antigravity')",
+                           (sid, parent))
+                with contextlib.closing(sqlite3.connect(owner / "conversations" / (sid + ".db"))) as native:
+                    native.execute("CREATE TABLE body (message TEXT)")
+                    native.execute("INSERT INTO body VALUES ('isolated history')")
+                    native.commit()
+            db.commit()
+        (mirror / "conversation_summaries.db").write_bytes((owner / "conversation_summaries.db").read_bytes())
+        return root, child
+
+    def test_agy_replica_indexes_use_owner_and_preserve_unrelated_rows(self):
+        import sqlite3
+        root, child = self.agy_replica_fixture()
+        replica_path = root / "antigravity-cli/conversation_summaries.db"
+        with contextlib.closing(sqlite3.connect(replica_path)) as db:
+            db.execute("UPDATE conversation_summaries SET status='',step_count=102")
+            db.execute("UPDATE conversation_summaries SET parent_conversation_id=?,not_fully_idle=1 WHERE conversation_id=?",
+                       ("d4444444-4444-4444-8444-444444444444", self.other))
+            db.commit()
+            before = db.execute("SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?", (self.other,)).fetchone()
+        plan = self.helper["prepare"]("antigravity", root, self.sid)
+        self.assertEqual(plan["ids"], [self.sid, child])
+        self.assertEqual(plan["busyIds"], [])
+        progress = {"changed": False}
+        self.helper["execute"](root, plan, progress)
+        self.assertTrue(self.helper["verify"](root, plan))
+        with contextlib.closing(sqlite3.connect(replica_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM conversation_summaries").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?", (self.other,)).fetchone(), before)
+        self.assertTrue((root / "antigravity/conversations" / (self.other + ".db")).exists())
+
+    def test_agy_replica_indexes_keep_relation_ownership_and_activity_guards(self):
+        import sqlite3
+        for case in ("parent", "missing-owner", "multiple-owners", "owner-source", "mirror-busy", "mirror-status", "owner-unknown"):
+            with self.subTest(case=case):
+                root, child = self.agy_replica_fixture(case)
+                with contextlib.closing(sqlite3.connect(root / "antigravity/conversation_summaries.db")) as owner, \
+                        contextlib.closing(sqlite3.connect(root / "antigravity-cli/conversation_summaries.db")) as replica:
+                    if case == "parent":
+                        replica.execute("UPDATE conversation_summaries SET parent_conversation_id='' WHERE conversation_id=?", (child,))
+                    elif case == "missing-owner":
+                        owner.execute("DELETE FROM conversation_summaries WHERE conversation_id=?", (self.sid,))
+                    elif case == "multiple-owners":
+                        path = root / "antigravity-cli/conversations"
+                        path.mkdir()
+                        (path / (self.sid + ".db")).write_bytes(b"ambiguous")
+                    elif case == "owner-source":
+                        owner.execute("UPDATE conversation_summaries SET app_data_dir='antigravity-cli' WHERE conversation_id=?", (self.sid,))
+                    elif case == "mirror-busy":
+                        replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", (child,))
+                    elif case == "mirror-status":
+                        replica.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id=?", (child,))
+                    elif case == "owner-unknown":
+                        owner.execute("UPDATE conversation_summaries SET status='' WHERE conversation_id=?", (child,))
+                    owner.commit()
+                    replica.commit()
+                with self.assertRaises(ValueError):
+                    self.helper["prepare"]("antigravity", root, self.sid)
+                if case in ("mirror-busy", "mirror-status", "owner-unknown"):
+                    discovered = self.helper["prepare"]("antigravity", root, self.sid, False)
+                    self.assertEqual(discovered["busyIds"], [child])
+                self.assertTrue((root / "antigravity/conversations" / (self.sid + ".db")).exists())
+
+    def test_agy_replica_activity_is_rechecked_before_mutation(self):
+        import sqlite3
+        root, child = self.agy_replica_fixture()
+        replica_path = root / "antigravity-cli/conversation_summaries.db"
+        with contextlib.closing(sqlite3.connect(replica_path)) as db:
+            db.execute("UPDATE conversation_summaries SET status='',step_count=99")
+            db.commit()
+        plan = self.helper["prepare"]("antigravity", root, self.sid)
+        with contextlib.closing(sqlite3.connect(replica_path)) as db:
+            db.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", (child,))
+            db.commit()
+        progress = {"changed": False}
+        with self.assertRaises(ValueError):
+            self.helper["execute"](root, plan, progress)
+        self.assertFalse(progress["changed"])
+        self.assertTrue((root / "antigravity/conversations" / (self.sid + ".db")).exists())
+
     def claude_fixture(self):
         project = self.root / "projects" / "test-project"
         project.mkdir(parents=True)

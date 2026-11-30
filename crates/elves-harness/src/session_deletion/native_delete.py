@@ -142,9 +142,12 @@ def agy_rows(root):
                 require(source in ("", *PRODUCTS), "原生会话归属不明")
                 require(isinstance(parent, str) and busy in (0, 1) and isinstance(status, str)
                         and isinstance(steps, int) and steps >= 0, "原生会话执行状态字段无效")
-                row = [parent, bool(busy), status, steps]
-                require(sid not in rows or rows[sid] == row, "原生会话索引互相冲突")
-                rows[sid] = row
+                # 用户要求跨 CLI/桌面/IDE 删除同一原生会话；副本步数和缺省状态允许异步更新，
+                # 必须保留来源，随后按实际数据归属和本次删除范围核对，不能全局整行判冲突。
+                rows.setdefault(sid, []).append({
+                    "product": product, "parent": parent, "busy": bool(busy),
+                    "status": status, "steps": steps, "source": source,
+                })
     return rows, databases
 
 
@@ -168,22 +171,31 @@ def prepare(backend, root, sid, check_idle=True):
         rows, databases = agy_rows(root)
         require(sid in rows, "缺少原生会话索引，无法核对关联子会话")
         for current in ids:
-            for child, row in rows.items():
-                if row[0] == current:
+            for child, copies in sorted(rows.items()):
+                if any(row["parent"] == current for row in copies):
                     require(child not in ids and len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
                     ids.append(child)
         for current in ids:
-            row = rows[current]
-            idle = not row[1] and row[2] in ("CASCADE_RUN_STATUS_IDLE", "") and (row[2] or row[3] == 0)
-            if not idle:
-                busy_ids.append(current)
-            require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
             owners = []
             for product in PRODUCTS:
                 if any(safe(root, product + "/conversations/" + current + ext).exists() for ext in (".db", ".pb")):
                     owners.append(product)
             require(len(owners) == 1, "无法唯一定位原生会话数据目录")
             product = owners[0]
+            copies = rows[current]
+            row = next((copy for copy in copies if copy["product"] == product), None)
+            require(row is not None, "原生会话所属目录缺少索引，无法确认状态，本次未删除")
+            require(row["source"] in ("", product), "原生会话所属目录与索引归属不符，本次未删除")
+            require(all(copy["parent"] == row["parent"] for copy in copies),
+                    "目标或关联子会话的父子关联索引互相冲突，本次未删除")
+            # 与 Windows 实现一致：所属目录须有空闲证据，任一副本明确忙碌或状态未知仍拒绝；
+            # 非所属目录的空状态与步数差异不能独立决定删除，也不能掩盖真实活动。
+            idle = (not row["busy"]
+                    and (row["status"] == "CASCADE_RUN_STATUS_IDLE" or not row["status"] and row["steps"] == 0)
+                    and all(not copy["busy"] and copy["status"] in ("", "CASCADE_RUN_STATUS_IDLE") for copy in copies))
+            if not idle:
+                busy_ids.append(current)
+            require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
             paths += [product + "/conversations/" + current + ext for ext in (".db", ".db-wal", ".db-shm", ".pb")]
             paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
         for product in PRODUCTS:

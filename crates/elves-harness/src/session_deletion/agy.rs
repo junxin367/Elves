@@ -170,9 +170,17 @@ fn filter_index(kind: &str, bytes: &[u8], ids: &[String]) -> anyhow::Result<Vec<
     Ok(serde_json::to_vec(&value)?)
 }
 
-type Row = (String, bool, String, i64);
-fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Row>, Vec<String>)> {
-    let mut rows = BTreeMap::new();
+struct Row {
+    product: &'static str,
+    parent: String,
+    busy: bool,
+    status: String,
+    steps: i64,
+    source: String,
+}
+
+fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)> {
+    let mut rows: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     let mut databases = Vec::new();
     for product in PRODUCTS {
         let relative = format!("{product}/conversation_summaries.db");
@@ -185,27 +193,29 @@ fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Row>, Vec<String>)> {
         let entries = query.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                (
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ),
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
                 row.get::<_, String>(5)?,
             ))
         })?;
         for entry in entries {
-            let (id, row, product) = entry?;
+            let (id, parent, busy, status, steps, source) = entry?;
             identity(&id)?;
             ensure!(
-                product.is_empty() || PRODUCTS.contains(&product.as_str()),
+                source.is_empty() || PRODUCTS.contains(&source.as_str()),
                 "原生会话归属不明"
             );
             ensure!(
-                rows.get(&id).is_none_or(|previous| previous == &row),
-                "原生会话索引互相冲突"
+                matches!(busy, 0 | 1) && steps >= 0,
+                "原生会话执行状态字段无效"
             );
-            rows.insert(id, row);
+            // 用户要求跨 CLI/桌面/IDE 删除同一原生会话；摘要副本可异步更新，
+            // 保留各自来源，不能把步数或缺省状态不同当成全局身份冲突。
+            rows.entry(id).or_default().push(Row {
+                product, parent, busy: busy != 0, status, steps, source,
+            });
         }
         databases.push(relative);
     }
@@ -256,8 +266,9 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
     let mut cursor = 0;
     while cursor < ids.len() {
         let parent = ids[cursor].clone();
-        for (child, row) in &rows {
-            if row.0 == parent {
+        for (child, copies) in &rows {
+            // 发现阶段取全部副本的关联，避免选一个副本后漏掉它尚未同步的子会话。
+            if copies.iter().any(|row| row.parent == parent) {
                 ensure!(
                     !ids.contains(child) && ids.len() < 4096,
                     "原生子会话关联重复、循环或过多"
@@ -278,12 +289,6 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
         busy_ids: Vec::new(),
     };
     for id in &ids {
-        let row = &rows[id];
-        let idle = !row.1 && (row.2 == "CASCADE_RUN_STATUS_IDLE" || row.2.is_empty() && row.3 == 0);
-        if !idle {
-            plan.busy_ids.push(id.clone());
-        }
-        ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
         let mut owners = Vec::new();
         for product in PRODUCTS {
             if safe(&root, &format!("{product}/conversations/{id}.db"))?.try_exists()?
@@ -294,6 +299,23 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
         }
         ensure!(owners.len() == 1, "无法唯一定位原生会话数据目录");
         let product = owners[0];
+        let copies = &rows[id];
+        let row = copies.iter().find(|row| row.product == product)
+            .context("原生会话所属目录缺少索引，无法确认状态，本次未删除")?;
+        ensure!(row.source.is_empty() || row.source == product,
+            "原生会话所属目录与索引归属不符，本次未删除");
+        ensure!(copies.iter().all(|copy| copy.parent == row.parent),
+            "目标或关联子会话的父子关联索引互相冲突，本次未删除");
+        // 只对本次删除范围校验关联；执行状态以实际数据所属目录为基础，
+        // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据。
+        let idle = !row.busy
+            && (row.status == "CASCADE_RUN_STATUS_IDLE" || row.status.is_empty() && row.steps == 0)
+            && copies.iter().all(|copy| !copy.busy
+                && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+        if !idle {
+            plan.busy_ids.push(id.clone());
+        }
+        ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
         for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
             plan.paths
                 .push(format!("{product}/conversations/{id}{suffix}"));
