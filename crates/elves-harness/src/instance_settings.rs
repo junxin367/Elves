@@ -1596,7 +1596,7 @@ pub(super) fn apply_codex_compaction_default(config: &Value, params: &mut Value)
     }
     if params["config"]["compact_prompt"].is_null() {
         params["config"]["compact_prompt"] =
-            json!(elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT);
+            json!(elves_core::assets::DEFAULT_COMPACTION_PROMPT);
     }
 }
 
@@ -3327,7 +3327,7 @@ mod tests {
 
     #[test]
     fn codex_compaction_prompt_reuses_manager_default_and_respects_native_overrides() {
-        let default = elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT;
+        let default = elves_core::assets::DEFAULT_COMPACTION_PROMPT;
         let mut params = json!({"config":{"model_reasoning_effort":"high"}});
         apply_codex_compaction_default(&json!({}), &mut params);
         assert_eq!(params["config"]["compact_prompt"], default);

@@ -6,13 +6,12 @@ use anyhow::Context;
 use futures_util::future::{AbortHandle, Abortable};
 use serde_json::{Value, json};
 
+use crate::gateway::ir::{IrMessage, IrPart, IrRequest, IrRole, IrSystemBlock};
+use crate::gateway::{Gateway, upstream_ws::UpstreamWsConfig};
 use crate::protocol_proxy::{
-    UpstreamResponseProtocol, anthropic_message_to_response_with_request_and_diagnostic_id,
-    chat_completion_to_response_with_request, gemini_interaction_to_response_with_request,
-    open_responses_proxy_request_with_settings, responses_error_from_upstream,
-    stream_idle_timeout_for_reasoning_effort,
+    UpstreamResponseProtocol, stream_idle_timeout_for_reasoning_effort,
 };
-use crate::settings::BackendSettings;
+use crate::settings::{BackendSettings, RelayProtocol, SettingsStore};
 
 pub const PROMPT_OPTIMIZE_PATH: &str = "/prompt-optimize";
 pub const PROMPT_OPTIMIZE_CANCEL_PATH: &str = "/prompt-optimize/cancel";
@@ -86,10 +85,6 @@ pub fn load_preferences(directory: &std::path::Path) -> anyhow::Result<Value> {
     }
 }
 
-pub(crate) fn preferences_exist(directory: &std::path::Path) -> bool {
-    directory.join(PREFERENCES_FILE).is_file()
-}
-
 pub fn save_preferences(directory: &std::path::Path, value: &Value) -> anyhow::Result<()> {
     validate_preferences(value)?;
     crate::settings::atomic_write(
@@ -160,7 +155,6 @@ pub fn remote_payload(preferences: &Value, payload: &Value) -> anyhow::Result<Va
             request["recentContext"] = context.clone();
         }
     }
-    // 校验与桌面请求共用，远程调用不能绕过模板、输入及上下文长度限制。
     PromptOptimizeRequest::from_payload(&request)?;
     Ok(request)
 }
@@ -207,7 +201,7 @@ impl PromptOptimizeService {
 
     pub async fn optimize(
         &self,
-        mut settings: BackendSettings,
+        settings: BackendSettings,
         payload: Value,
     ) -> anyhow::Result<Value> {
         let request = PromptOptimizeRequest::from_payload(&payload)?;
@@ -222,12 +216,6 @@ impl PromptOptimizeService {
             .as_ref()
             .map(|context| context.assistant.chars().count())
             .unwrap_or_default();
-        for relay in &mut settings.relay_profiles {
-            relay.system_prompt_override.clear();
-            for mapping in &mut relay.model_mappings {
-                mapping.system_prompt_override.clear();
-            }
-        }
 
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         {
@@ -383,7 +371,7 @@ impl PromptOptimizeRequest {
         })
     }
 
-    fn responses_request(&self) -> Value {
+    fn build_instructions_and_input(&self) -> (String, String) {
         let instructions = if self.recent_context.is_some() {
             format!(
                 "{}\n\n{}",
@@ -407,6 +395,12 @@ impl PromptOptimizeRequest {
                 )
             })
             .unwrap_or_else(|| self.input.clone());
+        (instructions, input)
+    }
+
+    #[cfg(test)]
+    fn responses_request(&self) -> Value {
+        let (instructions, input) = self.build_instructions_and_input();
         json!({
             "model": self.model,
             "instructions": instructions,
@@ -472,51 +466,59 @@ async fn execute_optimize(
     settings: BackendSettings,
     request: PromptOptimizeRequest,
 ) -> anyhow::Result<PromptOptimizeResult> {
-    let original_request = request.responses_request();
-    let request_body = serde_json::to_string(&original_request)?;
-    let upstream = open_responses_proxy_request_with_settings(&request_body, settings).await?;
-    let status_code = upstream.status_code;
-    let content_type = upstream.content_type.clone();
-    let protocol = upstream.response_protocol;
-    let diagnostic_id = upstream.diagnostic_id.clone();
-    let succeeded = upstream.is_success();
-    let response_body = upstream
-        .into_body_bytes()
-        .await
-        .with_context(|| format!("读取优化响应失败（诊断 ID：{diagnostic_id}）"))?;
-
-    if !succeeded {
-        let error = responses_error_from_upstream(status_code, &content_type, &response_body);
-        let message = error
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("上游优化请求失败");
-        anyhow::bail!(
-            "上游优化请求失败（HTTP {status_code}）：{}",
-            compact_text(message, MAX_ERROR_CHARS)
-        );
-    }
-
-    let upstream_json: Value = serde_json::from_slice(&response_body)
-        .with_context(|| format!("优化响应不是有效 JSON（诊断 ID：{diagnostic_id}）"))?;
-    let response = match protocol {
-        UpstreamResponseProtocol::Responses => upstream_json,
-        UpstreamResponseProtocol::ChatCompletions => {
-            chat_completion_to_response_with_request(upstream_json, &original_request)?
-        }
-        UpstreamResponseProtocol::Anthropic => {
-            anthropic_message_to_response_with_request_and_diagnostic_id(
-                upstream_json,
-                &original_request,
-                Some(&diagnostic_id),
-            )?
-        }
-        UpstreamResponseProtocol::Gemini => {
-            gemini_interaction_to_response_with_request(upstream_json, &original_request)?
-        }
+    let diagnostic_id = format!("opt-{}", uuid::Uuid::new_v4().simple());
+    let (instructions, input_text) = request.build_instructions_and_input();
+    let ir = IrRequest {
+        model: request.model.clone(),
+        system_blocks: vec![IrSystemBlock {
+            text: instructions,
+            cache_control: None,
+        }],
+        messages: vec![IrMessage {
+            role: IrRole::User,
+            parts: vec![IrPart::Text {
+                text: input_text,
+                cache_control: None,
+            }],
+        }],
+        max_output_tokens: Some(4096),
+        reasoning_effort: Some(request.reasoning_effort.clone()),
+        stream: false,
+        ..IrRequest::default()
     };
-    let total_tokens = extract_total_tokens(&response);
-    let text = strip_outer_markdown_fence(&extract_assistant_text(&response)?);
+
+    let gateway = Gateway::with_config(SettingsStore::default(), UpstreamWsConfig::default(), false);
+    let (response, outbound_protocol) = gateway
+        .execute_ir_non_streaming(&settings, ir)
+        .await
+        .map_err(|err| anyhow::anyhow!("{}", compact_text(&err.to_string(), MAX_ERROR_CHARS)))?;
+
+    let raw_text = response
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            IrPart::Text { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    anyhow::ensure!(!raw_text.is_empty(), "优化响应没有可写入的文本");
+    let text = strip_outer_markdown_fence(&raw_text);
+
+    let total_raw = response
+        .usage
+        .input_tokens
+        .saturating_add(response.usage.output_tokens);
+    let total_tokens = (total_raw > 0).then_some(total_raw);
+    let protocol = match outbound_protocol {
+        RelayProtocol::Responses => UpstreamResponseProtocol::Responses,
+        RelayProtocol::ChatCompletions => UpstreamResponseProtocol::ChatCompletions,
+        RelayProtocol::Anthropic => UpstreamResponseProtocol::Anthropic,
+        RelayProtocol::Gemini => UpstreamResponseProtocol::Gemini,
+    };
 
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "prompt_optimize.completed",
@@ -526,7 +528,6 @@ async fn execute_optimize(
             "reasoningEffort": request.reasoning_effort,
             "responseProtocol": protocol,
             "diagnosticId": diagnostic_id,
-            "statusCode": status_code,
             "totalTokens": total_tokens,
         }),
     );
@@ -556,28 +557,7 @@ fn required_string(
     Ok(value.to_string())
 }
 
-fn extract_total_tokens(response: &Value) -> Option<u64> {
-    let usage = response.get("usage")?.as_object()?;
-    if let Some(total_tokens) = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .filter(|total_tokens| *total_tokens > 0)
-    {
-        return Some(total_tokens);
-    }
-
-    let input_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let total_tokens = input_tokens.saturating_add(output_tokens);
-    (total_tokens > 0).then_some(total_tokens)
-}
-
+#[cfg(test)]
 fn extract_assistant_text(response: &Value) -> anyhow::Result<String> {
     if let Some(text) = response
         .get("output_text")

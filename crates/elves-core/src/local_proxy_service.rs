@@ -394,6 +394,10 @@ pub fn start_monitor() -> ProxyMonitor {
             let retry_due = retry_after.is_some_and(|deadline| Instant::now() >= deadline);
             if fingerprint_changed || retry_due {
                 last_fingerprint = current_fingerprint;
+                if fingerprint_changed {
+                    // 设置变更（改 URL/换 Key/重探测/切渠道）后立即清空网关运行时缓存（unfit、models、WS 池、鉴权模式）。
+                    crate::gateway::global_gateway().clear_runtime_caches();
+                }
                 match SettingsStore::default().load() {
                     Ok(settings) => {
                         // 用户分别控制供应商路由和“随 Elves 启动”策略；关闭启动策略时保留独立监视进程但不监听端口。
@@ -476,14 +480,14 @@ pub fn desired_state(settings: &BackendSettings) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{BackendSettings, RelayMode, RelayProfile};
+    use crate::settings::{BackendSettings, RelayProfile};
 
     #[test]
     fn saved_proxy_switch_controls_startup_independently_from_remote_access() {
         let profile = RelayProfile {
             id: "proxy".into(),
-            relay_mode: RelayMode::PureApi,
-            local_proxy_enabled: Some(true),
+            base_url: "https://relay.example/v1".into(),
+            enabled: true,
             ..Default::default()
         };
         let mut settings = BackendSettings {
@@ -500,9 +504,9 @@ mod tests {
         }
         settings.lan_proxy_enabled = true;
         assert_eq!(desired_state(&settings), (true, true));
-        settings.relay_profiles[0].local_proxy_enabled = Some(false);
+        settings.relay_profiles[0].enabled = false;
         assert_eq!(desired_state(&settings), (false, false));
-        settings.relay_profiles[0].local_proxy_enabled = Some(true);
+        settings.relay_profiles[0].enabled = true;
         settings.local_proxy_startup_enabled = false;
         assert_eq!(desired_state(&settings), (false, false));
         assert!(settings.active_relay_uses_protocol_proxy());

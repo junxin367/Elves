@@ -112,22 +112,21 @@ impl RequestContext {
     }
 
     pub(crate) fn thread_id(&self) -> Option<&str> {
+        // 兼容 Codex CLI（`session_id` / `thread-id`）与 Claude Code（`x-claude-code-session-id`），
+        // 不使用逐请求随机的 `x-client-request-id` 覆盖会话粘性。
         self.headers
             .get("thread-id")
-            .or_else(|| self.headers.get("x-client-request-id"))
+            .or_else(|| self.headers.get("thread_id"))
             .or_else(|| self.headers.get("session-id"))
+            .or_else(|| self.headers.get("session_id"))
+            .or_else(|| self.headers.get("x-claude-code-session-id"))
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|value| !value.is_empty())
     }
 
     pub(crate) fn log_thread_id(&self) -> Option<&str> {
-        self.headers
-            .get("thread-id")
-            .or_else(|| self.headers.get("session-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        self.thread_id()
     }
 
     pub(crate) fn turn_id(&self) -> Option<String> {
@@ -142,23 +141,6 @@ impl RequestContext {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string)
-    }
-
-    pub(crate) fn is_conversation_naming(&self, request: &serde_json::Value) -> bool {
-        self.headers
-            .get("originator")
-            .and_then(|value| value.to_str().ok())
-            == Some(crate::protocol_proxy::CONVERSATION_NAMING_CLIENT)
-            && request
-                .pointer("/client_metadata/x-codex-turn-metadata")
-                .map(serde_json::Value::as_str)
-                .unwrap_or_else(|| {
-                    self.headers
-                        .get("x-codex-turn-metadata")
-                        .and_then(|value| value.to_str().ok())
-                })
-                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-                .is_some_and(|metadata| metadata["thread_source"] == "thread_title")
     }
 
     pub(crate) fn is_primary_agent_request(&self, request: &serde_json::Value) -> bool {
@@ -198,30 +180,6 @@ impl RequestContext {
                 .all(|key| metadata.get(key).is_none_or(serde_json::Value::is_null))
     }
 
-    pub(crate) fn cache_window_identity(&self) -> Option<String> {
-        self.headers
-            .get("x-codex-window-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                let metadata = self
-                    .headers
-                    .get("x-codex-turn-metadata")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())?;
-                ["window_id", "turn_id"].into_iter().find_map(|field| {
-                    metadata
-                        .get(field)
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToString::to_string)
-                })
-            })
-    }
-
     /// Build a fresh outbound map after the final upstream protocol is known.
     ///
     /// Converted protocols deliberately receive no Codex/OpenAI request
@@ -245,6 +203,26 @@ impl RequestContext {
                 continue;
             }
             for value in self.headers.get_all(&name) {
+                if route == UpstreamHeaderRoute::NativeResponsesHttp && name.as_str() == "openai-beta"
+                {
+                    if let Ok(text) = value.to_str() {
+                        let filtered = text
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|token| {
+                                !token.is_empty()
+                                    && !token.to_ascii_lowercase().starts_with("responses_websockets")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !filtered.is_empty() {
+                            if let Ok(val) = HeaderValue::from_str(&filtered) {
+                                forwarded.append(name.clone(), val);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 forwarded.append(name.clone(), value.clone());
             }
         }
@@ -276,6 +254,7 @@ fn is_native_responses_semantic_header(name: &HeaderName) -> bool {
         || matches!(
             name,
             "openai-beta"
+                | "x-openai-subagent"
                 | "session-id"
                 | "session_id"
                 | "thread-id"

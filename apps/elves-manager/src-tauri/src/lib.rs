@@ -15,6 +15,8 @@ fn command_serial() -> &'static tokio::sync::Mutex<()> {
     COMMAND_SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// 独立代理管理器已与 CLI 配置文件解耦，修订号仅基于 Elves `settings.json` 计算，
+/// 用于发现外部写入冲突，不再读取或改动 `~/.codex/config.toml` 或 `auth.json`。
 fn revision() -> anyhow::Result<String> {
     let path = elves_core::paths::default_settings_path();
     let bytes = match fs::read(path) {
@@ -22,25 +24,10 @@ fn revision() -> anyhow::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
-    // 修订号只用于发现外部改动。设置文件无法解析时仍要能算出修订号，否则管理器所有命令（含读取设置）
-    // 都会失败、看不到原因；这里只用读取结果定位 config.toml / auth.json（2026-11-29）。
-    let settings = elves_core::settings::SettingsStore::default()
-        .load_or_last_good()
-        .unwrap_or_default();
-    let home = elves_core::codex_home::codex_home_dir_for_settings(&settings);
     let mut hash = sha2::Sha256::new();
     use sha2::Digest;
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
-    for name in ["config.toml", "auth.json"] {
-        let contents = match fs::read(home.join(name)) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        hash.update((contents.len() as u64).to_le_bytes());
-        hash.update(contents);
-    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -56,12 +43,7 @@ fn argument<T: DeserializeOwned>(args: &Value, key: &str) -> anyhow::Result<T> {
 fn is_write(command: &str) -> bool {
     matches!(
         command,
-        "save_settings"
-            | "save_relay_file"
-            | "switch_relay_profile"
-            | "import_ccs_providers"
-            | "probe_relay_profile_responses_websocket"
-            | "delete_local_session"
+        "save_settings" | "import_ccs_providers" | "delete_local_session"
     )
 }
 
@@ -79,31 +61,22 @@ async fn manager_command(command: String, payload: Value) -> Result<Value, Strin
     let args = &payload["args"];
     let result = match command.as_str() {
         "load_settings" => serde_json::to_value(commands::load_settings()),
-        "settings_revision" => Ok(json!({"status":"ok"})),
+        "settings_revision" => Ok(json!({"status": "ok"})),
         "save_settings" => {
             let settings = argument(args, "settings").map_err(|error| error.to_string())?;
             serde_json::to_value(commands::save_settings(settings).await)
         }
-        "read_relay_files" => serde_json::to_value(commands::read_relay_files()),
+        "probe_relay_protocols" => {
+            let profile = argument(args, "profile").map_err(|error| error.to_string())?;
+            let model = args.get("model").and_then(Value::as_str).map(str::to_owned);
+            serde_json::to_value(commands::probe_relay_protocols(profile, model).await)
+        }
         "load_ccs_providers" => serde_json::to_value(commands::load_ccs_providers()),
         "import_ccs_providers" => serde_json::to_value(commands::import_ccs_providers()),
         "list_local_sessions" => serde_json::to_value(commands::list_local_sessions()),
         "delete_local_session" => {
             let request = argument(args, "request").map_err(|error| error.to_string())?;
             serde_json::to_value(commands::delete_local_session(request))
-        }
-        "check_env_conflicts" => serde_json::to_value(commands::check_env_conflicts()),
-        "remove_env_conflicts" => {
-            let request = argument(args, "request").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::remove_env_conflicts(request))
-        }
-        "save_relay_file" => {
-            let request = argument(args, "request").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::save_relay_file(request))
-        }
-        "switch_relay_profile" => {
-            let request = argument(args, "request").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::switch_relay_profile(request).await)
         }
         "local_proxy_status" => serde_json::to_value(commands::local_proxy_status().await),
         "read_local_proxy_logs" => {
@@ -115,27 +88,6 @@ async fn manager_command(command: String, payload: Value) -> Result<Value, Strin
             serde_json::to_value(commands::read_local_proxy_log_detail(request).await)
         }
         "clear_local_proxy_logs" => serde_json::to_value(commands::clear_local_proxy_logs().await),
-        "test_relay_profile" => {
-            let profile = argument(args, "profile").map_err(|error| error.to_string())?;
-            serde_json::to_value(
-                commands::test_relay_profile(
-                    profile,
-                    args["model"].as_str().map(str::to_owned),
-                    args["speedTest"].as_bool(),
-                )
-                .await,
-            )
-        }
-        "fetch_relay_profile_models" => {
-            let profile = argument(args, "profile").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::fetch_relay_profile_models(profile).await)
-        }
-        "probe_relay_profile_responses_websocket" => {
-            let profile = argument(args, "profile").map_err(|error| error.to_string())?;
-            serde_json::to_value(
-                commands::probe_relay_profile_responses_websocket(profile).await,
-            )
-        }
         _ => Err(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("不支持的管理命令：{command}"),
@@ -187,13 +139,10 @@ pub fn run_proxy_service() -> anyhow::Result<()> {
 }
 
 // 用户要求（2026-11-29）：同一时间只能打开一个代理管理器，托盘、开始菜单等任何入口再次打开都只唤回原窗口。
-// 单实例插件负责唤回；它靠命名互斥量识别已有实例，而安装完成页拉起的提权实例会让普通权限进程打不开
-// 该互斥量，所以再用状态目录里的文件锁兜底。`--proxy-service` 模式不经过 `run()`，不受这两者限制。
 struct WindowInstanceLock {
     _file: fs::File,
 }
 
-/// `Ok(None)` 表示另一个管理器窗口进程正持有锁。
 fn try_lock_window_instance(directory: &Path) -> std::io::Result<Option<fs::File>> {
     fs::create_dir_all(directory)?;
     let file = fs::OpenOptions::new()
@@ -214,7 +163,6 @@ fn try_lock_window_instance(directory: &Path) -> std::io::Result<Option<fs::File
     }
 }
 
-/// 插件按注册顺序在任何窗口创建前初始化，这里发现重复实例可以直接退出而不闪窗口。
 fn window_instance_lock_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("manager-window-lock")
         .setup(|app, _| {
@@ -223,11 +171,9 @@ fn window_instance_lock_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                     app.manage(WindowInstanceLock { _file: file });
                 }
                 Ok(None) => {
-                    // 单实例插件没认出已有实例时才会走到这里，无法代它唤回窗口，只能说明原因。
                     report_already_open();
                     std::process::exit(0);
                 }
-                // 锁文件本身不可用时不能因此打不开管理器。
                 Err(error) => {
                     let _ = elves_core::diagnostic_log::append_diagnostic_log(
                         "manager.window_lock_failed",
@@ -270,14 +216,12 @@ fn focus_main_window(app: &tauri::AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
-        // 须最先注册：第二次启动在这里把前台权限交给已打开的实例后退出。
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             focus_main_window(app)
         }))
         .plugin(window_instance_lock_plugin())
         .invoke_handler(tauri::generate_handler![manager_command, ensure_proxy_service])
         .setup(|app| {
-            // Tauri 配置已声明 main 窗口；启动钩子只能复用它，不能再次创建同一 label。
             let window = app
                 .get_webview_window("main")
                 .ok_or(tauri::Error::WindowNotFound)?;
@@ -304,7 +248,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // 进程退出（文件关闭）后下一次打开可以重新取得。
         drop(first);
         assert!(
             try_lock_window_instance(directory.path())

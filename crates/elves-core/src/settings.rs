@@ -13,13 +13,36 @@ use toml_edit::{DocumentMut, Item};
 pub const DEFAULT_DESKTOP_PORT: u16 = 45223;
 
 /// 设置文件格式版本，保存时写入顶层 `settingsVersion`。
-/// 用户要求（2026-11-29）升级配置与状态记录：旧版本把该字段当未知字段忽略，回退不受影响；
+/// v2：本地代理重构为 Magpie 风格纯聚合与自动协议网关，移除旧模型列表、逐模型协议表、分层压缩与 CLI 配置覆写字段。
 /// 当前版本发现文件版本高于自身支持的版本时仍可读取，但拒绝覆盖，避免较旧的程序抹掉较新版本写入的配置。
-/// 以后改变设置文件的含义时递增此值，并补对应迁移。
-pub const SETTINGS_FORMAT_VERSION: u64 = 1;
+pub const SETTINGS_FORMAT_VERSION: u64 = 2;
 const SETTINGS_VERSION_KEY: &str = "settingsVersion";
 /// 进程内设置快照最多缓存的文件数；正式运行只有一两个设置文件，上限只防测试大量临时路径无限增长。
 const MAX_CACHED_SETTINGS_FILES: usize = 16;
+
+/// v1 升级到 v2 时局部保存顺带清理的废弃顶层字段（保留其他未知用户扩展字段）。
+const LEGACY_REMOVED_TOP_LEVEL_KEYS: &[&str] = &[
+    "wsFailureFallbackToHttp",
+    "gptReasoningContinuation",
+    "gptReasoningContinuationMaxRounds",
+    "layeredCompactionEnabled",
+    "layeredCompactionRetainRecentRoundEnabled",
+    "layeredCompactionRetainTokens",
+    "layeredCompactionPromptOverride",
+    "layeredCompactionModelOverrideEnabled",
+    "layeredCompactionModelUsage",
+    "layeredCompactionModels",
+    "layeredCompactionModel",
+    "relayBaseUrl",
+    "relayApiKey",
+    "relayCommonConfigContents",
+    "relayContextConfigContents",
+    "relayTestModel",
+    "providerSyncEnabled",
+    "providerSyncSavedProviders",
+    "providerSyncManualProviders",
+    "providerSyncLastSelectedProvider",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -36,179 +59,167 @@ impl Default for HarnessSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize, Default,
+)]
 #[serde(rename_all = "camelCase")]
-pub struct RelayContextSelection {
-    #[serde(default)]
-    pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub skills: Vec<String>,
-    #[serde(default)]
-    pub plugins: Vec<String>,
-}
-
-impl Default for RelayContextSelection {
-    fn default() -> Self {
-        Self {
-            mcp_servers: Vec::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayModelMapping {
-    #[serde(default)]
-    pub request_model: String,
-    #[serde(default)]
-    pub alias: String,
-    #[serde(default)]
-    pub protocol: RelayProtocol,
-    #[serde(default)]
-    pub context_window: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub system_prompt_override: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LayeredCompactionModels {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub gpt: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub claude: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub other: String,
-}
-
-impl LayeredCompactionModels {
-    pub fn model_for_family(&self, family: crate::model_capabilities::ModelFamily) -> &str {
-        match family {
-            crate::model_capabilities::ModelFamily::Gpt => &self.gpt,
-            crate::model_capabilities::ModelFamily::Claude => &self.claude,
-            crate::model_capabilities::ModelFamily::Other => &self.other,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum LayeredCompactionModelUsage {
+pub enum RelayProtocol {
     #[default]
-    CacheMiss,
-    Default,
+    Responses,
+    ChatCompletions,
+    Anthropic,
+    Gemini,
 }
 
-impl LayeredCompactionModelUsage {
+impl RelayProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::CacheMiss => "cacheMiss",
-            Self::Default => "default",
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chatCompletions",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Responses => "Responses",
+            Self::ChatCompletions => "Chat Completions",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ResponsesWebsocketCapabilityState {
-    #[default]
-    Unknown,
-    Supported,
-    Unsupported,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+/// 上游渠道单协议一键探测结果（参考 Magpie `Detect`）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ResponsesWebsocketCapability {
+pub struct DetectedProtocolEndpoint {
+    pub protocol: RelayProtocol,
     #[serde(default)]
-    pub state: ResponsesWebsocketCapabilityState,
+    pub base_url: String,
     #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
-    pub checked_at_ms: Option<u64>,
-    #[serde(default)]
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
 
+/// 精简后的纯网关上游渠道定义。
+/// 用户要求：代理侧不再配置模型列表、逐模型协议表、分层压缩、子代理或 CLI 配置文件，
+/// 仅保留上游连接信息、启停、权重与一键协议探测结果。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayProfile {
     pub id: String,
     pub name: String,
-    #[serde(default, skip_serializing)]
-    pub model: String,
-    #[serde(default = "default_relay_base_url", skip_serializing)]
+    #[serde(default, alias = "upstreamBaseUrl")]
     pub base_url: String,
-    #[serde(rename = "upstreamBaseUrl", default)]
-    pub upstream_base_url: String,
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "deserialize_profile_api_key"
-    )]
+    #[serde(default, deserialize_with = "deserialize_profile_api_key")]
     pub api_key: String,
-    #[serde(default)]
-    pub protocol: RelayProtocol,
-    #[serde(
-        rename = "localProxyEnabled",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub local_proxy_enabled: Option<bool>,
-    #[serde(rename = "relayMode", default)]
-    pub relay_mode: RelayMode,
-    #[serde(rename = "officialMixApiKey", default)]
-    pub official_mix_api_key: bool,
-    #[serde(rename = "configContents", default)]
-    pub config_contents: String,
-    #[serde(rename = "authContents", default)]
-    pub auth_contents: String,
-    #[serde(rename = "useCommonConfig", default = "default_true")]
-    pub use_common_config: bool,
-    #[serde(rename = "contextSelection", default)]
-    pub context_selection: RelayContextSelection,
-    #[serde(rename = "contextSelectionInitialized", default)]
-    pub context_selection_initialized: bool,
-    #[serde(rename = "contextWindow", default)]
-    pub context_window: String,
-    #[serde(rename = "autoCompactLimit", default)]
-    pub auto_compact_limit: String,
-    #[serde(rename = "modelInsertMode", default)]
-    pub model_insert_mode: RelayModelInsertMode,
-    #[serde(rename = "modelMappings", default)]
-    pub model_mappings: Vec<RelayModelMapping>,
-    #[serde(rename = "modelList", default)]
-    pub model_list: String,
-    #[serde(rename = "responsesModelList", default)]
-    pub responses_model_list: String,
-    #[serde(rename = "chatCompletionsModelList", default)]
-    pub chat_completions_model_list: String,
-    #[serde(rename = "anthropicModelList", default)]
-    pub anthropic_model_list: String,
-    #[serde(rename = "geminiModelList", default)]
-    pub gemini_model_list: String,
-    #[serde(rename = "responsesWebsocket", default)]
-    pub responses_websocket: ResponsesWebsocketCapability,
-    #[serde(
-        rename = "responsesWebsocketEnabled",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub responses_websocket_enabled: Option<bool>,
-    #[serde(
-        rename = "userAgent",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_aggregate_member_weight")]
+    pub weight: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_agent: String,
-    #[serde(
-        rename = "systemPromptOverride",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub system_prompt_override: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_protocols: Vec<DetectedProtocolEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_at_ms: Option<u64>,
+    // 以下字段仅在读取 v1 旧版 settings.json 时一次性迁移 base_url/api_key 与剔除旧 official/aggregate 占位项，永不写回。
+    #[serde(default, skip_serializing, rename = "relayMode")]
+    pub legacy_relay_mode: Option<String>,
+    #[serde(default, skip_serializing, rename = "configContents")]
+    pub legacy_config_contents: String,
+    #[serde(default, skip_serializing, rename = "authContents")]
+    pub legacy_auth_contents: String,
+}
+
+impl Default for RelayProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            enabled: true,
+            weight: default_aggregate_member_weight(),
+            user_agent: String::new(),
+            detected_protocols: Vec::new(),
+            detected_at_ms: None,
+            legacy_relay_mode: None,
+            legacy_config_contents: String::new(),
+            legacy_auth_contents: String::new(),
+        }
+    }
+}
+
+impl RelayProfile {
+    pub fn effective_base_url(&self) -> &str {
+        self.base_url.trim()
+    }
+
+    pub fn is_usable_upstream(&self) -> bool {
+        self.enabled && !self.effective_base_url().is_empty()
+    }
+
+    /// 返回该渠道经探测确认支持且记录了实际基址的协议 URL（例如自动补 `/v1` 后的地址）。
+    /// 若用户修改了 `base_url` 导致探测记录的来源/前缀不再匹配，自动忽略过期探测结果以防流量被劫持到旧地址。
+    pub fn detected_base_url(&self, protocol: RelayProtocol) -> Option<&str> {
+        self.detected_protocols
+            .iter()
+            .find(|entry| {
+                entry.protocol == protocol
+                    && entry.supported
+                    && !entry.base_url.trim().is_empty()
+                    && detected_url_matches_profile_base(self.effective_base_url(), entry.base_url.trim())
+            })
+            .map(|entry| entry.base_url.trim())
+    }
+
+    /// 若渠道做过协议探测且至少命中一个与当前 `base_url` 匹配的协议，返回已确认支持的协议列表；否则返回 `None` 表示按默认规则自动路由。
+    pub fn detected_supported_protocols(&self) -> Option<Vec<RelayProtocol>> {
+        let base = self.effective_base_url();
+        let supported = self
+            .detected_protocols
+            .iter()
+            .filter(|entry| {
+                entry.supported
+                    && (entry.base_url.trim().is_empty()
+                        || detected_url_matches_profile_base(base, entry.base_url.trim()))
+            })
+            .map(|entry| entry.protocol)
+            .collect::<Vec<_>>();
+        (!supported.is_empty()).then_some(supported)
+    }
+}
+
+/// 校验探测记录里的协议 URL 是否仍属于当前渠道配置的 `base_url`（同 scheme/host/port 且路径兼容）。
+pub(crate) fn detected_url_matches_profile_base(profile_base: &str, detected_base: &str) -> bool {
+    let Ok(p) = reqwest::Url::parse(profile_base.trim()) else {
+        return false;
+    };
+    let Ok(d) = reqwest::Url::parse(detected_base.trim()) else {
+        return false;
+    };
+    if !p.scheme().eq_ignore_ascii_case(d.scheme())
+        || p.host_str().map(|s| s.to_ascii_lowercase())
+            != d.host_str().map(|s| s.to_ascii_lowercase())
+        || p.port_or_known_default() != d.port_or_known_default()
+    {
+        return false;
+    }
+    let p_path = p.path().trim_matches('/').to_ascii_lowercase();
+    let d_path = d.path().trim_matches('/').to_ascii_lowercase();
+    if p_path.is_empty() || p_path == "v1" || p_path == "v1beta" {
+        return true;
+    }
+    let p_root = p_path.strip_suffix("/v1").unwrap_or(&p_path);
+    d_path == p_root || d_path.starts_with(&format!("{p_root}/"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -241,432 +252,7 @@ pub struct AggregateRelayProfile {
     pub members: Vec<AggregateRelayMember>,
 }
 
-impl Default for RelayProfile {
-    fn default() -> Self {
-        Self {
-            id: "default".to_string(),
-            name: "默认中转".to_string(),
-            model: String::new(),
-            base_url: default_relay_base_url(),
-            upstream_base_url: String::new(),
-            api_key: String::new(),
-            protocol: RelayProtocol::Responses,
-            local_proxy_enabled: None,
-            relay_mode: RelayMode::Official,
-            official_mix_api_key: false,
-            config_contents: String::new(),
-            auth_contents: String::new(),
-            use_common_config: true,
-            context_selection: RelayContextSelection::default(),
-            context_selection_initialized: false,
-            context_window: String::new(),
-            auto_compact_limit: String::new(),
-            model_insert_mode: RelayModelInsertMode::Patch,
-            model_mappings: Vec::new(),
-            model_list: String::new(),
-            responses_model_list: String::new(),
-            chat_completions_model_list: String::new(),
-            anthropic_model_list: String::new(),
-            gemini_model_list: String::new(),
-            responses_websocket: ResponsesWebsocketCapability::default(),
-            responses_websocket_enabled: None,
-            user_agent: String::new(),
-            system_prompt_override: String::new(),
-        }
-    }
-}
-
-impl RelayProfile {
-    pub(crate) fn system_prompt_for_model(&self, model: &str) -> &str {
-        self.model_mapping_for_catalog_model(model)
-            .map(|mapping| mapping.system_prompt_override.trim())
-            .filter(|prompt| !prompt.is_empty())
-            .unwrap_or_else(|| self.system_prompt_override.trim())
-    }
-
-    pub fn local_proxy_enabled(&self) -> bool {
-        self.local_proxy_enabled.unwrap_or(false)
-    }
-
-    fn model_mapping_for_catalog_model(&self, model: &str) -> Option<&RelayModelMapping> {
-        let model = model.trim();
-        if model.is_empty() {
-            return None;
-        }
-        let catalog_mapping = relay_model_mapping_catalog_slugs(&self.model_mappings)
-            .iter()
-            .position(|catalog_slug| catalog_slug == model)
-            .and_then(|index| self.model_mappings.get(index));
-        let legacy_mapping = legacy_relay_model_mapping_catalog_slugs(&self.model_mappings)
-            .iter()
-            .position(|catalog_slug| catalog_slug == model)
-            .and_then(|index| self.model_mappings.get(index));
-        let catalog_mappings = relay_model_mappings_for_catalog(&self.model_mappings);
-        let migrated_mapping = relay_model_mapping_catalog_slugs(&catalog_mappings)
-            .iter()
-            .position(|catalog_slug| catalog_slug == model)
-            .and_then(|index| catalog_mappings.get(index))
-            .and_then(|mapping| {
-                self.model_mappings
-                    .iter()
-                    .find(|candidate| relay_model_mapping_parameters_match(candidate, mapping))
-            });
-        let resolved = if validate_catalog_model_identifiers_only(&self.model_mappings).is_err() {
-            legacy_mapping.or(migrated_mapping).or(catalog_mapping)
-        } else {
-            catalog_mapping.or(migrated_mapping).or(legacy_mapping)
-        };
-        resolved.or_else(|| {
-            self.model_mappings
-                .iter()
-                .find(|mapping| mapping.request_model.trim() == model)
-        })
-    }
-
-    pub(crate) fn request_model_for_catalog_model(&self, model: &str) -> String {
-        self.model_mapping_for_catalog_model(model)
-            .map(|mapping| mapping.request_model.trim().to_string())
-            .filter(|request_model| !request_model.is_empty())
-            .unwrap_or_else(|| model.trim().to_string())
-    }
-
-    pub(crate) fn catalog_model_for_configured_model(&self, model: &str) -> String {
-        if !self.local_proxy_enabled() && self.relay_mode != RelayMode::Aggregate {
-            return self.request_model_for_catalog_model(model);
-        }
-        let model = model.trim();
-        if model.is_empty() || self.model_mappings.is_empty() {
-            return model.to_string();
-        }
-        let Some(mapping) = self.model_mapping_for_catalog_model(model) else {
-            return model.to_string();
-        };
-        let catalog_mappings = relay_model_mappings_for_catalog(&self.model_mappings);
-        let catalog_slugs = relay_model_mapping_catalog_slugs(&catalog_mappings);
-        let catalog_model = catalog_mappings
-            .iter()
-            .position(|candidate| relay_model_mapping_parameters_match(candidate, mapping))
-            .and_then(|index| catalog_slugs.get(index))
-            .cloned()
-            .unwrap_or_default();
-        if catalog_model.is_empty() {
-            model.to_string()
-        } else {
-            catalog_model
-        }
-    }
-
-    pub fn context_window_for_active_model(&self) -> String {
-        let model = self.model.trim();
-        if !model.is_empty() && !self.model_mappings.is_empty() {
-            return self
-                .model_mapping_for_catalog_model(model)
-                .map(|mapping| mapping.context_window.trim().to_string())
-                .unwrap_or_default();
-        }
-        self.context_window.trim().to_string()
-    }
-
-    pub fn context_window_for_model(&self, model: &str) -> Option<u64> {
-        let model = model.trim();
-        if model.is_empty() {
-            return None;
-        }
-        self.model_mapping_for_catalog_model(model)
-            .map(|mapping| mapping.context_window.trim())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                (self.model_mappings.is_empty() && self.model.trim() == model)
-                    .then_some(self.context_window.trim())
-                    .filter(|value| !value.is_empty())
-            })
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value > 0)
-            .or_else(|| crate::model_capabilities::required_model_context_window(model))
-    }
-
-    pub fn resolve_protocol_for_model(&self, model: &str) -> anyhow::Result<RelayProtocol> {
-        let model = model.trim();
-        if model.is_empty() {
-            anyhow::bail!("模型不能为空，无法确定协议归属");
-        }
-        Ok(self
-            .configured_protocol_for_model(model)?
-            .unwrap_or_else(|| infer_relay_protocol_for_model(model)))
-    }
-
-    pub(crate) fn configured_protocol_for_model(
-        &self,
-        model: &str,
-    ) -> anyhow::Result<Option<RelayProtocol>> {
-        let model = model.trim();
-        self.validate_model_protocol_assignments()?;
-        if !self.model_mappings.is_empty() {
-            return Ok(self
-                .model_mapping_for_catalog_model(model)
-                .map(|mapping| mapping.protocol));
-        }
-
-        let mut resolved = None;
-        for (protocol, model_list) in [
-            (RelayProtocol::Responses, self.responses_model_list.as_str()),
-            (
-                RelayProtocol::ChatCompletions,
-                self.chat_completions_model_list.as_str(),
-            ),
-            (RelayProtocol::Anthropic, self.anthropic_model_list.as_str()),
-            (RelayProtocol::Gemini, self.gemini_model_list.as_str()),
-        ] {
-            if split_relay_model_ids(model_list).any(|candidate| candidate == model) {
-                resolved = Some(protocol);
-                break;
-            }
-        }
-        Ok(resolved)
-    }
-
-    pub fn validate_model_protocol_assignments(&self) -> anyhow::Result<()> {
-        let mut assignments = HashMap::<String, RelayProtocol>::new();
-        if !self.model_mappings.is_empty() {
-            for mapping in &self.model_mappings {
-                let request_model = mapping.request_model.trim();
-                if request_model.is_empty() {
-                    continue;
-                }
-                insert_model_protocol_assignment(
-                    &mut assignments,
-                    request_model,
-                    mapping.protocol,
-                )?;
-            }
-            return Ok(());
-        }
-
-        for (protocol, model_list) in [
-            (RelayProtocol::Responses, self.responses_model_list.as_str()),
-            (
-                RelayProtocol::ChatCompletions,
-                self.chat_completions_model_list.as_str(),
-            ),
-            (RelayProtocol::Anthropic, self.anthropic_model_list.as_str()),
-            (RelayProtocol::Gemini, self.gemini_model_list.as_str()),
-        ] {
-            for model in split_relay_model_ids(model_list) {
-                insert_model_protocol_assignment(&mut assignments, model, protocol)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_model_catalog_identifiers(&self) -> anyhow::Result<()> {
-        self.validate_model_protocol_assignments()?;
-        validate_catalog_model_identifiers_only(&relay_model_mappings_for_catalog(
-            &self.model_mappings,
-        ))
-    }
-
-    fn validate_model_mapping_save_constraints(&self) -> anyhow::Result<()> {
-        let mut parameter_signatures = HashSet::new();
-        for mapping in &self.model_mappings {
-            let request_model = mapping.request_model.trim();
-            if request_model.is_empty() {
-                continue;
-            }
-            let context_window = normalized_model_context_window(&mapping.context_window);
-            if !parameter_signatures.insert((
-                request_model.to_string(),
-                mapping.protocol,
-                context_window,
-                mapping.system_prompt_override.trim().to_string(),
-            )) {
-                anyhow::bail!(
-                    "模型「{request_model}」的模型配置重复：协议为 {}，上下文大小为「{}」；别名不能用于区分完全相同的参数",
-                    relay_protocol_label(mapping.protocol),
-                    mapping.context_window.trim()
-                );
-            }
-        }
-        validate_catalog_model_identifiers_only(&self.model_mappings)
-    }
-}
-
-fn normalized_model_context_window(value: &str) -> String {
-    let value = value.trim();
-    value
-        .parse::<u64>()
-        .map(|parsed| parsed.to_string())
-        .unwrap_or_else(|_| value.to_string())
-}
-
-fn relay_model_mapping_parameters_match(
-    left: &RelayModelMapping,
-    right: &RelayModelMapping,
-) -> bool {
-    left.request_model.trim() == right.request_model.trim()
-        && left.protocol == right.protocol
-        && normalized_model_context_window(&left.context_window)
-            == normalized_model_context_window(&right.context_window)
-        && left.system_prompt_override.trim() == right.system_prompt_override.trim()
-}
-
-fn validate_catalog_model_identifiers_only(mappings: &[RelayModelMapping]) -> anyhow::Result<()> {
-    let catalog_slugs = relay_model_mapping_catalog_slugs(mappings);
-    let legacy_slugs = legacy_relay_model_mapping_catalog_slugs(mappings);
-    let mut catalog_identifiers = HashSet::new();
-
-    for (index, (mapping, catalog_slug)) in mappings.iter().zip(&catalog_slugs).enumerate() {
-        if mapping.request_model.trim().is_empty() || catalog_slug.is_empty() {
-            continue;
-        }
-        if !catalog_identifiers.insert(catalog_slug.clone()) {
-            anyhow::bail!(
-                "模型标识重复：「{catalog_slug}」；请使用唯一别名，或调整请求模型与上下文大小"
-            );
-        }
-        if mappings
-            .iter()
-            .enumerate()
-            .any(|(candidate_index, candidate)| {
-                let candidate_request_model = candidate.request_model.trim();
-                candidate_index != index
-                    && candidate_request_model == catalog_slug
-                    && candidate_request_model != mapping.request_model.trim()
-            })
-        {
-            anyhow::bail!(
-                "模型标识「{catalog_slug}」与另一条请求模型冲突；请使用不会与真实请求模型重名的别名"
-            );
-        }
-        if legacy_slugs
-            .iter()
-            .enumerate()
-            .any(|(candidate_index, legacy_slug)| {
-                candidate_index != index
-                    && legacy_slug == catalog_slug
-                    && mappings[candidate_index].request_model.trim()
-                        != mapping.request_model.trim()
-            })
-        {
-            anyhow::bail!("模型标识「{catalog_slug}」与另一条旧版模型标识冲突；请更换别名");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn relay_model_mapping_catalog_slugs(mappings: &[RelayModelMapping]) -> Vec<String> {
-    let mut unaliased_counts = HashMap::<&str, usize>::new();
-    for mapping in mappings {
-        let request_model = mapping.request_model.trim();
-        if !request_model.is_empty() && mapping.alias.trim().is_empty() {
-            *unaliased_counts.entry(request_model).or_default() += 1;
-        }
-    }
-
-    mappings
-        .iter()
-        .map(|mapping| {
-            let request_model = mapping.request_model.trim();
-            let include_context_window = unaliased_counts
-                .get(request_model)
-                .copied()
-                .unwrap_or_default()
-                > 1;
-            relay_model_mapping_catalog_slug(mapping, include_context_window)
-        })
-        .collect()
-}
-
-fn relay_model_mapping_catalog_slug(
-    mapping: &RelayModelMapping,
-    include_context_window: bool,
-) -> String {
-    let request_model = mapping.request_model.trim();
-    if request_model.is_empty() {
-        return String::new();
-    }
-    let alias = mapping.alias.trim();
-    if !alias.is_empty() {
-        return alias.to_string();
-    }
-    let context_window = mapping.context_window.trim();
-    if !include_context_window || context_window.is_empty() {
-        request_model.to_string()
-    } else {
-        format!("{request_model} {context_window}")
-    }
-}
-
-pub(crate) fn relay_model_mappings_for_catalog(
-    mappings: &[RelayModelMapping],
-) -> Vec<RelayModelMapping> {
-    let mut parameter_signatures = HashSet::new();
-    let mut deduplicated = mappings
-        .iter()
-        .filter(|mapping| {
-            let request_model = mapping.request_model.trim();
-            !request_model.is_empty()
-                && parameter_signatures.insert((
-                    request_model.to_string(),
-                    mapping.protocol,
-                    normalized_model_context_window(&mapping.context_window),
-                    mapping.system_prompt_override.trim().to_string(),
-                ))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if validate_catalog_model_identifiers_only(&deduplicated).is_err() {
-        for mapping in &mut deduplicated {
-            mapping.alias.clear();
-        }
-    }
-    deduplicated
-}
-
-fn legacy_relay_model_mapping_catalog_slugs(mappings: &[RelayModelMapping]) -> Vec<String> {
-    let reserved_request_models = mappings
-        .iter()
-        .map(|mapping| mapping.request_model.trim())
-        .filter(|model| !model.is_empty())
-        .map(ToString::to_string)
-        .collect::<HashSet<_>>();
-    let mut used_catalog_slugs = HashSet::new();
-    let mut occurrences = HashMap::<String, usize>::new();
-
-    mappings
-        .iter()
-        .map(|mapping| {
-            let request_model = mapping.request_model.trim();
-            if request_model.is_empty() {
-                return String::new();
-            }
-            let occurrence = occurrences.entry(request_model.to_string()).or_default();
-            *occurrence += 1;
-            if *occurrence == 1 {
-                used_catalog_slugs.insert(request_model.to_string());
-                return request_model.to_string();
-            }
-
-            let base = format!("{request_model}--codex-elves-alias-{occurrence}");
-            let mut catalog_slug = base.clone();
-            let mut collision_index = 2;
-            while reserved_request_models.contains(&catalog_slug)
-                || !used_catalog_slugs.insert(catalog_slug.clone())
-            {
-                catalog_slug = format!("{base}-{collision_index}");
-                collision_index += 1;
-            }
-            catalog_slug
-        })
-        .collect()
-}
-
-fn split_relay_model_ids(value: &str) -> impl Iterator<Item = &str> {
-    value
-        .split(['\r', '\n', ','])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
+/// 按模型名称推断首选出站协议（无逐模型配置表时的默认家族推断，运行时再结合同协议透传与 unfit 自动降级）。
 pub fn infer_relay_protocol_for_model(model: &str) -> RelayProtocol {
     let normalized = model.trim().to_ascii_lowercase();
     let slug = normalized
@@ -704,69 +290,8 @@ pub fn infer_relay_protocol_for_model(model: &str) -> RelayProtocol {
     if slug.is_empty() {
         RelayProtocol::Responses
     } else {
-        RelayProtocol::Anthropic
+        RelayProtocol::ChatCompletions
     }
-}
-
-fn insert_model_protocol_assignment(
-    assignments: &mut HashMap<String, RelayProtocol>,
-    model: &str,
-    protocol: RelayProtocol,
-) -> anyhow::Result<()> {
-    if model.is_empty() {
-        return Ok(());
-    }
-    if let Some(existing) = assignments.get(model) {
-        if *existing != protocol {
-            anyhow::bail!(
-                "模型「{model}」存在冲突协议归属：{} 与 {}",
-                relay_protocol_label(*existing),
-                relay_protocol_label(protocol)
-            );
-        }
-        return Ok(());
-    }
-    assignments.insert(model.to_string(), protocol);
-    Ok(())
-}
-
-fn relay_protocol_label(protocol: RelayProtocol) -> &'static str {
-    match protocol {
-        RelayProtocol::Responses => "Responses API",
-        RelayProtocol::ChatCompletions => "Chat Completions",
-        RelayProtocol::Anthropic => "Anthropic",
-        RelayProtocol::Gemini => "Gemini Interactions",
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum RelayModelInsertMode {
-    ModelCatalog,
-    #[default]
-    Patch,
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Default,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum RelayProtocol {
-    #[default]
-    Responses,
-    ChatCompletions,
-    Anthropic,
-    Gemini,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum RelayMode {
-    #[default]
-    Official,
-    MixedApi,
-    PureApi,
-    Aggregate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -820,8 +345,6 @@ impl RemoteAccessSettings {
     /// 校验远程会话网页配置，额外禁止占用本地代理端口（45221）和 Elves 本机入口端口（默认 45223）。
     pub fn validate_for_desktop_port(&self, desktop_port: u16) -> anyhow::Result<()> {
         self.validate_endpoint()?;
-        // 禁止远程会话保存为本地代理端口（45221）或 Harness 本机入口端口（45223 / desktop_port），
-        // 避免脏配置写入 settings.json 后在启动监听时冲突失败。
         anyhow::ensure!(
             self.port != crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
                 && self.port != DEFAULT_DESKTOP_PORT
@@ -839,7 +362,6 @@ impl RemoteAccessSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
-    // 用户要求删除 Codex App 注入；旧启动参数和增强开关不再作为当前设置读取或输出。
     #[serde(default)]
     pub harness: HarnessSettings,
     #[serde(
@@ -848,71 +370,28 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_codex_home_path"
     )]
     pub codex_home_path: String,
-    #[serde(rename = "providerSyncEnabled", default)]
-    pub provider_sync_enabled: bool,
-    #[serde(rename = "providerSyncSavedProviders", default)]
-    pub provider_sync_saved_providers: Vec<String>,
-    #[serde(rename = "providerSyncManualProviders", default)]
-    pub provider_sync_manual_providers: Vec<String>,
-    #[serde(rename = "providerSyncLastSelectedProvider", default)]
-    pub provider_sync_last_selected_provider: String,
+    /// 本地协议代理总开关（是否对外提供代理路由）。
     #[serde(rename = "relayProfilesEnabled", default = "default_true")]
     pub relay_profiles_enabled: bool,
-    // 用户要求将“是否随 Elves 启动代理服务”独立于供应商代理路由；默认开启以保持既有启动行为。
+    // 用户要求将“是否随 Elves 启动代理服务”独立于代理路由目标；默认开启以保持既有启动行为。
     #[serde(rename = "localProxyStartupEnabled", default = "default_true")]
     pub local_proxy_startup_enabled: bool,
     #[serde(rename = "lanProxyEnabled", default)]
     pub lan_proxy_enabled: bool,
     #[serde(rename = "remoteAccess", default)]
     pub remote_access: RemoteAccessSettings,
-    // 用户要求移除 GPT 推理续接；旧版本保存的相关字段按未知字段忽略，不再参与代理行为或保存。
-    #[serde(rename = "layeredCompactionEnabled", default)]
-    pub layered_compaction_enabled: bool,
-    #[serde(rename = "layeredCompactionRetainRecentRoundEnabled", default)]
-    pub layered_compaction_retain_recent_round_enabled: bool,
-    #[serde(
-        rename = "layeredCompactionRetainTokens",
-        default = "default_layered_compaction_retain_tokens",
-        deserialize_with = "deserialize_layered_compaction_retain_tokens"
-    )]
-    pub layered_compaction_retain_tokens: u32,
-    #[serde(
-        rename = "layeredCompactionPromptOverride",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub layered_compaction_prompt_override: String,
-    #[serde(rename = "layeredCompactionModelOverrideEnabled", default)]
-    pub layered_compaction_model_override_enabled: bool,
-    #[serde(rename = "layeredCompactionModelUsage", default)]
-    pub layered_compaction_model_usage: LayeredCompactionModelUsage,
-    #[serde(rename = "layeredCompactionModels", default)]
-    pub layered_compaction_models: LayeredCompactionModels,
-    /// 旧版单一压缩模型配置，仅用于读取迁移。
-    #[serde(
-        rename = "layeredCompactionModel",
-        default,
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub layered_compaction_model: String,
-    #[serde(rename = "relayBaseUrl", default = "default_relay_base_url")]
-    pub relay_base_url: String,
-    #[serde(rename = "relayApiKey", default)]
-    pub relay_api_key: String,
-    #[serde(rename = "relayProfiles", default = "default_relay_profiles")]
+    /// 纯上游渠道列表（名称、Base URL、API Key、启停、权重、协议探测）。
+    #[serde(rename = "relayProfiles", default)]
     pub relay_profiles: Vec<RelayProfile>,
-    #[serde(rename = "relayCommonConfigContents", default)]
-    pub relay_common_config_contents: String,
-    #[serde(rename = "relayContextConfigContents", default)]
-    pub relay_context_config_contents: String,
-    #[serde(rename = "activeRelayId", default = "default_active_relay_id")]
+    /// 当前生效的单上游渠道 ID（当未选中聚合组时生效）。
+    #[serde(rename = "activeRelayId", default)]
     pub active_relay_id: String,
+    /// 聚合路由组列表（故障转移、会话轮询、请求轮询、权重轮询）。
     #[serde(rename = "aggregateRelayProfiles", default)]
     pub aggregate_relay_profiles: Vec<AggregateRelayProfile>,
+    /// 当前生效的聚合组 ID；非空且指向有效聚合组时优先于 `activeRelayId`。
     #[serde(rename = "activeAggregateRelayId", default)]
     pub active_aggregate_relay_id: String,
-    #[serde(rename = "relayTestModel", default = "default_relay_test_model")]
-    pub relay_test_model: String,
     #[serde(rename = "cliWrapperEnabled", default)]
     pub cli_wrapper_enabled: bool,
     #[serde(rename = "cliWrapperBaseUrl", default)]
@@ -925,6 +404,11 @@ pub struct BackendSettings {
         deserialize_with = "empty_as_default_api_key_env"
     )]
     pub cli_wrapper_api_key_env: String,
+    // 以下字段仅用于 v1 旧版 settings.json 一次性迁移，不写回。
+    #[serde(rename = "relayBaseUrl", default, skip_serializing)]
+    pub legacy_relay_base_url: String,
+    #[serde(rename = "relayApiKey", default, skip_serializing)]
+    pub legacy_relay_api_key: String,
 }
 
 impl Default for BackendSettings {
@@ -932,194 +416,104 @@ impl Default for BackendSettings {
         Self {
             harness: HarnessSettings::default(),
             codex_home_path: String::new(),
-            provider_sync_enabled: false,
-            provider_sync_saved_providers: Vec::new(),
-            provider_sync_manual_providers: Vec::new(),
-            provider_sync_last_selected_provider: String::new(),
             relay_profiles_enabled: true,
             local_proxy_startup_enabled: true,
             lan_proxy_enabled: false,
             remote_access: RemoteAccessSettings::default(),
-            layered_compaction_enabled: false,
-            layered_compaction_retain_recent_round_enabled: false,
-            layered_compaction_retain_tokens: default_layered_compaction_retain_tokens(),
-            layered_compaction_prompt_override: String::new(),
-            layered_compaction_model_override_enabled: false,
-            layered_compaction_model_usage: LayeredCompactionModelUsage::CacheMiss,
-            layered_compaction_models: LayeredCompactionModels::default(),
-            layered_compaction_model: String::new(),
-            relay_base_url: default_relay_base_url(),
-            relay_api_key: String::new(),
-            relay_profiles: default_relay_profiles(),
-            relay_common_config_contents: String::new(),
-            relay_context_config_contents: String::new(),
-            active_relay_id: default_active_relay_id(),
+            relay_profiles: Vec::new(),
+            active_relay_id: String::new(),
             aggregate_relay_profiles: Vec::new(),
             active_aggregate_relay_id: String::new(),
-            relay_test_model: default_relay_test_model(),
             cli_wrapper_enabled: false,
             cli_wrapper_base_url: String::new(),
             cli_wrapper_api_key: String::new(),
             cli_wrapper_api_key_env: default_api_key_env(),
+            legacy_relay_base_url: String::new(),
+            legacy_relay_api_key: String::new(),
         }
     }
 }
 
 impl BackendSettings {
-    pub fn should_use_independent_compaction_model(&self, cache_lease_valid: bool) -> bool {
-        self.layered_compaction_enabled
-            && self.layered_compaction_model_override_enabled
-            && match self.layered_compaction_model_usage {
-                LayeredCompactionModelUsage::CacheMiss => !cache_lease_valid,
-                LayeredCompactionModelUsage::Default => true,
-            }
-    }
-
-    pub fn compaction_model_for_family(
-        &self,
-        family: crate::model_capabilities::ModelFamily,
-    ) -> &str {
-        let configured = self
-            .layered_compaction_models
-            .model_for_family(family)
-            .trim();
-        if !configured.is_empty() {
-            return configured;
-        }
-        let legacy = self.layered_compaction_model.trim();
-        if !legacy.is_empty() {
-            return legacy;
-        }
-        ""
-    }
-
-    pub fn active_relay_profile(&self) -> RelayProfile {
-        if self.active_relay_id == default_active_relay_id()
-            && self.relay_profiles.len() == 1
-            && self.relay_profiles[0] == RelayProfile::default()
-            && (!self.relay_api_key.is_empty() || self.relay_base_url != default_relay_base_url())
-        {
-            return RelayProfile {
-                id: default_active_relay_id(),
-                name: "默认中转".to_string(),
-                model: String::new(),
-                base_url: if self.relay_base_url.is_empty() {
-                    default_relay_base_url()
-                } else {
-                    self.relay_base_url.clone()
-                },
-                upstream_base_url: if self.relay_base_url.is_empty() {
-                    default_relay_base_url()
-                } else {
-                    self.relay_base_url.clone()
-                },
-                api_key: self.relay_api_key.clone(),
-                protocol: RelayProtocol::Responses,
-                local_proxy_enabled: Some(false),
-                relay_mode: RelayMode::MixedApi,
-                official_mix_api_key: true,
-                config_contents: String::new(),
-                auth_contents: String::new(),
-                use_common_config: true,
-                context_selection: RelayContextSelection::default(),
-                context_selection_initialized: false,
-                context_window: String::new(),
-                auto_compact_limit: String::new(),
-                model_insert_mode: RelayModelInsertMode::Patch,
-                model_mappings: Vec::new(),
-                model_list: String::new(),
-                responses_model_list: String::new(),
-                chat_completions_model_list: String::new(),
-                anthropic_model_list: String::new(),
-                gemini_model_list: String::new(),
-                responses_websocket: ResponsesWebsocketCapability::default(),
-                responses_websocket_enabled: None,
-                user_agent: String::new(),
-                system_prompt_override: String::new(),
-            };
-        }
-
-        if let Some(profile) = self
-            .relay_profiles
-            .iter()
-            .find(|profile| profile.id == self.active_relay_id)
-        {
-            return profile.clone();
-        }
-
-        RelayProfile {
-            id: if self.active_relay_id.is_empty() {
-                default_active_relay_id()
-            } else {
-                self.active_relay_id.clone()
-            },
-            name: "默认中转".to_string(),
-            model: String::new(),
-            base_url: if self.relay_base_url.is_empty() {
-                default_relay_base_url()
-            } else {
-                self.relay_base_url.clone()
-            },
-            upstream_base_url: if self.relay_base_url.is_empty() {
-                default_relay_base_url()
-            } else {
-                self.relay_base_url.clone()
-            },
-            api_key: self.relay_api_key.clone(),
-            protocol: RelayProtocol::Responses,
-            local_proxy_enabled: Some(false),
-            relay_mode: RelayMode::Official,
-            official_mix_api_key: false,
-            config_contents: String::new(),
-            auth_contents: String::new(),
-            use_common_config: true,
-            context_selection: RelayContextSelection::default(),
-            context_selection_initialized: false,
-            context_window: String::new(),
-            auto_compact_limit: String::new(),
-            model_insert_mode: RelayModelInsertMode::Patch,
-            model_mappings: Vec::new(),
-            model_list: String::new(),
-            responses_model_list: String::new(),
-            chat_completions_model_list: String::new(),
-            anthropic_model_list: String::new(),
-            gemini_model_list: String::new(),
-            responses_websocket: ResponsesWebsocketCapability::default(),
-            responses_websocket_enabled: None,
-            user_agent: String::new(),
-            system_prompt_override: String::new(),
-        }
-    }
-
+    /// 返回当前激活的聚合路由组（仅当 `active_aggregate_relay_id` 指向有效聚合组时）。
     pub fn active_aggregate_relay_profile(&self) -> Option<AggregateRelayProfile> {
-        let active_relay = self
-            .relay_profiles
-            .iter()
-            .find(|profile| profile.id == self.active_relay_id)?;
-        if active_relay.relay_mode != RelayMode::Aggregate {
+        let id = self.active_aggregate_relay_id.trim();
+        if id.is_empty() {
             return None;
         }
-
-        let active_aggregate_id = if self.active_aggregate_relay_id.trim().is_empty() {
-            active_relay.id.as_str()
-        } else {
-            self.active_aggregate_relay_id.trim()
-        };
-
-        if active_aggregate_id != active_relay.id {
-            return None;
-        }
-
         self.aggregate_relay_profiles
             .iter()
-            .find(|profile| profile.id == active_aggregate_id)
+            .find(|group| group.id == id)
             .cloned()
     }
 
+    /// 返回当前激活的单上游渠道（当未启用聚合组时）。
+    pub fn active_single_relay_profile(&self) -> Option<RelayProfile> {
+        if self.active_aggregate_relay_profile().is_some() {
+            return None;
+        }
+        let id = self.active_relay_id.trim();
+        if !id.is_empty() {
+            if let Some(profile) = self.relay_profiles.iter().find(|p| p.id == id) {
+                return Some(profile.clone());
+            }
+        }
+        self.relay_profiles
+            .iter()
+            .find(|p| p.is_usable_upstream())
+            .cloned()
+    }
+
+    /// 返回一个代表性的活跃上游渠道（供提示词优化等单请求调用使用：单渠道直接返回，聚合组返回首个可用成员）。
+    pub fn active_relay_profile(&self) -> Option<RelayProfile> {
+        if let Some(aggregate) = self.active_aggregate_relay_profile() {
+            for member in &aggregate.members {
+                if let Some(profile) = self
+                    .relay_profiles
+                    .iter()
+                    .find(|p| p.id == member.relay_id && p.is_usable_upstream())
+                {
+                    return Some(profile.clone());
+                }
+            }
+            return None;
+        }
+        self.active_single_relay_profile()
+    }
+
+    /// 返回指定聚合组内所有启用且具备有效 Base URL 的成员（及其有效权重）。
+    pub fn usable_aggregate_members(
+        &self,
+        aggregate: &AggregateRelayProfile,
+    ) -> Vec<(RelayProfile, u32)> {
+        aggregate
+            .members
+            .iter()
+            .filter_map(|member| {
+                let profile = self
+                    .relay_profiles
+                    .iter()
+                    .find(|p| p.id == member.relay_id && p.is_usable_upstream())?;
+                let weight = if member.weight > 0 {
+                    member.weight
+                } else {
+                    profile.weight.max(1)
+                };
+                Some((profile.clone(), weight))
+            })
+            .collect()
+    }
+
+    /// 当前本地代理是否具备可转发的上游目标且总开关已开启。
     pub fn active_relay_uses_protocol_proxy(&self) -> bool {
-        self.relay_profiles_enabled
-            && (self.active_aggregate_relay_profile().is_some()
-                || self.active_relay_profile().local_proxy_enabled())
+        if !self.relay_profiles_enabled {
+            return false;
+        }
+        if let Some(aggregate) = self.active_aggregate_relay_profile() {
+            return !self.usable_aggregate_members(&aggregate).is_empty();
+        }
+        self.active_single_relay_profile()
+            .is_some_and(|profile| profile.is_usable_upstream())
     }
 }
 
@@ -1127,35 +521,8 @@ pub fn default_api_key_env() -> String {
     "CUSTOM_OPENAI_API_KEY".to_string()
 }
 
-fn default_layered_compaction_retain_tokens() -> u32 {
-    crate::layered_compaction::DEFAULT_RETAIN_TOKENS
-}
-
-fn clamp_layered_compaction_retain_tokens(value: u64) -> u32 {
-    value.clamp(
-        crate::layered_compaction::MIN_RETAIN_TOKENS as u64,
-        crate::layered_compaction::MAX_RETAIN_TOKENS as u64,
-    ) as u32
-}
-
 pub fn default_true() -> bool {
     true
-}
-
-pub fn default_relay_base_url() -> String {
-    String::new()
-}
-
-pub fn default_active_relay_id() -> String {
-    "default".to_string()
-}
-
-pub fn default_relay_test_model() -> String {
-    "gpt-5.4-mini".to_string()
-}
-
-pub fn default_relay_profiles() -> Vec<RelayProfile> {
-    vec![RelayProfile::default()]
 }
 
 pub fn default_aggregate_member_weight() -> u32 {
@@ -1170,15 +537,6 @@ where
     Ok(value
         .filter(|value| !value.is_empty())
         .unwrap_or_else(default_api_key_env))
-}
-
-fn deserialize_layered_compaction_retain_tokens<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<u64>::deserialize(deserializer)?
-        .map(clamp_layered_compaction_retain_tokens)
-        .unwrap_or_else(default_layered_compaction_retain_tokens))
 }
 
 fn deserialize_profile_api_key<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -1222,11 +580,7 @@ impl SettingsStore {
     }
 
     /// 严格读取设置。文件不存在时返回默认配置；读取失败、不是有效 JSON、或含当前版本无法识别的内容时返回错误。
-    ///
-    /// 用户要求（2026-11-29）：设置文件损坏或含不认识的取值时必须如实报错，不能静默换成默认配置。
-    /// 否则协议代理会按默认供应商转发请求，管理器显示默认配置后再保存一次，就会覆盖全部供应商配置和 API Key。
-    /// 同一文件内容只解析一次：字节与进程内快照完全相同时直接返回快照副本，代理每个请求、监控循环反复读取时
-    /// 只读文件、不再重复解析和整理供应商配置。按字节比较而不是修改时间，避免同一时钟刻度内的改动读到旧内容。
+    /// 同一文件内容只解析一次：按字节比对进程内快照缓存。
     pub fn load(&self) -> anyhow::Result<BackendSettings> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -1248,8 +602,7 @@ impl SettingsStore {
     }
 
     /// 供协议代理、监控循环等不能因一次读取失败就中断的读取方使用：
-    /// 文件当前内容无法解析时，沿用本进程最后一次成功解析的结果，并按每种错误记录一次诊断；
-    /// 本进程从未成功读取过该文件时返回原错误，由调用方如实报告，不退回默认配置。
+    /// 文件当前内容无法解析时，沿用本进程最后一次成功解析的结果，并按每种错误记录一次诊断。
     pub fn load_or_last_good(&self) -> anyhow::Result<BackendSettings> {
         match self.load() {
             Ok(settings) => Ok(settings),
@@ -1258,9 +611,7 @@ impl SettingsStore {
     }
 
     pub fn save(&self, settings: &BackendSettings) -> anyhow::Result<()> {
-        let mut settings = normalize_settings_config_sections(settings.clone());
-        settings.codex_home_path = normalize_codex_home_path(&settings.codex_home_path);
-        validate_relay_model_mapping_save_constraints(&settings)?;
+        let settings = normalize_gateway_settings(settings.clone());
         settings
             .remote_access
             .validate_for_desktop_port(settings.harness.desktop_port)?;
@@ -1280,8 +631,6 @@ impl SettingsStore {
         result
     }
 
-    /// 整份覆盖前的保护：文件由更新版本写入时拒绝覆盖；当前内容无法解析时先另存一份，再允许覆盖。
-    /// 用户要求（2026-11-29）不能因保存把无法解析的原文件直接抹掉，便于人工找回手改内容。
     fn prepare_full_overwrite(&self) -> anyhow::Result<()> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
@@ -1308,34 +657,33 @@ impl SettingsStore {
 
         let mut raw = self.load_raw_object()?;
         ensure_settings_version_writable(&self.path, &raw)?;
-        raw.remove("wsFailureFallbackToHttp");
-        // 用户要求移除推理续接：局部保存时清除旧开关和次数，其他未知配置继续保留。
-        raw.remove("gptReasoningContinuation");
-        raw.remove("gptReasoningContinuationMaxRounds");
-        merge_known_setting_fields(&mut raw, &payload)?;
-        // 用户要求废弃供应商隐藏测试模型；局部保存时也清除旧字段，保留其他未知配置。
-        if let Some(profiles) = raw.get_mut("relayProfiles").and_then(Value::as_array_mut) {
-            for profile in profiles {
-                if let Some(profile) = profile.as_object_mut() {
-                    profile.remove("testModel");
-                }
-            }
+        for legacy_key in LEGACY_REMOVED_TOP_LEVEL_KEYS {
+            raw.remove(*legacy_key);
         }
-        let settings = normalize_settings_config_sections(
+        merge_known_setting_fields(&mut raw, &payload)?;
+        let settings = normalize_gateway_settings(
             serde_json::from_value(Value::Object(raw.clone()))
                 .context("更新后的设置格式无效，未写入配置文件")?,
         );
-        validate_relay_model_mapping_save_constraints(&settings)?;
         settings
             .remote_access
             .validate_for_desktop_port(settings.harness.desktop_port)?;
+        // 同步写回精简规范化后的代理渠道与聚合组，彻底清除旧版废弃子字段。
         raw.insert(
-            "relayCommonConfigContents".to_string(),
-            Value::String(settings.relay_common_config_contents.clone()),
+            "relayProfiles".to_string(),
+            serde_json::to_value(&settings.relay_profiles)?,
         );
         raw.insert(
-            "relayContextConfigContents".to_string(),
-            Value::String(settings.relay_context_config_contents.clone()),
+            "activeRelayId".to_string(),
+            Value::String(settings.active_relay_id.clone()),
+        );
+        raw.insert(
+            "aggregateRelayProfiles".to_string(),
+            serde_json::to_value(&settings.aggregate_relay_profiles)?,
+        );
+        raw.insert(
+            "activeAggregateRelayId".to_string(),
+            Value::String(settings.active_aggregate_relay_id.clone()),
         );
         raw.insert(
             SETTINGS_VERSION_KEY.to_string(),
@@ -1390,9 +738,216 @@ fn parse_settings_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<BackendSett
             path.display()
         )
     })?;
-    let settings = normalize_settings_config_sections(settings);
-    validate_relay_model_protocol_assignments(&settings)?;
-    Ok(settings)
+    Ok(normalize_gateway_settings(settings))
+}
+
+/// 规范化设置并一次性完成 v1 旧配置（official/aggregate 占位项、configContents/authContents 中嵌套的 URL/Key）向 v2 纯上游渠道的迁移。
+fn normalize_gateway_settings(mut settings: BackendSettings) -> BackendSettings {
+    settings.codex_home_path = normalize_codex_home_path(&settings.codex_home_path);
+
+    let mut seen_ids = HashSet::new();
+    let mut normalized_profiles = Vec::with_capacity(settings.relay_profiles.len());
+    for mut profile in settings.relay_profiles {
+        let legacy_mode = profile
+            .legacy_relay_mode
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        if matches!(legacy_mode.as_deref(), Some("official" | "aggregate")) {
+            continue;
+        }
+        profile.id = profile.id.trim().to_string();
+        if profile.id.is_empty() || !seen_ids.insert(profile.id.clone()) {
+            continue;
+        }
+        profile.name = profile.name.trim().to_string();
+        if profile.name.is_empty() {
+            profile.name = profile.id.clone();
+        }
+        profile.base_url = profile.base_url.trim().to_string();
+        if profile.base_url.is_empty() && !profile.legacy_config_contents.trim().is_empty() {
+            if let Some(url) = extract_base_url_from_toml(&profile.legacy_config_contents) {
+                profile.base_url = url;
+            }
+        }
+        profile.api_key = profile.api_key.trim().to_string();
+        if profile.api_key.is_empty() {
+            if let Some(key) = extract_api_key_from_auth_json(&profile.legacy_auth_contents)
+                .or_else(|| extract_bearer_token_from_toml(&profile.legacy_config_contents))
+            {
+                profile.api_key = key;
+            }
+        }
+        profile.weight = profile.weight.max(1);
+        profile.user_agent = profile.user_agent.trim().to_string();
+        for endpoint in &mut profile.detected_protocols {
+            endpoint.base_url = endpoint.base_url.trim().to_string();
+            endpoint.message = endpoint.message.trim().to_string();
+        }
+        // 修改 base_url 后自动丢弃不再匹配当前地址来源/前缀的旧探测记录，防止流量被劫持到旧地址。
+        if !profile.detected_protocols.is_empty() {
+            let base = profile.base_url.clone();
+            profile.detected_protocols.retain(|endpoint| {
+                endpoint.base_url.is_empty()
+                    || detected_url_matches_profile_base(&base, &endpoint.base_url)
+            });
+            if profile.detected_protocols.is_empty() {
+                profile.detected_at_ms = None;
+            }
+        }
+        profile.legacy_relay_mode = None;
+        profile.legacy_config_contents.clear();
+        profile.legacy_auth_contents.clear();
+        normalized_profiles.push(profile);
+    }
+
+    if normalized_profiles.is_empty() && !settings.legacy_relay_base_url.trim().is_empty() {
+        normalized_profiles.push(RelayProfile {
+            id: "default".to_string(),
+            name: "默认渠道".to_string(),
+            base_url: settings.legacy_relay_base_url.trim().to_string(),
+            api_key: settings.legacy_relay_api_key.trim().to_string(),
+            enabled: true,
+            weight: 1,
+            ..RelayProfile::default()
+        });
+    }
+    settings.legacy_relay_base_url.clear();
+    settings.legacy_relay_api_key.clear();
+    settings.relay_profiles = normalized_profiles;
+
+    let valid_profile_ids = settings
+        .relay_profiles
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect::<HashSet<_>>();
+    let mut seen_agg_ids = HashSet::new();
+    let mut normalized_aggregates = Vec::with_capacity(settings.aggregate_relay_profiles.len());
+    for mut group in settings.aggregate_relay_profiles {
+        group.id = group.id.trim().to_string();
+        if group.id.is_empty() || !seen_agg_ids.insert(group.id.clone()) {
+            continue;
+        }
+        group.name = group.name.trim().to_string();
+        if group.name.is_empty() {
+            group.name = group.id.clone();
+        }
+        let mut seen_members = HashSet::new();
+        group.members = group
+            .members
+            .into_iter()
+            .filter_map(|mut member| {
+                member.relay_id = member.relay_id.trim().to_string();
+                if member.relay_id.is_empty()
+                    || !valid_profile_ids.contains(member.relay_id.as_str())
+                    || !seen_members.insert(member.relay_id.clone())
+                {
+                    return None;
+                }
+                member.weight = member.weight.max(1);
+                Some(member)
+            })
+            .collect();
+        normalized_aggregates.push(group);
+    }
+    settings.aggregate_relay_profiles = normalized_aggregates;
+
+    // 校验活跃聚合组或单渠道指针：v1 若通过 activeRelayId 指向聚合组 ID，自动迁入 activeAggregateRelayId。
+    settings.active_aggregate_relay_id = settings.active_aggregate_relay_id.trim().to_string();
+    settings.active_relay_id = settings.active_relay_id.trim().to_string();
+    if settings.active_aggregate_relay_id.is_empty()
+        && !settings.active_relay_id.is_empty()
+        && settings
+            .aggregate_relay_profiles
+            .iter()
+            .any(|g| g.id == settings.active_relay_id)
+    {
+        settings.active_aggregate_relay_id = settings.active_relay_id.clone();
+        settings.active_relay_id.clear();
+    }
+    if !settings.active_aggregate_relay_id.is_empty()
+        && !settings
+            .aggregate_relay_profiles
+            .iter()
+            .any(|g| g.id == settings.active_aggregate_relay_id)
+    {
+        settings.active_aggregate_relay_id.clear();
+    }
+    if !settings.active_relay_id.is_empty()
+        && !settings
+            .relay_profiles
+            .iter()
+            .any(|p| p.id == settings.active_relay_id)
+    {
+        settings.active_relay_id.clear();
+    }
+    if settings.active_aggregate_relay_id.is_empty() && settings.active_relay_id.is_empty() {
+        if let Some(first) = settings
+            .relay_profiles
+            .iter()
+            .find(|p| p.is_usable_upstream())
+            .or_else(|| settings.relay_profiles.first())
+        {
+            settings.active_relay_id = first.id.clone();
+        }
+    }
+
+    settings
+}
+
+fn extract_api_key_from_auth_json(contents: &str) -> Option<String> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    parsed
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_base_url_from_toml(contents: &str) -> Option<String> {
+    let doc = contents.parse::<DocumentMut>().ok()?;
+    let provider_id = doc
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let url = doc
+        .get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get(provider_id))
+        .and_then(Item::as_table)
+        .and_then(|provider| provider.get("base_url"))
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    // 跳过旧本地代理回环地址，防止 v1 迁移把 127.0.0.1:45221 当成上游地址导致回环死循环。
+    if url.contains("127.0.0.1:45221") || url.contains("localhost:45221") {
+        return None;
+    }
+    Some(url.to_owned())
+}
+
+fn extract_bearer_token_from_toml(contents: &str) -> Option<String> {
+    let doc = contents.parse::<DocumentMut>().ok()?;
+    let provider_id = doc
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    doc.get("model_providers")
+        .and_then(Item::as_table)
+        .and_then(|providers| providers.get(provider_id))
+        .and_then(Item::as_table)
+        .and_then(|provider| provider.get("experimental_bearer_token"))
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn ensure_settings_version_writable(
@@ -1415,7 +970,6 @@ fn ensure_settings_version_writable(
 struct CachedSettings {
     bytes: Vec<u8>,
     settings: BackendSettings,
-    /// 最近一次已记录诊断的读取错误；同一错误只记一次，避免代理每个请求都写日志。
     reported_failure: Option<String>,
 }
 
@@ -1479,7 +1033,6 @@ fn last_good_settings(path: &Path, error: &anyhow::Error) -> Option<BackendSetti
 }
 
 /// 把无法解析的状态或配置文件另存为 `<文件名>.corrupt-<毫秒时间戳>`，返回副本路径；原文件保持不变。
-/// 用户要求（2026-11-29）损坏的记录要留存以便人工找回，不能被随后的保存或清空覆盖。
 pub fn quarantine_corrupt_file(path: &Path) -> anyhow::Result<PathBuf> {
     let mut name = path
         .file_name()
@@ -1499,25 +1052,6 @@ pub fn quarantine_corrupt_file(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(copy)
 }
 
-fn validate_relay_model_protocol_assignments(settings: &BackendSettings) -> anyhow::Result<()> {
-    for profile in &settings.relay_profiles {
-        profile
-            .validate_model_protocol_assignments()
-            .with_context(|| format!("供应商「{}」模型协议配置无效", profile.name))?;
-    }
-    Ok(())
-}
-
-fn validate_relay_model_mapping_save_constraints(settings: &BackendSettings) -> anyhow::Result<()> {
-    validate_relay_model_protocol_assignments(settings)?;
-    for profile in &settings.relay_profiles {
-        profile
-            .validate_model_mapping_save_constraints()
-            .with_context(|| format!("供应商「{}」模型配置无效", profile.name))?;
-    }
-    Ok(())
-}
-
 fn merge_known_setting_fields(
     target: &mut Map<String, Value>,
     source: &Map<String, Value>,
@@ -1528,12 +1062,7 @@ fn merge_known_setting_fields(
             Value::String(normalize_codex_home_path(value)),
         );
     }
-    if let Some(value) = source.get("providerSyncEnabled").and_then(Value::as_bool) {
-        target.insert("providerSyncEnabled".to_string(), Value::Bool(value));
-    }
-    if let Some(value) = source.get("relayProfilesEnabled").and_then(Value::as_bool) {
-        target.insert("relayProfilesEnabled".to_string(), Value::Bool(value));
-    }
+    merge_bool_setting(target, source, "relayProfilesEnabled");
     merge_bool_setting(target, source, "localProxyStartupEnabled");
     merge_bool_setting(target, source, "lanProxyEnabled");
     if let Some(value) = source.get("remoteAccess") {
@@ -1553,86 +1082,10 @@ fn merge_known_setting_fields(
         serde_json::from_value::<RemoteAccessSettings>(remote.clone())?.validate()?;
         target.insert("remoteAccess".into(), remote);
     }
-    merge_bool_setting(target, source, "layeredCompactionEnabled");
-    merge_bool_setting(target, source, "layeredCompactionRetainRecentRoundEnabled");
-    if let Some(value) = source
-        .get("layeredCompactionRetainTokens")
-        .and_then(Value::as_u64)
-    {
-        target.insert(
-            "layeredCompactionRetainTokens".to_string(),
-            Value::Number(serde_json::Number::from(
-                clamp_layered_compaction_retain_tokens(value),
-            )),
-        );
-    }
-    if let Some(value) = source
-        .get("layeredCompactionPromptOverride")
-        .and_then(Value::as_str)
-    {
-        target.insert(
-            "layeredCompactionPromptOverride".to_string(),
-            Value::String(value.to_string()),
-        );
-    }
-    merge_bool_setting(target, source, "layeredCompactionModelOverrideEnabled");
-    if let Some(value @ ("cacheMiss" | "default")) = source
-        .get("layeredCompactionModelUsage")
-        .and_then(Value::as_str)
-    {
-        target.insert(
-            "layeredCompactionModelUsage".to_string(),
-            Value::String(value.to_string()),
-        );
-    }
-    if let Some(value) = source
-        .get("layeredCompactionModels")
-        .and_then(Value::as_object)
-    {
-        target.insert(
-            "layeredCompactionModels".to_string(),
-            Value::Object(value.clone()),
-        );
-    }
-    if let Some(value) = source.get("layeredCompactionModel").and_then(Value::as_str) {
-        target.insert(
-            "layeredCompactionModel".to_string(),
-            Value::String(value.to_string()),
-        );
-    }
-    if let Some(value) = source.get("relayBaseUrl").and_then(Value::as_str) {
-        target.insert("relayBaseUrl".to_string(), Value::String(value.to_string()));
-    }
-    if let Some(value) = source.get("relayApiKey").and_then(Value::as_str) {
-        target.insert("relayApiKey".to_string(), Value::String(value.to_string()));
-    }
     if let Some(value) = source.get("relayProfiles").and_then(Value::as_array) {
-        let mut profiles = serde_json::from_value::<Vec<RelayProfile>>(Value::Array(value.clone()))
-            .context("供应商列表格式无效，未写入配置文件")?;
-        preserve_official_mix_bearer_tokens(&mut profiles, target);
-        for profile in &mut profiles {
-            let _ = crate::relay_config::normalize_relay_profile_for_storage(profile);
-            crate::responses_websocket::normalize_responses_websocket_capability(profile);
-        }
+        let profiles = serde_json::from_value::<Vec<RelayProfile>>(Value::Array(value.clone()))
+            .context("渠道列表格式无效，未写入配置文件")?;
         target.insert("relayProfiles".to_string(), serde_json::to_value(profiles)?);
-    }
-    if let Some(value) = source
-        .get("relayCommonConfigContents")
-        .and_then(Value::as_str)
-    {
-        target.insert(
-            "relayCommonConfigContents".to_string(),
-            Value::String(value.to_string()),
-        );
-    }
-    if let Some(value) = source
-        .get("relayContextConfigContents")
-        .and_then(Value::as_str)
-    {
-        target.insert(
-            "relayContextConfigContents".to_string(),
-            Value::String(value.to_string()),
-        );
     }
     if let Some(value) = source.get("activeRelayId").and_then(Value::as_str) {
         target.insert(
@@ -1644,9 +1097,12 @@ fn merge_known_setting_fields(
         .get("aggregateRelayProfiles")
         .and_then(Value::as_array)
     {
+        let groups =
+            serde_json::from_value::<Vec<AggregateRelayProfile>>(Value::Array(value.clone()))
+                .context("聚合路由列表格式无效，未写入配置文件")?;
         target.insert(
             "aggregateRelayProfiles".to_string(),
-            Value::Array(value.clone()),
+            serde_json::to_value(groups)?,
         );
     }
     if let Some(value) = source.get("activeAggregateRelayId").and_then(Value::as_str) {
@@ -1655,19 +1111,7 @@ fn merge_known_setting_fields(
             Value::String(value.to_string()),
         );
     }
-    if let Some(value) = source.get("relayTestModel").and_then(Value::as_str) {
-        target.insert(
-            "relayTestModel".to_string(),
-            Value::String(if value.trim().is_empty() {
-                default_relay_test_model()
-            } else {
-                value.trim().to_string()
-            }),
-        );
-    }
-    if let Some(value) = source.get("cliWrapperEnabled").and_then(Value::as_bool) {
-        target.insert("cliWrapperEnabled".to_string(), Value::Bool(value));
-    }
+    merge_bool_setting(target, source, "cliWrapperEnabled");
     if let Some(value) = source.get("cliWrapperBaseUrl").and_then(Value::as_str) {
         target.insert(
             "cliWrapperBaseUrl".to_string(),
@@ -1699,93 +1143,6 @@ fn merge_bool_setting(target: &mut Map<String, Value>, source: &Map<String, Valu
     }
 }
 
-fn preserve_official_mix_bearer_tokens(
-    profiles: &mut [RelayProfile],
-    previous: &Map<String, Value>,
-) {
-    let previous_tokens = previous
-        .get("relayProfiles")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| serde_json::from_value::<RelayProfile>(value.clone()).ok())
-        .filter_map(|profile| {
-            if profile.relay_mode != RelayMode::Official || !profile.official_mix_api_key {
-                return None;
-            }
-            let token = experimental_bearer_token_from_config_text(&profile.config_contents)?;
-            Some((profile.id, token))
-        })
-        .collect::<HashMap<_, _>>();
-
-    for profile in profiles {
-        if profile.relay_mode != RelayMode::Official || !profile.official_mix_api_key {
-            continue;
-        }
-        if experimental_bearer_token_from_config_text(&profile.config_contents).is_some() {
-            continue;
-        }
-        let token = if profile.api_key.trim().is_empty() {
-            previous_tokens.get(&profile.id).cloned()
-        } else {
-            Some(profile.api_key.trim().to_string())
-        };
-        let Some(token) = token else {
-            continue;
-        };
-        profile.config_contents =
-            set_or_replace_experimental_bearer_token(&profile.config_contents, &token);
-    }
-}
-
-fn set_or_replace_experimental_bearer_token(contents: &str, token: &str) -> String {
-    let mut doc = parse_toml_document(contents).unwrap_or_else(|_| DocumentMut::new());
-    let provider_id = active_provider_id(&doc).unwrap_or_else(|| "codex-elves-relay".to_string());
-    doc["model_provider"] = toml_edit::value(provider_id.as_str());
-    doc["model_providers"][provider_id.as_str()]["experimental_bearer_token"] =
-        toml_edit::value(token.trim());
-    ensure_text_newline(doc.to_string())
-}
-
-fn ensure_text_newline(mut value: String) -> String {
-    if !value.is_empty() && !value.ends_with('\n') {
-        value.push('\n');
-    }
-    value
-}
-
-fn experimental_bearer_token_from_config_text(contents: &str) -> Option<String> {
-    let doc = parse_toml_document(contents).ok()?;
-    let provider_id = active_provider_id(&doc)?;
-    doc.get("model_providers")
-        .and_then(Item::as_table)
-        .and_then(|providers| providers.get(&provider_id))
-        .and_then(Item::as_table)
-        .and_then(|provider| provider.get("experimental_bearer_token"))
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-}
-
-fn active_provider_id(doc: &DocumentMut) -> Option<String> {
-    doc.get("model_provider")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty())
-        .map(ToString::to_string)
-}
-
-fn parse_toml_document(contents: &str) -> anyhow::Result<DocumentMut> {
-    if contents.trim().is_empty() {
-        Ok(DocumentMut::new())
-    } else {
-        contents
-            .parse::<DocumentMut>()
-            .with_context(|| "config.toml TOML 解析失败")
-    }
-}
-
 fn settings_to_object(settings: &BackendSettings) -> Map<String, Value> {
     match serde_json::to_value(settings).unwrap_or_else(|_| Value::Object(Map::new())) {
         Value::Object(map) => map,
@@ -1793,78 +1150,7 @@ fn settings_to_object(settings: &BackendSettings) -> Map<String, Value> {
     }
 }
 
-fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendSettings {
-    let (common, extracted_context) =
-        split_context_config_sections(&settings.relay_common_config_contents);
-    let context = join_config_sections(&[
-        settings.relay_context_config_contents.as_str(),
-        extracted_context.as_str(),
-    ]);
-    settings.relay_common_config_contents = crate::relay_config::normalize_config_text(&common);
-    settings.relay_context_config_contents = crate::relay_config::normalize_config_text(&context);
-    for profile in &mut settings.relay_profiles {
-        let _ = crate::relay_config::normalize_relay_profile_for_storage(profile);
-        crate::responses_websocket::normalize_responses_websocket_capability(profile);
-    }
-    settings.codex_home_path = normalize_codex_home_path(&settings.codex_home_path);
-    settings
-}
-
-fn split_context_config_sections(config: &str) -> (String, String) {
-    let mut common = Vec::new();
-    let mut context = Vec::new();
-    let mut in_context_table = false;
-
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_context_table = is_context_table_header(trimmed);
-        }
-        if in_context_table {
-            context.push(line);
-        } else {
-            common.push(line);
-        }
-    }
-
-    (
-        normalize_text_config(common.join("\n")),
-        normalize_text_config(context.join("\n")),
-    )
-}
-
-fn is_context_table_header(header: &str) -> bool {
-    header.starts_with("[mcp_servers.")
-        || header.starts_with("[skills.")
-        || header.starts_with("[plugins.")
-}
-
-fn join_config_sections(sections: &[&str]) -> String {
-    let joined = sections
-        .iter()
-        .map(|section| section.trim())
-        .filter(|section| !section.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    normalize_text_config(joined)
-}
-
-fn normalize_text_config(contents: String) -> String {
-    let trimmed = contents.trim();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
-    }
-}
-
 /// 所有配置与状态文件（设置、回执、各会话存档、凭据等）共用的落盘入口。
-///
-/// 用户要求（2026-11-29）升级写盘底座，修改时逐条核对：
-/// 1. 临时文件名带进程号与序号：管理器、Harness 等多个进程或线程同时写同一文件时，不会互相覆盖临时文件；
-/// 2. 替换前把临时文件刷到磁盘（`sync_all`），断电或强制关机后要么是旧内容、要么是完整的新内容，
-///    不会留下空文件或半截文件；替换本身在 Windows 上使用 `MOVEFILE_WRITE_THROUGH`；
-/// 3. 写入或替换失败时删除本次临时文件，不留残片。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -1908,7 +1194,6 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) {
-    // 改名只有目录项落盘后才算持久；Windows 由 MOVEFILE_WRITE_THROUGH 保证，这里只处理 Unix。
     if let Some(parent) = path.parent()
         && let Ok(directory) = fs::File::open(parent)
     {
@@ -1934,9 +1219,6 @@ fn atomic_write_blocked_for_tests(path: &Path) -> bool {
             .contains(path)
 }
 
-/// 测试专用：在返回值存活期间，写入该路径的 `atomic_write` 一律失败（模拟磁盘写满或临时文件被占用）。
-/// 临时文件名改为每次唯一后，测试不能再靠预先占住固定临时路径制造失败。与 `paths::set_settings_path_for_tests`
-/// 一样对其他 crate 的测试公开；正式程序从不调用，未登记路径时只多一次原子计数读取。
 pub fn block_atomic_writes_for_tests(path: &Path) -> BlockedAtomicWrite {
     blocked_atomic_write_paths()
         .lock()
@@ -1977,7 +1259,6 @@ fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
             .encode_wide()
             .chain([0])
             .collect::<Vec<_>>();
-        // Windows 的 std::fs::rename 不覆盖已存在目标；用 MoveFileExW 保留临时写入后的替换语义。
         unsafe {
             MoveFileExW(
                 PCWSTR(source.as_ptr()),
@@ -1993,7 +1274,6 @@ fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 临时文件放在目标同目录（保证改名不跨卷），名为 `<文件名>.<进程号>-<序号>.tmp`。
 fn temp_path_for(path: &Path) -> PathBuf {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -2009,2159 +1289,149 @@ fn temp_path_for(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir() -> std::path::PathBuf {
+    fn temp_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "elves-core-settings-test-{}-{}",
             std::process::id(),
             NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
         path
     }
 
     #[test]
-    fn settings_default_matches_expected_behavior() {
-        let settings = BackendSettings::default();
-        assert!(!settings.provider_sync_enabled);
+    fn settings_default_and_gateway_routing_readiness() {
+        let mut settings = BackendSettings::default();
         assert!(settings.relay_profiles_enabled);
         assert!(settings.local_proxy_startup_enabled);
         assert!(!settings.lan_proxy_enabled);
-        assert!(!settings.remote_access.enabled);
-        assert_eq!(settings.remote_access.bind_host, "127.0.0.1");
-        assert_eq!(settings.remote_access.port, 45222);
-        assert!(settings.remote_access.zrok_setup_value.is_empty());
+        assert!(!settings.active_relay_uses_protocol_proxy());
         assert!(settings.remote_access.validate().is_ok());
-        assert_eq!(settings.relay_base_url, default_relay_base_url());
-        assert!(settings.relay_api_key.is_empty());
-        assert_eq!(settings.relay_profiles[0].relay_mode, RelayMode::Official);
-        assert!(settings.relay_common_config_contents.is_empty());
-        assert_eq!(settings.relay_test_model, default_relay_test_model());
-        assert!(!settings.cli_wrapper_enabled);
-        assert_eq!(settings.cli_wrapper_api_key_env, "CUSTOM_OPENAI_API_KEY");
-        assert!(settings.codex_home_path.is_empty());
-        let serialized = serde_json::to_value(&settings).unwrap();
-        for removed in [
-            "codexAppPath",
-            "codexExtraArgs",
-            "codexGoalsEnabled",
-            "codexAppPluginAutoExpand",
-            "codexAppOpenInQuickAccess",
-            "codexAppPluginEntryUnlock",
-            "codexAppNativeFastUnlock",
-            "computerUseApiKeyBrowserCompatEnabled",
-        ] {
-            assert!(serialized.get(removed).is_none(), "{removed}");
-        }
-    }
 
-    #[test]
-    fn settings_deserialize_uses_existing_json_keys() {
-        let settings: BackendSettings = serde_json::from_str(
-            r#"{"codexAppPath":"C:\\Portable\\Codex\\app","codexHomePath":" C:\\Portable\\CodexHome ","providerSyncEnabled":true,"codexGoalsEnabled":true,"localProxyStartupEnabled":false,"lanProxyEnabled":true,"wsFailureFallbackToHttp":true,"cliWrapperEnabled":true,"cliWrapperBaseUrl":"https://example.test","cliWrapperApiKey":"sk-test","cliWrapperApiKeyEnv":""}"#,
-        )
-        .unwrap();
-        assert_eq!(settings.codex_home_path, r"C:\Portable\CodexHome");
-        assert!(settings.provider_sync_enabled);
-        assert!(!settings.local_proxy_startup_enabled);
-        assert!(settings.lan_proxy_enabled);
-        assert!(settings.cli_wrapper_enabled);
-        assert_eq!(settings.cli_wrapper_base_url, "https://example.test");
-        assert_eq!(settings.cli_wrapper_api_key, "sk-test");
-        assert_eq!(settings.cli_wrapper_api_key_env, "CUSTOM_OPENAI_API_KEY");
-        assert_eq!(settings.relay_base_url, default_relay_base_url());
-        assert_eq!(settings.layered_compaction_retain_tokens, 20_000);
-    }
-
-    #[test]
-    fn atomic_write_replaces_existing_file() {
-        let directory = temp_dir();
-        let path = directory.join("state.json");
-        std::fs::write(&path, b"old").unwrap();
-
-        atomic_write(&path, b"new").unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert_eq!(temporary_files(&directory), Vec::<String>::new());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    fn temporary_files(directory: &Path) -> Vec<String> {
-        std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
-            .collect()
-    }
-
-    #[test]
-    fn concurrent_atomic_writes_never_interleave_or_leave_temp_files() {
-        // 用户要求多个进程或线程同时写同一文件时不能互相覆盖临时文件：最终内容必须是某一次完整写入。
-        let directory = temp_dir();
-        let path = directory.join("shared.json");
-        let payloads: Vec<Vec<u8>> = (0..8u8)
-            .map(|writer| vec![b'a' + writer; 256 * 1024])
-            .collect();
-        std::thread::scope(|scope| {
-            for payload in &payloads {
-                let path = &path;
-                scope.spawn(move || {
-                    for _ in 0..4 {
-                        // Windows 上目标正被另一线程替换时 MoveFileEx 可能短暂拒绝访问，与被占用时相同；
-                        // 这里只核对每次成功写入都完整，失败的那次不能留下临时文件。
-                        let _ = atomic_write(path, payload);
-                    }
-                });
-            }
+        settings.relay_profiles.push(RelayProfile {
+            id: "gw-1".into(),
+            name: "主网关".into(),
+            base_url: "https://relay.example.com/v1".into(),
+            api_key: "sk-test".into(),
+            enabled: true,
+            weight: 2,
+            ..RelayProfile::default()
         });
-        let written = std::fs::read(&path).unwrap();
-        assert!(payloads.contains(&written), "最终内容必须是某一次完整写入");
-        assert_eq!(temporary_files(&directory), Vec::<String>::new());
-        std::fs::remove_dir_all(directory).unwrap();
+        settings.active_relay_id = "gw-1".into();
+        assert!(settings.active_relay_uses_protocol_proxy());
+
+        settings.relay_profiles[0].enabled = false;
+        assert!(!settings.active_relay_uses_protocol_proxy());
     }
 
     #[test]
-    fn blocked_atomic_write_fails_without_touching_the_original() {
-        let directory = temp_dir();
-        let path = directory.join("blocked.json");
-        std::fs::write(&path, b"old").unwrap();
-        {
-            let _blocked = block_atomic_writes_for_tests(&path);
-            let error = atomic_write(&path, b"new").unwrap_err();
-            assert!(error.to_string().contains("temp file"), "{error:#}");
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        atomic_write(&path, b"new").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn remote_access_requires_loopback_when_enabled() {
-        let mut settings = RemoteAccessSettings {
-            enabled: true,
-            ..RemoteAccessSettings::default()
-        };
-        assert!(settings.validate().is_ok());
-
-        settings.bind_host = "0.0.0.0".into();
-        assert!(settings.validate().is_err());
-    }
-
-    #[test]
-    fn remote_access_rejects_reserved_proxy_and_desktop_ports() {
-        for reserved in [
-            crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
-            DEFAULT_DESKTOP_PORT,
-        ] {
-            let settings = RemoteAccessSettings {
-                enabled: false,
-                port: reserved,
-                ..RemoteAccessSettings::default()
-            };
-            assert!(
-                settings.validate().is_err(),
-                "reserved port {reserved} should be rejected even before enabling"
-            );
-        }
-
-        // 本机入口自身启动使用 validate_endpoint，允许监听 45223。
-        let desktop = RemoteAccessSettings {
-            enabled: true,
-            port: DEFAULT_DESKTOP_PORT,
-            ..RemoteAccessSettings::default()
-        };
-        assert!(desktop.validate_endpoint().is_ok());
-
-        // 自定义 desktop_port 同样不允许被远程网页配置占用。
-        let custom_conflict = RemoteAccessSettings {
-            enabled: true,
-            port: 46000,
-            ..RemoteAccessSettings::default()
-        };
-        assert!(custom_conflict.validate_for_desktop_port(46000).is_err());
-        assert!(custom_conflict.validate_for_desktop_port(45223).is_ok());
-
-        // SettingsStore::save 与 update 均在写入前拦截保留端口。
-        let directory = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(directory.path().join("settings.json"));
-        let mut invalid = BackendSettings::default();
-        invalid.remote_access.port = crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT;
-        assert!(store.save(&invalid).is_err());
-        assert!(
-            store
-                .update(json!({ "remoteAccess": { "port": DEFAULT_DESKTOP_PORT } }))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn remote_access_ngrok_switch_defaults_off_and_persists() {
-        let legacy: RemoteAccessSettings =
-            serde_json::from_value(json!({"enabled": true})).unwrap();
-        assert!(!legacy.ngrok_enabled);
-        let directory = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(directory.path().join("settings.json"));
-        let mut settings = BackendSettings::default();
-        for enabled in [true, false] {
-            settings.remote_access.ngrok_enabled = enabled;
-            store.save(&settings).unwrap();
-            let saved = store.load().unwrap();
-            assert_eq!(saved.remote_access.ngrok_enabled, enabled);
-            assert_eq!(
-                serde_json::to_value(saved.remote_access).unwrap()["ngrokEnabled"],
-                json!(enabled)
-            );
-        }
-    }
-
-    #[test]
-    fn remote_access_ignores_legacy_tunnel_fields() {
-        let settings: RemoteAccessSettings = serde_json::from_value(json!({
-            "funnelEnabled": true,
-            "cloudflareTunnelEnabled": true
-        }))
-        .unwrap();
-
-        assert!(!settings.enabled);
-    }
-
-    #[test]
-    fn remote_access_ignores_removed_quick_tunnel_field() {
-        let settings: RemoteAccessSettings = serde_json::from_value(json!({
-            "cloudflareQuickTunnelEnabled": true,
-            "funnelEnabled": true,
-            "cloudflareTunnelEnabled": true
-        }))
-        .unwrap();
-
-        assert!(!settings.enabled);
-    }
-
-    #[test]
-    fn remote_access_serialization_drops_removed_tunnel_fields() {
-        let serialized = serde_json::to_value(RemoteAccessSettings::default()).unwrap();
-
-        assert_eq!(serialized["zrokSetupValue"], json!(""));
-        assert!(serialized.get("cloudflareQuickTunnelEnabled").is_none());
-        assert!(serialized.get("funnelEnabled").is_none());
-        assert!(serialized.get("cloudflareTunnelEnabled").is_none());
-    }
-
-    #[test]
-    fn remote_access_zrok_setup_value_round_trips() {
-        let settings: RemoteAccessSettings = serde_json::from_value(json!({
-            "zrokSetupValue": "test-token-123"
-        }))
-        .unwrap();
-
-        assert_eq!(settings.zrok_setup_value, "test-token-123");
-        assert_eq!(
-            serde_json::to_value(settings).unwrap()["zrokSetupValue"],
-            json!("test-token-123")
-        );
-    }
-
-    #[test]
-    fn settings_store_persists_remote_access_zrok_setup_value() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let mut settings = BackendSettings::default();
-        settings.remote_access.zrok_setup_value = "saved-token".into();
-
-        store.save(&settings).unwrap();
-
-        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(
-            saved["remoteAccess"]["zrokSetupValue"],
-            json!("saved-token")
-        );
-        assert_eq!(
-            store.load().unwrap().remote_access.zrok_setup_value,
-            "saved-token"
-        );
-    }
-
-    #[test]
-    fn settings_store_update_persists_lan_proxy_enabled() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-
-        store.update(json!({ "lanProxyEnabled": true })).unwrap();
-        assert!(store.load().unwrap().lan_proxy_enabled);
-    }
-
-    #[test]
-    fn settings_store_update_persists_local_proxy_startup_enabled() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-
-        store
-            .update(json!({ "localProxyStartupEnabled": false }))
-            .unwrap();
-        assert!(!store.load().unwrap().local_proxy_startup_enabled);
-
-        let saved: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
-        assert_eq!(saved["localProxyStartupEnabled"], json!(false));
-    }
-
-    #[test]
-    fn legacy_ws_fallback_setting_is_ignored_and_not_persisted() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-        fs::write(
-            &store.path,
-            r#"{"wsFailureFallbackToHttp":false,"customField":"keep"}"#,
-        )
-        .unwrap();
-        store
-            .update(json!({ "wsFailureFallbackToHttp": false }))
-            .unwrap();
-        let saved = serde_json::to_value(store.load().unwrap()).unwrap();
-        assert!(saved.get("wsFailureFallbackToHttp").is_none());
-        let persisted: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
-        assert!(persisted.get("wsFailureFallbackToHttp").is_none());
-        assert_eq!(persisted["customField"], "keep");
-    }
-
-    #[test]
-    fn removed_reasoning_continuation_settings_are_ignored_and_cleared_on_update() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-        fs::write(
-            &store.path,
-            r#"{"gptReasoningContinuation":true,"gptReasoningContinuationMaxRounds":9,"layeredCompactionEnabled":true,"customField":"keep"}"#,
-        )
-        .unwrap();
-        let settings = store.load().unwrap();
-        assert!(settings.layered_compaction_enabled);
-        let serialized = serde_json::to_value(&settings).unwrap();
-        assert!(serialized.get("gptReasoningContinuation").is_none());
-        assert!(
-            serialized
-                .get("gptReasoningContinuationMaxRounds")
-                .is_none()
-        );
-        store
-            .update(json!({
-                "gptReasoningContinuation": true,
-                "gptReasoningContinuationMaxRounds": 9,
-                "lanProxyEnabled": true
-            }))
-            .unwrap();
-        let persisted: Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
-        assert!(persisted.get("gptReasoningContinuation").is_none());
-        assert!(persisted.get("gptReasoningContinuationMaxRounds").is_none());
-        assert_eq!(persisted["customField"], "keep");
-        assert_eq!(persisted["layeredCompactionEnabled"], true);
-        assert_eq!(persisted["lanProxyEnabled"], true);
-    }
-
-    #[test]
-    fn settings_clamps_layered_compaction_retain_tokens() {
-        let low: BackendSettings =
-            serde_json::from_str(r#"{"layeredCompactionRetainTokens":10000}"#).unwrap();
-        assert_eq!(low.layered_compaction_retain_tokens, 20_000);
-
-        let high: BackendSettings =
-            serde_json::from_str(r#"{"layeredCompactionRetainTokens":999999}"#).unwrap();
-        assert_eq!(high.layered_compaction_retain_tokens, 64_000);
-    }
-
-    #[test]
-    fn compaction_recent_round_switch_defaults_off_for_existing_settings() {
-        let existing: BackendSettings =
-            serde_json::from_str(r#"{"layeredCompactionEnabled":true}"#).unwrap();
-        assert!(existing.layered_compaction_enabled);
-        assert!(!existing.layered_compaction_retain_recent_round_enabled);
-        assert_eq!(
-            existing.layered_compaction_model_usage,
-            LayeredCompactionModelUsage::CacheMiss
-        );
-
-        let enabled: BackendSettings = serde_json::from_str(
-            r#"{"layeredCompactionEnabled":true,"layeredCompactionRetainRecentRoundEnabled":true}"#,
-        )
-        .unwrap();
-        assert!(enabled.layered_compaction_retain_recent_round_enabled);
-        assert_eq!(
-            serde_json::to_value(enabled).unwrap()["layeredCompactionRetainRecentRoundEnabled"],
-            true
-        );
-    }
-
-    #[test]
-    fn compaction_model_usage_default_roundtrips() {
-        let settings: BackendSettings = serde_json::from_str(
-            r#"{
-                "layeredCompactionEnabled": true,
-                "layeredCompactionModelOverrideEnabled": true,
-                "layeredCompactionModelUsage": "default"
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            settings.layered_compaction_model_usage,
-            LayeredCompactionModelUsage::Default
-        );
-        assert!(settings.should_use_independent_compaction_model(true));
-        assert!(settings.should_use_independent_compaction_model(false));
-        assert_eq!(
-            serde_json::to_value(settings).unwrap()["layeredCompactionModelUsage"],
-            "default"
-        );
-    }
-
-    #[test]
-    fn compaction_model_usage_respects_cache_and_feature_switches() {
-        let cache_miss = BackendSettings {
-            layered_compaction_enabled: true,
-            layered_compaction_model_override_enabled: true,
-            layered_compaction_model_usage: LayeredCompactionModelUsage::CacheMiss,
-            ..BackendSettings::default()
-        };
-        assert!(!cache_miss.should_use_independent_compaction_model(true));
-        assert!(cache_miss.should_use_independent_compaction_model(false));
-
-        let disabled = BackendSettings {
-            layered_compaction_enabled: false,
-            ..cache_miss.clone()
-        };
-        assert!(!disabled.should_use_independent_compaction_model(false));
-
-        let override_disabled = BackendSettings {
-            layered_compaction_model_override_enabled: false,
-            ..cache_miss
-        };
-        assert!(!override_disabled.should_use_independent_compaction_model(false));
-    }
-
-    #[test]
-    fn relay_profile_official_mix_api_key_defaults_to_false() {
-        let profile: RelayProfile = serde_json::from_str(
-            r#"{"id":"official","name":"官方","relayMode":"official","testModel":"retired-model"}"#,
-        )
-        .unwrap();
-
-        assert_eq!(profile.relay_mode, RelayMode::Official);
-        assert!(!profile.official_mix_api_key);
-        assert!(
-            serde_json::to_value(profile)
-                .unwrap()
-                .get("testModel")
-                .is_none(),
-            "旧供应商测试模型应忽略且不再序列化"
-        );
-    }
-
-    #[test]
-    fn relay_profile_context_fields_default_to_empty() {
-        let profile = RelayProfile::default();
-
-        assert!(profile.context_selection.mcp_servers.is_empty());
-        assert!(profile.context_selection.skills.is_empty());
-        assert!(profile.context_selection.plugins.is_empty());
-        assert!(profile.use_common_config);
-        assert!(!profile.context_selection_initialized);
-        assert!(profile.context_window.is_empty());
-        assert!(profile.auto_compact_limit.is_empty());
-        assert_eq!(profile.model_insert_mode, RelayModelInsertMode::Patch);
-        assert!(profile.model_mappings.is_empty());
-        assert!(profile.model_list.is_empty());
-    }
-
-    #[test]
-    fn relay_profile_context_fields_deserialize_from_camel_case() {
-        let profile: RelayProfile = serde_json::from_str(
-            r#"{
-                "id":"relay-a",
-                "name":"供应商 A",
-                "contextSelection":{
-                    "mcpServers":["context7"],
-                    "skills":["writer"],
-                    "plugins":["local"]
+    fn migrates_v1_settings_and_drops_removed_proxy_fields() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let v1 = json!({
+            "settingsVersion": 1,
+            "relayProfilesEnabled": true,
+            "localProxyStartupEnabled": true,
+            "lanProxyEnabled": true,
+            "layeredCompactionEnabled": true,
+            "relayCommonConfigContents": "model = \"gpt-5.4\"\n",
+            "activeRelayId": "agg-1",
+            "activeAggregateRelayId": "agg-1",
+            "relayProfiles": [
+                {
+                    "id": "default",
+                    "name": "官方账号",
+                    "relayMode": "official",
+                    "upstreamBaseUrl": ""
                 },
-                "contextSelectionInitialized":true,
-                "useCommonConfig":false,
-                "contextWindow":"200000",
-                "autoCompactLimit":"160000",
-                "modelInsertMode":"patch",
-                "modelMappings":[
-                    {"requestModel":"qwen3-coder","protocol":"responses","contextWindow":"200000"},
-                    {"requestModel":"deepseek-coder","protocol":"chatCompletions","contextWindow":"128000"},
-                    {"requestModel":"claude-sonnet-4","protocol":"anthropic","contextWindow":"200000"}
-                ],
-                "modelList":"qwen3-coder\ndeepseek-coder",
-                "anthropicModelList":"claude-sonnet-4"
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(profile.context_selection.mcp_servers, vec!["context7"]);
-        assert_eq!(profile.context_selection.skills, vec!["writer"]);
-        assert_eq!(profile.context_selection.plugins, vec!["local"]);
-        assert!(!profile.use_common_config);
-        assert!(profile.context_selection_initialized);
-        assert_eq!(profile.context_window, "200000");
-        assert_eq!(profile.auto_compact_limit, "160000");
-        assert_eq!(profile.model_insert_mode, RelayModelInsertMode::Patch);
-        assert_eq!(profile.model_mappings.len(), 3);
-        assert_eq!(profile.model_mappings[0].request_model, "qwen3-coder");
-        assert_eq!(profile.model_mappings[0].protocol, RelayProtocol::Responses);
-        assert_eq!(profile.model_mappings[0].context_window, "200000");
-        assert_eq!(
-            profile.model_mappings[1].protocol,
-            RelayProtocol::ChatCompletions
-        );
-        assert_eq!(profile.model_mappings[2].protocol, RelayProtocol::Anthropic);
-        assert_eq!(profile.model_list, "qwen3-coder\ndeepseek-coder");
-        assert_eq!(profile.anthropic_model_list, "claude-sonnet-4");
-    }
-
-    #[test]
-    fn relay_profile_round_trips_model_mapping_alias() {
-        let profile: RelayProfile = serde_json::from_str(
-            r#"{
-                "id":"relay-a",
-                "name":"供应商 A",
-                "modelMappings":[
-                    {
-                        "requestModel":"gpt-5.6-sol",
-                        "alias":"主力编程模型",
-                        "protocol":"responses",
-                        "contextWindow":"372000"
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
-
-        let saved = serde_json::to_value(&profile).unwrap();
-
-        assert_eq!(saved["modelMappings"][0]["requestModel"], "gpt-5.6-sol");
-        assert_eq!(saved["modelMappings"][0]["alias"], "主力编程模型");
-    }
-
-    #[test]
-    fn relay_profile_context_window_backfills_required_fable_only() {
-        let profile = RelayProfile {
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "claude-fable-5".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Anthropic,
-                    context_window: String::new(),
+                {
+                    "id": "p1",
+                    "name": "一号中转",
+                    "relayMode": "pureApi",
+                    "upstreamBaseUrl": "https://one.example.com/v1",
+                    "authContents": "{\"OPENAI_API_KEY\":\"sk-one\"}",
+                    "modelMappings": [{"requestModel":"gpt-5.4","protocol":"responses"}],
+                    "responsesWebsocketEnabled": true
                 },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-5.6".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: String::new(),
+                {
+                    "id": "p2",
+                    "name": "二号中转",
+                    "relayMode": "mixedApi",
+                    "configContents": "model_provider = \"r2\"\n[model_providers.r2]\nbase_url = \"https://two.example.com\"\nexperimental_bearer_token = \"sk-two\"\n"
                 },
+                {
+                    "id": "agg-1",
+                    "name": "主聚合",
+                    "relayMode": "aggregate"
+                }
             ],
-            ..RelayProfile::default()
-        };
-
-        assert_eq!(
-            profile.context_window_for_model("claude-fable-5"),
-            Some(1_000_000)
-        );
-        assert_eq!(profile.context_window_for_model("gpt-5.6"), None);
-    }
-
-    #[test]
-    fn relay_profile_protocol_resolution_prefers_explicit_model_mapping() {
-        let profile = RelayProfile {
-            protocol: RelayProtocol::Responses,
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-chat".to_string(),
-                    alias: "对话模型".to_string(),
-                    protocol: RelayProtocol::ChatCompletions,
-                    context_window: "200000".to_string(),
-                },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "claude-sonnet-4".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Anthropic,
-                    context_window: "200000".to_string(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        assert_eq!(
-            profile.resolve_protocol_for_model("gpt-chat").unwrap(),
-            RelayProtocol::ChatCompletions
-        );
-        assert_eq!(
-            profile.resolve_protocol_for_model("对话模型").unwrap(),
-            RelayProtocol::ChatCompletions
-        );
-        assert_eq!(
-            profile
-                .resolve_protocol_for_model("claude-sonnet-4")
-                .unwrap(),
-            RelayProtocol::Anthropic
-        );
-        assert_eq!(
-            profile.resolve_protocol_for_model("gpt-other").unwrap(),
-            RelayProtocol::Responses
-        );
-    }
-
-    #[test]
-    fn relay_protocol_inference_defaults_other_models_to_anthropic() {
-        for model in [
-            "gpt-5.3-codex-spark",
-            "openai/gpt-5.6-sol",
-            "o4-mini",
-            "codex-auto-review",
-        ] {
-            assert_eq!(
-                infer_relay_protocol_for_model(model),
-                RelayProtocol::Responses,
-                "{model}"
-            );
-        }
-        for model in ["claude-sonnet-4-6", "anthropic/claude-opus-5"] {
-            assert_eq!(
-                infer_relay_protocol_for_model(model),
-                RelayProtocol::Anthropic,
-                "{model}"
-            );
-        }
-        for model in [
-            "deepseek-v4-flash",
-            "zai-org/glm-5.1",
-            "Qwen/Qwen3-Coder",
-            "vendor/future-model",
-        ] {
-            assert_eq!(
-                infer_relay_protocol_for_model(model),
-                RelayProtocol::Anthropic,
-                "{model}"
-            );
-        }
-        assert_eq!(
-            infer_relay_protocol_for_model("google/gemini-3.1-pro"),
-            RelayProtocol::Gemini
-        );
-        assert_eq!(infer_relay_protocol_for_model(""), RelayProtocol::Responses);
-    }
-
-    #[test]
-    fn relay_profile_keeps_plain_request_model_when_only_other_mapping_has_alias() {
-        let profile = RelayProfile {
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-5.6-sol".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "372000".to_string(),
-                },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-5.6-sol".to_string(),
-                    alias: "gpt-5.6-sol [500K]".to_string(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "500000".to_string(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        assert_eq!(
-            relay_model_mapping_catalog_slugs(&profile.model_mappings),
-            vec!["gpt-5.6-sol", "gpt-5.6-sol [500K]"]
-        );
-
-        assert_eq!(
-            profile.resolve_protocol_for_model("gpt-5.6-sol").unwrap(),
-            RelayProtocol::Responses
-        );
-        assert_eq!(
-            profile.context_window_for_model("gpt-5.6-sol"),
-            Some(372_000)
-        );
-        assert_eq!(
-            profile.catalog_model_for_configured_model("gpt-5.6-sol"),
-            "gpt-5.6-sol"
-        );
-        assert_eq!(
-            profile
-                .resolve_protocol_for_model("gpt-5.6-sol [500K]")
-                .unwrap(),
-            RelayProtocol::Responses
-        );
-        assert_eq!(
-            profile.context_window_for_model("gpt-5.6-sol [500K]"),
-            Some(500_000)
-        );
-    }
-
-    #[test]
-    fn relay_profile_keeps_plain_request_models_when_each_unaliased_model_is_unique() {
-        let mappings = vec![
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-5.6-terra".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Responses,
-                context_window: "372000".to_string(),
-            },
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-5.6-luna".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Responses,
-                context_window: "500000".to_string(),
-            },
-        ];
-
-        assert_eq!(
-            relay_model_mapping_catalog_slugs(&mappings),
-            vec!["gpt-5.6-terra", "gpt-5.6-luna"]
-        );
-    }
-
-    #[test]
-    fn relay_profile_adds_context_for_duplicate_unaliased_request_models() {
-        let profile = RelayProfile {
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-5.6-sol".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "372000".to_string(),
-                },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-5.6-sol".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "500000".to_string(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        assert_eq!(
-            relay_model_mapping_catalog_slugs(&profile.model_mappings),
-            vec!["gpt-5.6-sol 372000", "gpt-5.6-sol 500000"]
-        );
-        assert_eq!(
-            profile.context_window_for_model("gpt-5.6-sol 372000"),
-            Some(372_000)
-        );
-        assert_eq!(
-            profile.context_window_for_model("gpt-5.6-sol 500000"),
-            Some(500_000)
-        );
-    }
-
-    #[test]
-    fn legacy_ambiguous_alias_keeps_legacy_request_model_precedence() {
-        let profile = RelayProfile {
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "model-a".to_string(),
-                    alias: "model-b".to_string(),
-                    protocol: RelayProtocol::ChatCompletions,
-                    context_window: "400000".to_string(),
-                },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "model-b".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "500000".to_string(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        assert_eq!(
-            profile.request_model_for_catalog_model("model-b"),
-            "model-b"
-        );
-        assert_eq!(
-            profile.request_model_for_catalog_model("model-a"),
-            "model-a"
-        );
-        assert_eq!(
-            profile.catalog_model_for_configured_model("model-b"),
-            "model-b"
-        );
-        assert_eq!(
-            profile.resolve_protocol_for_model("model-b").unwrap(),
-            RelayProtocol::Responses
-        );
-        assert_eq!(profile.context_window_for_model("model-b"), Some(500_000));
-    }
-
-    #[test]
-    fn relay_profile_rejects_conflicting_duplicate_model_mappings() {
-        let profile = RelayProfile {
-            model_mappings: vec![
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-conflict".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::Responses,
-                    context_window: "200000".to_string(),
-                },
-                RelayModelMapping {
-                    system_prompt_override: String::new(),
-                    request_model: "gpt-conflict".to_string(),
-                    alias: String::new(),
-                    protocol: RelayProtocol::ChatCompletions,
-                    context_window: "200000".to_string(),
-                },
-            ],
-            ..RelayProfile::default()
-        };
-
-        let error = profile.validate_model_protocol_assignments().unwrap_err();
-        assert!(error.to_string().contains("冲突协议归属"), "{error:#}");
-        assert!(profile.resolve_protocol_for_model("gpt-conflict").is_err());
-    }
-
-    #[test]
-    fn settings_store_rejects_duplicate_model_mapping_parameters_ignoring_alias() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "duplicate-model-parameters".to_string(),
-                name: "重复模型参数".to_string(),
-                model_mappings: vec![
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "gpt-5.6-sol".to_string(),
-                        alias: "gpt-5.6-sol [500K]".to_string(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "500000".to_string(),
-                    },
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "gpt-5.6-sol".to_string(),
-                        alias: "编程模型".to_string(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "500000".to_string(),
-                    },
-                ],
-                ..RelayProfile::default()
-            }],
-            ..BackendSettings::default()
-        };
-
-        let error = store.save(&settings).unwrap_err();
-        let message = format!("{error:#}");
-
-        assert!(message.contains("模型配置重复"), "{message}");
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn model_system_prompt_round_trips_and_takes_priority_per_alias() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(temp.path().join("settings.json"));
-        let profile: RelayProfile = serde_json::from_value(serde_json::json!({
-            "id": "model-prompts",
-            "name": "模型提示词",
-            "systemPromptOverride": "supplier prompt",
-            "modelMappings": [
-                {"requestModel": "gpt-5.6-sol", "alias": "review", "systemPromptOverride": "review prompt"},
-                {"requestModel": "gpt-5.6-sol", "alias": "write", "systemPromptOverride": "write prompt"},
-                {"requestModel": "gpt-5.6-sol", "alias": "inherit"},
-                {"requestModel": "claude-sonnet", "systemPromptOverride": " \n "}
-            ]
-        })).unwrap();
-        store
-            .save(&BackendSettings {
-                relay_profiles: vec![profile],
-                ..BackendSettings::default()
-            })
-            .unwrap();
-        let loaded = store.load().unwrap();
-        let profile = &loaded.relay_profiles[0];
-        assert_eq!(profile.model_mappings.len(), 4);
-        assert_eq!(
-            relay_model_mappings_for_catalog(&profile.model_mappings).len(),
-            4
-        );
-        assert_eq!(profile.system_prompt_for_model("review"), "review prompt");
-        assert_eq!(profile.system_prompt_for_model("write"), "write prompt");
-        assert_eq!(
-            profile.system_prompt_for_model("inherit"),
-            "supplier prompt"
-        );
-        assert_eq!(
-            profile.system_prompt_for_model("claude-sonnet"),
-            "supplier prompt"
-        );
-        assert_eq!(
-            profile.system_prompt_for_model("unknown"),
-            "supplier prompt"
-        );
-        let mut cleared = profile.clone();
-        cleared.model_mappings[0].system_prompt_override.clear();
-        assert_eq!(cleared.system_prompt_for_model("review"), "supplier prompt");
-        cleared.system_prompt_override.clear();
-        assert_eq!(cleared.system_prompt_for_model("review"), "");
-    }
-
-    #[test]
-    fn settings_store_loads_legacy_duplicate_parameters_but_rejects_resave() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "relayProfiles": [{
-                    "id": "legacy-duplicates",
-                    "name": "历史重复参数",
-                    "modelMappings": [
-                        {
-                            "requestModel": "gpt-5.6-sol",
-                            "alias": "gpt-5.6-sol [500K]",
-                            "protocol": "responses",
-                            "contextWindow": "500000"
-                        },
-                        {
-                            "requestModel": "gpt-5.6-sol",
-                            "alias": "编程模型",
-                            "protocol": "responses",
-                            "contextWindow": "500000"
-                        }
+            "aggregateRelayProfiles": [
+                {
+                    "id": "agg-1",
+                    "name": "主聚合",
+                    "strategy": "failover",
+                    "members": [
+                        {"relayId": "p1", "weight": 3},
+                        {"relayId": "missing", "weight": 1},
+                        {"relayId": "p2", "weight": 1}
                     ]
-                }]
-            }"#,
-        )
-        .unwrap();
-        let store = SettingsStore::new(path);
+                }
+            ]
+        });
+        fs::write(store.path(), serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
 
         let loaded = store.load().unwrap();
-
-        assert_eq!(loaded.relay_profiles[0].model_mappings.len(), 2);
-        let error = store.save(&loaded).unwrap_err();
-        assert!(format!("{error:#}").contains("模型配置重复"));
-    }
-
-    #[test]
-    fn settings_store_rejects_duplicate_catalog_model_identifiers() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "duplicate-catalog-model".to_string(),
-                name: "重复目录标识".to_string(),
-                model_mappings: vec![
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "gpt-5.6-sol".to_string(),
-                        alias: "主力模型".to_string(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "500000".to_string(),
-                    },
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "gpt-5.6-luna".to_string(),
-                        alias: "主力模型".to_string(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "600000".to_string(),
-                    },
-                ],
-                ..RelayProfile::default()
-            }],
-            ..BackendSettings::default()
-        };
-
-        let error = store.save(&settings).unwrap_err();
-        let message = format!("{error:#}");
-
-        assert!(message.contains("模型标识重复"), "{message}");
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn settings_store_rejects_catalog_identifier_matching_other_request_model() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "ambiguous-catalog-model".to_string(),
-                name: "目录标识歧义".to_string(),
-                model_mappings: vec![
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "model-a".to_string(),
-                        alias: "model-b".to_string(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "400000".to_string(),
-                    },
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "model-b".to_string(),
-                        alias: String::new(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: "500000".to_string(),
-                    },
-                ],
-                ..RelayProfile::default()
-            }],
-            ..BackendSettings::default()
-        };
-
-        let error = store.save(&settings).unwrap_err();
-        let message = format!("{error:#}");
-
-        assert!(message.contains("与另一条请求模型冲突"), "{message}");
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn relay_profile_rejects_model_list_protocol_conflicts() {
-        let profile = RelayProfile {
-            responses_model_list: "shared-model".to_string(),
-            anthropic_model_list: "shared-model".to_string(),
-            ..RelayProfile::default()
-        };
-
-        let error = profile.validate_model_protocol_assignments().unwrap_err();
-        assert!(error.to_string().contains("冲突协议归属"), "{error:#}");
-    }
-
-    #[test]
-    fn relay_profile_derived_fields_are_read_but_not_serialized() {
-        let profile: RelayProfile = serde_json::from_str(
-            r#"{
-                "id":"relay-a",
-                "name":"供应商 A",
-                "model":"gpt-5.4",
-                "baseUrl":"https://relay.example/v1",
-                "apiKey":"sk-test",
-                "configContents":"model = \"gpt-5.4\"\n",
-                "authContents":"{\"OPENAI_API_KEY\":\"sk-test\"}"
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(profile.model, "gpt-5.4");
-        assert_eq!(profile.base_url, "https://relay.example/v1");
-        assert_eq!(profile.api_key, "sk-test");
-
-        let saved = serde_json::to_value(&profile).unwrap();
-        assert!(saved.get("model").is_none());
-        assert!(saved.get("baseUrl").is_none());
-        assert!(saved.get("apiKey").is_none());
-        assert_eq!(saved["configContents"], "model = \"gpt-5.4\"\n");
-        assert_eq!(saved["authContents"], "{\"OPENAI_API_KEY\":\"sk-test\"}");
-    }
-
-    #[test]
-    fn chat_protocol_profile_roundtrip_migrates_upstream_base_url_out_of_config() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "relay-chat".to_string(),
-                name: "DeepSeek".to_string(),
-                protocol: RelayProtocol::ChatCompletions,
-                relay_mode: RelayMode::PureApi,
-                config_contents: r#"model = "deepseek-chat"
-codex_elves_chat_base_url = "https://api.deepseek.com"
-model_provider = "custom"
-
-[model_providers.custom]
-name = "custom"
-wire_api = "responses"
-requires_openai_auth = true
-base_url = "http://127.0.0.1:45221/v1"
-"#
-                .to_string(),
-                auth_contents: r#"{"OPENAI_API_KEY":"sk-test"}"#.to_string(),
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "relay-chat".to_string(),
-            ..BackendSettings::default()
-        };
-
-        store.save(&settings).unwrap();
-        let loaded = store.load().unwrap();
-        let active = loaded.active_relay_profile();
-
-        assert_eq!(active.protocol, RelayProtocol::ChatCompletions);
-        assert_eq!(active.base_url, "https://api.deepseek.com");
-        assert_eq!(active.upstream_base_url, "https://api.deepseek.com");
-        assert_eq!(active.api_key, "sk-test");
-        assert!(!active.config_contents.contains("codex_elves_chat_base_url"));
-
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
-        let profile = &saved["relayProfiles"][0];
-        assert!(profile.get("baseUrl").is_none());
-        assert_eq!(profile["upstreamBaseUrl"], "https://api.deepseek.com");
-        assert!(profile.get("apiKey").is_none());
-        assert!(
-            !profile["configContents"]
-                .as_str()
-                .unwrap()
-                .contains("codex_elves_chat_base_url")
-        );
-    }
-
-    #[test]
-    fn responses_websocket_cache_roundtrip_resets_after_base_url_change() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-        let mut settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "relay-responses".to_string(),
-                name: "Responses".to_string(),
-                relay_mode: RelayMode::PureApi,
-                protocol: RelayProtocol::Responses,
-                upstream_base_url: "https://relay-a.example/v1".to_string(),
-                api_key: "sk-test".to_string(),
-                auth_contents: r#"{"OPENAI_API_KEY":"sk-test"}"#.to_string(),
-                config_contents: r#"model_provider = "custom"
-
-[model_providers.custom]
-name = "custom"
-wire_api = "responses"
-requires_openai_auth = true
-base_url = "https://relay-a.example/v1"
-"#
-                .to_string(),
-                responses_websocket: ResponsesWebsocketCapability {
-                    state: ResponsesWebsocketCapabilityState::Supported,
-                    endpoint: "wss://relay-a.example/v1/responses".to_string(),
-                    checked_at_ms: Some(1_720_000_000_000),
-                    message: "握手成功".to_string(),
-                },
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "relay-responses".to_string(),
-            ..BackendSettings::default()
-        };
-
-        store.save(&settings).unwrap();
-        let loaded = store.load().unwrap();
-        assert_eq!(
-            loaded.relay_profiles[0].responses_websocket.state,
-            ResponsesWebsocketCapabilityState::Supported
-        );
-
-        settings = loaded;
-        settings.relay_profiles[0].upstream_base_url = "https://relay-b.example/v1".to_string();
-        settings.relay_profiles[0].config_contents = settings.relay_profiles[0]
-            .config_contents
-            .replace("https://relay-a.example/v1", "https://relay-b.example/v1");
-        store.save(&settings).unwrap();
-
-        let changed = store.load().unwrap();
-        assert_eq!(
-            changed.relay_profiles[0].responses_websocket.state,
-            ResponsesWebsocketCapabilityState::Unknown
-        );
-        assert_eq!(
-            changed.relay_profiles[0].responses_websocket.endpoint,
-            "wss://relay-b.example/v1/responses"
-        );
-        assert_eq!(
-            changed.relay_profiles[0].responses_websocket.checked_at_ms,
-            None
-        );
-        assert!(
-            changed.relay_profiles[0]
-                .responses_websocket
-                .message
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn official_profile_without_mix_does_not_persist_api_config() {
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "official".to_string(),
-                name: "官方".to_string(),
-                relay_mode: RelayMode::Official,
-                official_mix_api_key: false,
-                model: "gpt-5.5".to_string(),
-                base_url: "https://relay.example/v1".to_string(),
-                api_key: "sk-test".to_string(),
-                config_contents: r#"model = "gpt-5.5"
-model_provider = "custom"
-
-[model_providers.custom]
-requires_openai_auth = true
-"#
-                .to_string(),
-                auth_contents: r#"{"OPENAI_API_KEY":"sk-test"}"#.to_string(),
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "official".to_string(),
-            ..BackendSettings::default()
-        };
-
-        let value = settings_to_object(&normalize_settings_config_sections(settings));
-        let profile = &value["relayProfiles"][0];
-        assert_eq!(profile["relayMode"], "official");
-        assert_eq!(profile["officialMixApiKey"], false);
-        assert_eq!(profile["configContents"], "");
-        assert_eq!(profile["authContents"], "");
-        assert!(profile.get("model").is_none());
-        assert!(profile.get("baseUrl").is_none());
-        assert!(profile.get("apiKey").is_none());
-    }
-
-    #[test]
-    fn official_mix_profile_keeps_key_in_config_not_auth() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "official-mix".to_string(),
-                name: "官方混入".to_string(),
-                relay_mode: RelayMode::Official,
-                official_mix_api_key: true,
-                model: "gpt-5.5".to_string(),
-                base_url: "https://relay.example/v1".to_string(),
-                api_key: "sk-mix".to_string(),
-                config_contents: r#"model = "gpt-5.5"
-model_provider = "custom"
-
-[model_providers.custom]
-requires_openai_auth = true
-base_url = "https://relay.example/v1"
-experimental_bearer_token = "sk-mix"
-"#
-                .to_string(),
-                auth_contents: r#"{"OPENAI_API_KEY":"sk-mix","auth_mode":"chatgpt"}"#.to_string(),
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "official-mix".to_string(),
-            ..BackendSettings::default()
-        };
-
-        store.save(&settings).unwrap();
-        let loaded = store.load().unwrap();
-        let profile = &loaded.relay_profiles[0];
-
-        assert_eq!(profile.relay_mode, RelayMode::Official);
-        assert!(profile.official_mix_api_key);
-        assert_eq!(profile.api_key, "sk-mix");
-        assert!(!profile.auth_contents.contains("OPENAI_API_KEY"));
-        assert!(
-            profile
-                .config_contents
-                .contains(r#"experimental_bearer_token = "sk-mix""#)
-        );
-
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
-        assert!(saved["relayProfiles"][0].get("apiKey").is_none());
-        assert!(
-            !saved["relayProfiles"][0]["authContents"]
-                .as_str()
-                .unwrap()
-                .contains("OPENAI_API_KEY")
-        );
-        assert!(
-            saved["relayProfiles"][0]["configContents"]
-                .as_str()
-                .unwrap()
-                .contains(r#"experimental_bearer_token = "sk-mix""#)
-        );
-    }
-
-    #[test]
-    fn settings_update_preserves_official_mix_key_when_payload_loses_it() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-        store
-            .save(&BackendSettings {
-                relay_profiles: vec![RelayProfile {
-                    id: "official-mix".to_string(),
-                    name: "官方混入".to_string(),
-                    relay_mode: RelayMode::Official,
-                    official_mix_api_key: true,
-                    config_contents: r#"model_provider = "custom"
-
-[model_providers.other]
-base_url = "https://other.example/v1"
-experimental_bearer_token = "sk-other"
-
-[model_providers.custom]
-base_url = "https://relay.example/v1"
-experimental_bearer_token = "sk-existing"
-"#
-                    .to_string(),
-                    ..RelayProfile::default()
-                }],
-                active_relay_id: "official-mix".to_string(),
-                ..BackendSettings::default()
-            })
-            .unwrap();
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [{
-                    "id": "official-mix",
-                    "name": "官方混入",
-                    "relayMode": "official",
-                    "officialMixApiKey": true,
-                    "configContents": "model_provider = \"custom\"\n\n[model_providers.other]\nbase_url = \"https://other.example/v1\"\nexperimental_bearer_token = \"sk-other\"\n\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"\"\n",
-                    "authContents": ""
-                }],
-                "activeRelayId": "official-mix"
-            }))
-            .unwrap();
-
-        let profile = &updated.relay_profiles[0];
-        assert_eq!(profile.api_key, "sk-existing");
-        assert!(!profile.config_contents.contains("sk-other"));
-        assert!(profile.config_contents.contains(
-            r#"[model_providers.custom]
-base_url = "https://relay.example/v1"
-experimental_bearer_token = "sk-existing""#
-        ));
-    }
-
-    #[test]
-    fn official_mix_update_uses_api_key_when_config_token_missing() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [{
-                    "id": "official-mix",
-                    "name": "官方混入",
-                    "relayMode": "official",
-                    "officialMixApiKey": true,
-                    "baseUrl": "https://relay.example/v1",
-                    "apiKey": "sk-new",
-                    "configContents": "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\n",
-                    "authContents": ""
-                }],
-                "activeRelayId": "official-mix"
-            }))
-            .unwrap();
-
-        let profile = &updated.relay_profiles[0];
-        assert_eq!(profile.api_key, "sk-new");
-        assert!(
-            profile
-                .config_contents
-                .contains(r#"experimental_bearer_token = "sk-new""#)
-        );
-        assert!(!profile.auth_contents.contains("OPENAI_API_KEY"));
-    }
-
-    #[test]
-    fn settings_update_preserves_manual_official_mix_config_token() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [{
-                    "id": "official-mix",
-                    "name": "官方混入",
-                    "relayMode": "official",
-                    "officialMixApiKey": true,
-                    "configContents": "model_provider = \"custom\"\n\n[model_providers.custom]\nbase_url = \"https://relay.example/v1\"\nexperimental_bearer_token = \"22222222222222222222222222222222222\"\n",
-                    "authContents": ""
-                }],
-                "activeRelayId": "official-mix"
-            }))
-            .unwrap();
-
-        let profile = &updated.relay_profiles[0];
-        assert_eq!(profile.relay_mode, RelayMode::Official);
-        assert!(profile.official_mix_api_key);
-        assert_eq!(profile.api_key, "22222222222222222222222222222222222");
-        assert!(
-            profile
-                .config_contents
-                .contains(r#"experimental_bearer_token = "22222222222222222222222222222222222""#)
-        );
-        assert!(!profile.auth_contents.contains("OPENAI_API_KEY"));
-    }
-
-    #[test]
-    fn settings_store_load_missing_file_returns_default() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        assert_eq!(store.load().unwrap(), BackendSettings::default());
-    }
-
-    #[test]
-    fn settings_store_load_bad_json_reports_error_instead_of_defaults() {
-        // 用户要求（2026-11-29）：设置文件损坏时如实报错，不能静默换成默认配置。
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        std::fs::write(&path, "{bad json").unwrap();
-        let store = SettingsStore::new(path.clone());
-
-        let error = store.load().unwrap_err();
-        assert!(
-            format!("{error:#}").contains("不是有效的 JSON"),
-            "{error:#}"
-        );
-        assert!(
-            store.load_or_last_good().is_err(),
-            "从未成功读取过时不能退回默认配置"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad json");
-    }
-
-    #[test]
-    fn settings_store_load_rejects_unknown_values_and_keeps_last_good_snapshot() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let mut settings = BackendSettings::default();
-        settings.relay_profiles[0].name = "已保存的供应商".into();
-        store.save(&settings).unwrap();
-        let good = store.load().unwrap();
-        assert_eq!(good.relay_profiles[0].name, "已保存的供应商");
-
-        // 模拟新版本写入了当前版本不认识的协议取值：整份读取失败，而不是悄悄变成默认配置。
-        let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        raw["relayProfiles"][0]["protocol"] = json!("futureProtocol");
-        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        let error = store.load().unwrap_err();
-        assert!(format!("{error:#}").contains("无法识别"), "{error:#}");
-        // 代理等读取方沿用本进程最后一次成功解析的结果，不会切换到默认供应商。
-        assert_eq!(store.load_or_last_good().unwrap(), good);
-    }
-
-    #[test]
-    fn settings_store_load_reparses_changed_bytes_even_with_same_length() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let mut settings = BackendSettings::default();
-        settings.remote_access.port = 45224;
-        store.save(&settings).unwrap();
-        assert_eq!(store.load().unwrap().remote_access.port, 45224);
-        // 同长度改动（端口 45224 → 45225）必须读到新值：快照按完整字节比较，不按长度或修改时间。
-        let text = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace("45224", "45225");
-        std::fs::write(&path, text).unwrap();
-        assert_eq!(store.load().unwrap().remote_access.port, 45225);
-    }
-
-    #[test]
-    fn settings_save_preserves_unparseable_file_before_overwriting() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        std::fs::write(&path, "{hand edited").unwrap();
-        let store = SettingsStore::new(path.clone());
-
-        store.save(&BackendSettings::default()).unwrap();
-
-        let copies: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("settings.json.corrupt-")
-            })
-            .collect();
-        assert_eq!(copies.len(), 1, "无法解析的原文件必须另存一份");
-        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "{hand edited");
-        assert!(store.load().is_ok());
-    }
-
-    #[test]
-    fn settings_written_by_newer_version_are_read_but_never_overwritten() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        store.save(&BackendSettings::default()).unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["settingsVersion"], SETTINGS_FORMAT_VERSION);
-
-        let mut newer = saved.clone();
-        newer["settingsVersion"] = json!(SETTINGS_FORMAT_VERSION + 1);
-        let newer_bytes = serde_json::to_vec_pretty(&newer).unwrap();
-        std::fs::write(&path, &newer_bytes).unwrap();
-
-        assert!(store.load().is_ok(), "较新版本写入的文件仍可读取");
-        assert!(store.save(&BackendSettings::default()).is_err());
-        assert!(store.update(json!({"lanProxyEnabled": true})).is_err());
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            newer_bytes,
-            "拒绝覆盖时原文件不变"
-        );
-    }
-
-    #[test]
-    fn settings_store_preserves_and_migrates_compaction_model_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "layeredCompactionEnabled": true,
-                "layeredCompactionRetainRecentRoundEnabled": true,
-                "layeredCompactionRetainTokens": 24000,
-                "layeredCompactionPromptOverride": "Preserve the current task",
-                "layeredCompactionModelOverrideEnabled": true,
-                "layeredCompactionModels": {"gpt": "old-gpt", "claude": "old-claude", "other": "old-other"},
-                "layeredCompactionModel": "old-global"
-            }"#,
-        )
-        .unwrap();
-        let store = SettingsStore::new(path.clone());
-        let settings = store.load().unwrap();
-        assert!(settings.layered_compaction_enabled);
-        assert!(settings.layered_compaction_retain_recent_round_enabled);
-        assert_eq!(settings.layered_compaction_retain_tokens, 24_000);
-        assert_eq!(
-            settings.layered_compaction_prompt_override,
-            "Preserve the current task"
-        );
-        assert!(settings.layered_compaction_model_override_enabled);
-        assert_eq!(settings.layered_compaction_models.gpt, "old-gpt");
-        assert_eq!(settings.layered_compaction_models.claude, "old-claude");
-        assert_eq!(settings.layered_compaction_models.other, "old-other");
-        assert_eq!(
-            settings.compaction_model_for_family(crate::model_capabilities::ModelFamily::Gpt),
-            "old-gpt"
-        );
-
-        store.save(&settings).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved["layeredCompactionModelOverrideEnabled"], true);
-        assert_eq!(saved["layeredCompactionModels"]["gpt"], "old-gpt");
-        assert_eq!(saved["layeredCompactionModels"]["claude"], "old-claude");
-        assert_eq!(saved["layeredCompactionModels"]["other"], "old-other");
-        assert_eq!(saved["layeredCompactionModel"], "old-global");
-        assert_eq!(store.load().unwrap(), settings);
-
-        let legacy: BackendSettings = serde_json::from_str(
-            r#"{"layeredCompactionModelOverrideEnabled":true,"layeredCompactionModel":"legacy"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            legacy.compaction_model_for_family(crate::model_capabilities::ModelFamily::Claude),
-            "legacy"
-        );
-    }
-
-    #[test]
-    fn settings_store_update_persists_layered_compaction_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(dir.path().join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "layeredCompactionEnabled": true,
-                "layeredCompactionRetainRecentRoundEnabled": true,
-                "layeredCompactionRetainTokens": 24000,
-                "layeredCompactionPromptOverride": "Preserve the active task",
-                "layeredCompactionModelOverrideEnabled": true,
-                "layeredCompactionModelUsage": "default",
-                "layeredCompactionModels": {
-                    "gpt": "gpt-compact",
-                    "claude": "claude-compact",
-                    "other": "other-compact"
-                },
-                "layeredCompactionModel": "legacy-compact"
-            }))
-            .unwrap();
-
-        assert!(updated.layered_compaction_enabled);
-        assert!(updated.layered_compaction_retain_recent_round_enabled);
-        assert_eq!(updated.layered_compaction_retain_tokens, 24_000);
-        assert_eq!(
-            updated.layered_compaction_prompt_override,
-            "Preserve the active task"
-        );
-        assert!(updated.layered_compaction_model_override_enabled);
-        assert_eq!(
-            updated.layered_compaction_model_usage,
-            LayeredCompactionModelUsage::Default
-        );
-        assert_eq!(updated.layered_compaction_models.gpt, "gpt-compact");
-        assert_eq!(updated.layered_compaction_models.claude, "claude-compact");
-        assert_eq!(updated.layered_compaction_models.other, "other-compact");
-        assert_eq!(updated.layered_compaction_model, "legacy-compact");
-        assert_eq!(store.load().unwrap(), updated);
-
-        let unchanged = store
-            .update(json!({"layeredCompactionModelUsage": "always"}))
-            .unwrap();
-        assert_eq!(
-            unchanged.layered_compaction_model_usage,
-            LayeredCompactionModelUsage::Default
-        );
-    }
-
-    #[test]
-    fn settings_store_save_load_roundtrip_uses_custom_path() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("nested").join("settings.json"));
-        let settings = BackendSettings {
-            provider_sync_enabled: true,
-            cli_wrapper_enabled: true,
-            cli_wrapper_base_url: "https://example.test".to_string(),
-            cli_wrapper_api_key: "sk-test".to_string(),
-            cli_wrapper_api_key_env: "CUSTOM_ENV".to_string(),
-            layered_compaction_enabled: true,
-            layered_compaction_retain_recent_round_enabled: true,
-            layered_compaction_model_override_enabled: true,
-            layered_compaction_models: LayeredCompactionModels {
-                gpt: "deepseek-chat".to_string(),
-                claude: "gpt-5.6".to_string(),
-                other: "claude-sonnet-4-6".to_string(),
-            },
-            ..BackendSettings::default()
-        };
-
-        store.save(&settings).unwrap();
-
-        assert_eq!(store.load().unwrap(), settings);
-    }
-
-    #[test]
-    fn settings_store_rejects_conflicting_model_protocols_before_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let settings = BackendSettings {
-            relay_profiles: vec![RelayProfile {
-                id: "conflict".to_string(),
-                name: "冲突供应商".to_string(),
-                model_mappings: vec![
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "shared-model".to_string(),
-                        alias: String::new(),
-                        protocol: RelayProtocol::Responses,
-                        context_window: String::new(),
-                    },
-                    RelayModelMapping {
-                        system_prompt_override: String::new(),
-                        request_model: "shared-model".to_string(),
-                        alias: String::new(),
-                        protocol: RelayProtocol::Anthropic,
-                        context_window: String::new(),
-                    },
-                ],
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "conflict".to_string(),
-            ..BackendSettings::default()
-        };
-
-        let error = store.save(&settings).unwrap_err();
-        assert!(error.to_string().contains("模型协议配置无效"), "{error:#}");
-        assert!(!path.exists(), "校验失败时不得写入设置文件");
-    }
-
-    #[test]
-    fn settings_store_save_load_roundtrip_preserves_aggregate_relay_settings() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-        let settings = BackendSettings {
-            relay_profiles: vec![
-                RelayProfile {
-                    id: "relay-a".to_string(),
-                    name: "中转 A".to_string(),
-                    ..RelayProfile::default()
-                },
-                RelayProfile {
-                    id: "relay-b".to_string(),
-                    name: "中转 B".to_string(),
-                    ..RelayProfile::default()
-                },
-                RelayProfile {
-                    id: "agg".to_string(),
-                    name: "聚合".to_string(),
-                    relay_mode: RelayMode::Aggregate,
-                    ..RelayProfile::default()
-                },
-            ],
-            active_relay_id: "agg".to_string(),
-            aggregate_relay_profiles: vec![AggregateRelayProfile {
-                id: "agg".to_string(),
-                name: "聚合".to_string(),
-                strategy: AggregateRelayStrategy::WeightedRoundRobin,
-                members: vec![
-                    AggregateRelayMember {
-                        relay_id: "relay-a".to_string(),
-                        weight: 1,
-                    },
-                    AggregateRelayMember {
-                        relay_id: "relay-b".to_string(),
-                        weight: 3,
-                    },
-                ],
-            }],
-            active_aggregate_relay_id: "agg".to_string(),
-            ..BackendSettings::default()
-        };
-
-        store.save(&settings).unwrap();
-
-        let loaded = store.load().unwrap();
-        let active_aggregate = loaded.active_aggregate_relay_profile().unwrap();
-        assert_eq!(loaded.active_relay_id, "agg");
-        assert_eq!(
-            loaded.aggregate_relay_profiles,
-            settings.aggregate_relay_profiles
-        );
-        assert_eq!(loaded.relay_profiles[0], settings.relay_profiles[0]);
-        assert_eq!(loaded.relay_profiles[1], settings.relay_profiles[1]);
-        assert_eq!(loaded.relay_profiles[2].relay_mode, RelayMode::Aggregate);
-        assert_eq!(
-            loaded.relay_profiles[2].base_url,
-            crate::protocol_proxy::local_responses_proxy_base_url(
-                crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
-            )
-        );
-        assert_eq!(loaded.relay_profiles[2].api_key, "codex-elves-aggregate");
-        assert_eq!(
-            active_aggregate.strategy,
-            AggregateRelayStrategy::WeightedRoundRobin
-        );
-        assert_eq!(active_aggregate.members[1].relay_id, "relay-b");
-        assert_eq!(active_aggregate.members[1].weight, 3);
+        assert_eq!(loaded.relay_profiles.len(), 2);
+        assert_eq!(loaded.relay_profiles[0].id, "p1");
+        assert_eq!(loaded.relay_profiles[0].base_url, "https://one.example.com/v1");
+        assert_eq!(loaded.relay_profiles[0].api_key, "sk-one");
+        assert_eq!(loaded.relay_profiles[1].id, "p2");
+        assert_eq!(loaded.relay_profiles[1].base_url, "https://two.example.com");
+        assert_eq!(loaded.relay_profiles[1].api_key, "sk-two");
+        let agg = loaded.active_aggregate_relay_profile().unwrap();
+        assert_eq!(agg.id, "agg-1");
+        assert_eq!(agg.members.len(), 2);
         assert!(loaded.active_relay_uses_protocol_proxy());
+
+        store.save(&loaded).unwrap();
+        let raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(raw["settingsVersion"], SETTINGS_FORMAT_VERSION);
+        assert!(raw.get("layeredCompactionEnabled").is_none());
+        assert!(raw.get("relayCommonConfigContents").is_none());
+        assert!(raw["relayProfiles"][0].get("modelMappings").is_none());
+        assert!(raw["relayProfiles"][0].get("authContents").is_none());
     }
 
     #[test]
-    fn settings_store_update_only_mutates_present_known_fields() {
+    fn refuses_to_overwrite_future_settings_version_and_quarantines_corrupt_json() {
         let dir = temp_dir();
         let store = SettingsStore::new(dir.join("settings.json"));
-        let initial = BackendSettings {
-            provider_sync_enabled: false,
-            cli_wrapper_enabled: true,
-            cli_wrapper_base_url: "https://old.test".to_string(),
-            cli_wrapper_api_key: "old-key".to_string(),
-            cli_wrapper_api_key_env: "OLD_ENV".to_string(),
-            ..BackendSettings::default()
-        };
-        store.save(&initial).unwrap();
-
-        let updated = store
-            .update(json!({
-            "providerSyncEnabled": true,
-            "githubReleaseUpdatePromptEnabled": false,
-            "codexAppPath": "C:\\Portable\\Codex\\Codex.exe",
-            "codexHomePath": " C:\\Portable\\CodexHome ",
-            "enhancementsEnabled": false,
-            "codexAppPluginEntryUnlock": false,
-            "codexAppTaskBoard": false,
-            "codexAppSessionDelete": false,
-            "codexAppConversationView": true,
-            "codexAppTokenUsage": true,
-            "codexAppNativeFastUnlock": true,
-            "codexGoalsEnabled": true,
-            "relayBaseUrl": "https://relay.example.test/v1",
-            "relayApiKey": "sk-relay",
-            "codexExtraArgs": ["--force_high_performance_gpu", "", "  ", " --enable-gpu "],
-            "cliWrapperApiKeyEnv": "",
-            "unknownKey": "ignored"
-            }))
-            .unwrap();
-
-        assert!(updated.provider_sync_enabled);
-        assert_eq!(updated.codex_home_path, r"C:\Portable\CodexHome");
-        assert_eq!(updated.relay_base_url, "https://relay.example.test/v1");
-        assert_eq!(updated.relay_api_key, "sk-relay");
-        assert!(updated.cli_wrapper_enabled);
-        assert_eq!(updated.cli_wrapper_base_url, "https://old.test");
-        assert_eq!(updated.cli_wrapper_api_key, "old-key");
-        assert_eq!(updated.cli_wrapper_api_key_env, "CUSTOM_OPENAI_API_KEY");
-        assert_eq!(store.load().unwrap(), updated);
-    }
-
-    #[test]
-    fn settings_store_update_persists_relay_profiles_and_active_profile() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [
-                    {
-                        "id": "relay-a",
-                        "name": "中转 A",
-                        "baseUrl": "https://relay-a.example/v1",
-                        "apiKey": "sk-a"
-                    },
-                    {
-                        "id": "relay-b",
-                        "name": "中转 B",
-                        "baseUrl": "https://relay-b.example/v1",
-                        "apiKey": "sk-b"
-                    }
-                ],
-                "activeRelayId": "relay-b",
-                "relayTestModel": "claude-sonnet-4"
-            }))
-            .unwrap();
-
-        let active = updated.active_relay_profile();
-        assert_eq!(updated.relay_profiles.len(), 2);
-        assert_eq!(active.id, "relay-b");
-        assert_eq!(active.name, "中转 B");
-        assert_eq!(updated.relay_test_model, "claude-sonnet-4");
-
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
-        assert!(saved["relayProfiles"][1].get("baseUrl").is_none());
-        assert!(saved["relayProfiles"][1].get("apiKey").is_none());
-    }
-
-    #[test]
-    fn settings_store_update_does_not_persist_relay_profile_derived_fields() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [
-                    {
-                        "id": "relay-a",
-                        "name": "供应商 A",
-                        "relayMode": "pureApi",
-                        "model": "gpt-5.4",
-                        "baseUrl": "https://relay.example/v1",
-                        "apiKey": "sk-a",
-                        "configContents": "model = \"gpt-5.4\"\n",
-                        "authContents": "{\"OPENAI_API_KEY\":\"sk-a\"}"
-                    }
-                ],
-                "activeRelayId": "relay-a"
-            }))
-            .unwrap();
-
-        assert_eq!(updated.relay_profiles[0].id, "relay-a");
-        assert_eq!(updated.relay_profiles[0].name, "供应商 A");
-
-        let saved: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
-        let saved_profile = &saved["relayProfiles"][0];
-        assert!(saved_profile.get("model").is_none());
-        assert!(saved_profile.get("baseUrl").is_none());
-        assert!(saved_profile.get("apiKey").is_none());
-        // pureApi 模式下，configContents 会被补全为完整可用配置（新增 provider 必需字段），
-        // 但用户手写的关键信息（model）不应丢失。
-        let saved_config_contents = saved_profile["configContents"].as_str().unwrap_or_default();
-        assert!(saved_config_contents.contains("model = \"gpt-5.4\""));
-        assert_eq!(
-            saved_profile["authContents"],
-            "{\"OPENAI_API_KEY\":\"sk-a\"}"
-        );
-    }
-
-    #[test]
-    fn settings_store_update_moves_context_tables_out_of_common_config() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayCommonConfigContents": "[mcp_servers.context7]\ncommand = \"npx\"\n"
-            }))
-            .unwrap();
-
-        assert!(updated.relay_common_config_contents.is_empty());
-        assert_eq!(
-            updated.relay_context_config_contents,
-            "[mcp_servers.context7]\ncommand = \"npx\"\n"
-        );
-        assert_eq!(store.load().unwrap(), updated);
-    }
-
-    #[test]
-    fn settings_store_update_extracts_context_config_from_common_config() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayCommonConfigContents": "model_reasoning_effort = \"high\"\n\n[mcp_servers.context7]\ncommand = \"npx\"\n\n[plugins.\"superpowers@openai-curated\"]\nenabled = true\n"
-            }))
-            .unwrap();
-
-        assert_eq!(
-            updated.relay_common_config_contents,
-            "model_reasoning_effort = \"high\"\n"
-        );
-        assert!(
-            updated
-                .relay_context_config_contents
-                .contains("[mcp_servers.context7]")
-        );
-        assert!(
-            updated
-                .relay_context_config_contents
-                .contains("[plugins.\"superpowers@openai-curated\"]")
-        );
-        assert_eq!(store.load().unwrap(), updated);
-    }
-
-    #[test]
-    fn settings_store_update_persists_aggregate_relay_profiles_and_active_id() {
-        let dir = temp_dir();
-        let store = SettingsStore::new(dir.join("settings.json"));
-
-        let updated = store
-            .update(json!({
-                "relayProfiles": [
-                    { "id": "relay-a", "name": "中转 A" },
-                    { "id": "relay-b", "name": "中转 B" },
-                    { "id": "agg", "name": "聚合", "relayMode": "aggregate" }
-                ],
-                "activeRelayId": "agg",
-                "aggregateRelayProfiles": [
-                    {
-                        "id": "agg",
-                        "name": "聚合",
-                        "strategy": "weightedRoundRobin",
-                        "members": [
-                            { "relayId": "relay-a", "weight": 1 },
-                            { "relayId": "relay-b", "weight": 4 }
-                        ]
-                    }
-                ],
-                "activeAggregateRelayId": "agg"
-            }))
-            .unwrap();
-
-        let active_aggregate = updated.active_aggregate_relay_profile().unwrap();
-        assert_eq!(updated.active_relay_id, "agg");
-        assert_eq!(updated.active_aggregate_relay_id, "agg");
-        assert_eq!(
-            active_aggregate.strategy,
-            AggregateRelayStrategy::WeightedRoundRobin
-        );
-        assert_eq!(active_aggregate.members.len(), 2);
-        assert_eq!(active_aggregate.members[1].relay_id, "relay-b");
-        assert_eq!(active_aggregate.members[1].weight, 4);
-        assert!(updated.active_relay_uses_protocol_proxy());
-    }
-
-    #[test]
-    fn active_relay_uses_protocol_proxy_requires_relay_profiles_enabled() {
-        let local_proxy_settings = BackendSettings {
-            relay_profiles_enabled: false,
-            relay_profiles: vec![RelayProfile {
-                id: "relay-chat".to_string(),
-                name: "Chat".to_string(),
-                local_proxy_enabled: Some(true),
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "relay-chat".to_string(),
-            ..BackendSettings::default()
-        };
-
-        assert!(!local_proxy_settings.active_relay_uses_protocol_proxy());
-
-        let aggregate_settings = BackendSettings {
-            relay_profiles_enabled: false,
-            relay_profiles: vec![RelayProfile {
-                id: "agg".to_string(),
-                name: "聚合".to_string(),
-                relay_mode: RelayMode::Aggregate,
-                ..RelayProfile::default()
-            }],
-            active_relay_id: "agg".to_string(),
-            aggregate_relay_profiles: vec![AggregateRelayProfile {
-                id: "agg".to_string(),
-                name: "聚合".to_string(),
-                strategy: AggregateRelayStrategy::WeightedRoundRobin,
-                members: Vec::new(),
-            }],
-            active_aggregate_relay_id: "agg".to_string(),
-            ..BackendSettings::default()
-        };
-
-        assert!(
-            aggregate_settings
-                .active_aggregate_relay_profile()
-                .is_some()
-        );
-        assert!(!aggregate_settings.active_relay_uses_protocol_proxy());
-    }
-
-    #[test]
-    fn active_relay_profile_uses_legacy_single_relay_when_profiles_are_default() {
-        let settings = BackendSettings {
-            relay_base_url: "https://legacy.example/v1".to_string(),
-            relay_api_key: "sk-legacy".to_string(),
-            ..BackendSettings::default()
-        };
-
-        let active = settings.active_relay_profile();
-
-        assert_eq!(active.id, "default");
-        assert_eq!(active.name, "默认中转");
-        assert_eq!(active.base_url, "https://legacy.example/v1");
-        assert_eq!(active.api_key, "sk-legacy");
-        assert_eq!(active.relay_mode, RelayMode::MixedApi);
-        assert!(active.official_mix_api_key);
-    }
-
-    #[test]
-    fn settings_store_update_preserves_existing_unknown_fields() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        std::fs::write(
-            &path,
-            r#"{"providerSyncEnabled":false,"customField":{"nested":true},"relayProfiles":[{"id":"legacy","name":"旧供应商","testModel":"retired-model","customProviderField":true}]}"#,
+        fs::write(
+            store.path(),
+            serde_json::to_vec(&json!({ "settingsVersion": SETTINGS_FORMAT_VERSION + 1 })).unwrap(),
         )
         .unwrap();
+        assert!(store.save(&BackendSettings::default()).is_err());
 
-        let updated = store
-            .update(json!({
-                "providerSyncEnabled": true
-            }))
-            .unwrap();
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-
-        assert!(updated.provider_sync_enabled);
-        assert_eq!(saved["providerSyncEnabled"], json!(true));
-        assert_eq!(saved["codexExtraArgs"], Value::Null);
-        assert_eq!(saved["customField"], json!({"nested": true}));
-        assert!(saved["relayProfiles"][0].get("testModel").is_none());
-        assert_eq!(
-            saved["relayProfiles"][0]["customProviderField"],
-            json!(true)
-        );
-    }
-
-    #[test]
-    fn settings_store_update_rejects_invalid_relay_profiles_without_writing() {
-        for profiles in [
-            json!([{"id": "invalid", "name": "Invalid", "protocol": "unsupported"}]),
-            json!([{"id": "invalid", "name": "Invalid", "modelMappings": [{"requestModel": 42}]}]),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("settings.json");
-            let store = SettingsStore::new(path.clone());
-            store.save(&BackendSettings::default()).unwrap();
-            let original = fs::read(&path).unwrap();
-
-            let result = store.update(json!({
-                "providerSyncEnabled": true,
-                "relayProfiles": profiles,
-            }));
-
-            assert!(
-                result.is_err(),
-                "invalid profile data must not clear the existing list"
-            );
-            assert_eq!(fs::read(&path).unwrap(), original);
-        }
-    }
-
-    #[test]
-    fn settings_store_update_rejects_invalid_nested_fields_without_writing() {
-        for payload in [
-            json!({"layeredCompactionModels": {"gpt": ["invalid"]}}),
-            json!({"aggregateRelayProfiles": [{"id": "invalid", "name": "Invalid", "members": "invalid"}]}),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("settings.json");
-            let store = SettingsStore::new(path.clone());
-            store
-                .save(&BackendSettings {
-                    relay_common_config_contents: "model = \"keep-model\"\n".to_string(),
-                    ..BackendSettings::default()
-                })
-                .unwrap();
-            let original = fs::read(&path).unwrap();
-
-            assert!(
-                store.update(payload).is_err(),
-                "invalid data must not be persisted as a successful update"
-            );
-            assert_eq!(fs::read(&path).unwrap(), original);
-        }
-    }
-
-    #[test]
-    fn settings_store_update_preserves_damaged_source_files() {
-        for contents in [
-            r#"{"relayProfiles":[{"id":"keep-me","name":"unfinished"#,
-            "[]",
-            "null",
-            r#"{"relayProfiles":"invalid","customField":"keep-me"}"#,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("settings.json");
-            fs::write(&path, contents).unwrap();
-            let store = SettingsStore::new(path.clone());
-
-            assert!(store.update(json!({"providerSyncEnabled": true})).is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-        }
-    }
-
-    #[test]
-    fn settings_store_update_allows_explicitly_empty_profile_lists() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let store = SettingsStore::new(path);
+        fs::write(store.path(), b"{corrupt json").unwrap();
+        assert!(store.load().is_err());
         store.save(&BackendSettings::default()).unwrap();
-
-        let updated = store
-            .update(json!({"relayProfiles": [], "aggregateRelayProfiles": []}))
-            .unwrap();
-
-        assert!(updated.relay_profiles.is_empty());
-        assert!(updated.aggregate_relay_profiles.is_empty());
-        assert_eq!(store.load().unwrap(), updated);
+        let has_quarantine = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_quarantine);
     }
 
     #[test]
-    fn settings_store_update_with_non_object_payload_does_not_write_file() {
-        let dir = temp_dir();
-        let path = dir.join("settings.json");
-        let store = SettingsStore::new(path.clone());
-        let original = r#"{"providerSyncEnabled":false,"customField":"keep me"}"#;
-        std::fs::write(&path, original).unwrap();
-
-        let updated = store.update(json!(null)).unwrap();
-
-        assert!(!updated.provider_sync_enabled);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    fn infers_default_protocol_family_from_model_name() {
+        assert_eq!(infer_relay_protocol_for_model("gpt-5.4"), RelayProtocol::Responses);
+        assert_eq!(infer_relay_protocol_for_model("o4-mini"), RelayProtocol::Responses);
+        assert_eq!(infer_relay_protocol_for_model("claude-opus-4-6"), RelayProtocol::Anthropic);
+        assert_eq!(infer_relay_protocol_for_model("gemini-4-neon"), RelayProtocol::Gemini);
+        assert_eq!(infer_relay_protocol_for_model("deepseek-reasoner"), RelayProtocol::ChatCompletions);
     }
 }

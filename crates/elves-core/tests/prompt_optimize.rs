@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use elves_core::prompt_optimize::PromptOptimizeService;
 use elves_core::settings::{
-    BackendSettings, RelayMode, RelayModelMapping, RelayProfile, RelayProtocol,
+    BackendSettings, DetectedProtocolEndpoint, RelayProfile, RelayProtocol,
 };
 use serde_json::{Value, json};
 
@@ -128,27 +128,27 @@ fn spawn_server(response_body: impl Into<String>, response_delay: Duration) -> T
 
 fn settings_for(
     server: &TestServer,
-    model: &str,
+    _model: &str,
     protocol: RelayProtocol,
-    system_prompt_override: &str,
+    _system_prompt_override: &str,
 ) -> BackendSettings {
+    let base_for_protocol = elves_core::gateway::detect::detect_base(&server.base_url, protocol);
     BackendSettings {
         relay_profiles: vec![RelayProfile {
             id: "active".to_string(),
             name: "Active supplier".to_string(),
             base_url: server.base_url.clone(),
-            upstream_base_url: server.base_url.clone(),
             api_key: "sk-test".to_string(),
-            local_proxy_enabled: Some(true),
-            relay_mode: RelayMode::MixedApi,
-            model_mappings: vec![RelayModelMapping {
-                system_prompt_override: "MODEL OVERRIDE MUST NOT WIN".to_string(),
-                request_model: model.to_string(),
-                alias: String::new(),
+            enabled: true,
+            weight: 1,
+            detected_protocols: vec![DetectedProtocolEndpoint {
                 protocol,
-                context_window: "200000".to_string(),
+                base_url: base_for_protocol,
+                supported: true,
+                status_code: Some(200),
+                latency_ms: Some(10),
+                message: String::new(),
             }],
-            system_prompt_override: system_prompt_override.to_string(),
             ..RelayProfile::default()
         }],
         active_relay_id: "active".to_string(),
@@ -342,7 +342,7 @@ async fn anthropic_optimization_is_converted_back_to_responses_text() {
     assert_eq!(request.path, "/v1/messages");
     assert_eq!(
         request.body["system"],
-        "Improve the draft and output only the result."
+        json!([{"type": "text", "text": "Improve the draft and output only the result."}])
     );
 }
 
@@ -368,10 +368,9 @@ async fn optimization_infers_responses_for_unassigned_gpt_model() {
             id: "active".to_string(),
             name: "Active supplier".to_string(),
             base_url: server.base_url.clone(),
-            upstream_base_url: server.base_url.clone(),
             api_key: "sk-test".to_string(),
-            local_proxy_enabled: Some(true),
-            relay_mode: RelayMode::MixedApi,
+            enabled: true,
+            weight: 1,
             ..RelayProfile::default()
         }],
         active_relay_id: "active".to_string(),

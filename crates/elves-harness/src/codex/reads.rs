@@ -744,10 +744,8 @@ impl CodexHarness {
             self.runtime
                 .read("config/read", json!({"cwd":null,"includeLayers":true}))
         )?;
-        let settings = crate::settings::SettingsStore::default().load()?;
-        let aliases =
-            crate::relay_config::native_fast_model_aliases(&settings.active_relay_profile())
-                .unwrap_or_default();
+        // 本地代理已解耦为纯协议网关，不再向 Codex 目录注入快速别名；直接保留空映射。
+        let aliases = serde_json::Map::new();
         let models: Vec<_> = model_rows
             .iter()
             .filter_map(|row| super::fast::service_model(row, &aliases))

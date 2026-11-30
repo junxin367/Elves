@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::settings::LayeredCompactionModelUsage;
+const COMPACTION_PROMPT_PREFIX: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -111,12 +111,27 @@ impl ProxyRequestAudit {
         status_code: Option<u16>,
         error: Option<String>,
     ) {
+        self.record_attempt_with_transport(
+            model,
+            ProxyRequestTransport::Http,
+            status_code,
+            error,
+        );
+    }
+
+    pub(crate) fn record_attempt_with_transport(
+        &mut self,
+        model: &str,
+        transport: ProxyRequestTransport,
+        status_code: Option<u16>,
+        error: Option<String>,
+    ) {
         self.upstream_status_code = status_code;
         self.confirmed_response_model = None;
         self.upstream_attempts.push(ProxyRequestAttempt {
             attempt: self.upstream_attempts.len() as u32 + 1,
             model: model.to_string(),
-            transport: Some(ProxyRequestTransport::Http),
+            transport: Some(transport),
             upstream_response_model: None,
             status_code,
             outcome: (error.is_some()
@@ -172,32 +187,26 @@ pub struct ProxyRequestRecord {
     pub upstream_request_model: Option<String>,
     #[serde(default)]
     pub upstream_response_model: Option<String>,
-    #[serde(default, alias = "cacheMissCompactionModel")]
-    pub independent_compaction_model: Option<String>,
-    #[serde(default)]
-    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
     pub reasoning_source: Option<String>,
     #[serde(default)]
-    pub remote_compaction_triggered: bool,
-    #[serde(default)]
     pub compaction_requested: bool,
-    #[serde(default)]
-    pub layered_compaction_triggered: bool,
-    #[serde(default)]
-    pub layered_compaction_retain_tokens: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_items: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_chars: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_before_response_body: Option<String>,
     pub service_tier: Option<String>,
     pub relay_id: Option<String>,
     pub relay_name: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub inbound_protocol: Option<String>,
+    #[serde(default)]
+    pub outbound_protocol: Option<String>,
+    #[serde(default)]
+    pub passthrough: Option<bool>,
+    #[serde(default)]
+    pub upstream_transport: Option<String>,
+    #[serde(default)]
+    pub fallback_count: Option<u32>,
     pub response_protocol: Option<String>,
     #[serde(default)]
     pub status_code: Option<u16>,
@@ -237,33 +246,29 @@ pub struct ProxyRequestSummary {
     pub upstream_request_model: Option<String>,
     #[serde(default)]
     pub upstream_response_model: Option<String>,
-    #[serde(default, alias = "cacheMissCompactionModel")]
-    pub independent_compaction_model: Option<String>,
-    #[serde(default)]
-    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
     #[serde(default)]
     pub output_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
     pub reasoning_source: Option<String>,
-    #[serde(default)]
-    pub remote_compaction_triggered: bool,
     // None identifies indexes written before request-level compaction tracking.
     #[serde(default)]
     pub compaction_requested: Option<bool>,
-    #[serde(default)]
-    pub layered_compaction_triggered: bool,
-    #[serde(default)]
-    pub layered_compaction_retain_tokens: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_items: Option<u32>,
-    #[serde(default)]
-    pub layered_compaction_retained_chars: Option<u32>,
     pub service_tier: Option<String>,
     pub relay_id: Option<String>,
     pub relay_name: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub inbound_protocol: Option<String>,
+    #[serde(default)]
+    pub outbound_protocol: Option<String>,
+    #[serde(default)]
+    pub passthrough: Option<bool>,
+    #[serde(default)]
+    pub upstream_transport: Option<String>,
+    #[serde(default)]
+    pub fallback_count: Option<u32>,
     pub response_protocol: Option<String>,
     #[serde(default)]
     pub status_code: Option<u16>,
@@ -311,8 +316,6 @@ pub struct RequestMetadata {
     pub model: Option<String>,
     pub upstream_request_model: Option<String>,
     pub upstream_response_model: Option<String>,
-    pub independent_compaction_model: Option<String>,
-    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
     pub reasoning_effort: Option<String>,
     pub reasoning_source: Option<String>,
     pub service_tier: Option<String>,
@@ -333,8 +336,6 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
             model: record.model.clone(),
             upstream_request_model: record.upstream_request_model.clone(),
             upstream_response_model: record.upstream_response_model.clone(),
-            independent_compaction_model: record.independent_compaction_model.clone(),
-            independent_compaction_usage: record.independent_compaction_usage,
             reasoning_tokens: record
                 .reasoning_tokens
                 .or_else(|| infer_reasoning_tokens_for_summary(record)),
@@ -343,21 +344,21 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
                 .flatten(),
             reasoning_effort: record.reasoning_effort.clone(),
             reasoning_source: record.reasoning_source.clone(),
-            remote_compaction_triggered: record.remote_compaction_triggered,
             compaction_requested: Some(
-                record.compaction_requested
-                    || record.remote_compaction_triggered
-                    || record.layered_compaction_triggered
-                    || request_body_uses_compaction(&record.request_body),
+                record.compaction_requested || request_body_uses_compaction(&record.request_body),
             ),
-            layered_compaction_triggered: record.layered_compaction_triggered,
-            layered_compaction_retain_tokens: record.layered_compaction_retain_tokens,
-            layered_compaction_retained_items: record.layered_compaction_retained_items,
-            layered_compaction_retained_chars: record.layered_compaction_retained_chars,
             service_tier: record.service_tier.clone(),
             relay_id: record.relay_id.clone(),
             relay_name: record.relay_name.clone(),
             endpoint: record.endpoint.clone(),
+            inbound_protocol: record.inbound_protocol.clone(),
+            outbound_protocol: record
+                .outbound_protocol
+                .clone()
+                .or_else(|| record.response_protocol.clone()),
+            passthrough: record.passthrough,
+            upstream_transport: record.upstream_transport.clone(),
+            fallback_count: record.fallback_count,
             response_protocol: record.response_protocol.clone(),
             status_code: record.status_code,
             first_token_ms: record.first_token_ms,
@@ -374,22 +375,18 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
     }
 }
 
-pub fn request_uses_remote_compaction_v2(request_json: Option<&Value>) -> bool {
-    crate::layered_compaction::is_remote_compaction_v2_request(request_json)
-}
-
-pub fn request_body_uses_remote_compaction_v2(request_body: &str) -> bool {
-    serde_json::from_str::<Value>(request_body)
-        .ok()
-        .as_ref()
-        .is_some_and(|request| request_uses_remote_compaction_v2(Some(request)))
-}
-
 fn request_uses_compaction(request: &Value) -> bool {
-    if crate::layered_compaction::is_any_compaction_request(request) {
+    if request
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
+        })
+    {
         return true;
     }
-    // Logs can contain the upstream Anthropic/Chat request, after prompt replacement.
     let Some(last) = request
         .get("input")
         .or_else(|| request.get("messages"))
@@ -411,17 +408,11 @@ fn request_uses_compaction(request: &Value) -> bool {
             .collect::<Vec<_>>()
             .join("\n")
     });
-    let text = text.trim_start();
-    text.starts_with(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
-        || (text.starts_with(crate::layered_compaction::COMPACTION_INSTRUCTION_PREFIX)
-            && text.contains(crate::layered_compaction::COMPACTION_INSTRUCTION_SUFFIX))
+    text.trim_start().starts_with(COMPACTION_PROMPT_PREFIX)
 }
 
 fn request_body_uses_compaction(body: &str) -> bool {
-    if !body.contains("compaction_trigger")
-        && !body.contains(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
-        && !body.contains("[Handoff checkpoint]")
-    {
+    if !body.contains("compaction_trigger") && !body.contains(COMPACTION_PROMPT_PREFIX) {
         return false;
     }
     serde_json::from_str::<Value>(body)
@@ -527,8 +518,6 @@ pub fn extract_request_metadata(request_json: Option<&Value>) -> RequestMetadata
         model,
         upstream_request_model: None,
         upstream_response_model: None,
-        independent_compaction_model: None,
-        independent_compaction_usage: None,
         reasoning_effort,
         reasoning_source,
         service_tier,
@@ -1467,9 +1456,7 @@ fn find_record_at_path(path: &Path, id: &str) -> std::io::Result<Option<ProxyReq
     unlock_result?;
 
     if let Some(record) = record.as_mut() {
-        record.compaction_requested |= record.remote_compaction_triggered
-            || record.layered_compaction_triggered
-            || request_body_uses_compaction(&record.request_body);
+        record.compaction_requested |= request_body_uses_compaction(&record.request_body);
         let (audit, error) = request_result(record);
         record.audit = audit;
         record.error = error;
@@ -2650,8 +2637,8 @@ data: [DONE]
     }
 
     #[test]
-    fn compaction_request_marker_is_independent_of_enhancement_and_success() {
-        let prompt = crate::layered_compaction::COMPACTION_PROMPT_PREFIX;
+    fn compaction_request_marker_detects_standard_compaction_requests() {
+        let prompt = super::COMPACTION_PROMPT_PREFIX;
         for state in [ProxyRequestState::Pending, ProxyRequestState::Completed] {
             let mut record = sample_proxy_record("ordinary-compaction");
             record.state = state;
@@ -2662,103 +2649,10 @@ data: [DONE]
             .to_string();
             let summary = super::ProxyRequestSummary::from(&record);
             assert_eq!(summary.compaction_requested, Some(true));
-            assert!(!summary.layered_compaction_triggered);
-            assert!(!summary.remote_compaction_triggered);
         }
-    }
-
-    #[test]
-    fn compaction_marker_detects_converted_requests_without_matching_old_history() {
-        let prompt = crate::layered_compaction::compaction_instruction("custom checkpoint");
-        for field in ["input", "messages"] {
-            for content in [
-                serde_json::json!(prompt),
-                serde_json::json!([{"type":"text","text":prompt}]),
-            ] {
-                let mut request = serde_json::json!({
-                    field: [{"role":"user","content":content}]
-                });
-                assert!(super::request_uses_compaction(&request));
-                request[field]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(serde_json::json!({"role":"user","content":"continue the actual work"}));
-                assert!(!super::request_uses_compaction(&request));
-            }
-        }
-        assert!(!super::request_body_uses_compaction(r#"{"messages":["#));
-        assert!(!super::request_uses_compaction(&serde_json::json!({
-            "messages":[{"role":"assistant","content":prompt}]
-        })));
         assert!(super::request_uses_compaction(&serde_json::json!({
-            "input":[{"type":"compaction_trigger"}]
+            "input": [{"type": "compaction_trigger"}]
         })));
-    }
-
-    #[test]
-    fn compaction_marker_survives_body_truncation_and_backfills_old_indexes() {
-        let path = temp_proxy_log_path("compaction-marker-backfill");
-        let mut record = sample_proxy_record("legacy-compaction");
-        record.request_body = serde_json::json!({
-            "messages":[{"role":"user","content":crate::layered_compaction::compaction_instruction("checkpoint")}]
-        }).to_string();
-        append_record_at_path(&path, &record).unwrap();
-        let mut legacy = serde_json::to_value(super::ProxyRequestSummary::from(&record)).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("compactionRequested");
-        std::fs::write(
-            &path,
-            format!("{}\n{}\n", super::PROXY_INDEX_HEADER, legacy),
-        )
-        .unwrap();
-        let summaries = super::read_summaries_at_path(&path, 10).unwrap();
-        assert_eq!(summaries[0].compaction_requested, Some(true));
-        assert!(
-            find_record_at_path(&path, &record.id)
-                .unwrap()
-                .unwrap()
-                .compaction_requested
-        );
-        // Reading repairs presentation without rewriting the user's historical log.
-        assert!(
-            !std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("compactionRequested")
-        );
-
-        record.compaction_requested = true;
-        record.request_body = r#"{"input":["#.to_string();
-        assert_eq!(
-            super::ProxyRequestSummary::from(&record).compaction_requested,
-            Some(true)
-        );
-        record.compaction_requested = false;
-        assert_eq!(
-            super::ProxyRequestSummary::from(&record).compaction_requested,
-            Some(false)
-        );
-        clear_records_at_path(&path).unwrap();
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn detects_remote_compaction_v2_from_request_body() {
-        let request = serde_json::json!({
-            "model": "gpt-5.4",
-            "input": [
-                { "role": "user", "content": "compact this context" },
-                { "type": "compaction_trigger" }
-            ]
-        });
-
-        assert!(super::request_body_uses_remote_compaction_v2(
-            &request.to_string()
-        ));
-        assert!(!super::request_body_uses_remote_compaction_v2(
-            r#"{"model":"gpt-5.4","input":[]}"#
-        ));
     }
 
     #[test]
@@ -2774,26 +2668,21 @@ data: [DONE]
             path: "/v1/responses".to_string(),
             remote_addr: Some("127.0.0.1:1".to_string()),
             model: Some("gpt-5.4".to_string()),
-            upstream_request_model: Some("deepseek-v4.1-flash".to_string()),
-            upstream_response_model: Some("gpt-5.6-luna".to_string()),
-            independent_compaction_model: Some("deepseek-v4.1-flash".to_string()),
-            independent_compaction_usage: Some(
-                crate::settings::LayeredCompactionModelUsage::Default,
-            ),
+            upstream_request_model: Some("gpt-5.4".to_string()),
+            upstream_response_model: Some("gpt-5.4".to_string()),
             reasoning_tokens: Some(516),
             reasoning_effort: Some("medium".to_string()),
             reasoning_source: Some("reasoning.effort".to_string()),
-            remote_compaction_triggered: false,
-            layered_compaction_triggered: false,
             compaction_requested: false,
-            layered_compaction_retain_tokens: None,
-            layered_compaction_retained_items: None,
-            layered_compaction_retained_chars: None,
-            layered_compaction_before_response_body: None,
             service_tier: Some("auto".to_string()),
             relay_id: Some("relay-test".to_string()),
             relay_name: Some("Test".to_string()),
             endpoint: Some("https://example.test/v1/responses".to_string()),
+            inbound_protocol: Some("responses".to_string()),
+            outbound_protocol: Some("responses".to_string()),
+            passthrough: Some(true),
+            upstream_transport: Some("ws_delta".to_string()),
+            fallback_count: Some(0),
             response_protocol: Some("responses".to_string()),
             status_code: Some(200),
             first_token_ms: Some(4),
@@ -2814,45 +2703,14 @@ data: [DONE]
             .expect("record should exist");
 
         assert_eq!(found.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(
-            found.upstream_request_model.as_deref(),
-            Some("deepseek-v4.1-flash")
-        );
-        assert_eq!(
-            found.upstream_response_model.as_deref(),
-            Some("gpt-5.6-luna")
-        );
-        assert_eq!(
-            found.independent_compaction_model.as_deref(),
-            Some("deepseek-v4.1-flash")
-        );
-        assert_eq!(
-            found.independent_compaction_usage,
-            Some(crate::settings::LayeredCompactionModelUsage::Default)
-        );
+        assert_eq!(found.inbound_protocol.as_deref(), Some("responses"));
+        assert_eq!(found.outbound_protocol.as_deref(), Some("responses"));
+        assert_eq!(found.passthrough, Some(true));
+        assert_eq!(found.upstream_transport.as_deref(), Some("ws_delta"));
         assert_eq!(found.transport, super::ProxyRequestTransport::Http);
         assert_eq!(found.reasoning_tokens, Some(516));
         assert_eq!(found.request_body, "{}");
         assert_eq!(found.response_body, "{}");
-
-        let mut legacy_json = serde_json::to_value(&record).expect("serialize proxy log record");
-        let legacy_object = legacy_json
-            .as_object_mut()
-            .expect("proxy log record should serialize as an object");
-        let legacy_model = legacy_object
-            .remove("independentCompactionModel")
-            .expect("new independent model field");
-        legacy_object.remove("upstreamRequestModel");
-        legacy_object.remove("independentCompactionUsage");
-        legacy_object.insert("cacheMissCompactionModel".to_string(), legacy_model);
-        let legacy_record: ProxyRequestRecord =
-            serde_json::from_value(legacy_json).expect("deserialize legacy proxy log record");
-        assert_eq!(
-            legacy_record.independent_compaction_model.as_deref(),
-            Some("deepseek-v4.1-flash")
-        );
-        assert_eq!(legacy_record.upstream_request_model, None);
-        assert_eq!(legacy_record.independent_compaction_usage, None);
 
         let index_text = std::fs::read_to_string(&path).expect("read proxy log index");
         assert!(index_text.starts_with(super::PROXY_INDEX_HEADER));
@@ -2867,22 +2725,8 @@ data: [DONE]
         }
         let summaries = read_summaries_at_path(&path, 20).expect("read proxy log summaries");
         assert_eq!(summaries.len(), 13);
-        assert_eq!(
-            summaries[0].upstream_request_model.as_deref(),
-            Some("deepseek-v4.1-flash")
-        );
-        assert_eq!(
-            summaries[0].upstream_response_model.as_deref(),
-            Some("gpt-5.6-luna")
-        );
-        assert_eq!(
-            summaries[0].independent_compaction_model.as_deref(),
-            Some("deepseek-v4.1-flash")
-        );
-        assert_eq!(
-            summaries[0].independent_compaction_usage,
-            Some(crate::settings::LayeredCompactionModelUsage::Default)
-        );
+        assert_eq!(summaries[0].passthrough, Some(true));
+        assert_eq!(summaries[0].upstream_transport.as_deref(), Some("ws_delta"));
         assert_eq!(
             summaries.first().map(|entry| entry.id.as_str()),
             Some("test-record-11")
@@ -3689,22 +3533,19 @@ data: [DONE]
             model: Some("glm-5.2".to_string()),
             upstream_request_model: None,
             upstream_response_model: None,
-            independent_compaction_model: None,
-            independent_compaction_usage: None,
             reasoning_tokens: None,
             reasoning_effort: None,
             reasoning_source: None,
-            remote_compaction_triggered: false,
-            layered_compaction_triggered: false,
             compaction_requested: false,
-            layered_compaction_retain_tokens: None,
-            layered_compaction_retained_items: None,
-            layered_compaction_retained_chars: None,
-            layered_compaction_before_response_body: None,
             service_tier: None,
             relay_id: Some("relay-test".to_string()),
             relay_name: Some("Test".to_string()),
             endpoint: Some("https://example.test/v1/chat/completions".to_string()),
+            inbound_protocol: Some("responses".to_string()),
+            outbound_protocol: Some("chatCompletions".to_string()),
+            passthrough: Some(false),
+            upstream_transport: Some("http".to_string()),
+            fallback_count: Some(0),
             response_protocol: Some("chatCompletions".to_string()),
             status_code: Some(200),
             first_token_ms: None,

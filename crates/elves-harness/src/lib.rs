@@ -16465,9 +16465,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 
     #[tokio::test]
     async fn prompt_optimization_http_works_without_native_or_cli_and_is_device_scoped() {
-        use crate::settings::{
-            BackendSettings, RelayMode, RelayModelMapping, RelayProfile, RelayProtocol,
-        };
+        use crate::settings::{BackendSettings, RelayProfile};
         let (directory, state) = login_lock_test_state();
         let controller = state.controller.clone();
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -16488,7 +16486,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                             "id":"optimization-response","object":"response","status":"completed",
                             "output":[{"type":"message","role":"assistant","content":[
                                 {"type":"output_text","text":"优化结果"}]}],
-                            "usage":{"total_tokens":23}
+                            "usage":{"input_tokens":10,"output_tokens":13,"total_tokens":23}
                         }))
                     }
                 }
@@ -16503,18 +16501,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                     id: "optimizer".into(),
                     name: "隔离优化接口".into(),
                     base_url: format!("http://127.0.0.1:{upstream_port}/v1"),
-                    upstream_base_url: format!("http://127.0.0.1:{upstream_port}/v1"),
                     api_key: "isolated-key".into(),
-                    auth_contents: json!({"OPENAI_API_KEY":"isolated-key"}).to_string(),
-                    local_proxy_enabled: Some(true),
-                    relay_mode: RelayMode::MixedApi,
-                    model_mappings: vec![RelayModelMapping {
-                        request_model: "gpt-optimizer-fixture".into(),
-                        protocol: RelayProtocol::Responses,
-                        alias: String::new(),
-                        context_window: "200000".into(),
-                        system_prompt_override: String::new(),
-                    }],
+                    enabled: true,
+                    weight: 1,
                     ..RelayProfile::default()
                 }],
                 ..BackendSettings::default()

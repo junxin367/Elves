@@ -43,97 +43,6 @@ pub fn read_configured_model_catalog_model_ids_from_home(home: &Path) -> Vec<Str
     models_from_config_model_catalog_json(home, &effective).models
 }
 
-pub fn relay_profile_model_ids_for_proxy(profile: &RelayProfile) -> Vec<String> {
-    if !profile.model_mappings.is_empty() {
-        return unique_strings(
-            profile
-                .model_mappings
-                .iter()
-                .map(|mapping| mapping.request_model.trim().to_string())
-                .filter(|model| !model.is_empty())
-                .collect(),
-        );
-    }
-
-    let mut models = Vec::new();
-    models.extend(relay_profile_responses_model_ids(profile));
-    models.extend(relay_profile_chat_completions_model_ids(profile));
-    models.extend(relay_profile_anthropic_model_ids(profile));
-    models.extend(relay_profile_gemini_model_ids(profile));
-    unique_strings(models)
-}
-
-pub fn relay_profile_responses_model_ids(profile: &RelayProfile) -> Vec<String> {
-    if !profile.model_mappings.is_empty() {
-        return unique_strings(
-            profile
-                .model_mappings
-                .iter()
-                .filter(|mapping| mapping.protocol == crate::settings::RelayProtocol::Responses)
-                .map(|mapping| mapping.request_model.trim().to_string())
-                .filter(|model| !model.is_empty())
-                .collect(),
-        );
-    }
-    unique_strings(split_model_ids(&profile.responses_model_list))
-}
-
-pub fn relay_profile_chat_completions_model_ids(profile: &RelayProfile) -> Vec<String> {
-    if !profile.model_mappings.is_empty() {
-        return unique_strings(
-            profile
-                .model_mappings
-                .iter()
-                .filter(|mapping| {
-                    mapping.protocol == crate::settings::RelayProtocol::ChatCompletions
-                })
-                .map(|mapping| mapping.request_model.trim().to_string())
-                .filter(|model| !model.is_empty())
-                .collect(),
-        );
-    }
-    unique_strings(split_model_ids(&profile.chat_completions_model_list))
-}
-
-pub fn relay_profile_anthropic_model_ids(profile: &RelayProfile) -> Vec<String> {
-    if !profile.model_mappings.is_empty() {
-        return unique_strings(
-            profile
-                .model_mappings
-                .iter()
-                .filter(|mapping| mapping.protocol == crate::settings::RelayProtocol::Anthropic)
-                .map(|mapping| mapping.request_model.trim().to_string())
-                .filter(|model| !model.is_empty())
-                .collect(),
-        );
-    }
-    unique_strings(split_model_ids(&profile.anthropic_model_list))
-}
-
-pub fn relay_profile_gemini_model_ids(profile: &RelayProfile) -> Vec<String> {
-    if !profile.model_mappings.is_empty() {
-        return unique_strings(
-            profile
-                .model_mappings
-                .iter()
-                .filter(|mapping| mapping.protocol == crate::settings::RelayProtocol::Gemini)
-                .map(|mapping| mapping.request_model.trim().to_string())
-                .filter(|model| !model.is_empty())
-                .collect(),
-        );
-    }
-    unique_strings(split_model_ids(&profile.gemini_model_list))
-}
-
-fn split_model_ids(value: &str) -> Vec<String> {
-    value
-        .split(['\r', '\n', ','])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
 pub async fn read_codex_model_catalog_from_home(
     home: &Path,
     _env: &HashMap<String, String>,
@@ -396,11 +305,7 @@ pub async fn fetch_relay_profile_model_ids(
         } else {
             profile.name.trim().to_string()
         },
-        base_url: if profile.upstream_base_url.trim().is_empty() {
-            profile.base_url.trim().to_string()
-        } else {
-            profile.upstream_base_url.trim().to_string()
-        },
+        base_url: profile.effective_base_url().to_string(),
         api_key: profile.api_key.trim().to_string(),
     };
     if source.base_url.is_empty() {

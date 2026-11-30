@@ -75,20 +75,16 @@ pub(super) async fn settings(
         preferences = load_preferences(directory).map_err(|e| ApiError::new(400, e.to_string()))?;
     }
     let profile = backend.active_relay_profile();
-    let mut ids: Vec<String> = catalog["models"]
+    let ids: Vec<String> = catalog["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|model| model.as_str().map(str::to_owned))
         .collect();
-    if ids.is_empty() {
-        ids = crate::model_catalog::relay_profile_model_ids_for_proxy(&profile);
-    }
     let models: Vec<Value> = ids.iter().map(|model| {
         let entry = catalog["model_entries"].as_array().into_iter().flatten()
             .find(|entry| entry["slug"] == *model);
-        let protocol = match profile.resolve_protocol_for_model(model)
-            .unwrap_or_else(|_| crate::settings::infer_relay_protocol_for_model(model)) {
+        let protocol = match crate::settings::infer_relay_protocol_for_model(model) {
             crate::settings::RelayProtocol::Responses => crate::protocol_proxy::UpstreamResponseProtocol::Responses,
             crate::settings::RelayProtocol::ChatCompletions => crate::protocol_proxy::UpstreamResponseProtocol::ChatCompletions,
             crate::settings::RelayProtocol::Anthropic => crate::protocol_proxy::UpstreamResponseProtocol::Anthropic,
@@ -111,12 +107,16 @@ pub(super) async fn settings(
         .check()
         .await
         .map_err(super::authorization_error)?;
+    let supplier_fallback = profile
+        .as_ref()
+        .map(|p| p.name.as_str())
+        .unwrap_or_default();
     Ok(([("Cache-Control", "no-store")], axum::Json(json!({
         "ok":true,"settings":preferences,"revision":super::hash(&preferences.to_string()),
         "defaults":crate::prompt_optimize::default_preferences(),"models":models,
         "defaultModel":catalog["default_model"],
         // 只返回模型展示数据；供应商 URL、认证密钥及整个桌面设置不得传给网页。
-        "supplier":catalog["provider_name"].as_str().filter(|name| !name.is_empty()).unwrap_or(&profile.name)
+        "supplier":catalog["provider_name"].as_str().filter(|name| !name.is_empty()).unwrap_or(supplier_fallback)
     }))).into_response())
 }
 

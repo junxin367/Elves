@@ -192,7 +192,7 @@ pub(super) fn append_view(
         values[&item.id] = value.clone();
         let default_value = if item.backend == "codex" && item.id == "compactionPrompt" {
             // 用户指定 Codex 默认压缩提示词复用旧管理器的唯一源文件，不能在前端另存一份或改写原文。
-            json!(elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT)
+            json!(elves_core::assets::DEFAULT_COMPACTION_PROMPT)
         } else {
             Value::Null
         };

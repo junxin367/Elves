@@ -4,9 +4,8 @@ use std::sync::{Mutex, OnceLock};
 
 use elves_core::model_catalog::{
     read_codex_model_catalog, read_codex_model_catalog_from_home,
-    read_configured_model_catalog_model_ids_from_home, relay_profile_model_ids_for_proxy,
+    read_configured_model_catalog_model_ids_from_home,
 };
-use elves_core::settings::{RelayModelMapping, RelayProfile, RelayProtocol};
 use serde_json::json;
 
 #[tokio::test]
@@ -109,60 +108,6 @@ base_url = "http://127.0.0.1:9/v1"
     assert_eq!(result["models"], json!(["catalog-first", "catalog-second"]));
     assert_eq!(result["model_entries"][0]["context_window"], 200000);
     assert_eq!(result["sources"][0]["type"], "model_catalog_json");
-}
-
-#[test]
-fn relay_profile_model_ids_preserve_mapping_order_for_catalog_generation() {
-    let profile = RelayProfile {
-        model_mappings: vec![
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-responses".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Responses,
-                context_window: String::new(),
-            },
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-chat".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::ChatCompletions,
-                context_window: String::new(),
-            },
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-shared".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Responses,
-                context_window: String::new(),
-            },
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "gpt-chat".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Anthropic,
-                context_window: String::new(),
-            },
-            RelayModelMapping {
-                system_prompt_override: String::new(),
-                request_model: "claude-sonnet-4".to_string(),
-                alias: String::new(),
-                protocol: RelayProtocol::Anthropic,
-                context_window: String::new(),
-            },
-        ],
-        ..RelayProfile::default()
-    };
-
-    assert_eq!(
-        relay_profile_model_ids_for_proxy(&profile),
-        vec![
-            "gpt-responses".to_string(),
-            "gpt-chat".to_string(),
-            "gpt-shared".to_string(),
-            "claude-sonnet-4".to_string()
-        ]
-    );
 }
 
 fn model_catalog_env_lock() -> &'static Mutex<()> {

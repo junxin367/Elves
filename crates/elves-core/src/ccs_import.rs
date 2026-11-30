@@ -4,7 +4,7 @@ use anyhow::Context;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+use crate::settings::RelayProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,9 +13,6 @@ pub struct CcsProviderImport {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
-    pub protocol: RelayProtocol,
-    pub config_contents: String,
-    pub auth_contents: String,
 }
 
 pub fn default_ccs_db_path() -> PathBuf {
@@ -63,7 +60,7 @@ pub fn list_codex_providers_from_db(path: &Path) -> anyhow::Result<Vec<CcsProvid
 pub fn imported_provider_identity(provider: &RelayProfile) -> String {
     ccs_import_key(
         strip_ccs_name_suffix(&provider.name),
-        &provider.upstream_base_url,
+        provider.effective_base_url(),
     )
 }
 
@@ -81,56 +78,22 @@ pub fn relay_profile_from_ccs(
             existing_ids,
         ),
         name: format!("{}（ccswitch）", strip_ccs_name_suffix(&provider.name)),
-        model: String::new(),
         base_url: provider.base_url.clone(),
-        upstream_base_url: provider.base_url.clone(),
         api_key: provider.api_key.clone(),
-        protocol: provider.protocol,
-        local_proxy_enabled: Some(matches!(
-            provider.protocol,
-            RelayProtocol::ChatCompletions | RelayProtocol::Anthropic | RelayProtocol::Gemini
-        )),
-        relay_mode: RelayMode::PureApi,
-        official_mix_api_key: false,
-        config_contents: provider.config_contents.clone(),
-        auth_contents: provider.auth_contents.clone(),
-        use_common_config: true,
-        context_selection: crate::settings::RelayContextSelection::default(),
-        context_selection_initialized: false,
-        context_window: String::new(),
-        auto_compact_limit: String::new(),
-        model_insert_mode: Default::default(),
-        model_mappings: Vec::new(),
-        model_list: String::new(),
-        responses_model_list: String::new(),
-        chat_completions_model_list: String::new(),
-        anthropic_model_list: String::new(),
-        gemini_model_list: String::new(),
-        responses_websocket: Default::default(),
-        responses_websocket_enabled: None,
-        user_agent: String::new(),
-        system_prompt_override: String::new(),
+        enabled: true,
+        weight: 1,
+        ..RelayProfile::default()
     }
 }
 
 fn import_from_ccs_value(source_id: &str, name: &str, config: &Value) -> Option<CcsProviderImport> {
     let base_url = extract_base_url(config)?;
     let api_key = extract_api_key(config).unwrap_or_default();
-    let protocol = extract_protocol(config);
-    let config_contents = extract_config_contents(config)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| build_config_toml(&base_url, &api_key, protocol));
-    let auth_contents = extract_auth_contents(config)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| build_auth_json(&api_key));
     Some(CcsProviderImport {
         source_id: source_id.to_string(),
         name: name.to_string(),
         base_url,
         api_key,
-        protocol,
-        config_contents,
-        auth_contents,
     })
 }
 
@@ -171,61 +134,6 @@ fn extract_api_key(config: &Value) -> Option<String> {
     })
 }
 
-fn extract_protocol(config: &Value) -> RelayProtocol {
-    if let Some(api_format) = string_at(config, &["api_format", "apiFormat"]) {
-        if is_gemini_protocol(&api_format) {
-            return RelayProtocol::Gemini;
-        }
-        if is_chat_protocol(&api_format) {
-            return RelayProtocol::ChatCompletions;
-        }
-    }
-    if let Some(wire_api) = config
-        .get("config")
-        .and_then(Value::as_str)
-        .and_then(extract_toml_wire_api)
-    {
-        if is_gemini_protocol(&wire_api) {
-            return RelayProtocol::Gemini;
-        }
-        if is_chat_protocol(&wire_api) {
-            return RelayProtocol::ChatCompletions;
-        }
-    }
-    if extract_base_url(config)
-        .map(|value| value.to_ascii_lowercase().ends_with("/chat/completions"))
-        .unwrap_or(false)
-    {
-        return RelayProtocol::ChatCompletions;
-    }
-    if extract_base_url(config)
-        .map(|value| value.to_ascii_lowercase().ends_with("/interactions"))
-        .unwrap_or(false)
-    {
-        return RelayProtocol::Gemini;
-    }
-    RelayProtocol::Responses
-}
-
-fn extract_config_contents(config: &Value) -> Option<String> {
-    config
-        .get("config")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn extract_auth_contents(config: &Value) -> Option<String> {
-    config.get("auth").and_then(|auth| {
-        if auth.is_object() {
-            serde_json::to_string_pretty(auth)
-                .ok()
-                .map(|value| format!("{value}\n"))
-        } else {
-            auth.as_str().map(str::to_string)
-        }
-    })
-}
-
 fn string_at(value: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(Value::as_str))
@@ -236,32 +144,10 @@ fn trim_trailing_slash(value: String) -> String {
     value.trim().trim_end_matches('/').to_string()
 }
 
-fn is_chat_protocol(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "chat" | "chat_completions" | "chat-completions" | "openai_chat" | "openai-chat"
-    )
-}
-
-fn is_gemini_protocol(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "gemini" | "interactions" | "gemini_interactions" | "gemini-interactions"
-    )
-}
-
 fn extract_toml_base_url(text: &str) -> Option<String> {
-    extract_toml_string_value(text, "base_url")
-}
-
-fn extract_toml_wire_api(text: &str) -> Option<String> {
-    extract_toml_string_value(text, "wire_api")
-}
-
-fn extract_toml_string_value(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(key) else {
+        let Some(rest) = trimmed.strip_prefix("base_url") else {
             continue;
         };
         let rest = rest.trim_start();
@@ -278,39 +164,6 @@ fn extract_toml_string_value(text: &str, key: &str) -> Option<String> {
         return Some(rest[..end].to_string());
     }
     None
-}
-
-fn build_config_toml(base_url: &str, api_key: &str, protocol: RelayProtocol) -> String {
-    let wire_api = match protocol {
-        RelayProtocol::Responses => "responses",
-        RelayProtocol::ChatCompletions => "chat",
-        RelayProtocol::Anthropic => "responses",
-        RelayProtocol::Gemini => "responses",
-    };
-    [
-        "model_provider = \"Elves\"".to_string(),
-        String::new(),
-        "[model_providers.Elves]".to_string(),
-        "name = \"Elves\"".to_string(),
-        format!("wire_api = \"{wire_api}\""),
-        "requires_openai_auth = true".to_string(),
-        format!("base_url = \"{}\"", toml_string(base_url)),
-        format!("experimental_bearer_token = \"{}\"", toml_string(api_key)),
-        String::new(),
-    ]
-    .join("\n")
-}
-
-fn build_auth_json(api_key: &str) -> String {
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(&serde_json::json!({ "OPENAI_API_KEY": api_key }))
-            .unwrap_or_else(|_| "{\"OPENAI_API_KEY\":\"\"}".to_string())
-    )
-}
-
-fn toml_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn ccs_import_key(name: &str, base_url: &str) -> String {
@@ -421,7 +274,6 @@ mod tests {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].base_url, "https://example.com/v1");
         assert_eq!(providers[0].api_key, "key-1");
-        assert_eq!(providers[0].protocol, RelayProtocol::ChatCompletions);
     }
 
     #[test]
@@ -444,6 +296,5 @@ mod tests {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].base_url, "https://relay.example/v1");
         assert_eq!(providers[0].api_key, "key-2");
-        assert_eq!(providers[0].protocol, RelayProtocol::Responses);
     }
 }

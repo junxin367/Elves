@@ -69,12 +69,31 @@ fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || (octets[0] == 100 && (64..=127).contains(&octets[1]))
 }
 
+#[cfg(test)]
 pub(crate) fn remote_request_access(
     remote_addr: Option<SocketAddr>,
     lan_proxy_enabled: bool,
     protocol_proxy_enabled: bool,
     method: &str,
     path: &str,
+) -> Result<(), RemoteAccessError> {
+    remote_request_access_with_upgrade(
+        remote_addr,
+        lan_proxy_enabled,
+        protocol_proxy_enabled,
+        method,
+        path,
+        false,
+    )
+}
+
+pub(crate) fn remote_request_access_with_upgrade(
+    remote_addr: Option<SocketAddr>,
+    lan_proxy_enabled: bool,
+    protocol_proxy_enabled: bool,
+    method: &str,
+    path: &str,
+    is_websocket_upgrade: bool,
 ) -> Result<(), RemoteAccessError> {
     let Some(remote_addr) = remote_addr else {
         return Ok(());
@@ -91,20 +110,26 @@ pub(crate) fn remote_request_access(
     if !is_lan_ipv4(remote_ip) {
         return Err(RemoteAccessError::ForbiddenNetwork);
     }
-    if !is_allowed_proxy_request(method, path) {
+    if !is_allowed_proxy_request(method, path, is_websocket_upgrade) {
         return Err(RemoteAccessError::ForbiddenRoute);
     }
     Ok(())
 }
 
-fn is_allowed_proxy_request(method: &str, path: &str) -> bool {
+fn is_allowed_proxy_request(method: &str, path: &str, is_websocket_upgrade: bool) -> bool {
     if method.eq_ignore_ascii_case("OPTIONS") {
         return is_proxy_path(path);
     }
     if crate::protocol_proxy::is_responses_proxy_path(path) {
-        return method.eq_ignore_ascii_case("POST");
+        return method.eq_ignore_ascii_case("POST")
+            || (is_websocket_upgrade && method.eq_ignore_ascii_case("GET"));
     }
     if crate::protocol_proxy::is_chat_completions_proxy_path(path) {
+        return method.eq_ignore_ascii_case("POST");
+    }
+    if crate::protocol_proxy::is_anthropic_messages_proxy_path(path)
+        || crate::protocol_proxy::is_anthropic_count_tokens_proxy_path(path)
+    {
         return method.eq_ignore_ascii_case("POST");
     }
     crate::protocol_proxy::is_models_proxy_path(path) && method.eq_ignore_ascii_case("GET")
@@ -113,6 +138,8 @@ fn is_allowed_proxy_request(method: &str, path: &str) -> bool {
 fn is_proxy_path(path: &str) -> bool {
     crate::protocol_proxy::is_responses_proxy_path(path)
         || crate::protocol_proxy::is_chat_completions_proxy_path(path)
+        || crate::protocol_proxy::is_anthropic_messages_proxy_path(path)
+        || crate::protocol_proxy::is_anthropic_count_tokens_proxy_path(path)
         || crate::protocol_proxy::is_models_proxy_path(path)
 }
 
@@ -122,7 +149,7 @@ mod tests {
 
     use super::{
         LAN_BIND_HOST, LOOPBACK_BIND_HOST, RemoteAccessError, collect_lan_ipv4_addresses,
-        helper_bind_host, is_lan_ipv4, remote_request_access,
+        helper_bind_host, is_lan_ipv4, remote_request_access, remote_request_access_with_upgrade,
     };
 
     #[test]
@@ -171,6 +198,14 @@ mod tests {
             remote_request_access(remote, true, true, "POST", "/v1/responses"),
             Ok(())
         );
+        assert_eq!(
+            remote_request_access(remote, true, true, "POST", "/v1/messages"),
+            Ok(())
+        );
+        assert_eq!(
+            remote_request_access(remote, true, true, "POST", "/v1/messages/count_tokens"),
+            Ok(())
+        );
     }
 
     #[test]
@@ -184,12 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn remote_responses_requests_reject_unsupported_get_method() {
+    fn remote_responses_requests_allow_ws_upgrade_but_reject_plain_get() {
         let remote = Some(SocketAddr::from(([192, 168, 1, 25], 50000)));
 
         assert_eq!(
             remote_request_access(remote, true, true, "GET", "/v1/responses"),
             Err(RemoteAccessError::ForbiddenRoute)
+        );
+        assert_eq!(
+            remote_request_access_with_upgrade(remote, true, true, "GET", "/v1/responses", true),
+            Ok(())
         );
     }
 
@@ -199,6 +238,10 @@ mod tests {
 
         assert_eq!(
             remote_request_access(remote, true, true, "OPTIONS", "/v1/chat/completions"),
+            Ok(())
+        );
+        assert_eq!(
+            remote_request_access(remote, true, true, "OPTIONS", "/v1/messages"),
             Ok(())
         );
     }

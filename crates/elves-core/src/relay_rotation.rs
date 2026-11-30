@@ -1,9 +1,5 @@
-/**
- * @description 聚合供应商轮转选择器，负责按失败、对话、请求和权重策略选择已有中转配置。
- * @author Albert_Luo
- * @email 480199976@qq.com
- * @date 2026-05-27 00:00
- */
+//! 聚合渠道轮转选择器，支持故障转移、会话粘性轮询、请求轮询和权重轮询。
+
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -14,6 +10,7 @@ use crate::settings::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionError {
     NoActiveAggregate,
+    NoActiveRelay,
     EmptyAggregateMembers {
         aggregate_id: String,
     },
@@ -30,23 +27,24 @@ pub enum SelectionError {
 impl std::fmt::Display for SelectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SelectionError::NoActiveAggregate => write!(formatter, "未找到当前聚合供应商"),
+            SelectionError::NoActiveAggregate => write!(formatter, "未找到当前聚合路由组"),
+            SelectionError::NoActiveRelay => write!(formatter, "未配置可用的上游渠道"),
             SelectionError::EmptyAggregateMembers { aggregate_id } => {
-                write!(formatter, "聚合供应商「{aggregate_id}」没有成员")
+                write!(formatter, "聚合路由组「{aggregate_id}」没有成员渠道")
             }
             SelectionError::UnknownMemberRelay {
                 aggregate_id,
                 relay_id,
             } => write!(
                 formatter,
-                "聚合供应商「{aggregate_id}」引用了不存在的供应商「{relay_id}」"
+                "聚合路由组「{aggregate_id}」引用了不存在的渠道「{relay_id}」"
             ),
             SelectionError::InvalidMemberRelay {
                 aggregate_id,
                 relay_id,
             } => write!(
                 formatter,
-                "聚合供应商「{aggregate_id}」成员「{relay_id}」缺少 API Base URL 或 Key"
+                "聚合路由组「{aggregate_id}」成员「{relay_id}」未启用或缺少 Base URL"
             ),
         }
     }
@@ -87,8 +85,7 @@ static GLOBAL_SELECTOR: OnceLock<Mutex<Option<RelayRotationSelector>>> = OnceLoc
 
 impl RelayRotationSelector {
     pub fn from_settings(settings: &BackendSettings) -> Result<Self, SelectionError> {
-        let aggregate = active_aggregate(settings)?.clone();
-        validate_aggregate_members(settings, &aggregate)?;
+        let aggregate = effective_usable_aggregate(settings)?;
         Ok(Self {
             aggregate,
             failover_index: 0,
@@ -104,7 +101,7 @@ impl RelayRotationSelector {
         settings: &BackendSettings,
         context: RotationContext,
     ) -> Result<RelayProfile, SelectionError> {
-        validate_aggregate_members(settings, &self.aggregate)?;
+        self.sync_usable_members(settings)?;
         let relay_id = match self.aggregate.strategy {
             AggregateRelayStrategy::Failover => self.member_id_at(self.failover_index),
             AggregateRelayStrategy::ConversationRoundRobin => {
@@ -120,15 +117,16 @@ impl RelayRotationSelector {
     }
 
     pub fn peek(&self, settings: &BackendSettings) -> Result<RelayProfile, SelectionError> {
-        validate_aggregate_members(settings, &self.aggregate)?;
-        let relay_id = match self.aggregate.strategy {
-            AggregateRelayStrategy::Failover => self.member_id_at(self.failover_index),
+        let effective = effective_usable_aggregate_for(settings, &self.aggregate)?;
+        let idx = match self.aggregate.strategy {
+            AggregateRelayStrategy::Failover => self.failover_index,
             AggregateRelayStrategy::ConversationRoundRobin
-            | AggregateRelayStrategy::RequestRoundRobin => self.member_id_at(self.request_index),
-            AggregateRelayStrategy::WeightedRoundRobin => {
-                self.member_id_at(self.weighted_member_index)
-            }
+            | AggregateRelayStrategy::RequestRoundRobin => self.request_index,
+            AggregateRelayStrategy::WeightedRoundRobin => self.weighted_member_index,
         };
+        let relay_id = effective.members[idx % effective.members.len()]
+            .relay_id
+            .clone();
         relay_profile_by_id(settings, &relay_id).ok_or_else(|| SelectionError::UnknownMemberRelay {
             aggregate_id: self.aggregate.id.clone(),
             relay_id,
@@ -136,12 +134,42 @@ impl RelayRotationSelector {
     }
 
     pub fn record_event(&mut self, event: RotationEvent) {
+        self.record_event_for(None, event);
+    }
+
+    pub fn record_event_for(&mut self, failed_relay_id: Option<&str>, event: RotationEvent) {
         if event == RotationEvent::Failure
             && self.aggregate.strategy == AggregateRelayStrategy::Failover
             && !self.aggregate.members.is_empty()
         {
+            if let Some(failed_id) = failed_relay_id {
+                let current_id = self.member_id_at(self.failover_index);
+                if current_id != failed_id {
+                    return;
+                }
+            }
             self.failover_index = (self.failover_index + 1) % self.aggregate.members.len();
         }
+    }
+
+    fn sync_usable_members(&mut self, settings: &BackendSettings) -> Result<(), SelectionError> {
+        let effective = effective_usable_aggregate(settings)?;
+        if effective != self.aggregate {
+            let valid_ids: std::collections::HashSet<&str> = effective
+                .members
+                .iter()
+                .map(|m| m.relay_id.as_str())
+                .collect();
+            self.conversation_assignments
+                .retain(|_, v| valid_ids.contains(v.as_str()));
+            self.aggregate = effective;
+            let len = self.aggregate.members.len();
+            self.failover_index %= len;
+            self.request_index %= len;
+            self.weighted_member_index %= len;
+            self.weighted_requests_served = 0;
+        }
+        Ok(())
     }
 
     fn select_for_conversation(&mut self, conversation_id: Option<String>) -> String {
@@ -149,7 +177,9 @@ impl RelayRotationSelector {
             return self.select_next_request();
         };
         if let Some(relay_id) = self.conversation_assignments.get(&conversation_id) {
-            return relay_id.clone();
+            if self.aggregate.members.iter().any(|m| &m.relay_id == relay_id) {
+                return relay_id.clone();
+            }
         }
 
         let relay_id = self.select_next_request();
@@ -187,16 +217,20 @@ pub fn select_relay_for_request(
     settings: &BackendSettings,
     context: RotationContext,
 ) -> Result<RelayProfile, SelectionError> {
-    let Some(active_aggregate) = settings.active_aggregate_relay_profile() else {
+    if settings.active_aggregate_relay_profile().is_none() {
         clear_global_selector();
-        return Ok(settings.active_relay_profile());
-    };
+        return settings
+            .active_single_relay_profile()
+            .filter(|p| p.is_usable_upstream())
+            .ok_or(SelectionError::NoActiveRelay);
+    }
+    let effective = effective_usable_aggregate(settings)?;
 
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let needs_new_selector = guard
         .as_ref()
-        .map(|selector| selector.aggregate != active_aggregate)
+        .map(|selector| selector.aggregate.id != effective.id || selector.aggregate.strategy != effective.strategy)
         .unwrap_or(true);
     if needs_new_selector {
         *guard = Some(RelayRotationSelector::from_settings(settings)?);
@@ -208,16 +242,20 @@ pub fn select_relay_for_request(
 }
 
 pub fn select_relay_for_probe(settings: &BackendSettings) -> Result<RelayProfile, SelectionError> {
-    let Some(active_aggregate) = settings.active_aggregate_relay_profile() else {
+    if settings.active_aggregate_relay_profile().is_none() {
         clear_global_selector();
-        return Ok(settings.active_relay_profile());
-    };
+        return settings
+            .active_single_relay_profile()
+            .filter(|p| p.is_usable_upstream())
+            .ok_or(SelectionError::NoActiveRelay);
+    }
+    let effective = effective_usable_aggregate(settings)?;
 
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let needs_new_selector = guard
         .as_ref()
-        .map(|selector| selector.aggregate != active_aggregate)
+        .map(|selector| selector.aggregate != effective)
         .unwrap_or(true);
     if needs_new_selector {
         *guard = Some(RelayRotationSelector::from_settings(settings)?);
@@ -232,45 +270,55 @@ pub fn fallback_relays_after(
     let Some(active_aggregate) = settings.active_aggregate_relay_profile() else {
         return Ok(Vec::new());
     };
-    validate_aggregate_members(settings, &active_aggregate)?;
-    let start_index = active_aggregate
+    let usable = active_aggregate
         .members
         .iter()
-        .position(|member| member.relay_id == relay_id)
+        .filter_map(|member| {
+            relay_profile_by_id(settings, &member.relay_id).filter(|r| r.is_usable_upstream())
+        })
+        .collect::<Vec<_>>();
+    if usable.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let start_index = usable
+        .iter()
+        .position(|relay| relay.id == relay_id)
         .map(|index| index + 1)
         .unwrap_or(0);
-    (0..active_aggregate.members.len().saturating_sub(1))
-        .map(|offset| {
-            let index = (start_index + offset) % active_aggregate.members.len();
-            &active_aggregate.members[index]
-        })
-        .map(|member| {
-            relay_profile_by_id(settings, &member.relay_id).ok_or_else(|| {
-                SelectionError::UnknownMemberRelay {
-                    aggregate_id: active_aggregate.id.clone(),
-                    relay_id: member.relay_id.clone(),
-                }
-            })
-        })
-        .collect()
+    Ok((0..usable.len().saturating_sub(1))
+        .map(|offset| usable[(start_index + offset) % usable.len()].clone())
+        .collect())
 }
 
 pub fn record_relay_request_event(settings: &BackendSettings, event: RotationEvent) {
-    let Some(active_aggregate) = settings.active_aggregate_relay_profile() else {
+    record_relay_request_event_for(settings, None, event);
+}
+
+pub fn record_relay_request_event_for(
+    settings: &BackendSettings,
+    failed_relay_id: Option<&str>,
+    event: RotationEvent,
+) {
+    let Ok(effective) = effective_usable_aggregate(settings) else {
         return;
     };
     let lock = GLOBAL_SELECTOR.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(selector) = guard
         .as_mut()
-        .filter(|selector| selector.aggregate == active_aggregate)
+        .filter(|selector| selector.aggregate.id == effective.id)
     {
-        selector.record_event(event);
+        let _ = selector.sync_usable_members(settings);
+        selector.record_event_for(failed_relay_id, event);
     }
 }
 
 pub fn record_relay_request_failure(settings: &BackendSettings) {
     record_relay_request_event(settings, RotationEvent::Failure);
+}
+
+pub fn record_relay_request_failure_for(settings: &BackendSettings, failed_relay_id: &str) {
+    record_relay_request_event_for(settings, Some(failed_relay_id), RotationEvent::Failure);
 }
 
 fn active_aggregate(settings: &BackendSettings) -> Result<&AggregateRelayProfile, SelectionError> {
@@ -286,10 +334,19 @@ fn active_aggregate(settings: &BackendSettings) -> Result<&AggregateRelayProfile
         .ok_or(SelectionError::NoActiveAggregate)
 }
 
-fn validate_aggregate_members(
+/// 过滤聚合组内所有可用成员：临时禁用单个成员时仅跳过该成员，其余启用成员继续正常轮转/容灾；
+/// 仅当聚合组为空或所有成员均不可用时返回错误。
+fn effective_usable_aggregate(
+    settings: &BackendSettings,
+) -> Result<AggregateRelayProfile, SelectionError> {
+    let aggregate = active_aggregate(settings)?;
+    effective_usable_aggregate_for(settings, aggregate)
+}
+
+fn effective_usable_aggregate_for(
     settings: &BackendSettings,
     aggregate: &AggregateRelayProfile,
-) -> Result<(), SelectionError> {
+) -> Result<AggregateRelayProfile, SelectionError> {
     if aggregate.members.is_empty() {
         return Err(SelectionError::EmptyAggregateMembers {
             aggregate_id: aggregate.id.clone(),
@@ -301,21 +358,37 @@ fn validate_aggregate_members(
         .iter()
         .map(|profile| (profile.id.as_str(), profile))
         .collect::<HashMap<_, _>>();
+    let mut usable_members = Vec::new();
+    let mut first_error: Option<SelectionError> = None;
     for member in &aggregate.members {
         let Some(relay) = relay_by_id.get(member.relay_id.as_str()) else {
-            return Err(SelectionError::UnknownMemberRelay {
-                aggregate_id: aggregate.id.clone(),
-                relay_id: member.relay_id.clone(),
-            });
+            if first_error.is_none() {
+                first_error = Some(SelectionError::UnknownMemberRelay {
+                    aggregate_id: aggregate.id.clone(),
+                    relay_id: member.relay_id.clone(),
+                });
+            }
+            continue;
         };
-        if relay.base_url.trim().is_empty() || relay.api_key.trim().is_empty() {
-            return Err(SelectionError::InvalidMemberRelay {
-                aggregate_id: aggregate.id.clone(),
-                relay_id: member.relay_id.clone(),
-            });
+        if !relay.is_usable_upstream() {
+            if first_error.is_none() {
+                first_error = Some(SelectionError::InvalidMemberRelay {
+                    aggregate_id: aggregate.id.clone(),
+                    relay_id: member.relay_id.clone(),
+                });
+            }
+            continue;
         }
+        usable_members.push(member.clone());
     }
-    Ok(())
+    if usable_members.is_empty() {
+        return Err(first_error.unwrap_or_else(|| SelectionError::EmptyAggregateMembers {
+            aggregate_id: aggregate.id.clone(),
+        }));
+    }
+    let mut effective = aggregate.clone();
+    effective.members = usable_members;
+    Ok(effective)
 }
 
 fn clear_global_selector() {

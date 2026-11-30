@@ -1,4 +1,5 @@
 //! 在最终 Anthropic 消息上检查图片，包含历史和 tool_result 中的图片。
+//! 同时满足 Anthropic 像素上限（单图 8000px / 超过 20 图 2000px）与 5 MB Base64 体积上限。
 
 use std::io::Cursor;
 
@@ -11,6 +12,8 @@ use serde_json::{Value, json};
 const MANY_IMAGE_THRESHOLD: usize = 20;
 const MANY_IMAGE_MAX_DIMENSION: u32 = 2000;
 const SINGLE_IMAGE_MAX_DIMENSION: u32 = 8000;
+/// Anthropic 单张图片 base64 编码后最大允许 5 MB（留少量余量按 5 * 1024 * 1024 校验）。
+const MAX_IMAGE_BASE64_BYTES: usize = 5 * 1024 * 1024;
 
 pub(crate) fn enforce_image_limits(
     request: &mut Value,
@@ -119,12 +122,12 @@ fn resize_source(
     max_dimension: u32,
 ) -> anyhow::Result<Option<(Dimensions, Dimensions)>> {
     if source["type"] != "base64" {
-        // URL / file_id 不在本地读取或下载；它们仍计入整个请求的图片数。
         return Ok(None);
     }
     let Some(data) = source["data"].as_str() else {
         return Ok(None);
     };
+    let exceeds_byte_limit = data.len() > MAX_IMAGE_BASE64_BYTES;
     let Ok(bytes) = STANDARD
         .decode(data)
         .or_else(|_| STANDARD_NO_PAD.decode(data))
@@ -143,31 +146,57 @@ fn resize_source(
     let Ok((width, height)) =
         ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions()
     else {
-        // 保留原有上游对不完整或不支持图片的校验行为，不把坏图片转成文字。
         return Ok(None);
     };
-    if width <= max_dimension && height <= max_dimension {
-        // 合规图片不重编码，避免每轮历史回放都损失画质。
+    if width <= max_dimension && height <= max_dimension && !exceeds_byte_limit {
+        // 尺寸与体积均合规的图片不重编码，避免每轮历史回放损失画质。
         return Ok(None);
     }
 
-    // 使用 ImageReader 默认解码内存限制，避免为异常尺寸无限分配内存。
     let mut decoder = ImageReader::with_format(Cursor::new(&bytes), format).into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    let image = image.resize(max_dimension, max_dimension, FilterType::Lanczos3);
+    if image.width() > max_dimension || image.height() > max_dimension {
+        image = image.resize(max_dimension, max_dimension, FilterType::Lanczos3);
+    }
+
+    // 先尝试按原格式编码；若仍超 5 MB Base64 限制，逐步降质为 JPEG 并按需缩小尺寸。
     let mut encoded = Cursor::new(Vec::new());
-    let media_type = if format == ImageFormat::Jpeg {
+    let mut media_type = if format == ImageFormat::Jpeg {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90)
             .encode_image(&image.to_rgb8())?;
         "image/jpeg"
     } else {
-        // PNG 保留透明度；GIF / WebP 使用解码后的静态画面。
         image.write_to(&mut encoded, ImageFormat::Png)?;
         "image/png"
     };
+
+    let mut b64 = STANDARD.encode(encoded.into_inner());
+    if b64.len() > MAX_IMAGE_BASE64_BYTES {
+        let mut current = image.clone();
+        'compress: for scale_step in 0..4 {
+            if scale_step > 0 {
+                let next_w = ((current.width() as f32) * 0.75).max(512.0) as u32;
+                let next_h = ((current.height() as f32) * 0.75).max(512.0) as u32;
+                current = current.resize(next_w, next_h, FilterType::Lanczos3);
+            }
+            for quality in [85u8, 72, 58, 42] {
+                let mut jpeg_buf = Cursor::new(Vec::new());
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, quality)
+                    .encode_image(&current.to_rgb8())?;
+                let candidate = STANDARD.encode(jpeg_buf.into_inner());
+                b64 = candidate;
+                media_type = "image/jpeg";
+                image = current.clone();
+                if b64.len() <= MAX_IMAGE_BASE64_BYTES {
+                    break 'compress;
+                }
+            }
+        }
+    }
+
     source["media_type"] = json!(media_type);
-    source["data"] = json!(STANDARD.encode(encoded.into_inner()));
+    source["data"] = json!(b64);
     Ok(Some(((width, height), (image.width(), image.height()))))
 }

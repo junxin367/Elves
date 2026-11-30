@@ -4,7 +4,7 @@ use elves_core::relay_rotation::{
 };
 use elves_core::settings::{
     AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, BackendSettings,
-    RelayMode, RelayProfile,
+    RelayProfile,
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -21,6 +21,8 @@ fn profile(id: &str) -> RelayProfile {
         name: id.to_string(),
         base_url: format!("https://{id}.example/v1"),
         api_key: format!("sk-{id}"),
+        enabled: true,
+        weight: 1,
         ..RelayProfile::default()
     }
 }
@@ -67,19 +69,9 @@ fn aggregate_with_id(id: &str, strategy: AggregateRelayStrategy) -> AggregateRel
 
 fn settings(strategy: AggregateRelayStrategy) -> BackendSettings {
     BackendSettings {
-        relay_profiles: vec![
-            profile("relay-a"),
-            profile("relay-b"),
-            profile("relay-c"),
-            RelayProfile {
-                id: "agg".to_string(),
-                name: "聚合".to_string(),
-                relay_mode: RelayMode::Aggregate,
-                ..RelayProfile::default()
-            },
-        ],
+        relay_profiles: vec![profile("relay-a"), profile("relay-b"), profile("relay-c")],
         aggregate_relay_profiles: vec![aggregate(strategy)],
-        active_relay_id: "agg".to_string(),
+        active_relay_id: String::new(),
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()
     }
@@ -115,399 +107,126 @@ fn conversation_rotation_sticks_each_conversation_to_a_stable_member() {
     let chat_a_first = selector
         .select(&settings, RotationContext::for_conversation("chat-a"))
         .unwrap();
-    let chat_a_second = selector
-        .select(&settings, RotationContext::for_conversation("chat-a"))
-        .unwrap();
     let chat_b_first = selector
         .select(&settings, RotationContext::for_conversation("chat-b"))
         .unwrap();
+    let chat_a_second = selector
+        .select(&settings, RotationContext::for_conversation("chat-a"))
+        .unwrap();
 
     assert_eq!(chat_a_first.id, "relay-a");
-    assert_eq!(chat_a_second.id, "relay-a");
     assert_eq!(chat_b_first.id, "relay-b");
+    assert_eq!(chat_a_second.id, "relay-a");
 }
 
 #[test]
-fn request_rotation_advances_on_every_request() {
-    let settings = settings(AggregateRelayStrategy::RequestRoundRobin);
-    let mut selector = RelayRotationSelector::from_settings(&settings).unwrap();
-
-    let selected = (0..5)
-        .map(|_| {
-            selector
-                .select(&settings, RotationContext::default())
-                .unwrap()
-                .id
-        })
+fn request_and_weighted_round_robin_distribute_in_order() {
+    let rr_settings = settings(AggregateRelayStrategy::RequestRoundRobin);
+    let mut rr = RelayRotationSelector::from_settings(&rr_settings).unwrap();
+    let rr_ids = (0..4)
+        .map(|_| rr.select(&rr_settings, RotationContext::default()).unwrap().id)
         .collect::<Vec<_>>();
+    assert_eq!(rr_ids, vec!["relay-a", "relay-b", "relay-c", "relay-a"]);
 
+    let w_settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
+    let mut w = RelayRotationSelector::from_settings(&w_settings).unwrap();
+    let w_ids = (0..5)
+        .map(|_| w.select(&w_settings, RotationContext::default()).unwrap().id)
+        .collect::<Vec<_>>();
     assert_eq!(
-        selected,
-        vec!["relay-a", "relay-b", "relay-c", "relay-a", "relay-b"]
+        w_ids,
+        vec!["relay-a", "relay-b", "relay-b", "relay-c", "relay-a"]
     );
 }
 
 #[test]
-fn weighted_rotation_repeats_members_by_configured_weight() {
-    let settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-    let mut selector = RelayRotationSelector::from_settings(&settings).unwrap();
-
-    let selected = (0..6)
-        .map(|_| {
-            selector
-                .select(&settings, RotationContext::default())
-                .unwrap()
-                .id
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        selected,
-        vec![
-            "relay-a", "relay-b", "relay-b", "relay-c", "relay-a", "relay-b"
-        ]
-    );
-}
-
-#[test]
-fn weighted_rotation_handles_maximum_weights_without_expanding_a_schedule() {
-    let mut settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-    for member in &mut settings.aggregate_relay_profiles[0].members {
-        member.weight = u32::MAX;
-    }
-    let mut selector = RelayRotationSelector::from_settings(&settings).unwrap();
-    for _ in 0..8 {
-        assert_eq!(selector.peek(&settings).unwrap().id, "relay-a");
-        assert_eq!(
-            selector
-                .select(&settings, RotationContext::default())
-                .unwrap()
-                .id,
-            "relay-a"
-        );
-    }
-}
-
-#[test]
-fn weighted_rotation_zero_weights_and_peeks_preserve_cycle_order() {
-    for weights in [[0, 0, 1], [2, 3, 1], [1, 1, 1]] {
-        let mut settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-        for (member, weight) in settings.aggregate_relay_profiles[0]
-            .members
-            .iter_mut()
-            .zip(weights)
-        {
-            member.weight = weight;
-        }
-        let expected = settings.aggregate_relay_profiles[0]
-            .members
-            .iter()
-            .flat_map(|member| {
-                std::iter::repeat_n(member.relay_id.clone(), member.weight.max(1) as usize)
-            })
-            .collect::<Vec<_>>();
-        let mut selector = RelayRotationSelector::from_settings(&settings).unwrap();
-        for relay_id in expected.iter().cycle().take(expected.len() * 3) {
-            assert_eq!(&selector.peek(&settings).unwrap().id, relay_id);
-            assert_eq!(&selector.peek(&settings).unwrap().id, relay_id);
-            assert_eq!(
-                &selector
-                    .select(&settings, RotationContext::default())
-                    .unwrap()
-                    .id,
-                relay_id
-            );
-        }
-    }
-}
-
-#[test]
-fn aggregate_members_must_reference_existing_relay_profiles() {
-    let mut settings = settings(AggregateRelayStrategy::RequestRoundRobin);
+fn skips_single_disabled_or_empty_member_and_rejects_only_when_no_usable_member_remains() {
+    let mut settings = settings(AggregateRelayStrategy::Failover);
+    settings.relay_profiles.push(RelayProfile {
+        id: "empty-channel".to_string(),
+        name: "空渠道".to_string(),
+        base_url: String::new(),
+        enabled: true,
+        ..RelayProfile::default()
+    });
+    settings.relay_profiles[1].enabled = false;
     settings.aggregate_relay_profiles[0]
         .members
         .push(AggregateRelayMember {
-            relay_id: "missing-relay".to_string(),
+            relay_id: "empty-channel".to_string(),
             weight: 1,
         });
 
-    let error = RelayRotationSelector::from_settings(&settings).unwrap_err();
-
-    assert_eq!(
-        error,
-        SelectionError::UnknownMemberRelay {
-            aggregate_id: "agg".to_string(),
-            relay_id: "missing-relay".to_string()
-        }
-    );
-}
-
-#[test]
-fn aggregate_with_one_member_is_allowed_without_rotation() {
-    let mut settings = settings(AggregateRelayStrategy::RequestRoundRobin);
-    settings.aggregate_relay_profiles[0].members.truncate(1);
-
+    // 单个成员被禁用或缺少 base_url 时，仅跳过该成员，其余启用成员继续正常轮转/容灾。
     let mut selector = RelayRotationSelector::from_settings(&settings).unwrap();
     let first = selector
         .select(&settings, RotationContext::default())
         .unwrap();
+    assert_eq!(first.id, "relay-a");
+    // 并发多次上报同一个失败渠道只推进一次 Failover，不连跳两格。
+    selector.record_event_for(Some("relay-a"), RotationEvent::Failure);
+    selector.record_event_for(Some("relay-a"), RotationEvent::Failure);
     let second = selector
         .select(&settings, RotationContext::default())
         .unwrap();
+    assert_eq!(second.id, "relay-c");
 
-    assert_eq!(first.id, "relay-a");
-    assert_eq!(second.id, "relay-a");
-}
-
-#[test]
-fn aggregate_members_must_be_api_capable_relay_profiles() {
-    let mut settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-    settings.relay_profiles.push(RelayProfile {
-        id: "official-login".to_string(),
-        name: "官方登录".to_string(),
-        base_url: String::new(),
-        api_key: String::new(),
-        ..RelayProfile::default()
-    });
-    settings.aggregate_relay_profiles[0]
-        .members
-        .push(AggregateRelayMember {
-            relay_id: "official-login".to_string(),
-            weight: 1,
-        });
-
+    // 当全部成员均不可用时才返回 InvalidMemberRelay。
+    for profile in &mut settings.relay_profiles {
+        profile.enabled = false;
+    }
     let error = RelayRotationSelector::from_settings(&settings).unwrap_err();
-
     assert_eq!(
         error,
         SelectionError::InvalidMemberRelay {
             aggregate_id: "agg".to_string(),
-            relay_id: "official-login".to_string()
+            relay_id: "relay-a".to_string()
         }
     );
 }
 
 #[test]
-fn select_relay_for_request_uses_active_relay_id_as_aggregate_source_of_truth() {
+fn global_selector_supports_probe_failover_fallback_and_switching_to_single_channel() {
     let _guard = global_selector_test_lock();
-    let mut settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-    settings.active_relay_id = "agg".to_string();
-    settings.active_aggregate_relay_id.clear();
-
-    let selected = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-
-    assert_eq!(selected.id, "relay-a");
-}
-
-#[test]
-fn select_relay_for_request_ignores_stale_active_aggregate_id_for_regular_relay() {
-    let _guard = global_selector_test_lock();
-    let mut settings = settings(AggregateRelayStrategy::WeightedRoundRobin);
-    settings.active_relay_id = "relay-b".to_string();
-    settings.active_aggregate_relay_id = "agg".to_string();
-
-    let selected = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-
-    assert_eq!(selected.id, "relay-b");
-}
-
-#[test]
-fn select_relay_for_request_resets_rotation_after_switching_to_regular_relay() {
-    let _guard = global_selector_test_lock();
-    let mut settings = settings(AggregateRelayStrategy::RequestRoundRobin);
-    settings.active_relay_id = "agg".to_string();
-
-    let first = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-    let mut regular_settings = settings.clone();
-    regular_settings.active_relay_id = "relay-c".to_string();
-    regular_settings.active_aggregate_relay_id.clear();
-    let regular = select_relay_for_request(&regular_settings, RotationContext::default()).unwrap();
-    let after_reselect = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-
-    assert_eq!(first.id, "relay-a");
-    assert_eq!(regular.id, "relay-c");
-    assert_eq!(after_reselect.id, "relay-a");
-}
-
-#[test]
-fn record_relay_request_failure_advances_global_failover_selector() {
-    let _guard = global_selector_test_lock();
-    let aggregate_id = "agg-global-failure";
-    let settings = BackendSettings {
-        relay_profiles: vec![
-            profile("relay-a"),
-            profile("relay-b"),
-            RelayProfile {
-                id: aggregate_id.to_string(),
-                name: "聚合".to_string(),
-                relay_mode: RelayMode::Aggregate,
-                ..RelayProfile::default()
-            },
-        ],
+    let aggregate_id = "agg-probe";
+    let mut s = BackendSettings {
+        relay_profiles: vec![profile("relay-a"), profile("relay-b")],
         aggregate_relay_profiles: vec![aggregate_with_id(
             aggregate_id,
             AggregateRelayStrategy::Failover,
         )],
-        active_relay_id: aggregate_id.to_string(),
+        active_relay_id: String::new(),
         active_aggregate_relay_id: aggregate_id.to_string(),
         ..BackendSettings::default()
     };
 
-    let first = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-    record_relay_request_failure(&settings);
-    let second = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-
-    assert_eq!(first.id, "relay-a");
-    assert_eq!(second.id, "relay-b");
-}
-
-#[test]
-fn late_failure_from_previous_aggregate_does_not_advance_current_failover() {
-    let _guard = global_selector_test_lock();
-    for change_id in [false, true] {
-        let previous = settings(AggregateRelayStrategy::Failover);
-        let mut regular = previous.clone();
-        regular.active_relay_id = "relay-a".to_string();
-        select_relay_for_request(&regular, RotationContext::default()).unwrap();
-        select_relay_for_request(&previous, RotationContext::default()).unwrap();
-
-        let mut current = previous.clone();
-        current.aggregate_relay_profiles[0].members.swap(0, 1);
-        if change_id {
-            current.aggregate_relay_profiles[0].id = "agg-next".to_string();
-            current.relay_profiles[3].id = "agg-next".to_string();
-            current.active_relay_id = "agg-next".to_string();
-            current.active_aggregate_relay_id = "agg-next".to_string();
-        }
-        assert_eq!(
-            select_relay_for_request(&current, RotationContext::default())
-                .unwrap()
-                .id,
-            "relay-b"
-        );
-        record_relay_request_failure(&previous);
-        assert_eq!(
-            select_relay_for_probe(&current).unwrap().id,
-            "relay-b",
-            "old failure changed a newer aggregate (change_id={change_id})"
-        );
-        record_relay_request_failure(&current);
-        assert_eq!(select_relay_for_probe(&current).unwrap().id, "relay-a");
-    }
-}
-
-#[test]
-fn late_regular_request_failure_does_not_reset_current_aggregate_rotation() {
-    let _guard = global_selector_test_lock();
-    let current = settings(AggregateRelayStrategy::RequestRoundRobin);
-    let mut regular = current.clone();
-    regular.active_relay_id = "relay-a".to_string();
-    select_relay_for_request(&regular, RotationContext::default()).unwrap();
+    assert_eq!(select_relay_for_probe(&s).unwrap().id, "relay-a");
     assert_eq!(
-        select_relay_for_request(&current, RotationContext::default())
+        select_relay_for_request(&s, RotationContext::default())
             .unwrap()
             .id,
         "relay-a"
     );
-    record_relay_request_failure(&regular);
-    assert_eq!(select_relay_for_probe(&current).unwrap().id, "relay-b");
-}
-
-#[test]
-fn select_relay_for_probe_does_not_advance_request_rotation() {
-    let _guard = global_selector_test_lock();
-    let aggregate_id = "agg-probe";
-    let settings = BackendSettings {
-        relay_profiles: vec![
-            profile("relay-a"),
-            profile("relay-b"),
-            RelayProfile {
-                id: aggregate_id.to_string(),
-                name: "聚合".to_string(),
-                relay_mode: RelayMode::Aggregate,
-                ..RelayProfile::default()
-            },
-        ],
-        aggregate_relay_profiles: vec![aggregate_with_id(
-            aggregate_id,
-            AggregateRelayStrategy::RequestRoundRobin,
-        )],
-        active_relay_id: aggregate_id.to_string(),
-        active_aggregate_relay_id: aggregate_id.to_string(),
-        ..BackendSettings::default()
-    };
-
-    let first_probe = select_relay_for_probe(&settings).unwrap();
-    let second_probe = select_relay_for_probe(&settings).unwrap();
-    let first_request = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-    let second_request = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-
-    assert_eq!(first_probe.id, "relay-a");
-    assert_eq!(second_probe.id, "relay-a");
-    assert_eq!(first_request.id, "relay-a");
-    assert_eq!(second_request.id, "relay-b");
-}
-
-#[test]
-fn fallback_relays_after_returns_remaining_aggregate_members_after_current_then_wraps() {
-    let settings = settings(AggregateRelayStrategy::RequestRoundRobin);
-
-    let fallbacks = fallback_relays_after(&settings, "relay-b").unwrap();
-
+    record_relay_request_failure(&s);
     assert_eq!(
-        fallbacks
-            .iter()
-            .map(|profile| profile.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["relay-c", "relay-a"]
+        select_relay_for_request(&s, RotationContext::default())
+            .unwrap()
+            .id,
+        "relay-b"
     );
-}
 
-#[test]
-fn fallback_relays_after_regular_relay_returns_empty_candidates() {
-    let mut settings = settings(AggregateRelayStrategy::RequestRoundRobin);
-    settings.active_relay_id = "relay-a".to_string();
+    let fallbacks = fallback_relays_after(&s, "relay-a").unwrap();
+    assert_eq!(fallbacks.len(), 1);
+    assert_eq!(fallbacks[0].id, "relay-b");
 
-    let fallbacks = fallback_relays_after(&settings, "relay-a").unwrap();
-
-    assert!(fallbacks.is_empty());
-}
-
-#[test]
-fn select_relay_for_request_rebuilds_selector_when_active_aggregate_changes() {
-    let _guard = global_selector_test_lock();
-    let aggregate_id = "agg-refresh";
-    let mut settings = BackendSettings {
-        relay_profiles: vec![
-            profile("relay-a"),
-            profile("relay-b"),
-            RelayProfile {
-                id: aggregate_id.to_string(),
-                name: "聚合".to_string(),
-                relay_mode: RelayMode::Aggregate,
-                ..RelayProfile::default()
-            },
-        ],
-        aggregate_relay_profiles: vec![aggregate_with_id(
-            aggregate_id,
-            AggregateRelayStrategy::Failover,
-        )],
-        active_relay_id: aggregate_id.to_string(),
-        active_aggregate_relay_id: aggregate_id.to_string(),
-        ..BackendSettings::default()
-    };
-
-    let first = select_relay_for_request(&settings, RotationContext::default()).unwrap();
-    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::WeightedRoundRobin;
-
-    let selected = (0..3)
-        .map(|_| {
-            select_relay_for_request(&settings, RotationContext::default())
-                .unwrap()
-                .id
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(first.id, "relay-a");
-    assert_eq!(selected, vec!["relay-a", "relay-b", "relay-b"]);
+    // 切回单渠道模式后清空聚合指针，直接命中单渠道且无聚合回退列表。
+    s.active_aggregate_relay_id.clear();
+    s.active_relay_id = "relay-b".to_string();
+    assert_eq!(
+        select_relay_for_request(&s, RotationContext::default())
+            .unwrap()
+            .id,
+        "relay-b"
+    );
+    assert!(fallback_relays_after(&s, "relay-b").unwrap().is_empty());
 }
