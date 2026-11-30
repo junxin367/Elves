@@ -65,8 +65,9 @@ export function activityPresentation(turn, running, now = Date.now()) {
   }
   if (duration == null) return { text: "活动", ticking: false, live };
   const prefix = live ? "已处理" : "用时";
-  // 用户要求会话活动耗时从 1 秒开始显示，且全站耗时统一为紧凑英文 d/h/m/s；只调整展示秒数下限，保留原始毫秒耗时。
-  const time = formatDurationMs(duration, { precision: "seconds", minSeconds: 1 });
+  // 用户要求会话活动耗时从 1 秒开始显示，并通过统一耗时工具显式使用中文格式（如“已处理 3分35秒”“用时 1秒”）；
+  // 只调整展示秒数下限与中英文单位，保留原始毫秒耗时。
+  const time = formatDurationMs(duration, { precision: "seconds", minSeconds: 1, locale: "zh" });
   return { text: `${prefix} ${time}`, ticking: live, live };
 }
 export function updateActivitySummary(activity) {

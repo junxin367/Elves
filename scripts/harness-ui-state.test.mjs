@@ -23844,19 +23844,27 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(node.textContent, "1.2B");
   assert.ok(h.animations.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"), "B 单位内变化应逐位滚动");
 
-  // 3. 精确耗时与整秒耗时
-  for (const [ms, expected] of [
-    [0, "0ms"], [1, "1ms"], [250, "250ms"], [999, "999ms"], [999.6, "1s"],
-    [1000, "1s"], [1234, "1.23s"], [1240, "1.24s"], [1500, "1.5s"],
-    [59994, "59.99s"], [59995, "1m"], [60000, "1m"], [61000, "1m1s"],
-    [198244, "3m18s"], [5876390, "1h37m56s"], [90061000, "1d1h1m1s"],
+  // 3. 精确耗时与整秒耗时（默认紧凑英文，同时支持显式指定 locale: "en" | "zh"）
+  for (const [ms, expectedEn, expectedZh] of [
+    [0, "0ms", "0毫秒"], [1, "1ms", "1毫秒"], [250, "250ms", "250毫秒"], [999, "999ms", "999毫秒"], [999.6, "1s", "1秒"],
+    [1000, "1s", "1秒"], [1234, "1.23s", "1.23秒"], [1240, "1.24s", "1.24秒"], [1500, "1.5s", "1.5秒"],
+    [59994, "59.99s", "59.99秒"], [59995, "1m", "1分"], [60000, "1m", "1分"], [61000, "1m1s", "1分1秒"],
+    [198244, "3m18s", "3分18秒"], [215000, "3m35s", "3分35秒"], [5876390, "1h37m56s", "1小时37分56秒"], [90061000, "1d1h1m1s", "1天1小时1分1秒"],
   ]) {
-    assert.equal(formatDurationMs(ms), expected, `formatDurationMs(${ms})`);
+    assert.equal(formatDurationMs(ms), expectedEn, `formatDurationMs(${ms}) 默认英文`);
+    assert.equal(formatDurationMs(ms, { locale: "en" }), expectedEn, `formatDurationMs(${ms}, en)`);
+    assert.equal(formatDurationMs(ms, { locale: "zh" }), expectedZh, `formatDurationMs(${ms}, zh)`);
   }
   assert.equal(formatDurationMs(0, { precision: "seconds", minSeconds: 1 }), "1s");
   assert.equal(formatDurationMs(999, { precision: "seconds", minSeconds: 1 }), "1s");
   assert.equal(formatDurationMs(92345, { precision: "seconds" }), "1m32s");
+  assert.equal(formatDurationMs(0, { precision: "seconds", minSeconds: 1, locale: "zh" }), "1秒");
+  assert.equal(formatDurationMs(999, { precision: "seconds", minSeconds: 1, locale: "zh" }), "1秒");
+  assert.equal(formatDurationMs(215400, { precision: "seconds", locale: "zh" }), "3分35秒");
   assert.equal(formatDuration(90061), "1d1h1m1s");
+  assert.equal(formatDuration(90061, { locale: "zh" }), "1天1小时1分1秒");
+  assert.equal(formatDuration(215, { locale: "zh" }), "3分35秒");
+  assert.equal(formatDuration(215, { locale: "unknown" }), "3m35s");
   assert.equal(formatDuration(-1), null);
 
   // 4. 24 小时制补零日期时间（含午夜 00 点防 24:xx 回归、指定时区、响应式三档、定时发送、消息气泡）
@@ -23889,12 +23897,13 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(formatQuotaResetCompact(1000 + 25 * 60000, 1000), "25m");
   assert.equal(formatQuotaResetDetailed(1000 + 138 * 60000, 1000), "2小时18分钟");
 
-  // 5. 活动摘要与目标卡片均使用统一格式（活动保持 1s 下限、目标显示简写并在 title 保留精确值）
+  // 5. 活动摘要与目标卡片均使用统一格式（活动显式采用中文并保持 1秒 下限、目标显示简写并在 title 保留精确值）
   const activityCtx = vm.createContext({ pageLeaving: false, session: null, currentThreadDisplay: () => null });
   vm.runInContext(sourceSection("function finalMessageIndex(", "function updateActivitySummary("), activityCtx);
-  assert.equal(activityCtx.activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1s");
-  assert.equal(activityCtx.activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1m32s");
-  assert.equal(activityCtx.activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text, "已处理 1s");
+  assert.equal(activityCtx.activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1秒");
+  assert.equal(activityCtx.activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1分32秒");
+  assert.equal(activityCtx.activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text, "已处理 1秒");
+  assert.equal(activityCtx.activityPresentation({ id: "t4", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 216000).text, "已处理 3分35秒");
   const goalRows = new Map(["tokens-used", "token-budget", "tokens-remaining", "iterations", "duration"]
     .map(key => [key, { hidden: false, output: {}, querySelector() { return this.output; } }]));
   const goalRoot = { querySelector: selector => selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", "")) };
@@ -23918,8 +23927,13 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   const m = mod.exports;
   for (const v of [0, 999, 999.5, 12400, 999949, 999950, 7900000, 999949999, 999950000, 1240000000])
     assert.equal(m.formatTokenCount(v), formatTokenCount(v));
-  for (const ms of [0, 250, 999.6, 1234, 59995, 61000, 198244, 5876390, 90061000])
+  for (const ms of [0, 250, 999.6, 1234, 59995, 61000, 198244, 215000, 5876390, 90061000]) {
     assert.equal(m.formatDurationMs(ms), formatDurationMs(ms));
+    assert.equal(m.formatDurationMs(ms, { locale: "zh" }), formatDurationMs(ms, { locale: "zh" }));
+    assert.equal(m.formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }),
+      formatDurationMs(ms, { precision: "seconds", minSeconds: 1, locale: "zh" }));
+  }
+  assert.equal(m.formatDuration(90061, { locale: "zh" }), formatDuration(90061, { locale: "zh" }));
   assert.equal(m.formatDateTime(localMidnight), formatDateTime(localMidnight));
   assert.equal(m.formatDateTime(localMidnight, { includeYear: false }), formatDateTime(localMidnight, { includeYear: false }));
   assert.equal(m.formatDate(localMidnight), formatDate(localMidnight));

@@ -1,12 +1,22 @@
 // 统一数值、Token 与时间格式化工具（无业务依赖，供工作区全部层复用）。
 // 用户要求全部 Token 与时间展示均通过同一工具格式化：
 // - Token 简写统一为 k / M / B（至多 1 位小数去尾零，边界自动进位，如 999、12.4k、1M、1.2B）；
-// - 耗时统一为紧凑英文 d/h/m/s/ms（精确模式 <1s 显示 ms、<60s 至多 2 位小数 s、>=60s 进位 d/h/m/s；整秒模式 d/h/m/s）；
+// - 耗时默认使用紧凑英文 d/h/m/s/ms，并支持通过 locale="zh" 切换中文单位 天/小时/分/秒/毫秒
+//   （精确模式 <1s 显示毫秒、<60s 至多 2 位小数秒、>=60s 进位日/时/分/秒；整秒模式日/时/分/秒）；
 // - 绝对日期时间统一为 24 小时制补零的 YYYY-MM-DD HH:mm:ss（无秒场景为 YYYY-MM-DD HH:mm）。
 // 与独立代理管理器 apps/elves-management/src/lib/format.ts 保持同口径。
 
 const MAX_TIMESTAMP_MS = 8640000000000000;
 const ZH_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+// 用户要求统一耗时工具支持显式指定英文（默认）或中文单位；两端与代理管理器保持一致。
+const DURATION_UNITS = {
+  en: { day: "d", hour: "h", minute: "m", second: "s", millisecond: "ms" },
+  zh: { day: "天", hour: "小时", minute: "分", second: "秒", millisecond: "毫秒" },
+};
+
+function resolveDurationUnits(locale) {
+  return locale === "zh" ? DURATION_UNITS.zh : DURATION_UNITS.en;
+}
 
 function pad2(value) {
   return String(value).padStart(2, "0");
@@ -45,35 +55,40 @@ export function formatExactTokenCount(value, { fallback = "—" } = {}) {
   return Math.round(value).toLocaleString("zh-CN");
 }
 
-// 用户要求整秒耗时统一使用紧凑英文 d/h/m/s（如 0s、1s、1m32s、1h37m56s、1d1h1m1s）。
-// minSeconds 用于需要展示下限的场景（如会话活动耗时按规范至少显示 1s）。
-export function formatDuration(seconds, { minSeconds = 0, fallback = null } = {}) {
+// 用户要求整秒耗时默认使用紧凑英文 d/h/m/s（如 0s、1s、1m32s、1h37m56s、1d1h1m1s），
+// 并支持通过 locale="zh" 输出中文格式（如 0秒、1秒、3分35秒、1小时37分56秒、1天1小时1分1秒）。
+// minSeconds 用于需要展示下限的场景（如会话活动耗时按规范至少显示 1秒）。
+export function formatDuration(seconds, { minSeconds = 0, locale = "en", fallback = null } = {}) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return fallback;
+  const units = resolveDurationUnits(locale);
   let remaining = Math.max(minSeconds, Math.floor(seconds));
   const days = Math.floor(remaining / 86400); remaining %= 86400;
   const hours = Math.floor(remaining / 3600); remaining %= 3600;
   const minutes = Math.floor(remaining / 60); remaining %= 60;
   const parts = [];
-  if (days) parts.push(`${days}d`);
-  if (hours || days) parts.push(`${hours}h`);
-  if (minutes || hours || days) parts.push(`${minutes}m`);
-  if (remaining || !parts.length) parts.push(`${remaining}s`);
+  if (days) parts.push(`${days}${units.day}`);
+  if (hours || days) parts.push(`${hours}${units.hour}`);
+  if (minutes || hours || days) parts.push(`${minutes}${units.minute}`);
+  if (remaining || !parts.length) parts.push(`${remaining}${units.second}`);
   return parts.join("");
 }
 
-// 用户要求毫秒耗时统一走紧凑英文 d/h/m/s/ms：
-// - precision="auto"（默认）：<1s 显示 ms（含 0ms），<60s 显示至多 2 位小数去尾零 s，>=60s 进位为 d/h/m/s；
-// - precision="seconds"：直接按整秒输出 d/h/m/s（支持 minSeconds 下限）。
-export function formatDurationMs(milliseconds, { precision = "auto", minSeconds = 0, fallback = "" } = {}) {
+// 用户要求毫秒耗时默认走紧凑英文 d/h/m/s/ms，同时支持通过 locale="zh" 显式指定中文单位：
+// - precision="auto"（默认）：<1s 显示毫秒（含 0ms / 0毫秒），<60s 显示至多 2 位小数去尾零秒，>=60s 进位为日/时/分/秒；
+// - precision="seconds"：直接按整秒输出日/时/分/秒（支持 minSeconds 下限）。
+export function formatDurationMs(milliseconds, { precision = "auto", minSeconds = 0, locale = "en", fallback = "" } = {}) {
   if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) return fallback;
-  if (precision === "seconds") return formatDuration(milliseconds / 1000, { minSeconds, fallback });
+  if (precision === "seconds") return formatDuration(milliseconds / 1000, { minSeconds, locale, fallback });
+  const units = resolveDurationUnits(locale);
   const roundedMs = Math.round(milliseconds);
-  if (roundedMs < 1000) return `${roundedMs}ms`;
+  if (roundedMs < 1000) return `${roundedMs}${units.millisecond}`;
   if (milliseconds < 60_000) {
     const roundedSeconds = Math.round(milliseconds / 10) / 100;
-    return roundedSeconds < 60 ? `${roundedSeconds}s` : formatDuration(60, { minSeconds, fallback });
+    return roundedSeconds < 60
+      ? `${roundedSeconds}${units.second}`
+      : formatDuration(60, { minSeconds, locale, fallback });
   }
-  return formatDuration(milliseconds / 1000, { minSeconds, fallback });
+  return formatDuration(milliseconds / 1000, { minSeconds, locale, fallback });
 }
 
 // 额度窗口重置倒计时：保留产品规范对 5h/7d 弹层行内（xd xh / xh xm / xm）及 hover 详情（中文精确到分钟）的专用约定。
