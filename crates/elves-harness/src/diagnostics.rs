@@ -136,6 +136,7 @@ fn path(value: &str) -> Option<String> {
             | "/api/events"
             | "/api/events/ws"
             | "/api/diagnostics"
+            | "/api/diagnostics/send-timing"
             | "/api/workspace/changes"
             | "/api/workspace/change"
             | "/api/receipts"

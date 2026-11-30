@@ -63,6 +63,7 @@ import {
   prepareClaudeProjectCreation, queuedEditHasOriginalImages, sending, setComposerDiagnosticState,
   setPendingFeedbackTimer, setThreadOwnershipRetry, threadOwnershipRetry
 } from "./send-state.js";
+import { beginSendTiming } from "./send-timing.js";
 import { selectedSkills } from "./skill-catalog.js";
 import { scheduledTimeLabel, selectedScheduledAt } from "./scheduled-state.js";
 import {
@@ -584,6 +585,12 @@ export async function sendMessage() {
   if (remoteFastWriting?.key === remoteFastKey()) { notice("正在保存 Fast 设置，请稍后发送"); return; }
   if ($("#permission-button")?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
   if (composerAttachmentsLoading()) { notice("附件正在读取，请稍后发送"); return; }
+  const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
+  // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
+  const timing = typeof beginSendTiming === "function" ? beginSendTiming({
+    backend: activeBackend(), instanceId: activeInstanceId(), threadId: creating ? "" : selectedId || ""
+  }) : null;
+  const precheckStartedAt = timingNow();
   const nativeCodexDefaults = creating && !isClaude() && !isAntigravity() && session.capabilities?.codexSessionDefaults === true;
   if (nativeCodexDefaults) {
     const key = codexCreationDefaultsKey();
@@ -723,12 +730,28 @@ export async function sendMessage() {
   const owner = captureReceiptOwner(payload);
   const finishActivity = beginReceiptActivity(payload, "send", submission);
   updateComposer();
+  timing?.setContext({
+    action,
+    backend: wasCreating ? payload.backend : activeBackend(),
+    instanceId: payload.instanceId,
+    threadId: wasCreating ? "" : id || "",
+    model: payload.model || "",
+    reasoningEffort: payload.reasoningEffort || "",
+    permissionMode: payload.permissionMode || "",
+    promptChars: typeof payload.prompt === "string" ? payload.prompt.length : 0,
+    imageCount: images.length,
+    fileCount: files.length,
+  });
+  timing?.markStage("precheckMs", timingNow() - precheckStartedAt);
   let requestStarted = false;
   try {
     if (wasCreating && payload.backend === "claude" && session.capabilities?.claudeProjectTrust === true) {
+      const trustStartedAt = timingNow();
       const currentCreation = () => currentAuthorization() && creating && selectionVersion === version
         && activeInstanceId() === payload.instanceId && $("#project-select").value === payload.projectId;
-      if (!await prepareClaudeProjectCreation(payload, currentCreation)) {
+      const trusted = await prepareClaudeProjectCreation(payload, currentCreation);
+      timing?.markStage("projectTrustMs", timingNow() - trustStartedAt);
+      if (!trusted) {
         submittedDrafts.delete(payload);
         return;
       }
@@ -736,12 +759,26 @@ export async function sendMessage() {
     requestStarted = true;
     const result = action === "createScheduledMessage"
       ? await submitScheduledMessage(payload)
-      : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id });
-    if (!currentAuthorization()) return;
+      : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id, timing });
+    timing?.markAccepted();
+    if (!currentAuthorization()) {
+      timing?.setContext({ outcome: "aborted" });
+      return;
+    }
+    if (result?.threadId || result?.conversationId || result?.turnId) {
+      timing?.setContext({
+        threadId: result.threadId || result.conversationId || "",
+        turnId: result.turnId || "",
+      });
+    }
     if (result.permissionWarning) receiptNotice(owner, result.permissionWarning, true);
     if (goalMode) {
+      timing?.setContext({ outcome: "completed" });
+      const postSyncStartedAt = timingNow();
       await applyGoalComposerReceipt(receiptById(goalRecord.id) || goalRecord,
         { state: "completed", result }, { allowSelection: true });
+      timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+      timing?.markVisible();
       return;
     }
     if (action === "createScheduledMessage") {
@@ -753,14 +790,18 @@ export async function sendMessage() {
     const queued = !wasCreating && applyQueuedSendResult(id, result, queueReadVersion, payload);
     clearSubmittedDraft(payload, selectionVersion === version);
     if (queued) {
+      timing?.setContext({ outcome: "queued" });
+      timing?.markVisible();
       return;
     }
+    timing?.setContext({ outcome: "completed" });
     submission.phase = "syncing"; updateComposer();
     void loadSidebar(null, { fresh: true }).catch(error => {
       if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", {
         phase: "failure", errorType: error?.name || "Error"
       });
     });
+    const postSyncStartedAt = timingNow();
     if (selectionVersion === version) {
       if (result.threadId && result.threadId !== selectedId) {
         if (wasCreating) await selectCreatedThread(result.threadId);
@@ -768,7 +809,14 @@ export async function sendMessage() {
       }
       else await reloadThread();
     }
+    timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+    timing?.markVisible();
   } catch (error) {
+    timing?.setContext({
+      outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
+        : error?.outcomeUnknown ? "unknown" : "failed",
+      ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {}),
+    });
     if (!currentAuthorization()) return;
     if (!requestStarted) submittedDrafts.delete(payload);
     finishSendDisplay(sendDisplay, !receiptForPayload(payload));
@@ -787,6 +835,7 @@ export async function sendMessage() {
     // 同一请求可能已被原生事件确认；送达核对由原会话状态承载，不追加等待通知。
     else if (!error.deliveryPending) receiptNotice(owner, error.message, true);
   } finally {
+    timing?.flush();
     finishSendDisplay(sendDisplay);
     finishActivity(); updateComposer();
   }

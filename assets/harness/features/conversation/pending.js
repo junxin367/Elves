@@ -32,7 +32,7 @@ import {
 } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 
-export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null } = {}) {
+export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null, timing = null } = {}) {
   if (payload?.threadId && threadActionReadOnly(action, payload.threadId))
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
   const queueAction = ["steerQueued", "removeQueued"].includes(action);
@@ -43,8 +43,11 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   const currentAuthorization = () => generation === recoveryGeneration && deviceId === session?.device.id
     && operationScope === privateInputScope(session);
   const id = receiptId || randomId();
+  const timingNow = () => timing?.now?.() ?? globalThis.performance?.now?.() ?? Date.now();
+  timing?.setContext?.({ requestId: id });
   const goalAction = goalComposerAction(action, payload);
   if (reliable) {
+    const persistStartedAt = timingNow();
     const release = reserveReceipt(payload);
     if (!release) throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复引导或删除。"
       : "此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
@@ -93,13 +96,17 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
         state: "failed", result: { ok: false, message: error.message, code: "receipt-storage-unavailable" }
       } });
       throw error;
-    } finally { release(); }
+    } finally {
+      timing?.markStage?.("receiptPersistMs", timingNow() - persistStartedAt);
+      release();
+    }
   }
   const own = () => reliable && currentAuthorization() ? receiptById(id) : null;
   const ownsPending = () => !!own();
   let result;
   const posting = own();
   if (posting) postingReceipts.add(posting);
+  const requestStartedAt = timingNow();
   try { result = await api(`/api/action/${action}`, payload, id); }
   catch (error) {
     if (!currentAuthorization()) throw error;
@@ -154,7 +161,10 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       }
     }
     throw error;
-  } finally { if (posting) postingReceipts.delete(posting); }
+  } finally {
+    timing?.markStage?.("requestMs", timingNow() - requestStartedAt);
+    if (posting) postingReceipts.delete(posting);
+  }
   if (!currentAuthorization()) throw Object.assign(new Error("设备授权已更换，已忽略旧回执。"), { staleAuthorization: true });
   result = { ...result, state: receiptResultState(result) };
   // 删除及定时撤回回执必须匹配原请求；缺字段或串回执不能当成成功清理会话或覆盖草稿。

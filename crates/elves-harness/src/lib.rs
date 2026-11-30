@@ -97,6 +97,7 @@ mod receipts;
 mod recent_priority;
 mod scheduled_messages;
 mod scheduled_tasks;
+mod send_timing;
 mod session_metrics;
 mod session_deletion;
 mod generation_metrics;
@@ -541,6 +542,7 @@ pub struct HarnessController {
     primary: primary_route::Primary,
     channels: channels::Channels,
     diagnostics: diagnostics::Diagnostics,
+    send_timing_tracker: send_timing::FirstOutputTracker,
     images: RwLock<ImageRegistry>,
     videos: RwLock<video::Registry>,
     workspace_previews: workspace::preview::media::Registry,
@@ -650,6 +652,7 @@ impl HarnessController {
             primary,
             channels,
             diagnostics: diagnostics::Diagnostics::default(),
+            send_timing_tracker: send_timing::FirstOutputTracker::default(),
             images: RwLock::new(ImageRegistry::default()),
             videos: RwLock::new(video::Registry::default()),
             workspace_previews: Default::default(),
@@ -1673,6 +1676,7 @@ impl HarnessController {
             action,
             "send" | "setGoal" | "editMessage" | "steerQueued" | "createSideThread" | "forkThread"
         ) {
+            let _perm_stage = send_timing::stage("permissionLookupMs");
             if let Some(selection) = match payload["threadId"].as_str() {
                 Some(id) if claude::Claude::owns_id(id) => {
                     self.claude.permission_selection(id).await?
@@ -1691,6 +1695,7 @@ impl HarnessController {
             }
         }
         if let Some(mode) = payload.get("permissionMode") {
+            let _perm_stage = send_timing::stage("permissionLookupMs");
             let backend = if payload["backend"] == "claude"
                 || payload["instanceId"]
                     .as_str()
@@ -1801,6 +1806,7 @@ impl HarnessController {
             .then(|| payload["threadId"].as_str().map(str::to_owned))
             .flatten();
         let mut value = self.call_backend(action, payload, authorization).await?;
+        let _post_accept_stage = send_timing::stage("postAcceptMs");
         let removed_thread = if action == "deleteThread" && value["deleted"] == true {
             value["threadId"].as_str().map(str::to_owned)
         } else {
@@ -2108,6 +2114,7 @@ impl HarnessController {
             }
         }
         if desktop_images::has_refs(&payload) {
+            let _stage = send_timing::stage("attachmentsStageMs");
             // 已解析所属会话及实例后才接收本机图片，不能把引用送到 WSL 或从远程指定本机文件。
             if authorization.device.key_id != desktop::DEVICE_KEY_ID
                 || claude_thread
@@ -2120,6 +2127,7 @@ impl HarnessController {
             desktop_images::resolve(self.state_dir.clone(), &mut payload, authorization).await?;
         }
         if payload.get("files").is_some() {
+            let _stage = send_timing::stage("attachmentsStageMs");
             if !matches!(action, "send" | "create" | "setGoal" | "editQueued") {
                 return Err(ApiError::new(400, "当前操作不接受文件和文件夹附件").into());
             }
@@ -2329,6 +2337,9 @@ impl HarnessController {
         }
         if antigravity_thread {
             let id = thread_id.unwrap();
+            send_timing::set_backend("antigravity");
+            send_timing::set_thread_id(id);
+            let _backend_stage = send_timing::stage("backendTotalMs");
             return execution::Scope::new(
                 self.harness.audit.clone(),
                 action,
@@ -2382,12 +2393,18 @@ impl HarnessController {
             .map_err(antigravity::api_error);
         }
         if requested == Some("antigravity") {
-            let selected_config = if let Some(id) = &instance_id {
-                self.antigravity_instance_config(id).await?
-            } else {
-                self.antigravity_default_config().await?
+            send_timing::set_backend("antigravity");
+            let selected_config = {
+                let _stage = send_timing::stage("resolveProjectMs");
+                if let Some(id) = &instance_id {
+                    self.antigravity_instance_config(id).await?
+                } else {
+                    self.antigravity_default_config().await?
+                }
             };
-            let cwd =
+            send_timing::set_instance_id(&selected_config.instance_id());
+            let cwd = {
+                let _stage = send_timing::stage("resolveProjectMs");
                 if let Some(project_id) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
                     let context = self
                         .call_codex_backend(
@@ -2407,7 +2424,9 @@ impl HarnessController {
                         .to_owned()
                 } else {
                     String::new()
-                };
+                }
+            };
+            let _backend_stage = send_timing::stage("backendTotalMs");
             return execution::Scope::new(
                 self.harness.audit.clone(),
                 action,
@@ -2440,6 +2459,9 @@ impl HarnessController {
         }
         if claude_thread {
             let id = thread_id.unwrap();
+            send_timing::set_backend("claude");
+            send_timing::set_thread_id(id);
+            let _backend_stage = send_timing::stage("backendTotalMs");
             // Claude 子代理只复用现有查看页；任何发送、停止、审批或设置写入都不能改投其主会话。
             if claude::Claude::is_subagent_id(id)
                 && !matches!(
@@ -2500,12 +2522,20 @@ impl HarnessController {
             .map_err(claude::api_error);
         }
         if requested == Some("claude") {
-            let selected_config = if let Some(id) = &instance_id {
-                Some(self.claude_instance_config(id).await?)
-            } else {
-                None
+            send_timing::set_backend("claude");
+            let selected_config = {
+                let _stage = send_timing::stage("resolveProjectMs");
+                if let Some(id) = &instance_id {
+                    Some(self.claude_instance_config(id).await?)
+                } else {
+                    None
+                }
             };
-            let cwd =
+            if let Some(cfg) = &selected_config {
+                send_timing::set_instance_id(&cfg.instance_id());
+            }
+            let cwd = {
+                let _stage = send_timing::stage("resolveProjectMs");
                 if let Some(project_id) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
                     let context = self
                         .call_codex_backend(
@@ -2525,7 +2555,9 @@ impl HarnessController {
                         .to_owned()
                 } else {
                     String::new()
-                };
+                }
+            };
+            let _backend_stage = send_timing::stage("backendTotalMs");
             return execution::Scope::new(
                 self.harness.audit.clone(),
                 action,
@@ -2604,6 +2636,9 @@ impl HarnessController {
             object.remove("backend");
         }
         // 实例显示开关不改变既有项目发现；仅在 Codex 未启用且目录确实不可用时保留 Harness 自有项目。
+        send_timing::set_backend("codex");
+        send_timing::set_instance_id("codex:local");
+        let _codex_backend_stage = send_timing::stage("backendTotalMs");
         let mut result = match self
             .call_codex_backend(action, payload, authorization)
             .await
@@ -2963,6 +2998,33 @@ impl HarnessController {
         action: String,
         payload: Value,
     ) -> Result<Value, ApiError> {
+        self.execute_with_timing(device, request_id, action, payload, Instant::now(), false)
+            .await
+    }
+
+    async fn execute_with_timing(
+        self: &Arc<Self>,
+        device: Device,
+        request_id: String,
+        action: String,
+        payload: Value,
+        http_started_at: Instant,
+        desktop_channel: bool,
+    ) -> Result<Value, ApiError> {
+        // 用户要求按阶段统计各实例发送耗时：仅跟踪 send/create/setGoal，且不记录正文或敏感内容。
+        let timing = send_timing::is_tracked_action(&action).then(|| {
+            let collector = send_timing::Collector::new(
+                request_id.clone(),
+                action.clone(),
+                device.id.clone(),
+                desktop_channel,
+                &payload,
+                http_started_at,
+            );
+            collector.add_stage_duration("httpValidateMs", http_started_at.elapsed());
+            collector
+        });
+        let auth_check_started = Instant::now();
         let mut authorization = self.authorization(device.clone(), Some(&action));
         authorization.request_id = Some(request_id.clone());
         authorization.check().await.map_err(authorization_error)?;
@@ -2980,6 +3042,10 @@ impl HarnessController {
         let mut protected_deletions = self.harness.protected_delete_receipts().await;
         protected_deletions.extend(self.claude.deletions.protected_receipts());
         protected_deletions.extend(self.antigravity.deletions.protected_receipts());
+        if let Some(t) = &timing {
+            t.add_stage_duration("authCheckMs", auth_check_started.elapsed());
+        }
+        let reserve_started = Instant::now();
         let written = {
             let desktop = self.desktop_device.lock().await;
             let mut auth = self.auth.lock().await;
@@ -3049,14 +3115,23 @@ impl HarnessController {
             drop(auth);
             written
         };
+        if let Some(t) = &timing {
+            t.add_stage_duration("receiptReserveMs", reserve_started.elapsed());
+        }
         let controller = self.clone();
         let dispatch_authorization = authorization.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let operation_id = request_id.clone();
+        let task_timing = timing.clone();
         // 用户要求受理和持久化一致：排队后由独立任务接管写盘确认及失败清理，
         // 客户端取消等待不能留下永远 pending 的回执；只有受理回执刷盘成功才派发。
         tokio::spawn(async move {
-            if let Err(error) = written.finished().await {
+            let flush_started = Instant::now();
+            let flushed = written.finished().await;
+            if let Some(t) = &task_timing {
+                t.add_stage_duration("receiptFlushMs", flush_started.elapsed());
+            }
+            if let Err(error) = flushed {
                 let mut auth = controller.auth.lock().await;
                 if auth.receipts.get(&key).is_some_and(|receipt| {
                     receipt.state == "pending" && receipt.payload_hash == digest
@@ -3068,12 +3143,29 @@ impl HarnessController {
                     "remote_access.receipt_save_failed",
                     json!({"action":action,"error":format!("{error:#}")}),
                 );
+                if let Some(t) = &task_timing {
+                    t.absorb_response("failed", None, Some(503));
+                    t.emit();
+                }
                 let _ = sender.send(Err(ApiError::new(503, "无法保存回执，操作未发送")));
                 return;
             }
-            let result = controller
-                .call_authorized(&action, payload, &dispatch_authorization)
-                .await;
+            let result = match &task_timing {
+                Some(t) => {
+                    send_timing::scope(
+                        t.clone(),
+                        controller.call_authorized(&action, payload, &dispatch_authorization),
+                    )
+                    .await
+                }
+                None => {
+                    controller
+                        .call_authorized(&action, payload, &dispatch_authorization)
+                        .await
+                }
+            };
+            let finalize_started = Instant::now();
+            let mut timing_error_code = None;
             let mut auth = controller.auth.lock().await;
             let receipt = auth.receipts.get_mut(&key).unwrap();
             match result {
@@ -3095,12 +3187,14 @@ impl HarnessController {
                         .is_some_and(|error| !error.outcome_unknown) =>
                 {
                     let error = error.downcast_ref::<ApiError>().unwrap();
+                    timing_error_code = Some(error.code);
                     receipt.state = "failed".into();
                     receipt.result = Some(
                         json!({"ok":false,"notSent":true,"code":error.code,"message":error.message}),
                     );
                 }
                 Err(error) => {
+                    timing_error_code = error.downcast_ref::<ApiError>().map(|e| e.code);
                     // 服务引擎可能已接受操作；连接中断不能据此宣告失败或自动重发。
                     receipt.state = "unknown".into();
                     // 用户要求删除失败能定位原因；删除回执不能套用发送提示，类型化原生错误也不能被吞掉。
@@ -3128,11 +3222,41 @@ impl HarnessController {
                     });
                 }
             }
+            let receipt_state_snapshot = receipt.state.clone();
+            let receipt_result_snapshot = receipt.result.clone();
             let response = receipt_value(receipt);
             let written = controller.receipt_log.append(&key, auth.receipts.get(&key));
             controller.receipt_log.compact_if_needed(&auth.receipts);
             drop(auth);
-            if written.finished().await.is_err() {
+            let finalize_ok = written.finished().await.is_ok();
+            if let Some(t) = &task_timing {
+                t.add_stage_duration("receiptFinalizeMs", finalize_started.elapsed());
+                let final_state = if finalize_ok {
+                    receipt_state_snapshot.as_str()
+                } else {
+                    "unknown"
+                };
+                t.absorb_response(final_state, receipt_result_snapshot.as_ref(), timing_error_code);
+                let queued = receipt_result_snapshot.as_ref().is_some_and(|v| {
+                    v["queued"] == true || v["deliveryState"] == "queued"
+                });
+                if final_state == "completed" && !queued {
+                    let tid = receipt_result_snapshot
+                        .as_ref()
+                        .and_then(|v| v["threadId"].as_str().or_else(|| v["conversationId"].as_str()))
+                        .unwrap_or("");
+                    let turn_id = receipt_result_snapshot
+                        .as_ref()
+                        .and_then(|v| v["turnId"].as_str());
+                    controller
+                        .send_timing_tracker
+                        .bind_turn_and_accepted(tid, &operation_id, turn_id);
+                } else {
+                    controller.send_timing_tracker.cancel_request(&operation_id);
+                }
+                t.emit();
+            }
+            if !finalize_ok {
                 let _ = sender.send(Ok(json!({"requestId":operation_id,"state":"unknown","result":{"message":"回执保存失败，请查看会话确认结果"}})));
             } else {
                 let _ = sender.send(Ok(response));
@@ -3141,7 +3265,12 @@ impl HarnessController {
         let value = match tokio::time::timeout(Duration::from_secs(40), receiver).await {
             Ok(Ok(Ok(value))) => value,
             Ok(Ok(Err(error))) => return Err(error),
-            _ => json!({"requestId":request_id,"state":"pending"}),
+            _ => {
+                if let Some(t) = &timing {
+                    t.mark_returned_pending();
+                }
+                json!({"requestId":request_id,"state":"pending"})
+            }
         };
         self.authorization(device, None)
             .check()
@@ -3855,6 +3984,10 @@ fn scoped_router(
         .route(
             "/api/diagnostics",
             post(diagnostics::upload).layer(DefaultBodyLimit::max(diagnostics::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/api/diagnostics/send-timing",
+            post(send_timing::report).layer(DefaultBodyLimit::max(send_timing::MAX_CLIENT_BODY_BYTES)),
         )
         .route("/api/read/{action}", post(read))
         .route(
@@ -6005,6 +6138,7 @@ async fn action(
     headers: HeaderMap,
     Json(mut payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let http_started_at = Instant::now();
     let device = authorized(&state, &headers).await?;
     if state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
@@ -6201,7 +6335,7 @@ async fn action(
     }
     state
         .controller
-        .execute(device, id, action, payload)
+        .execute_with_timing(device, id, action, payload, http_started_at, state.desktop)
         .await
         .map(Json)
 }

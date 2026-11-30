@@ -69,7 +69,7 @@ export function diagnosticLocation(value) {
     if (!["http:", "https:", "ws:", "wss:"].includes(url.protocol)) return {};
     let path = url.pathname;
     if (!staticPaths.has(path)
-        && !/^\/api\/(?:session|channels|channel-events|events(?:\/ws)?|diagnostics|login-status|connect|logout)$/.test(path)
+        && !/^\/api\/(?:session|channels|channel-events|events(?:\/ws)?|diagnostics(?:\/send-timing)?|login-status|connect|logout)$/.test(path)
         && !/^\/api\/(?:read|action)\/[A-Za-z]{1,64}$/.test(path)
         && !/^\/api\/images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?$/.test(path)
         && !/^\/api\/videos\/[a-f0-9]{64}(?:\/poster)?$/.test(path)) {

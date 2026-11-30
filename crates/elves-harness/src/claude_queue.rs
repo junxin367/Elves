@@ -686,27 +686,31 @@ impl Claude {
         let payload_hash = fingerprint(&payload);
         // 用户要求以当前执行状态决定排队：发送前刷新同一连接的原生快照，不能沿用上轮 active 缓存。
         // 此处仅查询；失败时本次消息尚未准入，必须保留草稿，不能转成送达未知或创建队列项。
-        process
-            .control(json!({"subtype":"shared_sync"}), Some(authorization))
-            .await
-            .map_err(|failure| {
-                if failure
-                    .downcast_ref::<ApiError>()
-                    .is_some_and(|e| matches!(e.code, 401 | 403))
-                {
-                    failure
-                } else {
-                    // 提示里带上 Claude 连接端给出的实际原因（例如历史读取器启动失败），不能只说“无法核对”。
-                    let notice = "暂时无法核对 Claude 当前执行状态，本次消息尚未投递";
-                    match failure.to_string().strip_prefix("Claude 控制请求失败：") {
-                        Some(reason) => error(503, format!("{notice}（{reason}）")),
-                        None => error(503, notice),
+        {
+            let _stage = crate::send_timing::stage("claudeSharedSyncMs");
+            process
+                .control(json!({"subtype":"shared_sync"}), Some(authorization))
+                .await
+                .map_err(|failure| {
+                    if failure
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|e| matches!(e.code, 401 | 403))
+                    {
+                        failure
+                    } else {
+                        // 提示里带上 Claude 连接端给出的实际原因（例如历史读取器启动失败），不能只说“无法核对”。
+                        let notice = "暂时无法核对 Claude 当前执行状态，本次消息尚未投递";
+                        match failure.to_string().strip_prefix("Claude 控制请求失败：") {
+                            Some(reason) => error(503, format!("{notice}（{reason}）")),
+                            None => error(503, notice),
+                        }
                     }
-                }
-            })?;
+                })?;
+        }
         authorization.check().await?;
-        let direct = self
-            .change(|saved| {
+        let direct = {
+            let _stage = crate::send_timing::stage("claudeQueuePersistMs");
+            self.change(|saved| {
                 let c = saved
                     .conversations
                     .get_mut(id)
@@ -768,12 +772,14 @@ impl Claude {
                 c.updated_at = now_ms();
                 Ok(direct)
             })
-            .await?;
+            .await?
+        };
         if direct {
             return self
                 .dispatch_remote(id, &client_id, process, false, authorization, true)
                 .await;
         }
+        crate::send_timing::set_delivery_state("queued");
         self.remote_queue_changed(id).await;
         let c = self.conversation(id).await?;
         let mut result = c.queue_snapshot(&self.epoch);
@@ -799,6 +805,7 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         self.check_permanent_deletion(id).await?;
         let admission = async {
+            let _stage = crate::send_timing::stage("claudeAdmissionMs");
             authorization.check().await?;
             self.change(|saved| {
                 let c = saved
@@ -889,6 +896,7 @@ impl Claude {
             // 用户要求权限不能阻断消息：普通投递交由连接端确认或登记待生效，原生审批和草稿继续保留；
             // 显式 next 引导仍不改写当前轮次权限。
             if !steer {
+                let _stage = crate::send_timing::stage("claudeApplyPermissionsMs");
                 apply_permissions(process, &mut c, &message.payload, authorization).await?;
             }
             let catalog = normalize_models(&process.initialization);
@@ -916,8 +924,10 @@ impl Claude {
                 });
             // 待确认目标与实际模型分开保存；用户明确重新选择原值时也须交给 CLI，不能按旧实际值跳过。
             if model != c.model || effort != c.effort || explicit_pending_setting {
+                let _stage = crate::send_timing::stage("claudeApplyModelMs");
                 apply_model(process, &mut c, &message.payload, authorization).await?;
             }
+            crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
             self.change(|saved| {
                 let current = saved
                     .conversations
@@ -929,6 +939,10 @@ impl Claude {
                 Ok(())
             })
             .await?;
+            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+                controller.send_timing_tracker.register_current(id, None);
+            }
+            let _send_stage = crate::send_timing::stage("claudeSharedSendMs");
             process
                 .control(
                     json!({"subtype":"shared_send","client_id":message.id,
@@ -941,6 +955,7 @@ impl Claude {
                 .await
         }
         .await;
+        let finalize_started = std::time::Instant::now();
         let not_sent = result.as_ref().err().is_some_and(|e| {
             e.downcast_ref::<ApiError>()
                 .is_some_and(|e| !e.outcome_unknown)
@@ -1057,6 +1072,10 @@ impl Claude {
             dispatched_unknown(ApiError::new(503, format!("消息投递状态保存失败：{e}")))
         })?;
         self.remote_queue_changed(id).await;
+        crate::send_timing::record_stage("claudeFinalizeQueueMs", finalize_started.elapsed());
+        if deferred {
+            crate::send_timing::set_delivery_state("queued");
+        }
         result?;
         let c = self.conversation(id).await?;
         let mut response = c.queue_snapshot(&self.epoch);

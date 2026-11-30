@@ -1,0 +1,1006 @@
+//! 会话发送分阶段耗时统计：记录 Codex、Claude、Antigravity 在点击发送（send/create/setGoal）时
+//! 前后端各阶段耗时及首个原生输出延迟，统一写入诊断日志（codex-elves.log）以便后续性能优化分析。
+//! 严禁记录用户消息正文、附件内容、文件路径或凭据等敏感信息，仅记录结构化 ID、枚举、计数与毫秒耗时。
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use serde_json::{Map, Value, json};
+
+use crate::{ApiError, Device, WebState, authorized, diagnostic_log};
+
+pub(crate) const MAX_CLIENT_BODY_BYTES: usize = 8 * 1024;
+const MAX_DURATION_MS: u64 = 86_400_000;
+const MAX_PENDING_TURNS: usize = 128;
+const PENDING_TURN_TTL: Duration = Duration::from_secs(300);
+
+tokio::task_local! {
+    static CURRENT: Arc<Collector>;
+}
+
+#[derive(Debug, Default)]
+struct TimingState {
+    request_id: String,
+    action: String,
+    backend: String,
+    instance_id: String,
+    thread_id: String,
+    turn_id: String,
+    device_id: String,
+    desktop_channel: bool,
+    model: String,
+    reasoning_effort: String,
+    permission_mode: String,
+    outcome: String,
+    delivery_state: String,
+    confirm_by: String,
+    cold_start: Option<bool>,
+    error_code: Option<u16>,
+    prompt_chars: u64,
+    image_count: u64,
+    file_count: u64,
+    returned_pending_after_ms: Option<u64>,
+    dispatched_at: Option<Instant>,
+    /// 内部以微秒累计，输出时四舍五入为整数毫秒，避免多次短调用截断成 0ms。
+    stages_us: BTreeMap<&'static str, u128>,
+    emitted: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Collector {
+    started_at: Instant,
+    state: Mutex<TimingState>,
+}
+
+impl Collector {
+    pub(crate) fn new(
+        request_id: String,
+        action: String,
+        device_id: String,
+        desktop_channel: bool,
+        payload: &Value,
+        started_at: Instant,
+    ) -> Arc<Self> {
+        let prompt_chars = payload["prompt"]
+            .as_str()
+            .map(|s| s.chars().count() as u64)
+            .unwrap_or(0);
+        let image_count = payload["images"]
+            .as_array()
+            .map_or(0, |arr| arr.len() as u64);
+        let file_count = payload["files"]
+            .as_array()
+            .map_or(0, |arr| arr.len() as u64);
+        let thread_id = payload["threadId"].as_str().unwrap_or("").to_owned();
+        let instance_id = payload["instanceId"].as_str().unwrap_or("").to_owned();
+        let backend = infer_backend(payload);
+        let model = payload["model"].as_str().unwrap_or("").to_owned();
+        let reasoning_effort = payload["reasoningEffort"].as_str().unwrap_or("").to_owned();
+        let permission_mode = payload["permissionMode"].as_str().unwrap_or("").to_owned();
+        Arc::new(Self {
+            started_at,
+            state: Mutex::new(TimingState {
+                request_id,
+                action,
+                backend,
+                instance_id,
+                thread_id,
+                device_id,
+                desktop_channel,
+                model,
+                reasoning_effort,
+                permission_mode,
+                prompt_chars,
+                image_count,
+                file_count,
+                ..TimingState::default()
+            }),
+        })
+    }
+
+    pub(crate) fn add_stage_duration(&self, name: &'static str, duration: Duration) {
+        if let Ok(mut state) = self.state.lock() {
+            *state.stages_us.entry(name).or_insert(0) += duration.as_micros();
+        }
+    }
+
+    pub(crate) fn set_backend(&self, backend: &str) {
+        if !backend.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.backend = backend.to_owned();
+        }
+    }
+
+    pub(crate) fn set_instance_id(&self, instance_id: &str) {
+        if !instance_id.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.instance_id = instance_id.to_owned();
+        }
+    }
+
+    pub(crate) fn set_thread_id(&self, thread_id: &str) {
+        if !thread_id.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.thread_id = thread_id.to_owned();
+        }
+    }
+
+    pub(crate) fn set_turn_id(&self, turn_id: &str) {
+        if !turn_id.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.turn_id = turn_id.to_owned();
+        }
+    }
+
+    pub(crate) fn set_model_and_effort(&self, model: &str, effort: &str, permission_mode: Option<&str>) {
+        if let Ok(mut state) = self.state.lock() {
+            if !model.is_empty() {
+                state.model = model.to_owned();
+            }
+            if !effort.is_empty() {
+                state.reasoning_effort = effort.to_owned();
+            }
+            if let Some(mode) = permission_mode.filter(|m| !m.is_empty()) {
+                state.permission_mode = mode.to_owned();
+            }
+        }
+    }
+
+    pub(crate) fn set_cold_start(&self, cold: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            // 同一请求里只要任一环节发生了冷启动，即记为 coldStart=true；仅在尚未标记时写 false。
+            if cold || state.cold_start.is_none() {
+                state.cold_start = Some(cold);
+            }
+        }
+    }
+
+    pub(crate) fn set_confirm_by(&self, confirm_by: &str) {
+        if !confirm_by.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.confirm_by = confirm_by.to_owned();
+        }
+    }
+
+    pub(crate) fn set_delivery_state(&self, delivery_state: &str) {
+        if !delivery_state.is_empty()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.delivery_state = delivery_state.to_owned();
+        }
+    }
+
+    pub(crate) fn mark_dispatched(&self) -> Instant {
+        let now = Instant::now();
+        if let Ok(mut state) = self.state.lock() {
+            state.dispatched_at.get_or_insert(now);
+        }
+        now
+    }
+
+    pub(crate) fn mark_returned_pending(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .returned_pending_after_ms
+                .get_or_insert_with(|| duration_ms(self.started_at.elapsed()));
+        }
+    }
+
+    pub(crate) fn snapshot_for_tracker(&self) -> Option<(String, String, String, String, Instant, Instant)> {
+        let state = self.state.lock().ok()?;
+        let dispatched = state.dispatched_at.unwrap_or_else(Instant::now);
+        Some((
+            state.request_id.clone(),
+            state.action.clone(),
+            state.backend.clone(),
+            state.instance_id.clone(),
+            self.started_at,
+            dispatched,
+        ))
+    }
+
+    pub(crate) fn absorb_response(&self, receipt_state: &str, result: Option<&Value>, error_code: Option<u16>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !receipt_state.is_empty() {
+            state.outcome = receipt_state.to_owned();
+        }
+        if let Some(code) = error_code {
+            state.error_code = Some(code);
+        }
+        if let Some(value) = result {
+            if state.thread_id.is_empty()
+                && let Some(id) = value["threadId"]
+                    .as_str()
+                    .or_else(|| value["conversationId"].as_str())
+                    .filter(|s| !s.is_empty())
+            {
+                state.thread_id = id.to_owned();
+            }
+            if state.turn_id.is_empty()
+                && let Some(id) = value["turnId"].as_str().filter(|s| !s.is_empty())
+            {
+                state.turn_id = id.to_owned();
+            }
+            if state.delivery_state.is_empty() {
+                if value["queued"] == true || value["deliveryState"] == "queued" {
+                    state.delivery_state = "queued".to_owned();
+                } else if let Some(ds) = value["deliveryState"].as_str().filter(|s| !s.is_empty()) {
+                    state.delivery_state = ds.to_owned();
+                } else if value["ok"] == true {
+                    state.delivery_state = "accepted".to_owned();
+                }
+            }
+            if state.error_code.is_none()
+                && let Some(code) = value["code"].as_u64().and_then(|c| u16::try_from(c).ok())
+            {
+                state.error_code = Some(code);
+            }
+        }
+    }
+
+    pub(crate) fn emit(&self) {
+        let payload = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.emitted {
+                return;
+            }
+            state.emitted = true;
+            let total_ms = duration_ms(self.started_at.elapsed());
+            let mut stages = Map::new();
+            for (name, micros) in &state.stages_us {
+                stages.insert((*name).to_owned(), json!(micros_to_ms(*micros)));
+            }
+            let mut detail = Map::new();
+            detail.insert("requestId".into(), json!(state.request_id));
+            detail.insert("action".into(), json!(state.action));
+            detail.insert("backend".into(), json!(state.backend));
+            if !state.instance_id.is_empty() {
+                detail.insert("instanceId".into(), json!(state.instance_id));
+            }
+            if !state.thread_id.is_empty() {
+                detail.insert("threadId".into(), json!(state.thread_id));
+            }
+            if !state.turn_id.is_empty() {
+                detail.insert("turnId".into(), json!(state.turn_id));
+            }
+            detail.insert("deviceId".into(), json!(state.device_id));
+            detail.insert("desktopChannel".into(), json!(state.desktop_channel));
+            detail.insert(
+                "outcome".into(),
+                json!(if state.outcome.is_empty() {
+                    "unknown"
+                } else {
+                    state.outcome.as_str()
+                }),
+            );
+            if !state.delivery_state.is_empty() {
+                detail.insert("deliveryState".into(), json!(state.delivery_state));
+            }
+            if let Some(cold) = state.cold_start {
+                detail.insert("coldStart".into(), json!(cold));
+            }
+            if !state.confirm_by.is_empty() {
+                detail.insert("confirmBy".into(), json!(state.confirm_by));
+            }
+            if !state.model.is_empty() {
+                detail.insert("model".into(), json!(truncate_token(&state.model, 128)));
+            }
+            if !state.reasoning_effort.is_empty() {
+                detail.insert(
+                    "reasoningEffort".into(),
+                    json!(truncate_token(&state.reasoning_effort, 64)),
+                );
+            }
+            if !state.permission_mode.is_empty() {
+                detail.insert(
+                    "permissionMode".into(),
+                    json!(truncate_token(&state.permission_mode, 64)),
+                );
+            }
+            if let Some(code) = state.error_code {
+                detail.insert("errorCode".into(), json!(code));
+            }
+            detail.insert("promptChars".into(), json!(state.prompt_chars));
+            detail.insert("imageCount".into(), json!(state.image_count));
+            detail.insert("fileCount".into(), json!(state.file_count));
+            if let Some(pending_ms) = state.returned_pending_after_ms {
+                detail.insert("returnedPendingAfterMs".into(), json!(pending_ms));
+            }
+            detail.insert("totalMs".into(), json!(total_ms));
+            detail.insert("stages".into(), Value::Object(stages));
+            Value::Object(detail)
+        };
+        let _ = diagnostic_log::append_diagnostic_log("send_timing.backend", payload);
+    }
+}
+
+pub(crate) fn is_tracked_action(action: &str) -> bool {
+    matches!(action, "send" | "create" | "setGoal")
+}
+
+pub(crate) async fn scope<F: Future>(collector: Arc<Collector>, fut: F) -> F::Output {
+    CURRENT.scope(collector, fut).await
+}
+
+pub(crate) fn current() -> Option<Arc<Collector>> {
+    CURRENT.try_with(Arc::clone).ok()
+}
+
+pub(crate) struct StageGuard {
+    collector: Option<Arc<Collector>>,
+    name: &'static str,
+    started: Instant,
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(collector) = &self.collector {
+            collector.add_stage_duration(self.name, self.started.elapsed());
+        }
+    }
+}
+
+/// 开始一个阶段计时；离开作用域时自动累加到当前发送请求的 `stages` 中。
+pub(crate) fn stage(name: &'static str) -> StageGuard {
+    StageGuard {
+        collector: current(),
+        name,
+        started: Instant::now(),
+    }
+}
+
+pub(crate) fn record_stage(name: &'static str, duration: Duration) {
+    if let Some(collector) = current() {
+        collector.add_stage_duration(name, duration);
+    }
+}
+
+pub(crate) fn set_backend(backend: &str) {
+    if let Some(collector) = current() {
+        collector.set_backend(backend);
+    }
+}
+
+pub(crate) fn set_instance_id(instance_id: &str) {
+    if let Some(collector) = current() {
+        collector.set_instance_id(instance_id);
+    }
+}
+
+pub(crate) fn set_thread_id(thread_id: &str) {
+    if let Some(collector) = current() {
+        collector.set_thread_id(thread_id);
+    }
+}
+
+pub(crate) fn set_turn_id(turn_id: &str) {
+    if let Some(collector) = current() {
+        collector.set_turn_id(turn_id);
+    }
+}
+
+pub(crate) fn set_model_and_effort(model: &str, effort: &str, permission_mode: Option<&str>) {
+    if let Some(collector) = current() {
+        collector.set_model_and_effort(model, effort, permission_mode);
+    }
+}
+
+pub(crate) fn set_cold_start(cold: bool) {
+    if let Some(collector) = current() {
+        collector.set_cold_start(cold);
+    }
+}
+
+pub(crate) fn set_confirm_by(confirm_by: &str) {
+    if let Some(collector) = current() {
+        collector.set_confirm_by(confirm_by);
+    }
+}
+
+pub(crate) fn set_delivery_state(delivery_state: &str) {
+    if let Some(collector) = current() {
+        collector.set_delivery_state(delivery_state);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingTurn {
+    request_id: String,
+    action: String,
+    backend: String,
+    instance_id: String,
+    turn_id: Option<String>,
+    request_started_at: Instant,
+    dispatched_at: Instant,
+    accepted_at: Option<Instant>,
+    registered_at: Instant,
+}
+
+/// 跟踪已派发给引擎的轮次，捕获首个原生输出事件（思考增量、正文增量、非用户消息条目启动或轮次完成），
+/// 写出 `send_timing.first_output`，便于区分“发送受理耗时”与“模型首响应耗时”。
+#[derive(Debug, Default)]
+pub(crate) struct FirstOutputTracker {
+    entries: Mutex<HashMap<String, Vec<PendingTurn>>>,
+}
+
+impl FirstOutputTracker {
+    pub(crate) fn register_current(&self, thread_id: &str, turn_id: Option<&str>) {
+        if thread_id.is_empty() {
+            return;
+        }
+        let Some(collector) = current() else {
+            return;
+        };
+        let dispatched_at = collector.mark_dispatched();
+        let Some((request_id, action, backend, instance_id, request_started_at, _)) =
+            collector.snapshot_for_tracker()
+        else {
+            return;
+        };
+        self.register(
+            thread_id,
+            request_id,
+            action,
+            backend,
+            instance_id,
+            turn_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            request_started_at,
+            dispatched_at,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register(
+        &self,
+        thread_id: &str,
+        request_id: String,
+        action: String,
+        backend: String,
+        instance_id: String,
+        turn_id: Option<String>,
+        request_started_at: Instant,
+        dispatched_at: Instant,
+    ) {
+        if thread_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        prune_expired(&mut map, now);
+        let list = map.entry(thread_id.to_owned()).or_default();
+        if let Some(existing) = list.iter_mut().find(|item| item.request_id == request_id) {
+            if turn_id.is_some() {
+                existing.turn_id = turn_id;
+            }
+            existing.dispatched_at = dispatched_at;
+            return;
+        }
+        list.push(PendingTurn {
+            request_id,
+            action,
+            backend,
+            instance_id,
+            turn_id,
+            request_started_at,
+            dispatched_at,
+            accepted_at: None,
+            registered_at: now,
+        });
+        enforce_limit(&mut map);
+    }
+
+    pub(crate) fn bind_turn_and_accepted(&self, thread_id: &str, request_id: &str, turn_id: Option<&str>) {
+        if thread_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.entries.lock() else {
+            return;
+        };
+        let Some(list) = map.get_mut(thread_id) else {
+            return;
+        };
+        if let Some(item) = list.iter_mut().find(|item| item.request_id == request_id) {
+            if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                item.turn_id = Some(tid.to_owned());
+            }
+            item.accepted_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub(crate) fn cancel_request(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.entries.lock() else {
+            return;
+        };
+        map.retain(|_, list| {
+            list.retain(|item| item.request_id != request_id);
+            !list.is_empty()
+        });
+    }
+
+    pub(crate) fn observe(&self, event: &Value) {
+        let Some(method) = event["method"].as_str() else {
+            return;
+        };
+        let is_turn_start = method == "turn/started";
+        let is_output = is_first_output_event(method, event);
+        if !is_turn_start && !is_output {
+            return;
+        }
+        let Some(thread_id) = event["params"]["threadId"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let event_turn_id = event["params"]["turnId"]
+            .as_str()
+            .or_else(|| event["params"]["turn"]["id"].as_str())
+            .filter(|s| !s.is_empty());
+
+        let matched = {
+            let Ok(mut map) = self.entries.lock() else {
+                return;
+            };
+            if map.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            prune_expired(&mut map, now);
+            let Some(list) = map.get_mut(thread_id) else {
+                return;
+            };
+            if is_turn_start {
+                if let Some(tid) = event_turn_id
+                    && let Some(item) = list.iter_mut().find(|item| item.turn_id.is_none())
+                {
+                    item.turn_id = Some(tid.to_owned());
+                }
+                return;
+            }
+            let pos = if let Some(tid) = event_turn_id {
+                list.iter()
+                    .position(|item| item.turn_id.as_deref() == Some(tid))
+                    .or_else(|| list.iter().position(|item| item.turn_id.is_none()))
+            } else {
+                Some(0)
+            };
+            let removed = pos.map(|idx| list.remove(idx));
+            if list.is_empty() {
+                map.remove(thread_id);
+            }
+            removed
+        };
+
+        let Some(entry) = matched else {
+            return;
+        };
+        let now = Instant::now();
+        let mut detail = Map::new();
+        detail.insert("requestId".into(), json!(entry.request_id));
+        detail.insert("action".into(), json!(entry.action));
+        detail.insert("backend".into(), json!(entry.backend));
+        if !entry.instance_id.is_empty() {
+            detail.insert("instanceId".into(), json!(entry.instance_id));
+        }
+        detail.insert("threadId".into(), json!(thread_id));
+        if let Some(tid) = entry.turn_id.as_deref().or(event_turn_id) {
+            detail.insert("turnId".into(), json!(tid));
+        }
+        detail.insert("firstEventMethod".into(), json!(method));
+        if let Some(item_type) = event["params"]["item"]["type"].as_str() {
+            detail.insert("firstItemType".into(), json!(item_type));
+        }
+        detail.insert(
+            "sinceRequestStartMs".into(),
+            json!(duration_ms(now.saturating_duration_since(entry.request_started_at))),
+        );
+        detail.insert(
+            "sinceDispatchMs".into(),
+            json!(duration_ms(now.saturating_duration_since(entry.dispatched_at))),
+        );
+        if let Some(accepted_at) = entry.accepted_at {
+            detail.insert(
+                "sinceAcceptedMs".into(),
+                json!(duration_ms(now.saturating_duration_since(accepted_at))),
+            );
+        }
+        let _ = diagnostic_log::append_diagnostic_log(
+            "send_timing.first_output",
+            Value::Object(detail),
+        );
+    }
+}
+
+fn is_first_output_event(method: &str, event: &Value) -> bool {
+    match method {
+        "item/agentMessage/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "turn/completed" => true,
+        "item/started" | "item/updated" => !matches!(
+            event["params"]["item"]["type"].as_str(),
+            Some("userMessage" | "contextCompaction")
+        ),
+        _ => false,
+    }
+}
+
+fn prune_expired(map: &mut HashMap<String, Vec<PendingTurn>>, now: Instant) {
+    map.retain(|_, list| {
+        list.retain(|item| now.saturating_duration_since(item.registered_at) <= PENDING_TURN_TTL);
+        !list.is_empty()
+    });
+}
+
+fn enforce_limit(map: &mut HashMap<String, Vec<PendingTurn>>) {
+    let total: usize = map.values().map(Vec::len).sum();
+    if total <= MAX_PENDING_TURNS {
+        return;
+    }
+    let mut oldest: Option<(String, usize, Instant)> = None;
+    for (tid, list) in map.iter() {
+        for (idx, item) in list.iter().enumerate() {
+            if oldest
+                .as_ref()
+                .is_none_or(|(_, _, ts)| item.registered_at < *ts)
+            {
+                oldest = Some((tid.clone(), idx, item.registered_at));
+            }
+        }
+    }
+    if let Some((tid, idx, _)) = oldest
+        && let Some(list) = map.get_mut(&tid)
+    {
+        list.remove(idx);
+        if list.is_empty() {
+            map.remove(&tid);
+        }
+    }
+}
+
+fn infer_backend(payload: &Value) -> String {
+    if let Some(backend) = payload["backend"].as_str()
+        && matches!(backend, "codex" | "claude" | "antigravity")
+    {
+        return backend.to_owned();
+    }
+    if let Some(instance) = payload["instanceId"].as_str() {
+        if instance.starts_with("claude:") {
+            return "claude".to_owned();
+        }
+        if instance.starts_with("antigravity:") {
+            return "antigravity".to_owned();
+        }
+        if instance.starts_with("codex:") {
+            return "codex".to_owned();
+        }
+    }
+    if let Some(id) = payload["threadId"].as_str() {
+        if crate::claude::Claude::owns_id(id) {
+            return "claude".to_owned();
+        }
+        if crate::antigravity::Antigravity::owns_id(id) {
+            return "antigravity".to_owned();
+        }
+    }
+    "codex".to_owned()
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    micros_to_ms(duration.as_micros())
+}
+
+fn micros_to_ms(micros: u128) -> u64 {
+    ((micros + 500) / 1000).min(MAX_DURATION_MS as u128) as u64
+}
+
+fn truncate_token(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn valid_id(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'@' | b'/'))
+}
+
+fn bounded_u64(value: &Value, max: u64) -> Option<u64> {
+    value.as_u64().filter(|v| *v <= max)
+}
+
+fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: bool) -> Result<Value, ApiError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiError::new(400, "发送耗时上报格式无效"));
+    };
+    let request_id = obj
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 100))
+        .ok_or_else(|| ApiError::new(400, "缺少有效的 requestId"))?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| is_tracked_action(s))
+        .ok_or_else(|| ApiError::new(400, "发送动作类型无效"))?;
+    let backend = obj
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "codex" | "claude" | "antigravity"))
+        .ok_or_else(|| ApiError::new(400, "会话后端类型无效"))?;
+    let outcome = obj
+        .get("outcome")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "completed" | "queued" | "pending" | "unknown" | "failed" | "aborted"))
+        .unwrap_or("unknown");
+
+    let mut detail = Map::new();
+    detail.insert("requestId".into(), json!(request_id));
+    detail.insert("action".into(), json!(action));
+    detail.insert("backend".into(), json!(backend));
+    detail.insert("deviceId".into(), json!(device.id));
+    detail.insert("desktopChannel".into(), json!(desktop_channel));
+    detail.insert("outcome".into(), json!(outcome));
+
+    if let Some(surface) = obj
+        .get("clientSurface")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "desktop" | "android" | "web"))
+    {
+        detail.insert("clientSurface".into(), json!(surface));
+    }
+    if let Some(instance_id) = obj
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 160))
+    {
+        detail.insert("instanceId".into(), json!(instance_id));
+    }
+    if let Some(thread_id) = obj
+        .get("threadId")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 160))
+    {
+        detail.insert("threadId".into(), json!(thread_id));
+    }
+    if let Some(turn_id) = obj
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 160))
+    {
+        detail.insert("turnId".into(), json!(turn_id));
+    }
+    if let Some(model) = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 128))
+    {
+        detail.insert("model".into(), json!(model));
+    }
+    if let Some(effort) = obj
+        .get("reasoningEffort")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 64))
+    {
+        detail.insert("reasoningEffort".into(), json!(effort));
+    }
+    if let Some(mode) = obj
+        .get("permissionMode")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 64))
+    {
+        detail.insert("permissionMode".into(), json!(mode));
+    }
+    for (field, max) in [
+        ("promptChars", 1_000_000u64),
+        ("imageCount", 128u64),
+        ("fileCount", 512u64),
+        ("errorCode", 999u64),
+        ("totalToAcceptedMs", MAX_DURATION_MS),
+        ("totalToVisibleMs", MAX_DURATION_MS),
+    ] {
+        if let Some(v) = obj.get(field).and_then(|val| bounded_u64(val, max)) {
+            detail.insert(field.into(), json!(v));
+        }
+    }
+    if let Some(raw_stages) = obj.get("stages").and_then(Value::as_object) {
+        let mut stages = Map::new();
+        for allowed in [
+            "precheckMs",
+            "projectTrustMs",
+            "receiptPersistMs",
+            "requestMs",
+            "postSyncMs",
+        ] {
+            if let Some(v) = raw_stages
+                .get(allowed)
+                .and_then(|val| bounded_u64(val, MAX_DURATION_MS))
+            {
+                stages.insert(allowed.into(), json!(v));
+            }
+        }
+        detail.insert("stages".into(), Value::Object(stages));
+    }
+    Ok(Value::Object(detail))
+}
+
+/// 轻量前端发送耗时上报路由：仅接受白名单统计字段，写入同一诊断日志 `codex-elves.log`。
+pub(crate) async fn report(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let device = authorized(&state, &headers).await?;
+    if state.settings.read_only {
+        return Err(ApiError::new(403, "当前为只读访问"));
+    }
+    let detail = sanitize_client_report(&payload, &device, state.desktop)?;
+    let _ = diagnostic_log::append_diagnostic_log("send_timing.client", detail);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collector_records_nested_stages_and_first_output_without_sensitive_prompt() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let log_path = temp.path().join("send-timing.log");
+        diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
+
+        let tracker = FirstOutputTracker::default();
+        let collector = Collector::new(
+            "req-timing-1".into(),
+            "send".into(),
+            "dev-1".into(),
+            true,
+            &json!({
+                "threadId": "antigravity-sess-1",
+                "instanceId": "antigravity:local",
+                "prompt": "秘密正文内容绝不能出现在日志中",
+                "model": "gemini-2.5-pro",
+                "reasoningEffort": "high",
+                "images": [{}],
+            }),
+            Instant::now(),
+        );
+        scope(collector.clone(), async {
+            {
+                let _g = stage("agyEnsureRuntimeMs");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            set_cold_start(true);
+            set_confirm_by("first_event");
+            set_turn_id("agy-turn-1");
+            tracker.register_current("antigravity-sess-1", Some("agy-turn-1"));
+            tracker.bind_turn_and_accepted("antigravity-sess-1", "req-timing-1", Some("agy-turn-1"));
+        })
+        .await;
+        collector.absorb_response(
+            "completed",
+            Some(&json!({"ok": true, "threadId": "antigravity-sess-1", "turnId": "agy-turn-1"})),
+            None,
+        );
+        collector.emit();
+
+        // userMessage 与 contextCompaction 不应提前触发首输出统计。
+        tracker.observe(&json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "antigravity-sess-1",
+                "turnId": "agy-turn-1",
+                "item": { "type": "userMessage" }
+            }
+        }));
+        tracker.observe(&json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "antigravity-sess-1",
+                "turnId": "agy-turn-1",
+                "delta": "hello"
+            }
+        }));
+        // 同一轮后续 delta 不重复记第二条 first_output。
+        tracker.observe(&json!({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "antigravity-sess-1",
+                "turnId": "agy-turn-1",
+                "delta": " world"
+            }
+        }));
+
+        let raw = std::fs::read_to_string(&log_path).expect("read diagnostic log");
+        diagnostic_log::set_diagnostic_log_path_for_tests(None);
+
+        assert!(!raw.contains("秘密正文内容"), "日志中严禁写入用户正文");
+        let records: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid json line"))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "send_timing.backend");
+        assert_eq!(records[0]["detail"]["requestId"], "req-timing-1");
+        assert_eq!(records[0]["detail"]["backend"], "antigravity");
+        assert_eq!(records[0]["detail"]["coldStart"], true);
+        assert_eq!(records[0]["detail"]["confirmBy"], "first_event");
+        assert_eq!(records[0]["detail"]["imageCount"], 1);
+        assert_eq!(records[0]["detail"]["promptChars"], 15);
+        assert!(records[0]["detail"]["stages"]["agyEnsureRuntimeMs"].as_u64().unwrap() >= 4);
+
+        assert_eq!(records[1]["event"], "send_timing.first_output");
+        assert_eq!(records[1]["detail"]["requestId"], "req-timing-1");
+        assert_eq!(records[1]["detail"]["firstEventMethod"], "item/agentMessage/delta");
+        assert!(records[1]["detail"]["sinceDispatchMs"].as_u64().is_some());
+    }
+
+    #[test]
+    fn sanitize_client_report_drops_unknown_fields_and_rejects_invalid_ids() {
+        let device = Device {
+            id: "dev-client".into(),
+            name: "Desktop".into(),
+            token_hash: String::new(),
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            last_seen_at_ms: 0,
+            key_id: String::new(),
+            public_origin: None,
+            client_id_hash: String::new(),
+        };
+        let sanitized = sanitize_client_report(
+            &json!({
+                "requestId": "req-123",
+                "action": "send",
+                "backend": "claude",
+                "instanceId": "claude:Ubuntu:root",
+                "threadId": "claude-abc",
+                "outcome": "completed",
+                "clientSurface": "desktop",
+                "prompt": "严禁透传的正文",
+                "totalToAcceptedMs": 412,
+                "totalToVisibleMs": 456,
+                "stages": {
+                    "precheckMs": 12,
+                    "receiptPersistMs": 8,
+                    "requestMs": 390,
+                    "postSyncMs": 44,
+                    "maliciousStage": 999
+                }
+            }),
+            &device,
+            true,
+        )
+        .expect("valid report");
+        assert!(sanitized.get("prompt").is_none());
+        assert!(sanitized["stages"].get("maliciousStage").is_none());
+        assert_eq!(sanitized["stages"]["requestMs"], 390);
+        assert_eq!(sanitized["deviceId"], "dev-client");
+
+        assert!(
+            sanitize_client_report(
+                &json!({"requestId": "bad id with space", "action": "send", "backend": "codex"}),
+                &device,
+                true
+            )
+            .is_err()
+        );
+    }
+}

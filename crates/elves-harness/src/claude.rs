@@ -2122,12 +2122,22 @@ impl Claude {
     /// 旧版 Elves 的后台任务仍持有会话时，按“已在另一个应用中打开”处理，既不迁移也不停止它们。
     async fn spawn(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
         self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
-        let mut catalog = self.sdk_catalog(c).await?;
-        catalog["permissionModes"] = json!(super::permissions::claude_modes(&c.config).await);
-        let scripts = self.sdk_scripts(&c.config).await?;
+        let catalog = {
+            let _stage = crate::send_timing::stage("claudeSpawnCatalogMs");
+            let mut catalog = self.sdk_catalog(c).await?;
+            catalog["permissionModes"] = json!(super::permissions::claude_modes(&c.config).await);
+            catalog
+        };
+        let scripts = {
+            let _stage = crate::send_timing::stage("claudeSpawnScriptsMs");
+            self.sdk_scripts(&c.config).await?
+        };
         // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
         // 接回自己宿主里仍在执行的 CLI 不受影响（它们按脚本路径识别为本程序所有）。
-        self.ensure_not_held_elsewhere(c).await?;
+        {
+            let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
+            self.ensure_not_held_elsewhere(c).await?;
+        }
         let backend = Arc::new(sdk::WslBackend {
             config: c.config.clone(),
             linux_cwd: c.linux_cwd.clone(),
@@ -2142,6 +2152,7 @@ impl Claude {
                     Some("active" | "blocked")
                 )
                 || c.native_status["background"].is_string());
+        let _stage = crate::send_timing::stage("claudeSpawnLaunchIoMs");
         self.launch_io(c, writer, reader, None, None, Some(catalog), attach)
             .await
     }
@@ -2774,7 +2785,10 @@ impl Claude {
             "远程服务正在关闭，Claude 首条消息尚未发送"
         );
         config.validate()?;
+        crate::send_timing::set_cold_start(true);
+        crate::send_timing::set_instance_id(&config.instance_id());
         if let Some(mode) = payload.get("permissionMode") {
+            let _stage = crate::send_timing::stage("claudeValidatePermMs");
             let mode = super::permissions::validate_mode("claude", mode)?;
             if mode != "configured" {
                 supported_permission_mode(&config, mode).await?;
@@ -2804,9 +2818,11 @@ impl Claude {
         } else {
             None
         };
-        let trust = self
-            .project_trust(config.clone(), cwd, confirmed, Some(authorization))
-            .await?;
+        let trust = {
+            let _stage = crate::send_timing::stage("claudeProjectTrustMs");
+            self.project_trust(config.clone(), cwd, confirmed, Some(authorization))
+                .await?
+        };
         if trust["trusted"] != true {
             return Err(error(
                 409,
@@ -2822,6 +2838,10 @@ impl Claude {
         } else {
             cwd
         };
+        let linux_cwd = {
+            let _stage = crate::send_timing::stage("claudeLinuxCwdMs");
+            Self::linux_cwd(&config, cwd).await?
+        };
         let mut c = Conversation {
             backend: claude_backend(),
             id: format!("claude-{}", uuid::Uuid::new_v4()),
@@ -2831,7 +2851,7 @@ impl Claude {
                 .filter(|s| !s.is_empty())
                 .map_or(Value::Null, |s| json!(s)),
             cwd: cwd.into(),
-            linux_cwd: Self::linux_cwd(&config, cwd).await?,
+            linux_cwd,
             config,
             // 用户要求附件路径不进入会话标题；正文传输仍保留路径，标题只取原始输入。
             title: super::queue_input::prompt(payload)
@@ -2875,17 +2895,28 @@ impl Claude {
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
         };
-        let process = self.spawn(&c).await?;
+        let process = {
+            let _stage = crate::send_timing::stage("claudeSpawnMs");
+            self.spawn(&c).await?
+        };
         // 用户要求实例默认思考深度用于后续新会话；仅首条消息补齐缺省值，显式等级和显式恢复默认保持优先。
-        let catalog = self.model_visibility(&c.config.instance_id(), normalize_models(&process.initialization)).await?;
-        let initial_payload = new_session_model_defaults(payload, &catalog);
-        apply_model(&process, &mut c, &initial_payload, authorization).await?;
+        {
+            let _stage = crate::send_timing::stage("claudeApplyModelMs");
+            let catalog = self.model_visibility(&c.config.instance_id(), normalize_models(&process.initialization)).await?;
+            let initial_payload = new_session_model_defaults(payload, &catalog);
+            apply_model(&process, &mut c, &initial_payload, authorization).await?;
+        }
+        crate::send_timing::set_thread_id(&c.id);
+        crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
         authorization.check().await?;
-        self.change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await?;
+        {
+            let _stage = crate::send_timing::stage("claudePersistConversationMs");
+            self.change(|saved| {
+                saved.conversations.insert(c.id.clone(), c.clone());
+                Ok(())
+            })
+            .await?;
+        }
         self.processes
             .lock()
             .await
@@ -2959,13 +2990,18 @@ impl Claude {
                 .await;
         }
         let lock = self.lock(id).await;
-        let _guard = lock.lock().await;
+        let _guard = {
+            let _stage = crate::send_timing::stage("claudeLockWaitMs");
+            lock.lock().await
+        };
         let mut c = self.conversation(id).await?;
+        crate::send_timing::set_instance_id(&c.config.instance_id());
         // 用户要求别的应用持有会话时不能继续写入；这些动作都会向同一份原生记录追加内容。
         if matches!(
             action,
             "send" | "editMessage" | "compact" | "setGoal" | "updateGoal" | "stopBackgroundTask"
         ) {
+            let _stage = crate::send_timing::stage("claudeExternalHolderCheckMs");
             self.ensure_not_held_elsewhere(&c).await?;
         }
         match action {
@@ -3053,9 +3089,16 @@ impl Claude {
                     .filter(|p| p.channel.live.load(Ordering::Acquire))
                     .cloned();
                 let process = match process {
-                    Some(process) => process,
+                    Some(process) => {
+                        crate::send_timing::set_cold_start(false);
+                        process
+                    }
                     None => {
-                        let process = self.spawn(&c).await?;
+                        crate::send_timing::set_cold_start(true);
+                        let process = {
+                            let _stage = crate::send_timing::stage("claudeSpawnMs");
+                            self.spawn(&c).await?
+                        };
                         self.processes
                             .lock()
                             .await
@@ -3068,20 +3111,30 @@ impl Claude {
                         .enqueue_shared(id, &process, payload, authorization)
                         .await;
                 }
-                apply_permissions(&process, &mut c, payload, authorization).await?;
-                apply_model(&process, &mut c, payload, authorization).await?;
-                self.change(|saved| {
-                    // CLI 可在网页切换模型期间继续产生消息；只更新设置，不能用旧快照覆盖实时历史。
-                    let current = saved
-                        .conversations
-                        .get_mut(id)
-                        .context("Claude 会话不存在")?;
-                    current.model = c.model;
-                    current.effort = c.effort;
-                    current.permission_mode = c.permission_mode;
-                    Ok(())
-                })
-                .await?;
+                {
+                    let _stage = crate::send_timing::stage("claudeApplyPermissionsMs");
+                    apply_permissions(&process, &mut c, payload, authorization).await?;
+                }
+                {
+                    let _stage = crate::send_timing::stage("claudeApplyModelMs");
+                    apply_model(&process, &mut c, payload, authorization).await?;
+                }
+                crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+                {
+                    let _stage = crate::send_timing::stage("claudePersistConversationMs");
+                    self.change(|saved| {
+                        // CLI 可在网页切换模型期间继续产生消息；只更新设置，不能用旧快照覆盖实时历史。
+                        let current = saved
+                            .conversations
+                            .get_mut(id)
+                            .context("Claude 会话不存在")?;
+                        current.model = c.model;
+                        current.effort = c.effort;
+                        current.permission_mode = c.permission_mode;
+                        Ok(())
+                    })
+                    .await?;
+                }
                 self.start_turn(id, &process, content, payload, authorization)
                     .await
             }
@@ -3463,14 +3516,23 @@ impl Claude {
         .await?;
         self.publish(json!({"method":"turn/started","params":{"threadId":id,"turn":turn}}));
         let native_id = self.conversation(id).await?.native_id;
-        if let Err(failure) = process
-            .write(
-                json!({"type":"user","session_id":native_id,
-            "uuid":user_id,"parent_tool_use_id":null,"message":{"role":"user","content":content}}),
-                Some(authorization),
-            )
-            .await
-        {
+        crate::send_timing::set_turn_id(&turn_id);
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller
+                .send_timing_tracker
+                .register_current(id, Some(&turn_id));
+        }
+        let write_result = {
+            let _stage = crate::send_timing::stage("claudeWriteInputMs");
+            process
+                .write(
+                    json!({"type":"user","session_id":native_id,
+                "uuid":user_id,"parent_tool_use_id":null,"message":{"role":"user","content":content}}),
+                    Some(authorization),
+                )
+                .await
+        };
+        if let Err(failure) = write_result {
             let _ = self
                 .finish(
                     id,

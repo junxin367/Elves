@@ -62,14 +62,16 @@ impl CodexHarness {
         }
         let id = required(&payload, "threadId")?.to_owned();
         // 所有写入口先核对持久主会话；子智能体只读查看不能通过自行构造请求变成写入或接管。
-        let identity = self
-            .runtime
-            .request(
-                "thread/read",
-                json!({"threadId":id,"includeTurns":false}),
-                None,
-            )
-            .await?;
+        let identity = {
+            let _stage = crate::send_timing::stage("codexReadIdentityMs");
+            self.runtime
+                .request(
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":false}),
+                    None,
+                )
+                .await?
+        };
         normalize_session_response(&identity)?;
         if let Some(parent) = attached_parent_id(&identity["thread"]) {
             if action == "closeSideThread" {
@@ -343,7 +345,10 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         inputs(&payload)?;
-        let direct = !self.send_is_running(id, fresh_thread).await?;
+        let direct = {
+            let _stage = crate::send_timing::stage("codexCheckRunningMs");
+            !self.send_is_running(id, fresh_thread).await?
+        };
         let anchor = if direct {
             None
         } else {
@@ -351,6 +356,7 @@ impl CodexHarness {
         };
         let mut message = Queued::new(payload, authorization);
         let client_id = message.payload["clientUserMessageId"].clone();
+        let store_commit_started = std::time::Instant::now();
         let mut store = self.store.lock().await;
         if let Some(previous) = store.data.sent.get(&sent_key(id, &message.payload)) {
             if store
@@ -417,9 +423,11 @@ impl CodexHarness {
             })
         })?;
         drop(store);
+        crate::send_timing::record_stage("codexStoreCommitMs", store_commit_started.elapsed());
         if direct {
             return self.dispatch_direct(id, &message, authorization).await;
         }
+        crate::send_timing::set_delivery_state("queued");
         self.queue_changed(id).await;
         let mut response = self.queue(id).await;
         response["messageId"] = json!(&message.id);
@@ -478,17 +486,21 @@ impl CodexHarness {
         let mut attempted = false;
         let mut deferred_anchor = None;
         let result: anyhow::Result<Option<Value>> = async {
-            let fresh = self
-                .runtime
-                .request(
-                    "thread/read",
-                    json!({"threadId":id,"includeTurns":false}),
-                    None,
-                )
-                .await?;
-            normalize_session_response(&fresh)?;
-            // 准备之后再检查；只有此时明确开始执行，才把本次意图转换为真正的队列消息。
-            if self.send_is_running(id, &fresh["thread"]).await? {
+            let still_running = {
+                let _stage = crate::send_timing::stage("codexRecheckThreadMs");
+                let fresh = self
+                    .runtime
+                    .request(
+                        "thread/read",
+                        json!({"threadId":id,"includeTurns":false}),
+                        None,
+                    )
+                    .await?;
+                normalize_session_response(&fresh)?;
+                // 准备之后再检查；只有此时明确开始执行，才把本次意图转换为真正的队列消息。
+                self.send_is_running(id, &fresh["thread"]).await?
+            };
+            if still_running {
                 deferred_anchor = Some(self.queue_anchor(id).await.unwrap_or((None, false)));
                 return Ok(None);
             }
@@ -499,6 +511,7 @@ impl CodexHarness {
                 .map(Some)
         }
         .await;
+        let post_commit_started = std::time::Instant::now();
         self.store.lock().await.commit(|data| {
             match &result {
                 Ok(Some(response)) => {
@@ -544,9 +557,11 @@ impl CodexHarness {
             Ok(())
         })?;
         self.queue_changed(id).await;
+        crate::send_timing::record_stage("codexPostStartMs", post_commit_started.elapsed());
         if let Some(response) = result? {
             return Ok(response);
         }
+        crate::send_timing::set_delivery_state("queued");
         let mut response = self.queue(id).await;
         response["messageId"] = json!(message.id);
         response["clientUserMessageId"] = message.payload["clientUserMessageId"].clone();
@@ -572,9 +587,12 @@ impl CodexHarness {
         input: Vec<Value>,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        self.restore_compaction_model_if_needed(id, Some(authorization))
-            .await?;
-        self.ensure_loaded(id, authorization).await?;
+        {
+            let _stage = crate::send_timing::stage("codexEnsureLoadedMs");
+            self.restore_compaction_model_if_needed(id, Some(authorization))
+                .await?;
+            self.ensure_loaded(id, authorization).await?;
+        }
         self.store.lock().await.commit(|data| {
             data.thread_devices
                 .insert(id.to_owned(), authorization.device.id.clone());
@@ -608,11 +626,23 @@ impl CodexHarness {
         // Fast 按保存成功后的偏好在新轮次派发时读取，排队消息不冻结入队时的旧档位。
         self.apply_fast_to_turn(id, &mut params).await?;
         let applied_tier = params["serviceTier"].clone();
-        let response = self
-            .runtime
-            .request("turn/start", params, Some(authorization))
-            .await?;
+        crate::send_timing::set_model_and_effort(
+            params["model"].as_str().unwrap_or(""),
+            params["effort"].as_str().unwrap_or(""),
+            payload["permissionMode"].as_str(),
+        );
+        if let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
+            controller.send_timing_tracker.register_current(id, None);
+        }
+        let response = {
+            let _stage = crate::send_timing::stage("codexTurnStartMs");
+            self.runtime
+                .request("turn/start", params, Some(authorization))
+                .await?
+        };
         let turn_id = required(&response["turn"], "id")?;
+        crate::send_timing::set_turn_id(turn_id);
+        let post_started = std::time::Instant::now();
         self.remember_queue_wait(id, Some(turn_id.to_owned()), false)
             .await?;
         self.projection.lock().await.started(id, turn_id);
@@ -626,6 +656,7 @@ impl CodexHarness {
         }
         self.remember_settings(id, &remembered).await?;
         self.name_persistent_side(id, payload, authorization).await;
+        crate::send_timing::record_stage("codexPostStartMs", post_started.elapsed());
         Ok(
             json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn_id,
             "clientUserMessageId":payload["clientUserMessageId"],"deliveryState":"accepted",
@@ -668,8 +699,12 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         inputs(payload)?;
+        crate::send_timing::set_cold_start(true);
         // 用户要求远程独立运行：新建时按原生配置解析默认值，并在派发前重新核对目标项目；显式草稿选择始终优先。
-        let (defaults, config) = self.creation_defaults(payload).await?;
+        let (defaults, config) = {
+            let _stage = crate::send_timing::stage("codexDefaultsMs");
+            self.creation_defaults(payload).await?
+        };
         let mut resolved = payload.clone();
         for key in ["model", "reasoningEffort", "permissionMode"] {
             if resolved[key].as_str().is_none_or(|value| value.is_empty())
@@ -687,7 +722,8 @@ impl CodexHarness {
             self.validate_fast_model(required(payload, "model")?)
                 .await?;
         }
-        let (cwd, project_id) =
+        let (cwd, project_id) = {
+            let _stage = crate::send_timing::stage("codexProjectResolveMs");
             if let Some(id) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
                 // App 独有项目仅在明确发送时经原生幂等接口登记；创建仍使用核对后的引擎项目 ID。
                 let (cwd, server_id) = self.creation_project(id, authorization).await?;
@@ -699,7 +735,8 @@ impl CodexHarness {
                     .join(uuid::Uuid::new_v4().to_string());
                 std::fs::create_dir_all(&directory)?;
                 (directory.to_string_lossy().into_owned(), None)
-            };
+            }
+        };
         let mut params = json!({"cwd":cwd,"ephemeral":false,"threadSource":"user"});
         if let Some(project_id) = project_id {
             params["projectId"] = json!(project_id);
@@ -719,26 +756,35 @@ impl CodexHarness {
         }
         super::super::instance_settings::apply_codex_compaction_default(&config, &mut params);
         let start_model = params["model"].as_str().map(str::to_owned);
-        self.apply_auto_compact(&config, start_model.as_deref(), &mut params)
-            .await;
-        let response = self
-            .runtime
-            .request("thread/start", params, Some(authorization))
-            .await?;
+        {
+            let _stage = crate::send_timing::stage("codexAutoCompactMs");
+            self.apply_auto_compact(&config, start_model.as_deref(), &mut params)
+                .await;
+        }
+        let response = {
+            let _stage = crate::send_timing::stage("codexThreadStartMs");
+            self.runtime
+                .request("thread/start", params, Some(authorization))
+                .await?
+        };
         let id = required(&response["thread"], "id")?.to_owned();
-        self.catalog
-            .observe(&json!({
-                "method":"thread/started","params":{"thread":response["thread"]}
-            }))
-            .await;
-        let mut initial_settings = response.clone();
-        // 新会话的 Fast 仅取本次草稿；后续新会话仍默认关闭，不继承全局或其它会话。
-        initial_settings["fastMode"] = json!(payload["fastMode"] == true);
-        self.remember_settings(&id, &initial_settings).await?;
-        self.loaded.lock().await.insert(
-            id.clone(),
-            self.runtime.connection().await?.generation.clone(),
-        );
+        crate::send_timing::set_thread_id(&id);
+        {
+            let _stage = crate::send_timing::stage("codexRememberSettingsMs");
+            self.catalog
+                .observe(&json!({
+                    "method":"thread/started","params":{"thread":response["thread"]}
+                }))
+                .await;
+            let mut initial_settings = response.clone();
+            // 新会话的 Fast 仅取本次草稿；后续新会话仍默认关闭，不继承全局或其它会话。
+            initial_settings["fastMode"] = json!(payload["fastMode"] == true);
+            self.remember_settings(&id, &initial_settings).await?;
+            self.loaded.lock().await.insert(
+                id.clone(),
+                self.runtime.connection().await?.generation.clone(),
+            );
+        }
         let mut first = payload.clone();
         first["threadId"] = json!(&id);
         first["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());

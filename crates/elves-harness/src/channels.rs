@@ -170,6 +170,7 @@ pub(super) fn request_path(method: &Method, path: &str) -> bool {
                 path,
                 "/api/logout"
                     | "/api/diagnostics"
+                    | "/api/diagnostics/send-timing"
                     | "/api/settings/instructions"
                     // 实例设置包含写操作，只能走提交通道，不能按只读请求自动重试。
                     | "/api/settings/instance"
@@ -246,6 +247,7 @@ impl HarnessController {
 
     pub(super) fn publish_event(&self, mut event: Value) {
         self.conversation_naming.observe(&event);
+        self.send_timing_tracker.observe(&event);
         let mut journal = self
             .channels
             .journal

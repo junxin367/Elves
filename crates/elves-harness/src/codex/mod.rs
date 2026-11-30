@@ -1013,8 +1013,11 @@ impl CodexHarness {
     ) -> anyhow::Result<()> {
         let connection = self.runtime.connection().await?;
         if self.loaded.lock().await.get(id) == Some(&connection.generation) {
+            crate::send_timing::set_cold_start(false);
             return Ok(());
         }
+        crate::send_timing::set_cold_start(true);
+        let resume_config_started = std::time::Instant::now();
         // 仅写操作才 resume；读取不抢占桌面会话，底层 writer lock 决定最终归属。
         let identity = self.runtime.read(
             "thread/read", json!({"threadId":id,"includeTurns":false}),
@@ -1062,14 +1065,17 @@ impl CodexHarness {
             .map(str::to_owned);
         self.apply_auto_compact(&config, resume_model.as_deref(), &mut params)
             .await;
-        let response = self
-            .runtime
-            .request(
-                "thread/resume",
-                params,
-                Some(guard),
-            )
-            .await?;
+        crate::send_timing::record_stage("codexResumeConfigMs", resume_config_started.elapsed());
+        let response = {
+            let _stage = crate::send_timing::stage("codexThreadResumeMs");
+            self.runtime
+                .request(
+                    "thread/resume",
+                    params,
+                    Some(guard),
+                )
+                .await?
+        };
         if pending_restore.is_some() {
             self.store.lock().await.commit(|data| {
                 data.compaction_model_restores.remove(id);

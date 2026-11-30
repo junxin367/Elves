@@ -433,7 +433,7 @@ pub(crate) struct Antigravity {
     lifecycle_gate: RwLock<()>,
     epoch: String,
     request_revision: AtomicU64,
-    prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<(), ApiError>>>>,
+    prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<&'static str, ApiError>>>>,
 }
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -1911,41 +1911,62 @@ impl Antigravity {
         system_prompt_append: Option<&str>,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value, AcpChannels)> {
         let effective_cwd = c.effective_cwd().to_owned();
-        let gemini_root = self.resolve_gemini_root(&c.config).await;
-        let app_data_dir = if create_new || c.native_id.is_empty() {
-            None
-        } else {
-            Self::resolve_session_app_data_dir(gemini_root.clone(), &c.native_id).await
+        let (gemini_root, app_data_dir, account, dangerously_skip_permissions, auto_compact_override) = {
+            let _stage = crate::send_timing::stage("agyResolveEnvMs");
+            let gemini_root = self.resolve_gemini_root(&c.config).await;
+            let app_data_dir = if create_new || c.native_id.is_empty() {
+                None
+            } else {
+                Self::resolve_session_app_data_dir(gemini_root.clone(), &c.native_id).await
+            };
+            // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
+            let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {
+                Some(self.quota_identity(&c.config).await)
+            } else { None };
+            let dangerously_skip_permissions = c.permission_mode.as_deref() == Some("bypassPermissions");
+            let auto_compact_override = super::instance_settings::antigravity_auto_compact_override(
+                &self.directory,
+                &c.config.instance_id(),
+            )?;
+            (gemini_root, app_data_dir, account, dangerously_skip_permissions, auto_compact_override)
         };
-        // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
-        let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {
-            Some(self.quota_identity(&c.config).await)
-        } else { None };
-        let dangerously_skip_permissions = c.permission_mode.as_deref() == Some("bypassPermissions");
-        let auto_compact_override = super::instance_settings::antigravity_auto_compact_override(
-            &self.directory,
-            &c.config.instance_id(),
-        )?;
-        let (client, mut channels) = AcpClient::spawn(
-            &c.config,
-            &c.cwd,
-            &c.linux_cwd,
-            app_data_dir,
-            dangerously_skip_permissions,
-            auto_compact_override.as_deref(),
-        )
-        .await?;
+        let (client, mut channels) = {
+            let _stage = crate::send_timing::stage("agyAcpSpawnMs");
+            AcpClient::spawn(
+                &c.config,
+                &c.cwd,
+                &c.linux_cwd,
+                app_data_dir,
+                dangerously_skip_permissions,
+                auto_compact_override.as_deref(),
+            )
+            .await?
+        };
         let setup_res = async {
-            let init = client.initialize().await?;
-            let auth = client.authenticate("oauth-personal").await?;
+            let init = {
+                let _stage = crate::send_timing::stage("agyAcpInitializeMs");
+                client.initialize().await?
+            };
+            let auth = {
+                let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
+                client.authenticate("oauth-personal").await?
+            };
             let setup = if create_new || c.native_id.is_empty() {
+                let _stage = crate::send_timing::stage("agyAcpSessionNewMs");
                 client
                     .session_new(&effective_cwd, system_prompt_append)
                     .await?
             } else {
-                match client.session_resume(&c.native_id, &effective_cwd).await {
+                let resume_res = {
+                    let _stage = crate::send_timing::stage("agyAcpSessionResumeMs");
+                    client.session_resume(&c.native_id, &effective_cwd).await
+                };
+                match resume_res {
                     Ok(res) => res,
-                    Err(_) => client.session_load(&c.native_id, &effective_cwd).await?,
+                    Err(_) => {
+                        let _stage = crate::send_timing::stage("agyAcpSessionLoadMs");
+                        client.session_load(&c.native_id, &effective_cwd).await?
+                    }
                 }
             };
             let tier=projection::extract_tier(&auth).or_else(||projection::extract_tier(&setup));
@@ -1955,6 +1976,7 @@ impl Antigravity {
         let (init, setup) = match setup_res {
             Ok((init,setup,tier)) => {
                 if let Some(account) = &account {
+                    let _stage = crate::send_timing::stage("agyQuotaRememberMs");
                     self.remember_quota_login(&c.config,&account.scope,&client,tier.as_ref()).await;
                 }
                 (init,setup)
@@ -1999,6 +2021,7 @@ impl Antigravity {
         create_new: bool,
         system_prompt_append: Option<&str>,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        let _ensure_stage = crate::send_timing::stage("agyEnsureRuntimeMs");
         self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
         let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
         // 克隆后立即释放表锁；后续切换启动参数会移除旧连接，不能在同一分支重复持锁。
@@ -2008,16 +2031,20 @@ impl Antigravity {
             && existing.client.is_live()
         {
             if existing.dangerously_skip_permissions == want_skip || c.active() {
+                crate::send_timing::set_cold_start(false);
                 return Ok((existing, Value::Null));
             }
             // 切入或切出“无限制模式”需调整官方 `--dangerously-skip-permissions` 启动参数：
             // 仅在会话空闲时优雅关闭旧连接并用 session/resume 接回，不中断正在执行的任务。
+            let _close_stage = crate::send_timing::stage("agyRuntimeReuseCloseMs");
             if let Some(old_rt) = self.runtimes.lock().await.remove(&c.id) {
                 let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
                 old_rt.client.close().await;
             }
         }
+        crate::send_timing::set_cold_start(true);
         if !create_new && !c.native_id.is_empty() {
+            let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
             self.ensure_not_externally_occupied(c).await?;
         }
         let (runtime, setup, channels) = self
@@ -2083,7 +2110,7 @@ impl Antigravity {
         if matches!(update["sessionUpdate"].as_str(),
             Some("agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought" | "tool_call"))
         {
-            self.confirm_active_turn_message(thread_id).await;
+            self.confirm_active_turn_message(thread_id, "first_event").await;
         }
         let now = now_ms();
         let mut events = Vec::new();
@@ -2240,7 +2267,7 @@ impl Antigravity {
         let turn_id = self.conversation(thread_id).await.ok().and_then(|c|
             c.active_turn_id.or_else(|| c.turns.last().and_then(|turn| turn["id"].as_str()).map(str::to_owned)));
         if let Some(turn_id) = &turn_id {
-            self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id)).await;
+            self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id), "approval_or_form").await;
         }
         self.requests
             .lock()
@@ -2383,6 +2410,7 @@ impl Antigravity {
         c: &mut Conversation,
         payload: &Value,
     ) -> anyhow::Result<()> {
+        let _apply_stage = crate::send_timing::stage("agyApplyOptionsMs");
         if let Some(restore) = c.compaction_model_restore.take() {
             // 若上次手动压缩切模型后尚未切回（例如服务重启或连接中断），下次发送前先按原模型恢复。
             if c.model.is_empty() && !restore.original_model.is_empty() {
@@ -2401,10 +2429,13 @@ impl Antigravity {
             .filter(|s| !s.is_empty())
         {
             let changing_model = model != c.model;
-            let updated = runtime
-                .client
-                .session_set_config_option(&runtime.native_session_id, "model", model)
-                .await?;
+            let updated = {
+                let _stage = crate::send_timing::stage("agySetModelMs");
+                runtime
+                    .client
+                    .session_set_config_option(&runtime.native_session_id, "model", model)
+                    .await?
+            };
             c.model = model.to_owned();
             // 更换模型后采用该模型实际返回的默认思考深度；无 thought_level 的模型不能继承旧模型等级。
             restore_effort = !changing_model;
@@ -2423,6 +2454,7 @@ impl Antigravity {
             .filter(|s| !s.is_empty())
         {
             // 用户选择必须以原生成功回执为准；重连后也重新应用，不能拿本地保存值当作实际状态。
+            let _stage = crate::send_timing::stage("agySetEffortMs");
             runtime
                 .client
                 .session_set_config_option(&runtime.native_session_id, "thought_level", effort)
@@ -2440,6 +2472,7 @@ impl Antigravity {
                 return Err(error(409, "权限模式将在当前任务结束并重新连接后生效"));
             }
             if mode != "bypassPermissions" {
+                let _stage = crate::send_timing::stage("agySetModeMs");
                 Self::set_native_mode(runtime, mode).await?;
             }
             c.permission_mode = Some(mode.to_owned());
@@ -2823,6 +2856,8 @@ impl Antigravity {
         let lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
         config.validate()?;
+        crate::send_timing::set_cold_start(true);
+        crate::send_timing::set_instance_id(&config.instance_id());
         authorization.check().await?;
 
         let goal_mode = payload["goalMode"] == true;
@@ -2837,7 +2872,10 @@ impl Antigravity {
         } else {
             cwd.to_owned()
         };
-        let linux_cwd = Self::linux_cwd(&config, &resolved_cwd).await?;
+        let linux_cwd = {
+            let _stage = crate::send_timing::stage("agyLinuxCwdMs");
+            Self::linux_cwd(&config, &resolved_cwd).await?
+        };
         let now = now_ms();
         // 用户要求附件路径不进入会话标题；默认标题只使用暂存路径拼接前的用户原文。
         let prompt_preview = crate::queue_input::prompt(payload)
@@ -2905,9 +2943,13 @@ impl Antigravity {
             turns: Vec::new(),
         };
 
-        let (runtime, setup, channels) = self.start_runtime(&temp_conv, true, None).await?;
+        let (runtime, setup, channels) = {
+            let _stage = crate::send_timing::stage("agyEnsureRuntimeMs");
+            self.start_runtime(&temp_conv, true, None).await?
+        };
         let native_id = runtime.native_session_id.clone();
         let id = format!("antigravity-{native_id}");
+        crate::send_timing::set_thread_id(&id);
 
         let models_view = projection::normalize_models_from_setup(&setup);
         let mut c = temp_conv;
@@ -2932,6 +2974,7 @@ impl Antigravity {
             runtime.client.close().await;
             return Err(err);
         }
+        crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
 
         let mut dispatch_payload = payload.clone();
         if goal_mode {
@@ -2956,6 +2999,7 @@ impl Antigravity {
         }
 
         {
+            let _stage = crate::send_timing::stage("agyPersistCreateMs");
             let mut saved = self.saved.lock().await;
             saved.conversations.insert(id.clone(), c.clone());
             if let Err(err) = self.persist_locked(&mut saved, Some(&id)).await {
@@ -3020,7 +3064,10 @@ impl Antigravity {
         if self.has_pending_form(thread_id).await {
             return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
         }
-        let blocks = projection::build_prompt_blocks(payload, runtime.supports_image)?;
+        let blocks = {
+            let _stage = crate::send_timing::stage("agyBuildBlocksMs");
+            projection::build_prompt_blocks(payload, runtime.supports_image)?
+        };
         let now = now_ms();
         let client_msg_id = payload["clientUserMessageId"]
             .as_str()
@@ -3028,6 +3075,7 @@ impl Antigravity {
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let turn_id = format!("agy-turn-{}", uuid::Uuid::new_v4());
+        crate::send_timing::set_turn_id(&turn_id);
 
         let mut user_content = Vec::new();
         if let Some(text) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -3081,12 +3129,16 @@ impl Antigravity {
                     && m.payload["prompt"].as_str() == Some(expected.text.as_str())));
             (first, expected, c.native_id.clone())
         };
-        let proof = match (runtime.receipt_source.clone(), expected_input) {
-            (Some(source), Some(expected)) => source.baseline(first).await.map(|cursor| (cursor, expected)),
-            _ => None,
+        let proof = {
+            let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
+            match (runtime.receipt_source.clone(), expected_input) {
+                (Some(source), Some(expected)) => source.baseline(first).await.map(|cursor| (cursor, expected)),
+                _ => None,
+            }
         };
         let (confirmation, received) = oneshot::channel();
         {
+            let _stage = crate::send_timing::stage("agyPersistTurnMs");
             let mut saved = self.saved.lock().await;
             let c = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
@@ -3114,17 +3166,34 @@ impl Antigravity {
             }
         }));
 
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller
+                .send_timing_tracker
+                .register_current(thread_id, Some(&turn_id));
+        }
+
         // 异步执行 ACP `session/prompt`，流式更新由 pump 实时投影并推送 SSE；完成后更新终态。
         let service = self.clone();
         let tid = thread_id.to_owned();
         let active_turn_id = turn_id.clone();
         let rt = runtime.clone();
+        let prompt_started = Instant::now();
+        let prompt_timing = crate::send_timing::current();
+        let (raw_written, raw_write_observed) = oneshot::channel();
         let (written, write_observed) = oneshot::channel();
+        tokio::spawn(async move {
+            if raw_write_observed.await.is_ok() {
+                if let Some(t) = prompt_timing {
+                    t.add_stage_duration("agyPromptWriteMs", prompt_started.elapsed());
+                }
+                let _ = written.send(());
+            }
+        });
         let dispatched_at = now_ms();
         tokio::spawn(async move {
-            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(written)).await;
+            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(raw_written)).await;
             if prompt_res.is_ok() {
-                service.confirm_turn_message(&tid, &active_turn_id).await;
+                service.confirm_turn_message(&tid, &active_turn_id, "prompt_complete").await;
             }
             // 无论成功路径因会话变化提前返回还是 RPC 失败，都须结清确认通道，防止等待方挂死；
             // 明确原生拒绝保留 outcome_unknown=false，连接中断等未知终态保持 outcome_unknown=true。
@@ -3165,20 +3234,29 @@ impl Antigravity {
                 && self.runtimes.lock().await.get(thread_id)
                     .is_some_and(|rt| Arc::ptr_eq(rt, runtime))
         };
-        let outcome = tokio::select! {
-            biased;
-            result = &mut received => result,
-            matched = verify => {
-                if matched {
-                    self.confirm_matching_turn_message(thread_id, &turn_id, Some(&runtime.native_session_id)).await;
-                }
-                received.await
-            },
+        let outcome = {
+            let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
+            tokio::select! {
+                biased;
+                result = &mut received => result,
+                matched = verify => {
+                    if matched {
+                        self.confirm_matching_turn_message(thread_id, &turn_id, Some(&runtime.native_session_id), "transcript_receipt").await;
+                    }
+                    received.await
+                },
+            }
         };
         match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err.into()),
+            Ok(Ok(confirm_by)) => {
+                crate::send_timing::set_confirm_by(confirm_by);
+            }
+            Ok(Err(err)) => {
+                crate::send_timing::set_confirm_by("error");
+                return Err(err.into());
+            }
             Err(_) => {
+                crate::send_timing::set_confirm_by("channel_closed");
                 let mut failure = ApiError::new(503, "Antigravity 消息送达结果待核对，未自动重发");
                 failure.outcome_unknown = true;
                 return Err(failure.into());
@@ -3196,20 +3274,26 @@ impl Antigravity {
         }))
     }
 
-    async fn confirm_active_turn_message(&self, thread_id: &str) {
+    async fn confirm_active_turn_message(&self, thread_id: &str, confirm_by: &'static str) {
         // 流式通知只读取当前轮次标识，避免每个文本片段复制整段会话历史。
         let turn_id = self.saved.lock().await.conversations.get(thread_id)
             .and_then(|c| c.active_turn_id.clone());
         if let Some(turn_id) = turn_id {
-            self.confirm_turn_message(thread_id, &turn_id).await;
+            self.confirm_turn_message(thread_id, &turn_id, confirm_by).await;
         }
     }
 
-    async fn confirm_turn_message(&self, thread_id: &str, turn_id: &str) {
-        self.confirm_matching_turn_message(thread_id, turn_id, None).await;
+    async fn confirm_turn_message(&self, thread_id: &str, turn_id: &str, confirm_by: &'static str) {
+        self.confirm_matching_turn_message(thread_id, turn_id, None, confirm_by).await;
     }
 
-    async fn confirm_matching_turn_message(&self, thread_id: &str, turn_id: &str, native: Option<&str>) {
+    async fn confirm_matching_turn_message(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        native: Option<&str>,
+        confirm_by: &'static str,
+    ) {
         let item = {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else { return };
@@ -3234,7 +3318,7 @@ impl Antigravity {
                     "confirmed":true,"deliveryState":"accepted"}));
         }
         if let Some(sender) = self.prompt_confirmations.lock().await.remove(turn_id) {
-            let _ = sender.send(Ok(()));
+            let _ = sender.send(Ok(confirm_by));
         }
         self.queue_changed(thread_id).await;
     }
@@ -3703,8 +3787,12 @@ impl Antigravity {
         }
 
         let lock = self.lock(id).await;
-        let _guard = lock.lock_owned().await;
+        let _guard = {
+            let _stage = crate::send_timing::stage("agyLockWaitMs");
+            lock.lock_owned().await
+        };
         let mut c = self.conversation(id).await?;
+        crate::send_timing::set_instance_id(&c.config.instance_id());
         // 若该会话正被 Antigravity App 或外部 agy CLI 占用，禁止 Harness 发起任何发送/编辑/权限/删除写操作。
         if matches!(
             action,
@@ -3717,6 +3805,7 @@ impl Antigravity {
                 | "setPermissions"
                 | "deleteThread"
         ) {
+            let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
             self.ensure_not_externally_occupied(&c).await?;
         }
 
@@ -3724,7 +3813,9 @@ impl Antigravity {
             "send" => {
                 // 仅明确确认当前会话正在执行时允许入队；空闲时直接通过 ACP 发送。
                 if c.active() {
+                    crate::send_timing::set_delivery_state("queued");
                     let msg = {
+                        let _stage = crate::send_timing::stage("agyPersistQueueMs");
                         let mut saved = self.saved.lock().await;
                         let conv = saved
                             .conversations
@@ -3750,7 +3841,9 @@ impl Antigravity {
                 }
                 let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
                 Self::apply_acp_options(&runtime, &mut c, payload).await?;
+                crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
                 {
+                    let _stage = crate::send_timing::stage("agyPersistOptionsMs");
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
                         conv.model = c.model.clone();
