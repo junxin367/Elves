@@ -1,8 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
-  AlertCircle,
-  CheckCircle2,
   KeyRound,
   MessageCircle,
   Moon,
@@ -10,7 +7,13 @@ import {
   RefreshCw,
   Sun,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import {
+  HarnessButton,
+  HarnessIconButton,
+  confirmAction,
+  installHarnessOverlayBridge,
+  showHarnessNotice,
+} from "@/components/harness";
 import { TooltipLayer } from "@/components/ui/tooltip-layer";
 import { copyToClipboard } from "@/lib/utils";
 import {
@@ -32,22 +35,17 @@ import {
   type Status,
 } from "./management-screens";
 import "./styles.css";
+import "virtual:harness-ui-components.css";
+import "./components/harness/harness-bridge.css";
 import "./management.css";
 import elvesLogoUrl from "../../../assets/harness/icons/elves-logo.svg";
 
 // 独立代理管理器三页结构：渠道管理（纯上游渠道与聚合路由）、本地代理（状态与请求日志）、会话管理（本地 Codex 会话浏览与删除）。
 type Page = "relay" | "localProxy" | "sessions";
 type Theme = "dark" | "light";
-type Notice = {
-  id: number;
-  title: string;
-  message: string;
-  status: "ok" | "failed";
-};
 
 const THEME_STORAGE_KEY = "elves-manager-theme";
 const LEGACY_THEME_STORAGE_KEY = "codex-elves-theme";
-const TOAST_DURATION_MS = 4200;
 
 const titles: Record<Page, string> = {
   relay: "渠道管理",
@@ -114,74 +112,12 @@ function stringifyError(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
 
-/**
- * 顶部居中浮动 Toast（脱离文档流、高于 Modal/Drawer，支持悬停暂停与关闭按钮）。
- */
-function NoticeToast({
-  notice,
-  theme,
-  onClose,
-}: {
-  notice: Notice;
-  theme: Theme;
-  onClose: () => void;
-}) {
-  const [paused, setPaused] = useState(false);
-  const remainingRef = useRef(TOAST_DURATION_MS);
-  const startedAtRef = useRef(Date.now());
-  const failed = notice.status === "failed";
-
-  useEffect(() => {
-    if (paused) return;
-    startedAtRef.current = Date.now();
-    const timer = window.setTimeout(onClose, Math.max(0, remainingRef.current));
-    return () => {
-      window.clearTimeout(timer);
-      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
-    };
-  }, [paused, onClose]);
-
-  const content = (
-    <div
-      aria-live={failed ? "assertive" : "polite"}
-      className={`toast-wrap ${theme}`}
-      role={failed ? "alert" : "status"}
-    >
-      <div
-        className={`toast-card ${failed ? "failed" : ""} ${paused ? "paused" : ""}`}
-        onMouseEnter={() => setPaused(true)}
-        onMouseLeave={() => setPaused(false)}
-      >
-        <div className="toast-progress" />
-        <div className="toast-icon" aria-hidden="true">
-          {failed ? <AlertCircle className="h-5 w-5" /> : <CheckCircle2 className="h-5 w-5" />}
-        </div>
-        <div className="toast-body">
-          <h2>{notice.title}</h2>
-          <p>{notice.message}</p>
-        </div>
-        <button
-          aria-label="关闭提示"
-          className="toast-close"
-          onClick={onClose}
-          type="button"
-        >
-          ×
-        </button>
-      </div>
-    </div>
-  );
-
-  return typeof document === "undefined" ? content : createPortal(content, document.body);
-}
-
 export function App() {
   const initialRoute = initialPage === "proxy" ? "relay" : initialPage;
   const [page, setPage] = useState<Page>(isPage(initialRoute) ? initialRoute : "relay");
   const [theme, setTheme] = useState<Theme>(loadInitialTheme);
   const [initialized, setInitialized] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [notice, setNotice] = useState<Notice | null>(null);
   const [form, setForm] = useState<BackendSettings>(defaultSettings);
   const [settings, setSettings] = useState<SettingsResult | null>(null);
   const [providers, setProviders] = useState<CcsProvidersResult | null>(null);
@@ -200,7 +136,6 @@ export function App() {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const generation = useRef(0);
   const detailGeneration = useRef(0);
-  const noticeSeq = useRef(0);
   const uncertain = useRef(false);
   const alive = useRef(true);
   const visible = useRef(true);
@@ -211,17 +146,13 @@ export function App() {
   const checking = useRef(false);
   const conflictNotice = useRef("");
 
+  // 统一复用 Harness ui/notice.js 顶部通知条（#notice），废弃管理器独立 NoticeToast。
   const showNotice = (title: string, value: unknown, failed = false) => {
     if (!alive.current) return;
     const text = stringifyError(value).trim();
     if (!text) return;
     if (failed && !initialized) setLoadFailed(true);
-    setNotice({
-      id: ++noticeSeq.current,
-      title,
-      message: text,
-      status: failed ? "failed" : "ok",
-    });
+    showHarnessNotice(title, text, failed);
   };
 
   const noteEdit = () => {
@@ -442,7 +373,12 @@ export function App() {
     if (
       initialized &&
       (localEdits.current || JSON.stringify(form) !== JSON.stringify(persisted.current)) &&
-      !window.confirm("刷新会重新读取最新配置，并放弃当前尚未保存的修改，继续？")
+      !(await confirmAction(
+        "刷新配置",
+        "刷新会重新读取最新配置，并放弃当前尚未保存的修改，继续？",
+        "继续刷新",
+        false,
+      ))
     ) {
       return;
     }
@@ -492,9 +428,12 @@ export function App() {
     refreshLocalSessions: () => run(refreshSessions, "读取会话失败"),
     deleteLocalSession: async (thread) => {
       if (
-        !window.confirm(
+        !(await confirmAction(
+          "删除本地会话",
           `永久删除“${thread.title || "未命名会话"}”及其会话记录？项目文件不受影响，此操作不可恢复。`,
-        )
+          "永久删除",
+          true,
+        ))
       ) {
         return;
       }
@@ -516,9 +455,12 @@ export function App() {
     },
     deleteLocalSessionsBatch: async (threads) => {
       if (
-        !window.confirm(
+        !(await confirmAction(
+          "批量删除会话",
           `永久删除筛选出的 ${threads.length} 个会话及其记录？项目文件不受影响，此操作不可恢复。`,
-        )
+          "全部删除",
+          true,
+        ))
       ) {
         return;
       }
@@ -567,7 +509,16 @@ export function App() {
       setLoadingLog(null);
     },
     clearLocalProxyLogs: async () => {
-      if (!window.confirm("清空全部代理请求日志及完整请求、返回内容？")) return;
+      if (
+        !(await confirmAction(
+          "清空代理日志",
+          "清空全部代理请求日志及完整请求、返回内容？此操作不可恢复。",
+          "清空日志",
+          true,
+        ))
+      ) {
+        return;
+      }
       const result = await run(
         () => call<LocalProxyLogsResult>("clear_local_proxy_logs"),
         "清空代理日志失败",
@@ -603,6 +554,10 @@ export function App() {
       }, "复制失败");
     },
   };
+
+  useEffect(() => {
+    return installHarnessOverlayBridge();
+  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -725,23 +680,23 @@ export function App() {
                 </span>
               )
             ) : null}
-            <Button
+            <HarnessIconButton
               aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
               onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
-              size="icon"
+              size="md"
               title={theme === "dark" ? "切换到浅色" : "切换到深色"}
               variant="outline"
             >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </Button>
-            <Button
+              {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
+            </HarnessIconButton>
+            <HarnessButton
               aria-label="刷新当前页面"
               onClick={() => void run(refresh, "刷新失败")}
-              variant="outline"
+              variant="secondary"
             >
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw aria-hidden="true" />
               刷新
-            </Button>
+            </HarnessButton>
           </div>
         </header>
         <section className="screen" key={`${page}-${reloadEpoch}`}>
@@ -778,14 +733,6 @@ export function App() {
           )}
         </section>
       </main>
-      {notice ? (
-        <NoticeToast
-          key={notice.id}
-          notice={notice}
-          onClose={() => setNotice(null)}
-          theme={theme}
-        />
-      ) : null}
       <TooltipLayer theme={theme} />
     </div>
   );

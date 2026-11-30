@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Copy, Eye, EyeOff, FolderOpen } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import {
+  HarnessActionInput,
+  HarnessButton,
+  HarnessInput,
+  HarnessInputActionButton,
+} from "@/components/harness";
 import { Label } from "@/components/ui/label";
 import { defaultFrpConfig, frpPublicOrigin, normalizeFrpServerAddress, type FrpConfig, type PrimaryProvider, type RemoteAccessStatus } from "@/remote-access-types";
 
@@ -179,29 +183,29 @@ export function PrimaryRouteControls({
       <div id="remote-primary-panel-zrok" role="tabpanel" aria-labelledby="remote-primary-zrok" hidden={editing !== "zrok"}>{children}</div>
       <div id="remote-primary-panel-frp" role="tabpanel" aria-labelledby="remote-primary-frp" hidden={editing !== "frp"}>
         <div className="remote-frp-fields">
-          <div className="remote-frp-server"><Label htmlFor="remote-frp-server">服务器地址</Label><Input id="remote-frp-server" value={config.serverAddr} disabled={pending} spellCheck={false} placeholder="商家提供的 server_addr"
+          <div className="remote-frp-server"><Label htmlFor="remote-frp-server">服务器地址</Label><HarnessInput id="remote-frp-server" value={config.serverAddr} disabled={pending} spellCheck={false} placeholder="商家提供的 server_addr"
             onChange={e => update({ serverAddr: e.target.value, ...(customPublicOrigin ? {} : { publicOrigin: "" }) })}
             onBlur={() => update({ serverAddr: normalizeFrpServerAddress(config.serverAddr) })} /></div>
           <div className="remote-frp-token"><Label htmlFor="remote-frp-token">Token</Label>
-            <div className="remote-access-key-input"><Input id="remote-frp-token" type={visible ? "text" : "password"} autoComplete="off" spellCheck={false} disabled={pending}
-              value={frpToken} onChange={e => { tokenDirty.current = true; setFrpToken(e.target.value); setFeedback(null); }} />
-              <div className="remote-access-key-actions"><Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={pending || !frpToken}
-                aria-label={`${visible ? "隐藏" : "显示"} FRP Token`} aria-pressed={visible} onClick={() => setVisible(v => !v)}>{visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</Button>
-                <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={pending || !frpToken} aria-label="复制 FRP Token" onClick={() => void copy(frpToken)}><Copy className="h-4 w-4" /></Button></div>
-            </div>
+            <HarnessActionInput id="remote-frp-token" type={visible ? "text" : "password"} autoComplete="off" spellCheck={false} disabled={pending}
+              value={frpToken} onChange={e => { tokenDirty.current = true; setFrpToken(e.target.value); setFeedback(null); }}
+              actions={<>
+                <HarnessInputActionButton disabled={pending || !frpToken}
+                  aria-label={`${visible ? "隐藏" : "显示"} FRP Token`} aria-pressed={visible} onClick={() => setVisible(v => !v)}>{visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}</HarnessInputActionButton>
+                <HarnessInputActionButton disabled={pending || !frpToken} aria-label="复制 FRP Token" onClick={() => void copy(frpToken)}><Copy aria-hidden="true" /></HarnessInputActionButton>
+              </>} />
           </div>
-          <div className="remote-frp-port"><Label htmlFor="remote-frp-server-port">服务端口</Label><Input id="remote-frp-server-port" type="number" min={1} max={65535} disabled={pending} value={config.serverPort || ""} onChange={e => update({ serverPort: Number(e.target.value) })} /></div>
-          <div className="remote-frp-port"><Label htmlFor="remote-frp-remote-port">公网映射端口</Label><Input id="remote-frp-remote-port" type="number" min={1} max={65535} disabled={pending} value={config.remotePort || ""} onChange={e => update({ remotePort: Number(e.target.value), ...(customPublicOrigin ? {} : { publicOrigin: "" }) })} /></div>
+          <div className="remote-frp-port"><Label htmlFor="remote-frp-server-port">服务端口</Label><HarnessInput id="remote-frp-server-port" type="number" min={1} max={65535} disabled={pending} value={config.serverPort || ""} onChange={e => update({ serverPort: Number(e.target.value) })} /></div>
+          <div className="remote-frp-port"><Label htmlFor="remote-frp-remote-port">公网映射端口</Label><HarnessInput id="remote-frp-remote-port" type="number" min={1} max={65535} disabled={pending} value={config.remotePort || ""} onChange={e => update({ remotePort: Number(e.target.value), ...(customPublicOrigin ? {} : { publicOrigin: "" }) })} /></div>
           <div className="remote-access-wide"><Label htmlFor="remote-frp-url">固定公网地址</Label>
-            <div className="remote-access-key-input remote-access-public-input"><Input id="remote-frp-url" disabled={pending} aria-describedby="remote-frp-url-hint" aria-invalid={(Boolean(config.publicOrigin.trim()) && !publicOrigin) || undefined} spellCheck={false} value={config.publicOrigin || publicOrigin}
+            <HarnessActionInput id="remote-frp-url" disabled={pending} aria-describedby="remote-frp-url-hint" aria-invalid={(Boolean(config.publicOrigin.trim()) && !publicOrigin) || undefined} spellCheck={false} value={config.publicOrigin || publicOrigin}
               placeholder="填写服务商提供的 HTTP/HTTPS 根地址；留空时自动生成"
               onChange={event => {
                 const value = event.target.value;
                 setCustomPublicOrigin(Boolean(value.trim()));
                 update({ publicOrigin: value });
-              }} />
-              <div className="remote-access-key-actions"><Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="复制固定公网地址" disabled={pending || !publicOrigin} onClick={() => void copy(publicOrigin)}><Copy className="h-4 w-4" /></Button></div>
-            </div>
+              }}
+              actions={<HarnessInputActionButton aria-label="复制固定公网地址" disabled={pending || !publicOrigin} onClick={() => void copy(publicOrigin)}><Copy aria-hidden="true" /></HarnessInputActionButton>} />
             <small id="remote-frp-url-hint">可填写服务商提供的 HTTP/HTTPS 根地址；清空后按服务器地址和公网映射端口自动生成。</small>
           </div>
         </div>
@@ -221,11 +225,11 @@ export function PrimaryRouteControls({
               : "当前主链路的配置已保留，可查看另一份配置。")
             : "切换公网地址后，远程设备需用新地址重新登录。")}
         </p>}<div className="remote-primary-buttons">
-          {editing === "frp" ? <Button type="button" variant="secondary" size="sm" disabled={openingDirectory}
-            onClick={() => void openProgramDirectory()}><FolderOpen className="h-4 w-4" />{openingDirectory ? "正在打开…" : "打开服务端目录"}</Button> : null}
-          <Button variant="secondary" size="sm" disabled={pending || !enabled && editing !== "frp"} onClick={() => void execute("test")}>{downloading ? "下载中…" : operation === "test" ? "正在处理…" : enabled ? "保存并测试" : "保存配置"}</Button>
-          <Button size="sm" disabled={pending || !serviceReady || currentApplied || (editing === "frp" && !publicOrigin)}
-            onClick={() => void execute("apply")}>{operation === "apply" ? "正在切换…" : currentApplied ? "当前主链路" : enabled ? "应用为主链路" : "保存为主链路"}</Button>
+          {editing === "frp" ? <HarnessButton type="button" variant="secondary" size="sm" loading={openingDirectory} busyLabel="正在打开服务端目录"
+            onClick={() => void openProgramDirectory()}><FolderOpen aria-hidden="true" />打开服务端目录</HarnessButton> : null}
+          <HarnessButton variant="secondary" size="sm" disabled={pending || !enabled && editing !== "frp"} onClick={() => void execute("test")}>{downloading ? "下载中…" : operation === "test" ? "正在处理…" : enabled ? "保存并测试" : "保存配置"}</HarnessButton>
+          <HarnessButton variant="primary" size="sm" disabled={pending || !serviceReady || currentApplied || (editing === "frp" && !publicOrigin)}
+            onClick={() => void execute("apply")}>{operation === "apply" ? "正在切换…" : currentApplied ? "当前主链路" : enabled ? "应用为主链路" : "保存为主链路"}</HarnessButton>
         </div></div>
       </> : null}
     </>

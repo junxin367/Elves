@@ -2,9 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { formatDateTime, formatTimeOnly } from "@/lib/format";
 import { copyToClipboard } from "@/lib/utils";
 import { Copy, ExternalLink, Eye, EyeOff, Smartphone, Trash2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import {
+  HarnessActionInput,
+  HarnessButton,
+  HarnessInput,
+  HarnessInputActionButton,
+  HarnessUnitInput,
+  confirmAction,
+} from "@/components/harness";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PrimaryRouteControls, PrimaryRouteTabs } from "@/components/PrimaryRouteControls";
 import { remoteAccessValidation, type PrimaryProvider, type RemoteAccessCredentials, type RemoteAccessSettings, type RemoteAccessStatus, type ZrokAccessTest } from "@/remote-access-types";
@@ -296,7 +302,14 @@ export function RemoteAccessScreen({
     await refresh();
     if (mounted.current) onSuccess(result.message || "ngrok Token 已保存并通过测试。");
   });
-  const confirmKeyChange = () => credentials?.accessKeyConfigured === false || window.confirm("更换访问密钥会使所有已授权设备失效，需要重新输入新密钥。继续？");
+  const confirmKeyChange = async () =>
+    credentials?.accessKeyConfigured === false ||
+    (await confirmAction(
+      "更换访问密钥",
+      "更换访问密钥会使所有已授权设备失效，需要重新输入新密钥。继续？",
+      "确认更换",
+      true,
+    ));
   const applySettings = async (next: RemoteAccessSettings, successMessage?: string) => {
     const error = remoteAccessValidation(next);
     if (error) throw new Error(error);
@@ -343,17 +356,17 @@ export function RemoteAccessScreen({
               <span className="context-switch-track" aria-hidden="true"><span className="context-switch-thumb" /></span>
               <span>{settings.enabled ? "已启用" : "已停用"}</span>
             </button>
-            <Button size="sm" disabled={busy} onClick={save}>{busy ? "处理中…" : "保存并应用"}</Button>
+            <HarnessButton size="sm" variant="primary" disabled={busy} onClick={save}>{busy ? "处理中…" : "保存并应用"}</HarnessButton>
           </div>
         </CardHeader>
         <CardContent>
           {status?.error ? <p className="remote-access-error" role="alert">{status.error}</p> : null}
           <div className="remote-access-fields remote-access-fields-top remote-access-service-fields">
-            <div><Label htmlFor="remote-bind">监听 IP 地址</Label><Input id="remote-bind" value={settings.bindHost} onChange={event => patch({ bindHost: event.target.value.trim() })} /><small>仅支持本机回环地址；公网访问由所选主链路转发。</small></div>
-            <div><Label htmlFor="remote-port">独立端口</Label><Input id="remote-port" type="number" min={1} max={65535} value={settings.port} onChange={event => patch({ port: Number(event.target.value) })} /></div>
+            <div><Label htmlFor="remote-bind">监听 IP 地址</Label><HarnessInput id="remote-bind" value={settings.bindHost} onChange={event => patch({ bindHost: event.target.value.trim() })} /><small>仅支持本机回环地址；公网访问由所选主链路转发。</small></div>
+            <div><Label htmlFor="remote-port">独立端口</Label><HarnessInput id="remote-port" type="number" min={1} max={65535} value={settings.port} onChange={event => patch({ port: Number(event.target.value) })} /></div>
             <div>
               <div className="remote-access-expiry-heading">
-                <Label htmlFor="remote-expiry">设备授权有效期（小时）</Label>
+                <Label htmlFor="remote-expiry">设备授权有效期</Label>
                 <button
                   type="button"
                   role="switch"
@@ -371,20 +384,21 @@ export function RemoteAccessScreen({
                 </button>
               </div>
               {settings.deviceSessionHours > 0 ? (
-                <Input
+                <HarnessUnitInput
                   id="remote-expiry"
-                  type="number"
                   min={1}
                   max={720}
                   disabled={busy}
+                  unit="小时"
                   value={settings.deviceSessionHours}
+                  width="100%"
                   onChange={event => {
                     const val = Number(event.target.value);
                     patch({ deviceSessionHours: Number.isNaN(val) ? 1 : Math.max(1, Math.min(720, val)) });
                   }}
                 />
               ) : (
-                <Input id="remote-expiry" disabled value="未开启有效期限制（长期有效）" />
+                <HarnessInput id="remote-expiry" disabled value="未开启有效期限制（长期有效）" />
               )}
               <small>{settings.deviceSessionHours > 0 ? "对新登录设备生效，到期需重新输入密钥。" : "默认关闭，已授权设备长期有效。"}</small>
             </div>
@@ -451,7 +465,7 @@ export function RemoteAccessScreen({
                 ) : null}
               </div>
               <div className={`remote-access-input-row zrok-setup-row ${zrokToken ? "with-fixed-name" : ""}`}>
-                <Input
+                <HarnessInput
                   id="remote-zrok-account"
                   spellCheck={false}
                   autoComplete="off"
@@ -461,7 +475,7 @@ export function RemoteAccessScreen({
                   onChange={event => setZrokValue(event.target.value)}
                 />
                 {zrokToken ? (
-                  <Input
+                  <HarnessInput
                     id="remote-zrok-fixed-name"
                     spellCheck={false}
                     autoComplete="off"
@@ -476,15 +490,14 @@ export function RemoteAccessScreen({
                     }}
                   />
                 ) : null}
-                <Button
+                <HarnessButton
                   variant="secondary"
-                  className="h-9"
                   disabled={zrokActionDisabled}
                   aria-describedby="remote-service-guidance"
                   onClick={() => void handleZrokAction()}
                 >
                   {busy ? "处理中…" : zrokActionLabel}
-                </Button>
+                </HarnessButton>
               </div>
               <p id="remote-service-guidance" className="remote-access-hint" role="status" aria-live="polite">{serviceGuidance}</p>
               {zrokToken && fixedNameValue && !fixedNameValid ? <small className="remote-access-inline-error">固定公网名称需为 3–63 位小写字母、数字或连字符，且首尾必须是字母或数字。</small> : null}
@@ -494,13 +507,18 @@ export function RemoteAccessScreen({
             <div className="remote-access-wide">
               <Label htmlFor="remote-zrok-url">固定公网地址</Label>
               <div className="remote-access-input-row remote-access-public-row">
-                <div className="remote-access-key-input remote-access-public-input">
-                  <Input id="remote-zrok-url" readOnly placeholder={zrokTransitioning ? "正在准备 zrok 固定公网地址…" : "绑定并启动后显示固定公网地址"} value={publicUrl} />
-                  <div className="remote-access-key-actions">
-                    <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!publicUrl} aria-label="复制固定公网地址" onClick={() => void copy(publicUrl)}><Copy className="h-4 w-4" /></Button>
-                  </div>
-                </div>
-                <Button variant="secondary" size="sm" className="h-9" disabled={busy || !settings.enabled || !publicUrl || !zrok?.running} onClick={() => void testPublicUrl()}>{busy ? "处理中…" : "测试访问"}</Button>
+                <HarnessActionInput
+                  id="remote-zrok-url"
+                  readOnly
+                  placeholder={zrokTransitioning ? "正在准备 zrok 固定公网地址…" : "绑定并启动后显示固定公网地址"}
+                  value={publicUrl}
+                  actions={
+                    <HarnessInputActionButton disabled={!publicUrl} aria-label="复制固定公网地址" onClick={() => void copy(publicUrl)}>
+                      <Copy aria-hidden="true" />
+                    </HarnessInputActionButton>
+                  }
+                />
+                <HarnessButton variant="secondary" disabled={busy || !settings.enabled || !publicUrl || !zrok?.running} onClick={() => void testPublicUrl()}>{busy ? "处理中…" : "测试访问"}</HarnessButton>
               </div>
               <small>关闭并重新启动 Elves 后复用同一地址；首次访问若出现 zrok 提示页，请点击「Visit Share」。</small>
             </div>
@@ -546,9 +564,9 @@ export function RemoteAccessScreen({
                   onToggleVisibility={() => setShowNgrokToken(value => !value)}
                   onCopy={() => void copy(ngrokToken)}
                 />
-                <Button variant="secondary" size="sm" className="h-9"
+                <HarnessButton variant="secondary"
                   disabled={busy || !settings.enabled || !settings.ngrokEnabled || !ngrokToken.trim()}
-                  onClick={() => void saveNgrokToken()}>{busy ? "处理中…" : "保存并测试"}</Button>
+                  onClick={() => void saveNgrokToken()}>{busy ? "处理中…" : "保存并测试"}</HarnessButton>
               </div>
               <small>{!settings.enabled ? "远程会话网页未启用，第二线路将在网页服务启动后连接。"
                   : status?.ngrok?.state === "ready" ? "第二通道已连接，安卓端将自动发现并同时使用。"
@@ -592,7 +610,7 @@ export function RemoteAccessScreen({
                 onToggleVisibility={() => setShowKey(value => !value)}
                 onCopy={() => void copy(keyValue)}
               />
-              <Button variant="secondary" disabled={busy} onClick={() => void run(async () => {
+              <HarnessButton variant="secondary" disabled={busy} onClick={() => void run(async () => {
               const result = await command<{ status: string; key?: string; message?: string }>("generateKey");
               if (result.status !== "ok" || !result.key) throw new Error(result.message || "密钥生成失败");
               keyDirtyRef.current = true;
@@ -601,10 +619,10 @@ export function RemoteAccessScreen({
               setMessage(loginLocked
                 ? "随机密钥已生成，尚未保存。请点击右侧「保存」；只有不同的新密钥保存成功后才会解除登录锁定，并使原有设备重新登录。"
                 : "随机密钥已生成，尚未保存。点击右侧「保存」后生效，当前设备授权不受影响。");
-            })}>生成</Button><Button disabled={busy || !keyDirty || !keyValue.trim()} onClick={() => void runApply(async () => {
+            })}>生成</HarnessButton><HarnessButton variant="primary" disabled={busy || !keyDirty || !keyValue.trim()} onClick={() => void runApply(async () => {
               const nextKey = keyValue.trim();
               if (!/^[\x21-\x7e]{8,64}$/.test(nextKey)) throw new Error("密钥需为 8–64 个非空格 ASCII 字符。");
-              if (!confirmKeyChange()) return;
+              if (!(await confirmKeyChange())) return;
               const result = await command<RemoteAccessCredentials>("setKey", { key: nextKey });
               if (result.status !== "ok") throw new Error(result.message || "访问密钥保存失败");
               ++loginLockRevision.current;
@@ -619,20 +637,20 @@ export function RemoteAccessScreen({
               onSuccess(result.loginLocked === true
                 ? "访问密钥已保存，登录仍处于锁定状态。请生成不同的新密钥并保存。"
                 : "访问密钥已保存并生效；更换密钥后，原有设备需使用新密钥重新登录。");
-            })}>保存</Button></div>
+            })}>保存</HarnessButton></div>
               {/* 密钥说明保留字符限制及本机明文存储事实。 */}
               <small>8–64 位非空格 ASCII 字符；保存后以明文存于本机。</small></div>
           </div>
           <div className="remote-access-devices">
             {(status?.devices || []).map(device => <div className="remote-access-device" key={device.id}>
               <Smartphone className="h-4 w-4" /><div><strong>{device.name}</strong><small>到期：{device.expiresAtMs > Date.now() + 365 * 24 * 3600 * 1000 ? "长期有效" : formatDateTime(device.expiresAtMs)} · 最近访问：{formatDateTime(device.lastSeenAtMs)}</small></div>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => void run(async () => {
-                if (!window.confirm(`撤销「${device.name}」的授权？此设备将立即失去会话访问权限。`)) return;
+              <HarnessButton variant="text" size="sm" disabled={busy} onClick={() => void run(async () => {
+                if (!(await confirmAction("撤销设备授权", `撤销「${device.name}」的授权？此设备将立即失去会话访问权限。`, "确认撤销", true))) return;
                 const result = await command<{ status: string; message?: string }>("revoke", { deviceId: device.id });
                 if (result.status !== "ok") throw new Error(result.message || "撤销失败");
                 await refresh();
                 setMessage("设备授权已撤销。");
-              })}><Trash2 className="h-4 w-4" />撤销</Button>
+              })}><Trash2 aria-hidden="true" />撤销</HarnessButton>
             </div>)}
             {!status?.devices?.length ? <p className="remote-access-hint">尚无已授权设备。</p> : null}
           </div>
@@ -660,30 +678,30 @@ function SecretInput({
   onCopy: () => void;
 }) {
   return (
-    <div className="remote-access-key-input">
-      <Input
-        id={id}
-        type={visible ? "text" : "password"}
-        autoComplete="off"
-        spellCheck={false}
-        disabled={disabled}
-        value={value}
-        placeholder={placeholder}
-        minLength={minLength}
-        maxLength={maxLength}
-        onChange={event => onChange(event.target.value)}
-      />
-      <div className="remote-access-key-actions">
-        <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={disabled || !value}
-          aria-label={`${visible ? "隐藏" : "显示"}${label}`} aria-pressed={visible}
-          onClick={onToggleVisibility}>
-          {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-        </Button>
-        <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={disabled || !value}
-          aria-label={`复制${label}`} onClick={onCopy}>
-          <Copy className="h-4 w-4" />
-        </Button>
-      </div>
-    </div>
+    <HarnessActionInput
+      id={id}
+      type={visible ? "text" : "password"}
+      autoComplete="off"
+      spellCheck={false}
+      disabled={disabled}
+      value={value}
+      placeholder={placeholder}
+      minLength={minLength}
+      maxLength={maxLength}
+      onChange={event => onChange(event.target.value)}
+      actions={
+        <>
+          <HarnessInputActionButton disabled={disabled || !value}
+            aria-label={`${visible ? "隐藏" : "显示"}${label}`} aria-pressed={visible}
+            onClick={onToggleVisibility}>
+            {visible ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+          </HarnessInputActionButton>
+          <HarnessInputActionButton disabled={disabled || !value}
+            aria-label={`复制${label}`} onClick={onCopy}>
+            <Copy aria-hidden="true" />
+          </HarnessInputActionButton>
+        </>
+      }
+    />
   );
 }

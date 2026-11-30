@@ -64,7 +64,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 
 [设置页](../core/product-behavior.md#远程设置分类与实例配置)由主导航在独立内容区挂载，和管理 iframe 分开；登录页使用同一个设置挂载函数，返回时显示原登录表单。离开设置清理当次页面的监听与读取结果订阅，各分类仍通过自身接口保存。
 
-管理前端源码位于 `apps/elves-management/src/ManagementApp.tsx`，已有代理与会话组件在 `management-screens.tsx` 中复用；独立管理器命令桥位于 `apps/elves-manager/src-tauri/`，直接调用 `elves-core` 与 `elves-data`。前端修改后运行 `npm --prefix apps/elves-management run check` 和 `run build:manager`，再执行 `cargo check -p elves-manager`。生成的 `apps/elves-management/dist/manager/` 只作为 Tauri 输入，不进入 Harness 资源清单。
+管理前端源码位于 `apps/elves-management/src/ManagementApp.tsx`，已有代理与会话组件在 `management-screens.tsx` 中复用；公共按钮、单行/带单位/后置图标输入框、Select 与弹出菜单、日期范围选择、确认对话框及顶部提示条通过 Vite 别名 `@harness-ui/*`（直连 `assets/harness/ui/*`）和虚拟样式模块 `virtual:harness-ui-components.css`（从 `assets/harness/style.css` 的 `@harness-shared-ui` 区块实时提取）复用 Harness 单一源码真源，React 薄适配层位于 `apps/elves-management/src/components/harness/`，旧同类独立组件（`ui/button.tsx`、`ui/input.tsx`、`ui/textarea.tsx`、`SelectMenu`、`SessionProjectSelect`、`SessionTimeRangePicker`、`NoticeToast`）已废弃移除。独立管理器命令桥位于 `apps/elves-manager/src-tauri/`，直接调用 `elves-core` 与 `elves-data`。前端修改后运行 `npm --prefix apps/elves-management run check` 和 `run build:manager`，再执行 `cargo check -p elves-manager`。生成的 `apps/elves-management/dist/manager/` 只作为 Tauri 输入，不进入 Harness 资源清单。
 
 管理器命令固定在 Tauri `manager_command` 白名单内，由独立管理器进程核对配置 revision；远程设备不参与管理器调用。代理服务使用单独的 `--proxy-service` 进程模式，管理器退出不会回收代理监听。
 
@@ -74,8 +74,8 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | --- | --- | --- |
 | `ui/dom.js` | `$`、`element`、`button`、`escape` | DOM 查询与创建 |
 | `ui/button.js` | `BUTTON_HEIGHTS`、`BUTTON_MIN_WIDTHS`、`BUTTON_SIZES`、`BUTTON_VARIANTS`、`createButton`、`applyButton`、`setButtonLabel`、`setButtonLoading` | 统一公共普通按钮组件：封装变体、高度档位（32/36/40px）、最小宽度（高度 1.5 倍）、紧凑内边距、图标间距、禁用/加载保护与宽度锁定加载态 |
-| `ui/datetime.js` | `DATETIME_HEIGHTS`、`DATETIME_SIZES`、`DATETIME_MODES`、`DATETIME_TRIGGER_MODES`、`activeDateTimePicker`、`createDateTimePicker`、`setDateTimeValue`、`setDateTimeBounds`、`setDateTimeInvalid`、`setDateTimePresets`、`openDateTimePicker`、`closeDateTimePicker`、`fitDateTimePicker`、`isDateTimeOwnedPopup` | 统一公共日期时间组件：支持默认 `icon`（直接编辑时间 + 仅点图标展开）与 `trigger`（点击整块展开）双触发模式、三档高度与单圈内描边、左侧无标题快捷栏、宽格日历及复用 `ui/select.js` 的同行时间与确定底栏 |
-| `ui/input.js` | `INPUT_HEIGHTS`、`INPUT_WIDTHS`、`INPUT_SIZES`、`createUnitInput`、`applyUnitInput` | 统一带单位后缀数字输入组件：封装外层 Flex 边框容器、三档高度（32/36/40px）、标准宽度档位（100/120px 及窄屏收窄）、内嵌右侧辅助色单位后缀、点击后缀自动聚焦与单圈内描边状态 |
+| `ui/datetime.js` | `DATETIME_HEIGHTS`、`DATETIME_SIZES`、`DATETIME_MODES`、`DATETIME_TRIGGER_MODES`、`activeDateTimePicker`、`createDateTimePicker`、`setDateTimeValue`、`setDateTimeRange`、`setDateTimeBounds`、`setDateTimeInvalid`、`setDateTimePresets`、`openDateTimePicker`、`closeDateTimePicker`、`fitDateTimePicker`、`isDateTimeOwnedPopup` | 统一公共日期时间组件：支持 `datetime` / `date` / `date-range` 三模式、默认 `icon`（直接编辑时间 + 仅点图标展开）与 `trigger`（点击整块展开）双触发模式、三档高度与单圈内描边、左侧无标题快捷栏、宽格日历及复用 `ui/select.js` / `ui/button.js` 的底栏 |
+| `ui/input.js` | `INPUT_HEIGHTS`、`INPUT_WIDTHS`、`INPUT_SIZES`、`createTextInput`、`applyTextInput`、`applyActionInput`、`createUnitInput`、`applyUnitInput` | 统一单行输入（`.ui-input`）、带后置动作图标输入（`.ui-input-action-wrap`）与带单位后缀数字输入（`.ui-input-unit`）组件：三档高度（32/36/40px）、标准宽度档位、外层 Flex 容器与单圈内描边 |
 | `ui/icons.js` | `icon` | 内置图标 |
 | `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
 | `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型菜单宽度配置及搜索显示判断，不持有业务状态 |

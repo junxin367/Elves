@@ -4,6 +4,8 @@ import { dirname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const output = resolve(root, "../../assets/harness/management");
+const harnessUiDir = resolve(root, "../../assets/harness/ui");
+const harnessStyleFile = resolve(root, "../../assets/harness/style.css");
 const cacheFile = join(root, "node_modules/.cache/elves/frontend-build.json");
 // 产物在项目目录外；除依赖和 Git 元数据外完整扫描，新增 src/build 等业务目录也必须使缓存失效。
 const excluded = new Set(["node_modules", ".git"]);
@@ -38,12 +40,15 @@ async function fingerprint(directory, ignore = new Set()) {
 
 async function inputFingerprint() {
   const installed = await readOptional(join(root, "node_modules/.package-lock.json"));
+  const harnessStyle = await readOptional(harnessStyleFile);
   const environment = Object.entries(process.env)
     .filter(([key]) => key === "NODE_ENV" || key.startsWith("VITE_") && key !== "VITE_USER_NODE_ENV")
     .sort(([left], [right]) => left.localeCompare(right));
   return createHash("sha256")
-    .update(JSON.stringify([1, process.version, process.platform, process.arch, environment]))
+    .update(JSON.stringify([2, process.version, process.platform, process.arch, environment]))
     .update(await fingerprint(root, excluded))
+    .update((await fingerprint(harnessUiDir)) || "missing-harness-ui")
+    .update(harnessStyle || "missing-harness-style")
     .update(installed || "missing-installed-lock")
     .digest("hex");
 }

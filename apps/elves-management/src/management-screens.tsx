@@ -1,10 +1,7 @@
 // 独立代理管理器三页视图：渠道管理（纯上游渠道池 + 四协议一键探测 + 聚合路由）、本地代理（运行状态与请求日志）、会话管理（本地 Codex 会话浏览与删除）。
 import {
   ArrowLeft,
-  Calendar,
-  Check,
   CheckCircle2,
-  ChevronDown,
   Copy,
   Download,
   Edit3,
@@ -15,11 +12,10 @@ import {
   Radar,
   RefreshCw,
   Save,
-  Search,
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type {
   AggregateRelayMember,
@@ -32,7 +28,6 @@ import type {
 import { readProxyRequestCacheTtl, readProxyTokenUsage } from "@/proxy-token-usage";
 import { formatProxyBody, readProxyResponseBody } from "@/proxy-response-body";
 import {
-  formatDate,
   formatDateTime,
   formatDurationMs,
   formatExactTokenCount,
@@ -40,10 +35,20 @@ import {
 } from "@/lib/format";
 import { JsonViewer } from "@/components/JsonViewer";
 import { defaultRemoteAccessSettings, type RemoteAccessSettings } from "@/remote-access-types";
+import {
+  HarnessActionInput,
+  HarnessButton,
+  HarnessDateTimePicker,
+  HarnessIconButton,
+  HarnessInput,
+  HarnessInputActionButton,
+  HarnessSelect,
+  confirmAction,
+  type HarnessDateTimePreset,
+  type HarnessSelectOption,
+} from "@/components/harness";
 import { Badge as UiBadge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
 export type Status = "ok" | "failed" | "not_implemented" | "not_checked" | string;
@@ -472,8 +477,15 @@ export function RelayScreen({
     persistPatch({ relayProfiles: nextProfiles }, true);
   };
 
-  const deleteChannel = (profile: RelayProfile) => {
-    if (!window.confirm(`删除上游渠道「${profile.name || profile.id}」？引用该渠道的聚合组成员会同步移除。`)) {
+  const deleteChannel = async (profile: RelayProfile) => {
+    if (
+      !(await confirmAction(
+        "删除上游渠道",
+        `删除上游渠道「${profile.name || profile.id}」？引用该渠道的聚合组成员会同步移除。`,
+        "删除渠道",
+        true,
+      ))
+    ) {
       return;
     }
     const nextProfiles = form.relayProfiles.filter((p) => p.id !== profile.id);
@@ -492,8 +504,15 @@ export function RelayScreen({
     });
   };
 
-  const deleteAggregate = (group: AggregateRelayProfile) => {
-    if (!window.confirm(`删除聚合路由组「${group.name || group.id}」？成员渠道本身不会被删除。`)) {
+  const deleteAggregate = async (group: AggregateRelayProfile) => {
+    if (
+      !(await confirmAction(
+        "删除聚合路由组",
+        `删除聚合路由组「${group.name || group.id}」？成员渠道本身不会被删除。`,
+        "删除路由组",
+        true,
+      ))
+    ) {
       return;
     }
     const nextAggregates = form.aggregateRelayProfiles.filter((g) => g.id !== group.id);
@@ -600,14 +619,14 @@ export function RelayScreen({
                 <span>启用本地代理</span>
               </label>
               {ccsCount > 0 ? (
-                <Button
+                <HarnessButton
                   onClick={() => void actions.importCcsProviders()}
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                 >
-                  <Download className="h-4 w-4" />
+                  <Download aria-hidden="true" />
                   导入 cc-switch（{ccsCount}）
-                </Button>
+                </HarnessButton>
               ) : null}
             </>
           }
@@ -675,7 +694,7 @@ export function RelayScreen({
           title={`上游渠道池（${form.relayProfiles.length}）`}
           detail="只需填写 Base URL 与 API Key，无需逐模型维护协议列表；点击「探测协议」可一次检测四协议可用性"
           actions={
-            <Button
+            <HarnessButton
               onClick={() =>
                 setEditingChannel({
                   profile: createEmptyRelayProfile(form.relayProfiles),
@@ -683,27 +702,29 @@ export function RelayScreen({
                 })
               }
               size="sm"
+              variant="primary"
             >
-              <Plus className="h-4 w-4" />
+              <Plus aria-hidden="true" />
               新建上游渠道
-            </Button>
+            </HarnessButton>
           }
         />
         <CardContent>
           {form.relayProfiles.length === 0 ? (
             <div className="gateway-empty">
               <p>还没有配置任何上游 API 渠道。</p>
-              <Button
+              <HarnessButton
                 onClick={() =>
                   setEditingChannel({
                     profile: createEmptyRelayProfile(form.relayProfiles),
                     isNew: true,
                   })
                 }
+                variant="primary"
               >
-                <Plus className="h-4 w-4" />
+                <Plus aria-hidden="true" />
                 新建第一个上游渠道
-              </Button>
+              </HarnessButton>
             </div>
           ) : (
             <div className="gateway-card-list">
@@ -778,41 +799,44 @@ export function RelayScreen({
                         <span>启用</span>
                       </label>
                       {!isActive ? (
-                        <Button
+                        <HarnessButton
                           disabled={!profile.enabled || !profile.baseUrl.trim()}
                           onClick={() => activateSingle(profile.id)}
                           size="sm"
                           variant="secondary"
                         >
-                          <CheckCircle2 className="h-4 w-4" />
+                          <CheckCircle2 aria-hidden="true" />
                           设为生效
-                        </Button>
+                        </HarnessButton>
                       ) : null}
-                      <Button
-                        disabled={Boolean(probingId) || !profile.baseUrl.trim()}
+                      <HarnessButton
+                        busyLabel="正在探测协议"
+                        disabled={Boolean(probingId && !isProbing) || !profile.baseUrl.trim()}
+                        loading={isProbing}
                         onClick={() => void probeChannelAndSave(profile)}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
-                        <Radar className={`h-4 w-4 ${isProbing ? "proxy-log-view-spinner" : ""}`} />
-                        {isProbing ? "探测中…" : "探测协议"}
-                      </Button>
-                      <Button
+                        <Radar aria-hidden="true" />
+                        探测协议
+                      </HarnessButton>
+                      <HarnessButton
                         onClick={() => setEditingChannel({ profile: { ...profile }, isNew: false })}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
-                        <Edit3 className="h-4 w-4" />
+                        <Edit3 aria-hidden="true" />
                         编辑
-                      </Button>
-                      <Button
+                      </HarnessButton>
+                      <HarnessIconButton
                         aria-label={`删除渠道 ${profile.name}`}
-                        onClick={() => deleteChannel(profile)}
-                        size="icon"
+                        onClick={() => void deleteChannel(profile)}
+                        size="sm"
+                        title="删除渠道"
                         variant="ghost"
                       >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                        <Trash2 aria-hidden="true" />
+                      </HarnessIconButton>
                     </div>
                   </div>
                 );
@@ -828,7 +852,7 @@ export function RelayScreen({
           title={`聚合路由组（${form.aggregateRelayProfiles.length}）`}
           detail="将多个上游渠道组合为单一路由入口，支持故障转移、会话粘性、请求轮询与权重分配；429 限流原样透传不静默冷却"
           actions={
-            <Button
+            <HarnessButton
               disabled={form.relayProfiles.length === 0}
               onClick={() =>
                 setEditingAggregate({
@@ -837,11 +861,11 @@ export function RelayScreen({
                 })
               }
               size="sm"
-              variant="outline"
+              variant="secondary"
             >
-              <Layers className="h-4 w-4" />
+              <Layers aria-hidden="true" />
               新建聚合路由
-            </Button>
+            </HarnessButton>
           }
         />
         <CardContent>
@@ -896,17 +920,17 @@ export function RelayScreen({
                     </div>
                     <div className="gateway-channel-actions">
                       {!isActive ? (
-                        <Button
+                        <HarnessButton
                           disabled={usableCount === 0}
                           onClick={() => activateAggregate(group.id)}
                           size="sm"
                           variant="secondary"
                         >
-                          <CheckCircle2 className="h-4 w-4" />
+                          <CheckCircle2 aria-hidden="true" />
                           设为生效
-                        </Button>
+                        </HarnessButton>
                       ) : null}
-                      <Button
+                      <HarnessButton
                         onClick={() =>
                           setEditingAggregate({
                             group: { ...group, members: group.members.map((m) => ({ ...m })) },
@@ -914,19 +938,20 @@ export function RelayScreen({
                           })
                         }
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
-                        <Edit3 className="h-4 w-4" />
+                        <Edit3 aria-hidden="true" />
                         编辑
-                      </Button>
-                      <Button
+                      </HarnessButton>
+                      <HarnessIconButton
                         aria-label={`删除聚合路由 ${group.name}`}
-                        onClick={() => deleteAggregate(group)}
-                        size="icon"
+                        onClick={() => void deleteAggregate(group)}
+                        size="sm"
+                        title="删除聚合路由"
                         variant="ghost"
                       >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                        <Trash2 aria-hidden="true" />
+                      </HarnessIconButton>
                     </div>
                   </div>
                 );
@@ -1013,17 +1038,17 @@ function GatewayChannelEditor({
         title={isNew ? "新建上游渠道" : `编辑渠道 · ${initial.name || initial.id}`}
         detail="只保存连接凭据与协议探测结果，不修改本地 Codex / Claude 配置文件"
         actions={
-          <Button onClick={onCancel} size="sm" variant="outline">
-            <ArrowLeft className="h-4 w-4" />
+          <HarnessButton onClick={onCancel} size="sm" variant="secondary">
+            <ArrowLeft aria-hidden="true" />
             返回列表
-          </Button>
+          </HarnessButton>
         }
       />
       <CardContent>
         <div className="gateway-form-grid">
           <div className="gateway-field">
             <Label htmlFor="gw-channel-name">渠道名称 *</Label>
-            <Input
+            <HarnessInput
               id="gw-channel-name"
               placeholder="例如：主中转 / OpenRouter / 自建网关"
               value={draft.name}
@@ -1032,7 +1057,7 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field">
             <Label htmlFor="gw-channel-weight">默认权重</Label>
-            <Input
+            <HarnessInput
               id="gw-channel-weight"
               inputMode="numeric"
               min={1}
@@ -1048,7 +1073,7 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field full">
             <Label htmlFor="gw-channel-url">上游 Base URL *</Label>
-            <Input
+            <HarnessInput
               id="gw-channel-url"
               placeholder="https://api.example.com 或 https://api.example.com/v1"
               value={draft.baseUrl}
@@ -1069,28 +1094,27 @@ function GatewayChannelEditor({
           </div>
           <div className="gateway-field full">
             <Label htmlFor="gw-channel-key">API Key</Label>
-            <div className="gateway-secret-wrap">
-              <Input
-                id="gw-channel-key"
-                placeholder="sk-..."
-                type={showKey ? "text" : "password"}
-                value={draft.apiKey}
-                onChange={(event) => setDraft({ ...draft, apiKey: event.currentTarget.value })}
-              />
-              <Button
-                aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                onClick={() => setShowKey((v) => !v)}
-                size="icon"
-                type="button"
-                variant="outline"
-              >
-                {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </Button>
-            </div>
+            <HarnessActionInput
+              id="gw-channel-key"
+              placeholder="sk-..."
+              type={showKey ? "text" : "password"}
+              value={draft.apiKey}
+              onChange={(event) => setDraft({ ...draft, apiKey: event.currentTarget.value })}
+              actions={
+                <HarnessInputActionButton
+                  aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                  aria-pressed={showKey}
+                  onClick={() => setShowKey((v) => !v)}
+                  title={showKey ? "隐藏 API Key" : "显示 API Key"}
+                >
+                  {showKey ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+                </HarnessInputActionButton>
+              }
+            />
           </div>
           <div className="gateway-field">
             <Label htmlFor="gw-channel-ua">自定义 User-Agent（可选）</Label>
-            <Input
+            <HarnessInput
               id="gw-channel-ua"
               placeholder="留空则沿用客户端默认 User-Agent"
               value={draft.userAgent}
@@ -1117,21 +1141,24 @@ function GatewayChannelEditor({
               <p>并发检测 Responses、Chat Completions、Anthropic 与 Gemini 端点可用性并自动修正 /v1 路径。</p>
             </div>
             <div className="gateway-probe-controls">
-              <Input
+              <HarnessInput
                 aria-label="可选探测测试模型"
                 className="gateway-probe-model-input"
                 placeholder="测试模型（留空自动挑选）"
                 value={testModel}
+                width={200}
                 onChange={(event) => setTestModel(event.currentTarget.value)}
               />
-              <Button
-                disabled={probing || !draft.baseUrl.trim()}
+              <HarnessButton
+                busyLabel="正在探测协议"
+                disabled={!draft.baseUrl.trim()}
+                loading={probing}
                 onClick={() => void handleProbe()}
                 variant="secondary"
               >
-                <Radar className={`h-4 w-4 ${probing ? "proxy-log-view-spinner" : ""}`} />
-                {probing ? "探测中…" : "探测协议"}
-              </Button>
+                <Radar aria-hidden="true" />
+                探测协议
+              </HarnessButton>
             </div>
           </div>
           {draft.detectedProtocols.length > 0 ? (
@@ -1163,13 +1190,13 @@ function GatewayChannelEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <Button onClick={onCancel} variant="outline">
+          <HarnessButton onClick={onCancel} variant="secondary">
             取消
-          </Button>
-          <Button disabled={saving} onClick={() => void handleSave()}>
-            <Save className="h-4 w-4" />
-            {saving ? "保存中…" : "保存渠道"}
-          </Button>
+          </HarnessButton>
+          <HarnessButton busyLabel="正在保存渠道" loading={saving} onClick={() => void handleSave()} variant="primary">
+            <Save aria-hidden="true" />
+            保存渠道
+          </HarnessButton>
         </div>
       </CardContent>
     </Panel>
@@ -1249,23 +1276,33 @@ function AggregateGroupEditor({
     }
   };
 
+  const strategyOptions = useMemo<Array<{ value: AggregateRelayStrategy; label: string }>>(
+    () => [
+      { value: "failover", label: "故障转移（Failover）" },
+      { value: "conversationRoundRobin", label: "会话粘性轮询" },
+      { value: "requestRoundRobin", label: "请求轮询" },
+      { value: "weightedRoundRobin", label: "权重轮询" },
+    ],
+    [],
+  );
+
   return (
     <Panel>
       <CardHead
         title={isNew ? "新建聚合路由组" : `编辑聚合路由 · ${initial.name || initial.id}`}
         detail="组合多个上游渠道，按选定策略进行分发与故障转移"
         actions={
-          <Button onClick={onCancel} size="sm" variant="outline">
-            <ArrowLeft className="h-4 w-4" />
+          <HarnessButton onClick={onCancel} size="sm" variant="secondary">
+            <ArrowLeft aria-hidden="true" />
             返回列表
-          </Button>
+          </HarnessButton>
         }
       />
       <CardContent>
         <div className="gateway-form-grid">
           <div className="gateway-field">
             <Label htmlFor="gw-agg-name">路由组名称 *</Label>
-            <Input
+            <HarnessInput
               id="gw-agg-name"
               placeholder="例如：主力容灾池 / 均衡分发组"
               value={draft.name}
@@ -1273,15 +1310,11 @@ function AggregateGroupEditor({
             />
           </div>
           <div className="gateway-field">
-            <Label>调度策略</Label>
-            <SelectMenu<AggregateRelayStrategy>
+            <span className="text-sm font-medium leading-none">调度策略</span>
+            <HarnessSelect<AggregateRelayStrategy>
+              id="gw-agg-strategy"
               ariaLabel="选择聚合调度策略"
-              options={[
-                { value: "failover", label: "故障转移（Failover）" },
-                { value: "conversationRoundRobin", label: "会话粘性轮询" },
-                { value: "requestRoundRobin", label: "请求轮询" },
-                { value: "weightedRoundRobin", label: "权重轮询" },
-              ]}
+              options={strategyOptions}
               value={draft.strategy}
               onChange={(strategy) => setDraft({ ...draft, strategy })}
             />
@@ -1319,11 +1352,14 @@ function AggregateGroupEditor({
                       {draft.strategy === "weightedRoundRobin" ? (
                         <label className="gateway-weight-inline">
                           <span>权重</span>
-                          <Input
-                            className="gateway-weight-input"
+                          <HarnessInput
+                            aria-label={`${ch.name || ch.id} 权重`}
+                            compact
                             min={1}
+                            size="sm"
                             type="number"
                             value={member.weight}
+                            width={68}
                             onChange={(event) =>
                               updateMemberWeight(
                                 ch.id,
@@ -1333,22 +1369,22 @@ function AggregateGroupEditor({
                           />
                         </label>
                       ) : null}
-                      <Button
+                      <HarnessButton
                         disabled={memberIdx <= 0}
                         onClick={() => moveMember(memberIdx, -1)}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
                         上移
-                      </Button>
-                      <Button
+                      </HarnessButton>
+                      <HarnessButton
                         disabled={memberIdx >= draft.members.length - 1}
                         onClick={() => moveMember(memberIdx, 1)}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
                         下移
-                      </Button>
+                      </HarnessButton>
                     </div>
                   ) : null}
                 </div>
@@ -1364,13 +1400,13 @@ function AggregateGroupEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <Button onClick={onCancel} variant="outline">
+          <HarnessButton onClick={onCancel} variant="secondary">
             取消
-          </Button>
-          <Button disabled={saving} onClick={() => void handleSave()}>
-            <Save className="h-4 w-4" />
-            {saving ? "保存中…" : "保存聚合路由"}
-          </Button>
+          </HarnessButton>
+          <HarnessButton busyLabel="正在保存聚合路由" loading={saving} onClick={() => void handleSave()} variant="primary">
+            <Save aria-hidden="true" />
+            保存聚合路由
+          </HarnessButton>
         </div>
       </CardContent>
     </Panel>
@@ -1467,6 +1503,14 @@ export function LocalProxyScreen({
     if (modelFilter && !modelOptions.includes(modelFilter)) setModelFilter("");
   }, [modelFilter, modelOptions]);
 
+  const modelSelectOptions = useMemo<HarnessSelectOption[]>(
+    () => [
+      { value: "", label: "全部模型" },
+      ...modelOptions.map((model) => ({ value: model, label: model })),
+    ],
+    [modelOptions],
+  );
+
   return (
     <>
       <Panel>
@@ -1501,7 +1545,7 @@ export function LocalProxyScreen({
                 />
                 <span>局域网代理</span>
               </label>
-              <Button
+              <HarnessButton
                 onClick={() => {
                   void Promise.all([
                     actions.refreshLocalProxyStatus(),
@@ -1509,10 +1553,11 @@ export function LocalProxyScreen({
                   ]);
                 }}
                 size="sm"
+                variant="primary"
               >
-                <RefreshCw className="h-4 w-4" />
+                <RefreshCw aria-hidden="true" />
                 刷新
-              </Button>
+              </HarnessButton>
             </>
           }
         />
@@ -1606,14 +1651,17 @@ export function LocalProxyScreen({
           detail={logs?.path ?? "记录命中渠道、协议流向、上游传输方式与完整请求/返回正文"}
           actions={
             <div className="proxy-log-filters" aria-label="请求日志筛选">
-              <SelectMenu
+              <HarnessSelect
+                id="proxy-log-model-filter"
                 ariaLabel="按模型筛选"
                 className="proxy-log-filter-select"
+                modelMenu
+                options={modelSelectOptions}
+                searchLabel="搜索日志模型"
+                searchMode="auto"
+                searchPlaceholder="搜索模型名称…"
+                size="sm"
                 value={modelFilter}
-                options={[
-                  { value: "", label: "全部模型" },
-                  ...modelOptions.map((model) => ({ value: model, label: model })),
-                ]}
                 onChange={(next) => setModelFilter(next)}
               />
               <div aria-label="请求高推理比例" className="proxy-iq-ratio">
@@ -1717,18 +1765,15 @@ export function LocalProxyScreen({
                         {formatOptionalRequestDurationMs(entry.durationMs)}
                       </span>
                     </span>
-                    <Button
+                    <HarnessButton
+                      busyLabel="正在读取日志详情"
+                      loading={loadingDetailId === entry.id}
                       size="sm"
-                      variant={selectedId === entry.id ? "secondary" : "outline"}
-                      disabled={loadingDetailId === entry.id}
+                      variant={selectedId === entry.id ? "primary" : "secondary"}
                       onClick={() => void actions.loadLocalProxyLogDetail(entry.id)}
                     >
-                      {loadingDetailId === entry.id ? (
-                        <RefreshCw className="h-4 w-4 proxy-log-view-spinner" />
-                      ) : (
-                        "查看"
-                      )}
-                    </Button>
+                      查看
+                    </HarnessButton>
                   </div>
                 ))}
               </>
@@ -1744,36 +1789,36 @@ export function LocalProxyScreen({
           </div>
           <div className="proxy-log-footer">
             <div className="proxy-log-pagination" aria-label="请求日志分页">
-              <Button disabled={page <= 1} onClick={() => setPage(1)} size="sm" variant="outline">
+              <HarnessButton disabled={page <= 1} onClick={() => setPage(1)} size="sm" variant="secondary">
                 首页
-              </Button>
-              <Button
+              </HarnessButton>
+              <HarnessButton
                 disabled={page <= 1}
                 onClick={() => setPage((c) => Math.max(1, c - 1))}
                 size="sm"
-                variant="outline"
+                variant="secondary"
               >
                 上一页
-              </Button>
+              </HarnessButton>
               <span>{`第 ${page} / ${totalPages} 页`}</span>
-              <Button
+              <HarnessButton
                 disabled={page >= totalPages}
                 onClick={() => setPage((c) => Math.min(totalPages, c + 1))}
                 size="sm"
-                variant="outline"
+                variant="secondary"
               >
                 下一页
-              </Button>
+              </HarnessButton>
             </div>
             <Toolbar>
-              <Button onClick={() => void actions.refreshLocalProxyLogs()}>
-                <RefreshCw className="h-4 w-4" />
+              <HarnessButton onClick={() => void actions.refreshLocalProxyLogs()} variant="primary">
+                <RefreshCw aria-hidden="true" />
                 刷新日志
-              </Button>
-              <Button variant="outline" onClick={() => void actions.clearLocalProxyLogs()}>
-                <Trash2 className="h-4 w-4" />
+              </HarnessButton>
+              <HarnessButton variant="secondary" onClick={() => void actions.clearLocalProxyLogs()}>
+                <Trash2 aria-hidden="true" />
                 清空日志
-              </Button>
+              </HarnessButton>
             </Toolbar>
           </div>
         </CardContent>
@@ -1873,9 +1918,9 @@ export function LocalProxyLogDetailDialog({
               </span>
             </div>
           </div>
-          <Button onClick={onClose} size="icon" title="关闭请求详情" variant="ghost">
-            <X className="h-4 w-4" />
-          </Button>
+          <HarnessIconButton onClick={onClose} size="sm" title="关闭请求详情" variant="ghost">
+            <X aria-hidden="true" />
+          </HarnessIconButton>
         </div>
         <div className="proxy-detail-summary">
           <div className="proxy-detail-head">
@@ -1950,16 +1995,16 @@ export function LocalProxyLogDetailDialog({
             <div className="proxy-detail-pane">
               <div className="proxy-detail-pane-head">
                 <span>完整请求</span>
-                <Button
+                <HarnessButton
                   aria-label="复制请求"
                   className="proxy-detail-copy-button"
                   size="sm"
                   variant="secondary"
                   onClick={() => void onCopyRequest(formattedRequestViewBody)}
                 >
-                  <Copy className="h-4 w-4" />
+                  <Copy aria-hidden="true" />
                   复制
-                </Button>
+                </HarnessButton>
               </div>
               <JsonViewer text={formattedRequestViewBody} label="请求 JSON 查看器" onCopy={onCopyRequest} />
             </div>
@@ -1968,36 +2013,36 @@ export function LocalProxyLogDetailDialog({
                 <span>完整返回</span>
                 {responseBodyView.summary ? (
                   <span className="proxy-detail-response-tabs" role="group" aria-label="返回展示方式">
-                    <Button
+                    <HarnessButton
                       aria-pressed={responseFormat === "summary"}
                       className={`proxy-detail-copy-button proxy-detail-view-button ${responseFormat === "summary" ? "active" : ""}`}
                       onClick={() => setResponseFormat("summary")}
                       size="sm"
-                      variant="secondary"
+                      variant={responseFormat === "summary" ? "primary" : "secondary"}
                     >
                       汇总
-                    </Button>
-                    <Button
+                    </HarnessButton>
+                    <HarnessButton
                       aria-pressed={responseFormat === "raw"}
                       className={`proxy-detail-copy-button proxy-detail-view-button ${responseFormat === "raw" ? "active" : ""}`}
                       onClick={() => setResponseFormat("raw")}
                       size="sm"
-                      variant="secondary"
+                      variant={responseFormat === "raw" ? "primary" : "secondary"}
                     >
                       原始事件
-                    </Button>
+                    </HarnessButton>
                   </span>
                 ) : null}
-                <Button
+                <HarnessButton
                   aria-label="复制返回"
                   className="proxy-detail-copy-button"
                   size="sm"
                   variant="secondary"
                   onClick={() => void onCopyResponse(displayedResponseBody)}
                 >
-                  <Copy className="h-4 w-4" />
+                  <Copy aria-hidden="true" />
                   复制
-                </Button>
+                </HarnessButton>
               </div>
               <JsonViewer text={displayedResponseBody} label="返回 JSON 查看器" onCopy={onCopyResponse} />
             </div>
@@ -2078,6 +2123,35 @@ export function SessionsScreen({
     }
   };
 
+  const projectSelectOptions = useMemo<HarnessSelectOption[]>(() => {
+    const totalCount = projectOptions.reduce((sum, item) => sum + item.count, 0);
+    return [
+      { value: "", label: `全部项目（${totalCount}）` },
+      ...projectOptions.map((item) => {
+        const displayName = sessionProjectLabel(item.value);
+        const fullPath = item.value === CONVERSATION_PROJECT_KEY ? projectlessWorkspaceRoot : item.value;
+        return {
+          value: item.value,
+          label: `${displayName}（${item.count}）`,
+          description: fullPath,
+          searchText: `${displayName} ${fullPath}`,
+        };
+      }),
+    ];
+  }, [projectOptions, projectlessWorkspaceRoot]);
+
+  const timeRangePresets = useMemo<HarnessDateTimePreset[]>(
+    () => [
+      { label: "最近 1 周", resolve: () => ({ start: daysAgoStartMs(7), end: startOfDayMs(new Date()) }) },
+      { label: "最近 2 周", resolve: () => ({ start: daysAgoStartMs(14), end: startOfDayMs(new Date()) }) },
+      { label: "最近 1 月", resolve: () => ({ start: daysAgoStartMs(30), end: startOfDayMs(new Date()) }) },
+      { label: "1 周前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(7) }) },
+      { label: "2 周前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(14) }) },
+      { label: "1 月前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(30) }) },
+    ],
+    [],
+  );
+
   return (
     <>
       <Panel>
@@ -2088,10 +2162,10 @@ export function SessionsScreen({
             <Metric label="未归档" value={`${activeCount} 个`} />
             <Metric label="已归档" value={`${archivedCount} 个`} />
           </div>
-          <Button onClick={() => void actions.refreshLocalSessions()}>
-            <RefreshCw className="h-4 w-4" />
+          <HarnessButton onClick={() => void actions.refreshLocalSessions()} variant="primary">
+            <RefreshCw aria-hidden="true" />
             刷新会话
-          </Button>
+          </HarnessButton>
         </CardContent>
       </Panel>
 
@@ -2110,10 +2184,19 @@ export function SessionsScreen({
               <div className="session-filter-bar">
                 <div className="session-filter-field">
                   <span className="session-filter-label">项目</span>
-                  <SessionProjectSelect
+                  <HarnessSelect
+                    id="session-project-filter"
+                    ariaLabel="按项目筛选会话"
+                    focusSearch
+                    options={projectSelectOptions}
+                    popupAutoWidth
+                    popupEmptyText="无匹配项目"
+                    popupMaxWidth={460}
+                    popupWidth={300}
+                    searchLabel="搜索项目"
+                    searchMode="on"
+                    searchPlaceholder="搜索项目路径…"
                     value={projectFilter}
-                    options={projectOptions}
-                    projectlessWorkspaceRoot={projectlessWorkspaceRoot}
                     onChange={(next) => {
                       setProjectFilter(next);
                       setLocalSessionPage(1);
@@ -2122,27 +2205,34 @@ export function SessionsScreen({
                 </div>
                 <div className="session-filter-field">
                   <span className="session-filter-label">时间范围（按更新时间）</span>
-                  <SessionTimeRangePicker
-                    startMs={startMs}
+                  <HarnessDateTimePicker
+                    id="session-time-range-filter"
+                    ariaLabel="按更新时间范围筛选会话"
+                    className="session-date-picker-host"
                     endMs={endMs}
-                    onChange={(nextStart, nextEnd) => {
+                    mode="date-range"
+                    placeholder="全部时间"
+                    presets={timeRangePresets}
+                    startMs={startMs}
+                    triggerMode="trigger"
+                    onRangeChange={(nextStart, nextEnd) => {
                       setStartMs(nextStart);
                       setEndMs(nextEnd);
                       setLocalSessionPage(1);
                     }}
                   />
                 </div>
-                <Button
+                <HarnessButton
+                  busyLabel="正在批量删除会话"
                   className="session-filter-delete"
-                  variant="destructive"
-                  disabled={batchDeleteDisabled}
+                  disabled={!hasFilter || filteredItems.length === 0}
+                  loading={batchDeleting}
+                  variant="danger"
                   onClick={() => void onBatchDelete()}
                 >
-                  <Trash2 className="h-4 w-4" />
-                  {batchDeleting
-                    ? "正在批量删除…"
-                    : `批量删除${hasFilter ? `（${filteredItems.length}）` : ""}`}
-                </Button>
+                  <Trash2 aria-hidden="true" />
+                  {`批量删除${hasFilter ? `（${filteredItems.length}）` : ""}`}
+                </HarnessButton>
               </div>
               <div className="session-filter-summary">
                 {hasFilter
@@ -2168,40 +2258,40 @@ export function SessionsScreen({
                           <span>{session.modelProvider || "provider 未记录"}</span>
                           <span>{formatTime(session.updatedAtMs ?? 0)}</span>
                         </div>
-                        <Button variant="outline" onClick={() => void actions.deleteLocalSession(session)}>
-                          <Trash2 className="h-4 w-4" />
+                        <HarnessButton variant="secondary" onClick={() => void actions.deleteLocalSession(session)}>
+                          <Trash2 aria-hidden="true" />
                           删除
-                        </Button>
+                        </HarnessButton>
                       </div>
                     ))}
                   </div>
                   {localSessionTotalPages > 1 ? (
                     <div className="session-pagination" aria-label="本地会话分页">
                       <span>{`每页 ${localSessionPageSize} 条 · 第 ${currentLocalSessionPage} / ${localSessionTotalPages} 页`}</span>
-                      <Button
+                      <HarnessButton
                         disabled={currentLocalSessionPage <= 1}
                         onClick={() => setLocalSessionPage(1)}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
                         首页
-                      </Button>
-                      <Button
+                      </HarnessButton>
+                      <HarnessButton
                         disabled={currentLocalSessionPage <= 1}
                         onClick={() => setLocalSessionPage((c) => Math.max(1, c - 1))}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
                         上一页
-                      </Button>
-                      <Button
+                      </HarnessButton>
+                      <HarnessButton
                         disabled={currentLocalSessionPage >= localSessionTotalPages}
                         onClick={() => setLocalSessionPage((c) => Math.min(localSessionTotalPages, c + 1))}
                         size="sm"
-                        variant="outline"
+                        variant="secondary"
                       >
                         下一页
-                      </Button>
+                      </HarnessButton>
                     </div>
                   ) : null}
                 </>
@@ -2218,127 +2308,7 @@ export function SessionsScreen({
   );
 }
 
-// ---------- 下拉菜单与会话筛选器 ----------
-
-type SelectMenuProps<T extends string> = {
-  value: T;
-  options: Array<{ value: T; label: string }>;
-  onChange: (value: T) => void;
-  disabled?: boolean;
-  className?: string;
-  ariaLabel?: string;
-  placeholder?: string;
-};
-
-function SelectMenu<T extends string>({
-  value,
-  options,
-  onChange,
-  disabled = false,
-  className,
-  ariaLabel,
-  placeholder,
-}: SelectMenuProps<T>) {
-  const [open, setOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const selectedOption = options.find((o) => o.value === value);
-
-  const updateMenuPosition = () => {
-    const button = buttonRef.current;
-    if (!button) return;
-    const rect = button.getBoundingClientRect();
-    const gap = 4;
-    const viewportPadding = 8;
-    const desiredHeight = Math.min(options.length * 36 + 8, 280);
-    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding;
-    const spaceAbove = rect.top - viewportPadding;
-    const openAbove = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(96, Math.min(desiredHeight, openAbove ? spaceAbove - gap : spaceBelow - gap));
-    setMenuStyle({
-      left: Math.min(Math.max(rect.left, viewportPadding), window.innerWidth - viewportPadding - rect.width),
-      maxHeight,
-      top: openAbove ? rect.top - gap - maxHeight : rect.bottom + gap,
-      width: rect.width,
-    });
-  };
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    updateMenuPosition();
-  }, [open, options.length]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onResize = () => updateMenuPosition();
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onResize, true);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onResize, true);
-    };
-  }, [open]);
-
-  const containsTarget = (target: EventTarget | null) =>
-    target instanceof Node && (!!rootRef.current?.contains(target) || !!menuRef.current?.contains(target));
-
-  return (
-    <div
-      className={`app-select${className ? ` ${className}` : ""}`}
-      ref={rootRef}
-      onBlur={(event) => {
-        if (containsTarget(event.relatedTarget)) return;
-        setOpen(false);
-      }}
-    >
-      <button
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-label={ariaLabel}
-        className="app-select-trigger"
-        disabled={disabled}
-        onClick={() => setOpen((c) => !c)}
-        ref={buttonRef}
-        type="button"
-      >
-        <span>{selectedOption?.label ?? placeholder ?? ""}</span>
-        <ChevronDown className="h-4 w-4" aria-hidden="true" />
-      </button>
-      {open
-        ? createPortal(
-            <div
-              className="app-select-menu"
-              ref={menuRef}
-              role="listbox"
-              style={menuStyle ?? undefined}
-            >
-              {options.map((option) => (
-                <button
-                  aria-selected={option.value === value}
-                  className="app-select-option"
-                  key={option.value}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    onChange(option.value);
-                    setOpen(false);
-                    buttonRef.current?.focus();
-                  }}
-                  role="option"
-                  type="button"
-                >
-                  {option.value === value ? <Check className="h-4 w-4" aria-hidden="true" /> : null}
-                  {option.label}
-                </button>
-              ))}
-            </div>,
-            document.body,
-          )
-        : null}
-    </div>
-  );
-}
+// ---------- 会话筛选辅助函数（原 SelectMenu / SessionProjectSelect / SessionTimeRangePicker 已废弃并统一由 Harness 公共组件承载） ----------
 
 const CONVERSATION_PROJECT_KEY = "__codex_conversation__";
 const CONVERSATION_PROJECT_LABEL = "无项目任务";
@@ -2380,138 +2350,6 @@ function isCodexConversationProjectPath(path: string, workspaceRoot: string): bo
   return cwd === root || cwd.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
-function SessionProjectSelect({
-  value,
-  options,
-  projectlessWorkspaceRoot,
-  onChange,
-}: {
-  value: string;
-  options: Array<{ value: string; count: number }>;
-  projectlessWorkspaceRoot: string;
-  onChange: (value: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [keyword, setKeyword] = useState("");
-  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  const totalCount = useMemo(() => options.reduce((sum, item) => sum + item.count, 0), [options]);
-  const filtered = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    if (!kw) return options;
-    return options.filter((item) => {
-      const label = sessionProjectLabel(item.value).toLowerCase();
-      const path = item.value === CONVERSATION_PROJECT_KEY ? projectlessWorkspaceRoot : item.value;
-      return label.includes(kw) || path.toLowerCase().includes(kw);
-    });
-  }, [options, keyword, projectlessWorkspaceRoot]);
-
-  const updatePosition = () => {
-    const root = rootRef.current;
-    if (!root) return;
-    const rect = root.getBoundingClientRect();
-    const gap = 4;
-    const viewportPadding = 8;
-    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding;
-    const spaceAbove = rect.top - viewportPadding;
-    const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(160, Math.min(320, openAbove ? spaceAbove - gap : spaceBelow - gap));
-    setMenuStyle({
-      left: rect.left,
-      maxHeight,
-      top: openAbove ? rect.top - gap - maxHeight : rect.bottom + gap,
-      width: rect.width,
-    });
-  };
-
-  useLayoutEffect(() => {
-    if (open) updatePosition();
-  }, [open, filtered.length]);
-
-  useEffect(() => {
-    if (open) {
-      setKeyword("");
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
-  }, [open]);
-
-  const containsTarget = (target: EventTarget | null) =>
-    target instanceof Node && (!!rootRef.current?.contains(target) || !!menuRef.current?.contains(target));
-
-  const choose = (next: string) => {
-    onChange(next);
-    setOpen(false);
-  };
-
-  return (
-    <div
-      className="session-project-select"
-      ref={rootRef}
-      onBlur={(event) => {
-        if (containsTarget(event.relatedTarget)) return;
-        setOpen(false);
-      }}
-    >
-      <button type="button" className="session-trigger" onClick={() => setOpen((p) => !p)}>
-        <span className="session-trigger-text">{value ? sessionProjectLabel(value) : "全部项目"}</span>
-        <ChevronDown className="h-4 w-4" />
-      </button>
-      {open
-        ? createPortal(
-            <div className="session-project-menu" ref={menuRef} style={menuStyle ?? undefined}>
-              <div className="session-project-search">
-                <Search className="h-4 w-4" />
-                <input
-                  ref={inputRef}
-                  value={keyword}
-                  placeholder="搜索项目路径…"
-                  onChange={(event) => setKeyword(event.currentTarget.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") setOpen(false);
-                  }}
-                />
-              </div>
-              <div className="session-project-options">
-                <button
-                  type="button"
-                  className={"session-project-option" + (value === "" ? " active" : "")}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => choose("")}
-                >
-                  <span className="session-project-option-name">全部项目</span>
-                  <span className="session-project-option-count">{totalCount}</span>
-                </button>
-                {filtered.length ? (
-                  filtered.map((item) => (
-                    <button
-                      key={item.value}
-                      type="button"
-                      className={"session-project-option" + (value === item.value ? " active" : "")}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => choose(item.value)}
-                    >
-                      <span className="session-project-option-name">
-                        <strong>{sessionProjectLabel(item.value)}</strong>
-                        <small>{item.value === CONVERSATION_PROJECT_KEY ? projectlessWorkspaceRoot : item.value}</small>
-                      </span>
-                      <span className="session-project-option-count">{item.count}</span>
-                    </button>
-                  ))
-                ) : (
-                  <div className="session-project-empty">无匹配项目</div>
-                )}
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
-    </div>
-  );
-}
-
 function startOfDayMs(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
@@ -2520,189 +2358,6 @@ function daysAgoStartMs(days: number): number {
   const d = new Date();
   d.setDate(d.getDate() - days);
   return startOfDayMs(d);
-}
-
-function SessionTimeRangePicker({
-  startMs,
-  endMs,
-  onChange,
-}: {
-  startMs: number | null;
-  endMs: number | null;
-  onChange: (start: number | null, end: number | null) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [menuStyle, setMenuStyle] = useState<CSSProperties | null>(null);
-  const [viewMonth, setViewMonth] = useState(() => {
-    const d = new Date(endMs ?? startMs ?? Date.now());
-    return new Date(d.getFullYear(), d.getMonth(), 1);
-  });
-  const rootRef = useRef<HTMLDivElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  const updatePosition = () => {
-    const root = rootRef.current;
-    if (!root) return;
-    const rect = root.getBoundingClientRect();
-    const gap = 4;
-    const viewportPadding = 8;
-    const menuWidth = 420;
-    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding;
-    const spaceAbove = rect.top - viewportPadding;
-    const openAbove = spaceBelow < 320 && spaceAbove > spaceBelow;
-    const maxLeft = window.innerWidth - menuWidth - viewportPadding;
-    const left = Math.max(viewportPadding, Math.min(rect.right - menuWidth, maxLeft));
-    setMenuStyle({
-      left,
-      top: openAbove ? undefined : rect.bottom + gap,
-      bottom: openAbove ? window.innerHeight - rect.top + gap : undefined,
-      width: menuWidth,
-    });
-  };
-
-  useLayoutEffect(() => {
-    if (open) updatePosition();
-  }, [open]);
-
-  const containsTarget = (target: EventTarget | null) =>
-    target instanceof Node && (!!rootRef.current?.contains(target) || !!menuRef.current?.contains(target));
-
-  const quickPresets = [
-    { label: "最近 1 周", apply: () => onChange(daysAgoStartMs(7), startOfDayMs(new Date())) },
-    { label: "最近 2 周", apply: () => onChange(daysAgoStartMs(14), startOfDayMs(new Date())) },
-    { label: "最近 1 月", apply: () => onChange(daysAgoStartMs(30), startOfDayMs(new Date())) },
-    { label: "1 周前（更早）", apply: () => onChange(null, daysAgoStartMs(7)) },
-    { label: "2 周前（更早）", apply: () => onChange(null, daysAgoStartMs(14)) },
-    { label: "1 月前（更早）", apply: () => onChange(null, daysAgoStartMs(30)) },
-  ];
-
-  const onPickDay = (dayMs: number) => {
-    if (startMs === null || endMs !== null) {
-      onChange(dayMs, null);
-      return;
-    }
-    if (dayMs < startMs) onChange(dayMs, startMs);
-    else onChange(startMs, dayMs);
-  };
-
-  const monthGrid = useMemo(() => {
-    const year = viewMonth.getFullYear();
-    const month = viewMonth.getMonth();
-    const firstWeekday = new Date(year, month, 1).getDay();
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const cells: Array<number | null> = [];
-    for (let i = 0; i < firstWeekday; i += 1) cells.push(null);
-    for (let d = 1; d <= daysInMonth; d += 1) cells.push(new Date(year, month, d).getTime());
-    return cells;
-  }, [viewMonth]);
-
-  const triggerText =
-    startMs === null && endMs === null
-      ? "全部时间"
-      : `${formatDate(startMs, { fallback: "" }) || "不限"} ~ ${formatDate(endMs, { fallback: "" }) || "不限"}`;
-
-  return (
-    <div
-      className="session-date-select"
-      ref={rootRef}
-      onBlur={(event) => {
-        if (containsTarget(event.relatedTarget)) return;
-        setOpen(false);
-      }}
-    >
-      <button type="button" className="session-trigger" onClick={() => setOpen((p) => !p)}>
-        <Calendar className="h-4 w-4" />
-        <span className="session-trigger-text">{triggerText}</span>
-        <ChevronDown className="h-4 w-4" />
-      </button>
-      {open
-        ? createPortal(
-            <div className="session-date-menu" ref={menuRef} style={menuStyle ?? undefined}>
-              <div className="session-date-quick">
-                {quickPresets.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    className="session-date-quick-item"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={preset.apply}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <div className="session-date-calendar">
-                <div className="session-date-header">
-                  <button
-                    type="button"
-                    className="session-date-nav"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => setViewMonth((prev) => new Date(prev.getFullYear(), prev.getMonth() - 1, 1))}
-                  >
-                    ‹
-                  </button>
-                  <span>{viewMonth.getFullYear()} 年 {viewMonth.getMonth() + 1} 月</span>
-                  <button
-                    type="button"
-                    className="session-date-nav"
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => setViewMonth((prev) => new Date(prev.getFullYear(), prev.getMonth() + 1, 1))}
-                  >
-                    ›
-                  </button>
-                </div>
-                <div className="session-date-weekdays">
-                  {["日", "一", "二", "三", "四", "五", "六"].map((w) => (
-                    <span key={w}>{w}</span>
-                  ))}
-                </div>
-                <div className="session-date-grid">
-                  {monthGrid.map((dayMs, index) => {
-                    if (dayMs === null) return <span key={`empty-${index}`} className="session-date-cell empty" />;
-                    const isStart = startMs !== null && dayMs === startMs;
-                    const isEnd = endMs !== null && dayMs === endMs;
-                    const inRange = startMs !== null && endMs !== null && dayMs >= startMs && dayMs <= endMs;
-                    return (
-                      <button
-                        key={dayMs}
-                        type="button"
-                        className={"session-date-cell" + (inRange ? " in-range" : "") + (isStart || isEnd ? " selected" : "")}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => onPickDay(dayMs)}
-                      >
-                        {new Date(dayMs).getDate()}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="session-date-footer">
-                  <span>{triggerText}</span>
-                  <div className="session-date-footer-actions">
-                    <button
-                      type="button"
-                      className="session-date-clear"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => onChange(null, null)}
-                    >
-                      清空
-                    </button>
-                    <button
-                      type="button"
-                      className="session-date-done"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => setOpen(false)}
-                    >
-                      完成
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
-    </div>
-  );
 }
 
 // ---------- 日志辅助与格式化函数 ----------

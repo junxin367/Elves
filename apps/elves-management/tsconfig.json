@@ -17,7 +17,8 @@
     "jsx": "react-jsx",
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@harness-ui/*": ["../../assets/harness/ui/*"]
     }
   },
   "include": ["src"],

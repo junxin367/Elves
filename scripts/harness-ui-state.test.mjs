@@ -24615,7 +24615,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 
   // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、内边距、图标间距、1px 内描边与锁宽 Loading
   assert.match(css, /\.ui-button\{[^}]*--ui-button-height:36px;[^}]*--ui-button-pad-x:10px;[^}]*gap:5px;[^}]*width:max-content;min-width:calc\(var\(--ui-button-height\) \* 1\.5\);[^}]*line-height:1\.2;/);
-  assert.match(css, /\.ui-button>\.ui-icon,\.ui-button-content>\.ui-icon\{[^}]*flex:0 0 1em;width:1em;height:1em\}/);
+  assert.match(css, /\.ui-button>\.ui-icon,\.ui-button-content>\.ui-icon(?:,\.ui-button>svg,\.ui-button-content>svg)?\{[^}]*flex:0 0 1em;width:1em;height:1em\}/);
   assert.match(css, /\.ui-button--sm\{--ui-button-height:32px;font-size:var\(--control-font-size-sm\)\}/);
   assert.match(css, /\.ui-button--md\{--ui-button-height:36px;font-size:var\(--control-font-size-md\)\}/);
   assert.match(css, /\.ui-button--lg\{--ui-button-height:40px;font-size:var\(--control-font-size-lg\)\}/);
@@ -24865,7 +24865,7 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
 
   assert.deepEqual({ ...api.DATETIME_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
   assert.deepEqual([...api.DATETIME_SIZES], ["sm", "md", "lg"]);
-  assert.deepEqual([...api.DATETIME_MODES], ["datetime", "date"]);
+  assert.deepEqual([...api.DATETIME_MODES], ["datetime", "date", "date-range"]);
   assert.deepEqual([...api.DATETIME_TRIGGER_MODES], ["icon", "trigger"]);
 
   const changes = [];
@@ -25198,4 +25198,259 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.match(css, /\.ui-input-unit:has\(>\.ui-input-unit-field\[aria-invalid=true\]\):focus-within\{outline-color:var\(--danger\);border-color:transparent\}/);
   assert.match(css, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,/);
   assert.match(css, /\.appearance-screen \.ui-input-unit\{--ui-input-mobile-width:80px\}/);
+});
+
+test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）及代理管理器全面复用与旧组件废弃契约", async () => {
+  const { access } = await import("node:fs/promises");
+  const [
+    inputModule,
+    buttonSource,
+    selectSource,
+    datetimeSource,
+    styleCss,
+    viteConfig,
+    managerHtml,
+    managerApp,
+    managerScreens,
+    remoteScreen,
+    primaryControls,
+    harnessButtonTsx,
+    harnessInputTsx,
+    harnessSelectTsx,
+    harnessDateTimeTsx,
+    harnessIndexTs,
+    overlayBridgeTs,
+  ] = await Promise.all([
+    import("../assets/harness/ui/input.js"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/vite.config.ts", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/management-screens.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/RemoteAccessScreen.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/HarnessButton.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/HarnessInput.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/HarnessSelect.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/HarnessDateTimePicker.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/index.ts", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/overlay-bridge.ts", import.meta.url), "utf8"),
+  ]);
+
+  // 1. ui/input.js 新增普通单行输入与后置图标动作输入封装
+  const makeFakeInputEl = tag => {
+    const attrs = {};
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      type: "",
+      value: "",
+      placeholder: "",
+      disabled: false,
+      readOnly: false,
+      children: [],
+      style: { vars: {}, setProperty(k, v) { this.vars[k] = v; } },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+    };
+    return node;
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: makeFakeInputEl };
+  try {
+    const textInput = inputModule.createTextInput({
+      id: "gw-name", ariaLabel: "渠道名称", placeholder: "输入名称", size: "sm", width: 200, compact: true,
+    });
+    assert.match(textInput.className, /\bui-input\b/);
+    assert.match(textInput.className, /\bui-input--sm\b/);
+    assert.match(textInput.className, /\bui-input--compact\b/);
+    assert.equal(textInput.style.vars["--ui-input-width"], "200px");
+
+    const wrap = makeFakeInputEl("div");
+    const inner = makeFakeInputEl("input");
+    wrap.append(inner);
+    const enhanced = inputModule.applyActionInput(wrap, { size: "md" });
+    assert.match(enhanced.wrap.className, /\bui-input-action-wrap\b/);
+    assert.match(enhanced.wrap.className, /\bui-input-action-wrap--md\b/);
+    assert.match(enhanced.input.className, /\bui-input-action-field\b/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 2. ui/datetime.js date-range 范围模式：预设应用、点选起止与自动排序、清空、Esc 撤销回焦
+  const stripModule = code => code
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
+  const bodyChildren = [];
+  const docListeners = new Map();
+  const makeNode = (tag, cls = "", text = undefined) => {
+    const attrs = new Map();
+    const node = {
+      tag: String(tag).toLowerCase(),
+      className: cls,
+      textContent: text ?? "",
+      type: "",
+      id: "",
+      title: "",
+      disabled: false,
+      isConnected: true,
+      dataset: {},
+      style: {},
+      children: [],
+      append(...items) {
+        for (const item of items.filter(Boolean)) { item.parentNode = node; this.children.push(item); }
+      },
+      insertBefore(item, ref) {
+        if (!item) return;
+        item.parentNode = node;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.unshift(item);
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      remove() {
+        const idx = bodyChildren.indexOf(node);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+      },
+      contains(target) {
+        if (target === node) return true;
+        return this.children.some(child => child?.contains?.(target));
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      getBoundingClientRect: () => ({ left: 100, top: 80, right: 340, bottom: 116, width: 240, height: 36 }),
+      focus() {},
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = cur => {
+          for (const child of cur.children || []) {
+            if (sel === ".ui-datetime-preset" && /\bui-datetime-preset\b/.test(child.className)) out.push(child);
+            if (sel === ".ui-datetime-day" && /\bui-datetime-day\b/.test(child.className)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    return node;
+  };
+  const dtContext = rawVm.createContext({
+    Date, Math, Number, String, Array, Object, Boolean, Set, WeakMap,
+    document: {
+      body: {
+        children: bodyChildren,
+        append(...items) { bodyChildren.push(...items.filter(Boolean)); },
+      },
+      createElement: tag => makeNode(tag),
+      addEventListener(name, fn) { docListeners.set(name, fn); },
+      removeEventListener(name) { docListeners.delete(name); },
+    },
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    element: (tag, cls = "", text = undefined) => makeNode(tag, cls, text),
+    button: (text, label, onClick, cls = "") => {
+      const btn = makeNode("button", cls, text);
+      btn.type = "button";
+      btn.setAttribute("aria-label", label);
+      btn.onclick = onClick;
+      return btn;
+    },
+    icon: name => makeNode("span", `ui-icon icon-${name}`),
+    activePopup: null,
+    openPopup() {},
+    togglePopup() {},
+    closePopup() {},
+    registerSelectCommitter() {},
+    renderPopup() {},
+    menuHorizontalLeft: box => box.left,
+  });
+  const dtApi = rawVm.runInContext(`(() => {\n${[
+    stripModule(buttonSource),
+    stripModule(selectSource),
+    stripModule(datetimeSource),
+  ].join("\n")}\nreturn { createDateTimePicker, setDateTimeRange, openDateTimePicker, closeDateTimePicker, get activeDateTimePicker() { return activeDateTimePicker; } };\n})()`, dtContext);
+
+  const rangeEvents = [];
+  const d1 = new Date(2026, 11, 5, 0, 0, 0, 0).getTime();
+  const d2 = new Date(2026, 11, 12, 0, 0, 0, 0).getTime();
+  const rangePicker = dtApi.createDateTimePicker({
+    id: "test-range",
+    ariaLabel: "时间范围",
+    mode: "date-range",
+    placeholder: "全部时间",
+    presets: [{ label: "12月5日至12日", resolve: () => ({ start: d1, end: d2 }) }],
+    onRangeChange: (start, end) => rangeEvents.push([start, end]),
+  });
+  assert.equal(rangePicker.triggerMode, "trigger", "date-range 模式固定使用 trigger 整块触发");
+  const pop = dtApi.openDateTimePicker(rangePicker);
+  assert.ok(pop && /\bui-datetime-popover--range\b/.test(pop.className), "应打开 date-range 范围浮层");
+  const presetBtn = pop.querySelector(".ui-datetime-preset");
+  assert.ok(presetBtn, "应渲染左侧快捷范围预设按钮");
+  presetBtn.onclick();
+  assert.deepEqual(rangeEvents.at(-1), [d1, d2]);
+  const dayCells = pop.querySelectorAll(".ui-datetime-day");
+  assert.ok(dayCells.some(cell => /\bis-in-range\b/.test(cell.className)), "区间中间日期应具备 is-in-range 高亮类");
+  // 点选新日期再反序点击更早日期应自动互换为有序区间
+  const dec10 = dayCells.find(cell => cell.dataset.date === "2026-12-10");
+  const dec08 = dayCells.find(cell => cell.dataset.date === "2026-12-08");
+  assert.ok(dec10 && dec08);
+  dec10.onclick();
+  assert.deepEqual(rangeEvents.at(-1), [new Date(2026, 11, 10).getTime(), null]);
+  dec08.onclick();
+  assert.deepEqual(rangeEvents.at(-1), [new Date(2026, 11, 8).getTime(), new Date(2026, 11, 10).getTime()]);
+  // 按 Esc 应撤销本次未确认修改并恢复打开前的空范围
+  docListeners.get("keydown")?.({ key: "Escape", defaultPrevented: false, isComposing: false, preventDefault() {}, stopPropagation() {} });
+  assert.equal(dtApi.activeDateTimePicker, null);
+  assert.equal(rangePicker.startMs, null);
+  assert.equal(rangePicker.endMs, null);
+
+  // 3. style.css 的 @harness-shared-ui 标记完整配对并覆盖核心公共组件
+  const starts = [...styleCss.matchAll(/@harness-shared-ui:start\s+([a-z0-9-]+)/g)].map(m => m[1]);
+  const ends = [...styleCss.matchAll(/@harness-shared-ui:end\s+([a-z0-9-]+)/g)].map(m => m[1]);
+  assert.ok(starts.length >= 6, "style.css 应标记全部公共组件共享样式块");
+  assert.deepEqual(starts, ends, "@harness-shared-ui 起止标记名称和顺序必须一一配对");
+  assert.match(viteConfig, /virtual:harness-ui-components\.css/, "vite.config.ts 应直接提取共享公共组件样式");
+  assert.match(viteConfig, /"@harness-ui"/, "vite.config.ts 应声明 @harness-ui 别名指向 assets/harness/ui");
+
+  // 4. 代理管理器全面复用 Harness 公共组件并已彻底废弃删除旧同类组件
+  for (const deprecatedPath of [
+    "../apps/elves-management/src/components/ui/button.tsx",
+    "../apps/elves-management/src/components/ui/input.tsx",
+    "../apps/elves-management/src/components/ui/textarea.tsx",
+  ]) {
+    let exists = true;
+    try { await access(new URL(deprecatedPath, import.meta.url)); }
+    catch { exists = false; }
+    assert.equal(exists, false, `已废弃同类旧组件不应再存在：${deprecatedPath}`);
+  }
+  assert.match(managerHtml, /id="notice"/, "代理管理器 index.html 应提供 Harness #notice 节点");
+  assert.match(harnessButtonTsx, /from\s+["']@harness-ui\/button\.js["']/);
+  assert.match(harnessInputTsx, /from\s+["']@harness-ui\/input\.js["']/);
+  assert.match(harnessSelectTsx, /from\s+["']@harness-ui\/select\.js["']/);
+  assert.match(harnessDateTimeTsx, /from\s+["']@harness-ui\/datetime\.js["']/);
+  assert.match(harnessIndexTs, /from\s+["']@harness-ui\/dialog\.js["']/);
+  assert.match(harnessIndexTs, /from\s+["']@harness-ui\/notice\.js["']/);
+  assert.match(overlayBridgeTs, /from\s+["']@harness-ui\/popup\.js["']/);
+  assert.match(overlayBridgeTs, /from\s+["']@harness-ui\/datetime\.js["']/);
+
+  assert.match(managerApp, /virtual:harness-ui-components\.css/, "代理管理器应加载 Harness 公共组件共享样式");
+  assert.match(managerApp, /installHarnessOverlayBridge/, "代理管理器应安装 Harness 弹层与日期浮层全局桥接");
+  for (const [fileName, source] of [
+    ["ManagementApp.tsx", managerApp],
+    ["management-screens.tsx", managerScreens],
+    ["RemoteAccessScreen.tsx", remoteScreen],
+    ["PrimaryRouteControls.tsx", primaryControls],
+  ]) {
+    assert.doesNotMatch(source, /components\/ui\/(?:button|input|textarea)/, `${fileName} 不得再引用废弃的旧 UI 组件`);
+    assert.doesNotMatch(source, /\bwindow\.confirm\s*\(/, `${fileName} 应改用 Harness confirmAction 替代原生 window.confirm`);
+  }
+  assert.doesNotMatch(managerScreens, /\bfunction\s+(?:SelectMenu|SessionProjectSelect|SessionTimeRangePicker)\b/, "代理管理器自建下拉与日期选择器应已废弃移除");
+  assert.doesNotMatch(managerApp, /\bfunction\s+NoticeToast\b/, "代理管理器独立 NoticeToast 应已废弃移除");
 });

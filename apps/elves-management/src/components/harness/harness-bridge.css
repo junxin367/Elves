@@ -1,0 +1,153 @@
+/* 代理管理器与 Harness 公共 UI 组件主题变量桥接层：
+ * 公共组件样式本体由 vite.config.ts 从 assets/harness/style.css 实时提取（virtual:harness-ui-components.css），
+ * 此处仅将代理管理器的浅/深色 HSL 令牌映射到 Harness 组件变量，并补充纯图标按钮与宿主容器适配。 */
+
+:root,
+.dark {
+  --ui-font-family: Inter, "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --ui-font-weight: 400;
+  --radius-control: 8px;
+  --radius-popup: 12px;
+  --control-icon-size: 32px;
+  --layer-menu: 20050;
+  --layer-toast: var(--z-toast, 2147483647);
+  --popup-max-height: 80dvh;
+  --duration-popup: 140ms;
+
+  --bg: hsl(var(--background));
+  --side: hsl(var(--popover));
+  --composer-bg: hsl(var(--surface-sunken));
+  --composer-hover: hsl(var(--secondary));
+  --control-bg: hsl(var(--secondary));
+  --control-hover: hsl(var(--accent));
+  --hover: hsl(var(--accent));
+  --line: hsl(var(--border));
+  --menu-divider: hsl(var(--border));
+  --text: hsl(var(--foreground));
+  --muted: hsl(var(--muted-foreground));
+  --focus-ring: hsl(var(--ring));
+  --danger: hsl(var(--destructive));
+  --on-danger: hsl(var(--destructive-foreground));
+
+  --accent-solid: hsl(var(--primary));
+  --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+  --accent-solid-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+  --on-accent: hsl(var(--primary-foreground));
+
+  --button-bg: hsl(var(--primary));
+  --button-text: hsl(var(--primary-foreground));
+  --button-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+  --button-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+  --button-outline: transparent;
+
+  /* 顶部 Toast（#notice）对齐 product-behavior.md：普通提示由当前背景与强调色派生，错误提示使用独立语义红。 */
+  --notice-bg: color-mix(in srgb, hsl(var(--primary)) 12%, hsl(var(--popover)));
+  --notice-text: hsl(var(--foreground));
+  --notice-border: color-mix(in srgb, hsl(var(--primary)) 45%, hsl(var(--border)));
+  --notice-error-bg: color-mix(in srgb, #dc2626 24%, hsl(var(--popover)));
+  --notice-error-text: #fecaca;
+  --notice-error-border: #ef4444;
+
+  --menu-shadow: 0 12px 32px rgb(0 0 0 / 0.42);
+}
+
+.light {
+  --bg: hsl(var(--background));
+  --side: hsl(var(--popover));
+  --composer-bg: hsl(var(--card));
+  --composer-hover: hsl(var(--secondary));
+  --control-bg: hsl(var(--card));
+  --control-hover: hsl(var(--secondary));
+  --hover: hsl(var(--accent));
+  --line: hsl(var(--border));
+  --menu-divider: hsl(var(--border));
+  --text: hsl(var(--foreground));
+  --muted: hsl(var(--muted-foreground));
+  --focus-ring: hsl(var(--ring));
+  --danger: hsl(var(--destructive));
+  --on-danger: hsl(var(--destructive-foreground));
+
+  --accent-solid: hsl(var(--primary));
+  --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+  --accent-solid-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+  --on-accent: hsl(var(--primary-foreground));
+
+  --button-bg: hsl(var(--primary));
+  --button-text: hsl(var(--primary-foreground));
+  --button-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
+  --button-active: color-mix(in srgb, hsl(var(--primary)) 82%, hsl(var(--primary-foreground)));
+  --button-outline: transparent;
+
+  --notice-bg: color-mix(in srgb, hsl(var(--primary)) 10%, hsl(var(--popover)));
+  --notice-text: hsl(var(--foreground));
+  --notice-border: color-mix(in srgb, hsl(var(--primary)) 45%, hsl(var(--border)));
+  --notice-error-bg: color-mix(in srgb, #ef4444 10%, hsl(var(--popover)));
+  --notice-error-text: #991b1b;
+  --notice-error-border: #dc2626;
+
+  --menu-shadow: 0 12px 32px rgb(15 23 42 / 0.14);
+}
+
+/* 弹层与日期浮层表面与管理页 popover 保持一致，避免与底层卡片混色。 */
+.ui-popup.ui-menu,
+.ui-datetime-popover {
+  background: var(--side);
+}
+
+/* 遵循 DESIGN.md 与 product-behavior.md#公共-button：纯图标按钮豁免 .ui-button 的 1.5 倍最小宽规则，
+ * 复用 Harness .icon-button 方形点击区（sm 32×32 / md 36×36）与固定 16px 图标图形规格。 */
+.manager-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+}
+
+.manager-icon-button--md {
+  width: 36px;
+  height: 36px;
+}
+
+.manager-icon-button--outline {
+  border-color: var(--line);
+  background: var(--control-bg);
+}
+
+.manager-icon-button > svg,
+.manager-icon-button > .ui-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+
+/* React 挂载 Harness 原生 DOM 控件（Select / DateTime）的布局宿主：保持弹性宽度且不引入多余装饰。 */
+.harness-select-host,
+.harness-datetime-host {
+  display: block;
+  min-width: 0;
+  width: 100%;
+}
+
+/* 会话筛选日期范围触发器在桌面端保留清晰最小宽度，窄屏自动随列宽收窄。 */
+.session-date-picker-host .ui-datetime-trigger {
+  min-width: 240px;
+}
+
+@media (max-width: 760px) {
+  .session-date-picker-host .ui-datetime-trigger {
+    min-width: 0;
+  }
+}
+
+/* 代理管理页指针模式下避免点击按钮或输入框后残留多余外圈，同时保留 .ui-input / .ui-datetime-trigger 的内描边焦点。 */
+:root[data-input-modality="pointer"] .ui-button:focus:not(:focus-visible),
+:root[data-input-modality="pointer"] .icon-button:focus:not(:focus-visible) {
+  outline: none;
+}

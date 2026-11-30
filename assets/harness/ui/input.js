@@ -1,11 +1,11 @@
-// 统一带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距与单圈 1px 内描边规范。
-// 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；外层 Flex 容器承载边框、状态与内嵌后缀，避免在输入框外拼接零散单位文本。
+// 统一单行输入与带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距、单圈 1px 内描边与第 12.1 / 56.1 条图标容器规范。
+// 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；外层 Flex 容器承载边框、状态与内嵌后缀/后置动作图标，避免在输入框外拼接零散单位文本或用绝对定位拼边距。
 
 import { element } from "./dom.js";
 
 // 高度与宽度档位对应 DESIGN.md 普通单行 Input 规范：
 // 高度 32px / 36px（默认）/ 40px；标准宽度 80 / 100（默认）/ 120 / 160 / 200 / 240px，最小宽 60px；
-// 左右内边距默认 10px（紧凑模式与 <=760px 窄屏 5px），与 style.css 的 .ui-input-unit 同步核对。
+// 左右内边距默认 10px（紧凑模式与 <=760px 窄屏 5px），与 style.css 的 .ui-input / .ui-input-unit / .ui-input-action-wrap 同步核对。
 export const INPUT_HEIGHTS = Object.freeze({ sm: 32, md: 36, lg: 40 });
 export const INPUT_WIDTHS = Object.freeze([80, 100, 120, 160, 200, 240]);
 export const INPUT_SIZES = Object.freeze(["sm", "md", "lg"]);
@@ -151,4 +151,89 @@ export function createUnitInput({
   wrap.append(input, suffix);
   bindUnitFocusForward(wrap, input);
   return { wrap, input, suffix };
+}
+
+/**
+ * 为已存在的单行 <input> 补齐统一 .ui-input 尺寸档位、紧凑内边距与可选宽度变量。
+ */
+export function applyTextInput(input, {
+  size = "md",
+  width = null,
+  compact = false,
+  className = "",
+} = {}) {
+  if (!input) return null;
+  const safeSize = normalizeUnitSize(size);
+  const existing = String(input.className || "")
+    .split(/\s+/)
+    .filter(token => token && !token.startsWith("ui-input--") && token !== "ui-input");
+  input.className = joinUnitClasses(existing.join(" "), [
+    "ui-input",
+    `ui-input--${safeSize}`,
+    ...(compact ? ["ui-input--compact"] : []),
+    ...(className ? [className] : []),
+  ]);
+  applyUnitWidthStyle(input, width);
+  return input;
+}
+
+/**
+ * 创建符合 DESIGN.md 的统一普通单行输入框。
+ */
+export function createTextInput({
+  id = "",
+  type = "text",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  value = "",
+  placeholder = "",
+  size = "md",
+  width = null,
+  compact = false,
+  disabled = false,
+  readOnly = false,
+  className = "",
+} = {}) {
+  const input = createUnitNode("input", "");
+  input.type = type || "text";
+  if (id) input.id = id;
+  if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
+  if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
+  if (placeholder) input.placeholder = placeholder;
+  if (value != null && value !== "") input.value = String(value);
+  if (disabled) input.disabled = true;
+  if (readOnly) input.readOnly = true;
+  return applyTextInput(input, { size, width, compact, className });
+}
+
+/**
+ * 为带后置操作图标（如密码显隐、复制、清除）的外层 Flex 边框容器补齐统一 .ui-input-action-wrap 类名与尺寸档位。
+ * 遵循 DESIGN.md 第 12.1 / 56.1 条：外层容器承载统一边框、悬停与单圈 1px 内描边，内部输入无边框弹性排版，操作按钮撑满全高。
+ */
+export function applyActionInput(wrap, {
+  size = "md",
+  width = null,
+  compact = false,
+  className = "",
+  inputClassName = "",
+} = {}) {
+  if (!wrap) return null;
+  const safeSize = normalizeUnitSize(size);
+  const existing = String(wrap.className || "")
+    .split(/\s+/)
+    .filter(token => token && !token.startsWith("ui-input-action-wrap--") && token !== "ui-input-action-wrap");
+  wrap.className = joinUnitClasses(existing.join(" "), [
+    "ui-input-action-wrap",
+    `ui-input-action-wrap--${safeSize}`,
+    ...(compact ? ["ui-input-action-wrap--compact"] : []),
+    ...(className ? [className] : []),
+  ]);
+  applyUnitWidthStyle(wrap, width);
+  const input = typeof wrap.querySelector === "function"
+    ? wrap.querySelector("input")
+    : (wrap.children || []).find(child => String(child?.tagName || "").toLowerCase() === "input") || null;
+  if (input) {
+    input.className = joinUnitClasses(input.className || "", ["ui-input-action-field", inputClassName]);
+  }
+  return { wrap, input };
 }
