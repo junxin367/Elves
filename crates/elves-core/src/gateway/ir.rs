@@ -2379,6 +2379,26 @@ pub fn is_grok_model(model: &str) -> bool {
     lower.contains("grok") || lower.contains("xai")
 }
 
+/// 当 Codex 以 OpenAI Responses 入站调用非 GPT 模型时，优先经本网关转译到 Chat Completions 的模型家族
+/// （避免命中多协议中转站的 `/v1/responses` 兼容层，绕过 `apply_patch`/思考方言适配）。
+pub fn is_chat_preferred_on_responses_model(model: &str) -> bool {
+    is_openrouter_model(model) || is_qwen_model(model) || is_grok_model(model)
+}
+
+/// 当 Codex 以 OpenAI Responses 入站调用非 GPT 的 Anthropic 兼容模型（Kimi / DeepSeek / GLM / SWE / MiniMax / StepFun / MiMo）时，
+/// 优先经本网关转译到 Anthropic Messages（其次 Chat Completions，最后才回退 Responses），
+/// 以完整生效 `apply_patch` 五动作代理、Kimi `web_search` 抑制、思考签名与 DeepSeek 400 自愈，不被中转站 `/v1/responses` 兼容层破坏。
+pub fn is_anthropic_preferred_on_responses_model(model: &str) -> bool {
+    !is_chat_preferred_on_responses_model(model)
+        && (is_kimi_model(model)
+            || is_deepseek_model(model)
+            || is_glm_model(model)
+            || is_swe_model(model)
+            || is_minimax_model(model)
+            || is_stepfun_model(model)
+            || is_mimo_model(model))
+}
+
 /// Chat Completions 端点下各特殊模型家族的思考参数方言（恢复旧版 `ChatReasoningStyle` 全量映射）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatReasoningStyle {

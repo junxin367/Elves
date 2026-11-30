@@ -2827,3 +2827,232 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn non_gpt_models_on_responses_inbound_prefer_native_translation_over_relay_responses_shim() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let s1 = seen.clone();
+    let s2 = seen.clone();
+    let s3 = seen.clone();
+
+    let router = Router::new()
+        .route(
+            "/v1/responses",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let s1 = s1.clone();
+                async move {
+                    s1.lock().await.push(("/v1/responses".into(), body.clone()));
+                    axum::Json(json!({
+                        "id": "resp_gpt",
+                        "object": "response",
+                        "status": "completed",
+                        "model": body["model"],
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "from-responses"}]}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let s2 = s2.clone();
+                async move {
+                    s2.lock().await.push(("/v1/messages".into(), body.clone()));
+                    axum::Json(json!({
+                        "id": "msg_ant",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": body["model"],
+                        "content": [{"type": "text", "text": "from-anthropic"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "output_tokens": 5}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let s3 = s3.clone();
+                async move {
+                    s3.lock()
+                        .await
+                        .push(("/v1/chat/completions".into(), body.clone()));
+                    axum::Json(json!({
+                        "id": "chat_ok",
+                        "object": "chat.completion",
+                        "model": body["model"],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-chat"}, "finish_reason": "stop"}]
+                    }))
+                }
+            }),
+        );
+
+    let (origin, _up) = spawn_mock_upstream(router).await;
+    // 模拟已通过四协议全探测的多协议中转站（如 CPA）
+    let detected = vec![
+        DetectedProtocolEndpoint {
+            protocol: RelayProtocol::Responses,
+            base_url: format!("{origin}/v1"),
+            supported: true,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            message: String::new(),
+        },
+        DetectedProtocolEndpoint {
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("{origin}/v1"),
+            supported: true,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            message: String::new(),
+        },
+        DetectedProtocolEndpoint {
+            protocol: RelayProtocol::Anthropic,
+            base_url: origin.clone(),
+            supported: true,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            message: String::new(),
+        },
+        DetectedProtocolEndpoint {
+            protocol: RelayProtocol::Gemini,
+            base_url: format!("{origin}/v1beta"),
+            supported: true,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            message: String::new(),
+        },
+    ];
+    let settings = BackendSettings {
+        active_relay_id: "cpa-all4".into(),
+        relay_profiles: vec![RelayProfile {
+            id: "cpa-all4".into(),
+            name: "四协议多模型中转".into(),
+            base_url: format!("{origin}/v1"),
+            api_key: "sk-all4".into(),
+            enabled: true,
+            detected_protocols: detected,
+            ..RelayProfile::default()
+        }],
+        ..BackendSettings::default()
+    };
+    let (_dir, proxy, _gw, rt) = spawn_test_gateway(settings).await;
+    let client = reqwest::Client::new();
+
+    // 1) Kimi on Responses inbound -> 优先走 Anthropic，抑制 web_search 并展开 apply_patch 五动作
+    let r_kimi = client
+        .post(format!("{proxy}/v1/responses"))
+        .json(&json!({
+            "model": "kimi-k3.1-pro",
+            "reasoning": {"effort": "xhigh"},
+            "tools": [
+                {"type": "web_search"},
+                {"type": "custom", "name": "apply_patch", "description": "patch"}
+            ],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_kimi.status().as_u16(), 200);
+
+    // 2) DeepSeek on Responses inbound -> 优先走 Anthropic，xhigh -> max
+    let r_ds = client
+        .post(format!("{proxy}/v1/responses"))
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "reasoning": {"effort": "xhigh"},
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ds.status().as_u16(), 200);
+
+    // 3) Qwen / OpenRouter on Responses inbound -> 优先走 ChatCompletions
+    let r_qwen = client
+        .post(format!("{proxy}/v1/responses"))
+        .json(&json!({
+            "model": "qwen3-coder",
+            "reasoning": {"effort": "high"},
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_qwen.status().as_u16(), 200);
+
+    let r_or = client
+        .post(format!("{proxy}/v1/responses"))
+        .json(&json!({
+            "model": "openrouter/deepseek-r1",
+            "reasoning": {"effort": "high"},
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_or.status().as_u16(), 200);
+
+    // 4) GPT on Responses inbound -> 保持 Responses 透传
+    let r_gpt = client
+        .post(format!("{proxy}/v1/responses"))
+        .json(&json!({
+            "model": "gpt-6.1-sol",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_gpt.status().as_u16(), 200);
+
+    // 5) Kimi on Chat inbound -> 保持 Chat 同协议零损耗透传
+    let r_kimi_chat = client
+        .post(format!("{proxy}/v1/chat/completions"))
+        .json(&json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_kimi_chat.status().as_u16(), 200);
+
+    let log = seen.lock().await;
+    assert_eq!(log.len(), 6);
+    assert_eq!(log[0].0, "/v1/messages");
+    assert_eq!(log[0].1["output_config"]["effort"], "xhigh");
+    let kimi_tools = log[0].1["tools"].as_array().unwrap();
+    assert_eq!(
+        kimi_tools.len(),
+        6,
+        "Kimi 将 web_search 降级为客户端函数工具（非服务端 web_search_20250305）且 apply_patch 展开为 5 个动作工具"
+    );
+    assert!(
+        kimi_tools
+            .iter()
+            .all(|t| t.get("type").and_then(Value::as_str) != Some("web_search_20250305"))
+    );
+    assert!(kimi_tools.iter().any(|t| t["name"] == "apply_patch_add_file"));
+
+    assert_eq!(log[1].0, "/v1/messages");
+    assert_eq!(log[1].1["output_config"]["effort"], "max");
+
+    assert_eq!(log[2].0, "/v1/chat/completions");
+    assert_eq!(log[2].1["enable_thinking"], json!(true));
+
+    assert_eq!(log[3].0, "/v1/chat/completions");
+    assert_eq!(log[3].1["reasoning"]["effort"], "high");
+
+    assert_eq!(log[4].0, "/v1/responses");
+    assert_eq!(log[5].0, "/v1/chat/completions");
+
+    rt.shutdown().await;
+}

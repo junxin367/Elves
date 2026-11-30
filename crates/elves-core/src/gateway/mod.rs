@@ -41,7 +41,8 @@ use crate::gateway::detect::{
 use crate::gateway::gemini::GeminiStreamDecoder;
 use crate::gateway::ir::{
     IrEvent, IrRequest, IrResponse, ProtocolCodecContext, SseParser, ToolCatalog,
-    clamp_reasoning_effort_for_model, format_sse_frame, is_claude_model, is_gemini_model,
+    clamp_reasoning_effort_for_model, format_sse_frame, is_anthropic_preferred_on_responses_model,
+    is_chat_preferred_on_responses_model, is_claude_model, is_gemini_model,
     is_openai_responses_family, normalized_model_slug, signature_issuer_id,
     strip_local_reasoning_items,
 };
@@ -1833,9 +1834,12 @@ impl Gateway {
     /// 决定单个上游渠道的候选出站协议顺序（参考 Magpie `usable` + `MessagesFirst` + `ResponsesFirst`）。
     ///
     /// - 已探测渠道：严格限定在探测通过的 `allowed` 集合内；
-    /// - 未探测渠道：Claude 模型优先 Anthropic（保留 thinking/cache，404/405 自动降级回入站协议）；
-    ///   GPT/o/Codex 仅在入站为 Responses 或官方 `api.openai.com` 时把 Responses 排在最前，否则优先入站同协议透传；
-    ///   Gemini 仅在入站为 Gemini 或官方 `generativelanguage.googleapis.com` 时把 Gemini 排在最前，否则优先入站同协议透传。
+    /// - Claude 模型：始终优先 Anthropic（保留原生 thinking 与 cache_control，不支持时自动降级）；
+    /// - GPT/o/Codex：入站为 Responses、已探测支持 Responses 或官方 `api.openai.com` 时优先走 Responses（享 WS 加速）；
+    /// - Gemini：入站为 Responses/Gemini、已探测支持 Gemini 或官方 `generativelanguage.googleapis.com` 时优先走 Gemini；
+    /// - 非 GPT 已知编码模型（Kimi/DeepSeek/GLM/SWE/MiniMax/StepFun/MiMo 与 Qwen/Grok/OpenRouter）在 Responses 入站时：
+    ///   优先经本网关转译到 Anthropic 或 Chat Completions（不支持时再降级），避免命中多协议中转站不完整的 `/v1/responses` 兼容层而丢弃 `apply_patch`/思考/`web_search` 适配；
+    ///   在 Anthropic / Chat 入站时仍保持同协议零损耗透传。
     pub fn candidate_protocols(
         &self,
         upstream: &RelayProfile,
@@ -1878,6 +1882,7 @@ impl Gateway {
         } else if is_gemini_model(model)
             && (is_probed
                 || inbound == RelayProtocol::Gemini
+                || inbound == RelayProtocol::Responses
                 || is_official_gemini_host(upstream.effective_base_url()))
         {
             vec![
@@ -1887,8 +1892,28 @@ impl Gateway {
                 RelayProtocol::Responses,
                 RelayProtocol::Anthropic,
             ]
+        } else if inbound == RelayProtocol::Responses && is_chat_preferred_on_responses_model(model)
+        {
+            // Qwen / Grok / OpenRouter 等 Chat 原生模型在 Codex Responses 入站时优先经本网关转译至 Chat。
+            vec![
+                RelayProtocol::ChatCompletions,
+                RelayProtocol::Anthropic,
+                RelayProtocol::Responses,
+                RelayProtocol::Gemini,
+            ]
+        } else if inbound == RelayProtocol::Responses
+            && is_anthropic_preferred_on_responses_model(model)
+        {
+            // Kimi / DeepSeek / GLM / SWE / MiniMax / StepFun / MiMo 在 Codex Responses 入站时优先经本网关转译至 Anthropic（再降级 Chat），
+            // 避免多协议中转站的 `/v1/responses` 兼容层拒绝 `custom`（apply_patch）或误触发 Kimi `web_search` 幻觉。
+            vec![
+                RelayProtocol::Anthropic,
+                RelayProtocol::ChatCompletions,
+                RelayProtocol::Responses,
+                RelayProtocol::Gemini,
+            ]
         } else {
-            // 未探测通用中转或其他模型：优先入站同协议零损耗透传，失败再依次降级。
+            // 其余场景（如 Anthropic/Chat 同协议入站或未知别名）：优先入站同协议零损耗透传，失败再依次降级。
             vec![
                 inbound,
                 RelayProtocol::ChatCompletions,
