@@ -110,9 +110,11 @@ impl Identity {
     }
 
     pub fn tier(&self) -> Option<&str> {
+        // 用户明确要求账号与版本可由两个官方通道分别补齐：
+        // 已认证实例由 ACP 返回的官方等级不再因邮箱尚未经 TUI 确认而被隐藏；退出登录或换号时统一清除。
         self.tier
             .as_deref()
-            .filter(|_| self.email.is_some() && fresh(self.tier_at) && !self.signed_out)
+            .filter(|_| fresh(self.tier_at) && !self.signed_out)
     }
 
     fn reconcile(&mut self, config: &EnvConfig, desktop: Option<String>) -> bool {
@@ -156,13 +158,25 @@ impl Identity {
             self.tier_at = 0;
             return true;
         }
-        // 显式退出后即使历史桌面邮箱仍在也不复活；等待新的本实例认证邮箱或已变更的桌面记录。
+        // 用户明确要求通过两个官方通道分别补齐账号和版本（TUI statusLine 确认邮箱与额度，ACP 补齐版本等级）：
+        // 显式退出后仍不复活历史桌面邮箱，等待本实例新的认证邮箱；但不再因邮箱尚未就绪而丢弃 ACP 已返回的官方等级，
+        // 并在首次从空邮箱补齐到确认邮箱时保留同一认证周期内已获取的等级；仅已知邮箱换号、显式退出或配置变化时清除旧等级。
         let email = native.clone().or_else(|| self.email.clone());
-        if self.email != email {
+        let switched_known_email = self.email.is_some() && self.email != email;
+        let email_changed = self.email != email;
+        let preserve_unattributed_tier = !switched_known_email
+            && !self.signed_out
+            && self.email.is_none()
+            && email.is_some()
+            && fresh(self.tier_at)
+            && self.tier_at >= self.changed_at;
+        if email_changed {
             self.scope = uuid::Uuid::new_v4().to_string();
             self.changed_at = now_ms();
-            self.tier = None;
-            self.tier_at = 0;
+            if !preserve_unattributed_tier {
+                self.tier = None;
+                self.tier_at = 0;
+            }
         }
         let was_out = self.signed_out;
         self.signed_out = false;
@@ -170,11 +184,11 @@ impl Identity {
         if native.is_some() {
             self.native_at = now_ms();
         }
-        if let Some(tier) = tier.filter(|_| self.email.is_some()) {
+        if let Some(tier) = tier {
             self.tier = Some(tier.into());
             self.tier_at = now_ms();
         }
-        was_out || native.is_some() || tier.is_some() && self.email.is_some()
+        was_out || native.is_some() || tier.is_some()
     }
 }
 

@@ -3,8 +3,8 @@
 //! 边界说明（见 AGENTS.md）：
 //! - 5h/7d 剩余额度比例与重置时间通过目标实例的后台官方 AGY TUI /usage 与 statusLine JSON 获取；
 //! - 同一实例和账号复用独立 TUI，当前可见页面自动按 60 秒刷新，不再要求手动点击，不回退到 -p；
-//! - 账号和等级由同一 TUI 的官方 statusLine 返回并更新所属实例缓存，不为弹窗启动 ACP；
-//! - 订阅等级使用 statusLine 的 plan_tier；首次结果到达前只复用同账号已有的官方等级缓存；
+//! - 账号邮箱与额度由同一 TUI 的官方 statusLine 更新所属实例缓存；
+//! - 订阅等级优先采纳 statusLine 的 plan_tier；实机 CLI（如 agy 1.5.20）未在 statusLine 返回该字段且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
 //! - 窗口已消耗 Token 与公开价格金额估算仅在用户显式展开弹层（`includeLocal: true`）时只读扫描目标实例本地 `transcript[_full].jsonl`。
 
 use std::collections::HashSet;
@@ -22,6 +22,8 @@ use super::{Antigravity, local_store, now_ms, quota_identity::Identity};
 
 const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
+const TIER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
@@ -33,6 +35,7 @@ pub(super) struct CachedQuotaUsage {
     pub(super) checked: Instant,
     pub(super) retained: Option<Value>,
     failure: Value,
+    tier_probe: Option<(String, Instant)>,
 }
 
 pub(super) struct CachedLocalQuotaMetrics {
@@ -178,6 +181,13 @@ impl Antigravity {
         let mut expected = scope.clone();
         let mut retain_on_error = true;
         let mut failure = Value::Null;
+        let mut tier_probe = self
+            .quota_usage_cache
+            .lock()
+            .await
+            .get(&instance)
+            .filter(|entry| entry.config == *config)
+            .and_then(|entry| entry.tier_probe.clone());
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
         let usage = match self.quota_tui.read(config, scope).await {
             Ok(raw) => {
@@ -193,7 +203,45 @@ impl Antigravity {
                 if renewed.signed_out || renewed.email != email {
                     return Value::Null;
                 }
-                expected = renewed.scope;
+                expected = renewed.scope.clone();
+                // 用户明确要求通过两个官方通道分别补齐账号和版本：
+                // 当后台 TUI statusLine 未提供 plan_tier 且同账号尚无有效等级缓存时，
+                // 通过隔离的官方 ACP authenticate 补齐 _meta.antigravity.tier（失败按 10 分钟退避，不影响额度返回）。
+                if renewed.tier().is_none() {
+                    let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+                        probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
+                    });
+                    if !in_cooldown {
+                        tier_probe = Some((expected.clone(), Instant::now()));
+                        match probe_quota_tier_acp(config).await {
+                            Ok((acp_email, Some(acp_tier))) => {
+                                if acp_email
+                                    .as_ref()
+                                    .is_none_or(|who| Some(who) == renewed.email.as_ref())
+                                {
+                                    let _ = self
+                                        .update_quota_identity(
+                                            config,
+                                            Some((&expected, acp_email, Some(acp_tier.as_str()), false)),
+                                        )
+                                        .await;
+                                }
+                            }
+                            Ok((_, None)) => {
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "antigravity.quota_tier_probe_empty",
+                                    json!({ "instanceId": instance }),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "antigravity.quota_tier_probe_failed",
+                                    json!({ "instanceId": instance, "error": format!("{err:#}") }),
+                                );
+                            }
+                        }
+                    }
+                }
                 let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
                 if normalized.is_object()
                     && !config.is_local()
@@ -248,6 +296,7 @@ impl Antigravity {
                 scope: expected,
                 retained: retained.is_object().then(|| retained.clone()),
                 failure,
+                tier_probe,
             },
         );
         retained
@@ -349,6 +398,38 @@ impl Antigravity {
             && cached.windows == windows_sig
             && within_retention(Some(*collected)))
         .then(|| metrics.clone())
+    }
+}
+
+/// 通过目标实例官方 `agy acp` 只读认证握手补齐订阅等级（`_meta.antigravity.tier`）。
+/// 先经只读 `session/list` 确认已登录，避免未登录时阻塞交互式 OAuth，且不创建任何临时会话或轨迹文件。
+async fn probe_quota_tier_acp(
+    config: &EnvConfig,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    config.validate()?;
+    let home_cwd = if config.is_local() {
+        directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (client, _channels) =
+        super::acp::AcpClient::spawn(config, &home_cwd, "~", None, false, None).await?;
+    let outcome = tokio::time::timeout(TIER_PROBE_TIMEOUT, async {
+        let _init = client.initialize().await?;
+        let _sessions = client.session_list().await?;
+        let auth = client.authenticate("oauth-personal").await?;
+        let tier = super::projection::extract_tier(&auth)
+            .and_then(|value| sanitize_subscription_type(value["name"].as_str()));
+        let email = client.login_email().await;
+        Ok::<_, anyhow::Error>((email, tier))
+    })
+    .await;
+    client.close().await;
+    match outcome {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!("Antigravity ACP 订阅等级探测超时"),
     }
 }
 
@@ -1027,6 +1108,147 @@ mod tests {
         assert!(login("I1128 11:48:23.781867 52 other.go:226] OAuth: authenticated successfully as wrong@example.test").is_none());
     }
 
+    #[tokio::test]
+    async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app,
+            json!({"agy.onboarding.lastLoginUsername":"junxin6376@gmail.com"}).to_string(),
+        )
+        .unwrap();
+        let cfg = EnvConfig {
+            executable: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+
+        // 1. 复现线上事故链路：登出后先经无 stderr 邮箱的 ACP 拿到 Ultra，再由 TUI statusLine 确认邮箱，两者必须同时保留。
+        let initial = service.quota_identity(&cfg).await;
+        assert_eq!(initial.email.as_deref(), Some("junxin6376@gmail.com"));
+        let logged_out = service
+            .update_quota_identity(&cfg, Some((&initial.scope, None, None, true)))
+            .await;
+        assert!(logged_out.signed_out && logged_out.email.is_none() && logged_out.tier().is_none());
+
+        let acp_recovered = service
+            .update_quota_identity(
+                &cfg,
+                Some((&logged_out.scope, None, Some("Google AI Ultra"), false)),
+            )
+            .await;
+        assert!(!acp_recovered.signed_out);
+        assert!(acp_recovered.email.is_none());
+        assert_eq!(
+            acp_recovered.tier(),
+            Some("Google AI Ultra"),
+            "ACP 仅返回等级而无 stderr 邮箱时，不能丢弃官方等级"
+        );
+        assert_eq!(
+            service.cached_account_profile(&cfg).await,
+            (None, Some("Ultra".to_owned()))
+        );
+
+        let tui_confirmed = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    &acp_recovered.scope,
+                    Some("junxin6376@gmail.com".to_owned()),
+                    None,
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(tui_confirmed.email.as_deref(), Some("junxin6376@gmail.com"));
+        assert_eq!(
+            tui_confirmed.tier(),
+            Some("Google AI Ultra"),
+            "同一认证周期首次由 TUI 补齐邮箱时应保留刚获取的 ACP 等级"
+        );
+        assert_eq!(
+            service.cached_account_profile(&cfg).await,
+            (Some("junxin6376@gmail.com".to_owned()), Some("Ultra".to_owned()))
+        );
+
+        // 2. 确认已知邮箱换号时，必须清除旧账号等级，不能串号展示。
+        let switched = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    &tui_confirmed.scope,
+                    Some("other@gmail.com".to_owned()),
+                    None,
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(switched.email.as_deref(), Some("other@gmail.com"));
+        assert!(switched.tier().is_none(), "换号必须清除上一账号的订阅等级");
+        assert_ne!(switched.scope, tui_confirmed.scope);
+
+        // 3. 复现历史旧版已落盘的半恢复死锁文件（desktop 有值、signedOut=false、email/tier 全空）可自动自愈。
+        let stuck_dir = tempfile::tempdir().unwrap();
+        let stuck_root = stuck_dir.path();
+        let stuck_app = stuck_root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(stuck_app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &stuck_app,
+            json!({"agy.onboarding.lastLoginUsername":"junxin6376@gmail.com"}).to_string(),
+        )
+        .unwrap();
+        let cache_path = stuck_root.join(format!(
+            "antigravity-account-{}.json",
+            crate::hash(&cfg.instance_id())
+        ));
+        std::fs::write(
+            &cache_path,
+            json!({
+                "config": cfg,
+                "desktop": "junxin6376@gmail.com",
+                "scope": "stuck-scope-1",
+                "email": null,
+                "nativeAt": 0,
+                "tier": null,
+                "tierAt": 0,
+                "signedOut": false,
+                "changedAt": 1796004074272u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stuck_service = Antigravity::new(stuck_root).unwrap();
+        let loaded = stuck_service.quota_identity(&cfg).await;
+        assert_eq!(loaded.scope, "stuck-scope-1");
+        let after_acp = stuck_service
+            .update_quota_identity(
+                &cfg,
+                Some((&loaded.scope, None, Some("Google AI Ultra"), false)),
+            )
+            .await;
+        assert_eq!(after_acp.tier(), Some("Google AI Ultra"));
+        let after_tui = stuck_service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    &after_acp.scope,
+                    Some("junxin6376@gmail.com".to_owned()),
+                    None,
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(after_tui.email.as_deref(), Some("junxin6376@gmail.com"));
+        assert_eq!(after_tui.tier(), Some("Google AI Ultra"));
+        service.release().await;
+        stuck_service.release().await;
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
@@ -1036,10 +1258,47 @@ mod tests {
         std::fs::create_dir(app.parent().unwrap()).unwrap();
         let set_user = |who: &str| std::fs::write(&app,
             json!({"agy.onboarding.lastLoginUsername":who}).to_string()).unwrap();
+        let tier_file = root.join("tier.txt");
+        let set_tier = |tier: &str| std::fs::write(&tier_file, tier).unwrap();
         set_user("first@example.test");
+        set_tier("Google AI Ultra");
         let cli = root.join("fake-agy.cmd");
-        // 隔离 TUI 夹具只响应固定 /usage，绝不读取真实登录缓存或调用模型。
-        std::fs::write(&cli, "@echo off\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n").unwrap();
+        // 隔离夹具分别模拟官方 TUI（只返回 email + quota，不含 plan_tier）与官方 ACP（返回 _meta.antigravity.tier、0 行 stderr）。
+        std::fs::write(
+            &cli,
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-acp.ps1"),
+            r#"
+$tier = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tier.txt'))).Trim()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $req = $line | ConvertFrom-Json
+  if ($req.method -eq 'initialize') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
+  } elseif ($req.method -eq 'session/list') {
+    if ($tier -eq 'fail') {
+      $resp = @{ jsonrpc='2.0'; id=$req.id; error=@{ code=-32000; message='Authentication required' } }
+    } else {
+      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
+    }
+  } elseif ($req.method -eq 'authenticate') {
+    if ([string]::IsNullOrEmpty($tier)) {
+      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{} }
+    } else {
+      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-tier'; name=$tier } } } } }
+    }
+  } else {
+    continue
+  }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
+  [Console]::Out.Flush()
+}
+"#,
+        )
+        .unwrap();
         std::fs::write(root.join("fake.ps1"), r#"
 $script:boot = $true
 function Publish-Quota {
@@ -1086,13 +1345,19 @@ while ($true) {
         assert_eq!(first,b.unwrap());
         assert_eq!(first["usage"]["fiveHour"]["usedPercentage"],25.0);
         assert_eq!(first["usage"]["accountEmail"],"first@example.test");
+        assert_eq!(first["usage"]["subscriptionType"],"Google AI Ultra");
+        assert_eq!(first["profile"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(count("calls.txt"),1,"自动并发请求只采集一次");
+        assert_eq!(count("acp-calls.txt"),1,"缺少 plan_tier 时通过 ACP 补齐一次订阅等级");
         query().await.unwrap();
         assert_eq!(count("calls.txt"),1);
+        assert_eq!(count("acp-calls.txt"),1);
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let refreshed = query().await.unwrap();
+        assert_eq!(refreshed["usage"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(count("calls.txt"),2);
         assert_eq!(count("starts.txt"),1,"到期自动查询复用同一 TUI");
+        assert_eq!(count("acp-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         std::fs::write(&reply,"error").unwrap();
         let failed = query().await.unwrap();
@@ -1104,18 +1369,88 @@ while ($true) {
         std::fs::write(&reply,valid.to_string()).unwrap();
         let old = service.quota_identity(&cfg).await;
         set_user("second@example.test");
+        set_tier("Google AI Pro");
         let second=query().await.unwrap();
         assert_ne!(second["accountScope"],first["accountScope"]);
         assert_eq!(second["usage"]["accountEmail"],"second@example.test");
+        assert_eq!(second["usage"]["subscriptionType"],"Google AI Pro");
+        assert_eq!(count("acp-calls.txt"),2,"换号后重新通过 ACP 补齐新账号等级");
         assert!(count("starts.txt")>=2,"换号后释放旧 TUI");
         assert!(service.read_quota_account_usage(&cfg,&old).await.is_null());
+        // 验证 ACP 等级探测失败时不阻塞额度返回，并在 10 分钟内退避不重复启动 ACP。
+        set_user("third@example.test");
+        set_tier("fail");
+        let third = query().await.unwrap();
+        assert_eq!(third["usage"]["accountEmail"],"third@example.test");
+        assert!(third["usage"]["subscriptionType"].is_null());
+        assert_eq!(count("acp-calls.txt"),3);
+        service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
+        let third_again = query().await.unwrap();
+        assert_eq!(third_again["usage"]["accountEmail"],"third@example.test");
+        assert_eq!(count("acp-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let mut signed_out = valid.clone();
         signed_out["status"] = json!("ERROR");
         std::fs::write(&reply,signed_out.to_string()).unwrap();
         let out=query().await.unwrap();
-        assert!(out["profile"]["accountEmail"].is_null() && out["usage"].is_null());
+        assert!(out["profile"]["accountEmail"].is_null() && out["profile"]["subscriptionType"].is_null() && out["usage"].is_null());
         assert_eq!(out["cacheStatus"]["error"]["kind"],"unauthenticated");
+        service.release().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "需要本机已登录官方 agy CLI 的真实双通道（TUI 邮箱/额度 + ACP 版本等级）联调验收"]
+    async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
+        let exe = directories::BaseDirs::new()
+            .unwrap()
+            .data_local_dir()
+            .join("agy/bin/agy.exe");
+        assert!(exe.is_file(), "未找到本机官方 agy.exe: {}", exe.display());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EnvConfig {
+            executable: exe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        // 预置旧版卡死的空邮箱/空等级缓存，验证双通道可自动自愈。
+        let cache_path = dir.path().join(format!(
+            "antigravity-account-{}.json",
+            crate::hash(&cfg.instance_id())
+        ));
+        std::fs::write(
+            &cache_path,
+            json!({
+                "config": cfg,
+                "desktop": null,
+                "scope": "live-stuck-scope",
+                "email": null,
+                "nativeAt": 0,
+                "tier": null,
+                "tierAt": 0,
+                "signedOut": false,
+                "changedAt": 1796004074272u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let service = Antigravity::new(dir.path()).unwrap();
+        let res = service
+            .subscription_usage(cfg.clone(), true, false, false)
+            .await
+            .unwrap();
+        let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
+        let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
+        assert!(email.contains('@'), "真实 TUI 应返回有效邮箱: {res}");
+        assert!(!tier.is_empty(), "真实 ACP 应补齐有效订阅等级: {res}");
+        assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
+        assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
+        assert!(
+            res["usage"]["groups"].as_array().is_some_and(|g| !g.is_empty()),
+            "真实 TUI 应返回非空额度分组: {res}"
+        );
+        let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
+        assert_eq!(cached_email.as_deref(), Some(email));
+        assert!(cached_plan.as_deref().is_some_and(|p| !p.is_empty()));
         service.release().await;
     }
 
