@@ -729,7 +729,7 @@ final class BrowserSession {
             } catch (Exception expired) { MAIN.post(() -> invalidate("设备授权已失效，请返回会话重新连接")); return null; }
         }, () -> MAIN.post(() -> invalidate("设备授权已失效，请返回会话重新连接")));
         proxy.setActive(false);
-        workspaceDocuments = new WorkspaceDocumentClient(proxy.host(), proxy.port(), proxy.password());
+        workspaceDocuments = new WorkspaceDocumentClient();
         initializationStage.accept("webview");
         view = new WebView(context);
         view.setOnScrollChangeListener((webView, scrollX, scrollY, oldScrollX, oldScrollY) -> {
@@ -876,7 +876,8 @@ final class BrowserSession {
                 }
                 mainFrameStarted = true;
                 mainFrameFinished = false;
-                mainFrameFailed = false;
+                // 真机的拦截响应/HTTP 错误可能先于页面开始；按当前主文档请求保留失败状态。
+                mainFrameFailed = failedMainFrameRequest(address);
                 pendingNavigationUrl = address;
                 ++pageGeneration;
                 credentialPreviousPageOrigin = credentialPageOrigin;
@@ -900,7 +901,7 @@ final class BrowserSession {
                 diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                     "phase", "start", "generation", pageGeneration));
                 webView.setVisibility(View.VISIBLE);
-                url = address; error = ""; progress = 0; pageTitle = ""; changed();
+                url = address; if (!mainFrameFailed) error = ""; progress = 0; pageTitle = ""; changed();
             }
             @Override public void onPageFinished(WebView webView, String address) {
                 if (home || !mainFrameStarted || !sameDocument(address, pendingNavigationUrl)) return;
@@ -912,6 +913,8 @@ final class BrowserSession {
                 }
                 webView.setVisibility(View.VISIBLE);
                 // 失败后 WebView 仍会调用 onPageFinished，不能据此新增 200、写入成功历史或自动重载。
+                // 同一地址重试成功时，以新请求取代旧失败，而不依赖各回调到达的先后次序。
+                mainFrameFailed = failedMainFrameRequest(address);
                 if (mainFrameFailed) {
                     mainFrameFinished = true; progress = 100; changed(); return;
                 }
@@ -955,7 +958,7 @@ final class BrowserSession {
                 if (home || !allowed(request.getUrl())) return;
                 String target = request.getUrl().toString();
                 boolean mainFrame = request.isForMainFrame();
-                if (mainFrame && !mainFrameStarted) return;
+                if (mainFrame && !sameDocument(target, pendingNavigationUrl)) return;
                 int code = failure.getErrorCode();
                 String detail = failure.getDescription() == null
                     ? "load-failed" : failure.getDescription().toString();
@@ -984,7 +987,7 @@ final class BrowserSession {
                 if (home || !allowed(request.getUrl())) return;
                 String target = request.getUrl().toString();
                 boolean mainFrame = request.isForMainFrame();
-                if (mainFrame && !mainFrameStarted) return;
+                if (mainFrame && !sameDocument(target, pendingNavigationUrl)) return;
                 int statusCode = response.getStatusCode();
                 finishNetworkRequest(request.getMethod(), target, statusCode,
                     Integer.toString(statusCode), response.getReasonPhrase(), mainFrame,
@@ -1064,10 +1067,21 @@ final class BrowserSession {
             return new WebResourceResponse(document.mime(), document.encoding(), document.status(),
                 document.reason(), document.headers(), new java.io.ByteArrayInputStream(document.bytes()));
         } catch (Exception failure) {
+            WorkspaceDocumentClient.ReadFailure readFailure =
+                failure instanceof WorkspaceDocumentClient.ReadFailure value ? value : null;
+            Throwable cause = readFailure == null ? failure : readFailure.getCause();
+            String errorType = DiagnosticsPolicy.errorType(cause);
+            if ("unknown".equals(errorType) && cause instanceof java.io.IOException) errorType = "network";
+            int status = failure instanceof SecurityException || failure instanceof android.os.RemoteException ? 401 : 502;
+            String stage = status == 401 ? "document-authorization"
+                : readFailure == null ? "document-response" : readFailure.stage;
+            long loadedBytes = readFailure == null ? 0L : readFailure.loadedBytes;
+            // 上报受控阶段和真实接收长度，避免所有断流只剩 IOException，且不记录凭据或原始异常文本。
             diagnostic("native.browser.document", DiagnosticsPolicy.fields(
-                "phase", "failure", "errorType", DiagnosticsPolicy.errorType(failure), "reason", "failed"));
-            int status = failure instanceof SecurityException ? 401 : 502;
-            finishWorkspaceDocumentRequest(event, status, 0L, "工作区文件读取失败");
+                "phase", "failure", "routeName", stage, "errorType", errorType,
+                "reason", "response-read-failed", "status", readFailure == null ? 0 : readFailure.status,
+                "expectedBytes", readFailure == null ? 0L : readFailure.expectedBytes, "loadedBytes", loadedBytes));
+            finishWorkspaceDocumentRequest(event, status, loadedBytes, "工作区文件读取失败：" + stage);
             String message = status == 401 ? "设备授权已变化，请返回会话后重新打开文件。"
                 : "工作区文件读取失败，请返回会话重新打开；若仍失败，请导出诊断日志。";
             return new WebResourceResponse("text/plain", "UTF-8", status, "Workspace document unavailable",
@@ -1096,6 +1110,19 @@ final class BrowserSession {
             removePendingNetworkEventLocked(event);
         }
         scheduleDiagnosticRefresh();
+    }
+
+    private boolean failedMainFrameRequest(String address) {
+        synchronized (diagnosticEvents) {
+            String target = networkKey("GET", redactDiagnosticUrl(address));
+            java.util.Iterator<DiagnosticEvent> iterator = diagnosticEvents.descendingIterator();
+            while (iterator.hasNext()) {
+                DiagnosticEvent event = iterator.next();
+                if ("request".equals(event.phase) && event.mainFrame
+                    && target.equals(networkKey("GET", event.url))) return event.failure;
+            }
+            return false;
+        }
     }
 
     private static boolean allowed(Uri target) {

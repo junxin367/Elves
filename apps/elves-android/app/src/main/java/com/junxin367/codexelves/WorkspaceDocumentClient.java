@@ -4,7 +4,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
-import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -15,7 +14,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import okhttp3.Call;
-import okhttp3.Credentials;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -33,12 +31,26 @@ final class WorkspaceDocumentClient implements AutoCloseable {
     record Document(int status, String reason, String mime, String encoding,
         Map<String, String> headers, byte[] bytes) { }
 
-    WorkspaceDocumentClient(String proxyHost, int proxyPort, String proxyPassword) {
-        String proxyCredential = Credentials.basic(BrowserProxy.USER, proxyPassword);
+    /** 诊断仅携带受控阶段与长度，不包含请求头、文件路径或正文。 */
+    static final class ReadFailure extends IOException {
+        final String stage;
+        final int status;
+        final long expectedBytes, loadedBytes;
+
+        ReadFailure(String stage, int status, long expectedBytes, long loadedBytes, IOException cause) {
+            super("工作区文件读取失败", cause);
+            this.stage = stage;
+            this.status = status;
+            this.expectedBytes = Math.max(0L, expectedBytes);
+            this.loadedBytes = loadedBytes;
+        }
+    }
+
+    WorkspaceDocumentClient() {
         http = new OkHttpClient.Builder()
-            .proxy(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(proxyHost, proxyPort)))
-            .proxyAuthenticator((route, response) -> response.request().header("Proxy-Authorization") != null
-                ? null : response.request().newBuilder().header("Proxy-Authorization", proxyCredential).build())
+            // 工作区文件是当前 Harness 的授权 API，直接访问已配对服务；
+            // 不再经浏览器隧道让电脑重新访问自身公网入口，普通网页仍由 BrowserProxy 转发。
+            .proxy(Proxy.NO_PROXY)
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
             .connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS).build();
@@ -88,12 +100,11 @@ final class WorkspaceDocumentClient implements AutoCloseable {
         if (!matches(serviceOrigin, approvedUrl, target, "GET", true))
             throw new IOException("文件读取目标不属于已打开的工作区文件");
         // 用户要求两种刷新都能读取原文件。授权来自原生会话，不能沿用沙箱页面的 Origin:null、
-        // 丢失的 SameSite Cookie 或页面提供的请求头；仍经过同一个电脑网络代理。
+        // 丢失的 SameSite Cookie 或页面提供的请求头；目标仍限当前 Harness 的同一个已批准文件。
         Request.Builder request = new Request.Builder().url(target).get()
             .header("Cookie", cookie).header("Origin", serviceOrigin)
             .header("Accept-Encoding", "identity").header("Cache-Control", "no-cache")
-            // BrowserProxy 的普通 HTTP 隧道只处理一次请求；客户端也必须禁止复用该连接。
-            .header("Connection", "close");
+            .header("skip_zrok_interstitial", "true");
         if (userAgent != null && !userAgent.isEmpty()) request.header("User-Agent", userAgent);
         long expected;
         Call call;
@@ -103,21 +114,29 @@ final class WorkspaceDocumentClient implements AutoCloseable {
             call = http.newCall(request.build());
             currentCall = call;
         }
+        String stage = "document-request";
+        int status = 0;
+        long expectedBytes = 0L, loadedBytes = 0L;
         try (Response response = authorizedCall(call, expected, stillAuthorized).execute()) {
+            stage = "document-response";
+            status = response.code();
             // 文件接口没有重定向契约；不能让设备 Cookie 随跳转进入其他文件或站点。
             if (response.code() >= 300 && response.code() < 400)
                 throw new IOException("工作区文件接口没有返回完整文件");
             ResponseBody body = response.body();
             if (body == null) throw new IOException("工作区文件响应没有正文");
+            expectedBytes = body.contentLength();
             String coding = response.header("Content-Encoding", "identity");
             if (!"identity".equalsIgnoreCase(coding)) throw new IOException("工作区文件响应编码不受支持");
             if (body.contentLength() > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
+            stage = "document-body";
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (InputStream stream = body.byteStream()) {
                 byte[] buffer = new byte[8192];
                 for (int count; (count = stream.read(buffer)) != -1;) {
                     if (bytes.size() + count > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
                     bytes.write(buffer, 0, count);
+                    loadedBytes = bytes.size();
                 }
             }
             MediaType type = body.contentType();
@@ -130,12 +149,16 @@ final class WorkspaceDocumentClient implements AutoCloseable {
                     || "proxy-authenticate".equals(lower) || "set-cookie".equals(lower)) continue;
                 headers.put(name, String.join(", ", response.headers(name)));
             }
+            stage = "document-policy";
             if ("text/html".equals(mime)
                 && !hasIsolatedHtmlPolicy(response.headers("Content-Security-Policy")))
                 throw new IOException("电脑端尚未提供工作区 HTML 隔离策略，请更新后重试");
+            stage = "document-authorization";
             checkCurrent(expected, stillAuthorized);
             return new Document(response.code(), response.message().isEmpty() ? "Response" : response.message(),
                 mime, encoding, headers, bytes.toByteArray());
+        } catch (IOException failure) {
+            throw new ReadFailure(stage, status, expectedBytes, loadedBytes, failure);
         } finally {
             synchronized (this) { if (currentCall == call) currentCall = null; }
         }

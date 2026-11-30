@@ -86,6 +86,8 @@ Android 网页的 GET `/api/session` 和 `/api/channels` 请求会附加单独�
 
 `native.browser.document` 的 `phase=response`、`status`、`bytes` 表示原生已取得文件响应状态及完整正文长度；`phase=failure` 记录受控错误类别，不记录文件内容、完整路径或凭据。此事件不能单独证明 WebView 已完成渲染。`native.browser.page` 的 `complete` 仅表示页面回调结束，不能据此推断 HTTP `200`；网络面板的“未确认”表示没有取得实际状态，须结合主文档错误、原生文件响应及隧道事件判断。
 
+文件主文档直接读取已配对 Harness，不再产生对应的浏览器隧道事件。读取失败时，`routeName` 区分 `document-request`（尚未取得响应）、`document-response`（响应头校验）、`document-body`（读取正文）、`document-policy`（HTML 隔离策略校验）及 `document-authorization`（授权或读取代次校验）；`status` 保留已取得的上游状态，尚未取得时为 `0`，`expectedBytes` 和 `loadedBytes` 分别记录已知正文长度及实际收取长度，未知长度记为 `0`。App 生成的文件读取失败 `502` 不能当成 Harness 实际返回 `502`；应结合这些字段定位，原始异常文本和请求凭据不进入日志。
+
 ## 自动主题切换采证
 
 自动主题的夜间范围按设备本地时间设为 20:00（含）至次日 08:00（不含）。暗色阈值为 10 lux，切回浅色的阈值默认 35 lux，可在“设置 → 主题 → 自动”下方按 1 lux 调节至 25～50 lux，数值随本机外观设置保存。保留滞回、5 秒稳定候选和一分钟触发规则；修改阈值会重新累计候选时间，诊断采集不推动主题切换。
