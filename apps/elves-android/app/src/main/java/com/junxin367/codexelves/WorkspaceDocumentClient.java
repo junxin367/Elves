@@ -8,8 +8,11 @@ import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -26,7 +29,10 @@ final class WorkspaceDocumentClient implements AutoCloseable {
     private static final int MAX_BYTES = 4 * 1024 * 1024;
     private final AtomicLong generation = new AtomicLong();
     private final OkHttpClient http;
-    private Call currentCall;
+    private final Set<Call> currentCalls = new HashSet<>();
+    // 单文件最多 4 MiB，同时读取正文的请求限制为 4 个；CSS、模块和图片不能互相取消。
+    private final Semaphore readSlots = new Semaphore(4);
+    private volatile boolean closed;
 
     record Document(int status, String reason, String mime, String encoding,
         Map<String, String> headers, byte[] bytes) { }
@@ -99,68 +105,98 @@ final class WorkspaceDocumentClient implements AutoCloseable {
         String userAgent, BooleanSupplier stillAuthorized) throws IOException {
         if (!matches(serviceOrigin, approvedUrl, target, "GET", true))
             throw new IOException("文件读取目标不属于已打开的工作区文件");
+        cancel();
+        return read(serviceOrigin, target, cookie, userAgent, stillAuthorized);
+    }
+
+    Document loadPreview(WorkspacePreview preview, String browserUrl, String cookie,
+        String userAgent, BooleanSupplier stillAuthorized) throws IOException {
+        if (!preview.accepts(browserUrl, "GET")) throw new IOException("文件资源不属于当前预览目录");
+        return read(preview.serviceOrigin, preview.sourceUrl(browserUrl), cookie, userAgent, stillAuthorized);
+    }
+
+    private Document read(String serviceOrigin, String target, String cookie,
+        String userAgent, BooleanSupplier stillAuthorized) throws IOException {
         // 用户要求两种刷新都能读取原文件。授权来自原生会话，不能沿用沙箱页面的 Origin:null、
-        // 丢失的 SameSite Cookie 或页面提供的请求头；目标仍限当前 Harness 的同一个已批准文件。
+        // 丢失的 SameSite Cookie 或页面提供的请求头；预览资源只能由目录映射生成文件接口地址。
         Request.Builder request = new Request.Builder().url(target).get()
             .header("Cookie", cookie).header("Origin", serviceOrigin)
             .header("Accept-Encoding", "identity").header("Cache-Control", "no-cache")
             .header("skip_zrok_interstitial", "true");
         if (userAgent != null && !userAgent.isEmpty()) request.header("User-Agent", userAgent);
-        long expected;
-        Call call;
-        synchronized (this) {
-            expected = generation.incrementAndGet();
-            if (currentCall != null) currentCall.cancel();
-            call = http.newCall(request.build());
-            currentCall = call;
-        }
+        long expected = generation.get();
+        Call call = http.newCall(request.build());
+        boolean acquired = false;
         String stage = "document-request";
         int status = 0;
         long expectedBytes = 0L, loadedBytes = 0L;
-        try (Response response = authorizedCall(call, expected, stillAuthorized).execute()) {
-            stage = "document-response";
-            status = response.code();
-            // 文件接口没有重定向契约；不能让设备 Cookie 随跳转进入其他文件或站点。
-            if (response.code() >= 300 && response.code() < 400)
-                throw new IOException("工作区文件接口没有返回完整文件");
-            ResponseBody body = response.body();
-            if (body == null) throw new IOException("工作区文件响应没有正文");
-            expectedBytes = body.contentLength();
-            String coding = response.header("Content-Encoding", "identity");
-            if (!"identity".equalsIgnoreCase(coding)) throw new IOException("工作区文件响应编码不受支持");
-            if (body.contentLength() > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
-            stage = "document-body";
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (InputStream stream = body.byteStream()) {
-                byte[] buffer = new byte[8192];
-                for (int count; (count = stream.read(buffer)) != -1;) {
-                    if (bytes.size() + count > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
-                    bytes.write(buffer, 0, count);
-                    loadedBytes = bytes.size();
+        try {
+            acquireReadSlot(expected, stillAuthorized);
+            acquired = true;
+            synchronized (this) {
+                checkCurrent(expected, stillAuthorized);
+                currentCalls.add(call);
+            }
+            try (Response response = authorizedCall(call, expected, stillAuthorized).execute()) {
+                stage = "document-response";
+                status = response.code();
+                // 文件接口没有重定向契约；不能让设备 Cookie 随跳转进入其他文件或站点。
+                if (response.code() >= 300 && response.code() < 400)
+                    throw new IOException("工作区文件接口没有返回完整文件");
+                ResponseBody body = response.body();
+                if (body == null) throw new IOException("工作区文件响应没有正文");
+                expectedBytes = body.contentLength();
+                String coding = response.header("Content-Encoding", "identity");
+                if (!"identity".equalsIgnoreCase(coding)) throw new IOException("工作区文件响应编码不受支持");
+                if (body.contentLength() > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
+                stage = "document-body";
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream stream = body.byteStream()) {
+                    byte[] buffer = new byte[8192];
+                    for (int count; (count = stream.read(buffer)) != -1;) {
+                        if (bytes.size() + count > MAX_BYTES) throw new IOException("浏览器文件超过 4 MiB");
+                        bytes.write(buffer, 0, count);
+                        loadedBytes = bytes.size();
+                    }
                 }
+                MediaType type = body.contentType();
+                String mime = type == null ? "application/octet-stream" : type.type() + "/" + type.subtype();
+                String encoding = type == null ? "UTF-8" : type.charset(StandardCharsets.UTF_8).name();
+                Map<String, String> headers = new LinkedHashMap<>();
+                for (String name : response.headers().names()) {
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    if ("connection".equals(lower) || "keep-alive".equals(lower) || "transfer-encoding".equals(lower)
+                        || "proxy-authenticate".equals(lower) || "set-cookie".equals(lower)) continue;
+                    headers.put(name, String.join(", ", response.headers(name)));
+                }
+                stage = "document-policy";
+                if ("text/html".equals(mime)
+                    && !hasIsolatedHtmlPolicy(response.headers("Content-Security-Policy")))
+                    throw new IOException("电脑端尚未提供工作区 HTML 隔离策略，请更新后重试");
+                stage = "document-authorization";
+                checkCurrent(expected, stillAuthorized);
+                return new Document(response.code(), response.message().isEmpty() ? "Response" : response.message(),
+                    mime, encoding, headers, bytes.toByteArray());
             }
-            MediaType type = body.contentType();
-            String mime = type == null ? "application/octet-stream" : type.type() + "/" + type.subtype();
-            String encoding = type == null ? "UTF-8" : type.charset(StandardCharsets.UTF_8).name();
-            Map<String, String> headers = new LinkedHashMap<>();
-            for (String name : response.headers().names()) {
-                String lower = name.toLowerCase(Locale.ROOT);
-                if ("connection".equals(lower) || "keep-alive".equals(lower) || "transfer-encoding".equals(lower)
-                    || "proxy-authenticate".equals(lower) || "set-cookie".equals(lower)) continue;
-                headers.put(name, String.join(", ", response.headers(name)));
-            }
-            stage = "document-policy";
-            if ("text/html".equals(mime)
-                && !hasIsolatedHtmlPolicy(response.headers("Content-Security-Policy")))
-                throw new IOException("电脑端尚未提供工作区 HTML 隔离策略，请更新后重试");
-            stage = "document-authorization";
-            checkCurrent(expected, stillAuthorized);
-            return new Document(response.code(), response.message().isEmpty() ? "Response" : response.message(),
-                mime, encoding, headers, bytes.toByteArray());
         } catch (IOException failure) {
             throw new ReadFailure(stage, status, expectedBytes, loadedBytes, failure);
         } finally {
-            synchronized (this) { if (currentCall == call) currentCall = null; }
+            synchronized (this) { currentCalls.remove(call); }
+            if (acquired) readSlots.release();
+        }
+    }
+
+    private void acquireReadSlot(long expected, BooleanSupplier stillAuthorized) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        try {
+            while (true) {
+                checkCurrent(expected, stillAuthorized);
+                if (readSlots.tryAcquire(100, TimeUnit.MILLISECONDS)) return;
+                if (System.nanoTime() >= deadline) throw new java.net.SocketTimeoutException("文件资源等待超时");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("文件资源读取已中断");
         }
     }
 
@@ -180,7 +216,7 @@ final class WorkspaceDocumentClient implements AutoCloseable {
     }
 
     private void checkCurrent(long expected, BooleanSupplier stillAuthorized) throws IOException {
-        if (expected != generation.get()) throw new InterruptedIOException("文件读取已取消");
+        if (closed || expected != generation.get()) throw new InterruptedIOException("文件读取已取消");
         if (!stillAuthorized.getAsBoolean()) throw new SecurityException("文件读取授权已失效");
     }
 
@@ -191,11 +227,12 @@ final class WorkspaceDocumentClient implements AutoCloseable {
 
     synchronized void cancel() {
         generation.incrementAndGet();
-        if (currentCall != null) currentCall.cancel();
-        currentCall = null;
+        for (Call call : currentCalls) call.cancel();
+        currentCalls.clear();
     }
 
     @Override public void close() {
+        closed = true;
         cancel();
         http.connectionPool().evictAll();
         http.dispatcher().executorService().shutdown();

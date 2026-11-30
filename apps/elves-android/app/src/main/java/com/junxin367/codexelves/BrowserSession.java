@@ -533,6 +533,9 @@ final class BrowserSession {
     private final WorkspaceDocumentClient workspaceDocuments;
     private record WorkspaceDocumentApproval(String url) { }
     private volatile WorkspaceDocumentApproval approvedWorkspaceDocument;
+    private record PreviewNavigation(WorkspacePreview preview) { }
+    private volatile PreviewNavigation previewNavigation;
+    private final Map<String, WorkspacePreview> previewOrigins = new HashMap<>();
     private volatile String workspaceUserAgent = "";
     private final BrowserCredentialStore credentialStore;
     private boolean credentialRecordingEnabled, credentialMessageSupported;
@@ -827,11 +830,19 @@ final class BrowserSession {
         view.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView webView, WebResourceRequest request) {
                 Uri target = request.getUrl();
+                if (WorkspacePreview.isPreviewUrl(target.toString())) {
+                    PreviewNavigation navigation = previewNavigation;
+                    if (navigation == null || !navigation.preview().accepts(target.toString(), request.getMethod()))
+                        return true;
+                    if (request.isForMainFrame()) pendingNavigationUrl = target.toString();
+                    return false;
+                }
                 if (!allowed(target)) {
                     if (request.isForMainFrame()) { error = "仅支持 HTTP 和 HTTPS 网页"; changed(); }
                     return true;
                 }
                 if (request.isForMainFrame()) {
+                    if (previewNavigation != null) approveWorkspaceDocument("");
                     WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
                     if (approved != null && !WorkspaceDocumentClient.matches(identity.origin(),
                         approved.url(), target.toString(), request.getMethod(), true)) approveWorkspaceDocument("");
@@ -857,6 +868,21 @@ final class BrowserSession {
                 if (network && !allowed(resource)) return new WebResourceResponse("text/plain", "UTF-8",
                     403, "Forbidden", java.util.Map.of(),
                     new java.io.ByteArrayInputStream(new byte[0]));
+                if (WorkspacePreview.isPreviewUrl(resource.toString())) {
+                    PreviewNavigation navigation = previewNavigation;
+                    if (navigation == null || !navigation.preview().accepts(resource.toString(), request.getMethod()))
+                        return rejectedPreviewResource(event);
+                    if (request.isForMainFrame()) {
+                        synchronized (workspaceDocuments) {
+                            if (navigation != previewNavigation) return rejectedPreviewResource(event);
+                            // 页面脚本刷新也开启新一轮读取；同一轮 CSS、模块及图片共享授权，不互相取消。
+                            workspaceDocuments.cancel();
+                            navigation = new PreviewNavigation(navigation.preview());
+                            previewNavigation = navigation;
+                        }
+                    }
+                    return readPreviewResource(request, navigation, event);
+                }
                 WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
                 if (approved != null && WorkspaceDocumentClient.matches(identity.origin(), approved.url(), resource.toString(),
                     request.getMethod(), request.isForMainFrame())) {
@@ -901,7 +927,7 @@ final class BrowserSession {
                 diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                     "phase", "start", "generation", pageGeneration));
                 webView.setVisibility(View.VISIBLE);
-                url = address; if (!mainFrameFailed) error = ""; progress = 0; pageTitle = ""; changed();
+                url = workspaceSourceAddress(address); if (!mainFrameFailed) error = ""; progress = 0; pageTitle = ""; changed();
             }
             @Override public void onPageFinished(WebView webView, String address) {
                 if (home || !mainFrameStarted || !sameDocument(address, pendingNavigationUrl)) return;
@@ -933,10 +959,10 @@ final class BrowserSession {
                 recordDiagnosticEvent("page-finish", "GET", address, "", "page-loaded", true, "");
                 diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                     "phase", "complete", "generation", pageGeneration));
-                url = address;
+                url = workspaceSourceAddress(address);
                 if (!home && allowed(Uri.parse(address))) {
                     String title = pageTitle.isEmpty() ? webView.getTitle() : pageTitle;
-                    preferences.recordHistory(identity.origin(), address, title, System.currentTimeMillis());
+                    preferences.recordHistory(identity.origin(), url, title, System.currentTimeMillis());
                 }
                 mainFrameFinished = true;
                 changed();
@@ -1067,33 +1093,112 @@ final class BrowserSession {
             return new WebResourceResponse(document.mime(), document.encoding(), document.status(),
                 document.reason(), document.headers(), new java.io.ByteArrayInputStream(document.bytes()));
         } catch (Exception failure) {
-            WorkspaceDocumentClient.ReadFailure readFailure =
-                failure instanceof WorkspaceDocumentClient.ReadFailure value ? value : null;
-            Throwable cause = readFailure == null ? failure : readFailure.getCause();
-            String errorType = DiagnosticsPolicy.errorType(cause);
-            if ("unknown".equals(errorType) && cause instanceof java.io.IOException) errorType = "network";
-            int status = failure instanceof SecurityException || failure instanceof android.os.RemoteException ? 401 : 502;
-            String stage = status == 401 ? "document-authorization"
-                : readFailure == null ? "document-response" : readFailure.stage;
-            long loadedBytes = readFailure == null ? 0L : readFailure.loadedBytes;
-            // 上报受控阶段和真实接收长度，避免所有断流只剩 IOException，且不记录凭据或原始异常文本。
-            diagnostic("native.browser.document", DiagnosticsPolicy.fields(
-                "phase", "failure", "routeName", stage, "errorType", errorType,
-                "reason", "response-read-failed", "status", readFailure == null ? 0 : readFailure.status,
-                "expectedBytes", readFailure == null ? 0L : readFailure.expectedBytes, "loadedBytes", loadedBytes));
-            finishWorkspaceDocumentRequest(event, status, loadedBytes, "工作区文件读取失败：" + stage);
-            String message = status == 401 ? "设备授权已变化，请返回会话后重新打开文件。"
-                : "工作区文件读取失败，请返回会话重新打开；若仍失败，请导出诊断日志。";
-            return new WebResourceResponse("text/plain", "UTF-8", status, "Workspace document unavailable",
-                java.util.Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
-                new java.io.ByteArrayInputStream(message.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            return workspaceReadFailure(failure, event);
         }
     }
 
+    private WebResourceResponse readPreviewResource(WebResourceRequest request,
+        PreviewNavigation navigation, DiagnosticEvent event) {
+        String target = request.getUrl().toString();
+        WorkspacePreview preview = navigation.preview();
+        try {
+            BrowserAuthority.Snapshot current = BrowserAuthority.read(authority);
+            if (!identity.owner().equals(current.owner()) || !preview.owner.equals(current.owner())
+                || !preview.serviceOrigin.equals(current.origin())) throw new SecurityException("预览授权已变化");
+            WorkspaceDocumentClient.Document document = workspaceDocuments.loadPreview(preview, target,
+                current.cookie(), workspaceUserAgent, () -> {
+                    if (closed || !attached || home || navigation != previewNavigation) return false;
+                    try { return identity.owner().equals(BrowserAuthority.read(authority).owner()); }
+                    catch (Exception expired) { return false; }
+                });
+            finishWorkspaceDocumentRequest(event, document.status(), document.bytes().length, document.reason());
+            diagnostic(request.isForMainFrame() ? "native.browser.document" : "native.browser.workspace-resource",
+                DiagnosticsPolicy.fields("phase", "response", "status", document.status(), "bytes", document.bytes().length));
+            // 预览策略只应用于已匹配的虚拟 HTTPS 来源；真实 Harness 响应继续保留不带 allow-same-origin 的策略。
+            return new WebResourceResponse(preview.responseMime(target, document), document.encoding(),
+                document.status(), document.reason(), preview.responseHeaders(target, document),
+                new java.io.ByteArrayInputStream(document.bytes()));
+        } catch (Exception failure) {
+            return workspaceReadFailure(failure, event);
+        }
+    }
+
+    private WebResourceResponse rejectedPreviewResource(DiagnosticEvent event) {
+        finishWorkspaceDocumentRequest(event, 403, 0L, "资源不在当前 HTML 预览目录内");
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Preview resource denied",
+            Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
+            new java.io.ByteArrayInputStream(new byte[0]));
+    }
+
+    private WebResourceResponse workspaceReadFailure(Exception failure, DiagnosticEvent event) {
+        WorkspaceDocumentClient.ReadFailure readFailure =
+            failure instanceof WorkspaceDocumentClient.ReadFailure value ? value : null;
+        Throwable cause = readFailure == null ? failure : readFailure.getCause();
+        String errorType = DiagnosticsPolicy.errorType(cause);
+        if ("unknown".equals(errorType) && cause instanceof java.io.IOException) errorType = "network";
+        int status = failure instanceof SecurityException || failure instanceof android.os.RemoteException ? 401 : 502;
+        String stage = status == 401 ? "document-authorization"
+            : readFailure == null ? "document-response" : readFailure.stage;
+        long loadedBytes = readFailure == null ? 0L : readFailure.loadedBytes;
+        // 上报受控阶段和真实接收长度，避免所有断流只剩 IOException，且不记录凭据或原始异常文本。
+        diagnostic(event != null && !event.mainFrame ? "native.browser.workspace-resource" : "native.browser.document",
+            DiagnosticsPolicy.fields("phase", "failure", "routeName", stage, "errorType", errorType,
+            "reason", "response-read-failed", "status", readFailure == null ? 0 : readFailure.status,
+            "expectedBytes", readFailure == null ? 0L : readFailure.expectedBytes, "loadedBytes", loadedBytes));
+        finishWorkspaceDocumentRequest(event, status, loadedBytes, "工作区文件读取失败：" + stage);
+        String message = status == 401 ? "设备授权已变化，请返回会话后重新打开文件。"
+            : "工作区文件读取失败，请返回会话重新打开；若仍失败，请导出诊断日志。";
+        return new WebResourceResponse("text/plain", "UTF-8", status, "Workspace document unavailable",
+            Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
+            new java.io.ByteArrayInputStream(message.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
     private void approveWorkspaceDocument(String target) {
-        approvedWorkspaceDocument = WorkspaceDocumentClient.isWorkspaceDocument(identity.origin(), target)
-            ? new WorkspaceDocumentApproval(target) : null;
-        workspaceDocuments.cancel();
+        synchronized (workspaceDocuments) {
+            previewNavigation = null;
+            approvedWorkspaceDocument = WorkspaceDocumentClient.isWorkspaceDocument(identity.origin(), target)
+                ? new WorkspaceDocumentApproval(target) : null;
+            workspaceDocuments.cancel();
+        }
+    }
+
+    private WorkspacePreview knownPreview(String address) {
+        if (!WorkspacePreview.isPreviewUrl(address)) return null;
+        String host = Uri.parse(address).getHost();
+        WorkspacePreview preview = host == null ? null : previewOrigins.get("https://" + host.toLowerCase(Locale.ROOT));
+        return preview != null && preview.sourceUrl(address) != null ? preview : null;
+    }
+
+    private String prepareWorkspaceNavigation(String target, boolean createPreview) {
+        WorkspacePreview preview = knownPreview(target);
+        String browserTarget = target;
+        if (preview == null && createPreview) {
+            preview = WorkspacePreview.create(identity.origin(), identity.owner(), target);
+            if (preview != null) browserTarget = preview.browserUrl(target);
+        }
+        if (preview != null && browserTarget == null)
+            throw new IllegalArgumentException("该 HTML 路径不支持隔离预览，请使用文件查看");
+        if (preview != null && browserTarget != null) {
+            previewOrigins.put(preview.origin, preview);
+            PreviewNavigation current = previewNavigation;
+            // 同文档锚点、后退和重复打开保留正在加载的资源；真正刷新在主文档拦截时统一换代。
+            if (mainFrameFinished && current != null && current.preview().origin.equals(preview.origin)
+                && url.equals(preview.sourceUrl(browserTarget))) return browserTarget;
+            synchronized (workspaceDocuments) {
+                approvedWorkspaceDocument = null;
+                previewNavigation = new PreviewNavigation(preview);
+                workspaceDocuments.cancel();
+            }
+            return browserTarget;
+        }
+        if (WorkspacePreview.isPreviewUrl(target)) throw new IllegalArgumentException("文件预览已失效，请从会话重新打开");
+        approveWorkspaceDocument(target);
+        return target;
+    }
+
+    private String workspaceSourceAddress(String address) {
+        WorkspacePreview preview = knownPreview(address);
+        return preview == null ? address : preview.sourceUrl(address);
     }
 
     private void finishWorkspaceDocumentRequest(DiagnosticEvent event, int status, long bytes, String detail) {
@@ -1398,7 +1503,7 @@ final class BrowserSession {
         }
         diagnostic("native.browser.navigation", DiagnosticsPolicy.urlFields(target,
             "phase", "request", "routeName", "computer"));
-        approveWorkspaceDocument(target);
+        target = prepareWorkspaceNavigation(target, true);
         if (home) view.clearHistory();
         boolean sameDocumentLoad = sameDocument(view.getUrl(), target);
         view.stopLoading();
@@ -1417,7 +1522,7 @@ final class BrowserSession {
         }
         pendingNavigationUrl = target;
         mainFrameFailed = false;
-        home = false; error = ""; url = target; proxy.setActive(true); ++pageGeneration;
+        home = false; error = ""; url = workspaceSourceAddress(target); proxy.setActive(true); ++pageGeneration;
         networkPageOrigin = webOrigin(target);
         view.evaluateJavascript(
             "window.__codexElvesNetworkPageGeneration=" + pageGeneration + ";", null);
@@ -1448,7 +1553,7 @@ final class BrowserSession {
             int previousIndex = history.getCurrentIndex() - 1;
             pendingNavigationUrl = previousIndex >= 0
                 ? history.getItemAtIndex(previousIndex).getUrl() : "";
-            approveWorkspaceDocument(pendingNavigationUrl);
+            pendingNavigationUrl = prepareWorkspaceNavigation(pendingNavigationUrl, false);
             view.goBack();
             return true;
         }
@@ -1460,7 +1565,7 @@ final class BrowserSession {
             error = "";
             String currentUrl = view.getUrl();
             pendingNavigationUrl = currentUrl == null || currentUrl.isEmpty() ? url : currentUrl;
-            approveWorkspaceDocument(pendingNavigationUrl);
+            pendingNavigationUrl = prepareWorkspaceNavigation(pendingNavigationUrl, false);
             mainFrameStarted = false;
             mainFrameFinished = false;
             mainFrameFailed = false;
@@ -2175,6 +2280,8 @@ final class BrowserSession {
         if (closed) return;
         closed = true; attached = false; listener = null; ++proxyGeneration;
         approvedWorkspaceDocument = null;
+        previewNavigation = null;
+        previewOrigins.clear();
         workspaceDocuments.close();
         flushCookies();
         MAIN.removeCallbacks(diagnosticRefresh);
