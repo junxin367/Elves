@@ -590,8 +590,13 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
                     }));
                 }
                 if let Some(calls) = tool_calls {
+                    let tool_calls_truncated = entry["truncated_fields"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
                     for (idx, call) in calls.iter().enumerate() {
-                        if let Some(item) = project_local_tool_call(step_index, idx, call) {
+                        if let Some(item) =
+                            project_local_tool_call(step_index, idx, call, tool_calls_truncated)
+                        {
                             items.push(item);
                         }
                     }
@@ -733,7 +738,12 @@ pub(crate) fn known_antigravity_context_window(model: &str) -> Option<u64> {
     }
 }
 
-fn project_local_tool_call(step_index: u64, idx: usize, call: &Value) -> Option<Value> {
+fn project_local_tool_call(
+    step_index: u64,
+    idx: usize,
+    call: &Value,
+    tool_calls_truncated: bool,
+) -> Option<Value> {
     let name = call["name"].as_str()?.trim();
     if name.is_empty() {
         return None;
@@ -754,19 +764,17 @@ fn project_local_tool_call(step_index: u64, idx: usize, call: &Value) -> Option<
             }))
         }
         "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file" => {
-            let path = args["Path"]
-                .as_str()
-                .or_else(|| args["TargetFile"].as_str())
-                .or_else(|| args["path"].as_str())
-                .unwrap_or("");
-            let is_create = matches!(name, "write_file" | "write_to_file");
-            let changes = if path.is_empty() {
-                vec![]
+            // 仅在原生转录未截断 tool_calls 时还原真实 diff（transcript_full.jsonl）；
+            // 紧凑 transcript.jsonl 的 truncated_fields 含 tool_calls 时参数已被截断，不伪造残缺补丁。
+            let changes = if !tool_calls_truncated {
+                let built = super::projection::build_changes_from_tool_input(name, &args);
+                if !built.is_empty() {
+                    built
+                } else {
+                    fallback_local_file_changes(name, &args)
+                }
             } else {
-                vec![json!({
-                    "path": path,
-                    "kind": if is_create { "create" } else { "update" }
-                })]
+                fallback_local_file_changes(name, &args)
             };
             Some(json!({
                 "id": id,
@@ -813,6 +821,26 @@ fn project_local_tool_call(step_index: u64, idx: usize, call: &Value) -> Option<
             "status": "completed",
         })),
     }
+}
+
+fn fallback_local_file_changes(name: &str, args: &Value) -> Vec<Value> {
+    let raw_path = args["Path"]
+        .as_str()
+        .or_else(|| args["TargetFile"].as_str())
+        .or_else(|| args["path"].as_str())
+        .unwrap_or("");
+    let path = super::projection::normalize_acp_file_path(raw_path);
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let is_create = matches!(name, "write_file" | "write_to_file")
+        && args["Overwrite"] != true
+        && args["Append"] != true;
+    vec![json!({
+        "path": path,
+        "kind": if is_create { "add" } else { "update" },
+        "diff": "",
+    })]
 }
 
 pub(crate) fn valid_slash_command_name(name: &str) -> bool {
@@ -1823,5 +1851,83 @@ mod tests {
             drop(holder);
             assert!(!is_local_session_occupied(&gemini, "cli-sess-2"));
         }
+    }
+
+    #[test]
+    fn local_transcript_restores_unified_diff_for_full_logs_and_skips_truncated_tool_calls() {
+        let full_transcript = [
+            json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": "修复文件",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-11-30T10:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "/E:/code/repo/src/lib.rs",
+                            "Target": "let a = 1;\nlet b = 2;\n",
+                            "Replacement": "let a = 1;\nlet b = 3;\nlet c = 4;\n",
+                        }
+                    },
+                    {
+                        "name": "write_file",
+                        "args": {
+                            "Path": "/E:/code/repo/src/new.rs",
+                            "Content": "pub fn hi() {}\n",
+                        }
+                    }
+                ],
+                "content": "完成",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "created_at": "2026-11-30T10:00:02Z",
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "E:\\code\\repo\\src\\truncated.rs",
+                            "Target": "truncated_old",
+                            "Replacement": "truncated_new",
+                        }
+                    }
+                ],
+                "content": "截断记录",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&full_transcript, "sess-diff");
+        let items = parsed.turns[0]["items"].as_array().unwrap();
+        let edit_item = items.iter().find(|it| it["id"] == "agy-local-tool-1-0").unwrap();
+        assert_eq!(edit_item["type"], "fileChange");
+        assert_eq!(edit_item["changes"][0]["path"], r"E:\code\repo\src\lib.rs");
+        assert_eq!(edit_item["changes"][0]["kind"], "update");
+        let edit_diff = edit_item["changes"][0]["diff"].as_str().unwrap();
+        assert_eq!(
+            edit_diff,
+            "@@ -1,2 +1,3 @@\n let a = 1;\n-let b = 2;\n+let b = 3;\n+let c = 4;"
+        );
+
+        let write_item = items.iter().find(|it| it["id"] == "agy-local-tool-1-1").unwrap();
+        assert_eq!(write_item["changes"][0]["path"], r"E:\code\repo\src\new.rs");
+        assert_eq!(write_item["changes"][0]["kind"], "add");
+        assert_eq!(write_item["changes"][0]["diff"], "pub fn hi() {}\n");
+
+        let truncated_item = items.iter().find(|it| it["id"] == "agy-local-tool-2-0").unwrap();
+        assert_eq!(truncated_item["changes"][0]["path"], r"E:\code\repo\src\truncated.rs");
+        assert_eq!(truncated_item["changes"][0]["kind"], "update");
+        assert_eq!(truncated_item["changes"][0]["diff"], "");
     }
 }

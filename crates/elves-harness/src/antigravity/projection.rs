@@ -46,6 +46,53 @@ pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
     decoded
 }
 
+/// 归一化 ACP 工具载荷中的文件路径：
+/// Windows 下的 `agy acp` 常返回 `/E:/code/...`、`/e%3A/code/...` 或 `file:///E:/code/...` 形式，
+/// 需转为 `E:\code\...` 才能与 `rawInput.Path` 去重，并让前端正确剥离项目根目录显示相对路径；
+/// POSIX / WSL 绝对路径（如 `/home/...`、`/tmp/...`）原样保留。
+pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let has_uri_prefix = trimmed.starts_with("file://");
+    let has_encoded_drive = trimmed.len() >= 5
+        && trimmed.as_bytes()[0] == b'/'
+        && trimmed.as_bytes()[1].is_ascii_alphabetic()
+        && trimmed.as_bytes()[2..5].eq_ignore_ascii_case(b"%3a");
+    let decoded = if has_uri_prefix || has_encoded_drive {
+        percent_decode(trimmed)
+    } else {
+        trimmed.to_owned()
+    };
+    let stripped = if has_uri_prefix {
+        decoded
+            .strip_prefix("file:///")
+            .or_else(|| decoded.strip_prefix("file://"))
+            .unwrap_or(&decoded)
+    } else {
+        decoded.as_str()
+    };
+    let win_candidate = if stripped.starts_with('/')
+        && stripped.len() >= 3
+        && stripped.as_bytes()[1].is_ascii_alphabetic()
+        && stripped.as_bytes()[2] == b':'
+    {
+        &stripped[1..]
+    } else {
+        stripped
+    };
+    if win_candidate.len() >= 2
+        && win_candidate.as_bytes()[0].is_ascii_alphabetic()
+        && win_candidate.as_bytes()[1] == b':'
+    {
+        let drive = (win_candidate.as_bytes()[0] as char).to_ascii_uppercase();
+        let rest = win_candidate[1..].replace('/', "\\");
+        return format!("{drive}{rest}");
+    }
+    stripped.to_owned()
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -633,10 +680,16 @@ fn project_tool_call(
 
     let content_text = extract_tool_content_text(&update["content"]);
     // 用户要求读取附件与 Codex 一致：locations 仅表示工具访问的位置，不是修改证据。
-    // 只有 edit 工具可用位置补齐缺失 diff；明确 read/search 即使返回差异预览也不表示修改文件。
-    let diff_changes = if matches!(kind, "read" | "search") { Vec::new() } else {
-        extract_tool_diffs(&update["content"],
-            if kind == "edit" { &update["locations"] } else { &Value::Null })
+    // 只有 edit 工具可用 rawInput / locations 补齐缺失 diff；明确 read/search 即使返回差异预览也不表示修改文件。
+    let (diff_changes, diff_from_content) = if matches!(kind, "read" | "search") {
+        (Vec::new(), false)
+    } else {
+        extract_tool_diffs(
+            &update["content"],
+            if kind == "edit" { &update["locations"] } else { &Value::Null },
+            if kind == "edit" { &raw_input } else { &Value::Null },
+            tool_name,
+        )
     };
 
     if kind == "execute" {
@@ -693,12 +746,22 @@ fn project_tool_call(
     }
 
     if kind == "edit" || !diff_changes.is_empty() {
-        let changes = if !diff_changes.is_empty() {
-            diff_changes
+        let existing_changes = existing
+            .and_then(|e| e["changes"].as_array().cloned())
+            .unwrap_or_default();
+        let existing_has_diff = changes_have_diff(&existing_changes);
+        let incoming_has_diff = changes_have_diff(&diff_changes);
+        // 避免后续仅带 locations 的完成更新覆盖先前已提取的真实 diff；
+        // 来自 ACP content[].diff 的整文件精确差异优先于先前的 rawInput 局部差异。
+        let existing_from_content = existing_changes_from_content(existing);
+        let (changes, from_content) = if diff_changes.is_empty() {
+            (existing_changes, existing_from_content)
+        } else if !existing_has_diff
+            || (incoming_has_diff && (diff_from_content || !existing_from_content))
+        {
+            (diff_changes, diff_from_content)
         } else {
-            existing
-                .and_then(|e| e["changes"].as_array().cloned())
-                .unwrap_or_default()
+            (existing_changes, existing_from_content)
         };
         let mut item = json!({
             "id": item_id,
@@ -711,6 +774,9 @@ fn project_tool_call(
             "_acpRawInput": raw_input,
             "_acpRawOutput": raw_output,
         });
+        if from_content {
+            item["_acpDiffFromContent"] = json!(true);
+        }
         if let Some(at) = completed_at {
             item["completedAtMs"] = json!(at);
         }
@@ -798,7 +864,145 @@ mod attachment_tests {
         let diff = project_tool_call("edit", None, &json!({"kind":"other",
             "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}), 1);
         assert_eq!(diff["type"], "fileChange");
-        assert!(diff["changes"][0]["diff"].as_str().unwrap().contains("+b"));
+        assert_eq!(
+            diff["changes"][0]["diff"].as_str().unwrap(),
+            "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file"
+        );
+    }
+
+    #[test]
+    fn agy_file_change_emits_standard_hunks_past_line_60_and_raw_content_for_adds() {
+        let mut old_lines: Vec<String> = (1..=80).map(|i| format!("line-{i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[67] = "line-68-updated".into();
+        new_lines.insert(68, "line-68-added".into());
+        old_lines.push(String::new());
+        new_lines.push(String::new());
+        let old_text = old_lines.join("\n");
+        let new_text = new_lines.join("\n");
+
+        let edit = project_tool_call(
+            "agy-edit-1",
+            None,
+            &json!({
+                "kind": "edit",
+                "name": "edit_file",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "/E:/code/repo/src/activity.js",
+                    "oldText": old_text,
+                    "newText": new_text,
+                }],
+            }),
+            100,
+        );
+        assert_eq!(edit["type"], "fileChange");
+        assert_eq!(edit["changes"][0]["path"], r"E:\code\repo\src\activity.js");
+        assert_eq!(edit["changes"][0]["kind"], "update");
+        let diff = edit["changes"][0]["diff"].as_str().unwrap();
+        assert!(diff.starts_with("@@ -65,7 +65,8 @@\n"), "应输出带精确行号的 unified hunk: {diff}");
+        assert!(diff.contains("-line-68\n+line-68-updated\n+line-68-added\n"));
+        assert!(!diff.contains("line-1\n"), "不得输出与修改无关的前 60 行");
+
+        // 新建文件（oldText 为空且非 update 工具）保留原始正文，不夹带 --- / +++ 伪头。
+        let add = project_tool_call(
+            "agy-add-1",
+            None,
+            &json!({
+                "kind": "edit",
+                "name": "write_file",
+                "status": "completed",
+                "rawInput": {"Path": "E:\\code\\repo\\src\\fresh.rs", "Content": "fn a() {}\nfn b() {}\n"},
+                "content": [{
+                    "type": "diff",
+                    "path": "/E:/code/repo/src/fresh.rs",
+                    "oldText": "",
+                    "newText": "fn a() {}\nfn b() {}\n",
+                }],
+            }),
+            200,
+        );
+        assert_eq!(add["changes"][0]["path"], r"E:\code\repo\src\fresh.rs");
+        assert_eq!(add["changes"][0]["kind"], "add");
+        assert_eq!(add["changes"][0]["diff"], "fn a() {}\nfn b() {}\n");
+    }
+
+    #[test]
+    fn agy_large_file_edit_falls_back_to_raw_input_and_preserves_diff_across_location_updates() {
+        // 大文件编辑时 ACP 仅提供 rawInput 与 locations（省略 content[].diff），应从 Target/Replacement 还原标准 diff。
+        let started = project_tool_call(
+            "agy-big-1",
+            None,
+            &json!({
+                "kind": "edit",
+                "name": "edit_file",
+                "status": "in_progress",
+                "rawInput": {
+                    "Path": "E:\\code\\repo\\scripts\\big.test.mjs",
+                    "Target": "const a = 1;\nconst b = 2;\n",
+                    "Replacement": "const a = 1;\nconst b = 20;\nconst c = 30;\n",
+                },
+                "locations": [{"path": "/E:/code/repo/scripts/big.test.mjs"}],
+            }),
+            100,
+        );
+        assert_eq!(started["changes"][0]["path"], r"E:\code\repo\scripts\big.test.mjs");
+        assert_eq!(
+            started["changes"][0]["diff"],
+            "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 20;\n+const c = 30;"
+        );
+
+        // 后续完成更新仅带 locations 且无 content，不得把已有 diff 覆盖成空串。
+        let completed = project_tool_call(
+            "agy-big-1",
+            Some(&started),
+            &json!({
+                "status": "completed",
+                "locations": [{"path": "/E:/code/repo/scripts/big.test.mjs"}],
+            }),
+            200,
+        );
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["changes"][0]["diff"], started["changes"][0]["diff"]);
+
+        // 若收到来自 ACP content[].diff 的整文件精确 diff，应升级覆盖先前的 rawInput 局部 diff，
+        // 且此后即使再收到无 content 的完成包也必须继续保留整文件精确 diff。
+        let upgraded = project_tool_call(
+            "agy-big-1",
+            Some(&started),
+            &json!({
+                "status": "in_progress",
+                "content": [{
+                    "type": "diff",
+                    "path": "/E:/code/repo/scripts/big.test.mjs",
+                    "oldText": "h1\nh2\nh3\nh4\nconst a = 1;\nconst b = 2;\n",
+                    "newText": "h1\nh2\nh3\nh4\nconst a = 1;\nconst b = 20;\nconst c = 30;\n",
+                }],
+            }),
+            150,
+        );
+        assert!(upgraded["changes"][0]["diff"].as_str().unwrap().starts_with("@@ -3,4 +3,5 @@\n"));
+        let final_update = project_tool_call(
+            "agy-big-1",
+            Some(&upgraded),
+            &json!({
+                "status": "completed",
+                "locations": [{"path": "/E:/code/repo/scripts/big.test.mjs"}],
+            }),
+            250,
+        );
+        assert_eq!(final_update["changes"][0]["diff"], upgraded["changes"][0]["diff"]);
+    }
+
+    #[test]
+    fn normalize_acp_file_path_strips_windows_uri_slash_and_preserves_posix_paths() {
+        assert_eq!(normalize_acp_file_path("/E:/code/repo/a.rs"), r"E:\code\repo\a.rs");
+        assert_eq!(normalize_acp_file_path("/e%3A/code/repo/a.rs"), r"E:\code\repo\a.rs");
+        assert_eq!(normalize_acp_file_path("file:///c:/Users/a/b.md"), r"C:\Users\a\b.md");
+        assert_eq!(normalize_acp_file_path("e:/code/repo/a.rs"), r"E:\code\repo\a.rs");
+        assert_eq!(normalize_acp_file_path("/home/alice/repo/a.rs"), "/home/alice/repo/a.rs");
+        assert_eq!(normalize_acp_file_path("/tmp/100%25.txt"), "/tmp/100%25.txt");
     }
 }
 
@@ -817,46 +1021,462 @@ fn extract_tool_content_text(content: &Value) -> String {
     parts.join("\n")
 }
 
-fn extract_tool_diffs(content: &Value, locations: &Value) -> Vec<Value> {
+const MAX_PROJECTED_DIFF_BYTES: usize = 512 * 1024;
+const MAX_MYERS_EDIT_DISTANCE: usize = 2048;
+const UNIFIED_DIFF_CONTEXT_LINES: usize = 3;
+
+fn changes_have_diff(changes: &[Value]) -> bool {
+    changes.iter().any(|change| {
+        change["diff"]
+            .as_str()
+            .is_some_and(|diff| !diff.trim().is_empty())
+    })
+}
+
+fn existing_changes_from_content(existing: Option<&Value>) -> bool {
+    existing.is_some_and(|item| item["_acpDiffFromContent"] == true)
+}
+
+fn is_explicit_update_tool(tool_name: &str, raw_input: &Value) -> bool {
+    matches!(
+        tool_name,
+        "edit_file" | "replace_file_content" | "multi_replace_file_content"
+    ) || raw_input["Append"] == true
+        || raw_input["Target"].is_string()
+        || raw_input["TargetContent"].is_string()
+        || raw_input["ReplacementChunks"].is_array()
+}
+
+fn extract_tool_diffs(
+    content: &Value,
+    locations: &Value,
+    raw_input: &Value,
+    tool_name: &str,
+) -> (Vec<Value>, bool) {
     let mut changes = Vec::new();
     for entry in content.as_array().into_iter().flatten() {
         if entry["type"] == "diff"
-            && let Some(path) = entry["path"].as_str().filter(|s| !s.is_empty())
+            && let Some(raw_path) = entry["path"].as_str().filter(|s| !s.is_empty())
         {
+            let path = normalize_acp_file_path(raw_path);
             let old_text = entry["oldText"].as_str().unwrap_or("");
             let new_text = entry["newText"].as_str().unwrap_or("");
-            let diff = format!(
-                "--- a/{path}\n+++ b/{path}\n{}",
-                simple_diff_preview(old_text, new_text)
-            );
+            // 与 Codex/Claude 及前端 edited-files.js 对齐：
+            // - 新建文件（add）的 diff 保留原始文件正文，便于前端按真实行数统计并与同轮后续 update 合并；
+            // - 更新文件（update）必须输出含标准 `@@ -a,b +c,d @@` 块头的行级 unified diff，避免被误计为 +0 -0。
+            let is_add = old_text.is_empty() && !is_explicit_update_tool(tool_name, raw_input);
+            let (kind, diff) = if is_add {
+                let raw = if new_text.len() <= MAX_PROJECTED_DIFF_BYTES {
+                    new_text.to_owned()
+                } else {
+                    String::new()
+                };
+                ("add", raw)
+            } else {
+                ("update", build_unified_diff(old_text, new_text, 1))
+            };
             changes.push(json!({
                 "path": path,
-                "kind": if old_text.is_empty() { "add" } else { "update" },
+                "kind": kind,
                 "diff": diff,
             }));
         }
     }
-    if changes.is_empty() {
-        for loc in locations.as_array().into_iter().flatten() {
-            if let Some(path) = loc["path"].as_str().filter(|s| !s.is_empty()) {
-                changes.push(json!({ "path": path, "kind": "update", "diff": "" }));
-            }
+    if !changes.is_empty() {
+        return (changes, true);
+    }
+    // 大文件（如 >1MB）编辑时 `agy acp` 会省略 `content[].diff`，此时回退利用 rawInput 里的精确修改参数。
+    let fallback = build_changes_from_tool_input(tool_name, raw_input);
+    if !fallback.is_empty() {
+        return (fallback, false);
+    }
+    for loc in locations.as_array().into_iter().flatten() {
+        if let Some(raw_path) = loc["path"].as_str().filter(|s| !s.is_empty()) {
+            changes.push(json!({
+                "path": normalize_acp_file_path(raw_path),
+                "kind": "update",
+                "diff": "",
+            }));
         }
     }
-    changes
+    (changes, false)
 }
 
-fn simple_diff_preview(old_text: &str, new_text: &str) -> String {
-    let mut out = String::new();
-    for line in old_text.lines().take(60) {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
+/// 从 Antigravity 编辑工具输入（ACP `rawInput` 或本地转录 `args`）构造标准 `fileChange.changes`。
+/// 覆盖 `edit_file`、`write_file` / `write_to_file`、`replace_file_content`、`multi_replace_file_content`。
+pub(crate) fn build_changes_from_tool_input(tool_name: &str, input: &Value) -> Vec<Value> {
+    if !input.is_object() {
+        return Vec::new();
     }
-    for line in new_text.lines().take(60) {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
+    let raw_path = input["Path"]
+        .as_str()
+        .or_else(|| input["TargetFile"].as_str())
+        .or_else(|| input["path"].as_str())
+        .unwrap_or("");
+    let path = normalize_acp_file_path(raw_path);
+    if path.is_empty() {
+        return Vec::new();
+    }
+
+    if let (Some(target), Some(replacement)) =
+        (input["Target"].as_str(), input["Replacement"].as_str())
+    {
+        return vec![json!({
+            "path": path,
+            "kind": "update",
+            "diff": build_unified_diff(target, replacement, 1),
+        })];
+    }
+
+    if let (Some(target), Some(replacement)) = (
+        input["TargetContent"].as_str(),
+        input["ReplacementContent"].as_str(),
+    ) {
+        let start_line = input["StartLine"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1);
+        return vec![json!({
+            "path": path,
+            "kind": "update",
+            "diff": build_unified_diff(target, replacement, start_line),
+        })];
+    }
+
+    if let Some(chunks) = input["ReplacementChunks"].as_array().filter(|arr| !arr.is_empty()) {
+        let mut hunks = Vec::new();
+        let mut line_delta: isize = 0;
+        let mut prev_start = 0usize;
+        for chunk in chunks {
+            let Some(target) = chunk["TargetContent"].as_str() else {
+                continue;
+            };
+            let Some(replacement) = chunk["ReplacementContent"].as_str() else {
+                continue;
+            };
+            let old_base = chunk["StartLine"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(1);
+            let new_base = if old_base >= prev_start {
+                old_base.saturating_add_signed(line_delta).max(1)
+            } else {
+                old_base
+            };
+            prev_start = old_base;
+            let chunk_diff = build_unified_diff_with_starts(target, replacement, old_base, new_base);
+            if !chunk_diff.is_empty() {
+                let (old_lines, _) = split_diff_lines(target);
+                let (new_lines, _) = split_diff_lines(replacement);
+                line_delta += new_lines.len() as isize - old_lines.len() as isize;
+                hunks.push(chunk_diff);
+            }
+        }
+        let combined = hunks.join("\n");
+        let diff = if combined.len() <= MAX_PROJECTED_DIFF_BYTES {
+            combined
+        } else {
+            String::new()
+        };
+        return vec![json!({
+            "path": path,
+            "kind": "update",
+            "diff": diff,
+        })];
+    }
+
+    let is_write_tool = matches!(tool_name, "write_file" | "write_to_file")
+        || input["Content"].is_string()
+        || input["CodeContent"].is_string();
+    if is_write_tool {
+        let content = input["Content"]
+            .as_str()
+            .or_else(|| input["CodeContent"].as_str())
+            .unwrap_or("");
+        if input["Append"] == true {
+            return vec![json!({
+                "path": path,
+                "kind": "update",
+                "diff": build_unified_diff("", content, 1),
+            })];
+        }
+        if input["Overwrite"] == true {
+            // 缺少覆盖前原文时无法确认是新建还是改写，不把整份覆盖伪报为全量新增。
+            return vec![json!({
+                "path": path,
+                "kind": "update",
+                "diff": "",
+            })];
+        }
+        let raw = if content.len() <= MAX_PROJECTED_DIFF_BYTES {
+            content.to_owned()
+        } else {
+            String::new()
+        };
+        return vec![json!({
+            "path": path,
+            "kind": "add",
+            "diff": raw,
+        })];
+    }
+
+    Vec::new()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+fn split_diff_lines(text: &str) -> (Vec<(String, bool)>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), true);
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let has_trailing_nl = normalized.ends_with('\n');
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let raw: Vec<&str> = body.split('\n').collect();
+    let total = raw.len();
+    let lines = raw
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| (line.to_owned(), idx + 1 < total || has_trailing_nl))
+        .collect();
+    (lines, has_trailing_nl)
+}
+
+fn myers_diff_ops(a: &[(String, bool)], b: &[(String, bool)]) -> Vec<DiffOp> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return (0..m).map(DiffOp::Insert).collect();
+    }
+    if m == 0 {
+        return (0..n).map(DiffOp::Delete).collect();
+    }
+    let max_d = (n + m).min(MAX_MYERS_EDIT_DISTANCE);
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    for d in 0..=max_d {
+        let mut cur = vec![0usize; 2 * d + 1];
+        let d_isize = d as isize;
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let mut x = if d == 0 {
+                0
+            } else {
+                let prev = &trace[d - 1];
+                let prev_offset = (d - 1) as isize;
+                let get_prev = |pk: isize| prev[(pk + prev_offset) as usize];
+                if k == -d_isize || (k != d_isize && get_prev(k - 1) < get_prev(k + 1)) {
+                    get_prev(k + 1)
+                } else {
+                    get_prev(k - 1) + 1
+                }
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            cur[(k + d_isize) as usize] = x;
+            if x >= n && y >= m {
+                found_d = Some(d);
+                break;
+            }
+            k += 2;
+        }
+        trace.push(cur);
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let Some(final_d) = found_d else {
+        // 极端整文件大重写超出 Myers 步数预算时，退化为单块完整替换，仍保留合法 hunk 块头供前端精确统计。
+        let mut ops = Vec::with_capacity(n + m);
+        ops.extend((0..n).map(DiffOp::Delete));
+        ops.extend((0..m).map(DiffOp::Insert));
+        return ops;
+    };
+
+    let mut x = n;
+    let mut y = m;
+    let mut rev_ops = Vec::with_capacity(n + m);
+    for d in (1..=final_d).rev() {
+        let prev = &trace[d - 1];
+        let prev_offset = (d - 1) as isize;
+        let get_prev = |pk: isize| prev[(pk + prev_offset) as usize];
+        let d_isize = d as isize;
+        let k = x as isize - y as isize;
+        let prev_k = if k == -d_isize || (k != d_isize && get_prev(k - 1) < get_prev(k + 1)) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = get_prev(prev_k);
+        let prev_y = (prev_x as isize - prev_k) as usize;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            rev_ops.push(DiffOp::Equal(x, y));
+        }
+        if x == prev_x {
+            y -= 1;
+            rev_ops.push(DiffOp::Insert(y));
+        } else {
+            x -= 1;
+            rev_ops.push(DiffOp::Delete(x));
+        }
+    }
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        rev_ops.push(DiffOp::Equal(x, y));
+    }
+    rev_ops.reverse();
+    rev_ops
+}
+
+/// 生成符合标准 unified diff 语法（带 `@@ -oldStart,oldLines +newStart,newLines @@` 块头与上下文）的差异文本，
+/// 供前端 `edited-files.js` 精确解析增删行数、合并同轮多次修改并展示实际变更片段。
+pub(crate) fn build_unified_diff(old_text: &str, new_text: &str, start_line: usize) -> String {
+    let base = start_line.max(1);
+    build_unified_diff_with_starts(old_text, new_text, base, base)
+}
+
+fn build_unified_diff_with_starts(
+    old_text: &str,
+    new_text: &str,
+    old_base_line: usize,
+    new_base_line: usize,
+) -> String {
+    let (old_lines, _) = split_diff_lines(old_text);
+    let (new_lines, _) = split_diff_lines(new_text);
+
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    if prefix == old_end && prefix == new_end {
+        return String::new();
+    }
+
+    let mid_ops = myers_diff_ops(&old_lines[prefix..old_end], &new_lines[prefix..new_end]);
+    let suffix_len = old_lines.len() - old_end;
+    let mut ops = Vec::with_capacity(prefix + mid_ops.len() + suffix_len);
+    for i in 0..prefix {
+        ops.push(DiffOp::Equal(i, i));
+    }
+    for op in mid_ops {
+        ops.push(match op {
+            DiffOp::Equal(oi, ni) => DiffOp::Equal(prefix + oi, prefix + ni),
+            DiffOp::Delete(oi) => DiffOp::Delete(prefix + oi),
+            DiffOp::Insert(ni) => DiffOp::Insert(prefix + ni),
+        });
+    }
+    for s in 0..suffix_len {
+        ops.push(DiffOp::Equal(old_end + s, new_end + s));
+    }
+
+    // 按标准 3 行上下文聚合成若干 hunk，相邻或重叠窗口自动合并。
+    let mut hunk_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Equal(_, _)) {
+            idx += 1;
+            continue;
+        }
+        let change_start = idx;
+        while idx < ops.len() && !matches!(ops[idx], DiffOp::Equal(_, _)) {
+            idx += 1;
+        }
+        let start = change_start.saturating_sub(UNIFIED_DIFF_CONTEXT_LINES);
+        let end = (idx + UNIFIED_DIFF_CONTEXT_LINES).min(ops.len());
+        if let Some(last) = hunk_ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            hunk_ranges.push((start, end));
+        }
+    }
+
+    // 预计算每个 op 之前的 old/new 行偏移，便于准确填写每个 hunk 的起始行号。
+    let mut old_before = vec![0usize; ops.len() + 1];
+    let mut new_before = vec![0usize; ops.len() + 1];
+    for (i, op) in ops.iter().enumerate() {
+        old_before[i + 1] = old_before[i] + usize::from(!matches!(op, DiffOp::Insert(_)));
+        new_before[i + 1] = new_before[i] + usize::from(!matches!(op, DiffOp::Delete(_)));
+    }
+
+    let mut out = String::new();
+    for (hunk_idx, (start, end)) in hunk_ranges.into_iter().enumerate() {
+        let old_count = old_before[end] - old_before[start];
+        let new_count = new_before[end] - new_before[start];
+        let old_start = if old_count == 0 {
+            old_before[start] + old_base_line - 1
+        } else {
+            old_before[start] + old_base_line
+        };
+        let new_start = if new_count == 0 {
+            new_before[start] + new_base_line - 1
+        } else {
+            new_before[start] + new_base_line
+        };
+        if hunk_idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        ));
+        for &op in &ops[start..end] {
+            match op {
+                DiffOp::Equal(oi, _) => {
+                    let (ref line, has_nl) = old_lines[oi];
+                    out.push('\n');
+                    out.push(' ');
+                    out.push_str(line);
+                    if !has_nl {
+                        out.push_str("\n\\ No newline at end of file");
+                    }
+                }
+                DiffOp::Delete(oi) => {
+                    let (ref line, has_nl) = old_lines[oi];
+                    out.push('\n');
+                    out.push('-');
+                    out.push_str(line);
+                    if !has_nl {
+                        out.push_str("\n\\ No newline at end of file");
+                    }
+                }
+                DiffOp::Insert(ni) => {
+                    let (ref line, has_nl) = new_lines[ni];
+                    out.push('\n');
+                    out.push('+');
+                    out.push_str(line);
+                    if !has_nl {
+                        out.push_str("\n\\ No newline at end of file");
+                    }
+                }
+            }
+            if out.len() > MAX_PROJECTED_DIFF_BYTES {
+                // 不截断半个 hunk 破坏 unified diff 语法，超限时安全留空避免产生错误行数。
+                return String::new();
+            }
+        }
     }
     out
 }
