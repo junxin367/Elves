@@ -128,6 +128,7 @@ export function mountSessionMenu({
       times.length = 0; mutationButtons.clear();
       if (opened) close(false, authorizationChanged);
       menu.replaceChildren();
+      if (menu.dataset) delete menu.dataset.renderSignature;
     }
     context = next;
     if (changed && opened && pinned()) render({ restoreScroll: true });
@@ -185,14 +186,17 @@ export function mountSessionMenu({
     entry.snapshot = snapshot;
     if (persist) save(entry);
     if (!owns(entry.context.owner)) return;
+    const previousMessage = message;
     cached = snapshot; message = "";
     if (changed) onData?.(snapshot.data);
-    if (opened && (changed || menu.querySelector(".session-related-menu-status"))) render();
-    else if (opened) {
+    if (opened && !changed) {
       for (const time of times) {
         time.item = snapshot.data.subagents.find(item => item.id === time.item.id) || time.item;
         time.loadedAtMs = snapshot.loadedAtMs;
       }
+    }
+    if (opened && (changed || previousMessage || menu.querySelector(".session-related-menu-status"))) render();
+    else if (opened) {
       updatePermissions(); updateTimes();
     }
   }
@@ -410,16 +414,35 @@ export function mountSessionMenu({
   function menuButtons(root = menu) {
     return [...root.querySelectorAll("button:not(:disabled)")].filter(node => !node.closest("[hidden]"));
   }
-  function render({ restoreScroll = false } = {}) {
+  function render({ restoreScroll = false, force = false } = {}) {
     if (covered) { renderPending = true; return; }
     renderPending = false;
     const entry = entries.get(owner), scrollTop = restoreScroll ? entry?.scrollTop || 0 : menu.scrollTop;
+    const snapshotKey = cached?.data
+      ? JSON.stringify({ ...cached.data,
+          subagents: (cached.data.subagents || []).map(({ elapsedMs, ...item }) => item) })
+      : null;
+    const renderSignature = JSON.stringify([
+      owner, desktop(), pinned(), !!context?.connected, context?.threadId || "",
+      context?.subagentsEnabled !== false, context?.sideThreadsEnabled !== false,
+      context?.taskRecordsAvailable !== false, canRead(context),
+      entry?.subagentsExpanded !== false, entry?.completedSubagentsExpanded === true,
+      message, snapshotKey
+    ]);
+    // 用户要求鼠标悬停会话菜单项时 hover 高亮保持稳定、不闪烁：
+    // 内容签名未变化且菜单已有节点时，禁止调用 menu.replaceChildren() 销毁重建按钮，只原位刷新权限、计时和位置。
+    if (!force && menu.childElementCount > 0 && menu.dataset?.renderSignature === renderSignature) {
+      updatePermissions(); updateTimes();
+      if (opened) fit();
+      return;
+    }
     // 用户要求进入关联页再返回仍保留菜单；按所属会话保存阅读位置，重绘和切回不能把原列表拉回顶部。
     if (entry && !restoreScroll) entry.scrollTop = scrollTop;
     const previousKey = menu.contains(document.activeElement) ? document.activeElement.dataset.menuKey : null;
     // 手机转为 PC 布局时，浏览器入口会移除；原焦点回到相邻的文件入口，避免键盘焦点落到页面外。
     const focusedKey = previousKey === "browser" && desktop() ? "files" : previousKey;
     cancelPress(); hideContext(); times.length = 0; mutationButtons.clear(); menu.replaceChildren();
+    if (menu.dataset) menu.dataset.renderSignature = renderSignature;
     backgroundGroup = null; backgroundTimes.length = 0;
     syncBackgroundTasks(false);
     const tools = element("div", "session-related-menu-group");
@@ -756,7 +779,10 @@ export function mountSessionMenu({
     restore(entry);
     updatePermissions();
     if (!entry || !value.connected) {
-      message = ""; if (opened) render();
+      const hadMessage = !!message;
+      message = "";
+      // 无关联读取能力（如 Antigravity 或新建会话）时轮询不得反复整棵重建菜单 DOM，避免鼠标 hover 高亮每秒闪烁。
+      if (opened && (hadMessage || !value.connected)) render();
       return Promise.resolve(cached?.data || null);
     }
     if (entry.request) return entry.request.promise;
@@ -765,8 +791,10 @@ export function mountSessionMenu({
       return Promise.resolve(entry.snapshot.data);
     const version = entry.revision, job = { promise: null };
     entry.dirty = false; entry.again = false;
-    message = "";
-    if (opened && !cached) render();
+    if (!background && message) {
+      message = "";
+      if (opened && !cached) render();
+    }
     job.promise = Promise.resolve().then(() => accepts(entry, version) ? load(value.threadId) : null).then(result => {
       if (!accepts(entry, version)) return null;
       const data = menuResponse(result, value.threadId);
@@ -819,7 +847,8 @@ export function mountSessionMenu({
       if (opened && !covered) {
         syncBackgroundTasks();
         updatePermissions(); updateTimes();
-        if (context?.connected && !document.hidden && !suspended)
+        if (context?.connected && !document.hidden && !suspended
+            && (typeof canRead !== "function" || canRead(context)))
           void refresh({ background: true });
       }
     }, 1000);

@@ -4253,6 +4253,114 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   assert.equal(buttons.find(button => button.textContent === "scheduled").children[0].iconName, "clock");
 });
 
+test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hover 高亮每秒闪烁", async () => {
+  function makeNode(tag = "div", className = "", text = "") {
+    const attrs = new Map(), classes = new Set(String(className).split(/\s+/).filter(Boolean));
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(), className, textContent: text, children: [], hidden: false, disabled: false,
+      dataset: {}, style: {}, scrollTop: 0, isConnected: true, tabIndex: 0, replaceCount: 0,
+      classList: {
+        add: (...v) => v.forEach(x => classes.add(x)),
+        remove: (...v) => v.forEach(x => classes.delete(x)),
+        toggle: (x, on) => (on ?? !classes.has(x)) ? classes.add(x) : classes.delete(x),
+        contains: x => classes.has(x)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      hasAttribute: k => attrs.has(k),
+      removeAttribute: k => attrs.delete(k),
+      addEventListener: (k, fn) => { if (!listeners.has(k)) listeners.set(k, []); listeners.get(k).push(fn); },
+      removeEventListener() {},
+      append(...xs) { this.children.push(...xs.filter(Boolean)); },
+      insertBefore(x, ref) { const i = this.children.indexOf(ref); if (i >= 0) this.children.splice(i, 0, x); else this.children.push(x); },
+      replaceChildren(...xs) { this.replaceCount += 1; this.children = xs.filter(Boolean); },
+      remove() {}, contains: () => false, closest: () => null, focus() {},
+      getBoundingClientRect: () => ({ left: 800, top: 10, right: 836, bottom: 46, width: 36, height: 36 }),
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : null;
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (cls && String(c.className || "").split(/\s+/).includes(cls)) return c;
+            const found = walk(c); if (found) return found;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      querySelectorAll() { return []; },
+      get childElementCount() { return this.children.length; }
+    };
+  }
+  const intervals = [], windowListeners = new Map();
+  let mobile = false, connected = true, subagentsEnabled = false, sideThreadsEnabled = false;
+  let loadReply = { ok: true, threadId: "thread-1", subagentsComplete: false, subagents: [], completedSubagentCount: 0, sideThreads: [] };
+  let tickNow = 1_000_000;
+  const body = makeNode("body"), trigger = makeNode("button");
+  const context = rawVm.createContext({
+    Date: class extends Date { static now() { return tickNow; } },
+    document: { createElement: makeNode, body, hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {} },
+    window: {
+      innerWidth: 1280, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!windowListeners.has(k)) windowListeners.set(k, []); windowListeners.get(k).push(fn); },
+      removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {}
+    },
+    navigator: { platform: "Win32" },
+    matchMedia: () => ({ matches: mobile }),
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    menuHorizontalLeft: () => 0, icon: () => makeNode("span"), formatDurationMs: () => "0s",
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria() {}
+  });
+  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), context);
+  const api = context.mountSessionMenu({
+    trigger,
+    getContext: () => ({
+      deviceId: "dev", cacheScope: "scope", threadId: "thread-1", connected,
+      subagentsEnabled, sideThreadsEnabled, relatedScope: "dev:1"
+    }),
+    load: async () => structuredClone(loadReply),
+    openChanges() {}, openFiles() {}, openBrowser() {}
+  });
+  // 1) Antigravity / 双禁用态：打开后只渲染一次，多次 1s 定时器轮询与未跨断点 resize 不得销毁重建按钮节点。
+  await api.open();
+  const menuNode = body.children[0].children[0];
+  const changesButton = menuNode.children[0].children[0];
+  const replacesAfterOpen = menuNode.replaceCount;
+  for (let i = 0; i < 5; i++) intervals[0].fn();
+  for (const fn of windowListeners.get("resize") || []) fn();
+  assert.equal(menuNode.replaceCount, replacesAfterOpen, "无变化轮询与普通 resize 不得重建菜单 DOM");
+  assert.equal(menuNode.children[0].children[0], changesButton, "变更按钮须保持原 DOM 节点，避免 hover 闪烁");
+  // 跨过 760px 断点切到手机端时，必须正常重绘以展示“浏览器”入口。
+  mobile = true;
+  for (const fn of windowListeners.get("resize") || []) fn();
+  assert.ok(menuNode.replaceCount > replacesAfterOpen, "跨断点切换后应重绘工具项");
+  mobile = false;
+  for (const fn of windowListeners.get("resize") || []) fn();
+  // 2) 启用子智能体且带有未完整状态条（.session-related-menu-status）：相同快照 2s 轮询同样不得反复重建 DOM。
+  subagentsEnabled = true;
+  api.updateContext();
+  await new Promise(resolve => setImmediate(resolve));
+  const statusChangesBtn = menuNode.children[0].children[0];
+  const replacesWithStatus = menuNode.replaceCount;
+  tickNow += 3000;
+  await api.refresh({ background: true });
+  assert.equal(menuNode.replaceCount, replacesWithStatus, "存在状态条但快照内容未变时不得重建菜单 DOM");
+  assert.equal(menuNode.children[0].children[0], statusChangesBtn);
+  // 3) 快照真正变化（状态条消失）或连接离线时，必须立即重绘反映最新状态。
+  loadReply = { ok: true, threadId: "thread-1", subagentsComplete: true, subagents: [], completedSubagentCount: 0, sideThreads: [] };
+  tickNow += 3000;
+  await api.refresh({ background: true });
+  assert.equal(menuNode.replaceCount, replacesWithStatus + 1, "快照变化后应正常重绘清除状态条");
+  connected = false;
+  await api.refresh({ background: true });
+  const replacesOffline = menuNode.replaceCount;
+  await api.refresh({ background: true });
+  assert.equal(menuNode.replaceCount, replacesOffline, "持续离线期间重复刷新不得反复重建 DOM");
+  api.dispose();
+});
+
 test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手势仍不会误关", () => {
   const classes = new Set(), nodes = new Map();
   for (const selector of [".workspace", "#session-sidebar", ".sidebar-backdrop", ".conversation", "#open-sidebar"]) {
