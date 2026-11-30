@@ -249,7 +249,12 @@ impl Conversation {
             .unwrap_or_default()
     }
 
-    fn view(&self, has_waiting_request: bool, queue_epoch: &str) -> Value {
+    fn view(
+        &self,
+        has_waiting_request: bool,
+        queue_epoch: &str,
+        configured_context_window: Option<u64>,
+    ) -> Value {
         let instance_id = self.config.instance_id();
         let instance_label = super::instances::label(
             "antigravity",
@@ -319,7 +324,11 @@ impl Conversation {
                 json!({ "state": "idle" })
             },
             "goal": self.goal,
-            "tokenUsage": self.token_usage,
+            "tokenUsage": projection::apply_configured_context_window(
+                &self.token_usage,
+                &self.model,
+                configured_context_window,
+            ),
             "capabilities": capabilities,
             "queuedMessages": queue["queuedMessages"],
             "queuedEdits": queue["queuedEdits"],
@@ -559,6 +568,84 @@ impl Antigravity {
     fn publish(&self, event: Value) {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.publish_backend_event("antigravity", event);
+        }
+    }
+
+    fn configured_context_window(&self, instance_id: &str) -> Option<u64> {
+        super::instance_settings::antigravity_context_window(&self.directory, instance_id)
+            .ok()
+            .flatten()
+    }
+
+    /// 实例「上下文大小」或「自动压缩阈值」变更后立即生效：
+    /// 1. 关闭该实例空闲中的 `agy acp` 进程（跳过正在执行、压缩中、等待审批或正持锁操作的会话），
+    ///    使下一次交互自动按新换算的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 启动；
+    /// 2. 为该实例已有用量的会话广播 `thread/tokenUsage/updated`，让前端上下文圆圈即时更新为 min(设置值, 原生窗口)。
+    pub(crate) async fn on_context_settings_changed(&self, instance_id: &str) {
+        let configured_window = self.configured_context_window(instance_id);
+        let waiting_ids: HashSet<String> = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, map)| !map.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let (idle_ids, usage_updates) = {
+            let saved = self.saved.lock().await;
+            let mut idle = Vec::new();
+            let mut updates = Vec::new();
+            for c in saved
+                .conversations
+                .values()
+                .filter(|c| !c.deleted && c.config.instance_id() == instance_id)
+            {
+                if !c.active() && !c.compacting() && !waiting_ids.contains(&c.id) {
+                    idle.push(c.id.clone());
+                }
+                if c.token_usage.is_object() {
+                    let effective = projection::apply_configured_context_window(
+                        &c.token_usage,
+                        &c.model,
+                        configured_window,
+                    );
+                    updates.push((c.id.clone(), effective));
+                }
+            }
+            (idle, updates)
+        };
+        for id in idle_ids {
+            let lock = self.lock(&id).await;
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let still_idle = {
+                let has_request = self
+                    .requests
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|map| !map.is_empty());
+                let saved = self.saved.lock().await;
+                !has_request
+                    && saved
+                        .conversations
+                        .get(&id)
+                        .is_some_and(|c| !c.deleted && !c.active() && !c.compacting())
+            };
+            if !still_idle {
+                continue;
+            }
+            let runtime = self.runtimes.lock().await.remove(&id);
+            if let Some(rt) = runtime {
+                rt.client.close().await;
+            }
+        }
+        for (thread_id, token_usage) in usage_updates {
+            self.publish(json!({
+                "method": "thread/tokenUsage/updated",
+                "params": { "threadId": thread_id, "tokenUsage": token_usage },
+            }));
         }
     }
 
@@ -918,6 +1005,9 @@ impl Antigravity {
             .collect();
         let live: HashSet<_> = self.runtimes.lock().await.iter()
             .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
+        let configured_windows =
+            super::instance_settings::antigravity_context_window_map(&self.directory)
+                .unwrap_or_default();
         let saved = self.saved.lock().await;
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
         let mut rows: Vec<Value> = saved
@@ -932,7 +1022,11 @@ impl Antigravity {
                     instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
                         .1.push(c.native_id.clone());
                 }
-                let mut view = c.view(waiting.contains_key(&c.id), &self.epoch);
+                let mut view = c.view(
+                    waiting.contains_key(&c.id),
+                    &self.epoch,
+                    configured_windows.get(&c.config.instance_id()).copied(),
+                );
                 view["requests"] = json!(waiting.get(&c.id).cloned().unwrap_or_default());
                 view
             })
@@ -1208,6 +1302,7 @@ impl Antigravity {
             super::instances::label("antigravity", &config.distribution, &config.user);
 
         // 聚合该实例所有会话通过 ACP usage_update / PromptResponse 采集的真实 Token 统计。
+        let configured_window = self.configured_context_window(&inst_id);
         let token_stats = {
             let saved = self.saved.lock().await;
             let mut per_session = BTreeMap::new();
@@ -1216,8 +1311,17 @@ impl Antigravity {
                 .values()
                 .filter(|c| !c.deleted && c.config.instance_id() == inst_id)
             {
-                let metrics =
-                    projection::compute_session_metrics(&c.turns, &c.token_usage, &c.model, now_ms());
+                let effective_usage = projection::apply_configured_context_window(
+                    &c.token_usage,
+                    &c.model,
+                    configured_window,
+                );
+                let metrics = projection::compute_session_metrics(
+                    &c.turns,
+                    &effective_usage,
+                    &c.model,
+                    now_ms(),
+                );
                 per_session.insert(c.id.clone(), metrics);
             }
             projection::aggregate_instance_acp_tokens(&per_session)
@@ -1375,9 +1479,14 @@ impl Antigravity {
             if !updates.is_empty() && updates.len() <= 32 { params["transcriptUpdates"] = json!(updates); }
             self.publish(json!({"method":"remote/resync","params":params}));
         }
+        let effective_usage = projection::apply_configured_context_window(
+            &c.token_usage,
+            &c.model,
+            self.configured_context_window(&c.config.instance_id()),
+        );
         let mut metrics = projection::compute_session_metrics(
             &c.turns,
-            &c.token_usage,
+            &effective_usage,
             &c.model,
             now_ms(),
         );
@@ -1781,7 +1890,11 @@ impl Antigravity {
             .map(|map| map.values().map(|p| p.view().clone()).collect())
             .unwrap_or_default();
         let has_waiting = !req_list.is_empty();
-        let mut thread = c.view(has_waiting, &self.epoch);
+        let mut thread = c.view(
+            has_waiting,
+            &self.epoch,
+            self.configured_context_window(&c.config.instance_id()),
+        );
         thread["requests"] = json!(req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
@@ -2115,6 +2228,7 @@ impl Antigravity {
         let now = now_ms();
         let mut events = Vec::new();
         let mut commands_to_cache: Option<(String, Vec<Value>)> = None;
+        let mut usage_context: Option<(String, String)> = None;
         {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else {
@@ -2184,6 +2298,7 @@ impl Antigravity {
                     // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
                     c.turns[idx]["_acpUsage"] = actual;
                 }
+                usage_context = Some((c.model.clone(), c.config.instance_id()));
                 events.push(json!({
                     "method": "thread/tokenUsage/updated",
                     "params": { "threadId": thread_id, "tokenUsage": merged }
@@ -2207,6 +2322,18 @@ impl Antigravity {
                     "method": "turn/plan/updated",
                     "params": { "threadId": thread_id, "turnId": turn_id, "plan": plan }
                 }));
+            }
+        }
+        if let Some((model, inst_id)) = usage_context {
+            let configured_window = self.configured_context_window(&inst_id);
+            for event in &mut events {
+                if event["method"] == "thread/tokenUsage/updated" {
+                    event["params"]["tokenUsage"] = projection::apply_configured_context_window(
+                        &event["params"]["tokenUsage"],
+                        &model,
+                        configured_window,
+                    );
+                }
             }
         }
         if let Some((inst_id, cmds)) = commands_to_cache
@@ -2770,7 +2897,7 @@ impl Antigravity {
                         c.token_usage["modelContextWindowSource"].clone();
                 }
                 c.token_usage = merged.clone();
-                usage_ev = Some(merged);
+                usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
             }
             let mut item_snapshot = Value::Null;
             let mut turn_snapshot = Value::Null;
@@ -2815,10 +2942,15 @@ impl Antigravity {
             (item_snapshot, displayed, usage_ev)
         };
 
-        if let Some(usage) = token_usage_event {
+        if let Some((usage, model, inst_id)) = token_usage_event {
+            let effective = projection::apply_configured_context_window(
+                &usage,
+                &model,
+                self.configured_context_window(&inst_id),
+            );
             self.publish(json!({
                 "method": "thread/tokenUsage/updated",
-                "params": { "threadId": thread_id, "tokenUsage": usage }
+                "params": { "threadId": thread_id, "tokenUsage": effective }
             }));
         }
         if final_item.is_object() {
@@ -3017,7 +3149,11 @@ impl Antigravity {
             .insert(id.clone(), runtime.clone());
         self.spawn_runtime_pumps(id.clone(), runtime.clone(), channels);
 
-        let thread_view = c.view(false, &self.epoch);
+        let thread_view = c.view(
+            false,
+            &self.epoch,
+            self.configured_context_window(&c.config.instance_id()),
+        );
         self.publish(json!({
             "method": "thread/started",
             "params": { "threadId": id, "thread": thread_view },
@@ -3432,7 +3568,7 @@ impl Antigravity {
                 turn["_acpUsage"] = u;
                 let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
                 c.token_usage = merged.clone();
-                usage_ev = Some(merged);
+                usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
             }
 
             let assistant_text: String = turn["items"]
@@ -3470,10 +3606,15 @@ impl Antigravity {
             (displayed, usage_ev, goal_ev)
         };
 
-        if let Some(usage) = token_usage_event {
+        if let Some((usage, model, inst_id)) = token_usage_event {
+            let effective = projection::apply_configured_context_window(
+                &usage,
+                &model,
+                self.configured_context_window(&inst_id),
+            );
             self.publish(json!({
                 "method": "thread/tokenUsage/updated",
-                "params": { "threadId": thread_id, "tokenUsage": usage }
+                "params": { "threadId": thread_id, "tokenUsage": effective }
             }));
         }
         if let Some(goal) = goal_event {
@@ -6138,7 +6279,7 @@ mod tests {
         let result = ag.command("editMessage", &json!({
             "threadId":"antigravity-audit","turnId":"original","messageId":"user","prompt":"edited"
         }), &auth).await;
-        let editable = ag.conversation("antigravity-audit").await.unwrap().view(false, "audit")["messageEditReady"].clone();
+        let editable = ag.conversation("antigravity-audit").await.unwrap().view(false, "audit", None)["messageEditReady"].clone();
         rt.client.close().await;
         assert!(result.unwrap_err().to_string().contains("请先处理待发送消息"));
         assert_eq!(editable, false);
@@ -6794,5 +6935,82 @@ mod tests {
         assert_eq!(conv.turns[0]["items"][1]["type"], "reasoning");
         assert_eq!(conv.turns[0]["items"][2]["type"], "agentMessage");
         assert_eq!(conv.turns[0]["items"][2]["text"], "你好！");
+    }
+
+    #[tokio::test]
+    async fn configured_context_window_updates_detail_metrics_and_closes_idle_runtime() {
+        let (dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.model = "gemini-4-neon-high".into();
+            c.turns = vec![json!({
+                "id": "turn-1",
+                "status": "completed",
+                "_acpUsage": {
+                    "inputTokens": 120_000,
+                    "uncachedInputTokens": 20_000,
+                    "cachedReadTokens": 100_000,
+                    "outputTokens": 1_000,
+                    "totalTokens": 121_000
+                }
+            })];
+            c.token_usage = json!({
+                "last": { "totalTokens": 120_000 },
+                "modelContextWindow": 1_048_576,
+                "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
+            });
+        }
+        // 未设置 contextWindow 时保留原生 1M 上下文窗口。
+        let before = ag.detail_authorized("antigravity-audit", Some(&auth)).await.unwrap();
+        assert_eq!(before["thread"]["tokenUsage"]["modelContextWindow"], 1_048_576);
+
+        // 设置实例 contextWindow = 600,000 后，detail 与 session_metrics 均按 min(600k, 1M) = 600k 显示。
+        crate::storage::test_write(
+            dir.path(),
+            crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({
+                "instances": { "antigravity:local": { "contextWindow": 600_000 } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let after = ag.detail_authorized("antigravity-audit", Some(&auth)).await.unwrap();
+        assert_eq!(after["thread"]["tokenUsage"]["modelContextWindow"], 600_000);
+        assert_eq!(after["thread"]["tokenUsage"]["modelContextWindowSource"]["kind"], "instance-setting");
+        let metrics = ag.session_metrics("antigravity-audit").await.unwrap();
+        assert_eq!(metrics["modelContextWindow"], 600_000);
+
+        // 切到原生 200k 模型时，取 min(600k, 200k) = 200k，不误显示为 600k。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.model = "claude-sonnet-4-6".into();
+            c.token_usage["modelContextWindow"] = json!(200_000);
+        }
+        let small_model = ag.detail_authorized("antigravity-audit", Some(&auth)).await.unwrap();
+        assert_eq!(small_model["thread"]["tokenUsage"]["modelContextWindow"], 200_000);
+
+        // 切回 1M 模型并清空 contextWindow 后，恢复原生 1M（未丢失原窗口）。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.model = "gemini-4-neon-high".into();
+            c.token_usage["modelContextWindow"] = json!(1_048_576);
+        }
+        crate::storage::test_write(
+            dir.path(),
+            crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({ "instances": { "antigravity:local": {} } })).unwrap(),
+        )
+        .unwrap();
+        let cleared = ag.detail_authorized("antigravity-audit", Some(&auth)).await.unwrap();
+        assert_eq!(cleared["thread"]["tokenUsage"]["modelContextWindow"], 1_048_576);
+
+        // on_context_settings_changed 应关闭空闲 runtime，避免沿用旧 AGY_CLI_AUTO_COMPACT_OVERRIDE 环境变量。
+        assert!(ag.runtimes.lock().await.contains_key("antigravity-audit"));
+        ag.on_context_settings_changed("antigravity:local").await;
+        assert!(!ag.runtimes.lock().await.contains_key("antigravity-audit"));
+        rt.client.close().await;
     }
 }

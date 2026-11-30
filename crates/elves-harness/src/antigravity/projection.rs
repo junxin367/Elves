@@ -956,6 +956,53 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
     merged
 }
 
+/// 将 Antigravity 实例的「上下文大小」设置叠加到输出给前端的 `tokenUsage` 视图上：
+/// - 持久化与内存中的 `Conversation::token_usage` 始终保留原生模型窗口，确保调大或清空设置时能恢复原生容量；
+/// - 输出到会话编辑区上下文圆圈和会话指标时，取 `min(设置值, 原生窗口)`，避免小窗口模型（如 200k）误显示为 600k。
+pub(crate) fn apply_configured_context_window(
+    token_usage: &Value,
+    fallback_model: &str,
+    configured_window: Option<u64>,
+) -> Value {
+    let Some(configured) = configured_window.filter(|&w| w > 0) else {
+        return token_usage.clone();
+    };
+    if !token_usage.is_object() {
+        return token_usage.clone();
+    }
+    let mut effective = token_usage.clone();
+    let native_window = effective["modelContextWindow"]
+        .as_u64()
+        .filter(|&w| w > 0)
+        .or_else(|| super::local_store::known_antigravity_context_window(fallback_model));
+    let target = match native_window {
+        Some(native) => configured.min(native),
+        None => configured,
+    };
+    let should_override = native_window.is_none_or(|native| target < native);
+    if should_override {
+        effective["modelContextWindow"] = json!(target);
+        effective["modelContextWindowSource"] = match native_window {
+            Some(native) => json!({
+                "kind": "instance-setting",
+                "key": "contextWindow",
+                "nativeWindow": native,
+            }),
+            None => json!({
+                "kind": "instance-setting",
+                "key": "contextWindow",
+            }),
+        };
+    } else if !effective["modelContextWindow"].is_u64()
+        && let Some(native) = native_window
+    {
+        effective["modelContextWindow"] = json!(native);
+        effective["modelContextWindowSource"] =
+            json!({"kind": "model-default", "key": fallback_model});
+    }
+    effective
+}
+
 /// 将 ACP `session/request_permission` 映射为 Elves 审批或用户提问请求。
 #[derive(Clone)]
 pub(crate) struct MappedPermission {
@@ -1545,5 +1592,29 @@ mod metrics_tests {
         assert_eq!(aggregate["inputTokens"], 300);
         assert_eq!(aggregate["cachedInputTokens"], 190);
         assert_eq!(aggregate["totalTokens"], 330);
+    }
+
+    #[test]
+    fn configured_context_window_uses_min_of_setting_and_native_window() {
+        let gemini_1m = normalize_usage_update(&json!({"used": 150_000, "size": 1_048_576})).unwrap();
+        let capped = apply_configured_context_window(&gemini_1m, "gemini-4-neon-high", Some(600_000));
+        assert_eq!(capped["modelContextWindow"], 600_000);
+        assert_eq!(capped["modelContextWindowSource"]["kind"], "instance-setting");
+        assert_eq!(capped["modelContextWindowSource"]["nativeWindow"], 1_048_576);
+        // 清空配置或配置值大于原生窗口时保持原生容量（如 200k 模型不被 600k 设置放大）。
+        let restored = apply_configured_context_window(&gemini_1m, "gemini-4-neon-high", None);
+        assert_eq!(restored["modelContextWindow"], 1_048_576);
+        let claude_200k = normalize_usage_update(&json!({"used": 50_000, "size": 200_000})).unwrap();
+        let kept = apply_configured_context_window(&claude_200k, "claude-sonnet-4-6", Some(600_000));
+        assert_eq!(kept["modelContextWindow"], 200_000);
+        assert_eq!(kept["modelContextWindowSource"]["kind"], "native");
+        // 原生未返回 size 时按已知模型默认窗口与设置值取较小值；未知模型直接采用设置值。
+        let no_size = json!({"last": {"totalTokens": 30_000}});
+        let known_small = apply_configured_context_window(&no_size, "claude-sonnet-4-6", Some(600_000));
+        assert_eq!(known_small["modelContextWindow"], 200_000);
+        let unknown_model = apply_configured_context_window(&no_size, "custom-unknown-model", Some(600_000));
+        assert_eq!(unknown_model["modelContextWindow"], 600_000);
+        // 无用量数据时保持 Null，不虚构上下文占用。
+        assert!(apply_configured_context_window(&Value::Null, "gemini-4-neon-high", Some(600_000)).is_null());
     }
 }

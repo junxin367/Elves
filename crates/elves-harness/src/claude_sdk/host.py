@@ -74,6 +74,34 @@ def limit_sending(connection):
                           struct.pack("ll", int(seconds), int(seconds % 1 * 1_000_000)))
 
 
+def _has_configured_claude_env(key, cwd):
+    """检查目标 WSL 环境及用户/项目 settings(.local).json 是否已显式配置指定 env 键。"""
+    existing = os.environ.get(key)
+    if isinstance(existing, str) and existing.strip():
+        return True
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    candidates = [
+        config_dir / "settings.json",
+        config_dir / "settings.local.json",
+    ]
+    cwd_path = Path(cwd)
+    for directory in (cwd_path, *cwd_path.parents):
+        candidates.append(directory / ".claude" / "settings.json")
+        candidates.append(directory / ".claude" / "settings.local.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        env_map = data.get("env") if isinstance(data, dict) else None
+        if not isinstance(env_map, dict) or key not in env_map:
+            continue
+        raw = env_map.get(key)
+        if raw is not None and str(raw).strip():
+            return True
+    return False
+
+
 class Host:
     def __init__(self, session, spec):
         self.session, self.spec = session, spec
@@ -111,6 +139,13 @@ class Host:
                 and isinstance(cwd, str) and cwd.startswith("/")):
             raise RuntimeError("宿主启动参数无效")
         env = dict(os.environ)
+        # 用户要求未显式配置自动压缩阈值时默认按 95% 生效；仅在环境与原生 settings(.local).json 均未配置该键时注入，避免覆盖用户或项目显式值。
+        default_env = self.spec.get("default_env") or {}
+        if isinstance(default_env, dict):
+            for key, value in default_env.items():
+                name = str(key)
+                if not _has_configured_claude_env(name, cwd):
+                    env[name] = str(value)
         extra = self.spec.get("env") or {}
         if isinstance(extra, dict):
             env.update({str(key): str(value) for key, value in extra.items()})

@@ -134,9 +134,11 @@ impl Backend for WslBackend {
         let stdout = child.stdout.take().context("Claude 宿主 stdout 不可用")?;
         let stderr = child.stderr.take().context("Claude 宿主 stderr 不可用")?;
         // 第一行告诉连接端：没有宿主时如何启动 CLI（会话状态事件是对端判断执行状态的依据）。
+        // 用户要求三端未填自动压缩阈值时默认均按 95% 处理：default_env 仅在目标 WSL 环境及用户/项目 settings.json 均未显式配置时才注入，绝不覆盖显式设置。
         let attach = json!({"type":"host_attach","spec":{
             "argv":argv,"cwd":self.linux_cwd,"attach_only":spec.attach_only,
-            "env":{"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"}}});
+            "env":{"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"},
+            "default_env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": crate::instance_settings::AUTO_COMPACT_DEFAULT_PERCENT.to_string()}}});
         stdin.write_all(format!("{attach}\n").as_bytes()).await?;
         stdin.flush().await?;
         Ok(Io {

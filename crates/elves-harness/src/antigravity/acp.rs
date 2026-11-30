@@ -109,7 +109,7 @@ pub(crate) struct AcpChannels {
 impl AcpClient {
     /// 启动指定本机或 WSL 环境中的 `agy acp` 进程；恢复桌面 App/IDE 历史会话时可传官方 `--app-data-dir` 参数，
     /// 选择“无限制模式”时传递官方 `--dangerously-skip-permissions` 参数，
-    /// 配置自动压缩阈值百分比时通过官方 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量传入（需 agy >= 1.5.15）。
+    /// 自动压缩阈值通过官方 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量传入（已设上下文大小时传换算后的精确 Token 数如 `570000`，否则传百分比默认 `95%`，需 agy >= 1.5.15）。
     pub(crate) async fn spawn(
         config: &EnvConfig,
         cwd: &str,

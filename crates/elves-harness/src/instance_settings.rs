@@ -32,13 +32,19 @@ pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     }
     Ok(())
 }
-// 用户要求三端统一用百分比设置自动压缩阈值，范围统一为 50～98%（留空恢复原生默认）。
+// 用户要求三端统一用百分比设置自动压缩阈值，范围统一为 50～98%，未填时三端均默认按 95% 处理。
+// 同步位置：Codex 见 apply_codex_auto_compact / codex_auto_compact_row；
+// Claude 见 claude_auto_compact_row 与 claude_sdk/mod.rs + claude_sdk/host.py 的默认注入；
+// Antigravity 见 antigravity_auto_compact_override / antigravity_auto_compact_row。
 const AUTO_COMPACT_MIN_PERCENT: u64 = 50;
 const AUTO_COMPACT_MAX_PERCENT: u64 = 98;
-const CLAUDE_AUTOCOMPACT_BUFFER_TOKENS: u64 = 33_000;
-// 用户要求在「缓存与压缩」加入上下文大小与缓存时间：Codex 写 model_context_window，Claude 写 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW（≥100k）与 env.CLAUDE_CODE_PROMPT_CACHE_TTL。
+pub(crate) const AUTO_COMPACT_DEFAULT_PERCENT: u64 = 95;
+// 用户要求在「缓存与压缩」提供三端上下文大小与缓存时间：
+// Codex 写 model_context_window（≥32k），Claude 写 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW（≥100k）与 env.CLAUDE_CODE_PROMPT_CACHE_TTL，
+// Antigravity 按实例偏好保存 contextWindow（≥100k），结合自动压缩比例换算为精确 Token 数传入 AGY_CLI_AUTO_COMPACT_OVERRIDE，并在会话上下文圆圈按 min(设置值, 原生窗口) 显示。
 const CODEX_CONTEXT_WINDOW_MIN: u64 = 32_000;
 const CLAUDE_CONTEXT_WINDOW_MIN: u64 = 100_000;
+const ANTIGRAVITY_CONTEXT_WINDOW_MIN: u64 = 100_000;
 const CONTEXT_WINDOW_MAX: u64 = 10_000_000;
 const ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION: (u64, u64, u64) = (1, 5, 15);
 const MAX_CODEX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
@@ -472,15 +478,29 @@ pub(super) fn apply_codex_auto_compact(
     params: &mut Value,
 ) {
     // 用户要求 Codex 使用原生 model_auto_compact_token_limit（自动触发而非轮末），
-    // 按 Elves 实例偏好保存的百分比（50%～98%）结合当前会话模型上下文窗口动态换算下发。
+    // 按 Elves 实例偏好保存的百分比（50%～98%，未填默认 95%）结合当前会话模型上下文窗口动态换算下发；
+    // 若偏好未设置且 config.toml 已手动写有静态 model_auto_compact_token_limit，则尊重原生静态值。
     let Ok((preference, _)) = preferences(directory) else {
         return;
     };
-    let Ok(Some(percent)) = validate_auto_compact_percent(
+    let Ok(configured_percent) = validate_auto_compact_percent(
         "codex",
         &preference["instances"][instance]["autoCompactPercent"],
     ) else {
         return;
+    };
+    let effective = config.get("config").unwrap_or(config);
+    let percent = match configured_percent {
+        Some(pct) => pct,
+        None => {
+            if effective["model_auto_compact_token_limit"]
+                .as_u64()
+                .is_some_and(|value| value > 0)
+            {
+                return;
+            }
+            AUTO_COMPACT_DEFAULT_PERCENT
+        }
     };
     let Some(window) = codex_model_context_window(codex_home, config, model) else {
         return;
@@ -492,16 +512,61 @@ pub(super) fn apply_codex_auto_compact(
     params["config"]["model_auto_compact_token_limit"] = json!(limit);
 }
 
+pub(super) fn antigravity_context_window(
+    directory: &Path,
+    instance: &str,
+) -> Result<Option<u64>, ApiError> {
+    let (preference, _) = preferences(directory)?;
+    validate_context_window(
+        "antigravity",
+        &preference["instances"][instance]["contextWindow"],
+    )
+}
+
+pub(super) fn antigravity_context_window_map(
+    directory: &Path,
+) -> Result<BTreeMap<String, u64>, ApiError> {
+    let (preference, _) = preferences(directory)?;
+    let mut map = BTreeMap::new();
+    if let Some(instances) = preference["instances"].as_object() {
+        for (id, entry) in instances {
+            if !id.starts_with("antigravity:") {
+                continue;
+            }
+            if let Ok(Some(window)) = validate_context_window("antigravity", &entry["contextWindow"])
+            {
+                map.insert(id.clone(), window);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn calc_auto_compact_tokens(window: u64, percent: u64) -> u64 {
+    ((window as u128 * percent as u128) / 100).max(1) as u64
+}
+
 pub(super) fn antigravity_auto_compact_override(
     directory: &Path,
     instance: &str,
 ) -> Result<Option<String>, ApiError> {
+    // 用户要求 Antigravity 放开上下文大小设置（如 600,000 TK），未填自动压缩阈值时默认按 95% 处理：
+    // - 已设置上下文大小时，按 floor(contextWindow * percent / 100) 换算为精确 Token 数写入 AGY_CLI_AUTO_COMPACT_OVERRIDE（如 570000）；
+    // - 未设置上下文大小时，直接传入百分比（如 95% 或自定义百分比）。
     let (preference, _) = preferences(directory)?;
+    let context_window = validate_context_window(
+        "antigravity",
+        &preference["instances"][instance]["contextWindow"],
+    )?;
     let percent = validate_auto_compact_percent(
         "antigravity",
         &preference["instances"][instance]["autoCompactPercent"],
     )?;
-    Ok(percent.map(|value| format!("{value}%")))
+    let effective_percent = percent.unwrap_or(AUTO_COMPACT_DEFAULT_PERCENT);
+    Ok(Some(match context_window {
+        Some(window) => calc_auto_compact_tokens(window, effective_percent).to_string(),
+        None => format!("{effective_percent}%"),
+    }))
 }
 
 fn parse_semver(text: &str) -> Option<(u64, u64, u64)> {
@@ -620,17 +685,16 @@ fn validate_context_window(backend: &str, value: &Value) -> Result<Option<u64>, 
     if value.is_null() {
         return Ok(None);
     }
-    let min = if backend == "claude" {
-        CLAUDE_CONTEXT_WINDOW_MIN
-    } else {
-        CODEX_CONTEXT_WINDOW_MIN
+    let (min, label) = match backend {
+        "claude" => (CLAUDE_CONTEXT_WINDOW_MIN, "Claude"),
+        "antigravity" => (ANTIGRAVITY_CONTEXT_WINDOW_MIN, "Antigravity"),
+        _ => (CODEX_CONTEXT_WINDOW_MIN, "Codex"),
     };
     if let Some(tokens) = value.as_u64()
         && (min..=CONTEXT_WINDOW_MAX).contains(&tokens)
     {
         return Ok(Some(tokens));
     }
-    let label = if backend == "claude" { "Claude" } else { "Codex" };
     Err(ApiError::new(
         400,
         format!("{label} 上下文大小必须为 {min}～{CONTEXT_WINDOW_MAX} 的整数，或留空使用原生默认"),
@@ -759,23 +823,60 @@ fn claude_context_window_row(document: &Value) -> (Value, Value) {
     (value, row)
 }
 
-fn unsupported_context_window_row(reason: &str) -> Value {
-    // 用户要求所有实例均展示「上下文大小」，原生不支持的实例右侧改为纯文字「不支持」。
-    json!({
+fn antigravity_auto_compact_version_gate(
+    version_result: &Result<(u64, u64, u64), String>,
+    feature: &str,
+) -> (bool, Option<String>) {
+    match version_result {
+        Ok(version) if *version >= ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION => (false, None),
+        Ok((major, minor, patch)) => (
+            true,
+            Some(format!(
+                "当前 Antigravity CLI 版本为 {major}.{minor}.{patch}，需升级到 1.5.15 及以上才支持{feature}。"
+            )),
+        ),
+        Err(reason) => (
+            true,
+            Some(format!(
+                "未能确认当前 Antigravity CLI 版本（需 1.5.15 及以上）：{reason}"
+            )),
+        ),
+    }
+}
+
+fn antigravity_context_window_row(
+    preference_value: &Value,
+    version_result: &Result<(u64, u64, u64), String>,
+) -> Result<(Value, Value), ApiError> {
+    // 用户要求放开 Antigravity 上下文大小设置（对齐 Claude 实例：最低 100,000 TK，留空回退原生默认）；
+    // 结合自动压缩比例换算为精确 Token 数传入 AGY_CLI_AUTO_COMPACT_OVERRIDE（需 agy >= 1.5.15），
+    // 会话编辑区上下文圆圈同步按 min(设置值, 模型原生窗口) 显示。
+    let window = validate_context_window("antigravity", preference_value)?;
+    let (read_only, read_only_reason) =
+        antigravity_auto_compact_version_gate(version_result, "上下文大小");
+    let cli_preview = match window {
+        Some(tokens) => format_tokens_with_commas(tokens),
+        None => "原生默认（随模型）".into(),
+    };
+    let value = window.map(Value::from).unwrap_or(Value::Null);
+    let row = json!({
         "id": "contextWindow",
         "kind": "integer",
         "label": "上下文大小",
         "group": "缓存与压缩",
-        "description": "",
-        "value": Value::Null,
-        "min": Value::Null,
-        "max": Value::Null,
-        "cliPreview": "不支持",
-        "readOnly": true,
-        "readOnlyReason": reason,
+        "description": "最低 100,000。",
+        "value": value,
+        "min": ANTIGRAVITY_CONTEXT_WINDOW_MIN,
+        "max": CONTEXT_WINDOW_MAX,
+        "unit": "TK",
+        "cliPreview": cli_preview,
+        "defaultLabel": "原生默认",
+        "readOnly": read_only,
+        "readOnlyReason": read_only_reason,
         "valueInvalid": false,
         "options": []
-    })
+    });
+    Ok((value, row))
 }
 
 fn claude_prompt_cache_ttl_row(document: &Value) -> (Value, Value) {
@@ -846,20 +947,19 @@ fn codex_auto_compact_row(
     let native_limit = document["model_auto_compact_token_limit"]
         .as_u64()
         .filter(|&value| value > 0);
-    // 用户要求 Codex 自动压缩阈值输入框左侧只显示对应数值，不附带配置 key 或描述性介绍。
+    // 用户要求 Codex 自动压缩阈值输入框左侧只显示对应数值，不附带配置 key 或描述性介绍；
+    // 未填且无 config.toml 原生静态值时默认按 95% 换算（与 apply_codex_auto_compact 同步）。
     let cli_preview = if let Some(pct) = percent {
         match effective_window {
-            Some(window) => format_tokens_with_commas(
-                ((window as u128 * pct as u128) / 100).max(1) as u64,
-            ),
+            Some(window) => format_tokens_with_commas(calc_auto_compact_tokens(window, pct)),
             None => format!("{pct}%"),
         }
     } else if let Some(limit) = native_limit {
         format_tokens_with_commas(limit)
     } else if let Some(window) = effective_window {
-        format_tokens_with_commas(((window as u128 * 90) / 100).max(1) as u64)
+        format_tokens_with_commas(calc_auto_compact_tokens(window, AUTO_COMPACT_DEFAULT_PERCENT))
     } else {
-        "90%".into()
+        format!("{AUTO_COMPACT_DEFAULT_PERCENT}%")
     };
     let value = percent.map(Value::from).unwrap_or(Value::Null);
     let row = json!({
@@ -873,7 +973,7 @@ fn codex_auto_compact_row(
         "max": AUTO_COMPACT_MAX_PERCENT,
         "unit": "%",
         "cliPreview": cli_preview,
-        "defaultLabel": "90%",
+        "defaultLabel": format!("{AUTO_COMPACT_DEFAULT_PERCENT}%"),
         "readOnly": adapter_read_only,
         "readOnlyReason": if adapter_read_only {
             json!("该 Codex 实例的独立执行适配器尚未接入，自动压缩阈值仅供查看。")
@@ -888,19 +988,10 @@ fn codex_auto_compact_row(
 
 fn claude_auto_compact_row(document: &Value) -> (Value, Value) {
     let env = &document["env"];
-    let window = parse_claude_token_count(&env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
-        .or_else(|| parse_claude_token_count(&env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]))
-        .filter(|&value| value > CLAUDE_AUTOCOMPACT_BUFFER_TOKENS);
-    let (default_preview, default_label) = match window {
-        Some(tokens) => {
-            let approx = (tokens - CLAUDE_AUTOCOMPACT_BUFFER_TOKENS) as f64 * 100.0 / tokens as f64;
-            (
-                format!("原生默认：预留 33k（约 {approx:.1}%）"),
-                format!("{approx:.0}%"),
-            )
-        }
-        None => ("原生默认：预留 33k".into(), "默认".into()),
-    };
+    // 用户要求所有实例未填自动压缩阈值时默认按 95% 处理；
+    // 实际执行侧由 claude_sdk/mod.rs + claude_sdk/host.py 在未显式配置 CLAUDE_AUTOCOMPACT_PCT_OVERRIDE 时默认注入 95。
+    let default_label = format!("{AUTO_COMPACT_DEFAULT_PERCENT}%");
+    let default_preview = default_label.clone();
     let raw = &env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"];
     let (value, cli_preview, placeholder, value_invalid) = if raw.is_null() {
         (Value::Null, default_preview, default_label, false)
@@ -949,29 +1040,24 @@ fn claude_auto_compact_row(document: &Value) -> (Value, Value) {
 }
 
 fn antigravity_auto_compact_row(
+    context_window_value: &Value,
     preference_value: &Value,
     version_result: &Result<(u64, u64, u64), String>,
 ) -> Result<(Value, Value), ApiError> {
+    let context_window = validate_context_window("antigravity", context_window_value)?;
     let percent = validate_auto_compact_percent("antigravity", preference_value)?;
-    let (read_only, read_only_reason) = match version_result {
-        Ok(version) if *version >= ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION => (false, None),
-        Ok((major, minor, patch)) => (
-            true,
-            Some(format!(
-                "当前 Antigravity CLI 版本为 {major}.{minor}.{patch}，需升级到 1.5.15 及以上才支持自动压缩阈值。"
-            )),
-        ),
-        Err(reason) => (
-            true,
-            Some(format!(
-                "未能确认当前 Antigravity CLI 版本（需 1.5.15 及以上）：{reason}"
-            )),
-        ),
-    };
-    // 用户要求输入框左侧只显示数值或默认状态，不附带配置 key。
-    let cli_preview = match percent {
-        Some(pct) => format!("{pct}%"),
-        None => "原生默认（随模型）".into(),
+    let (read_only, read_only_reason) =
+        antigravity_auto_compact_version_gate(version_result, "自动压缩阈值");
+    let effective_percent = percent.unwrap_or(AUTO_COMPACT_DEFAULT_PERCENT);
+    // 用户要求输入框左侧只显示数值或默认状态，不附带配置 key：
+    // 已设置上下文大小时展示按 floor(contextWindow * percent / 100) 换算后的精确 Token 数（如 600,000 × 95% = 570,000），
+    // 未设置上下文大小时展示百分比（未填默认 95%）；CLI 版本不支持覆盖且未设偏好时诚实展示原生默认。
+    let cli_preview = if read_only && percent.is_none() && context_window.is_none() {
+        "原生默认（随模型）".into()
+    } else if let Some(window) = context_window {
+        format_tokens_with_commas(calc_auto_compact_tokens(window, effective_percent))
+    } else {
+        format!("{effective_percent}%")
     };
     let value = percent.map(Value::from).unwrap_or(Value::Null);
     let row = json!({
@@ -985,7 +1071,7 @@ fn antigravity_auto_compact_row(
         "max": AUTO_COMPACT_MAX_PERCENT,
         "unit": "%",
         "cliPreview": cli_preview,
-        "defaultLabel": "默认",
+        "defaultLabel": format!("{AUTO_COMPACT_DEFAULT_PERCENT}%"),
         "readOnly": read_only,
         "readOnlyReason": read_only_reason,
         "valueInvalid": false,
@@ -2152,29 +2238,47 @@ async fn antigravity_settings(
                         authorization,
                     )
                     .await?;
+                } else if changes.contains_key("contextWindow") {
+                    if section != "general" || changes.len() != 1 {
+                        return Err(ApiError::new(400, "上下文大小需要单独保存"));
+                    }
+                    let version = version_result
+                        .as_ref()
+                        .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持上下文大小"))?;
+                    let (blocked, reason) =
+                        antigravity_auto_compact_version_gate(version, "上下文大小");
+                    if blocked {
+                        return Err(ApiError::new(
+                            409,
+                            reason.unwrap_or_else(|| "当前 Antigravity 实例不支持上下文大小".into()),
+                        ));
+                    }
+                    validate_context_window("antigravity", &changes["contextWindow"])?;
+                    save_preference(
+                        directory,
+                        instance,
+                        "contextWindow",
+                        &changes["contextWindow"],
+                        payload["expectedPreferenceRevision"]
+                            .as_str()
+                            .unwrap_or(""),
+                        authorization,
+                    )
+                    .await?;
                 } else if changes.contains_key("autoCompactPercent") {
                     if section != "general" || changes.len() != 1 {
                         return Err(ApiError::new(400, "自动压缩阈值需要单独保存"));
                     }
-                    match version_result.as_ref() {
-                        Some(Ok(ver)) if *ver >= ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION => {}
-                        Some(Ok((major, minor, patch))) => {
-                            return Err(ApiError::new(
-                                409,
-                                format!(
-                                    "当前 Antigravity CLI 版本为 {major}.{minor}.{patch}，需升级到 1.5.15 及以上才支持自动压缩阈值"
-                                ),
-                            ));
-                        }
-                        Some(Err(reason)) => {
-                            return Err(ApiError::new(
-                                409,
-                                format!("未能确认当前 Antigravity CLI 版本（需 1.5.15 及以上）：{reason}"),
-                            ));
-                        }
-                        None => {
-                            return Err(ApiError::new(409, "当前 Antigravity 实例不支持自动压缩阈值"));
-                        }
+                    let version = version_result
+                        .as_ref()
+                        .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持自动压缩阈值"))?;
+                    let (blocked, reason) =
+                        antigravity_auto_compact_version_gate(version, "自动压缩阈值");
+                    if blocked {
+                        return Err(ApiError::new(
+                            409,
+                            reason.unwrap_or_else(|| "当前 Antigravity 实例不支持自动压缩阈值".into()),
+                        ));
                     }
                     validate_auto_compact_percent("antigravity", &changes["autoCompactPercent"])?;
                     save_preference(
@@ -2277,6 +2381,15 @@ async fn antigravity_settings(
             }
             _ => return Err(ApiError::new(400, "不支持的 Antigravity 设置分类")),
         }
+        if changes.contains_key("contextWindow") || changes.contains_key("autoCompactPercent") {
+            // 保存 Antigravity 上下文大小或自动压缩阈值后，立即刷新已打开会话的上下文圆圈，
+            // 并关闭该实例空闲中的 agy acp 进程，使下一轮直接以新的 AGY_CLI_AUTO_COMPACT_OVERRIDE 启动。
+            state
+                .controller
+                .antigravity
+                .on_context_settings_changed(instance)
+                .await;
+        }
         state.controller.shared_settings.instance_settings_changed(
             &state.controller,
             instance,
@@ -2299,7 +2412,12 @@ async fn antigravity_settings(
                     .as_ref()
                     .cloned()
                     .unwrap_or_else(|| Err("未检测到 Antigravity CLI 版本".to_owned()));
+                let (context_value, context_row) = antigravity_context_window_row(
+                    &preference["instances"][instance]["contextWindow"],
+                    &version,
+                )?;
                 let (value, row) = antigravity_auto_compact_row(
+                    &preference["instances"][instance]["contextWindow"],
                     &preference["instances"][instance]["autoCompactPercent"],
                     &version,
                 )?;
@@ -2312,16 +2430,14 @@ async fn antigravity_settings(
                     &preference["instances"][instance]["compactionModelMode"],
                 )?;
                 // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词。
-                map["contextWindow"] = Value::Null;
+                map["contextWindow"] = context_value;
                 map["autoCompactPercent"] = value;
                 map["promptCacheTtl"] = Value::Null;
                 map["compactionModelEnabled"] = json!(comp_enabled);
                 map["compactionModel"] = json!(comp_model.as_deref().unwrap_or("session"));
                 map["compactionModelMode"] = json!(comp_mode.as_str());
                 map["compactionPrompt"] = Value::Null;
-                extra_settings.push(unsupported_context_window_row(
-                    "建议调小下方“自动压缩阈值”。",
-                ));
+                extra_settings.push(context_row);
                 extra_settings.push(row);
                 extra_settings.push(unsupported_prompt_cache_ttl_row(""));
                 extra_settings.push(compaction_model_row(
@@ -4003,7 +4119,31 @@ mod tests {
         assert_eq!(row_native["cliPreview"], "900,000");
         let (_, row_default) =
             codex_auto_compact_row(&codex_home, &codex_doc, &Value::Null, false).unwrap();
-        assert_eq!(row_default["cliPreview"], "540,000");
+        assert_eq!(row_default["cliPreview"], "570,000");
+        assert_eq!(row_default["defaultLabel"], "95%");
+        // 未设置偏好且 config.toml 无静态 model_auto_compact_token_limit 时，Codex 默认按 95% 下发。
+        let mut params_default = json!({"model": "gpt-6.1-sol"});
+        apply_codex_auto_compact(
+            dir.path(),
+            "codex:unset",
+            &codex_home,
+            &codex_doc,
+            Some("gpt-6.1-sol"),
+            &mut params_default,
+        );
+        assert_eq!(params_default["config"]["model_auto_compact_token_limit"], 570_000);
+        // 未设置偏好但 config.toml 手写静态值时，尊重原生静态值不覆盖。
+        let codex_static_doc = json!({"model_catalog_json": "custom-catalog.json", "model": "gpt-6.1-sol", "model_auto_compact_token_limit": 420_000});
+        let mut params_static = json!({"model": "gpt-6.1-sol"});
+        apply_codex_auto_compact(
+            dir.path(),
+            "codex:unset",
+            &codex_home,
+            &codex_static_doc,
+            Some("gpt-6.1-sol"),
+            &mut params_static,
+        );
+        assert!(params_static["config"]["model_auto_compact_token_limit"].is_null());
 
         // 清理 Codex 静态 model_auto_compact_token_limit 时保留注释和无关配置。
         let cleaned = clear_codex_static_auto_compact(
@@ -4013,7 +4153,7 @@ mod tests {
         assert!(cleaned.contains("# 注释"));
         assert!(native_document("codex", &cleaned).unwrap()["model_auto_compact_token_limit"].is_null());
 
-        // 3. Claude：直接读写 settings.json 的 env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE，保留其他 env 键。
+        // 3. Claude：直接读写 settings.json 的 env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE，保留其他 env 键；未填默认 95%。
         let claude_before = "{\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://fixture.invalid\",\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"600000\"\n  }\n}\n";
         let claude_saved = updated_native(
             "claude",
@@ -4044,7 +4184,8 @@ mod tests {
         assert_eq!(claude_cleared_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
         let (c_def_val, c_def_row) = claude_auto_compact_row(&claude_cleared_doc);
         assert!(c_def_val.is_null());
-        assert_eq!(c_def_row["cliPreview"], "原生默认：预留 33k（约 94.5%）");
+        assert_eq!(c_def_row["cliPreview"], "95%");
+        assert_eq!(c_def_row["defaultLabel"], "95%");
         assert!(
             updated_native("claude", "general", claude_before, &json!({"autoCompactPercent": 49}))
                 .is_err()
@@ -4058,19 +4199,65 @@ mod tests {
                 .is_err()
         );
 
-        // 4. Antigravity：版本 >= 1.5.15 可写，低于 1.5.15 只读；环境变量返回 "88%"。
+        // 4. Antigravity：版本 >= 1.5.15 可写，低于 1.5.15 只读；
+        // 未设上下文大小时传百分比（默认 95%），设置上下文大小后按 floor(contextWindow * percent / 100) 传入精确 Token 数。
         assert_eq!(parse_semver("1.5.18"), Some((1, 5, 18)));
         assert_eq!(parse_semver("agy v1.5.15-beta.1"), Some((1, 5, 15)));
         assert_eq!(
             antigravity_auto_compact_override(dir.path(), "antigravity:local").unwrap(),
             Some("88%".into())
         );
+        assert_eq!(
+            antigravity_auto_compact_override(dir.path(), "antigravity:unset").unwrap(),
+            Some("95%".into())
+        );
+        crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({
+                "instances": {
+                    "antigravity:with-ctx-default": { "contextWindow": 600_000 },
+                    "antigravity:with-ctx-pct": { "contextWindow": 600_000, "autoCompactPercent": 95 },
+                    "antigravity:with-ctx-80": { "contextWindow": 600_000, "autoCompactPercent": 80 }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            antigravity_auto_compact_override(dir.path(), "antigravity:with-ctx-default").unwrap(),
+            Some("570000".into())
+        );
+        assert_eq!(
+            antigravity_auto_compact_override(dir.path(), "antigravity:with-ctx-pct").unwrap(),
+            Some("570000".into())
+        );
+        assert_eq!(
+            antigravity_auto_compact_override(dir.path(), "antigravity:with-ctx-80").unwrap(),
+            Some("480000".into())
+        );
+        assert_eq!(
+            antigravity_context_window(dir.path(), "antigravity:with-ctx-pct").unwrap(),
+            Some(600_000)
+        );
         let (a_val, a_row) =
-            antigravity_auto_compact_row(&json!(88), &Ok((1, 5, 18))).unwrap();
+            antigravity_auto_compact_row(&Value::Null, &json!(88), &Ok((1, 5, 18))).unwrap();
         assert_eq!(a_val, 88);
         assert_eq!(a_row["readOnly"], false);
         assert_eq!(a_row["cliPreview"], "88%");
-        let (_, a_old) = antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
+        assert_eq!(a_row["defaultLabel"], "95%");
+        let (a_def_val, a_def_row) =
+            antigravity_auto_compact_row(&Value::Null, &Value::Null, &Ok((1, 5, 18))).unwrap();
+        assert!(a_def_val.is_null());
+        assert_eq!(a_def_row["cliPreview"], "95%");
+        let (a_ctx_val, a_ctx_row) =
+            antigravity_auto_compact_row(&json!(600_000), &Value::Null, &Ok((1, 5, 18))).unwrap();
+        assert!(a_ctx_val.is_null());
+        assert_eq!(a_ctx_row["cliPreview"], "570,000");
+        let (a_ctx_80_val, a_ctx_80_row) =
+            antigravity_auto_compact_row(&json!(600_000), &json!(80), &Ok((1, 5, 18))).unwrap();
+        assert_eq!(a_ctx_80_val, 80);
+        assert_eq!(a_ctx_80_row["cliPreview"], "480,000");
+        let (_, a_old) =
+            antigravity_auto_compact_row(&Value::Null, &Value::Null, &Ok((1, 5, 14))).unwrap();
         assert_eq!(a_old["readOnly"], true);
         assert!(a_old["readOnlyReason"].as_str().unwrap().contains("1.5.15"));
         assert_eq!(a_old["cliPreview"], "原生默认（随模型）");
@@ -4243,12 +4430,30 @@ mod tests {
         assert_eq!(bad_ttl_row["readOnly"], true);
         assert_eq!(bad_ttl_row["valueInvalid"], true);
 
-        // 3. Antigravity 上下文大小与缓存时间均展示只读「不支持」。
-        let agy_ctx = unsupported_context_window_row("建议调小下方“自动压缩阈值”。");
+        // 3. Antigravity 上下文大小放开可编辑（对齐 Claude，≥100k TK，需 agy >= 1.5.15），缓存时间仍展示只读「不支持」。
+        assert!(validate_context_window("antigravity", &json!(99_999)).is_err());
+        assert_eq!(
+            validate_context_window("antigravity", &json!(600_000)).unwrap(),
+            Some(600_000)
+        );
+        let (agy_ctx_v, agy_ctx) =
+            antigravity_context_window_row(&json!(600_000), &Ok((1, 5, 18))).unwrap();
+        assert_eq!(agy_ctx_v, 600_000);
         assert_eq!(agy_ctx["id"], "contextWindow");
-        assert_eq!(agy_ctx["readOnly"], true);
-        assert_eq!(agy_ctx["cliPreview"], "不支持");
-        assert_eq!(agy_ctx["readOnlyReason"], "建议调小下方“自动压缩阈值”。");
+        assert_eq!(agy_ctx["readOnly"], false);
+        assert_eq!(agy_ctx["unit"], "TK");
+        assert_eq!(agy_ctx["min"], 100_000);
+        assert_eq!(agy_ctx["max"], 10_000_000);
+        assert_eq!(agy_ctx["cliPreview"], "600,000");
+        assert_eq!(agy_ctx["defaultLabel"], "原生默认");
+        let (agy_ctx_def_v, agy_ctx_def) =
+            antigravity_context_window_row(&Value::Null, &Ok((1, 5, 18))).unwrap();
+        assert!(agy_ctx_def_v.is_null());
+        assert_eq!(agy_ctx_def["cliPreview"], "原生默认（随模型）");
+        let (_, agy_ctx_old) =
+            antigravity_context_window_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
+        assert_eq!(agy_ctx_old["readOnly"], true);
+        assert!(agy_ctx_old["readOnlyReason"].as_str().unwrap().contains("1.5.15"));
         let agy_ttl = unsupported_prompt_cache_ttl_row("");
         assert_eq!(agy_ttl["id"], "promptCacheTtl");
         assert_eq!(agy_ttl["readOnly"], true);
