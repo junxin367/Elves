@@ -23947,3 +23947,59 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(m.formatDate(localMidnight), formatDate(localMidnight));
   assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });
+
+test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态工具按 contentItems 展示结果正文", async () => {
+  const toolInfoSource = (await readFile(new URL("../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"))
+    .replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, "");
+  const toolOutputSource = await readFile(new URL("../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8");
+  assert.match(toolOutputSource, /item\.type === "webSearch" && \["claude", "antigravity"\]\.includes\(item\.source\)/,
+    "AGY 网页搜索展开时应按通用结果正文展示 contentItems，而非吐出原始 JSON");
+  const ctx = vm.createContext({});
+  vm.runInContext([
+    sourceSection("function readableToolName(", "function reasoningPreviewText("),
+    toolInfoSource.slice(toolInfoSource.indexOf("function toolResultParts(")),
+  ].join("\n"), ctx);
+
+  assert.deepEqual(
+    { ...ctx.genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "read_file", arguments: { Path: "E:\\code\\repo\\src\\lib.rs" } }) },
+    { icon: "eye", description: "读取文件 · lib.rs", explore: true },
+  );
+  assert.deepEqual(
+    { ...ctx.genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "edit_file", arguments: { Path: "E:\\code\\repo\\src\\lib.rs" } }) },
+    { icon: "edit", description: "修改文件 · lib.rs" },
+  );
+  assert.deepEqual(
+    { ...ctx.genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "write_file", arguments: { Path: "E:\\code\\repo\\src\\new.rs" } }) },
+    { icon: "edit", description: "写入文件 · new.rs" },
+  );
+  assert.deepEqual(
+    { ...ctx.genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "update_steps", arguments: {} }) },
+    { icon: "queue", description: "更新任务状态" },
+  );
+  assert.deepEqual(
+    { ...ctx.genericToolPresentation({ type: "dynamicToolCall", source: "antigravity", tool: "manage_task", arguments: { Action: "status" } }) },
+    { icon: "terminal", description: "管理后台任务 · status" },
+  );
+
+  // dynamicToolCall、webSearch 均通过 contentItems 输出结果；mcpToolCall 通过 result.content 输出结果。
+  const dynParts = ctx.toolResultParts({
+    type: "dynamicToolCall", source: "antigravity", tool: "edit_file", status: "failed",
+    contentItems: [{ type: "text", text: "target content not found" }],
+  });
+  assert.equal(dynParts.length, 1);
+  assert.equal(dynParts[0].text, "target content not found");
+
+  const webParts = ctx.toolResultParts({
+    type: "webSearch", source: "antigravity", action: { type: "search", query: "rust myers" },
+    contentItems: [{ type: "text", text: "Search summary" }],
+  });
+  assert.equal(webParts.length, 1);
+  assert.equal(webParts[0].text, "Search summary");
+
+  const mcpParts = ctx.toolResultParts({
+    type: "mcpToolCall", source: "antigravity", server: "figma", tool: "get_design",
+    result: { content: [{ type: "text", text: "design-ok" }], isError: false },
+  });
+  assert.equal(mcpParts.length, 1);
+  assert.equal(mcpParts[0].text, "design-ok");
+});

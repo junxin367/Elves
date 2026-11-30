@@ -589,11 +589,18 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
                         "status": "completed",
                     }));
                 }
+                let mut latest_plan: Option<Vec<Value>> = None;
                 if let Some(calls) = tool_calls {
                     let tool_calls_truncated = entry["truncated_fields"]
                         .as_array()
                         .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
                     for (idx, call) in calls.iter().enumerate() {
+                        if !tool_calls_truncated
+                            && call["name"].as_str().map(str::trim) == Some("update_steps")
+                            && let Some(steps) = call["args"]["steps"].as_array()
+                        {
+                            latest_plan = Some(super::projection::normalize_plan_entries(steps));
+                        }
                         if let Some(item) =
                             project_local_tool_call(step_index, idx, call, tool_calls_truncated)
                         {
@@ -608,6 +615,9 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
                         "text": reply,
                         "status": "completed",
                     }));
+                }
+                if let Some(plan) = latest_plan {
+                    turn["plan"] = json!(plan);
                 }
             }
             "ERROR_MESSAGE" => {
@@ -784,11 +794,17 @@ fn project_local_tool_call(
             }))
         }
         "search_web" => {
-            let query = args["query"].as_str().unwrap_or("");
+            let query = args["query"]
+                .as_str()
+                .or_else(|| args["Query"].as_str())
+                .unwrap_or("");
             Some(json!({
                 "id": id,
                 "type": "webSearch",
+                "source": "antigravity",
                 "query": query,
+                "action": { "type": "search", "query": query },
+                "contentItems": [],
                 "status": "completed",
             }))
         }
@@ -804,6 +820,7 @@ fn project_local_tool_call(
             Some(json!({
                 "id": id,
                 "type": "mcpToolCall",
+                "source": "antigravity",
                 "server": server,
                 "tool": tool,
                 "arguments": args,
@@ -812,14 +829,20 @@ fn project_local_tool_call(
         }
         // Antigravity 内置工具（如 read_file、grep_search、find_by_name、list_dir、invoke_subagent 等）
         // 统一投影为 `source: "antigravity"` 的 `dynamicToolCall`，避免在活动折叠行误报为“已使用 antigravity 集成”。
-        _ => Some(json!({
-            "id": id,
-            "type": "dynamicToolCall",
-            "source": "antigravity",
-            "tool": name,
-            "arguments": args,
-            "status": "completed",
-        })),
+        _ => {
+            let mut normalized_args = args;
+            if let Some(raw_path) = normalized_args["Path"].as_str().filter(|s| !s.is_empty()) {
+                normalized_args["Path"] = json!(super::projection::normalize_acp_file_path(raw_path));
+            }
+            Some(json!({
+                "id": id,
+                "type": "dynamicToolCall",
+                "source": "antigravity",
+                "tool": name,
+                "arguments": normalized_args,
+                "status": "completed",
+            }))
+        }
     }
 }
 
@@ -1929,5 +1952,62 @@ mod tests {
         assert_eq!(truncated_item["changes"][0]["path"], r"E:\code\repo\src\truncated.rs");
         assert_eq!(truncated_item["changes"][0]["kind"], "update");
         assert_eq!(truncated_item["changes"][0]["diff"], "");
+    }
+
+    #[test]
+    fn local_transcript_restores_web_search_action_query_and_update_steps_plan() {
+        let transcript = [
+            json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-11-30T10:00:00Z",
+                "content": "搜索资料并执行计划",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-11-30T10:00:01Z",
+                "tool_calls": [
+                    {
+                        "name": "search_web",
+                        "args": { "query": "elves acp spec" }
+                    },
+                    {
+                        "name": "update_steps",
+                        "args": {
+                            "steps": [
+                                { "title": "搜索文档", "status": "done" },
+                                { "title": "实现改动", "status": "in_progress" }
+                            ]
+                        }
+                    },
+                    {
+                        "name": "read_file",
+                        "args": { "Path": "/E:/code/repo/README.md" }
+                    }
+                ],
+                "content": "已查完",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&transcript, "sess-search-plan");
+        let turn = &parsed.turns[0];
+        let items = turn["items"].as_array().unwrap();
+        let search = items.iter().find(|it| it["type"] == "webSearch").unwrap();
+        assert_eq!(search["source"], "antigravity");
+        assert_eq!(search["query"], "elves acp spec");
+        assert_eq!(search["action"]["query"], "elves acp spec");
+
+        let read = items.iter().find(|it| it["tool"] == "read_file").unwrap();
+        assert_eq!(read["arguments"]["Path"], r"E:\code\repo\README.md");
+
+        let plan = turn["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0], json!({ "step": "搜索文档", "status": "completed" }));
+        assert_eq!(plan[1], json!({ "step": "实现改动", "status": "inProgress" }));
     }
 }

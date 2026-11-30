@@ -208,6 +208,7 @@ impl Conversation {
                     obj.remove("_acpTitle");
                     obj.remove("_acpRawInput");
                     obj.remove("_acpRawOutput");
+                    obj.remove("_acpDiffFromContent");
                 }
                 if item["type"] == "userMessage" {
                     item["messageMetadata"] = json!({
@@ -2313,6 +2314,7 @@ impl Antigravity {
                     obj.remove("_acpTitle");
                     obj.remove("_acpRawInput");
                     obj.remove("_acpRawOutput");
+                    obj.remove("_acpDiffFromContent");
                 }
                 events.push(json!({
                     "method": "item/updated",

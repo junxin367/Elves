@@ -218,6 +218,10 @@ export function antigravityToolPresentation(item) {
   switch (tool) {
     case "read_file": case "view_file": case "view_file_outline": case "view_code_item":
       return { icon: "eye", description: join("读取文件", file(input.Path || input.AbsolutePath || input.File || input.path)), explore: true };
+    case "edit_file": case "replace_file_content": case "multi_replace_file_content":
+      return { icon: "edit", description: join("修改文件", file(input.Path || input.TargetFile || input.path)) };
+    case "write_file": case "write_to_file":
+      return { icon: "edit", description: join("写入文件", file(input.Path || input.TargetFile || input.path)) };
     case "grep_search":
       return { icon: "search", description: join("搜索", input.Query ? `“${clip(input.Query)}”` : "", file(input.SearchPath)), explore: true };
     case "find_by_name":

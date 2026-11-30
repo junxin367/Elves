@@ -50,8 +50,9 @@ export function renderToolOutput(details, item) {
   details.querySelector(".tool-body")?.remove();
   if (!details.open) return;
   const body = element("div", "tool-body");
-  // Claude 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
-  if (["mcpToolCall", "dynamicToolCall"].includes(item.type) || item.type === "webSearch" && item.source === "claude") {
+  // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
+  if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
+      || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
     renderGenericToolOutput(body, item); details.append(body); return;
   }
   // 原命令卡与任务详情共用已确认的最终输出；初次转后台的启动回执不冒充最终 stdout。

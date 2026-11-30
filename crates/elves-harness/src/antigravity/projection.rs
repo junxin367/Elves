@@ -489,27 +489,22 @@ pub(crate) fn apply_session_update(
             } else {
                 items.push(projected.clone());
             }
+            // agy acp 通过 `update_steps` 工具调用更新步骤清单而不单独发 `sessionUpdate: "plan"`；
+            // 从未失败的 `update_steps` 同步更新 `turn["plan"]`，保持任务清单实时可见且与历史恢复一致。
+            if projected["type"] == "dynamicToolCall"
+                && projected["tool"] == "update_steps"
+                && projected["status"] != "failed"
+                && let Some(steps) = projected["arguments"]["steps"].as_array()
+            {
+                let plan = normalize_plan_entries(steps);
+                turn["plan"] = json!(plan);
+                effect.plan_changed = Some(plan);
+            }
             effect.changed_items.push(projected);
         }
         "plan" | "plan_update" => {
             if let Some(entries) = update["entries"].as_array() {
-                let plan: Vec<Value> = entries
-                    .iter()
-                    .filter_map(|entry| {
-                        let step = entry["content"]
-                            .as_str()
-                            .or_else(|| entry["step"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())?;
-                        let status = match entry["status"].as_str().unwrap_or("pending") {
-                            "completed" => "completed",
-                            "in_progress" | "inProgress" => "inProgress",
-                            "cancelled" | "canceled" => "cancelled",
-                            _ => "pending",
-                        };
-                        Some(json!({ "step": step, "status": status }))
-                    })
-                    .collect();
+                let plan = normalize_plan_entries(entries);
                 turn["plan"] = json!(plan);
                 effect.plan_changed = Some(plan);
             }
@@ -628,6 +623,142 @@ fn normalize_tool_status(raw: Option<&str>, fallback: &str) -> &'static str {
     }
 }
 
+/// 归一化 ACP `plan` / `plan_update` 及 `update_steps` 工具传入的步骤清单条目。
+pub(crate) fn normalize_plan_entries(entries: &[Value]) -> Vec<Value> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let step = entry["content"]
+                .as_str()
+                .or_else(|| entry["step"].as_str())
+                .or_else(|| entry["title"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let status = match entry["status"].as_str().unwrap_or("pending") {
+                "completed" | "done" => "completed",
+                "in_progress" | "inProgress" => "inProgress",
+                "cancelled" | "canceled" | "skipped" => "cancelled",
+                "failed" => "failed",
+                _ => "pending",
+            };
+            Some(json!({ "step": step, "status": status }))
+        })
+        .collect()
+}
+
+fn is_valid_tool_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+}
+
+/// 解析 ACP 工具调用的规范原生工具名：
+/// `agy acp` 通常不传 `name` 字段，而是发 `"Run update_steps"` / `"File /E:/..."` 形式的 `title`，
+/// 需要还原为裸原生工具名才能命中前端 `antigravityToolPresentation` 与 MCP/网页搜索专用条目。
+fn resolve_acp_tool_name(
+    update: &Value,
+    existing: Option<&Value>,
+    kind: &str,
+    title: &str,
+    raw_input: &Value,
+) -> String {
+    if let Some(name) = update["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_owned();
+    }
+    if let Some(rest) = title.strip_prefix("Run ").map(str::trim)
+        && is_valid_tool_identifier(rest)
+    {
+        return rest.to_owned();
+    }
+    if kind == "read"
+        && (raw_input["Path"].is_string()
+            || raw_input["AbsolutePath"].is_string()
+            || raw_input["File"].is_string()
+            || raw_input["path"].is_string()
+            || title.starts_with("File "))
+    {
+        return "read_file".to_owned();
+    }
+    if kind == "search" {
+        if raw_input["SearchPath"].is_string() && raw_input["Query"].is_string() {
+            return "grep_search".to_owned();
+        }
+        if raw_input["SearchDirectory"].is_string() && raw_input["Pattern"].is_string() {
+            return "find_by_name".to_owned();
+        }
+        if raw_input["DirectoryPath"].is_string() {
+            return "list_dir".to_owned();
+        }
+        if raw_input["query"].is_string() || title.ends_with(" on Web") {
+            return "search_web".to_owned();
+        }
+    }
+    if kind == "fetch" && raw_input["Url"].is_string() {
+        return "read_url_content".to_owned();
+    }
+    if kind == "edit" {
+        if raw_input["Target"].is_string() && raw_input["Replacement"].is_string() {
+            return "edit_file".to_owned();
+        }
+        if raw_input["TargetContent"].is_string() && raw_input["ReplacementContent"].is_string() {
+            return "replace_file_content".to_owned();
+        }
+        if raw_input["ReplacementChunks"].is_array() {
+            return "multi_replace_file_content".to_owned();
+        }
+        if raw_input["Content"].is_string() || raw_input["CodeContent"].is_string() {
+            return "write_file".to_owned();
+        }
+    }
+    if let Some(prev) = existing
+        .and_then(|item| item["tool"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return prev.to_owned();
+    }
+    title.to_owned()
+}
+
+fn split_mcp_tool_name(name: &str) -> Option<(String, String)> {
+    let stripped = name
+        .strip_prefix("mcp__")
+        .or_else(|| name.strip_prefix("mcp_"))?;
+    if stripped.is_empty() {
+        return None;
+    }
+    let (server, tool) = stripped
+        .split_once("__")
+        .or_else(|| stripped.split_once('_'))
+        .unwrap_or(("mcp", stripped));
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server.to_owned(), tool.to_owned()))
+}
+
+fn extract_web_search_query(raw_input: &Value, title: &str, existing: Option<&Value>) -> String {
+    if let Some(q) = raw_input["query"]
+        .as_str()
+        .or_else(|| raw_input["Query"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return q.to_owned();
+    }
+    if let Some(q) = existing
+        .and_then(|e| e["query"].as_str().or_else(|| e["action"]["query"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return q.to_owned();
+    }
+    let stripped = title.strip_suffix(" on Web").unwrap_or(title).trim();
+    serde_json::from_str::<String>(stripped)
+        .unwrap_or_else(|_| stripped.trim_matches('"').to_owned())
+}
+
 fn project_tool_call(
     item_id: &str,
     existing: Option<&Value>,
@@ -636,15 +767,14 @@ fn project_tool_call(
 ) -> Value {
     let kind = update["kind"]
         .as_str()
-        .or_else(|| existing.and_then(|e| e["_acpKind"].as_str()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.and_then(|e| e["_acpKind"].as_str()).filter(|s| !s.is_empty()))
         .unwrap_or("other");
     let title = update["title"]
         .as_str()
-        .or_else(|| existing.and_then(|e| e["_acpTitle"].as_str()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.and_then(|e| e["_acpTitle"].as_str()).filter(|s| !s.is_empty()))
         .unwrap_or("工具调用");
-    let tool_name = update["name"].as_str().filter(|name| !name.is_empty())
-        .or_else(|| existing.and_then(|item| item["tool"].as_str()))
-        .unwrap_or(title);
     let status = normalize_tool_status(
         update["status"].as_str(),
         existing
@@ -665,6 +795,7 @@ fn project_tool_call(
             .and_then(|e| e.get("_acpRawOutput").cloned())
             .unwrap_or(Value::Null)
     };
+    let tool_name = resolve_acp_tool_name(update, existing, kind, title, &raw_input);
     let started_at = existing
         .and_then(|e| e["startedAtMs"].as_u64())
         .unwrap_or(now_ms);
@@ -688,7 +819,7 @@ fn project_tool_call(
             &update["content"],
             if kind == "edit" { &update["locations"] } else { &Value::Null },
             if kind == "edit" { &raw_input } else { &Value::Null },
-            tool_name,
+            &tool_name,
         )
     };
 
@@ -706,19 +837,7 @@ fn project_tool_call(
             .or_else(|| raw_input["cwd"].as_str())
             .or_else(|| existing.and_then(|e| e["cwd"].as_str()))
             .unwrap_or("");
-        let output = raw_output["combinedOutput"]
-            .as_str()
-            .or_else(|| raw_output["combined_output"].as_str())
-            .or_else(|| raw_output["output"].as_str())
-            .map(str::to_owned)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!content_text.is_empty()).then_some(content_text.clone()))
-            .or_else(|| {
-                existing
-                    .and_then(|e| e["aggregatedOutput"].as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
+        let output = extract_command_output(&raw_output, &content_text, existing);
         let exit_code = raw_output["exitCode"]
             .as_i64()
             .or_else(|| raw_output["exit_code"].as_i64())
@@ -745,7 +864,33 @@ fn project_tool_call(
         return item;
     }
 
-    if kind == "edit" || !diff_changes.is_empty() {
+    if tool_name == "search_web" {
+        let query = extract_web_search_query(&raw_input, title, existing);
+        let content_items = extract_tool_content_items(&update["content"], &raw_output, existing);
+        let mut item = json!({
+            "id": item_id,
+            "type": "webSearch",
+            "source": "antigravity",
+            "query": query,
+            "action": { "type": "search", "query": query },
+            "status": status,
+            "contentItems": content_items,
+            "startedAtMs": started_at,
+            "_acpKind": kind,
+            "_acpTitle": title,
+            "_acpRawInput": raw_input,
+            "_acpRawOutput": raw_output,
+        });
+        if let Some(at) = completed_at {
+            item["completedAtMs"] = json!(at);
+        }
+        return item;
+    }
+
+    // 编辑类调用失败或中断时未实际落盘：对齐 Claude 投影，降级为通用工具卡片保留原生报错原文，不混入已编辑文件。
+    let edit_terminal_error = (kind == "edit" || !diff_changes.is_empty())
+        && matches!(status, "failed" | "interrupted");
+    if (kind == "edit" || !diff_changes.is_empty()) && !edit_terminal_error {
         let existing_changes = existing
             .and_then(|e| e["changes"].as_array().cloned())
             .unwrap_or_default();
@@ -791,11 +936,53 @@ fn project_tool_call(
     if arguments["title"].is_null() {
         arguments["title"] = json!(title);
     }
+    if matches!(
+        tool_name.as_str(),
+        "read_file" | "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file"
+    ) && let Some(raw_path) = arguments["Path"]
+        .as_str()
+        .or_else(|| arguments["TargetFile"].as_str())
+        .or_else(|| arguments["path"].as_str())
+        .or_else(|| title.strip_prefix("File ").map(str::trim))
+        .filter(|s| !s.is_empty())
+    {
+        arguments["Path"] = json!(normalize_acp_file_path(raw_path));
+    }
+
+    let content_items = extract_tool_content_items(&update["content"], &raw_output, existing);
+
+    if let Some((server, mcp_tool)) = split_mcp_tool_name(&tool_name) {
+        let mut item = json!({
+            "id": item_id,
+            "type": "mcpToolCall",
+            "source": "antigravity",
+            "server": server,
+            "tool": mcp_tool,
+            "arguments": arguments,
+            "status": status,
+            "startedAtMs": started_at,
+            "_acpKind": kind,
+            "_acpTitle": title,
+            "_acpRawInput": raw_input,
+            "_acpRawOutput": raw_output,
+        });
+        if !content_items.is_empty() || status == "failed" {
+            item["result"] = json!({
+                "content": content_items,
+                "isError": status == "failed",
+            });
+        }
+        if let Some(at) = completed_at {
+            item["completedAtMs"] = json!(at);
+        }
+        return item;
+    }
+
     let result_text = if !content_text.is_empty() {
         content_text
     } else if let Some(text) = raw_output.as_str() {
         text.to_owned()
-    } else if !raw_output.is_null() {
+    } else if !raw_output.is_null() && !raw_output.as_object().is_some_and(serde_json::Map::is_empty) {
         serde_json::to_string_pretty(&raw_output).unwrap_or_default()
     } else {
         existing
@@ -811,6 +998,7 @@ fn project_tool_call(
         "arguments": arguments,
         "status": status,
         "success": status != "failed",
+        "contentItems": content_items,
         "startedAtMs": started_at,
         "_acpKind": kind,
         "_acpTitle": title,
@@ -1004,18 +1192,356 @@ mod attachment_tests {
         assert_eq!(normalize_acp_file_path("/home/alice/repo/a.rs"), "/home/alice/repo/a.rs");
         assert_eq!(normalize_acp_file_path("/tmp/100%25.txt"), "/tmp/100%25.txt");
     }
+
+    #[test]
+    fn agy_acp_resolves_native_tool_names_web_search_mcp_and_content_items() {
+        // 1. read_file（ACP 无 name 字段且 title 为 "File /E:/..."）应还原 tool="read_file" 并写入 contentItems。
+        let read_item = project_tool_call(
+            "agy-tool-read",
+            None,
+            &json!({
+                "kind": "read",
+                "title": "File /E:/code/repo/src/lib.rs",
+                "status": "completed",
+                "rawInput": { "Path": "E:\\code\\repo\\src\\lib.rs", "StartLine": 1, "EndLine": 10 },
+                "rawOutput": "1: fn main() {}",
+            }),
+            100,
+        );
+        assert_eq!(read_item["type"], "dynamicToolCall");
+        assert_eq!(read_item["tool"], "read_file");
+        assert_eq!(read_item["arguments"]["Path"], r"E:\code\repo\src\lib.rs");
+        assert_eq!(read_item["contentItems"][0]["type"], "text");
+        assert_eq!(read_item["contentItems"][0]["text"], "1: fn main() {}");
+
+        // 2. "Run manage_task" 应剥离 "Run " 前缀命中前端 antigravityToolPresentation。
+        let manage_item = project_tool_call(
+            "agy-tool-manage",
+            None,
+            &json!({
+                "kind": "other",
+                "title": "Run manage_task",
+                "status": "completed",
+                "rawInput": { "Action": "status", "TaskId": "t-1" },
+                "content": [
+                    { "type": "resource", "resource": { "text": "task output" } },
+                    { "type": "resource_link", "uri": "file:///tmp/log.txt", "name": "log.txt" }
+                ],
+            }),
+            110,
+        );
+        assert_eq!(manage_item["tool"], "manage_task");
+        assert_eq!(manage_item["contentItems"].as_array().unwrap().len(), 2);
+        assert_eq!(manage_item["contentItems"][0]["text"], "task output");
+        assert_eq!(manage_item["contentItems"][1]["type"], "resource_link");
+
+        // 3. 网页搜索（kind="search" + query）应投影为 webSearch 并补齐 action.query 与 contentItems。
+        let web_item = project_tool_call(
+            "agy-tool-web",
+            None,
+            &json!({
+                "kind": "search",
+                "title": "\"rust myers diff\" on Web",
+                "status": "completed",
+                "rawInput": { "query": "rust myers diff" },
+                "content": [{ "type": "content", "content": { "type": "text", "text": "Search summary" } }],
+            }),
+            120,
+        );
+        assert_eq!(web_item["type"], "webSearch");
+        assert_eq!(web_item["source"], "antigravity");
+        assert_eq!(web_item["query"], "rust myers diff");
+        assert_eq!(web_item["action"]["query"], "rust myers diff");
+        assert_eq!(web_item["contentItems"][0]["text"], "Search summary");
+
+        // 4. MCP 工具（"Run mcp__figma__get_design"）应投影为 mcpToolCall 并填充 result.content。
+        let mcp_item = project_tool_call(
+            "agy-tool-mcp",
+            None,
+            &json!({
+                "kind": "other",
+                "title": "Run mcp__figma__get_design",
+                "status": "completed",
+                "rawInput": { "fileKey": "abc" },
+                "rawOutput": "design-ok",
+            }),
+            130,
+        );
+        assert_eq!(mcp_item["type"], "mcpToolCall");
+        assert_eq!(mcp_item["source"], "antigravity");
+        assert_eq!(mcp_item["server"], "figma");
+        assert_eq!(mcp_item["tool"], "get_design");
+        assert_eq!(mcp_item["result"]["content"][0]["text"], "design-ok");
+        assert_eq!(mcp_item["result"]["isError"], false);
+    }
+
+    #[test]
+    fn agy_acp_failed_edit_preserves_error_and_update_steps_syncs_turn_plan() {
+        // 1. 失败的 edit_file 改为通用工具卡片保留原生报错原文，不混入 fileChange。
+        let started = project_tool_call(
+            "agy-edit-fail",
+            None,
+            &json!({
+                "kind": "edit",
+                "title": "File /E:/code/repo/a.txt",
+                "status": "in_progress",
+                "rawInput": { "Path": "E:\\code\\repo\\a.txt", "Target": "old", "Replacement": "new" },
+            }),
+            100,
+        );
+        assert_eq!(started["type"], "fileChange");
+        let failed = project_tool_call(
+            "agy-edit-fail",
+            Some(&started),
+            &json!({
+                "status": "failed",
+                "rawOutput": "target content not found in the file",
+            }),
+            120,
+        );
+        assert_eq!(failed["type"], "dynamicToolCall");
+        assert_eq!(failed["tool"], "edit_file");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["success"], false);
+        assert_eq!(failed["arguments"]["Path"], r"E:\code\repo\a.txt");
+        assert_eq!(failed["contentItems"][0]["text"], "target content not found in the file");
+
+        // 2. "Run update_steps" 同步写入 turn["plan"] 与 effect.plan_changed（支持 done/skipped 映射）。
+        let mut turn = json!({ "id": "t-plan", "status": "inProgress", "items": [] });
+        let effect = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "steps_1",
+                "kind": "other",
+                "title": "Run update_steps",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [
+                        { "title": "审计投影", "status": "done" },
+                        { "title": "修复问题", "status": "in_progress" },
+                        { "title": "跳过旧项", "status": "skipped" }
+                    ]
+                }
+            }),
+            200,
+        );
+        assert_eq!(effect.changed_items[0]["tool"], "update_steps");
+        let plan = effect.plan_changed.expect("update_steps 应触发 plan_changed");
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0], json!({ "step": "审计投影", "status": "completed" }));
+        assert_eq!(plan[1], json!({ "step": "修复问题", "status": "inProgress" }));
+        assert_eq!(plan[2], json!({ "step": "跳过旧项", "status": "cancelled" }));
+        assert_eq!(turn["plan"], json!(plan));
+    }
+
+    #[test]
+    fn agy_acp_command_fallbacks_empty_field_guard_replay_turns_and_edit_approval() {
+        // 1. commandExecution 兜底纯字符串 rawOutput 及空字符串 kind/title 防覆盖。
+        let cmd_start = project_tool_call(
+            "agy-cmd-1",
+            None,
+            &json!({
+                "kind": "execute",
+                "title": "cargo test",
+                "status": "in_progress",
+                "rawInput": { "CommandLine": "cargo test" },
+            }),
+            10,
+        );
+        let cmd_done = project_tool_call(
+            "agy-cmd-1",
+            Some(&cmd_start),
+            &json!({
+                "kind": "",
+                "title": "",
+                "status": "failed",
+                "rawOutput": "command timed out",
+            }),
+            20,
+        );
+        assert_eq!(cmd_done["type"], "commandExecution");
+        assert_eq!(cmd_done["command"], "cargo test");
+        assert_eq!(cmd_done["aggregatedOutput"], "command timed out");
+
+        // 2. collect_replay_turns：连续离散 user_message 分轮，分片 user_message_chunk 合并。
+        let turns = collect_replay_turns(
+            &[
+                json!({ "sessionUpdate": "user_message", "content": { "type": "text", "text": "第一轮被取消" } }),
+                json!({ "sessionUpdate": "user_message", "content": { "type": "text", "text": "第二轮" } }),
+                json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "补充" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "收到" } }),
+            ],
+            500,
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["items"][0]["content"][0]["text"], "第一轮被取消");
+        assert_eq!(turns[1]["items"][0]["content"][0]["text"], "第二轮补充");
+        assert_eq!(turns[1]["items"][1]["text"], "收到");
+
+        // 3. map_permission_request：kind="edit" 映射为 item/fileChange/requestApproval 且归一化路径。
+        let mapped_edit = map_permission_request(
+            "antigravity-s1",
+            "req-edit",
+            &json!({
+                "toolCall": {
+                    "toolCallId": "call-edit-1",
+                    "kind": "edit",
+                    "title": "File /E:/code/repo/src/app.rs",
+                    "locations": [{ "path": "/E:/code/repo/src/app.rs" }]
+                },
+                "options": [
+                    { "optionId": "allow_1", "kind": "allow_once", "name": "允许" },
+                    { "optionId": "deny_1", "kind": "reject_once", "name": "拒绝" }
+                ]
+            }),
+        );
+        assert!(!mapped_edit.is_user_input);
+        assert_eq!(mapped_edit.elves_request["method"], "item/fileChange/requestApproval");
+        assert_eq!(mapped_edit.elves_request["params"]["path"], r"E:\code\repo\src\app.rs");
+    }
+}
+
+fn extract_command_output(raw_output: &Value, content_text: &str, existing: Option<&Value>) -> String {
+    if let Some(text) = raw_output["combinedOutput"]
+        .as_str()
+        .or_else(|| raw_output["combined_output"].as_str())
+        .or_else(|| raw_output["output"].as_str())
+        .or_else(|| raw_output.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return text.to_owned();
+    }
+    let stdout = raw_output["stdout"].as_str().unwrap_or("");
+    let stderr = raw_output["stderr"].as_str().unwrap_or("");
+    if !stdout.is_empty() || !stderr.is_empty() {
+        return match (stdout.is_empty(), stderr.is_empty()) {
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (false, true) => stdout.to_owned(),
+            _ => stderr.to_owned(),
+        };
+    }
+    if !content_text.is_empty() {
+        return content_text.to_owned();
+    }
+    existing
+        .and_then(|e| e["aggregatedOutput"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn push_tool_content_part(entry: &Value, parts: &mut Vec<Value>) {
+    let block = if entry["type"] == "content" {
+        &entry["content"]
+    } else {
+        entry
+    };
+    match block["type"].as_str() {
+        Some("image") => {
+            if let (Some(data), Some(mime)) = (block["data"].as_str(), block["mimeType"].as_str())
+                && !data.is_empty()
+                && !mime.is_empty()
+            {
+                parts.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+            }
+        }
+        Some("resource" | "embedded_resource") => {
+            if let Some(text) = block["resource"]["text"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        Some("resource_link") => {
+            if block["uri"].is_string() || block["name"].is_string() || block["title"].is_string() {
+                parts.push(json!({
+                    "type": "resource_link",
+                    "uri": block["uri"],
+                    "name": block["name"],
+                    "title": block["title"],
+                    "description": block["description"],
+                }));
+            }
+        }
+        _ => {
+            let text = extract_content_text(block);
+            if !text.is_empty() {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+        }
+    }
+}
+
+/// 将 ACP `tool_call` / `tool_call_update` 的 `content` 与 `rawOutput` 投影为前端 `toolResultParts`
+/// 可直接渲染的 `contentItems`（文本、图片、嵌入资源及资源链接），避免展开工具卡时显示空结果。
+fn extract_tool_content_items(
+    content: &Value,
+    raw_output: &Value,
+    existing: Option<&Value>,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for entry in content.as_array().into_iter().flatten() {
+        if entry["type"] == "diff" {
+            continue;
+        }
+        push_tool_content_part(entry, &mut parts);
+    }
+    if !parts.is_empty() {
+        return parts;
+    }
+    if let Some(text) = raw_output.as_str().filter(|s| !s.is_empty()) {
+        return vec![json!({ "type": "text", "text": text })];
+    }
+    if !raw_output.is_null() && !raw_output.as_object().is_some_and(serde_json::Map::is_empty) {
+        let pretty = serde_json::to_string_pretty(raw_output).unwrap_or_default();
+        if !pretty.is_empty() {
+            return vec![json!({ "type": "text", "text": pretty })];
+        }
+    }
+    if let Some(prev) = existing
+        .and_then(|e| {
+            e["contentItems"]
+                .as_array()
+                .or_else(|| e["result"]["content"].as_array())
+        })
+        .filter(|arr| !arr.is_empty())
+    {
+        return prev.clone();
+    }
+    Vec::new()
 }
 
 fn extract_tool_content_text(content: &Value) -> String {
     let mut parts = Vec::new();
     for entry in content.as_array().into_iter().flatten() {
-        if entry["type"] == "content" {
-            let text = extract_content_text(&entry["content"]);
+        if entry["type"] == "diff" {
+            continue;
+        }
+        let block = if entry["type"] == "content" {
+            &entry["content"]
+        } else {
+            entry
+        };
+        if matches!(block["type"].as_str(), Some("resource" | "embedded_resource")) {
+            if let Some(text) = block["resource"]["text"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(text.to_owned());
+            }
+        } else if block["type"] == "resource_link" {
+            let line: Vec<&str> = [
+                block["title"].as_str().or_else(|| block["name"].as_str()),
+                block["uri"].as_str(),
+                block["description"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
+            if !line.is_empty() {
+                parts.push(line.join("\n"));
+            }
+        } else {
+            let text = extract_content_text(block);
             if !text.is_empty() {
                 parts.push(text);
             }
-        } else if let Some(text) = entry["text"].as_str().filter(|s| !s.is_empty()) {
-            parts.push(text.to_owned());
         }
     }
     parts.join("\n")
@@ -1697,11 +2223,6 @@ pub(crate) fn map_permission_request(
     }
 
     let raw_input = &tool_call["rawInput"];
-    let command = raw_input["CommandLine"]
-        .as_str()
-        .or_else(|| raw_input["commandLine"].as_str())
-        .or_else(|| raw_input["command"].as_str())
-        .unwrap_or(title);
     let mut decisions = Vec::new();
     if options.iter().any(|(_, kind, _)| kind == "allow_once") {
         decisions.push("accept");
@@ -1717,16 +2238,53 @@ pub(crate) fn map_permission_request(
         decisions.insert(0, "accept");
     }
 
-    let elves_request = json!({
-        "id": request_id,
-        "method": "item/commandExecution/requestApproval",
-        "params": {
-            "threadId": thread_id,
-            "command": command,
-            "reason": title,
-            "availableDecisions": decisions,
-        }
-    });
+    let is_file_edit = tool_call["kind"].as_str() == Some("edit");
+    let elves_request = if is_file_edit {
+        let raw_path = raw_input["Path"]
+            .as_str()
+            .or_else(|| raw_input["TargetFile"].as_str())
+            .or_else(|| raw_input["path"].as_str())
+            .or_else(|| {
+                tool_call["locations"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|loc| loc["path"].as_str())
+            })
+            .or_else(|| title.strip_prefix("File ").map(str::trim))
+            .unwrap_or("");
+        let path = normalize_acp_file_path(raw_path);
+        let reason = if path.is_empty() {
+            title.to_owned()
+        } else {
+            format!("修改文件：{path}")
+        };
+        json!({
+            "id": request_id,
+            "method": "item/fileChange/requestApproval",
+            "params": {
+                "threadId": thread_id,
+                "path": path,
+                "reason": reason,
+                "availableDecisions": decisions,
+            }
+        })
+    } else {
+        let command = raw_input["CommandLine"]
+            .as_str()
+            .or_else(|| raw_input["commandLine"].as_str())
+            .or_else(|| raw_input["command"].as_str())
+            .unwrap_or(title);
+        json!({
+            "id": request_id,
+            "method": "item/commandExecution/requestApproval",
+            "params": {
+                "threadId": thread_id,
+                "command": command,
+                "reason": title,
+                "availableDecisions": decisions,
+            }
+        })
+    };
     MappedPermission {
         elves_request,
         is_user_input: false,
@@ -1870,11 +2428,14 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
             if text.is_empty() {
                 continue;
             }
-            let append_user = turns.last().is_some_and(|t| {
-                t["items"]
-                    .as_array()
-                    .is_some_and(|items| items.len() == 1 && items[0]["type"] == "userMessage")
-            });
+            // 只有流式分片 `user_message_chunk` 才应追加到同一用户消息泡；
+            // 离散完整 `user_message` 即使上一轮未产生助手回复（如中断空轮），也必须另起新轮次。
+            let append_user = kind == "user_message_chunk"
+                && turns.last().is_some_and(|t| {
+                    t["items"]
+                        .as_array()
+                        .is_some_and(|items| items.len() == 1 && items[0]["type"] == "userMessage")
+                });
             if append_user {
                 let last = turns.last_mut().unwrap();
                 let mut current = last["items"][0]["content"][0]["text"]
