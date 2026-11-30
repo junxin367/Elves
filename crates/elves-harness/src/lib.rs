@@ -9230,6 +9230,64 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     #[tokio::test]
+    async fn background_task_api_confirms_native_receipts_and_excludes_foreground_terminals() {
+        let (directory, auth) = harness_fixture().await;
+        let ctrl = &auth.controller;
+        let created = ctrl.call_authorized("create", json!({"projectId":"project-a","prompt":"ready"}), &auth).await.unwrap();
+        let id = created["threadId"].as_str().unwrap();
+        let home = directory.path().join("codex-home");
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join("rollout-test.jsonl");
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":id}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+            json!({"type":"response_item","timestamp":"2026-11-30T00:00:00Z","payload":{
+                "type":"function_call","name":"exec_command","call_id":"B","arguments":"{\"cmd\":\"background\"}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"B",
+                "output":"Chunk ID: test\nWall time: 10 seconds\nProcess running with session ID 222\nOutput:\nstarted"}}),
+        ];
+        std::fs::write(&path, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)").unwrap();
+        db.execute("INSERT INTO threads VALUES (?1,?2)", rusqlite::params![id,path.to_string_lossy()]).unwrap();
+        drop(db);
+        std::fs::write(directory.path().join("fixture-terminals.json"), json!({
+            (id):[{"itemId":"A","processId":"111","command":"ordinary"},
+                {"itemId":"B","processId":"222","command":"background"}]
+        }).to_string()).unwrap();
+        let active = ctrl.call_authorized("backgroundTasks",json!({"threadId":id}),&auth).await.unwrap();
+        assert_eq!(active["supported"],true);
+        assert_eq!(active["items"].as_array().unwrap().len(),1);
+        assert_eq!(active["items"][0]["id"],"B");
+        assert_eq!(active["items"][0]["canStop"],false);
+        assert!(active["items"][0].get("_processId").is_none());
+        let history = ctrl.call_authorized("backgroundTaskRecords",json!({"threadId":id}),&auth).await.unwrap();
+        assert_eq!(history["records"],json!([]));
+        let end = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,"turn_id":"turn",
+            "started_at_ms":1000,"completed_at_ms":2000,
+            "item":{"type":"CommandExecution","id":"B","process_id":"222","status":"completed","exit_code":0,
+                "aggregated_output":"final output"}}});
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file,"{end}").unwrap();
+        drop(file);
+        let history = ctrl.call_authorized("backgroundTaskRecords",json!({"threadId":id}),&auth).await.unwrap();
+        assert_eq!(history["records"].as_array().unwrap().len(),1);
+        assert_eq!(history["records"][0]["status"],"completed");
+        assert!(history["records"][0].get("output").is_none());
+        let detail = ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":id,"taskId":"B"}),&auth).await.unwrap();
+        assert_eq!(detail["task"]["output"],"final output");
+        assert_eq!(detail["task"]["outputKind"],"final");
+        let active = ctrl.call_authorized("backgroundTasks",json!({"threadId":id}),&auth).await.unwrap();
+        assert_eq!(active["items"],json!([]),"迟到的终端快照不能复活已完成任务");
+        let requests=harness_engine_requests(directory.path());
+        assert!(!requests.iter().any(|q| q["method"]=="thread/backgroundTerminals/terminate" || q["method"]=="turn/interrupt"));
+        ctrl.harness.enabled.store(false, Ordering::Release);
+        ctrl.harness.release().await;
+    }
+
+    #[tokio::test]
     async fn background_task_api_rejects_codex_terminals_and_quarantines_legacy_records() {
         let (directory,auth)=harness_fixture().await;
         let ctrl=&auth.controller;
@@ -9247,18 +9305,15 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         ctrl.harness.seed_test_background_records(other,vec![json!({
             "id":"A","status":"completed","command":"separate"})]).await.unwrap();
         for id in [t,other] {
-            let active=ctrl.call_authorized("backgroundTasks",json!({"threadId":id}),&auth).await.unwrap();
-            assert_eq!(active["threadId"],id);
-            assert_eq!(active["supported"],false);
-            assert_eq!(active["items"],json!([]));
-            let records=ctrl.call_authorized("backgroundTaskRecords",json!({"threadId":id}),&auth).await.unwrap();
-            assert_eq!(records["supported"],false);
-            assert_eq!(records["records"],json!([]),"旧终端记录不能冒充后台任务历史");
+            for action in ["backgroundTasks","backgroundTaskRecords"] {
+                let failure=ctrl.call_authorized(action,json!({"threadId":id}),&auth).await.unwrap_err();
+                assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code,503);
+                assert!(failure.to_string().contains("原生后台任务回执"),"旧终端记录不能冒充后台任务历史");
+            }
             for task in ["A","B"] {
-                let rd=ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":id,"taskId":task}),&auth).await.unwrap();
-                assert_eq!(rd["threadId"],id);assert_eq!(rd["taskId"],task);
-                assert_eq!(rd["supported"],false);assert!(rd["task"].is_null());
-                assert!(rd["reason"].as_str().unwrap().contains("普通命令"));
+                let failure=ctrl.call_authorized("backgroundTaskDetail",json!({"threadId":id,"taskId":task}),&auth).await.unwrap_err();
+                assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code,503);
+                assert!(failure.to_string().contains("普通命令"));
             }
         }
         let payload=json!({"threadId":t,"taskId":"A","token":"legacy-token"});

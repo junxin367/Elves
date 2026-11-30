@@ -1802,11 +1802,32 @@ impl Antigravity {
 
     pub(crate) async fn task_records(&self, id: &str, detail: Option<&str>) -> anyhow::Result<Value> {
         // AGY 只读取所属会话现有转录；打开记录不拉起 ACP，也不把 session/cancel 当作单任务停止。
-        self.sync_local_transcript_if_available(id).await;
         let c = self.conversation(id).await?;
-        let records = super::background_tasks::historical(&c.turns, detail);
-        Ok(super::background_tasks::result(id, records.into_values().collect(), detail,
-            (!c.history_loaded).then_some("此会话尚无可读取的原生转录")))
+        let root = self.resolve_gemini_root(&c.config).await
+            .ok_or_else(|| error(503, "无法定位此 AGY 实例的原生转录，暂时无法读取任务记录"))?;
+        self.task_records_from_root(id, &c, root, detail).await
+    }
+
+    async fn task_records_from_root(
+        &self,
+        id: &str,
+        conversation: &Conversation,
+        root: PathBuf,
+        detail: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let native_id = conversation.native_id.clone();
+        let parsed = tokio::task::spawn_blocking(move || local_store::read_local_transcript(&root, &native_id))
+            .await?
+            .ok_or_else(|| error(503, "此 AGY 会话的原生转录不存在或暂时无法读取，未将查询失败视为没有任务"))?;
+        let current = self.conversation(id).await?;
+        if current.native_id != conversation.native_id || current.edit_history_head != conversation.edit_history_head {
+            return Err(error(409, "AGY 会话历史已变化，请重新读取任务记录"));
+        }
+        // 用户要求已结束的后台任务可回看：记录直接取原生任务身份，不依赖 ACP 正文的输出快照，
+        // 也不按同文命令、时间或条目位置强行匹配受管理历史；不持久化第二份任务输出。
+        let turns = [json!({"items":parsed.background_tasks})];
+        let records = super::background_tasks::historical(&turns, detail);
+        Ok(super::background_tasks::result(id, records.into_values().collect(), detail, None))
     }
 
     pub(crate) async fn history_authorized(
@@ -4548,6 +4569,43 @@ mod tests {
         sync_turn_usage_from_transcript(&mut saved, &parsed);
         assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 110);
         assert!(saved[1]["_acpUsage"].is_null(), "迟到的上一轮日志不能填进本轮");
+    }
+
+    #[tokio::test]
+    async fn background_task_records_read_native_identity_without_replacing_managed_history() {
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
+        let id = "antigravity-audit";
+        let logs = dir.path().join("antigravity-cli/brain/audit/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"test"}}]}),
+            json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":2,
+                "content":"Tool is running as a background task with task id: audit/task-2"}),
+            json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":3,
+                "content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T01:00:05Z sender=audit/task-2 priority=MESSAGE_PRIORITY_LOW content=Task id \"audit/task-2\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"}),
+        ];
+        std::fs::write(&path, rows.map(|row| row.to_string()).join("\n")).unwrap();
+        let before = ag.conversation(id).await.unwrap();
+        let view = ag.task_records_from_root(id, &before, dir.path().to_owned(), None).await.unwrap();
+        assert_eq!(view["records"].as_array().unwrap().len(), 1);
+        assert_eq!(view["records"][0]["id"], "audit/task-2");
+        assert_eq!(view["records"][0]["status"], "cancelled");
+        let detail = ag.task_records_from_root(id, &before, dir.path().to_owned(), Some("audit/task-2")).await.unwrap();
+        assert_eq!(detail["task"]["command"], "test");
+        assert_eq!(detail["task"]["canStop"], false);
+        let foreign = ag.task_records_from_root(id, &before, dir.path().to_owned(), Some("other/task-2")).await.unwrap();
+        assert!(foreign["task"].is_null());
+        assert_eq!(ag.conversation(id).await.unwrap().turns, before.turns);
+        let mut stale = before.clone();
+        stale.edit_history_head.push_str("-old");
+        assert!(ag.task_records_from_root(id, &stale, dir.path().to_owned(), None).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(ag.task_records_from_root(id, &before, dir.path().to_owned(), None).await.is_err(),
+            "读取失败不能变成空任务列表");
+        rt.client.close().await;
     }
 
     #[tokio::test]

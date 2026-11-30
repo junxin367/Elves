@@ -34,6 +34,7 @@ const HOOK_EVENTS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct LocalTranscript {
     pub turns: Vec<Value>,
+    pub background_tasks: Vec<Value>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
     pub model: String,
     pub effort: String,
@@ -350,7 +351,7 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
             continue;
         }
         let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
-            notices = Default::default();
+            notices.interrupt();
             origin.invalidate_input();
             continue;
         };
@@ -669,6 +670,7 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
 
     LocalTranscript {
         turns,
+        background_tasks: notices.tasks,
         checkpoints,
         model: last_model,
         effort: last_effort,
@@ -1263,6 +1265,102 @@ fn format_json_preserving_style(original: &str, document: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn background_rows(commands: &[&str]) -> Vec<Value> {
+        let mut calls = vec![json!({"name":"read_file","args":{"Path":"sample.txt"}})];
+        calls.extend(commands.iter().map(|command| json!({"name":"run_command","args":{"CommandLine":command}})));
+        let mut rows = vec![
+            json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,"tool_calls":calls}),
+            json!({"type":"GENERIC","source":"MODEL","status":"DONE","step_index":2,"content":"普通文件内容"}),
+        ];
+        for (i, command) in commands.iter().enumerate() {
+            let step = i + 3;
+            rows.push(json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","step_index":step,
+                "created_at":"2026-11-30T01:00:00Z",
+                "content":format!("Created At: 2026-11-30T01:00:00Z\nTool is running as a background task with task id: local/task-{step}\nTask Description: {command}\nTask logs are available at: file:///native/task-{step}.log")}));
+        }
+        rows
+    }
+
+    fn background_end(step: usize, task: usize, priority: &str, disposition: &str, result: &str) -> Value {
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":step,
+            "content":format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T01:00:05Z sender=local/task-{task} priority=MESSAGE_PRIORITY_{priority} content=Task id \"local/task-{task}\" {disposition}\n{result}\n\nCommand output:\n  原始输出\n第二行  \n</SYSTEM_MESSAGE>")})
+    }
+
+    fn parse_background_rows(rows: &[Value]) -> LocalTranscript {
+        parse_transcript_jsonl(&rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"), "local")
+    }
+
+    #[test]
+    fn background_tasks_include_mixed_parallel_commands_and_low_priority_cancellation() {
+        let mut rows = background_rows(&["first\nsecond", "another"]);
+        rows.push(background_end(5, 4, "LOW", "was canceled with result:", "Tool execution was canceled"));
+        rows.push(background_end(6, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+        let parsed = parse_background_rows(&rows);
+        assert_eq!(parsed.background_tasks.len(), 2);
+        assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed");
+        assert_eq!(parsed.background_tasks[1]["backgroundDisposition"], "cancelled");
+        assert_eq!(parsed.background_tasks[0]["command"], "first\nsecond");
+        assert_eq!(parsed.background_tasks[0]["aggregatedOutput"], "  原始输出\n第二行  ");
+        assert_eq!(parsed.turns[0]["items"][2]["backgroundTaskId"], "local/task-3");
+        assert_eq!(parsed.turns[0]["items"][3]["backgroundTaskId"], "local/task-4");
+        assert!(parsed.turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] != "backgroundTaskContinuation"));
+    }
+
+    #[test]
+    fn background_tasks_keep_duplicate_commands_separate_without_guessing_chat_owners() {
+        let mut rows = background_rows(&["same", "same"]);
+        rows.push(background_end(5, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+        rows.push(background_end(6, 4, "HIGH", "finished with result:", "Command exited with code 7."));
+        rows.push(rows[5].clone());
+        let parsed = parse_background_rows(&rows);
+        assert_eq!(parsed.background_tasks.len(), 2);
+        assert_eq!(parsed.background_tasks[0]["exitCode"], 0);
+        assert_eq!(parsed.background_tasks[1]["exitCode"], 7);
+        assert!(parsed.turns[0]["items"].as_array().unwrap().iter().all(|i| i["backgroundTaskId"].is_null()));
+        let view = crate::background_tasks::historical(&[json!({"items":parsed.background_tasks})], None);
+        assert_eq!(view.len(), 2);
+        assert!(view.values().all(|row| row["canStop"] == false && row.get("output").is_none()));
+    }
+
+    #[test]
+    fn background_tasks_accept_verified_receipts_between_parallel_results() {
+        let mut rows = background_rows(&["first", "second"]);
+        let mut second = rows.pop().unwrap();
+        rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+        second["step_index"] = json!(5);
+        second["content"] = json!(second["content"].as_str().unwrap().replace("task-4", "task-5"));
+        rows.push(second);
+        rows.push(background_end(6, 5, "LOW", "was canceled with result:", "Tool execution was canceled"));
+        let parsed = parse_background_rows(&rows);
+        assert_eq!(parsed.background_tasks.len(), 2);
+        assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed");
+        assert_eq!(parsed.background_tasks[1]["backgroundDisposition"], "cancelled");
+    }
+
+    #[test]
+    fn background_tasks_require_native_launch_scope_and_exact_command_description() {
+        let original = background_rows(&["work"]);
+        for (field, value) in [
+            ("source", json!("USER")),
+            ("status", json!("DONE")),
+            ("step_index", json!(99)),
+            ("content", json!(original[3]["content"].as_str().unwrap().replace("local/task-", "other/task-"))),
+            ("content", json!(original[3]["content"].as_str().unwrap().replace("Task Description: work", "Task Description: workload"))),
+            ("content", json!("stdout\nTool is running as a background task with task id: local/task-3")),
+        ] {
+            let mut rows = original.clone();
+            rows[3][field] = value;
+            rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+            assert!(parse_background_rows(&rows).background_tasks.is_empty(), "{field}");
+        }
+        let mut rows = original;
+        rows.push(background_end(4, 3, "HIGH", "finished with result:", "Command exited with code 0."));
+        let text = format!("{}\n{{broken", rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+        let parsed = parse_transcript_jsonl(&text, "local");
+        assert_eq!(parsed.background_tasks[0]["backgroundStatus"], "completed", "截断尾行不能清除已经核实的结果");
+    }
 
     #[test]
     fn background_task_receipts_only_explain_a_verified_native_continuation() {

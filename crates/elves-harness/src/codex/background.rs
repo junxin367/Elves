@@ -1,9 +1,13 @@
-//! Codex 的运行终端列表包含普通前台命令，不能作为产品后台任务的确认凭据。
-use super::{CodexHarness, error};
+//! 原生转后台回执确认身份，运行终端列表只核对已确认任务的实时状态。
+use super::{CodexHarness, background_receipts, error};
 use crate::HarnessAuthorization;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::Read;
+use std::time::Duration;
 
-const UNAVAILABLE: &str = "当前 Codex 引擎无法可靠区分后台任务与普通命令，暂不提供后台任务列表和记录；请在会话正文查看命令执行记录。";
+const UNAVAILABLE: &str = "此 Codex 会话暂无可核对的原生后台任务回执，暂时无法提供任务列表和记录；普通命令仍可在会话正文查看。";
+const STOP_UNAVAILABLE: &str = "当前 Codex 单任务停止尚未验证，不会按普通命令的进程标识终止任务。";
 
 impl CodexHarness {
     pub(super) async fn read_background_tasks(
@@ -15,21 +19,185 @@ impl CodexHarness {
         if self.known_side(thread).await {
             return Err(error(409, "临时侧边会话不保留后台任务记录"));
         }
-        // 用户要求只有明确转后台的原生任务才进入列表和历史。当前公开协议只有运行终端身份，
-        // 普通同步命令也会短暂出现，不能按 processId、执行时间或轮次结束推定后台身份。
-        // 旧 taskRecords 已由安装程序归档，业务不读取或展示；读取也不再查询终端或补写记录。
-        let mut result = json!({
-            "ok":true,"threadId":thread,"supported":false,"reason":UNAVAILABLE
-        });
-        if action == "backgroundTasks" {
-            result["items"] = json!([]);
-        } else if action == "backgroundTaskDetail" {
-            result["taskId"] = payload["taskId"].clone();
-            result["task"] = Value::Null;
-        } else {
-            result["records"] = json!([]);
+        let detail = (action == "backgroundTaskDetail")
+            .then(|| payload["taskId"].as_str())
+            .flatten();
+        let home = self.codex_home_dir().await;
+        let generation = self
+            .runtime
+            .existing_task_connection()
+            .await
+            .filter(|connection| connection.codex_home.as_ref() == Some(&home))
+            .map(|connection| connection.generation.clone());
+        let native_thread = thread.to_owned();
+        let native_home = home.clone();
+        let source = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let Some(path) = crate::context_usage::rollout_path(&native_home, &native_thread)
+            else {
+                return Ok(None);
+            };
+            let path = path.canonicalize()?;
+            let root = native_home.canonicalize()?;
+            anyhow::ensure!(
+                path.starts_with(root.join("sessions"))
+                    || path.starts_with(root.join("archived_sessions")),
+                "Codex 任务记录路径不属于当前实例"
+            );
+            let metadata = std::fs::metadata(&path)?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() <= background_receipts::MAX_BYTES,
+                "Codex 原生任务记录不可读取或超过 64 MiB"
+            );
+            Ok(Some((path, metadata.len(), metadata.modified()?)))
+        })
+        .await??;
+        let Some((path, len, modified)) = source else {
+            // 新会话可能尚未落盘，读取失败也不等于永久不支持；让现有查询按失败退避重新核对。
+            return Err(error(503, UNAVAILABLE));
+        };
+        // 多端复用有界共享读取缓存，文件长度/修改时间参与键；不另建旧记录兼容库。
+        let scope = format!("{}:{thread}", home.display());
+        let key = format!("{}:{len}:{modified:?}:{detail:?}", path.display());
+        let native_thread = thread.to_owned();
+        let native_detail = detail.map(str::to_owned);
+        let parsed = self
+            .background_reads
+            .read(&scope, key, Duration::from_secs(60), async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(path)?
+                        .take(background_receipts::MAX_BYTES + 1)
+                        .read_to_end(&mut bytes)?;
+                    let text = std::str::from_utf8(&bytes)?;
+                    Ok(json!(background_receipts::parse(
+                        text,
+                        &native_thread,
+                        native_detail.as_deref()
+                    )?))
+                })
+                .await?
+            })
+            .await?;
+        let mut records = parsed.as_array().cloned().unwrap_or_default();
+        let mut reason = None;
+        if action == "backgroundTasks"
+            || detail.is_some_and(|id| {
+                records.iter().any(|r| {
+                    r["id"] == id && crate::background_tasks::terminal(&r["status"]).is_none()
+                })
+            })
+        {
+            match self
+                .background_terminals(thread, generation.as_deref())
+                .await
+            {
+                Ok(Some(terminals)) => {
+                    background_receipts::confirm_running(&mut records, &terminals, crate::now_ms())
+                }
+                Ok(None) => {
+                    reason =
+                        Some("当前会话未连接到所属执行引擎，无法确认后台任务的实时状态".to_owned())
+                }
+                Err(error) => reason = Some(error.to_string()),
+            }
         }
+        // 普通命令、旧 taskRecords、句柄消失或轮次结束均不生成后台任务，也不推断成功。
+        let records: Vec<_> = records
+            .into_iter()
+            .map(background_receipts::public)
+            .collect();
+        let mut result = if action == "backgroundTasks" {
+            json!({"ok":true,"threadId":thread,
+                "items":if reason.is_some() {Value::Null} else {json!(records.into_iter().filter(|r| r["status"] == "running").collect::<Vec<_>>())},
+                "reason":reason})
+        } else {
+            crate::background_tasks::result(thread, records, detail, reason.as_deref())
+        };
+        result["supported"] = json!(true);
         Ok(result)
+    }
+
+    async fn background_terminals(
+        &self,
+        thread: &str,
+        generation: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<Value>>> {
+        let Some(connection) = self.runtime.existing_task_connection().await else {
+            return Ok(None);
+        };
+        if generation != Some(connection.generation.as_str())
+            || self.loaded.lock().await.get(thread) != Some(&connection.generation)
+        {
+            return Ok(None);
+        }
+        let mut terminals = Vec::new();
+        let mut cursors = HashSet::new();
+        let mut cursor = Value::Null;
+        loop {
+            if cursors.len() >= 100 {
+                return Err(error(503, "Codex 后台终端分页过多"));
+            }
+            let page = connection
+                .request(
+                    "thread/backgroundTerminals/list",
+                    json!({"threadId":thread,"limit":100,"cursor":cursor}),
+                    None,
+                )
+                .await?;
+            let rows = page["data"]
+                .as_array()
+                .ok_or_else(|| error(503, "Codex 后台终端列表格式无效，无法确认任务状态"))?;
+            if rows
+                .iter()
+                .any(|row| !row["itemId"].is_string() || !row["processId"].is_string())
+            {
+                return Err(error(503, "Codex 后台终端缺少原生身份，无法确认任务状态"));
+            }
+            terminals.extend(rows.iter().cloned());
+            if terminals.len() > 10_000 {
+                return Err(error(503, "Codex 后台终端列表过大"));
+            }
+            match &page["nextCursor"] {
+                Value::Null => break,
+                Value::String(next) if !next.is_empty() && cursors.insert(next.clone()) => {
+                    cursor = json!(next)
+                }
+                _ => return Err(error(503, "Codex 后台终端分页无效")),
+            }
+        }
+        if !self
+            .runtime
+            .existing_task_connection()
+            .await
+            .is_some_and(|now| now.generation == connection.generation)
+            || self.loaded.lock().await.get(thread) != Some(&connection.generation)
+        {
+            return Err(error(409, "Codex 执行连接已变化，请重新读取任务状态"));
+        }
+        let projection = self.projection.lock().await;
+        if projection.generation == connection.generation
+            && let Some(snapshot) = projection.threads.get(thread)
+        {
+            for terminal in &mut terminals {
+                let mut items = snapshot["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+                    .filter(|item| {
+                        item["type"] == "commandExecution"
+                            && item["id"] == terminal["itemId"]
+                            && item["processId"] == terminal["processId"]
+                    });
+                if let Some(item) = items.next()
+                    && items.next().is_none()
+                    && item["startedAtMs"].as_u64().is_some()
+                {
+                    terminal["startedAtMs"] = item["startedAtMs"].clone();
+                }
+            }
+        }
+        Ok(Some(terminals))
     }
 
     pub(super) async fn stop_background_task(
@@ -40,7 +208,7 @@ impl CodexHarness {
     ) -> anyhow::Result<Value> {
         // 旧页面即使持有先前生成的停止 token，也不能把普通执行中的命令当后台任务终止。
         // Codex 未结束命令的保活、退出和升级保护仍由 observe_open_commands 独立维护。
-        Err(error(409, UNAVAILABLE))
+        Err(error(409, STOP_UNAVAILABLE))
     }
 
     #[cfg(test)]

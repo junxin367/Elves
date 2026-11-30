@@ -11,7 +11,6 @@ const ENVELOPE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by
 enum Previous {
     #[default]
     Other,
-    Command(u64),
     Answered(u64),
     SuccessfulWake {
         step: u64,
@@ -19,10 +18,18 @@ enum Previous {
     },
 }
 
+struct CommandBatch {
+    step: u64,
+    single_step: Option<u64>,
+    calls: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 pub(super) struct TaskNotices {
     previous: Previous,
-    open: HashMap<u64, (usize, usize)>,
+    batch: Option<CommandBatch>,
+    open: HashMap<u64, (usize, Option<(usize, usize)>)>,
+    pub(super) tasks: Vec<Value>,
 }
 
 fn launch_id(content: &str) -> Option<&str> {
@@ -59,8 +66,12 @@ fn result<'a>(
         .strip_prefix("[Message] timestamp=")?
         .split_once(" sender=")?;
     chrono::DateTime::parse_from_rfc3339(time).ok()?;
-    let (sender, message) =
-        rest.split_once(" priority=MESSAGE_PRIORITY_HIGH content=Task id \"")?;
+    let (sender, rest) = rest.split_once(" priority=")?;
+    let (priority, message) = rest.split_once(" content=Task id \"")?;
+    // 原生取消通知使用 LOW；优先级只影响通知时机，不能改变任务的真实终态。
+    if !matches!(priority, "MESSAGE_PRIORITY_HIGH" | "MESSAGE_PRIORITY_LOW") {
+        return None;
+    }
     let step = sender
         .strip_prefix(session)?
         .strip_prefix("/task-")?
@@ -98,13 +109,21 @@ fn result<'a>(
 }
 
 impl TaskNotices {
+    pub(super) fn interrupt(&mut self) {
+        self.previous = Previous::Other;
+        self.batch = None;
+        self.open.clear();
+    }
+
     pub(super) fn observe(&mut self, session: &str, row: &Value, turns: &mut [Value]) {
         let previous = std::mem::take(&mut self.previous);
         let Some(step) = row["step_index"].as_u64() else {
+            self.interrupt();
             return;
         };
         let content = row["content"].as_str().unwrap_or("");
         let kind = row["type"].as_str();
+        let batch = self.batch.take();
         if kind == Some("PLANNER_RESPONSE")
             && row["source"] == "MODEL"
             && row["status"] == "DONE"
@@ -127,41 +146,77 @@ impl TaskNotices {
             {
                 items.push(notice);
             }
+            self.batch = Some(CommandBatch {
+                step,
+                single_step: (calls.len() == 1).then(|| step.checked_add(1)).flatten(),
+                calls: calls.iter().enumerate().filter_map(|(index, call)| {
+                    (call["name"] == "run_command").then(|| {
+                        call["args"]["CommandLine"].as_str().filter(|s| !s.is_empty())
+                            .map(|command| (format!("agy-local-tool-{step}-{index}"), command.to_owned()))
+                    }).flatten()
+                }).collect(),
+            });
             self.previous = match calls {
-                [call] if call["name"] == "run_command" => Previous::Command(step),
                 [] if !content.trim().is_empty() => Previous::Answered(step),
                 _ => Previous::Other,
             };
-        } else if kind == Some("GENERIC") && row["source"] == "MODEL" && row["status"] == "RUNNING"
+        } else if kind == Some("GENERIC") && row["source"] == "MODEL"
+            && matches!(row["status"].as_str(), Some("RUNNING" | "DONE"))
         {
-            let Previous::Command(call) = previous else {
+            let Some(mut batch) = batch.filter(|batch| batch.step.checked_add(1) == Some(step)) else {
                 return;
             };
+            batch.step = step;
+            self.batch = Some(batch);
+            if row["status"] != "RUNNING" {
+                return;
+            }
             let id = format!("{session}/task-{step}");
-            if call.checked_add(1) != Some(step) || launch_id(content) != Some(id.as_str()) {
+            if launch_id(content) != Some(id.as_str()) || self.open.contains_key(&step)
+                || self.tasks.iter().any(|item| item["backgroundTaskId"] == id)
+            {
                 return;
             }
-            let index = turns.len().saturating_sub(1);
-            let Some(items) = turns
-                .last_mut()
-                .and_then(|turn| turn["items"].as_array_mut())
-            else {
+            let batch = self.batch.as_ref().unwrap();
+            let description = content.split_once("\nTask Description: ").map(|(_, text)| text);
+            // 用户要求并行命令也能记录：按同批原生命令和完整描述核对，不用耗时或结果顺序猜归属。
+            let matches: Vec<_> = batch.calls.iter().filter(|(_, command)| {
+                description.map_or(batch.single_step == Some(step), |text| {
+                    text.strip_prefix(command.as_str()).is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with("\nTask logs are available at: file:///")
+                    })
+                })
+            }).collect();
+            let Some((_, command_text)) = matches.first().copied() else {
                 return;
             };
-            let call_id = format!("agy-local-tool-{call}-0");
-            if let Some((i, command)) = items
-                .iter_mut()
-                .enumerate()
-                .find(|(_, item)| item["type"] == "commandExecution" && item["id"] == call_id)
-            {
-                command["backgroundTaskId"] = json!(id);
-                if let Some(time)=row["created_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
-                    command["backgroundStartedAtMs"]=json!(time.timestamp_millis());
-                }
-                // 历史只证明曾转入后台；未收到终态时不把旧记录作为实时运行列表。
-                command["backgroundStatus"] = json!("unknown");
-                self.open.insert(step, (index, i));
+            if matches.iter().any(|(_, command)| command != command_text) {
+                return;
             }
+            let mut task = json!({
+                "id":format!("agy-native-task-{step}"), "type":"commandExecution",
+                "command":command_text, "backgroundTaskId":id, "backgroundStatus":"unknown"
+            });
+            if let Some(time) = row["created_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+                task["backgroundStartedAtMs"] = json!(time.timestamp_millis());
+            }
+            let owner = if matches.len() == 1 {
+                turns.last().and_then(|turn| turn["items"].as_array())
+                    .and_then(|items| items.iter().position(|item| {
+                        item["type"] == "commandExecution" && item["id"] == matches[0].0
+                            && item["backgroundTaskId"].is_null()
+                    })).map(|i| (turns.len() - 1, i))
+            } else {
+                None
+            };
+            if let Some((t, i)) = owner {
+                for field in ["backgroundTaskId", "backgroundStatus", "backgroundStartedAtMs"] {
+                    turns[t]["items"][i][field] = task[field].clone();
+                }
+            }
+            // 任务身份独立于聊天条目；同文并行调用无法唯一归属时仍可保留原生任务，不改写正文。
+            self.open.insert(step, (self.tasks.len(), owner));
+            self.tasks.push(task);
         } else if kind == Some("SYSTEM_MESSAGE")
             && row["source"] == "SYSTEM"
             && row["status"] == "DONE"
@@ -169,10 +224,15 @@ impl TaskNotices {
             let Some((task, status, code, summary)) = result(content, session) else {
                 return;
             };
-            let Some((t, i)) = self.open.remove(&task) else {
+            // 已核实的后台回执可夹在同批工具结果之间，不会开启新的模型工具批次。
+            self.batch = batch.filter(|batch| batch.step.checked_add(1) == Some(step)).map(|mut batch| {
+                batch.step = step;
+                batch
+            });
+            let Some((record, owner)) = self.open.remove(&task) else {
                 return;
             };
-            let command = &mut turns[t]["items"][i];
+            let command = &mut self.tasks[record];
             command["backgroundStatus"] = json!(status);
             if let Some(time) = content.lines().find_map(|line| line.strip_prefix("[Message] timestamp="))
                 .and_then(|s| s.split_once(" sender=")).and_then(|(s,_)| chrono::DateTime::parse_from_rfc3339(s).ok()) {
@@ -193,9 +253,18 @@ impl TaskNotices {
             } else {
                 status
             });
+            if let Some((t, i)) = owner {
+                for field in ["backgroundStatus", "backgroundEndedAtMs", "backgroundDisposition",
+                    "backgroundSummary", "aggregatedOutput", "exitCode", "status"] {
+                    if let Some(value) = command.get(field) {
+                        turns[t]["items"][i][field] = value.clone();
+                    }
+                }
+            }
             // 已答完且无待执行工具 → 本任务原生成功唤醒消息 → 新模型输出，三步连续才解释这次续跑。
             // 中间夹入用户输入、其他任务或重试时不做归因；同一任务的重复结束回执已从 open 移除。
             if status == "completed"
+                && owner.is_some()
                 && matches!(previous, Previous::Answered(n) if n.checked_add(1) == Some(step))
             {
                 self.previous = Previous::SuccessfulWake {

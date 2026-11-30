@@ -2,6 +2,7 @@
 //! 用户要求 Codex 仅保留服务模式；不连接 Codex App，也不包含桌面 IPC、页面脚本或注入回退。
 mod catalog;
 mod background;
+mod background_receipts;
 mod commands;
 mod compaction;
 mod compaction_details;
@@ -98,6 +99,7 @@ pub(super) struct CodexHarness {
     side_idle: Arc<Mutex<side_idle::SideIdle>>,
     /// 关联子智能体汇总的服务端缓存，见 subagents.rs 的 `RELATED_CACHE_TTL`。
     related_cache: Mutex<subagents::RelatedCache>,
+    background_reads: crate::cache::ReadCache,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     queue_recovery_after: Mutex<HashMap<String, std::time::Instant>>,
     loaded: Mutex<HashMap<String, String>>,
@@ -234,6 +236,7 @@ impl CodexHarness {
             side_idle_worker: Mutex::new(None),
             side_idle: Arc::new(Mutex::new(side_idle::SideIdle::default())),
             related_cache: Mutex::new(subagents::RelatedCache::default()),
+            background_reads: crate::cache::ReadCache::default(),
             locks: Mutex::new(HashMap::new()),
             queue_recovery_after: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashMap::new()),
