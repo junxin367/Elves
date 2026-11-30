@@ -1,0 +1,228 @@
+// 统一数值、Token 与时间格式化工具（无业务依赖，供工作区全部层复用）。
+// 用户要求全部 Token 与时间展示均通过同一工具格式化：
+// - Token 简写统一为 k / M / B（至多 1 位小数去尾零，边界自动进位，如 999、12.4k、1M、1.2B）；
+// - 耗时统一为紧凑英文 d/h/m/s/ms（精确模式 <1s 显示 ms、<60s 至多 2 位小数 s、>=60s 进位 d/h/m/s；整秒模式 d/h/m/s）；
+// - 绝对日期时间统一为 24 小时制补零的 YYYY-MM-DD HH:mm:ss（无秒场景为 YYYY-MM-DD HH:mm）。
+// 与独立代理管理器 apps/elves-management/src/lib/format.ts 保持同口径。
+
+const MAX_TIMESTAMP_MS = 8640000000000000;
+const ZH_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function isValidNonNegativeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+}
+
+function toValidDate(value) {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > MAX_TIMESTAMP_MS) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
+function sameLocalDay(left, right) {
+  return left.getFullYear() === right.getFullYear()
+    && left.getMonth() === right.getMonth()
+    && left.getDate() === right.getDate();
+}
+
+// 用户要求 Token 简写统一支持到 B 单位，使用 k / M / B 且至多保留 1 位小数去尾零；
+// 在 999.5 / 999,950 / 999,950,000 进位边界自动升档，避免出现 1000k 或 1000M。
+export function formatTokenCount(value, { fallback = "—" } = {}) {
+  if (!isValidNonNegativeNumber(value)) return fallback;
+  if (value >= 999_950_000) return `${Number((value / 1e9).toFixed(1))}B`;
+  if (value >= 999_950) return `${Number((value / 1e6).toFixed(1))}M`;
+  if (value >= 999.5) return `${Number((value / 1e3).toFixed(1))}k`;
+  return String(Math.round(value));
+}
+
+// 精确千分位 Token 整数：供无障碍读屏（aria-label）与悬停 tooltip 按需保留完整精确值。
+export function formatExactTokenCount(value, { fallback = "—" } = {}) {
+  if (!isValidNonNegativeNumber(value)) return fallback;
+  return Math.round(value).toLocaleString("zh-CN");
+}
+
+// 用户要求整秒耗时统一使用紧凑英文 d/h/m/s（如 0s、1s、1m32s、1h37m56s、1d1h1m1s）。
+// minSeconds 用于需要展示下限的场景（如会话活动耗时按规范至少显示 1s）。
+export function formatDuration(seconds, { minSeconds = 0, fallback = null } = {}) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return fallback;
+  let remaining = Math.max(minSeconds, Math.floor(seconds));
+  const days = Math.floor(remaining / 86400); remaining %= 86400;
+  const hours = Math.floor(remaining / 3600); remaining %= 3600;
+  const minutes = Math.floor(remaining / 60); remaining %= 60;
+  const parts = [];
+  if (days) parts.push(`${days}d`);
+  if (hours || days) parts.push(`${hours}h`);
+  if (minutes || hours || days) parts.push(`${minutes}m`);
+  if (remaining || !parts.length) parts.push(`${remaining}s`);
+  return parts.join("");
+}
+
+// 用户要求毫秒耗时统一走紧凑英文 d/h/m/s/ms：
+// - precision="auto"（默认）：<1s 显示 ms（含 0ms），<60s 显示至多 2 位小数去尾零 s，>=60s 进位为 d/h/m/s；
+// - precision="seconds"：直接按整秒输出 d/h/m/s（支持 minSeconds 下限）。
+export function formatDurationMs(milliseconds, { precision = "auto", minSeconds = 0, fallback = "" } = {}) {
+  if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) return fallback;
+  if (precision === "seconds") return formatDuration(milliseconds / 1000, { minSeconds, fallback });
+  const roundedMs = Math.round(milliseconds);
+  if (roundedMs < 1000) return `${roundedMs}ms`;
+  if (milliseconds < 60_000) {
+    const roundedSeconds = Math.round(milliseconds / 10) / 100;
+    return roundedSeconds < 60 ? `${roundedSeconds}s` : formatDuration(60, { minSeconds, fallback });
+  }
+  return formatDuration(milliseconds / 1000, { minSeconds, fallback });
+}
+
+// 额度窗口重置倒计时：保留产品规范对 5h/7d 弹层行内（xd xh / xh xm / xm）及 hover 详情（中文精确到分钟）的专用约定。
+export function formatQuotaResetCompact(resetAtMs, now = Date.now()) {
+  if (resetAtMs == null) return "时间未知";
+  if (resetAtMs <= now) return "已到重置时间";
+  const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAtMs - now) / 60000));
+  if (totalMinutes >= 1440) {
+    const days = Math.floor(totalMinutes / 1440);
+    const hours = Math.floor((totalMinutes % 1440) / 60);
+    return hours ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${totalMinutes}m`;
+}
+
+export function formatQuotaResetDetailed(resetAtMs, now = Date.now()) {
+  if (resetAtMs == null) return "时间未知";
+  if (resetAtMs <= now) return "已到重置时间";
+  const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAtMs - now) / 60000));
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  const parts = [];
+  if (days) parts.push(`${days}天`);
+  if (days || hours) parts.push(`${hours}小时`);
+  parts.push(`${minutes}分钟`);
+  return parts.join("");
+}
+
+function extractDateTimeParts(date, timeZone = "") {
+  if (!timeZone) {
+    return {
+      year: String(date.getFullYear()),
+      month: pad2(date.getMonth() + 1),
+      day: pad2(date.getDate()),
+      hour: pad2(date.getHours()),
+      minute: pad2(date.getMinutes()),
+      second: pad2(date.getSeconds()),
+      timeZoneName: ""
+    };
+  }
+  // 指定时区时通过 formatToParts + hourCycle="h23" 拼接，保证与本机时区相同的 YYYY-MM-DD HH:mm[:ss] 输出，
+  // 并防范部分引擎将午夜 0 点输出为 24 点。
+  const formatter = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZone,
+    timeZoneName: "short"
+  });
+  const map = Object.fromEntries(formatter.formatToParts(date).map(part => [part.type, part.value]));
+  const hour = map.hour === "24" ? "00" : pad2(map.hour || "00");
+  return {
+    year: String(map.year || ""),
+    month: pad2(map.month || "01"),
+    day: pad2(map.day || "01"),
+    hour,
+    minute: pad2(map.minute || "00"),
+    second: pad2(map.second || "00"),
+    timeZoneName: map.timeZoneName || ""
+  };
+}
+
+// 用户要求绝对日期时间统一为 24 小时制补零的 YYYY-MM-DD HH:mm:ss（无秒场景为 YYYY-MM-DD HH:mm）。
+export function formatDateTime(value, {
+  includeSeconds = true,
+  includeYear = true,
+  timeZone = "",
+  includeTimeZoneName = false,
+  fallback = ""
+} = {}) {
+  const date = toValidDate(value);
+  if (!date) return fallback;
+  const parts = extractDateTimeParts(date, timeZone);
+  const datePart = includeYear ? `${parts.year}-${parts.month}-${parts.day}` : `${parts.month}-${parts.day}`;
+  const timePart = includeSeconds
+    ? `${parts.hour}:${parts.minute}:${parts.second}`
+    : `${parts.hour}:${parts.minute}`;
+  const tzPart = includeTimeZoneName && parts.timeZoneName ? ` ${parts.timeZoneName}` : "";
+  return `${datePart} ${timePart}${tzPart}`;
+}
+
+export function formatDate(value, { includeYear = true, timeZone = "", fallback = "" } = {}) {
+  const date = toValidDate(value);
+  if (!date) return fallback;
+  const parts = extractDateTimeParts(date, timeZone);
+  return includeYear ? `${parts.year}-${parts.month}-${parts.day}` : `${parts.month}-${parts.day}`;
+}
+
+export function formatTimeOnly(value, { includeSeconds = true, timeZone = "", fallback = "" } = {}) {
+  const date = toValidDate(value);
+  if (!date) return fallback;
+  const parts = extractDateTimeParts(date, timeZone);
+  return includeSeconds ? `${parts.hour}:${parts.minute}:${parts.second}` : `${parts.hour}:${parts.minute}`;
+}
+
+// 供原生 <input type="datetime-local"> 使用的本地时间值（固定 HTML 标准 YYYY-MM-DDTHH:mm）。
+export function formatDateTimeLocalInput(value) {
+  const date = toValidDate(value);
+  if (!date) return "";
+  const parts = extractDateTimeParts(date);
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+// 后台任务详情响应式三档时间分段（>=500px 完整 YYYY-MM-DD HH:mm:ss，384~499px MM-DD HH:mm:ss，更窄 HH:mm:ss）。
+export function formatResponsiveDateTimeParts(value) {
+  const date = toValidDate(value);
+  if (!date) return null;
+  const parts = extractDateTimeParts(date);
+  const shortDay = `${parts.month}-${parts.day}`;
+  const clock = `${parts.hour}:${parts.minute}:${parts.second}`;
+  return {
+    fullDate: `${parts.year}-${shortDay} `,
+    shortDate: `${shortDay} `,
+    time: clock,
+    full: `${parts.year}-${shortDay} ${clock}`,
+    iso: date.toISOString()
+  };
+}
+
+// 定时发送时间标签：当天显示“今天 HH:mm”，非当天显示“M月D日 HH:mm”，严格 24 小时制。
+export function formatScheduledTime(value, now = Date.now()) {
+  const date = toValidDate(value);
+  if (!date) return "未设置时间";
+  const current = toValidDate(now) || new Date();
+  const clock = formatTimeOnly(date, { includeSeconds: false });
+  return sameLocalDay(date, current)
+    ? `今天 ${clock}`
+    : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
+}
+
+// 消息气泡旁发送时间：当天仅显示 24 小时制 HH:mm，非当天显示“星期XHH:mm”；hover title 统一为 YYYY-MM-DD HH:mm:ss。
+export function formatMessageTimestamp(value, now = Date.now()) {
+  const date = toValidDate(value);
+  if (!date) return null;
+  const current = toValidDate(now) || new Date();
+  const clock = formatTimeOnly(date, { includeSeconds: false });
+  return {
+    text: sameLocalDay(date, current) ? clock : `${ZH_WEEKDAYS[date.getDay()]}${clock}`,
+    title: formatDateTime(date),
+    iso: date.toISOString()
+  };
+}

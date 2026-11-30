@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { formatDateTime, formatTimeOnly } from "@/lib/format";
 import { copyToClipboard } from "@/lib/utils";
 import { Copy, ExternalLink, Eye, EyeOff, Smartphone, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -505,7 +506,7 @@ export function RemoteAccessScreen({
             </div>
           </div>
           {!status?.primary && ["connecting", "retry_wait", "error"].includes(zrok?.state || "") && zrok?.error ? <p className="remote-access-error" role="alert">{zrok.error}</p> : null}
-          {zrok?.state === "retry_wait" && zrok.retryAtMs ? <p className="remote-access-hint">将在 {new Date(zrok.retryAtMs).toLocaleTimeString()} 自动重试。</p> : null}
+          {zrok?.state === "retry_wait" && zrok.retryAtMs ? <p className="remote-access-hint">将在 {formatTimeOnly(zrok.retryAtMs)} 自动重试。</p> : null}
           </PrimaryRouteControls>
           {editingPrimary === "zrok" ? <div className="remote-access-fields">
             <div className="remote-access-wide">
@@ -624,7 +625,7 @@ export function RemoteAccessScreen({
           </div>
           <div className="remote-access-devices">
             {(status?.devices || []).map(device => <div className="remote-access-device" key={device.id}>
-              <Smartphone className="h-4 w-4" /><div><strong>{device.name}</strong><small>到期：{device.expiresAtMs > Date.now() + 365 * 24 * 3600 * 1000 ? "长期有效" : new Date(device.expiresAtMs).toLocaleString()} · 最近访问：{new Date(device.lastSeenAtMs).toLocaleString()}</small></div>
+              <Smartphone className="h-4 w-4" /><div><strong>{device.name}</strong><small>到期：{device.expiresAtMs > Date.now() + 365 * 24 * 3600 * 1000 ? "长期有效" : formatDateTime(device.expiresAtMs)} · 最近访问：{formatDateTime(device.lastSeenAtMs)}</small></div>
               <Button variant="ghost" size="sm" disabled={busy} onClick={() => void run(async () => {
                 if (!window.confirm(`撤销「${device.name}」的授权？此设备将立即失去会话访问权限。`)) return;
                 const result = await command<{ status: string; message?: string }>("revoke", { deviceId: device.id });

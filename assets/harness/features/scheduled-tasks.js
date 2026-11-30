@@ -7,6 +7,7 @@ import { confirmAction } from "../ui/dialog.js";
 import { notice } from "../ui/notice.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../ui/select.js";
+import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
 import { api } from "./api.js";
 import {
   availableSessionInstances, sessionInstanceEnabled
@@ -39,14 +40,11 @@ async function action(path, payload) {
 }
 
 function formatDateTime(value) {
-  if (!Number.isFinite(value)) return "未安排";
-  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+  return formatUnifiedDateTime(value, { includeSeconds: false, fallback: "未安排" });
 }
 
 function toLocalInput(value) {
-  const date = new Date(Number.isFinite(value) ? value : Date.now() + 5 * 60 * 1000);
-  const pad = number => String(number).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatDateTimeLocalInput(Number.isFinite(value) ? value : Date.now() + 5 * 60 * 1000);
 }
 
 function fromLocalInput(value) {

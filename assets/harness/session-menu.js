@@ -1,5 +1,6 @@
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
+import { formatDurationMs } from "./format.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, updateSessionMenuAria } from "./background-tasks.js";
 
@@ -13,12 +14,9 @@ function element(tag, className = "", text = "") {
 }
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
 const finiteTime = value => Number.isFinite(value) && value >= 0;
+// 用户要求全站耗时统一为紧凑英文 d/h/m/s，子智能体与后台任务执行时间复用 formatDurationMs 整秒模式。
 function duration(ms) {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  if (seconds < 60) return `${seconds}秒`;
-  const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes}分 ${String(seconds % 60).padStart(2, "0")}秒`
-    : `${Math.floor(minutes / 60)}时 ${String(minutes % 60).padStart(2, "0")}分`;
+  return formatDurationMs(Math.max(0, Number(ms) || 0), { precision: "seconds", fallback: "0s" });
 }
 function menuResponse(value, threadId) {
   const validItem = item => item && nonempty(item.id);

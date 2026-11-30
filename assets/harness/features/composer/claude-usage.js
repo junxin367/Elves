@@ -9,6 +9,9 @@ import { closePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { connected, creating, pageLeaving, selectedId, session, sidebar, thread } from "../../core/state.js";
+import {
+  formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount
+} from "../../format.js";
 import { api } from "../api.js";
 import { fitComposerMetrics } from "./metrics.js";
 import { modelDefaults, selectedModel } from "./options-state.js";
@@ -158,36 +161,11 @@ function claudeUsageMaskAccount(account) {
   return at < 0 ? account : `${[...account.slice(0, at)].slice(0, 3).join("")}***${account.slice(at)}`;
 }
 function claudeUsageResetText(resetAt, now = Date.now()) {
-  if (resetAt == null) return "时间未知";
-  if (resetAt <= now) return "已到重置时间";
-  const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAt - now) / 60000));
-  // 用户要求将 Claude 额度重置倒计时从“x天/小时/分钟后”改为紧凑英文单位并固定在统计行右侧：
-  // 满 1 天显示“xd xh”（如 1d 2h，整天无剩余小时时显示“xd”）；
-  // 满 1 小时显示“xh xm”（如 3h 5m，整小时无剩余分钟时显示“xh”）；不足 1 小时显示“xm”。
-  if (totalMinutes >= 1440) {
-    const days = Math.floor(totalMinutes / 1440);
-    const hours = Math.floor((totalMinutes % 1440) / 60);
-    return hours ? `${days}d ${hours}h` : `${days}d`;
-  }
-  if (totalMinutes >= 60) {
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-    return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-  return `${totalMinutes}m`;
+  // 用户要求 5h/7d 重置倒计时沿用紧凑英文单位（xd xh / xh xm / xm），实现统一收敛在 format.js。
+  return formatQuotaResetCompact(resetAt, now);
 }
 function claudeUsageResetCountdownText(resetAt, now = Date.now()) {
-  if (resetAt == null) return "时间未知";
-  if (resetAt <= now) return "已到重置时间";
-  const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAt - now) / 60000));
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  const minutes = totalMinutes % 60;
-  const parts = [];
-  if (days) parts.push(`${days}天`);
-  if (days || hours) parts.push(`${hours}小时`);
-  parts.push(`${minutes}分钟`);
-  return parts.join("");
+  return formatQuotaResetDetailed(resetAt, now);
 }
 function claudeUsageTimeZone(value) {
   const timeZone = typeof value?.timeZone === "string" ? value.timeZone.trim() : "";
@@ -213,14 +191,13 @@ function claudeUsageResetTitle(value, resetAt) {
   const environmentTimeZone = claudeUsageEnvironmentTimeZone();
   if (!wslTimeZone && !(value?.source === "antigravity-native-usage" && value?.hostLocal === true && environmentTimeZone)) return "";
   try {
-    const format = timeZone => new Intl.DateTimeFormat("zh-CN", {
-      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
-      hour12: false, timeZone, timeZoneName: "short"
-    }).format(new Date(resetAt));
+    // 用户要求保留 WSL 原始时区，同时补充当前环境时区；两者统一使用 24 小时制 YYYY-MM-DD HH:mm 且不显示秒。
+    const format = timeZone => formatDateTime(resetAt, {
+      includeSeconds: false, timeZone, includeTimeZoneName: true
+    });
     if (!wslTimeZone) {
       return `${claudeUsageResetCountdownText(resetAt)}\n${format(environmentTimeZone)}（${environmentTimeZone}）`;
     }
-    // 用户要求保留 WSL 原始时区，同时补充转换到打开 Harness 的当前环境时区；两者都使用 24 小时制且不显示秒。
     const wslFormatted = format(wslTimeZone);
     const environment = environmentTimeZone
       ? `\n${format(environmentTimeZone)}（${environmentTimeZone}）` : "";
@@ -234,11 +211,13 @@ function claudeUsageNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 }
 function claudeUsageCompact(value, money = false) {
+  // Token 数量统一复用 formatTokenCount（k / M / B，至多 1 位小数去尾零）；金额仍保持两位小数。
+  if (!money) return formatTokenCount(value);
   if (!claudeUsageNumber(value)) return "—";
-  const unit = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]].find(([limit]) => value >= limit);
-  const text = unit ? `${(value / unit[0]).toFixed(money || unit[0] >= 1e6 ? 2 : 1)}${unit[1]}`
-    : money ? value.toFixed(2) : String(Math.round(value));
-  return money ? `$${text}` : text;
+  const unit = [[999_995_000_000, 1e12, "T"], [999_995_000, 1e9, "B"], [999_995, 1e6, "M"], [999.995, 1e3, "k"]]
+    .find(([limit]) => value >= limit);
+  const text = unit ? `${(value / unit[1]).toFixed(2)}${unit[2]}` : value.toFixed(2);
+  return `$${text}`;
 }
 function claudeUsageEstimatedTotal(used, usedPercentage) {
   // 用户要求预估整个窗口的总额度：已消耗 ÷ 原生已用比例；0% 或未知时不推测，不按经过时间外推。
@@ -448,7 +427,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     content.push(element("div", "muted", `额度信息异常：${claudeUsageState.failure.message}`));
   }
   if (windows[0]?.historical) content.push(element("div", "claude-usage-reset",
-    `上次记录 · ${new Date(windows[0].observedAt).toLocaleString("zh-CN", { hour12: false })}`));
+    `上次记录 · ${formatDateTime(windows[0].observedAt)}`));
   if (groups.length > 1 && activeGroup) {
     const tabs = element("div", "claude-usage-groups");
     tabs.setAttribute("role", "tablist");
@@ -487,8 +466,9 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
         claudeUsageNumber(tokens) ? claudeUsageCompact(tokens) : null].filter(x => x != null);
       if (!parts.length) continue;
       const item = element("span", `claude-usage-metric ${estimated ? "claude-usage-forecast" : "claude-usage-consumed"}`);
-      item.title = `${estimated ? "预估总额度（已消耗 ÷ 原生已用比例）" : "本窗口已消耗"}；${localLabel}；金额按公开模型价格估算`;
-      item.setAttribute("aria-label", `${estimated ? "预估总额度" : "已消耗"} ${parts.join(" / ")}${claudeUsageNumber(tokens) ? " Token" : ""}`);
+      const exactTokens = claudeUsageNumber(tokens) ? `；精确 ${formatExactTokenCount(tokens)} Token` : "";
+      item.title = `${estimated ? "预估总额度（已消耗 ÷ 原生已用比例）" : "本窗口已消耗"}；${localLabel}；金额按公开模型价格估算${exactTokens}`;
+      item.setAttribute("aria-label", `${estimated ? "预估总额度" : "已消耗"} ${parts.join(" / ")}${claudeUsageNumber(tokens) ? ` Token（精确 ${formatExactTokenCount(tokens)} Token）` : ""}`);
       item.append(icon(estimated ? "usageForecast" : "usageConsumed"), element("span", "",
         parts.length === 1 && claudeUsageNumber(tokens) ? `${parts[0]} Token` : parts[0]));
       if (parts.length === 2) item.append(element("span", "claude-usage-slash", "/"), element("span", "", parts[1]));

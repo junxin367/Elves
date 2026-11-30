@@ -14,6 +14,11 @@ import { marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { defaultSharedSettings } from "../assets/harness/features/settings/shared-state.js";
 import { messageActionState, renderMessageActions } from "../assets/harness/message-actions.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, taskNoticeText, updateSessionMenuAria, visibleTaskTurn } from "../assets/harness/background-tasks.js";
+import {
+  formatDate, formatDateTime, formatDateTimeLocalInput, formatDuration, formatDurationMs,
+  formatExactTokenCount, formatMessageTimestamp, formatQuotaResetCompact, formatQuotaResetDetailed,
+  formatResponsiveDateTimeParts, formatScheduledTime, formatTimeOnly, formatTokenCount
+} from "../assets/harness/format.js";
 
 test("会话命名设置保存消息或文字门槛，关闭后保留数值且不显示主题解释块", async () => {
   const source = await loadHarnessAppSource(), nodes = [], saves = [];
@@ -1033,7 +1038,7 @@ test("后台任务稍后补齐时间时原位更新文字与说明，零用时�
   const node = { textContent: "", title: "" };
   const context = rawVm.createContext({
     backgroundItems: [{ id: "a", elapsedMs: null }], backgroundTimes: [{ node, id: "a" }],
-    backgroundSampledAtMs: 0, backgroundClock: () => 0,
+    backgroundSampledAtMs: 0, backgroundClock: () => 0, formatDurationMs,
     finiteTime: value => Number.isFinite(value) && value >= 0
   });
   rawVm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf("function duration("),
@@ -1045,7 +1050,7 @@ test("后台任务稍后补齐时间时原位更新文字与说明，零用时�
   assert.equal(node.title, "未获取到任务开始时间");
   context.backgroundItems = [{ id: "a", elapsedMs: 0 }];
   context.updateBackgroundTimes();
-  assert.equal(node.textContent, "0秒");
+  assert.equal(node.textContent, "0s");
   assert.equal(node.title, "执行时间");
 });
 
@@ -3022,7 +3027,7 @@ test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区",
     assert.match(reset.title, /America\/Los_Angeles/);
     assert.match(reset.title, /\n/);
     assert.doesNotMatch(reset.title, /(?:WSL|当前环境)：/);
-    assert.match(reset.title, /\d{4}\/\d{2}\/\d{2}/, "hover 必须显示完整年月日");
+    assert.match(reset.title, /\d{4}-\d{2}-\d{2}/, "hover 必须显示完整年月日");
     assert.match(reset.title, /\d{2}:\d{2}/, "5 小时和 7 天窗口都必须显示具体时分");
     assert.match(reset.attributes["aria-label"], /重置时间：/);
   }
@@ -3059,7 +3064,7 @@ test("Claude 本地详情独立加载，不替换原生百分比，并按窗口�
   assert.equal(metric[0].children[1].textContent, "$12.84");
   assert.equal(metric[0].children[3].textContent, "684.2k");
   assert.equal(metric[1].children[1].textContent, "$53.50");
-  assert.equal(metric[1].children[3].textContent, "2.85M");
+  assert.equal(metric[1].children[3].textContent, "2.9M");
   assert.match(metric[1].title, /预估总额度/);
   assert.match(metric[1].attributes["aria-label"], /预估总额度/);
   const windows = context.claudeUsageWindows(context.claudeUsageState.value);
@@ -3072,7 +3077,8 @@ test("Claude 本地详情独立加载，不替换原生百分比，并按窗口�
   for (const invalid of [null, undefined, NaN, Infinity, -1, true, "100", 1e20])
     assert.equal(context.claudeUsageCompact(invalid), "—");
   assert.equal(context.claudeUsageCompact(0, true), "$0.00");
-  assert.equal(context.claudeUsageCompact(7900000), "7.90M");
+  assert.equal(context.claudeUsageCompact(7900000), "7.9M");
+  assert.equal(context.claudeUsageCompact(1240000000), "1.2B");
   assert.equal(context.claudeUsageResetText(context.Date.now() + 25 * 60000), "25m");
 });
 
@@ -3080,12 +3086,12 @@ test("Claude 预估总额度按未取整的原生已用比例反推，零值和�
   const { context, usage } = claudeUsageHarness();
   const estimate = context.claudeUsageEstimatedTotal, format = context.claudeUsageCompact;
   assert.equal(format(estimate(28.34, 12), true), "$236.17");
-  assert.equal(format(estimate(42530000, 12)), "354.42M");
+  assert.equal(format(estimate(42530000, 12)), "354.4M");
   const [window] = context.claudeUsageWindows(usage(12.4));
   assert.equal(window.used, 12);
   assert.equal(window.usedPercentage, 12.4);
   assert.equal(format(estimate(28.34, window.usedPercentage), true), "$228.55");
-  assert.equal(format(estimate(42530000, window.usedPercentage)), "342.98M");
+  assert.equal(format(estimate(42530000, window.usedPercentage)), "343M");
   assert.equal(estimate(28.34, 100), 28.34);
   assert.equal(estimate(0, 12), 0);
   for (const percent of [0, null, undefined, -1, 101, NaN, Infinity, true, "12"])
@@ -3141,7 +3147,7 @@ test("Claude 额度弹窗首帧显示普通读取携带的缓存详情，新鲜�
   assert.equal(metric[3].textContent, "684.2k");
   const forecast = h.nodes[0].children[1].children[2].children[0].children[1].children;
   assert.equal(forecast[1].textContent, "$53.50", "预测也直接使用缓存数字与原生比例计算");
-  assert.equal(forecast[3].textContent, "2.85M");
+  assert.equal(forecast[3].textContent, "2.9M");
   assert.equal(h.requests.length, 1, "普通读取已携带新鲜详情时不再发起本地扫描");
 });
 
@@ -3171,7 +3177,7 @@ test("Claude 切换实例会话在详情未到时直接渲染各自缓存，不�
     usage: claudeUsageWithMetrics(h, h.usage(52), 900000) });
   await flush();
   for (const [id, instanceId, remaining, tokens] of [
-    ["claude-a", "claude:wsl:a", "76%", "684.2k"], ["claude-b", "claude:wsl:b", "48%", "900.0k"],
+    ["claude-a", "claude:wsl:a", "76%", "684.2k"], ["claude-b", "claude:wsl:b", "48%", "900k"],
   ]) {
     c.selectedId = id; c.thread = null;
     c.displays.set(id, { id, backend: "claude", instanceId });
@@ -3245,9 +3251,9 @@ test("Claude 使用和预测单项先保留缓存，部分新数据不抹除金�
   h.trigger.onclick();
   const stats = h.nodes.at(-1).children[1].children[2].children[0].children;
   assert.equal(stats[0].children[1].textContent, "$12.84");
-  assert.equal(stats[0].children[3].textContent, "700.0k");
+  assert.equal(stats[0].children[3].textContent, "700k");
   assert.equal(stats[1].children[1].textContent, "$53.50");
-  assert.equal(stats[1].children[3].textContent, "2.92M");
+  assert.equal(stats[1].children[3].textContent, "2.9M");
   assert.equal(c.claudeUsageState.details.value.fiveHour.costObservedAtMs, oldAt);
   assert.equal(c.claudeUsageState.details.value.fiveHour.tokensObservedAtMs, c.Date.now());
   h.advance(120001);
@@ -3475,7 +3481,7 @@ test("模型容量优先于配置窗口，百分比和重连缓存沿用 Codex �
     compaction: { windowTokens: 600000, triggerPercent: 90 }, last: { totalTokens: 215496 } };
   context.rememberThreadDisplay({ id: "main", model: "gpt-6.1-sol", tokenUsage: usage });
   const text = context.contextUsageText();
-  assert.equal(text.value, "215.5k / 22%，1000k");
+  assert.equal(text.value, "215.5k / 22%，1M");
   assert.doesNotMatch(text.value, /600k|36%|配置容量/);
   assert.doesNotMatch(text.description, /原生报告|配置压缩|提前压缩/);
   assert.equal(Object.hasOwn(text, "compaction"), false);
@@ -3561,7 +3567,7 @@ test("Claude 与 Codex 共用单行容量弹层，不显示配置、比例或来
   context.updateContextUsage();
   assert.equal(ring.textContent, "22%");
   assert.equal(node.children.length, 1);
-  assert.equal(node.firstElementChild.textContent, "215.5k / 22%，1000k");
+  assert.equal(node.firstElementChild.textContent, "215.5k / 22%，1M");
   info = { modelContextWindow: null, last: { totalTokens: 215496 } };
   context.updateContextUsage();
   assert.equal(ring.textContent, "—");
@@ -9550,7 +9556,7 @@ test("Claude 压缩沿用同一正文行，状态和说明不写死执行器且�
   render({ ...base, status: "completed", completed: true, source: "automatic",
     preTokens: 21279, postTokens: 5086, durationMs: 105521 }, node);
   assert.match(node.textContent, /上下文已自动压缩/);
-  assert.match(node.attributes["aria-label"], /21,279[\s\S]*5,086[\s\S]*1 分 45.521 秒/);
+  assert.match(node.attributes["aria-label"], /压缩前：21\.3k\n压缩后：5\.1k[\s\S]*压缩耗时：1m45s/);
   render({ ...base, status: "interrupted", completed: true }, node);
   assert.match(node.textContent, /已中断/);
   render({ ...base, status: "failed", completed: true }, node);
@@ -9568,11 +9574,11 @@ test("同次压缩刷新和结束复用信息按钮，原位更新固定详情�
   assert.deepEqual(row.children, [symbol, label, info], "刷新不得移除再放回原按钮，否则浏览器仍会触发失焦");
   assert.equal(info.attributes["aria-expanded"], "true");
   assert.equal(updates.at(-1).trigger, info);
-  assert.match(updates.at(-1).text, /compression-model[\s\S]*20,000 Token/);
+  assert.match(updates.at(-1).text, /compression-model[\s\S]*压缩前：20k(?:\n|$)/);
   render({ ...item, status: "completed", completed: true, preTokens: 20000, postTokens: 1000 }, row);
   assert.equal(row.children[2], info);
   assert.equal(info.attributes["aria-expanded"], "true", "压缩完成只更新详情，不等同用户关闭");
-  assert.match(updates.at(-1).text, /已缩短[\s\S]*压缩后：1,000 Token/);
+  assert.match(updates.at(-1).text, /已缩短[\s\S]*压缩后：1k(?:\n|$)/);
   render({ ...item, id: "another-compaction" }, row);
   assert.notEqual(row.children[2], info, "不同压缩事件不能沿用旧气泡身份");
   assert.equal(row.children[2].attributes["aria-expanded"], "false");
@@ -9583,7 +9589,7 @@ test("压缩提示分行保留同次实际模型和统计，缺失字段不借�
   const node = render({ id: "compact", type: "contextCompaction", completed: true,
     compactionModel: "actual-compression-model", preTokens: 283393, postTokens: 9878, durationMs: 198244 });
   assert.match(node.attributes["aria-label"], /\n压缩模型：actual-compression-model\n/);
-  assert.match(node.attributes["aria-label"], /\n压缩前：283,393 Token\n压缩后：9,878 Token\n缩减：96.5%\n压缩耗时：3 分 18.244 秒/);
+  assert.match(node.attributes["aria-label"], /\n压缩前：283\.4k\n压缩后：9\.9k\n缩减：96\.5%\n压缩耗时：3m18s/);
   const info = node.children[2], click = { currentTarget: info, stopPropagation() { this.stopped = true; } };
   assert.equal(info.attributes["aria-expanded"], "false");
   assert.match(info.attributes.title, /\n压缩模型：actual-compression-model\n/);
@@ -9596,7 +9602,8 @@ test("压缩提示分行保留同次实际模型和统计，缺失字段不借�
   assert.deepEqual(opened, [info], "普通模型变更事件不展开压缩详情");
   const missing = render({ id: "missing", type: "contextCompaction", completed: true, postTokens: 0, durationMs: 0 });
   assert.match(missing.attributes["aria-label"], /压缩模型：未记录/);
-  assert.match(missing.attributes["aria-label"], /压缩后：0 Token/);
+  assert.match(missing.attributes["aria-label"], /压缩后：0\n/);
+  assert.match(missing.attributes["aria-label"], /压缩耗时：0ms/);
   assert.doesNotMatch(missing.attributes["aria-label"], /压缩前：|缩减：/);
   const invalid = render({ id: "invalid", type: "contextCompaction", completed: true,
     compactionModel: "invalid\nmodel", preTokens: 10, postTokens: 20, durationMs: -1 });
@@ -9617,10 +9624,10 @@ test("压缩详情按同次证据升级，AGY 两种来源都展示摘要用量�
     const chosen={ ...cp, compactionModel:"c", compactionModelSource:"specified" };
     const late=c.mergeItemProjection(c.mergeItemProjection(inferred,native),chosen);
     assert.deepEqual([late.compactionModel,late.compactionModelSource,late.durationMs],["b","native",1234]);
-    assert.match(render(inferred).attributes["aria-label"], /压缩模型：a（推定）\n记录时间：/);
+    assert.match(render(inferred).attributes["aria-label"], /压缩模型：a（推定）\n记录时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
     assert.match(render(chosen).attributes["aria-label"], /压缩模型：c（指定）/);
     const text=render(late).attributes["aria-label"];
-    assert.match(text,/摘要输入：120 Token\n摘要输出：0 Token\n压缩耗时：1.234 秒（实测）/);
+    assert.match(text,/摘要输入：120\n摘要输出：0\n压缩耗时：1\.23s（实测）/);
     assert.doesNotMatch(text,/压缩前|压缩后|缩减/);
     assert.doesNotMatch(render(cp).attributes["aria-label"],/压缩耗时/);
   }
@@ -9788,7 +9795,7 @@ test("AGY 自动压缩按原生锚点渲染一次，摘要输出不能冒充压�
   assert.deepEqual(Array.from(turn.items,i=>i.id),["input",event.id,"reply"]);
   const node = compactionRenderer()(turn.items[1]);
   assert.equal(node.textContent,"上下文已自动压缩");
-  assert.match(node.attributes["aria-label"], /记录时间：.+\n摘要输入：515,517 Token\n摘要输出：6,665 Token/);
+  assert.match(node.attributes["aria-label"], /记录时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n摘要输入：515\.5k\n摘要输出：6\.7k/);
   assert.doesNotMatch(node.attributes["aria-label"],/压缩后：|缩减：|用时：/);
 });
 
@@ -19073,14 +19080,15 @@ function composerMetricsHarness({ animate = false, reducedMotion = false } = {})
 
 test("会话底栏统计按步数在前展示，百万与千单位一致，未知和非法字段不伪装为零", async () => {
   const h = composerMetricsHarness(), c = h.context;
-  assert.equal(c.composerMetricsCompact(1000000), "1m");
+  assert.equal(c.composerMetricsCompact(1000000000), "1B");
+  assert.equal(c.composerMetricsCompact(1000000), "1M");
   assert.equal(c.composerMetricsCompact(12400), "12.4k");
   assert.equal(c.composerMetricsCompact(null), "—");
   c.syncComposerMetrics();
   assert.equal(h.node.hidden, true, "尚无实测数据时不显示统计底栏");
   assert.equal(h.text(), "");
   h.complete(); await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   assert.equal(h.node.hidden, false);
   for (const invalid of [-1, NaN, Infinity, "20", true, Number.MAX_SAFE_INTEGER + 1])
     assert.equal(c.normalizeComposerMetrics(h.value({ steps: invalid })).steps, null);
@@ -19095,11 +19103,11 @@ test("会话底栏统计按步数在前展示，百万与千单位一致，未�
 test("Token hover 按当前轮次单行展示实测字段，未返回字段整项隐藏", async () => {
   const h = composerMetricsHarness(), c = h.context;
   c.syncComposerMetrics(); h.complete(); await h.flush();
-  assert.equal(h.node.title, "首 Token 时间 1.24 秒 · 本轮耗时 18s · 缓存命中率 96.8%");
+  assert.equal(h.node.title, "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
   assert.doesNotMatch(h.node.title, /输入：|输出：|模型调用|会话累计/);
   h.advance(2001); c.syncComposerMetrics();
   h.complete(1, { firstTokenMs: 1, durationMs: null, cacheHitRate: null }); await h.flush();
-  assert.equal(h.node.title, "首 Token 时间 1 毫秒");
+  assert.equal(h.node.title, "首 Token 时间 1ms");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { firstTokenMs: null, durationMs: null, cacheHitRate: null }); await h.flush();
   assert.equal(h.node.title, "");
@@ -19127,13 +19135,13 @@ test("Token hover 只展示本轮工具实测区间并集和去重后的上下�
   ] });
   c.syncComposerMetrics(); h.complete(); await h.flush();
   assert.match(h.node.title, /工具耗时 8s（按事件计时） · 上下文压缩耗时 3s（按事件计时）$/u);
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m", "新增数据不进入底栏");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "新增数据不进入底栏");
   assert.equal(h.requests.length, 1, "新增数据不发起额外读取");
   turn.itemsComplete = false; c.messageVersion++; c.renderComposerMetrics();
   assert.doesNotMatch(h.node.title, /工具耗时|压缩耗时/u);
   turn.itemsComplete = true; turn.items = [tool("zero", { startedAtMs: 2000, completedAtMs: 2000 })];
   c.messageVersion++; c.renderComposerMetrics();
-  assert.match(h.node.title, /工具耗时 0 毫秒$/u, "同一个轮次对象发生实时变化后仍重新计算");
+  assert.match(h.node.title, /工具耗时 0ms$/u, "同一个轮次对象发生实时变化后仍重新计算");
   c.turns.set("next-turn", { id: "next-turn", items: turn.items }); c.renderComposerMetrics();
   assert.equal(h.node.title, "", "等新轮统计时不沿用上一轮的 hover");
 
@@ -19145,7 +19153,7 @@ test("Token hover 只展示本轮工具实测区间并集和去重后的上下�
     compact("legacy-mixed-clocks", { backend: "claude", startedAtMs: 2000, completedAtMs: 3100 }),
   ];
   ctx.syncComposerMetrics(); claude.complete(0, { source: "claude-native" }); await claude.flush();
-  assert.match(claude.node.title, /工具耗时 250 毫秒（调用至结果）$/u);
+  assert.match(claude.node.title, /工具耗时 250ms（调用至结果）$/u);
   assert.doesNotMatch(claude.node.title, /上下文压缩耗时/u);
 });
 
@@ -19159,7 +19167,7 @@ test("缓存倒计时在总 Token 后显示，满一分钟用分钟，到期隐�
     assert.equal(c.composerMetricsCacheCountdown({ cacheExpiresAtMs: expiry }), null);
   c.syncComposerMetrics(); h.complete(0, { cacheRemainingMs: 59_000, cacheObservedAtMs: 12,
     cacheExpirySource: "response" }); await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m  缓存 59秒");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M  缓存 59秒");
   assert.match(h.node.children.at(-1).title, /响应缓存明细估算/);
   const tick = () => {
     const id = c.composerMetricsState.cacheTimer, task = h.timers.get(id);
@@ -19169,7 +19177,7 @@ test("缓存倒计时在总 Token 后显示，满一分钟用分钟，到期隐�
   assert.match(h.text(), /缓存 58秒$/);
   assert.equal(h.requests.length, 1, "本地倒计时不触发统计请求");
   h.advance(58_000); tick();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   assert.equal(c.composerMetricsState.cacheTimer, null);
 });
 
@@ -19226,7 +19234,7 @@ test("Token hover 本轮耗时沿用目标的天时分秒格式", async () => {
   for (const [index, [durationMs, expected]] of cases.entries()) {
     h.advance(2001); c.syncComposerMetrics();
     h.complete(index, { durationMs }); await h.flush();
-    assert.equal(h.node.title, `首 Token 时间 1.24 秒 · 本轮耗时 ${expected} · 缓存命中率 96.8%`);
+    assert.equal(h.node.title, `首 Token 时间 1.24s · 本轮耗时 ${expected} · 缓存命中率 96.8%`);
   }
 });
 
@@ -19246,7 +19254,7 @@ test("侧边会话按自身身份读取 Token 统计，主会话迟到回执不�
   h.complete(2, { source: "codex-side", turnId: "side-turn", steps: 2, turnTokens: 400, totalTokens: 400,
     tokensPerSecond: 25, firstTokenMs: 1000, durationMs: 4000, cacheHitRate: 0.4 }); await h.flush();
   assert.equal(h.text(), "25tk/s  本轮 2步 400  总 400");
-  assert.equal(h.node.title, "首 Token 时间 1 秒 · 本轮耗时 4s · 缓存命中率 40%");
+  assert.equal(h.node.title, "首 Token 时间 1s · 本轮耗时 4s · 缓存命中率 40%");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(3, { source: "codex-side", turnId: "side-turn", steps: null, turnTokens: null,
     totalTokens: null, tokensPerSecond: null, totalIncomplete: true }); await h.flush();
@@ -19285,7 +19293,7 @@ test("会话底栏统计切换实例和授权后中止旧请求，迟到结果�
   h.complete(0); await h.flush();
   assert.equal(c.composerMetricsState.value, null);
   h.complete(1, { source: "claude-native" }); await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   assert.equal(h.remembered.length, 1);
   assert.equal(h.remembered[0].value.id, "claude-thread-b");
 });
@@ -19295,25 +19303,25 @@ test("会话底栏统计新轮次保留上一轮数据，拒绝错会话响应�
   c.syncComposerMetrics(); h.complete(); await h.flush();
   c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
   c.syncComposerMetrics();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   assert.equal(h.node.title, "", "新轮次尚未返回时不把上一轮摘要标成本轮");
   h.requests[1].resolve({ ok: true, backend: "codex", threadId: "other-thread", metrics: h.value({ turnId: "next" }) });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { turnId: "next", inputTokens: null, outputTokens: null, turnTokens: null, steps: null,
     durationMs: 500, tokensPerSecond: null });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current", "仅有累计值不能覆盖上一轮统计");
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(3, { turnId: "next", inputTokens: 1200, outputTokens: 100, turnTokens: 1300,
     steps: 1, totalTokens: 5001300, tokensPerSecond: 100 });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "next");
-  assert.equal(h.text(), "100tk/s  本轮 1步 1.3k  总 5m");
-  assert.equal(h.node.title, "首 Token 时间 1.24 秒 · 本轮耗时 18s · 缓存命中率 96.8%");
+  assert.equal(h.text(), "100tk/s  本轮 1步 1.3k  总 5M");
+  assert.equal(h.node.title, "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
 });
 
 test("会话底栏统计空数据保持隐藏，部分数据仅展示已知项且保留真实零值", async () => {
@@ -19343,12 +19351,12 @@ test("Codex、Claude 和 AGY 新轮次的空响应及失败都保留上一轮统
     c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
     c.syncComposerMetrics();
     h.requests[1].resolve({ ok: true, threadId: c.selectedId, backend, metrics: null }); await h.flush();
-    assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+    assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
     assert.equal(h.remembered.length, 1);
     h.advance(2001); c.syncComposerMetrics();
     h.requests[2].reject(new Error("新轮次统计暂不可用")); await h.flush();
     assert.equal(h.node.hidden, false);
-    assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+    assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
     assert.equal(c.composerMetricsState.value.turnId, "turn-current");
   }
 });
@@ -19406,7 +19414,7 @@ test("会话底栏统计读取失败保留最后实测值，离页停止轮询�
   c.syncComposerMetrics(); h.complete(); await h.flush();
   h.advance(2001); c.syncComposerMetrics();
   h.requests[1].reject(new Error("暂时不可用")); await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
   c.document.hidden = true; c.syncComposerMetrics();
   assert.equal(h.node.hidden, true);
   assert.equal(h.timers.size, 0);
@@ -19425,7 +19433,7 @@ test("会话底栏统计离线中止读取，旧回执不回写且重新连接�
   c.connected = true; c.syncComposerMetrics();
   assert.equal(h.requests.length, 2);
   h.complete(1); await h.flush();
-  assert.equal(h.text(), "48tk/s  本轮 20步 1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
 });
 
 test("Token 数字从个位开始向上滚动到 11，下降时反向经过数字且首次显示不补零", async () => {
@@ -19506,7 +19514,7 @@ test("Token 减少动态效果时直接更新，等待新轮次数据也不会�
   assert.equal(h.animations.length, 0, "保留上一轮时不重播旧数字");
   h.complete(1, { turnId: "next", steps: 21, turnTokens: 1100000 }); await h.flush();
   assert.ok(h.animations.length > 0);
-  assert.equal(h.text(), "48tk/s  本轮 21步 1.1m  总 5m");
+  assert.equal(h.text(), "48tk/s  本轮 21步 1.1M  总 5M");
 });
 
 function promptEndFocusHarness() {
@@ -21317,6 +21325,7 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   const context = rawVm.createContext({
     Date: class extends Date { static now() { return tick; } },
     Math, Number, Object, Array, Set, Map, JSON, Intl, AbortController,
+    formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount,
     setTimeout() { return 1; }, clearTimeout() {},
     $: selector => selector === "#claude-usage" ? trigger : selector === "#prompt" ? makeNode("textarea") : null,
     element: makeNode,
@@ -21475,9 +21484,9 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   assert.equal(tabs.children.length, 2);
   const firstSectionStats = tipNode.children[2].children[2].children[0];
   assert.equal(firstSectionStats.children[0].children[1].textContent, "$3.25");
-  assert.equal(firstSectionStats.children[0].children[3].textContent, "1.63M");
+  assert.equal(firstSectionStats.children[0].children[3].textContent, "1.6M");
   assert.equal(firstSectionStats.children[1].children[1].textContent, "$20.00");
-  assert.equal(firstSectionStats.children[1].children[3].textContent, "10.00M");
+  assert.equal(firstSectionStats.children[1].children[3].textContent, "10M");
 
   // 点击弹层分组切换到 Claude · GPT：未开始计时窗口显示“未开始”
   tabs.children[1].onclick();
@@ -22151,15 +22160,16 @@ test("缓存写入的三种计价档只显示一格，先合计原始费用再�
     return root.children[1].children[0].children.map(r => [r.dataset.slot, r.textContent]);
   };
   assert.deepEqual(render(rows, 12_903_000), [
-    ["input","输入12.8m / $38.40"], ["output","输出0 / $0.00"], ["read","缓存读取0 / $0.00"],
-    ["write","缓存写入103k / $0.01"], ["total","合计12.9m / $38.41"]
+    ["input","输入12.8M / $38.40"], ["output","输出0 / $0.00"], ["read","缓存读取0 / $0.00"],
+    ["write","缓存写入103k / $0.01"], ["total","合计12.9M / $38.41"]
   ]);
   const zero = rows.filter(r => !r.kind.startsWith("cacheWrite"));
   zero.push({kind:"cacheWrite5m",tokens:0,costUsd:0});
   assert.deepEqual(render(zero,12_800_000).map(([k]) => k), ["input","output","read","total"]);
   assert.equal(c.composerMetricsFee(.00499), "<$0.01");
   assert.equal(c.composerMetricsFee(.005), "$0.01");
-  assert.equal(c.composerMetricsCompact(999950), "1m");
+  assert.equal(c.composerMetricsCompact(999950), "1M");
+  assert.equal(c.composerMetricsCompact(999950000), "1B");
 });
 
 test("生成耗时仅使用同轮原生输出区间，旧 API 耗时、缺失或换轮均不补算", async () => {
@@ -22301,4 +22311,115 @@ test("任务清单正文起始滚动不被清单接管，释放后撤销所有�
   assert.equal(h.root.listeners.size, 0);
   assert.equal(h.window.listeners.size, 0);
   assert.equal(h.document.listeners.size, 0);
+});
+
+test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {
+  // 1. Token 简写（含 B 单位与边界进位，不出现 1000k / 1000M）
+  for (const [input, expected] of [
+    [0, "0"], [120, "120"], [999, "999"], [999.4, "999"], [999.5, "1k"],
+    [1000, "1k"], [9878, "9.9k"], [12400, "12.4k"], [283393, "283.4k"],
+    [999949, "999.9k"], [999950, "1M"], [1000000, "1M"], [7900000, "7.9M"], [12800000, "12.8M"],
+    [999949999, "999.9M"], [999950000, "1B"], [1000000000, "1B"], [1240000000, "1.2B"], [12800000000, "12.8B"],
+  ]) {
+    assert.equal(formatTokenCount(input), expected, `formatTokenCount(${input})`);
+  }
+  for (const invalid of [null, undefined, NaN, Infinity, -1, "100", Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(formatTokenCount(invalid), "—");
+    assert.equal(formatExactTokenCount(invalid), "—");
+  }
+  assert.equal(formatExactTokenCount(283393), "283,393");
+
+  // 2. B 单位支持底栏滚轮动画同单位逐位滚动与 M -> B 跨单位整体过渡
+  const h = composerMetricsHarness({ animate: true }), c = h.context, rollState = {};
+  const node = c.composerMetricNumber(rollState, "total", 999_900_000, c.composerMetricsCompact);
+  assert.equal(node.textContent, "999.9M");
+  const beforeCross = h.animations.length;
+  c.composerMetricNumber(rollState, "total", 1_000_000_000, c.composerMetricsCompact);
+  assert.equal(node.textContent, "1B");
+  assert.equal(h.animations.length, beforeCross + 1, "M -> B 跨单位应触发整体过渡");
+  const beforeRoll = h.animations.length;
+  c.composerMetricNumber(rollState, "total", 1_200_000_000, c.composerMetricsCompact);
+  assert.equal(node.textContent, "1.2B");
+  assert.ok(h.animations.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"), "B 单位内变化应逐位滚动");
+
+  // 3. 精确耗时与整秒耗时
+  for (const [ms, expected] of [
+    [0, "0ms"], [1, "1ms"], [250, "250ms"], [999, "999ms"], [999.6, "1s"],
+    [1000, "1s"], [1234, "1.23s"], [1240, "1.24s"], [1500, "1.5s"],
+    [59994, "59.99s"], [59995, "1m"], [60000, "1m"], [61000, "1m1s"],
+    [198244, "3m18s"], [5876390, "1h37m56s"], [90061000, "1d1h1m1s"],
+  ]) {
+    assert.equal(formatDurationMs(ms), expected, `formatDurationMs(${ms})`);
+  }
+  assert.equal(formatDurationMs(0, { precision: "seconds", minSeconds: 1 }), "1s");
+  assert.equal(formatDurationMs(999, { precision: "seconds", minSeconds: 1 }), "1s");
+  assert.equal(formatDurationMs(92345, { precision: "seconds" }), "1m32s");
+  assert.equal(formatDuration(90061), "1d1h1m1s");
+  assert.equal(formatDuration(-1), null);
+
+  // 4. 24 小时制补零日期时间（含午夜 00 点防 24:xx 回归、指定时区、响应式三档、定时发送、消息气泡）
+  const localMidnight = new Date(2026, 2, 5, 0, 5, 9).getTime();
+  assert.equal(formatDateTime(localMidnight), "2026-03-05 00:05:09");
+  assert.equal(formatDateTime(localMidnight, { includeSeconds: false }), "2026-03-05 00:05");
+  assert.equal(formatDateTime(localMidnight, { includeYear: false }), "03-05 00:05:09");
+  assert.equal(formatDate(localMidnight), "2026-03-05");
+  assert.equal(formatTimeOnly(localMidnight), "00:05:09");
+  assert.equal(formatTimeOnly(localMidnight, { includeSeconds: false }), "00:05");
+  assert.equal(formatDateTimeLocalInput(localMidnight), "2026-03-05T00:05");
+  assert.deepEqual(formatResponsiveDateTimeParts(localMidnight), {
+    fullDate: "2026-03-05 ",
+    shortDate: "03-05 ",
+    time: "00:05:09",
+    full: "2026-03-05 00:05:09",
+    iso: new Date(localMidnight).toISOString(),
+  });
+  const utcMidnight = Date.UTC(2026, 2, 5, 0, 5, 9);
+  assert.equal(formatDateTime(utcMidnight, { includeSeconds: false, timeZone: "UTC", includeTimeZoneName: true }), "2026-03-05 00:05 UTC");
+  assert.equal(formatDateTime(0, { fallback: "-" }), "-");
+  assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime()), "今天 00:05");
+  assert.equal(formatScheduledTime(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime()), "3月5日 00:05");
+  const msgSameDay = formatMessageTimestamp(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime());
+  assert.equal(msgSameDay.text, "00:05");
+  assert.equal(msgSameDay.title, "2026-03-05 00:05:09");
+  const msgOtherDay = formatMessageTimestamp(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime());
+  assert.equal(msgOtherDay.text, "星期四00:05");
+  assert.equal(msgOtherDay.title, "2026-03-05 00:05:09");
+  assert.equal(formatQuotaResetCompact(1000 + 25 * 60000, 1000), "25m");
+  assert.equal(formatQuotaResetDetailed(1000 + 138 * 60000, 1000), "2小时18分钟");
+
+  // 5. 活动摘要与目标卡片均使用统一格式（活动保持 1s 下限、目标显示简写并在 title 保留精确值）
+  const activityCtx = vm.createContext({ pageLeaving: false, session: null, currentThreadDisplay: () => null });
+  vm.runInContext(sourceSection("function finalMessageIndex(", "function updateActivitySummary("), activityCtx);
+  assert.equal(activityCtx.activityPresentation({ id: "t1", status: "completed", durationMs: 0, items: [] }, false).text, "用时 1s");
+  assert.equal(activityCtx.activityPresentation({ id: "t2", status: "completed", durationMs: 92345, items: [] }, false).text, "用时 1m32s");
+  assert.equal(activityCtx.activityPresentation({ id: "t3", status: "inProgress", turnStartedAtMs: 1000, items: [] }, true, 1200).text, "已处理 1s");
+  const goalRows = new Map(["tokens-used", "token-budget", "tokens-remaining", "iterations", "duration"]
+    .map(key => [key, { hidden: false, output: {}, querySelector() { return this.output; } }]));
+  const goalRoot = { querySelector: selector => selector === ".goal-metrics" ? {} : goalRows.get(selector.replace(".goal-metric-", "")) };
+  const goalCtx = vm.createContext({ nativeConnectionVersion: 1, updateGoalDurationView: () => "1m32s", syncGoalLiveTimer() {} });
+  vm.runInContext(sourceSection("function formatGoalTokens(", "let goalLiveTimer =")
+    + sourceSection("function updateGoalL", "let selected"), goalCtx);
+  goalCtx.updateGoalLiveView(goalRoot, { source: "codex", status: "active", tokensUsed: 1_240_000_000, tokenBudget: 2_000_000_000 });
+  assert.equal(goalRows.get("tokens-used").output.textContent, "1.2B");
+  assert.equal(goalRows.get("tokens-used").output.title, "1,240,000,000 Token");
+  assert.equal(goalRows.get("token-budget").output.textContent, "2B");
+  assert.equal(goalRows.get("tokens-remaining").output.textContent, "760M");
+
+  // 6. 校验独立代理管理器 lib/format.ts 与工作区 format.js 的输出完全一致
+  const managerFormatTs = await readFile(new URL("../apps/elves-management/src/lib/format.ts", import.meta.url), "utf8");
+  const { loadTypeScript } = await import("./harness-undeclared-names.mjs");
+  const ts = loadTypeScript(new URL("../apps/elves-management/package.json", import.meta.url));
+  assert.ok(ts, "管理端 TypeScript 编译器可用");
+  const js = ts.transpileModule(managerFormatTs, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mod = { exports: {} };
+  rawVm.runInNewContext(js, { exports: mod.exports, module: mod, Date, Number, Math, String, Intl });
+  const m = mod.exports;
+  for (const v of [0, 999, 999.5, 12400, 999949, 999950, 7900000, 999949999, 999950000, 1240000000])
+    assert.equal(m.formatTokenCount(v), formatTokenCount(v));
+  for (const ms of [0, 250, 999.6, 1234, 59995, 61000, 198244, 5876390, 90061000])
+    assert.equal(m.formatDurationMs(ms), formatDurationMs(ms));
+  assert.equal(m.formatDateTime(localMidnight), formatDateTime(localMidnight));
+  assert.equal(m.formatDateTime(localMidnight, { includeYear: false }), formatDateTime(localMidnight, { includeYear: false }));
+  assert.equal(m.formatDate(localMidnight), formatDate(localMidnight));
+  assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });

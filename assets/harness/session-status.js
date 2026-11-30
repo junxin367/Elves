@@ -1,16 +1,13 @@
 // 主列表、侧边列表与侧边标签共用的会话状态；只做展示判断，不授予发送、删除或审批权限。
 import { normalizeBackgroundTasks, backgroundTaskCount } from "./background-tasks.js";
+import { formatScheduledTime } from "./format.js";
 
 // 用户确认：占用 > 审批 > 回复 > 前台执行 > 异常 > 未读 > 后台任务 > 定时 > 空闲。
 // waiting 仅保留给旧快照或类型未明的待处理请求，不把未知类型猜成审批。
 const stateIcons = { occupied: "sessionLock", approval: "textCheck", reply: "chatMore", waiting: "chatMore",
   active: null, error: "warning", unread: null, background: "terminal", scheduled: "clock", idle: null };
 export function sessionScheduledTimeLabel(value) {
-  if (!Number.isFinite(value)) return "未设置时间";
-  const date = new Date(value), now = new Date();
-  const time = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" }).format(date);
-  return date.toDateString() === now.toDateString()
-    ? `今天 ${time}` : `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
+  return formatScheduledTime(value);
 }
 export function sessionAttentionState(item) {
   // 用户选定外部客户端占用优先显示闭合锁；只接受后台明确证据，设备只读及 Elves 自己持有不算占用。

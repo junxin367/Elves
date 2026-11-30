@@ -7,6 +7,7 @@ import { confirmAction } from "../ui/dialog.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { notice } from "../ui/notice.js";
+import { formatDateTime, formatTimeOnly } from "../format.js";
 import { api } from "./api.js";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -1329,7 +1330,7 @@ export function mountRemoteAccessPage(root) {
     zrokErrorEl.textContent = showZrokError ? zrok.error : "";
     const showRetryWait = zrok?.state === "retry_wait" && Boolean(zrok?.retryAtMs);
     zrokRetryEl.hidden = !showRetryWait;
-    zrokRetryEl.textContent = showRetryWait ? `将在 ${new Date(zrok.retryAtMs).toLocaleTimeString()} 自动重试。` : "";
+    zrokRetryEl.textContent = showRetryWait ? `将在 ${formatTimeOnly(zrok.retryAtMs)} 自动重试。` : "";
 
     // FRP 表单 & 主链路操作栏
     const frpDownloading = primary?.frp?.state === "downloading";
@@ -1465,10 +1466,10 @@ export function mountRemoteAccessPage(root) {
         const row = element("div", "remote-access-device");
         const deviceIcon = icon("smartphone");
         const info = element("div", "remote-access-device-info");
-        const expiryText = device.expiresAtMs > oneYearLater ? "长期有效" : new Date(device.expiresAtMs).toLocaleString();
+        const expiryText = device.expiresAtMs > oneYearLater ? "长期有效" : formatDateTime(device.expiresAtMs);
         info.append(
           element("strong", "", device.name || "未命名设备"),
-          element("small", "", `到期：${expiryText} · 最近访问：${new Date(device.lastSeenAtMs).toLocaleString()}`)
+          element("small", "", `到期：${expiryText} · 最近访问：${formatDateTime(device.lastSeenAtMs)}`)
         );
         const revokeButton = button("撤销", `撤销 ${device.name || "设备"} 授权`, () => void revokeDevice(device), "text-button remote-device-revoke");
         revokeButton.prepend(icon("trash"));

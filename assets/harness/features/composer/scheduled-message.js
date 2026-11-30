@@ -8,6 +8,7 @@ import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../..
 import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
+import { formatDateTimeLocalInput } from "../../format.js";
 import { api, receiptResultState } from "../api.js";
 import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
   snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
@@ -51,11 +52,8 @@ function editBlock(message) {
 export function scheduledMessagesSupported() {
   return session?.capabilities?.scheduledMessages === true;
 }
-function pad(value) { return String(value).padStart(2, "0"); }
 function localInputValue(value) {
-  const date = new Date(value);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatDateTimeLocalInput(value);
 }
 function inputValueMs(value) {
   const timestamp = Date.parse(value);

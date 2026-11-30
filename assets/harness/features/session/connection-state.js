@@ -2,6 +2,7 @@
 
 import { remoteChannelRoutes, setRemoteChannelMeasurements } from "../../channels.js";
 import { recordDiagnostic } from "../../diagnostics.js";
+import { formatDurationMs } from "../../format.js";
 import { $ } from "../../ui/dom.js";
 import { loadSidebar, reloadThread, selectThread } from "../../core/actions.js";
 import { connected, creating, nativeConnectionVersion, pageLeaving, selectedId, session } from "../../core/state.js";
@@ -115,7 +116,7 @@ function renderConnectionLatency(node, { connected, measured, measurements, dual
   if (dual) {
     const rows = measurements.map(({ name, measurement }) => {
       const row = document.createElement("span");
-      const status = !connected ? probing ? "正在探测…" : "连接中断" : ready(measurement) ? `${Math.round(measurement.milliseconds)} ms`
+      const status = !connected ? probing ? "正在探测…" : "连接中断" : ready(measurement) ? formatDurationMs(measurement.milliseconds)
         : measurement?.status === "unavailable" ? "暂不可用" : "测量中…";
       row.className = `connection-route ${ready(measurement) ? "online" : measurement?.status === "unavailable" || !connected ? "unavailable" : "pending"}`;
       row.textContent = `${name} ${status}`;
@@ -124,7 +125,7 @@ function renderConnectionLatency(node, { connected, measured, measurements, dual
     node.replaceChildren(...rows);
   } else {
     node.textContent = !connected ? probing ? "正在探测…" : "连接中断 · 自动重连"
-      : measured ? `${Math.round(measured.milliseconds)} ms` : "连接中…";
+      : measured ? formatDurationMs(measured.milliseconds) : "连接中…";
   }
   const online = dual ? connected && measurements.some(({ measurement }) => ready(measurement)) : !!measured;
   node.classList.toggle("dual-channel", dual);

@@ -1,4 +1,5 @@
 import { activePopup, closePopup, togglePopup } from "./ui/popup.js";
+import { formatMessageTimestamp } from "./format.js";
 
 export function nativeMessageSentAtMs(item) {
   const value = item?.sentAtMs ?? item?.messageMetadata?.sentAtMs;
@@ -71,19 +72,11 @@ export function renderMessageActions(root, item, options, callbacks) {
     button.onclick = () => handler(binding.item);
     return button;
   };
-  const date = state.sentAtMs == null ? null : new Date(state.sentAtMs);
-  const now = date == null ? null : new Date();
-  const sameDay = date != null
-    && date.getFullYear() === now.getFullYear()
-    && date.getMonth() === now.getMonth()
-    && date.getDate() === now.getDate();
-  const clock = date == null ? null
-    : new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
-  const time = date == null ? null : element("time", "message-time", sameDay ? clock
-    : `${new Intl.DateTimeFormat("zh-CN", { weekday: "long" }).format(date)}${clock}`);
+  const timestamp = formatMessageTimestamp(state.sentAtMs);
+  const time = timestamp == null ? null : element("time", "message-time", timestamp.text);
   if (time) {
-    time.dateTime = date.toISOString();
-    time.title = date.toLocaleString("zh-CN");
+    time.dateTime = timestamp.iso;
+    time.title = timestamp.title;
   }
   if (user && time) panel.append(time);
   if (state.canCopy) panel.append(action("copy", user ? "复制用户消息" : "复制回复", callbacks.copy));

@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js", "session-status.js", "background-tasks.js"];
+  const files = ["app.js", "format.js", "session-status.js", "background-tasks.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -135,9 +135,18 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       if (!Object.hasOwn(context, "sidebarVersion")) context.sidebarVersion = 0;
       definitions.push(section("function forEachSidebarThread(", "function normalizeTurnOutcome("));
     }
+    const formatNames = [
+      "formatTokenCount", "formatExactTokenCount", "formatDuration", "formatDurationMs",
+      "formatQuotaResetCompact", "formatQuotaResetDetailed", "formatDateTime", "formatDate",
+      "formatTimeOnly", "formatDateTimeLocalInput", "formatResponsiveDateTimeParts",
+      "formatScheduledTime", "formatMessageTimestamp"
+    ];
     if (["sessionAttentionState", "sessionScheduledLabel", "sessionWaitingLabel", "sessionStatusPresentation",
       "sessionScheduledTimeLabel", "normalizeSessionStatus"].some(missing)) {
-      // 状态展示复用真实后台任务规范化，片段测试也装配同一依赖，不能用空桩隐藏后台优先级问题。
+      // 状态展示复用真实后台任务规范化与统一时间格式化，片段测试也装配同一依赖，不能用空桩隐藏优先级或时间问题。
+      const format = runInContext(`(() => {${moduleText("format.js")}
+        return { ${formatNames.join(", ")} };})()`, context);
+      for (const name of formatNames) if (!Object.hasOwn(context, name)) context[name] = format[name];
       const background = runInContext(`(() => {${moduleText("background-tasks.js")}
         return { normalizeBackgroundTasks, backgroundTaskCount };})()`, context);
       for (const name of ["normalizeBackgroundTasks", "backgroundTaskCount"])
@@ -145,7 +154,11 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       definitions.push(moduleText("session-status.js"));
     }
     if (missing("localAppearance")) definitions.push(section("function localAppearance(", "function legacySharedAppearance("));
-    if (missing("formatDuration")) definitions.push(section("function formatDuration("));
+    if (formatNames.some(missing)) {
+      const format = runInContext(`(() => {${moduleText("format.js")}
+        return { ${formatNames.join(", ")} };})()`, context);
+      for (const name of formatNames) if (!Object.hasOwn(context, name)) context[name] = format[name];
+    }
     // 接入 Antigravity 后，被截取片段会引用下列跨区间辅助函数；默认装入真实实现，用例显式提供的同名桩优先。
     const define = (name, start, end) => {
       if (!Object.hasOwn(context, name)) definitions.push(section(start, end));

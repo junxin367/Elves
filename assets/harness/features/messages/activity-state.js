@@ -1,6 +1,7 @@
 // 活动分组状态：已渲染活动与计时器、最终消息定位，以及活动摘要更新。
 
 import { pageLeaving, session } from "../../core/state.js";
+import { formatDurationMs } from "../../format.js";
 import { claudeToolPresentation, genericToolPresentation, reasoningPreviewText } from "./item-presentation.js";
 import { skillReadInfo } from "./tool-info.js";
 import { textContent } from "./user-content.js";
@@ -64,9 +65,8 @@ export function activityPresentation(turn, running, now = Date.now()) {
   }
   if (duration == null) return { text: "活动", ticking: false, live };
   const prefix = live ? "已处理" : "用时";
-  // 用户要求会话活动耗时从 1 秒开始显示；只调整展示秒数，保留原始毫秒耗时和真实计时状态。
-  const seconds = Math.max(1, Math.floor(duration / 1000)), minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60);
-  const time = `${hours ? `${hours}小时` : ""}${minutes % 60 ? `${minutes % 60}分` : ""}${seconds % 60 || !minutes ? `${seconds % 60}秒` : ""}`;
+  // 用户要求会话活动耗时从 1 秒开始显示，且全站耗时统一为紧凑英文 d/h/m/s；只调整展示秒数下限，保留原始毫秒耗时。
+  const time = formatDurationMs(duration, { precision: "seconds", minSeconds: 1 });
   return { text: `${prefix} ${time}`, ticking: live, live };
 }
 export function updateActivitySummary(activity) {

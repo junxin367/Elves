@@ -2,7 +2,7 @@
 
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { formatDuration } from "../../core/util.js";
+import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { connected, pageLeaving, selectedId, session, thread } from "../../core/state.js";
 
 let goalEditorBaseViewport = {
@@ -33,8 +33,7 @@ export function goalStatusView(status) {
   return { label: goalStatusLabels[status] || status || "状态未知", title: goalStatusTitles[status] || "目标", tone };
 }
 function formatGoalTokens(value) {
-  if (!Number.isFinite(value) || value < 0) return null;
-  return new Intl.NumberFormat("zh-CN").format(Math.floor(value));
+  return formatTokenCount(value, { fallback: null });
 }
 function formatGoalDuration(seconds) {
   return formatDuration(seconds);
@@ -160,14 +159,20 @@ export function updateGoalLiveView(root, goal) {
   const duration = updateGoalDurationView(root, goal);
   const tokensUsed = formatGoalTokens(goal?.tokensUsed);
   const tokenBudget = formatGoalTokens(goal?.tokenBudget);
+  const tokensRemainingRaw = tokenBudget != null && tokensUsed != null
+    ? Math.max(0, goal.tokenBudget - goal.tokensUsed) : null;
   const values = {
     "tokens-used": tokensUsed,
     "token-budget": goal?.tokenBudget == null ? ["claude", "antigravity"].includes(goal?.source) ? null : "无上限" : tokenBudget,
-    "tokens-remaining": tokenBudget != null && tokensUsed != null
-      ? formatGoalTokens(Math.max(0, goal.tokenBudget - goal.tokensUsed)) : null,
+    "tokens-remaining": tokensRemainingRaw != null ? formatGoalTokens(tokensRemainingRaw) : null,
     iterations: ["claude", "antigravity"].includes(goal?.source) && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0
       ? String(goal.iterations) : null,
     duration
+  };
+  const exactTitles = {
+    "tokens-used": tokensUsed != null ? `${formatExactTokenCount(goal?.tokensUsed)} Token` : "",
+    "token-budget": tokenBudget != null ? `${formatExactTokenCount(goal?.tokenBudget)} Token` : "",
+    "tokens-remaining": tokensRemainingRaw != null ? `${formatExactTokenCount(tokensRemainingRaw)} Token` : ""
   };
   const metrics = root.querySelector(".goal-metrics");
   if (metrics) {
@@ -177,7 +182,10 @@ export function updateGoalLiveView(root, goal) {
       if (!row) continue;
       row.hidden = value == null;
       const output = row.querySelector("dd");
-      if (output && value != null) output.textContent = value;
+      if (output && value != null) {
+        output.textContent = value;
+        if (Object.hasOwn(exactTitles, key)) output.title = exactTitles[key];
+      }
       if (value != null) visible++;
     }
     metrics.hidden = visible === 0;

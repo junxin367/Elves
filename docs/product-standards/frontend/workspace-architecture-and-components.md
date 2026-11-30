@@ -16,7 +16,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
 | 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
-| 独立模块 | 根目录其余文件 | `channels.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
+| 独立模块 | 根目录其余文件 | `format.js`、`channels.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
 
 `features/` 按领域分目录：
 

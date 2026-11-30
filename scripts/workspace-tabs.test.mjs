@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
+import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
 
 const source = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
 const wrapper = source.slice(source.indexOf("export function mountSessionTools("),
@@ -1161,6 +1162,7 @@ function taskHarness({ detail = true, mobile = false } = {}) {
   const historyStack = [null], history = { state: null, pushState(state) { historyStack.push(state); this.state = state; },
     back() { historyStack.pop(); this.state = historyStack.at(-1); windowListeners.get("popstate")?.({ state: this.state }); } };
   const context = vm.createContext({ AbortController, element: node, icon: () => node("svg"), document, history,
+    formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
     crypto: { randomUUID: () => "task-test-view" }, copyText: async text => copies.push(text),
     window: { addEventListener: (name, action) => windowListeners.set(name, action), removeEventListener: name => windowListeners.delete(name) },
     button: (text, label, action, className) => { const b = node("button", className, text);
@@ -1222,8 +1224,8 @@ test("任务详情保留完整原名，元数据按状态、耗时、开始时�
   assert.equal(left.tabIndex, 0, "窄面板的执行信息可用键盘横向阅读");
   assert.deepEqual(left.children.filter(node => !node.classList.contains("task-detail-separator")).map(node => node.className),
     ["task-state task-running", "task-detail-duration", "task-detail-started"]);
-  assert.equal(h.find("task-detail-duration").textContent, "1分32秒");
-  assert.match(h.find("task-detail-started").textContent, /开始$/);
+  assert.equal(h.find("task-detail-duration").textContent, "1m32s");
+  assert.match(h.find("task-detail-started").textContent, /^\d{4}-\d{2}-\d{2} \d{2}-\d{2} \d{2}:\d{2}:\d{2}开始$/);
   assert.equal(h.find("task-detail-exit").hidden, true);
   const slot = h.find("task-detail-action");
   h.row = { ...h.row, status: "completed", exitCode: 0, outputKind: "final" }; await h.refresh();

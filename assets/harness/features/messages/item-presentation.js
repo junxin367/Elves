@@ -2,6 +2,7 @@
 
 import { button, element } from "../../ui/dom.js";
 import { taskNoticeText } from "../../background-tasks.js";
+import { formatDateTime, formatDuration, formatDurationMs, formatTokenCount } from "../../format.js";
 import { icon } from "../../ui/icons.js";
 import { composerTooltips } from "../../ui/tooltip.js";
 import { models } from "../composer/options-state.js";
@@ -83,23 +84,23 @@ export function renderTranscriptEvent(item, previous) {
     const details = [description, `压缩模型：${item.outcome === "noop" ? "未执行压缩" : model ? model.trim() + suffix : "未记录"}`];
     const validCount = value => Number.isSafeInteger(value) && value >= 0;
     const at = [item.recordedAtMs,item.completedAtMs,item.startedAtMs].find(n => validCount(n) && n > 0 && n <= 8640000000000000);
-    if (at) details.push(`记录时间：${new Date(at).toLocaleString("zh-CN", { hour12: false })}`);
+    // 用户要求压缩详情气泡的记录时间、Token 与耗时统一复用 format.js（YYYY-MM-DD HH:mm:ss、k/M/B 且不附带 Token 后缀、d/h/m/s/ms）。
+    if (at) details.push(`记录时间：${formatDateTime(at)}`);
     if (item.backend === "antigravity") {
       // AGY 的检查点和 /compact 都是摘要调用用量，不把旧缓存的前一轮用量或摘要长度当成上下文容量。
-      if (validCount(item.summaryInputTokens)) details.push(`摘要输入：${item.summaryInputTokens.toLocaleString("zh-CN")} Token`);
-      if (validCount(item.summaryOutputTokens)) details.push(`摘要输出：${item.summaryOutputTokens.toLocaleString("zh-CN")} Token`);
+      if (validCount(item.summaryInputTokens)) details.push(`摘要输入：${formatTokenCount(item.summaryInputTokens)}`);
+      if (validCount(item.summaryOutputTokens)) details.push(`摘要输出：${formatTokenCount(item.summaryOutputTokens)}`);
     } else {
-      if (validCount(item.preTokens)) details.push(`压缩前：${item.preTokens.toLocaleString("zh-CN")} Token`);
+      if (validCount(item.preTokens)) details.push(`压缩前：${formatTokenCount(item.preTokens)}`);
       if (validCount(item.postTokens) && ended && !failed && !interrupted && status !== "unknown" && item.outcome !== "noop") {
-        details.push(`压缩后：${item.postTokens.toLocaleString("zh-CN")} Token`);
+        details.push(`压缩后：${formatTokenCount(item.postTokens)}`);
         if (validCount(item.preTokens) && item.preTokens > 0 && item.postTokens <= item.preTokens)
           details.push(`缩减：${((item.preTokens - item.postTokens) / item.preTokens * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`);
       }
     }
     if (validCount(item.durationMs) && item.outcome !== "noop" && (item.durationMs > 0 || item.compactionDurationSource !== "observed")
         && (item.backend !== "antigravity" || item.compactionDurationSource)) {
-      const minutes = Math.floor(item.durationMs / 60000), seconds = (item.durationMs % 60000) / 1000;
-      details.push(`压缩耗时：${minutes ? `${minutes.toLocaleString("zh-CN")} 分 ` : ""}${seconds.toLocaleString("zh-CN")} 秒${item.compactionDurationSource === "observed" ? "（实测）" : ""}`);
+      details.push(`压缩耗时：${formatDurationMs(item.durationMs)}${item.compactionDurationSource === "observed" ? "（实测）" : ""}`);
     }
     description = details.join("\n");
   } else if (notification) {
@@ -190,8 +191,10 @@ export function claudeToolPresentation(item) {
       return { icon: "chat", description: join("提问", clip(Array.isArray(input.questions) ? input.questions[0]?.question : "")) };
     case "ExitPlanMode": return { icon: "target", description: "提交计划" };
     case "EnterPlanMode": return { icon: "target", description: "进入计划模式" };
-    case "ScheduleWakeup":
-      return { icon: "recent", description: join("定时唤醒", Number.isFinite(input.delaySeconds) ? `${input.delaySeconds} 秒后` : "") };
+    case "ScheduleWakeup": {
+      const delay = formatDuration(input.delaySeconds);
+      return { icon: "recent", description: join("定时唤醒", delay ? `${delay} 后` : "") };
+    }
     case "CronCreate": return { icon: "recent", description: join("创建定时任务", clip(input.cron || input.schedule)) };
     case "CronDelete": return { icon: "recent", description: join("删除定时任务", clip(input.id)) };
     case "CronList": return { icon: "recent", description: "查看定时任务" };

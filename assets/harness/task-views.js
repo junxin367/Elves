@@ -2,11 +2,13 @@
 import { icon } from "./ui/icons.js";
 import { element, button } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
+import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "./format.js";
 
 const states = { running:"执行中",completed:"已完成",failed:"失败",stopped:"已停止",cancelled:"已取消",unknown:"状态待核对" };
 const ended = s => ["completed","failed","stopped","cancelled"].includes(s);
 const title = r => r?.name || r?.command || (/shell|bash|command/.test(r?.kind) ? "后台命令" : /agent/.test(r?.kind) ? "后台子代理" : /monitor/.test(r?.kind) ? "监控" : "后台任务");
-const seconds = ms => { const n=Math.floor(ms/1000); return n<60?`${n}秒`:n<3600?`${Math.floor(n/60)}分 ${n%60}秒`:`${Math.floor(n/3600)}时 ${Math.floor(n%3600/60)}分`; };
+// 用户要求任务列表与详情耗时均走同一格式化工具（紧凑英文 d/h/m/s），不添加“耗时”前缀。
+const seconds = ms => formatDurationMs(ms, { precision: "seconds", fallback: "" });
 const elapsedTime = row => Number.isFinite(row.elapsedMs)?row.elapsedMs:Number.isFinite(row.completedAtMs)&&Number.isFinite(row.startedAtMs)?row.completedAtMs-row.startedAtMs:null;
 let detailSequence=0;
 function facts(row, status, started) {
@@ -15,7 +17,8 @@ function facts(row, status, started) {
   const elapsed=elapsedTime(row);
   if (elapsed!==null && elapsed>=0) line.append(element("span","",seconds(elapsed)));
   const stamp=started?row.startedAtMs:row.completedAtMs;
-  if (Number.isFinite(stamp) && stamp>0) line.append(element("time","",`${new Date(stamp).toLocaleString()}${started?" 开始":""}`));
+  const formattedStamp=formatDateTime(stamp);
+  if (formattedStamp) line.append(element("time","",`${formattedStamp}${started?" 开始":""}`));
   if (Number.isInteger(row.exitCode)) line.append(element("span","",`退出码 ${row.exitCode}`));
   return line;
 }
@@ -103,15 +106,14 @@ function mountTaskDetail(section,note,onStop,owned) {
     statusText.textContent=states[row.status] || states.unknown;
     statusCheck.hidden=row.status!=="completed";statusDot.hidden=row.status==="completed";
     const elapsed=elapsedTime(row);duration.hidden=durationSeparator.hidden=elapsed===null||elapsed<0;
-    duration.textContent=duration.hidden?"":seconds(elapsed).replaceAll(" ","");
+    duration.textContent=duration.hidden?"":seconds(elapsed);
     duration.title=duration.hidden?"":`耗时 ${duration.textContent}`;
-    const date=new Date(row.startedAtMs),valid=Number.isFinite(row.startedAtMs)&&row.startedAtMs>0&&Number.isFinite(date.getTime());
+    // 保留按面板宽度的三档响应式时间展示，统一为 YYYY-MM-DD HH:mm:ss / MM-DD HH:mm:ss / HH:mm:ss。
+    const parts=formatResponsiveDateTimeParts(row.startedAtMs),valid=!!parts;
     started.hidden=startSeparator.hidden=!valid;
     if(valid){
-      const pad=n=>String(n).padStart(2,"0"),day=`${pad(date.getMonth()+1)}/${pad(date.getDate())}`;
-      const clock=`${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,full=`${date.getFullYear()}/${day} ${clock}`;
-      fullDate.textContent=`${date.getFullYear()}/${day} `;shortDate.textContent=`${day} `;time.textContent=clock;
-      stamp.dateTime=date.toISOString();stamp.title=full;stamp.setAttribute("aria-label",full);
+      fullDate.textContent=parts.fullDate;shortDate.textContent=parts.shortDate;time.textContent=parts.time;
+      stamp.dateTime=parts.iso;stamp.title=parts.full;stamp.setAttribute("aria-label",parts.full);
     }else{fullDate.textContent=shortDate.textContent=time.textContent="";stamp.removeAttribute("datetime");stamp.removeAttribute("aria-label");stamp.title="";}
     left.title=[status.textContent,duration.textContent,valid?`${stamp.title} 开始`:""].filter(Boolean).join(" | ");
     const requested=!ended(row.status)&&(state || row.stopRequested);

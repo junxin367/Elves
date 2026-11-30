@@ -8,6 +8,13 @@ import type { PresetPatch } from "@/components/ProviderPresetSelector";
 import type { RelayMode, RelayModelMapping, RelayProtocol } from "@/relay-types";
 import { readProxyRequestCacheTtl, readProxyTokenUsage } from "@/proxy-token-usage";
 import { formatProxyBody, readProxyResponseBody } from "@/proxy-response-body";
+import {
+  formatDate,
+  formatDateTime,
+  formatDurationMs,
+  formatExactTokenCount,
+  formatTokenCount,
+} from "@/lib/format";
 import { JsonViewer } from "@/components/JsonViewer";
 import { defaultRemoteAccessSettings, type RemoteAccessSettings } from "@/remote-access-types";
 import { defaultModelContextWindow, type ModelFamily } from "@/modelContextWindows";
@@ -843,7 +850,14 @@ export function LocalProxyScreen({
                       <small className="proxy-log-reasoning-tokens">
                         <span>
                           Reason Tok{" "}
-                          <span className={`proxy-reasoning-token ${reasoningTokenTone(entry.reasoningTokens)}`}>
+                          <span
+                            className={`proxy-reasoning-token ${reasoningTokenTone(entry.reasoningTokens)}`}
+                            title={
+                              typeof entry.reasoningTokens === "number"
+                                ? `${formatExactTokenCount(entry.reasoningTokens)} Token`
+                                : undefined
+                            }
+                          >
                             {formatReasoningTokens(entry.reasoningTokens)}
                           </span>
                         </span>
@@ -1097,10 +1111,14 @@ export function LocalProxyLogDetailDialog({
                 <span>保留 {entry.layeredCompactionRetainedItems} 条原始记录</span>
               ) : null}
               {entry.layeredCompactionTriggered && typeof entry.layeredCompactionRetainedChars === "number" ? (
-                <span>约 {Math.round(entry.layeredCompactionRetainedChars / 4).toLocaleString()} token</span>
+                <span title={`约 ${formatExactTokenCount(Math.round(entry.layeredCompactionRetainedChars / 4))} Token`}>
+                  约 {formatTokenCount(Math.round(entry.layeredCompactionRetainedChars / 4))} Token
+                </span>
               ) : null}
               {entry.layeredCompactionTriggered && typeof entry.layeredCompactionRetainTokens === "number" ? (
-                <span>裁剪目标 {entry.layeredCompactionRetainTokens.toLocaleString()} token</span>
+                <span title={`裁剪目标 ${formatExactTokenCount(entry.layeredCompactionRetainTokens)} Token`}>
+                  裁剪目标 {formatTokenCount(entry.layeredCompactionRetainTokens)} Token
+                </span>
               ) : null}
             </div>
           ) : entry.compactionRequested || entry.layeredCompactionTriggered ? (
@@ -1113,10 +1131,14 @@ export function LocalProxyLogDetailDialog({
                 <span>保留 {entry.layeredCompactionRetainedItems} 条原始记录</span>
               ) : null}
               {typeof entry.layeredCompactionRetainedChars === "number" ? (
-                <span>约 {Math.round(entry.layeredCompactionRetainedChars / 4).toLocaleString()} token</span>
+                <span title={`约 ${formatExactTokenCount(Math.round(entry.layeredCompactionRetainedChars / 4))} Token`}>
+                  约 {formatTokenCount(Math.round(entry.layeredCompactionRetainedChars / 4))} Token
+                </span>
               ) : null}
               {typeof entry.layeredCompactionRetainTokens === "number" ? (
-                <span>裁剪目标 {entry.layeredCompactionRetainTokens.toLocaleString()} token</span>
+                <span title={`裁剪目标 ${formatExactTokenCount(entry.layeredCompactionRetainTokens)} Token`}>
+                  裁剪目标 {formatTokenCount(entry.layeredCompactionRetainTokens)} Token
+                </span>
               ) : null}
             </div>
           ) : null}
@@ -1132,8 +1154,11 @@ export function LocalProxyLogDetailDialog({
             {tokenMetrics.map(({ label, value, hint }) => (
               <div className="proxy-detail-usage-item" key={label} title={hint}>
                 <dt>{label}</dt>
-                <dd data-missing={value === null || undefined}>
-                  {value === null ? "未提供" : value.toLocaleString("zh-CN")}
+                <dd
+                  data-missing={value === null || undefined}
+                  title={value === null ? undefined : `${formatExactTokenCount(value)} Token`}
+                >
+                  {value === null ? "未提供" : formatTokenCount(value)}
                 </dd>
                 {label === "缓存命中" && tokenUsage.cacheHitRate !== null ? (
                   <small title="缓存命中率：缓存读取 Token ÷ 输入 Token">
@@ -1560,12 +1585,8 @@ export function RelayProfileTestDialog({
 export const SPEED_TEST_CONCURRENCY = 5;
 
 export function formatSpeedTestDurationMs(value: number): string {
-  if (!Number.isFinite(value)) return "-";
-  const elapsedMs = Math.max(0, value);
-  if (elapsedMs < 1000) return `${Math.round(elapsedMs)} ms`;
-  const seconds = elapsedMs / 1000;
-  const digits = seconds < 10 ? 2 : 1;
-  return `${seconds.toFixed(digits).replace(/\.?0+$/, "")} s`;
+  // 用户要求全站耗时统一复用同一工具（紧凑英文 d/h/m/s/ms）。
+  return formatDurationMs(value, { fallback: "-" });
 }
 
 export function formatOptionalSpeedTestDurationMs(value?: number | null): string {
@@ -2834,7 +2855,7 @@ export function RelayProfileEditor({
     responsesWebsocketApplicable
     && profile.responsesWebsocket.checkedAtMs
     && profile.responsesWebsocket.checkedAtMs > 0
-      ? new Date(profile.responsesWebsocket.checkedAtMs).toLocaleString("zh-CN")
+      ? formatDateTime(profile.responsesWebsocket.checkedAtMs, { fallback: "" })
       : "";
   const updateDraft = (patch: Partial<RelayProfile>) => {
     onProfileChange(applyRelayProfilePatchToFiles(profile, patch, { allowGenerateFiles: isNew }));
@@ -4154,11 +4175,7 @@ export function daysAgoStartMs(days: number): number {
 }
 
 export function formatDateMs(ms: number | null): string {
-  if (ms === null) return "";
-  const d = new Date(ms);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${mm}-${dd}`;
+  return formatDate(ms, { fallback: "" });
 }
 
 export function SessionTimeRangePicker({
@@ -5658,7 +5675,7 @@ export function isClaudeModel(model?: string | null) {
 }
 
 export function formatReasoningTokens(value?: number | null) {
-  return typeof value === "number" ? value.toLocaleString() : "-";
+  return formatTokenCount(value, { fallback: "-" });
 }
 
 export function formatLayeredCompactionTitle(
@@ -5672,10 +5689,10 @@ export function formatLayeredCompactionTitle(
     parts.push(`保留 ${entry.layeredCompactionRetainedItems} 条原始记录`);
   }
   if (typeof entry.layeredCompactionRetainedChars === "number") {
-    parts.push(`约 ${Math.round(entry.layeredCompactionRetainedChars / 4).toLocaleString()} token`);
+    parts.push(`约 ${formatTokenCount(Math.round(entry.layeredCompactionRetainedChars / 4))} Token`);
   }
   if (typeof entry.layeredCompactionRetainTokens === "number") {
-    parts.push(`裁剪目标 ${entry.layeredCompactionRetainTokens.toLocaleString()} token`);
+    parts.push(`裁剪目标 ${formatTokenCount(entry.layeredCompactionRetainTokens)} Token`);
   }
   return parts.join(" · ");
 }
@@ -5709,10 +5726,7 @@ export function reasoningTokenTone(value?: number | null) {
 }
 
 export function formatRequestDurationMs(value: number) {
-  if (!Number.isFinite(value)) return "-";
-  const seconds = Math.max(0, value) / 1000;
-  const digits = seconds < 10 ? 2 : 1;
-  return `${seconds.toFixed(digits).replace(/\.?0+$/, "")}s`;
+  return formatDurationMs(value, { fallback: "-" });
 }
 
 export function formatOptionalRequestDurationMs(value?: number | null) {
@@ -7172,8 +7186,7 @@ export function aggregateRelayProfileValidation(profile: RelayProfile, settings?
 }
 
 export function formatTime(value: number) {
-  if (!value) return "-";
-  return new Date(value).toLocaleString("zh-CN");
+  return formatDateTime(value, { fallback: "-" });
 }
 
 export function upstreamResponseModelMismatch(entry: LocalProxyLogEntry): boolean {
@@ -7221,13 +7234,5 @@ export function normalizeAuditModel(model: string): string {
 }
 
 export function formatRequestLogListTime(value: number) {
-  if (!value) return "-";
-  return new Date(value).toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
+  return formatDateTime(value, { includeYear: false, fallback: "-" });
 }

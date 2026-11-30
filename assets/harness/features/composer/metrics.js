@@ -4,7 +4,9 @@ import { $, element } from "../../ui/dom.js";
 import { composerTooltips, sideTooltipPoint } from "../../ui/tooltip.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus } from "../../core/actions.js";
-import { formatDuration } from "../../core/util.js";
+import {
+  formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount
+} from "../../format.js";
 import {
   connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionVersion, session, thread,
   turns
@@ -67,15 +69,12 @@ export function normalizeComposerMetrics(value, previous = null) {
   // 用户要求无数据时不显示；只有原生实际返回的可展示数值才算统计，零值仍是有效数据。
   return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
 }
+// 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
 function composerMetricsCompact(value) {
-  if (!composerMetricsNumber(value)) return "—";
-  // k 保留一位时 999,950 已进位到百万，底栏和弹窗都不显示 1000k。
-  const divisor = value >= 999950 ? 1e6 : value >= 1e3 ? 1e3 : 1;
-  return `${Number((value / divisor).toFixed(divisor === 1 ? 0 : 1))}${divisor === 1e6 ? "m" : divisor === 1e3 ? "k" : ""}`;
+  return formatTokenCount(value);
 }
 function composerMetricsDuration(value) {
-  if (!composerMetricsNumber(value)) return "";
-  return value < 1000 ? `${value} 毫秒` : `${Number((value / 1000).toFixed(2))} 秒`;
+  return formatDurationMs(value);
 }
 export function composerMetricsCacheCountdown(value, now = Date.now()) {
   if (!Number.isSafeInteger(value?.cacheExpiresAtMs) || value.cacheExpiresAtMs < 0) return null;
@@ -108,7 +107,7 @@ function composerMetricNumber(state, key, value, format = String) {
       || matchMedia("(prefers-reduced-motion: reduce)").matches) return record.node;
   const direction = value > previous ? 1 : -1, animations = [];
   let overlay = null;
-  const before = /^(\d+)(?:\.(\d+))?([km]?)$/u.exec(previousText), after = /^(\d+)(?:\.(\d+))?([km]?)$/u.exec(text);
+  const before = /^(\d+)(?:\.(\d+))?([kMB]?)$/u.exec(previousText), after = /^(\d+)(?:\.(\d+))?([kMB]?)$/u.exec(text);
   if (before && after && before[3] === after[3]) {
     const decimals = Math.max(before[2]?.length || 0, after[2]?.length || 0);
     const start = Math.round(Number(`${before[1]}.${before[2] || "0"}`) * 10 ** decimals);
@@ -164,7 +163,7 @@ function composerMetricNumber(state, key, value, format = String) {
     } else overlay = null;
   }
   if (!animations.length) {
-    // k/m 单位或显示精度变化时整体过渡，不能把旧单位下的数字套在新单位上滚动。
+    // k/M/B 单位或显示精度变化时整体过渡，不能把旧单位下的数字套在新单位上滚动。
     animations.push(record.node.animate([
       { transform: `translateY(${direction > 0 ? ".4" : "-.4"}em)`, opacity: .4 },
       { transform: "translateY(0)", opacity: 1 }
@@ -321,7 +320,7 @@ function composerMetricsDetail(metrics, timings) {
     .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
       : typeof value === "number" && Number.isFinite(value));
   if (!fields.length && !timingFields.length) return null;
-  const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? row.tokens.toLocaleString("en-US") : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
+  const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
   const model = billing.models.join(" · ") || "Token 统计";
   return {
     key: JSON.stringify([metrics.turnId, model, fields, timingFields]),
@@ -424,17 +423,16 @@ export function renderComposerMetrics() {
     node.replaceChildren(...groups);
   }
   // 用户要求工具和压缩耗时只进入当前轮的 Token hover，不改底栏及其他页面；未返回字段整项省略。
+  // 弹窗与纯文本 title 共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
   const details = [], timingData = [];
-  const shortDuration = ms => ms < 1000 ? `${ms}ms` : ms < 60_000
-    ? `${Number((ms / 1000).toFixed(2))}s` : formatDuration(ms / 1000);
-  if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", shortDuration(metrics.firstTokenMs)]);
+  if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
   if (sameTurn && composerMetricsNumber(metrics?.durationMs)) timingData.push(["本轮耗时", formatDuration(metrics.durationMs / 1000)]);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
   if (sameTurn && composerMetricsNumber(metrics?.tokensPerSecond)) timingData.push(["速度", `${Math.round(metrics.tokensPerSecond)}tk/s`]);
   // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
   // 旧 llmDurationMs 是原生 API 总耗时，不能改名冒充新口径，也不使用整轮耗时减首 Token 或工具时间补算。
   if (sameTurn && value.turnId && composerMetricsNumber(metrics.generationDurationMs)) {
-    timingData.push(["生成耗时", shortDuration(metrics.generationDurationMs)]);
+    timingData.push(["生成耗时", formatDurationMs(metrics.generationDurationMs)]);
     details.push(`生成耗时 ${composerMetricsDuration(metrics.generationDurationMs)}（各次模型首 Token 至最后一个 Token，不含工具间隔）`);
   }
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
@@ -447,15 +445,16 @@ export function renderComposerMetrics() {
       state.timingMessageVersion = messageVersion;
       state.timings = composerMetricsTurnTimings(turn, value.source);
     }
-    const display = ms => ms < 1000 ? composerMetricsDuration(ms) : formatDuration(ms / 1000);
     if (state.timings?.tool != null) {
       const basis = value.source === "claude-native" ? "（调用至结果）" : state.timings.toolObserved ? "（按事件计时）" : "";
-      details.push(`工具耗时 ${display(state.timings.tool)}${basis}`);
-      timingData.push(["工具耗时", shortDuration(state.timings.tool)]);
+      const formatted = formatDurationMs(state.timings.tool);
+      details.push(`工具耗时 ${formatted}${basis}`);
+      timingData.push(["工具耗时", formatted]);
     }
     if (state.timings?.compaction != null) {
-      details.push(`上下文压缩耗时 ${display(state.timings.compaction)}${state.timings.compactionObserved ? "（按事件计时）" : ""}`);
-      timingData.push(["压缩耗时", shortDuration(state.timings.compaction)]);
+      const formatted = formatDurationMs(state.timings.compaction);
+      details.push(`上下文压缩耗时 ${formatted}${state.timings.compactionObserved ? "（按事件计时）" : ""}`);
+      timingData.push(["压缩耗时", formatted]);
     }
   }
   const description = details.join(" · ");
@@ -474,7 +473,7 @@ export function renderComposerMetrics() {
     }, cache.nextUpdateMs);
   }
 }
-export function tokenCount(value) { return value >= 1000 ? `${Number((value / 1000).toFixed(1))}k` : String(Math.round(value)); }
+export function tokenCount(value) { return formatTokenCount(value); }
 export function contextUsage(info) {
   const modelWindow = info?.modelContextWindow, value = info?.last?.totalTokens;
   const hasModelWindow = typeof modelWindow === "number" && Number.isFinite(modelWindow) && modelWindow > 0;
@@ -492,14 +491,14 @@ function contextUsageText() {
   if (usage) {
     return {
       value: `${tokenCount(usage.used)} / ${usage.percent}%，${tokenCount(usage.total)}`,
-      description: `上次请求占用 ${usage.used.toLocaleString()} / ${usage.total.toLocaleString()} Token。`
+      description: `上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`
     };
   }
   // 用户允许容量未知时诚实降级：显示原生已知用量，但不估算容量或百分比；环形指示仍保持“—”。
   const value = info?.last?.totalTokens;
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? { value: `${tokenCount(value)} Token，容量尚未提供`,
-      description: `上次请求占用 ${value.toLocaleString()} Token；容量未知。` }
+      description: `上次请求占用 ${formatExactTokenCount(value)} Token；容量未知。` }
     : { value: "上下文信息尚未提供", description: "暂无上下文用量数据。" };
 }
 export function closeContextUsageTip() {
