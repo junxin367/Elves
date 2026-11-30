@@ -22085,7 +22085,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   mounted.dispose();
 });
 
-test("Token 明细按双列显示整串数量与金额，合计单独一行，悬停与固定均不提供关闭按钮", () => {
+test("Token 明细按双列显示整串数量与金额，合计单独一行，悬停与固定均不提供关闭按钮", async () => {
   const h = composerMetricsHarness(), c = h.context;
   const billing = { models: ["model-a"], rows: [
     { kind: "input", tokens: 18400, costUsd: .0368 },
@@ -22115,6 +22115,13 @@ test("Token 明细按双列显示整串数量与金额，合计单独一行，�
   content.render(pinned, true);
   assert.equal(pinned.textContent, root.textContent);
   assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
+  // 校验两列等宽网格布局与禁止非合计项跨列，确保奇数末尾项（如无缓存写入时的“缓存读取”）严格留在左列垂直对齐。
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(css, /\.composer-metrics-detail-usage,\.composer-metrics-detail-timings\{[^}]*grid-template-columns:subgrid/);
+  assert.match(css, /\.composer-metrics-detail-field\[data-slot=total\]\{[^}]*grid-column:1\/-1/);
+  assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
+  assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
 });
 
 test("Token 明细保留未知费用，极小非零费用不显示免费，非法快照不能补齐合计", () => {
