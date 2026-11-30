@@ -161,45 +161,8 @@ pub(super) fn parts_total(parts: &Value) -> Option<u64> {
 }
 
 fn model_price<'a>(models: &'a Value, model: &str) -> Option<&'a Value> {
-    if model.is_empty() {
-        return None;
-    }
-    let unprefixed = ["openai/", "anthropic/", "gemini/", "google/"]
-        .iter()
-        .find_map(|prefix| model.strip_prefix(prefix))
-        .unwrap_or(model);
-    for key in [model, unprefixed] {
-        if let Some(row) = models.get(key).filter(|row| row.is_object()) {
-            return Some(row);
-        }
-        // 仅移除明确的快照日期，不按近似名称猜测新型号价格。
-        if let Some((base, date)) = key.rsplit_once('-')
-            && date.len() == 8
-            && date.bytes().all(|ch| ch.is_ascii_digit())
-            && let Some(row) = models.get(base).filter(|row| row.is_object())
-        {
-            return Some(row);
-        }
-    }
-    // 公开表对 Gemini 使用协议前缀；仅匹配同一家族的精确型号，不尝试其他供应商的价格。
-    let prefix = if unprefixed.starts_with("gemini-") {
-        Some("gemini")
-    } else if unprefixed.starts_with("claude-") {
-        Some("anthropic")
-    } else if unprefixed.starts_with("gpt-")
-        || unprefixed.starts_with("o3")
-        || unprefixed.starts_with("o4")
-    {
-        Some("openai")
-    } else {
-        None
-    };
-    if let Some(prefix) = prefix {
-        return models
-            .get(format!("{prefix}/{unprefixed}"))
-            .filter(|row| row.is_object());
-    }
-    None
+    // 统一复用 public_prices::lookup（精确匹配优先，再兼容变体与跨源版本写法，不猜新型号）。
+    crate::public_prices::lookup(models, model)
 }
 
 fn finite(value: &Value) -> Option<f64> {
@@ -288,9 +251,17 @@ fn component_cost(models: &Value, part: &Value, field: &str, kind: &str) -> Opti
         _ => return None,
     };
     let cost = if kind == "output" && row.get("output_cost_per_reasoning_token").is_some() {
-        let reasoning = count(&part["reasoningTokens"]).filter(|count| *count <= tokens)?;
-        (tokens - reasoning) as f64 * part_rate(row, part, key)?
-            + reasoning as f64 * part_rate(row, part, "output_cost_per_reasoning_token")?
+        let output_rate = part_rate(row, part, key)?;
+        let reasoning_rate = part_rate(row, part, "output_cost_per_reasoning_token")?;
+        // 许多模型（如 Gemini 4 Neon / Gemini 3 系列）在 LiteLLM 中同时标注了同价的
+        // output_cost_per_token 与 output_cost_per_reasoning_token；两者单价一致时总输出费精确等于
+        // tokens * output_rate，不因上游未拆分 reasoningTokens 而把输出与合计判为未知。
+        if (output_rate - reasoning_rate).abs() <= 1e-15 {
+            tokens as f64 * output_rate
+        } else {
+            let reasoning = count(&part["reasoningTokens"]).filter(|count| *count <= tokens)?;
+            (tokens - reasoning) as f64 * output_rate + reasoning as f64 * reasoning_rate
+        }
     } else {
         tokens as f64 * part_rate(row, part, key)?
     };
@@ -374,7 +345,19 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
 /// 用户要求统计不能影响发送：价格表由 public_prices.rs 统一缓存，这里只取内存中的表，
 /// 需要读盘或下载时在后台进行，统计响应不等待文件读取或网络。
 pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
-    with_prices(metrics, &crate::public_prices::snapshot(directory))
+    let prices = crate::public_prices::snapshot(directory);
+    if prices.is_object()
+        && let Some(parts) = metrics["_billingParts"].as_array()
+    {
+        for part in parts {
+            if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
+                && model_price(&prices, model).is_none()
+            {
+                crate::public_prices::notify_missing(directory, model);
+            }
+        }
+    }
+    with_prices(metrics, &prices)
 }
 
 #[cfg(test)]
@@ -631,5 +614,54 @@ mod tests {
         assert_eq!(value["billing"]["rows"][1]["tokens"], 10);
         assert_eq!(value["billing"]["rows"][2]["tokens"], 20);
         close(&value["billing"]["totalCostUsd"], 0.000456);
+    }
+
+    #[test]
+    fn session_metrics_cost_prices_equal_rate_reasoning_output_without_reasoning_split() {
+        // 复现真实 gemini-4-neon 场景：LiteLLM 同时给出同价的 output_cost_per_token 与
+        // output_cost_per_reasoning_token，AGY 转录未提供 reasoningTokens 时仍须精确算出输出与合计费用。
+        let prices = json!({
+            "gemini/gemini-4-neon": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "output_cost_per_reasoning_token": 1.5e-5,
+                "cache_read_input_token_cost": 1.5e-7
+            },
+            "diff-reasoning-model": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "output_cost_per_reasoning_token": 3e-5,
+                "cache_read_input_token_cost": 1.5e-7
+            }
+        });
+        let part = responses_part(
+            "gemini-4-neon",
+            &json!({"inputTokens": 427_300, "outputTokens": 2_400, "cachedInputTokens": 349_700}),
+            true,
+            &Value::Null,
+        );
+        let mut value = json!({"turnTokens": 429_700});
+        attach(&mut value, json!([part]), true);
+        let billed = with_prices(value, &prices);
+        close(&billed["billing"]["rows"][0]["costUsd"], 77_600.0 * 3e-6);
+        close(&billed["billing"]["rows"][1]["costUsd"], 2_400.0 * 1.5e-5);
+        close(&billed["billing"]["rows"][2]["costUsd"], 349_700.0 * 1.5e-7);
+        close(
+            &billed["billing"]["totalCostUsd"],
+            77_600.0 * 3e-6 + 2_400.0 * 1.5e-5 + 349_700.0 * 1.5e-7,
+        );
+
+        // 若推理单价与输出单价确实不同且缺失 reasoningTokens，仍须诚实返回未知，不得猜价。
+        let diff_part = responses_part(
+            "diff-reasoning-model",
+            &json!({"inputTokens": 1000, "outputTokens": 100, "cachedInputTokens": 0}),
+            true,
+            &Value::Null,
+        );
+        let mut diff_value = json!({"turnTokens": 1100});
+        attach(&mut diff_value, json!([diff_part]), true);
+        let diff_billed = with_prices(diff_value, &prices);
+        assert!(diff_billed["billing"]["rows"][1]["costUsd"].is_null());
+        assert!(diff_billed["billing"]["totalCostUsd"].is_null());
     }
 }

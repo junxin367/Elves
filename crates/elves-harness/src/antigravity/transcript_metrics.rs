@@ -183,7 +183,12 @@ impl Ledger {
             "thoughtTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens")),
             "steps":1, "model":model, "lastObservedAtMs":at, "lastStepIndex":step,
             "billingParts":[billing::responses_part(&model,
-                &json!({"inputTokens":input,"outputTokens":output,"cachedInputTokens":cached}),
+                &json!({
+                    "inputTokens":input,
+                    "outputTokens":output,
+                    "cachedInputTokens":cached,
+                    "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))
+                }),
                 true, &Value::Null)],
             "billingComplete":total.is_some(), "source":"transcript",
         });

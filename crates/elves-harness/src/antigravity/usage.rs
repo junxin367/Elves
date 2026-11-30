@@ -871,21 +871,40 @@ fn estimate_step_cost_usd(
     if model.is_empty() || !prices.is_object() {
         return None;
     }
-    let candidates = [
-        model.to_owned(),
-        format!("gemini/{model}"),
-        format!("vertex_ai/{model}"),
-        format!("anthropic/{model}"),
-        format!("openai/{model}"),
-    ];
-    let row = candidates
-        .iter()
-        .find_map(|key| prices.get(key).filter(|v| v.is_object()))?;
-    let context_len = uncached_input.saturating_add(cache_read);
-    let above_200k = context_len > 200_000;
+    // 统一复用 public_prices::lookup（三源合并表 + 变体/跨源写法匹配）及动态长上下文阶梯解析。
+    let row = crate::public_prices::lookup(prices, model)?;
+    let context_len = uncached_input.saturating_add(cache_read) as f64;
+    let mut long_threshold = (0_f64, String::new());
+    if let Some(obj) = row.as_object() {
+        for field in obj.keys() {
+            let Some(suffix) = field.strip_prefix("input_cost_per_token_above_") else {
+                continue;
+            };
+            let Some((size, rest)) = suffix.split_once("_tokens") else {
+                continue;
+            };
+            if !rest.is_empty() {
+                continue;
+            }
+            let (digits, mult) = if let Some(n) = size.strip_suffix('k') {
+                (n, 1_000.0)
+            } else if let Some(n) = size.strip_suffix('m') {
+                (n, 1_000_000.0)
+            } else {
+                (size, 1.0)
+            };
+            let Ok(num) = digits.parse::<f64>() else {
+                continue;
+            };
+            let limit = num * mult;
+            if limit.is_finite() && limit > long_threshold.0 && context_len > limit {
+                long_threshold = (limit, format!("_above_{size}_tokens"));
+            }
+        }
+    }
     let rate = |base_key: &str| -> Option<f64> {
-        if above_200k {
-            let long_key = format!("{base_key}_above_200k_tokens");
+        if !long_threshold.1.is_empty() {
+            let long_key = format!("{base_key}{}", long_threshold.1);
             if let Some(v) = row[&long_key].as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
                 return Some(v);
             }

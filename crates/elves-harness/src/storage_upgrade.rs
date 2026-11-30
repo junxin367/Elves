@@ -663,21 +663,25 @@ fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()
 }
 
 fn upgrade_prices(mut value: Value) -> Option<Value> {
-    if value["source"] != crate::public_prices::SOURCE {
+    let source = value["source"].as_str()?;
+    let current_source = source == crate::public_prices::SOURCE;
+    let legacy_litellm = source == crate::public_prices::LITELLM_SOURCE;
+    if !current_source && !legacy_litellm {
         return None;
     }
-    // 只转换已知的无标记旧表。不能把未来格式套上当前版本号后继续计价；原件仍由迁移备份保留。
+    // 只转换当前及历史已知版本（无 format 标记或 <= 当前 FORMAT）。不能把未来格式套上当前版本号后继续计价；原件仍由迁移备份保留。
     if value
         .get("format")
-        .is_some_and(|format| format.as_u64() != Some(crate::public_prices::FORMAT))
+        .is_some_and(|format| format.as_u64().is_none_or(|v| v > crate::public_prices::FORMAT))
     {
         return None;
     }
     let models = crate::public_prices::normalize(&value["models"])?;
-    if value["format"] != crate::public_prices::FORMAT {
-        // 已知旧表可能缺计价字段，安装时转成当前格式并要求下次采集；不伪造新的采集时间。
+    if !current_source || value["format"] != crate::public_prices::FORMAT {
+        // 旧单源或旧格式可能缺多源模型及新计价字段，安装时转成当前格式并要求下次采集；不伪造新的采集时间。
         value["needsRefresh"] = json!(true);
     }
+    value["source"] = json!(crate::public_prices::SOURCE);
     value["format"] = json!(crate::public_prices::FORMAT);
     value["models"] = models;
     Some(value)

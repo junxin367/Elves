@@ -83,11 +83,61 @@ def event(row):
     return {"id": identity, "at": at, "parts": parts, "tokens": sum(part["tokens"] for part in parts)}
 
 
+def _price_candidates(model):
+    raw = model.strip()
+    if not raw:
+        return []
+    lower = raw.lower()
+    # 第一轮精确键（原名、小写、去快照日期、官方前缀互查）；第二轮剥离 [1m]/思考变体后缀并兼容点号/连字符版本写法。
+    roots = [raw, lower]
+    for prefix in ("anthropic/", "openai/", "google/", "gemini/"):
+        if lower.startswith(prefix):
+            roots.append(lower[len(prefix):])
+    # 兼容剥离路由前缀与变体后缀（不剥离 fast/free，避免错配高/免费档位）。
+    tail = lower
+    while "/" in tail:
+        tail = tail.split("/", 1)[1]
+        if tail:
+            roots.append(tail)
+    variant_re = re.compile(r"(?:\[1m\]|\((?:thinking|think|high|medium|low|minimal|xhigh|max|none|\d+)\)|[-:](?:thinking|think|high|medium|low|minimal|xhigh|max|none))$")
+    expanded = []
+    for item in roots:
+        cur = item
+        while cur:
+            expanded.append(cur)
+            stripped = variant_re.sub("", cur)
+            if stripped == cur or not stripped:
+                break
+            cur = stripped
+    ordered = []
+    seen = set()
+
+    def push(name):
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+
+    for item in expanded:
+        for base in (item, re.sub(r"-\d{8}$", "", item)):
+            push(base)
+            # 兼容 OpenRouter 点号写法与 models.dev/LiteLLM 连字符写法（如 claude-opus-4.6 <-> claude-opus-4-6）。
+            dotted = re.sub(r"(?<=\d)-(?=\d{1,2}(?:$|-))", ".", base, count=1)
+            dashed = re.sub(r"(?<=\d)\.(?=\d)", "-", base, count=1)
+            for variant in (base, dotted, dashed):
+                push(variant)
+                if "/" not in variant:
+                    if variant.startswith("claude-"):
+                        push("anthropic/" + variant)
+                    elif variant.startswith(("gpt-", "o1", "o3", "o4")):
+                        push("openai/" + variant)
+                    elif variant.startswith("gemini-"):
+                        push("google/" + variant)
+                        push("gemini/" + variant)
+    return ordered
+
+
 def price_row(models, model):
-    candidates = [model, re.sub(r"-\d{8}$", "", model)]
-    if model.startswith("anthropic/"):
-        candidates.extend([model[10:], re.sub(r"-\d{8}$", "", model[10:])])
-    for key in candidates:
+    for key in _price_candidates(model):
         row = models.get(key)
         if isinstance(row, dict):
             return row
