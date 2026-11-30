@@ -2,6 +2,10 @@
 
 use serde_json::{Value, json};
 
+/// AGY 原生转录 `CHECKPOINT.created_at` 为步骤开始时间；自动压缩后同轮下一步骤的 `created_at`
+/// （或实测 ACP `usage_update` 对齐时间）可用来计算接近准确的耗时。超过 30 分钟视为异常跨度不采用。
+const MAX_CALCULATED_DURATION_MS: u64 = 30 * 60 * 1000;
+
 #[derive(Clone, Debug)]
 struct NativeAnchor {
     step: u64,
@@ -16,12 +20,20 @@ pub(super) struct Origin {
     last_checkpoint: Option<u64>,
     last_model: Option<(u64, String)>,
     pending_model: Option<(u64, String)>,
+    pending_duration: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CheckpointUpdate {
+    pub step: u64,
+    pub model: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 pub(super) enum Boundary {
     Manual,
     Automatic(Checkpoint),
-    Model(u64, String),
+    Update(CheckpointUpdate),
 }
 
 impl Origin {
@@ -31,6 +43,7 @@ impl Origin {
         self.manual = false;
         self.last_model = None;
         self.pending_model = None;
+        self.pending_duration = None;
     }
 
     pub fn observe(&mut self, row: &Value) -> Option<Boundary> {
@@ -40,40 +53,11 @@ impl Origin {
             self.last_model = None;
             self.pending_model = None;
         }
-        if row["type"] == "PLANNER_RESPONSE" {
-            // 自动压缩不应用手动模型配置。只用同次输入两侧连续的实际调用推定，跨切模、错误或缺失证据不填。
-            let previous = self.pending_model.take();
-            self.last_model = row["step_index"].as_u64().zip(
-                row["model"]
-                    .as_str()
-                    .and_then(crate::compaction_facts::model)
-                    .filter(|_| row["source"] == "MODEL" && row["status"] == "DONE")
-                    .map(str::to_owned),
-            );
-            return previous.and_then(|(step, left)| {
-                let (next, right) = self.last_model.as_ref()?;
-                (*next > step && *right == left)
-                    .then(|| Boundary::Model(step, super::local_store::split_model_effort(right).0))
-            });
-        }
-        // 原生系统也能从第 0 步开启独立会话，全程没有用户气泡。只认该会话的起点，不把截断的尾读当起点。
-        if row["type"] == "SYSTEM_MESSAGE"
-            && row["source"] == "SYSTEM"
-            && row["status"] == "DONE"
-            && row["step_index"] == 0
-            && self.owner.is_none()
-            && !self.manual
-        {
-            self.owner = Some(NativeAnchor {
-                step: 0,
-                at: time(row),
-                user_hash: None,
-            });
-            return None;
-        }
+        // 新用户输入开启下一轮，不能用跨轮等待时间计算上一轮的压缩耗时。
         if row["type"] == "USER_INPUT" || row["source"] == "USER" {
             self.last_model = None;
             self.pending_model = None;
+            self.pending_duration = None;
             let text = super::local_store::extract_user_request_text(
                 row["content"].as_str().unwrap_or(""),
             );
@@ -89,6 +73,85 @@ impl Origin {
                     });
             }
             return None;
+        }
+        // 用户要求自动压缩自行计算接近准确的耗时：AGY 原生 `CHECKPOINT.created_at` 是检查点开始时间，
+        // 同轮紧随其后的首个非检查点步骤 `created_at` 与 ACP 完成时间对齐，差值即为本次自动压缩耗时。
+        let resolved_duration = if row["type"] != "CHECKPOINT"
+            && let Some((cp_step, cp_at)) = self.pending_duration
+            && row["step_index"].as_u64().is_some_and(|s| s > cp_step)
+        {
+            self.pending_duration = None;
+            let next_at = time(row);
+            next_at
+                .checked_sub(cp_at)
+                .filter(|&ms| ms > 0 && ms <= MAX_CALCULATED_DURATION_MS)
+                .map(|ms| (cp_step, ms))
+        } else {
+            None
+        };
+        if row["type"] == "PLANNER_RESPONSE" {
+            // 自动压缩不应用手动模型配置。只用同次输入两侧连续的实际调用推定，跨切模、错误或缺失证据不填。
+            let previous = self.pending_model.take();
+            self.last_model = row["step_index"].as_u64().zip(
+                row["model"]
+                    .as_str()
+                    .and_then(crate::compaction_facts::model)
+                    .filter(|_| row["source"] == "MODEL" && row["status"] == "DONE")
+                    .map(str::to_owned),
+            );
+            let resolved_model = previous.and_then(|(step, left)| {
+                let (next, right) = self.last_model.as_ref()?;
+                (*next > step && *right == left)
+                    .then(|| (step, super::local_store::split_model_effort(right).0))
+            });
+            return match (resolved_duration, resolved_model) {
+                (Some((d_step, ms)), Some((m_step, model))) if d_step == m_step => {
+                    Some(Boundary::Update(CheckpointUpdate {
+                        step: d_step,
+                        model: Some(model),
+                        duration_ms: Some(ms),
+                    }))
+                }
+                (Some((d_step, ms)), _) => Some(Boundary::Update(CheckpointUpdate {
+                    step: d_step,
+                    model: None,
+                    duration_ms: Some(ms),
+                })),
+                (None, Some((m_step, model))) => Some(Boundary::Update(CheckpointUpdate {
+                    step: m_step,
+                    model: Some(model),
+                    duration_ms: None,
+                })),
+                (None, None) => None,
+            };
+        }
+        // 原生系统也能从第 0 步开启独立会话，全程没有用户气泡。只认该会话的起点，不把截断的尾读当起点。
+        if row["type"] == "SYSTEM_MESSAGE"
+            && row["source"] == "SYSTEM"
+            && row["status"] == "DONE"
+            && row["step_index"] == 0
+            && self.owner.is_none()
+            && !self.manual
+        {
+            self.owner = Some(NativeAnchor {
+                step: 0,
+                at: time(row),
+                user_hash: None,
+            });
+            return resolved_duration.map(|(step, ms)| {
+                Boundary::Update(CheckpointUpdate {
+                    step,
+                    model: None,
+                    duration_ms: Some(ms),
+                })
+            });
+        }
+        if let Some((step, ms)) = resolved_duration {
+            return Some(Boundary::Update(CheckpointUpdate {
+                step,
+                model: None,
+                duration_ms: Some(ms),
+            }));
         }
         if row["type"] != "CHECKPOINT"
             || row["status"] != "DONE"
@@ -111,6 +174,8 @@ impl Origin {
             .take()
             .filter(|(s, _)| *s < step && cp.item["compactionModel"].is_null())
             .map(|(_, model)| (step, model));
+        self.pending_duration =
+            (cp.item["durationMs"].is_null() && cp.at > 0).then_some((step, cp.at));
         Some(Boundary::Automatic(cp))
     }
 }
@@ -184,12 +249,38 @@ impl Checkpoint {
     pub fn item(&self) -> Value {
         self.item.clone()
     }
-    pub fn signature(&self) -> (u64, bool) {
-        (self.step, self.item["compactionModel"].is_string())
+    pub fn signature(&self) -> (u64, bool, bool) {
+        (
+            self.step,
+            self.item["compactionModel"].is_string(),
+            self.item["durationMs"].is_u64(),
+        )
     }
 
     pub fn infer(&mut self, model: &str) {
         crate::compaction_facts::set_model(&mut self.item, Some(model), "inferred");
+    }
+
+    pub fn set_calculated_duration(&mut self, ms: u64) {
+        if ms > 0 && ms <= MAX_CALCULATED_DURATION_MS && duration_rank(&self.item) < 1 {
+            self.item["durationMs"] = json!(ms);
+            self.item["compactionDurationSource"] = json!("calculated");
+        }
+    }
+
+    pub fn apply_update(&mut self, update: &CheckpointUpdate) {
+        if let Some(model) = update.model.as_deref() {
+            self.infer(model);
+        }
+        if let Some(ms) = update.duration_ms {
+            self.set_calculated_duration(ms);
+        }
+    }
+
+    fn summary_total(&self) -> Option<u64> {
+        self.item["summaryInputTokens"]
+            .as_u64()?
+            .checked_add(self.item["summaryOutputTokens"].as_u64()?)
     }
 
     fn owns(&self, turn: &Value) -> bool {
@@ -307,7 +398,7 @@ fn merge_evidence<'a>(
                         == Some(cp.at)
             })
         {
-            if replace_checkpoint(item, cp) { changed = true; on_change(index, item); }
+            if replace_checkpoint(item, cp, None) { changed = true; on_change(index, item); }
             continue;
         }
         let mut matches = turns
@@ -321,14 +412,24 @@ fn merge_evidence<'a>(
             continue;
         }
         let turn = &mut turns[index];
+        // 下一步 PLANNER_RESPONSE 尚未刷盘前，复用本轮已收到的同用量 ACP 观测时间戳对齐秒级结束时间，
+        // 与落盘后下一步骤 created_at 差值保持一致，避免实时与重读后数字跳动。
+        let observed_duration = observed_checkpoint_duration(turn, cp);
         if !turn["_agyCheckpoints"].is_array() {
             turn["_agyCheckpoints"] = json!([]);
         }
         let events = turn["_agyCheckpoints"].as_array_mut().unwrap();
         if let Some(old) = events.iter_mut().find(|i| i["id"] == cp.item["id"]) {
-            if replace_checkpoint(old, cp) { changed = true; on_change(index, old); }
+            if replace_checkpoint(old, cp, observed_duration) { changed = true; on_change(index, old); }
         } else {
-            events.push(cp.item());
+            let mut item = cp.item();
+            if let Some(ms) = observed_duration
+                && duration_rank(&item) < 1
+            {
+                item["durationMs"] = json!(ms);
+                item["compactionDurationSource"] = json!("calculated");
+            }
+            events.push(item);
             on_change(index, events.last().unwrap());
             changed = true;
         }
@@ -336,15 +437,58 @@ fn merge_evidence<'a>(
     changed
 }
 
-fn replace_checkpoint(old: &mut Value, cp: &Checkpoint) -> bool {
+fn duration_rank(item: &Value) -> u8 {
+    let Some(ms) = item["durationMs"].as_u64() else {
+        return 0;
+    };
+    match item["compactionDurationSource"].as_str() {
+        Some("native") => 3,
+        Some("observed") if ms > 0 => 2,
+        Some("calculated") if ms > 0 => 1,
+        _ => 0,
+    }
+}
+
+fn observed_checkpoint_duration(turn: &Value, cp: &Checkpoint) -> Option<u64> {
+    if cp.at == 0 || duration_rank(&cp.item) > 0 {
+        return None;
+    }
+    let total = cp.summary_total()?;
+    let observations = turn["_acpUsageObservations"].as_array()?;
+    let at_ms = observations.iter().find_map(|obs| {
+        (obs["tokens"].as_u64() == Some(total))
+            .then(|| obs["atMs"].as_u64())
+            .flatten()
+            .filter(|&at| at > cp.at)
+    })?;
+    let aligned_end = (at_ms / 1000) * 1000;
+    let elapsed = if aligned_end > cp.at {
+        aligned_end - cp.at
+    } else {
+        at_ms - cp.at
+    };
+    (elapsed > 0 && elapsed <= MAX_CALCULATED_DURATION_MS).then_some(elapsed)
+}
+
+fn replace_checkpoint(old: &mut Value, cp: &Checkpoint, fallback_duration: Option<u64>) -> bool {
     let mut next = cp.item();
-    // 增量尾读可能暂缺另一侧模型；同一步骤、同一原生时间才允许保留之前已证实的来源。
+    if let Some(ms) = fallback_duration
+        && duration_rank(&next) < 1
+    {
+        next["durationMs"] = json!(ms);
+        next["compactionDurationSource"] = json!("calculated");
+    }
+    // 增量尾读可能暂缺另一侧模型或耗时；同一步骤、同一原生时间才允许保留之前已证实的更高等级证据。
     if old["nativeCheckpointStep"] == cp.step && old["recordedAtMs"] == cp.at {
         crate::compaction_facts::set_model(
             &mut next,
             old["compactionModel"].as_str(),
             old["compactionModelSource"].as_str().unwrap_or(""),
         );
+        if duration_rank(old) >= duration_rank(&next) && duration_rank(old) > 0 {
+            next["durationMs"] = old["durationMs"].clone();
+            next["compactionDurationSource"] = old["compactionDurationSource"].clone();
+        }
     }
     if *old == next {
         return false;

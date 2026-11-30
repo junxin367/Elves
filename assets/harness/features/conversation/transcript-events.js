@@ -221,9 +221,12 @@ export function mergeItemProjection(previous, item) {
     // 型号和来源成对比较；旧快照不能把同一条目的原生型号降为推定，也不能给推定型号换上原生标签。
     const old = evidence(previous), fresh = evidence(item), best = old.rank >= fresh.rank ? old : fresh;
     if (best.rank) { merged.compactionModel = best.model; merged.compactionModelSource = best.source; }
+    // 耗时证据优先级：原生明确时长 > 实测计时 > 同轮推算耗时；旧版 AGY 缺少来源标记的脏数据仍过滤。
     const durationRank = v => !Number.isSafeInteger(v.durationMs) || v.durationMs < 0 ? 0
-      : v.compactionDurationSource === "native" ? 2 : v.compactionDurationSource === "observed" ? Number(v.durationMs > 0)
-      : Number(v.backend !== "antigravity") * 2;
+      : v.compactionDurationSource === "native" ? 3
+      : v.compactionDurationSource === "observed" ? (v.durationMs > 0 ? 2 : 0)
+      : v.compactionDurationSource === "calculated" ? (v.durationMs > 0 ? 1 : 0)
+      : Number(v.backend !== "antigravity") * 3;
     const duration = durationRank(previous) >= durationRank(item) ? previous : item;
     if (durationRank(duration)) {
       merged.durationMs = duration.durationMs;

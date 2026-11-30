@@ -98,7 +98,9 @@ export function renderTranscriptEvent(item, previous) {
           details.push(`缩减：${((item.preTokens - item.postTokens) / item.preTokens * 100).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`);
       }
     }
-    if (validCount(item.durationMs) && item.outcome !== "noop" && (item.durationMs > 0 || item.compactionDurationSource !== "observed")
+    // 用户要求 AGY 自动压缩在原生缺省时长时自行计算接近准确的耗时并直接展示，不额外附加“计算/估算”后缀。
+    if (validCount(item.durationMs) && item.outcome !== "noop"
+        && (item.durationMs > 0 || !["observed", "calculated"].includes(item.compactionDurationSource))
         && (item.backend !== "antigravity" || item.compactionDurationSource)) {
       details.push(`压缩耗时：${formatDurationMs(item.durationMs)}${item.compactionDurationSource === "observed" ? "（实测）" : ""}`);
     }

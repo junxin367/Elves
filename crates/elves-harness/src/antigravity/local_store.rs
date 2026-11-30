@@ -341,7 +341,7 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
     let mut cumulative_thought = 0u64;
     let mut notices = super::task_notices::TaskNotices::default();
     let mut origin = super::checkpoints::Origin::default();
-    let mut checkpoints = Vec::new();
+    let mut checkpoints: Vec<super::checkpoints::Checkpoint> = Vec::new();
 
     for (line_idx, raw) in text.lines().enumerate() {
         let trimmed = raw.trim();
@@ -364,6 +364,20 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
         let entry_type = entry["type"].as_str().unwrap_or("");
         let source = entry["source"].as_str().unwrap_or("");
         let boundary = origin.observe(&entry);
+        if let Some(super::checkpoints::Boundary::Update(update)) = &boundary
+            && let Some(cp) = checkpoints.last_mut().filter(|cp| cp.step == update.step)
+        {
+            cp.apply_update(update);
+            if let Some(i) = turns
+                .iter_mut()
+                .rev()
+                .filter_map(|t| t["items"].as_array_mut())
+                .flat_map(|items| items.iter_mut().rev())
+                .find(|i| i["nativeCheckpointStep"] == update.step)
+            {
+                *i = cp.item();
+            }
+        }
 
         notices.observe(native_id, &entry, &mut turns);
         match entry_type {
@@ -439,13 +453,6 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
                 }));
             }
             "PLANNER_RESPONSE" => {
-                if let Some(super::checkpoints::Boundary::Model(step, model)) = boundary
-                    && let Some(cp) = checkpoints.last_mut().filter(|cp| cp.step == step)
-                {
-                    cp.infer(&model);
-                    if let Some(i) = turns.last_mut().and_then(|t| t["items"].as_array_mut())
-                        .and_then(|items| items.iter_mut().rev().find(|i| i["nativeCheckpointStep"] == step)) { *i=cp.item(); }
-                }
                 if let Some(model_raw) = entry["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let (base, effort) = split_model_effort(model_raw);
                     last_model = base;
@@ -1579,6 +1586,61 @@ mod tests {
         assert_eq!(parsed.turns[0]["items"].as_array().unwrap().len(),2);
         let tail = parse_transcript_jsonl(&format!("{cp}\n{reply}\n"), "truncated");
         assert!(tail.checkpoints.is_empty(), "缺少原生起点的尾部不能借用当前打开会话");
+    }
+
+    #[test]
+    fn automatic_checkpoint_calculates_duration_from_same_turn_next_step_only() {
+        let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"2026-11-30T03:12:00Z","content":"继续"});
+        let before = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"status":"DONE","created_at":"2026-11-30T03:12:05Z","model":"gemini-4-neon","content":"before"});
+        let cp = json!({"type":"CHECKPOINT","source":"SYSTEM","step_index":2,"status":"DONE","created_at":"2026-11-30T03:13:00Z","input_tokens":500000,"cache_read_tokens":16524,"output_tokens":4894});
+        let after = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":3,"status":"DONE","created_at":"2026-11-30T03:13:49Z","model":"gemini-4-neon","content":"after"});
+        let parsed = parse_transcript_jsonl(
+            &[user.clone(), before.clone(), cp.clone(), after]
+                .map(|r| r.to_string())
+                .join("\n"),
+            "calc",
+        );
+        let item = &parsed.turns[0]["items"][2];
+        assert_eq!(item["durationMs"], 49_000);
+        assert_eq!(item["compactionDurationSource"], "calculated");
+        assert_eq!(item["compactionModel"], "gemini-4-neon");
+        assert_eq!(item["compactionModelSource"], "inferred");
+
+        // 原生若显式返回 duration_ms，保持 native 优先，不被推算覆盖。
+        let mut native_cp = cp.clone();
+        native_cp["duration_ms"] = json!(48_123);
+        let after_native = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":3,"status":"DONE","created_at":"2026-11-30T03:13:49Z","model":"gemini-4-neon","content":"after"});
+        let parsed_native = parse_transcript_jsonl(
+            &[user.clone(), before.clone(), native_cp, after_native]
+                .map(|r| r.to_string())
+                .join("\n"),
+            "native-dur",
+        );
+        assert_eq!(parsed_native.turns[0]["items"][2]["durationMs"], 48_123);
+        assert_eq!(
+            parsed_native.turns[0]["items"][2]["compactionDurationSource"],
+            "native"
+        );
+
+        // 跨新用户输入不能把用户空闲间隔算成压缩耗时。
+        let next_user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":3,"created_at":"2026-11-30T03:15:00Z","content":"下一轮"});
+        let parsed_cross = parse_transcript_jsonl(
+            &[user.clone(), before.clone(), cp.clone(), next_user]
+                .map(|r| r.to_string())
+                .join("\n"),
+            "cross-turn",
+        );
+        assert!(parsed_cross.turns[0]["items"][2].get("durationMs").is_none());
+
+        // 超出 30 分钟异常跨度不采用。
+        let stale_after = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":3,"status":"DONE","created_at":"2026-11-30T04:00:00Z","content":"late"});
+        let parsed_stale = parse_transcript_jsonl(
+            &[user, before, cp, stale_after]
+                .map(|r| r.to_string())
+                .join("\n"),
+            "stale",
+        );
+        assert!(parsed_stale.turns[0]["items"][2].get("durationMs").is_none());
     }
 
     #[test]

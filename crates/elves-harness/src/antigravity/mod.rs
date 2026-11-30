@@ -103,7 +103,7 @@ struct Conversation {
     #[serde(default)]
     local_projection_version: u8,
     #[serde(skip)]
-    observed_checkpoint_step: Option<(u64, bool)>,
+    observed_checkpoint_step: Option<(u64, bool, bool)>,
     #[serde(default)]
     edit_history_head: String,
     #[serde(default)]
@@ -222,10 +222,12 @@ impl Conversation {
     }
 
     fn sync_local_turns(&mut self, turns: Vec<Value>, checkpoints: &[checkpoints::Checkpoint]) {
-        // Elves 已接续执行后，以已保存的真实轮次为准；本地转录可能缺少最终限额错误或只含中间重试，
-        // 不能在重进会话时整段替换，导致原生提示和已确认消息消失。统计仍按原有规则同步。
+        // Elves 已接续执行（含普通轮次 `agy-turn-` 或手动压缩轮次 `agy-compact-turn-`）后，
+        // 以已保存的真实轮次为准；避免刷新本地转录时覆盖手动 `/compact` 实测耗时与指定模型。
         let has_managed_turn = self.turns.iter().any(|turn| {
-            turn["id"].as_str().is_some_and(|id| id.starts_with("agy-turn-"))
+            turn["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agy-turn-") || id.starts_with("agy-compact-turn-"))
         });
         if self.turns.is_empty() || self.discovered && !has_managed_turn {
             self.turns = turns;
@@ -1654,8 +1656,8 @@ impl Antigravity {
         let Some((_path, mtime_ms, file_len)) = found else {
             return;
         };
-        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对检查点。
-        const TRANSCRIPT_PROJECTION_VERSION: u8 = 2;
+        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对检查点（v3 补算自动压缩耗时）。
+        const TRANSCRIPT_PROJECTION_VERSION: u8 = 3;
         let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION || !c.history_loaded
             || c.turns.is_empty()
             || mtime_ms != c.local_transcript_mtime_ms
@@ -4873,6 +4875,8 @@ mod tests {
         assert_eq!(updates[0]["turnId"],"agy-turn-test");
         assert_eq!(updates[0]["item"]["beforeItemId"],"reply");
         assert_eq!(updates[0]["item"]["completed"],true);
+        assert_eq!(updates[0]["item"]["durationMs"], 1_000);
+        assert_eq!(updates[0]["item"]["compactionDurationSource"], "calculated");
         assert!(serde_json::to_vec(&updates).unwrap().len() < 1024);
         assert!(sample.observe_checkpoints(&evidence.checkpoints).is_none());
         for _ in 0..2 {
@@ -4912,7 +4916,98 @@ mod tests {
         let c=ag.conversation(id).await.unwrap();
         assert_eq!(c.turns.len(),1);
         assert_eq!(c.displayed_turn(&c.turns[0])["items"][2]["source"],"automatic");
+        assert_eq!(c.displayed_turn(&c.turns[0])["items"][2]["durationMs"], 1_000);
         assert_eq!(Antigravity::new(dir.path()).unwrap().conversation(id).await.unwrap().turns,c.turns);
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_checkpoint_uses_acp_observation_before_next_step_flushes() {
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
+        let id = "antigravity-audit";
+        let logs = dir.path().join("antigravity-cli/brain/audit/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        let rows = [
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"1970-01-01T00:00:02Z","content":"继续"}),
+            json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":2,"created_at":"1970-01-01T00:00:04Z","input_tokens":500000,"cache_read_tokens":16524,"output_tokens":4894}),
+        ];
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            ),
+        )
+        .unwrap();
+        {
+            let mut held = ag.saved.lock().await;
+            let c = held.conversations.get_mut(id).unwrap();
+            c.active_turn_id = Some("agy-turn-live".into());
+            c.turns[0] = json!({
+                "id": "agy-turn-live",
+                "status": "inProgress",
+                "turnStartedAtMs": 2000,
+                "_acpUsageObservations": [
+                    {"tokens": 509453, "atMs": 2500},
+                    {"tokens": 521418, "atMs": 53458}
+                ],
+                "items": [{"type":"userMessage","id":"u1","sentAtMs":2000,"content":[{"type":"text","text":"继续"}]}]
+            });
+        }
+        let evidence = transcript_metrics::read(dir.path(), "audit").unwrap().unwrap();
+        let mut sample = ag.conversation(id).await.unwrap();
+        let updates = sample.observe_checkpoints(&evidence.checkpoints).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["item"]["durationMs"], 49_000);
+        assert_eq!(updates[0]["item"]["compactionDurationSource"], "calculated");
+        assert!(sample.observe_checkpoints(&evidence.checkpoints).is_none());
+
+        // 下一步 PLANNER_RESPONSE 刷盘后计算结果与 ACP 观测一致，且补齐推定型号。
+        let flushed = [
+            rows[0].clone(),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":1,"created_at":"1970-01-01T00:00:03Z","model":"gemini-4-neon","content":"a"}),
+            rows[1].clone(),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":3,"created_at":"1970-01-01T00:00:53Z","model":"gemini-4-neon","content":"b"}),
+        ];
+        std::fs::write(&path, format!("{}\n", flushed.map(|r| r.to_string()).join("\n"))).unwrap();
+        let evidence2 = transcript_metrics::read_file(&path).unwrap();
+        let updates2 = sample.observe_checkpoints(&evidence2.checkpoints).unwrap();
+        assert_eq!(updates2[0]["item"]["durationMs"], 49_000);
+        assert_eq!(updates2[0]["item"]["compactionModel"], "gemini-4-neon");
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn discovered_session_manual_compaction_duration_survives_local_transcript_sync() {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
+        let id = "antigravity-audit";
+        {
+            let mut held = ag.saved.lock().await;
+            let c = held.conversations.get_mut(id).unwrap();
+            c.discovered = true;
+            c.turns = vec![
+                json!({"id":"agy-local-turn-0","status":"completed","items":[{"type":"userMessage","id":"agy-local-user-0","content":[{"type":"text","text":"hi"}]}]}),
+                json!({"id":"agy-compact-turn-1","status":"completed","items":[{
+                    "id":"agy-compact-1","type":"contextCompaction","backend":"antigravity","source":"manual",
+                    "status":"completed","completed":true,"durationMs":12345,"compactionDurationSource":"observed",
+                    "compactionModel":"gemini-4-flash","compactionModelSource":"specified"
+                }]}),
+            ];
+            let local_reread = vec![
+                json!({"id":"agy-local-turn-0","status":"completed","items":[{"type":"userMessage","id":"agy-local-user-0","content":[{"type":"text","text":"hi"}]}]}),
+                json!({"id":"agy-local-compact-turn-3","status":"completed","items":[{
+                    "id":"agy-local-compact-3","type":"contextCompaction","backend":"antigravity","source":"manual",
+                    "status":"completed","completed":true
+                }]}),
+            ];
+            c.sync_local_turns(local_reread, &[]);
+            assert_eq!(c.turns.len(), 2);
+            assert_eq!(c.turns[1]["id"], "agy-compact-turn-1");
+            assert_eq!(c.turns[1]["items"][0]["durationMs"], 12345);
+            assert_eq!(c.turns[1]["items"][0]["compactionDurationSource"], "observed");
+            assert_eq!(c.turns[1]["items"][0]["compactionModelSource"], "specified");
+        }
         rt.client.close().await;
     }
 

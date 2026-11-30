@@ -10349,6 +10349,14 @@ test("压缩详情按同次证据升级，AGY 两种来源都展示摘要用量�
     assert.match(text,/摘要输入：120\n摘要输出：0\n压缩耗时：1\.23s（实测）/);
     assert.doesNotMatch(text,/压缩前|压缩后|缩减/);
     assert.doesNotMatch(render(cp).attributes["aria-label"],/压缩耗时/);
+    const calculated = { ...cp, durationMs: 49000, compactionDurationSource: "calculated" };
+    const calcText = render(calculated).attributes["aria-label"];
+    assert.match(calcText, /摘要输入：120\n摘要输出：0\n压缩耗时：49s$/);
+    assert.doesNotMatch(calcText, /实测|计算|估算|推定/);
+    const keptCalc = c.mergeItemProjection(calculated, cp);
+    assert.deepEqual([keptCalc.durationMs, keptCalc.compactionDurationSource], [49000, "calculated"]);
+    const upgradedCalc = c.mergeItemProjection(calculated, native);
+    assert.deepEqual([upgradedCalc.durationMs, upgradedCalc.compactionDurationSource], [1234, "observed"]);
   }
   for (const status of ["failed","interrupted","unknown"]) {
     const label=render({id:"bad",type:"contextCompaction",status,completed:true,preTokens:100,postTokens:1}).attributes["aria-label"];

@@ -133,8 +133,10 @@ impl Ledger {
                 // 仅用于前台增量刷新，最近 128 个边界与输入账本同限；完整历史不受此上限影响。
                 if self.checkpoints.len() > 128 { self.checkpoints.pop_first(); }
             }
-            Some(super::checkpoints::Boundary::Model(step, model)) => {
-                if let Some(cp) = self.checkpoints.get_mut(&step) { cp.infer(&model); }
+            Some(super::checkpoints::Boundary::Update(update)) => {
+                if let Some(cp) = self.checkpoints.get_mut(&update.step) {
+                    cp.apply_update(&update);
+                }
             }
             _ => {}
         }
