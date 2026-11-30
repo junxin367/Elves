@@ -68,7 +68,7 @@ export function installComposerTooltips() {
     if (content) contents.set(trigger, content);
     else if (content === null) contents.delete(trigger);
     if (pending?.trigger !== trigger) return;
-    // Fast 等异步状态变化时更新同一提示，含 200ms 等待期间；移开鼠标后也恢复最新文案。
+    // Fast 等异步状态变化时更新同一提示，含 300ms 等待期间；移开鼠标后也恢复最新文案。
     pending.title = String(title || "").trim();
     const nextContent = contents.get(trigger);
     const contentChanged = nextContent?.key !== pending.content?.key;
@@ -139,8 +139,8 @@ export function installComposerTooltips() {
   function schedule(trigger, point = null) {
     if (pending?.trigger === trigger || pending?.pinned || !prepare(trigger)) return;
     pending.point = point;
-    // 原生 Codex 普通提示默认延迟 200ms，避免移动鼠标经过工具栏时连续闪烁。
-    timer = setTimeout(show, 200);
+    // 用户要求全站 hover 触发弹窗、气泡等提示至少延迟 300ms 后再显示，避免移动鼠标经过时意外闪现。
+    timer = setTimeout(show, HOVER_POPUP_DELAY_MS);
   }
   function toggleCompaction(trigger) {
     togglePinned(trigger);
@@ -165,7 +165,7 @@ export function installComposerTooltips() {
     if (trigger) schedule(trigger, sideTooltipPoint(event, trigger));
   });
   document.addEventListener("pointermove", event => {
-    // 200ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
+    // 300ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
     if (pending?.point && !node && pending.trigger.contains(event.target))
       pending.point = sideTooltipPoint(event, pending.trigger) ?? pending.point;
   });
@@ -181,7 +181,9 @@ export function installComposerTooltips() {
   document.addEventListener("focusin", event => {
     if (document.documentElement.dataset.inputModality !== "keyboard") return;
     const trigger = target(event);
-    if (trigger) schedule(trigger);
+    // 键盘聚焦按 DESIGN.md 第 57 条及时显示，不等待鼠标 hover 延迟；已固定其他气泡时不抢占。
+    if (!trigger || pending?.trigger === trigger || pending?.pinned || !prepare(trigger)) return;
+    show();
   });
   document.addEventListener("focusout", event => {
     if (!pending) return;
@@ -235,5 +237,7 @@ export function sideTooltipPoint(event, trigger) {
   // 取当前页面视口坐标；右侧 iframe 已自带坐标原点，不叠加父页偏移或屏幕坐标。
   return { x: event.clientX, y: event.clientY };
 }
+// 用户要求 hover 触发气泡、弹窗等提示至少延迟 300ms 后再显示；工作区各悬停提示统一复用此常量。
+export const HOVER_POPUP_DELAY_MS = 300;
 export let composerTooltips = null;
 export function setComposerTooltips(value) { return composerTooltips = value; }

@@ -1,7 +1,7 @@
 // 输入区统计：会话 Token 统计与上下文用量提示。
 
 import { $, element } from "../../ui/dom.js";
-import { composerTooltips, sideTooltipPoint } from "../../ui/tooltip.js";
+import { HOVER_POPUP_DELAY_MS, composerTooltips, sideTooltipPoint } from "../../ui/tooltip.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import {
@@ -17,6 +17,7 @@ import { activeInstanceId } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 
 export let contextUsageTip = null;
+let contextUsageHover = null;
 export let composerMetricsState = null;
 export function setComposerMetricsState(value) { return composerMetricsState = value; }
 function composerMetricsNumber(value) {
@@ -505,7 +506,13 @@ function contextUsageText() {
       description: `上次请求占用 ${formatExactTokenCount(value)} Token；容量未知。` }
     : { value: "上下文信息尚未提供", description: "暂无上下文用量数据。" };
 }
+function clearContextUsageHover() {
+  if (typeof contextUsageHover === "undefined" || !contextUsageHover) return;
+  clearTimeout(contextUsageHover.timer);
+  contextUsageHover = null;
+}
 export function closeContextUsageTip() {
+  clearContextUsageHover();
   if (!contextUsageTip) return;
   const { node, trigger, closeTimer } = contextUsageTip;
   contextUsageTip = null;
@@ -565,6 +572,7 @@ export function updateContextUsage() {
   }
 }
 function showContextUsageTip(pinned = false, point = null) {
+  if (typeof clearContextUsageHover === "function") clearContextUsageHover();
   const trigger = $("#context-info");
   if (!trigger?.isConnected) return;
   if (contextUsageTip?.trigger === trigger) {
@@ -598,6 +606,25 @@ function scheduleContextUsageTipClose() {
   clearTimeout(tip.closeTimer);
   tip.closeTimer = setTimeout(() => { if (contextUsageTip === tip) closeContextUsageTip(); }, 120);
 }
+function scheduleContextUsageTipOpen(trigger, point = null) {
+  if (contextUsageTip?.trigger === trigger) {
+    clearTimeout(contextUsageTip.closeTimer);
+    contextUsageTip.point = contextUsageTip.pinned ? null : point;
+    fitContextUsageTip();
+    return;
+  }
+  clearContextUsageHover();
+  // 用户要求 hover 触发气泡弹窗至少延迟 300ms 后再显示，避免鼠标经过上下文环时立即闪出。
+  const pending = { trigger, point, timer: null };
+  pending.timer = setTimeout(() => {
+    if (contextUsageHover !== pending) return;
+    contextUsageHover = null;
+    if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")
+        || document.documentElement.dataset.workspaceSidePanelVisible === "false") return;
+    showContextUsageTip(false, pending.point);
+  }, HOVER_POPUP_DELAY_MS);
+  contextUsageHover = pending;
+}
 export function mountContextUsage() {
   const trigger = $("#context-info");
   trigger.onclick = () => {
@@ -605,13 +632,25 @@ export function mountContextUsage() {
     else showContextUsageTip(true);
   };
   trigger.onpointerenter = event => {
-    if (event.pointerType === "mouse") showContextUsageTip(false, sideTooltipPoint(event, trigger));
+    if (event.pointerType === "mouse") scheduleContextUsageTipOpen(trigger, sideTooltipPoint(event, trigger));
   };
-  trigger.onpointerleave = scheduleContextUsageTipClose;
+  trigger.onpointermove = event => {
+    // 300ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
+    if (contextUsageHover?.trigger === trigger && event.pointerType === "mouse") {
+      contextUsageHover.point = sideTooltipPoint(event, trigger) ?? contextUsageHover.point;
+    }
+  };
+  trigger.onpointerleave = () => {
+    clearContextUsageHover();
+    scheduleContextUsageTipClose();
+  };
   trigger.onfocus = () => {
     if (document.documentElement.dataset.inputModality === "keyboard") showContextUsageTip();
   };
-  trigger.onblur = () => { if (!contextUsageTip?.pinned) scheduleContextUsageTipClose(); };
+  trigger.onblur = () => {
+    clearContextUsageHover();
+    if (!contextUsageTip?.pinned) scheduleContextUsageTipClose();
+  };
   trigger.onpointerdown = event => {
     if (event.isPrimary && event.button === 0 && document.activeElement === $("#prompt")) event.preventDefault();
   };

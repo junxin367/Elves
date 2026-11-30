@@ -19775,7 +19775,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
     addEventListener: (name, handler, capture) => listeners.set(capture ? `${name}:capture` : name, handler) };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1, document, element,
     window: { innerWidth: 800, innerHeight: 600, addEventListener() {} },
-    setTimeout: fn => { timers.set(++timerId, fn); return timerId; }, clearTimeout: id => timers.delete(id),
+    setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, clearTimeout: id => timers.delete(id),
     MutationObserver: class {
       constructor(callback) { this.callback = callback; observers.push(this); }
       observe() {} disconnect() {}
@@ -19788,8 +19788,17 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("pointerover")({ target: trigger, pointerType: "touch" });
   assert.equal(timers.size, 0);
   listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+  assert.equal(nodes.length, 0, "鼠标悬停不得在 300ms 前立即弹出气泡");
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].delay, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
   assert.equal(trigger.hasAttribute("title"), false, "等待期间也不出现浏览器原生提示");
-  const flush = () => { const callbacks = [...timers.values()]; timers.clear(); for (const callback of callbacks) callback(); };
+  listeners.get("pointerout")({ target: trigger, relatedTarget: null });
+  assert.equal(timers.size, 0, "300ms 等待期间移出鼠标必须取消挂起计时");
+  assert.equal(nodes.length, 0);
+  assert.equal(trigger.getAttribute("title"), "选择模型");
+  listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+  assert.equal([...timers.values()][0].delay, 300);
+  const flush = () => { const entries = [...timers.values()]; timers.clear(); for (const entry of entries) entry.fn(); };
   flush();
   assert.equal(nodes.length, 1);
   assert.equal(nodes[0].textContent, "选择模型");
@@ -19799,7 +19808,8 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   assert.equal(trigger.getAttribute("title"), "选择模型");
   assert.equal(trigger.getAttribute("aria-describedby"), "existing-help");
   document.documentElement.dataset.inputModality = "keyboard";
-  listeners.get("focusin")({ target: trigger }); flush();
+  listeners.get("focusin")({ target: trigger });
+  assert.equal(timers.size, 0, "键盘聚焦按规范及时显示，不等待鼠标 300ms 悬停延迟");
   assert.equal(nodes.length, 1);
   assert.equal(nodes[0].style.left, "100px", "键盘聚焦仍以控件为锚点");
   trigger.hidden = true; observers.at(-1).callback();
@@ -19810,7 +19820,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
   tooltip.update(trigger, "本会话 Fast 已关闭，点击开启");
   flush();
-  assert.equal(nodes[0].textContent, "本会话 Fast 已关闭，点击开启", "200ms 等待期间也采用最新状态");
+  assert.equal(nodes[0].textContent, "本会话 Fast 已关闭，点击开启", "300ms 等待期间也采用最新状态");
   tooltip.update(trigger, "本会话 Fast 已开启，点击关闭");
   assert.equal(nodes[0].textContent, "本会话 Fast 已开启，点击关闭", "保持悬停时及时接替旧提示");
   listeners.get("pointerout")({ target: trigger, relatedTarget: null });
@@ -19910,7 +19920,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("pointerover")({ target: compaction, pointerType: "touch" });
   assert.equal(timers.size, 0);
   press(compaction); tooltip.toggleCompaction(compaction);
-  assert.equal(nodes[0].textContent, details, "触屏点击不等待 200ms");
+  assert.equal(nodes[0].textContent, details, "触屏点击不等待 300ms");
   press(trigger);
   assert.equal(nodes.length, 0);
 
@@ -24081,4 +24091,112 @@ test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态�
   });
   assert.equal(mcpParts.length, 1);
   assert.equal(mcpParts[0].text, "design-ok");
+});
+
+test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理器均至少延迟 300ms 后再显示", async () => {
+  const timers = new Map();
+  let timerId = 0;
+  const nodes = [];
+  const ring = { textContent: "", style: { setProperty(name, data) { this[name] = data; } } };
+  const makeNode = (tag, className = "", textContent = "") => {
+    const attributes = {};
+    const item = {
+      tag, className, textContent, children: [], attributes, dataset: {}, style: {}, isConnected: true, hidden: false,
+      get firstElementChild() { return this.children[0]; },
+      append(...children) { this.children.push(...children); },
+      setAttribute(name, value) { attributes[name] = String(value); },
+      getAttribute(name) { return attributes[name] ?? null; },
+      removeAttribute(name) { delete attributes[name]; },
+      hasAttribute(name) { return Object.hasOwn(attributes, name); },
+      closest() { return null; },
+      getBoundingClientRect() { return { left: 100, top: 200, bottom: 228, right: 140, width: 120, height: 28 }; },
+      matches() { return false; },
+      showPopover() {},
+      hidePopover() {},
+      remove() { const idx = nodes.indexOf(this); if (idx >= 0) nodes.splice(idx, 1); },
+    };
+    return item;
+  };
+  const trigger = makeNode("button");
+  const document = {
+    activeElement: null,
+    documentElement: { dataset: { inputModality: "pointer", workspaceSidePanel: "true", workspaceSidePanelVisible: "true" } },
+    body: { append: node => nodes.push(node) },
+  };
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    document,
+    window: { innerWidth: 800, innerHeight: 600, visualViewport: null },
+    element: makeNode,
+    $: selector => selector === "#context-info" ? trigger : selector === ".context-usage-ring" ? ring : null,
+    currentThreadDisplay: () => ({ tokenUsage: { modelContextWindow: 1000000, last: { totalTokens: 200000 } } }),
+    contextUsageTip: null,
+    contextUsageHover: null,
+    closePopup() {},
+    closeComposerMenus() {},
+    setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
+    clearTimeout: id => timers.delete(id),
+  });
+  vm.runInContext(
+    sourceSection("function sideTooltipPoint(", "\nlet composerTooltips =") + "\n"
+    + sourceSection("function tokenCount(", "function compactUsageDescription("),
+    context,
+  );
+  assert.equal(vm.runInContext("HOVER_POPUP_DELAY_MS", context), 300);
+  context.mountContextUsage();
+
+  // 1. 触屏 pointerenter 不启动 hover 计时
+  trigger.onpointerenter({ pointerType: "touch", clientX: 120, clientY: 210 });
+  assert.equal(timers.size, 0);
+  assert.equal(nodes.length, 0);
+
+  // 2. 鼠标悬停至少延迟 300ms 才显示；未满 300ms 移出则取消，不闪现气泡
+  trigger.onpointerenter({ pointerType: "mouse", clientX: 120, clientY: 210 });
+  assert.equal(nodes.length, 0, "上下文环 hover 不得零延迟弹出");
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].delay, 300);
+  trigger.onpointerleave();
+  assert.equal(timers.size, 0, "等待期内离开必须取消挂起计时");
+  assert.equal(nodes.length, 0);
+
+  // 3. 300ms 等待期间移动鼠标采用最后坐标，满 300ms 后弹出
+  trigger.onpointerenter({ pointerType: "mouse", clientX: 120, clientY: 210 });
+  trigger.onpointermove({ pointerType: "mouse", clientX: 200, clientY: 220 });
+  const flush = () => { const entries = [...timers.values()]; timers.clear(); for (const entry of entries) entry.fn(); };
+  flush();
+  assert.equal(nodes.length, 1);
+  assert.equal(context.contextUsageTip.point.x, 200);
+  assert.equal(context.contextUsageTip.point.y, 220);
+
+  // 4. 关闭与点击固定：等待期间点击应立即显示并取消 hover 计时
+  context.closeContextUsageTip();
+  assert.equal(nodes.length, 0);
+  trigger.onpointerenter({ pointerType: "mouse", clientX: 120, clientY: 210 });
+  assert.equal(timers.size, 1);
+  trigger.onclick();
+  assert.equal(timers.size, 0, "点击固定应立即取消挂起的 hover 计时");
+  assert.equal(nodes.length, 1);
+  assert.equal(context.contextUsageTip.pinned, true);
+  trigger.onclick();
+  assert.equal(nodes.length, 0);
+
+  // 5. 等待期间触发 closeContextUsageTip（如切换会话）同样取消挂起计时
+  trigger.onpointerenter({ pointerType: "mouse", clientX: 120, clientY: 210 });
+  assert.equal(timers.size, 1);
+  context.closeContextUsageTip();
+  assert.equal(timers.size, 0);
+  assert.equal(nodes.length, 0);
+
+  // 6. 键盘聚焦立即显示，不等待 hover 延迟
+  document.documentElement.dataset.inputModality = "keyboard";
+  trigger.onfocus();
+  assert.equal(timers.size, 0);
+  assert.equal(nodes.length, 1);
+  context.closeContextUsageTip();
+
+  // 7. 核对独立代理管理器全局 TooltipLayer 的悬停延迟同样满足 >= 300ms 下限
+  const managerTooltip = await readFile(new URL("../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
+  const delayMatch = managerTooltip.match(/const\s+HOVER_SHOW_DELAY_MS\s*=\s*(\d+)/);
+  assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
+  assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
 });

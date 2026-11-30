@@ -81,7 +81,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | `ui/dialog.js` | `confirmAction` | 确认对话框，返回 `Promise<boolean>` 并恢复触发前焦点 |
 | `ui/notice.js` | `notice` | 页面提示条 |
 | `ui/clipboard.js` | `copyText` | 复制文本 |
-| `ui/tooltip.js` | `installComposerTooltips`、`composerTooltips` | 输入区工具提示 |
+| `ui/tooltip.js` | `HOVER_POPUP_DELAY_MS`、`installComposerTooltips`、`composerTooltips`、`sideTooltipPoint` | 输入区与悬停气泡统一延迟（300ms）及主题化工具提示 |
 | `ui/position.js` | `menuHorizontalLeft` | Select、普通按钮菜单和模型菜单的共享水平对齐；会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则) |
 
 新增通用组件放在 `ui/`，只依赖 DOM 与其他 `ui/` 模块；需要业务行为时由调用方传入回调或通过注册函数接入。新增工作区下拉表单复用 `selectControl`，通过 `setSelectValue` 和 `setSelectOptions` 同步程序状态，不另建原生下拉或独立弹层。显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。
