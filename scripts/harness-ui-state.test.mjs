@@ -412,9 +412,11 @@ test("PWA 不从旧缓存恢复本机管理资源或独立文件预览", async (
 
 async function instanceOptionUiFixture(settings, extraSettings, backend = "codex", capabilityError = "") {
   const module = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
-  const start = module.indexOf("  function renderExtraSettings()");
+  const rowStart = module.indexOf("  function appendExtraOptionRow(");
+  const rowEnd = module.indexOf("  function renderCodexConnectionAndReasoning()", rowStart);
+  const start = module.indexOf("  function renderExtraSettings(");
   const end = module.indexOf("  function render()", start);
-  assert.ok(start >= 0 && end > start);
+  assert.ok(rowStart >= 0 && rowEnd > rowStart && start >= 0 && end > start);
   const element = (tag, className = "", text = "") => {
     const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
     const node = {
@@ -442,7 +444,7 @@ async function instanceOptionUiFixture(settings, extraSettings, backend = "codex
     return node;
   };
   const icon = name => element("svg", `icon-${name}`);
-  const selections = [], saved = [], openedPopups = [];
+  const selections = [], saved = [], openedPopups = [], switches = [];
   const { configureModelMenuWidth } = await import(new URL("../assets/harness/ui/menu-parts.js", import.meta.url));
   const context = {
     record: { backend, settings, extraSettings, capabilityError }, name: "general", selected: "codex:local",
@@ -450,7 +452,7 @@ async function instanceOptionUiFixture(settings, extraSettings, backend = "codex
     inherit: { value: "", label: "使用原生默认" },
     booleanOptions: [{ value: "", label: "使用原生默认" }, { value: "true", label: "开启" }, { value: "false", label: "关闭" }],
     boolValue: value => value == null ? "" : String(value),
-    effortLabels: { xhigh: "极高" }, fieldCopy: (label, description) => ({ label, description }),
+    fieldCopy: (label, description) => ({ label, description }),
     writable: () => true,
     openPopup: (trigger, opts) => openedPopups.push({ trigger, opts }),
     section(parent, label) { const card = element("section"); card.label = label; parent.append(card); return card; },
@@ -474,54 +476,68 @@ async function instanceOptionUiFixture(settings, extraSettings, backend = "codex
       control.checked = value === true;
       return control;
     },
+    addSwitch(card, key, label, description, value, unsupported = false) {
+      switches.push({ card, key, label, description, value, unsupported });
+    },
     addSelect(card, key, label, description, options, value, transform) {
       selections.push({ card, key, label, description, options, value, transform });
     },
     save: value => saved.push(JSON.parse(JSON.stringify(value))), sync() {},
   };
   rawVm.createContext(context);
-  rawVm.runInContext(module.slice(start, end), context);
+  rawVm.runInContext(`${module.slice(rowStart, rowEnd)}\n${module.slice(start, end)}`, context);
   context.renderExtraSettings();
-  return { context, selections, saved, module };
+  return { context, selections, switches, saved, module };
 }
 
-test("Codex 实例页单独显示持久侧边开关，旧服务缺字段时禁用", async () => {
+test("Codex 高级选项统一包含任务清单、目标模式、持久侧边（缺字段禁用）与本地聊天压缩", async () => {
   const module = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
-  const start = module.indexOf("  function renderGeneral()");
-  const end = module.indexOf("  function renderCodexReasoning()", start);
+  const subStart = module.indexOf("  function renderSubagentsAndGeneral()");
+  const subEnd = module.indexOf("  function renderCodexMemory()", subStart);
+  const advStart = module.indexOf("  function renderAdvancedOptions()");
+  const advEnd = module.indexOf("  function currentHiddenModelIds()", advStart);
+  assert.ok(subStart >= 0 && subEnd > subStart && advStart >= 0 && advEnd > advStart);
   for (const value of [undefined, false, true]) {
-    const switches = [], cards = [];
+    const switches = [], cards = [], extraRendered = [];
     const context = {
-      record: { backend: "codex", settings: { persistentSideThreads: value } },
+      record: { backend: "codex", settings: { persistentSideThreads: value }, extraSettings: [
+        { id: "threadStoreCompression", group: "高级选项", kind: "boolean", label: "压缩本地聊天历史", description: "", readOnly: false }
+      ] },
       content: { append() {} }, element: () => ({}),
       section(_content, label) { cards.push(label); return { label }; },
       addSwitch(card, key, label, description, checked, unsupported = false) {
         switches.push({ card, key, label, description, checked, unsupported });
       },
+      appendExtraOptionRow(card, option, opts) { extraRendered.push({ card, option, opts }); },
     };
-    rawVm.createContext(context); rawVm.runInContext(module.slice(start, end), context);
-    context.renderGeneral();
+    rawVm.createContext(context); rawVm.runInContext(module.slice(advStart, advEnd), context);
+    context.renderAdvancedOptions();
     const side = switches.find(control => control.key === "persistentSideThreads");
-    assert.equal(side.card.label, "侧边会话");
+    assert.equal(side.card.label, "高级选项");
     assert.equal(side.checked, value === true);
     assert.equal(side.unsupported, value === undefined);
     assert.match(side.description, /仅影响新建侧边/);
     assert.match(side.description, /保留历史/);
-    assert.equal(switches.filter(control => control.card.label === "Codex 常规设置").length, 4);
+    assert.deepEqual(switches.map(control => control.key), ["todo", "goals", "persistentSideThreads"]);
+    assert.equal(extraRendered.length, 1);
+    assert.equal(extraRendered[0].option.id, "threadStoreCompression");
+    assert.equal(extraRendered[0].opts.booleanAsSwitch, true);
   }
-  // Antigravity 不再渲染只读常规说明卡片（执行协议/默认权限/全局自定义指令），仅保留目录异常与底部提示。
+  // Antigravity 不渲染常规与高级选项卡片，仅保留目录异常提示。
   const agyCards = [], agyAppended = [];
   const agyContext = {
-    record: { backend: "antigravity", settings: {}, capabilityError: "cli offline" },
+    record: { backend: "antigravity", settings: {}, capabilityError: "cli offline", extraSettings: [] },
     content: { append(...nodes) { agyAppended.push(...nodes); } },
     element: (tag, cls, text) => ({ tag, cls, text }),
     section(_content, label) { agyCards.push(label); return { label }; },
-    addSwitch() {},
+    addSwitch() {}, appendExtraOptionRow() {},
   };
-  rawVm.createContext(agyContext); rawVm.runInContext(module.slice(start, end), agyContext);
-  agyContext.renderGeneral();
+  rawVm.createContext(agyContext);
+  rawVm.runInContext(`${module.slice(subStart, subEnd)}\n${module.slice(advStart, advEnd)}`, agyContext);
+  agyContext.renderSubagentsAndGeneral();
+  agyContext.renderAdvancedOptions();
   assert.deepEqual(agyCards, []);
-  assert.equal(agyAppended.length, 2);
+  assert.equal(agyAppended.length, 1);
   assert.match(agyAppended[0].text, /cli offline/);
 });
 
@@ -21840,7 +21856,9 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     extraSettings: [
       { id: "compactionModel", kind: "enum", label: "压缩模型", group: "缓存与压缩", description: "",
         readOnly: true, readOnlyReason: "暂跟随会话模型", options: [{ value: "session", label: "跟随会话模型" }] },
-      { id: "reasoningSummary", kind: "enum", label: "思考摘要", group: "模型与思考", description: "测试",
+      { id: "remoteCompactionV2", kind: "boolean", label: "Remote Compaction V2", group: "缓存与压缩",
+        description: "开启时将 provider name 写为 OpenAI，启用 Codex 远程压缩 V2。", readOnly: false, options: [] },
+      { id: "reasoningSummary", kind: "enum", label: "思考摘要", group: "连接与模型推理", description: "测试",
         readOnly: false, options: [{ value: "detailed", label: "详细" }] },
     ],
     models: [
@@ -21849,10 +21867,12 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
       { model: "m3", displayName: "Model Three", supportedReasoningEfforts: [{ reasoningEffort: "high" }], hiddenByInstance: serverHidden.includes("m3") },
     ],
     settings: {
-      todo: true, memories: false, multiAgent: true, goals: false,
-      persistentSideThreads: false, compactionModel: "session", reasoningSummary: null,
-      ultraReasoningEnabled: false, hiddenModelIds: [...serverHidden],
+      todo: true, memories: false, memoriesAllowTools: true, multiAgent: true, goals: false,
+      persistentSideThreads: false, compactionModel: "session", remoteCompactionV2: true,
+      reasoningSummary: null, ultraReasoningEnabled: false, hiddenModelIds: [...serverHidden],
     },
+    connection: { mode: "account", email: "alice@example.com", plan: "Pro", apiName: "", apiUrl: "", canConfigureApi: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。" },
   });
 
   const context = rawVm.createContext({
@@ -21864,7 +21884,9 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     element,
     button,
     icon: name => element("span", "ui-icon", name),
+    confirmAction: async () => true,
     openSettingsPrompt: () => null,
+    mountInstanceApiSettings: () => ({ dispose() {} }),
     connected: true,
     nativeConnectionVersion: 1,
     session: { scope: "local", readOnly: false },
@@ -21940,9 +21962,27 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     .map(node => node.children.map(child => child.textContent || "").join(""));
   assert.deepEqual(
     sectionHeadings,
-    ["显示模型", "缓存与压缩", "思考深度", "codexCodex 常规设置", "侧边会话", "模型与思考"],
-    "缓存与压缩应紧随显示模型下方，其余分组保持在其后",
+    ["显示模型", "缓存与压缩", "连接与模型推理", "子智能体", "记忆", "高级选项"],
+    "Codex 会话实例主体应严格按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体 → 记忆 → 高级选项」顺序呈现",
   );
+  // 核对接入方式默认脱敏展示与 20px 紫色计划标签，以及账号模式不显示 API 设置按钮。
+  const emailSpan = page.querySelectorAll(".instance-identity-email")[0];
+  assert.equal(emailSpan?.textContent, "ali***@example.com");
+  assert.equal(page.querySelectorAll(".instance-identity-plan")[0]?.textContent, "Pro");
+  assert.equal(page.querySelectorAll(".instance-api-entry-btn").length, 0, "账号模式不应渲染 API 设置入口按钮");
+  // 点击眼睛按钮展开完整邮箱，再次点击恢复脱敏。
+  const eyeBtn = page.querySelectorAll(".instance-identity-eye")[0];
+  assert.ok(eyeBtn);
+  eyeBtn.click();
+  assert.equal(page.querySelectorAll(".instance-identity-email")[0]?.textContent, "alice@example.com");
+  page.querySelectorAll(".instance-identity-eye")[0].click();
+  assert.equal(page.querySelectorAll(".instance-identity-email")[0]?.textContent, "ali***@example.com");
+  // 记忆总开关关闭时，工具记忆子开关自动禁用；Remote Compaction V2 渲染为开关。
+  assert.equal(findById("settings-general-memoriesAllowTools")?.disabled, true);
+  assert.equal(findById("settings-general-remoteCompactionV2")?.type, "checkbox");
+  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.disabled, true, "官方接入 WebSocket 开关只读");
+  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.checked, true, "官方接入 WebSocket 默认展示开启");
+  assert.equal(findById("settings-general-websocket-probe"), null, "已简化为纯开关，不再渲染探测按钮");
   assert.equal(trigger.disabled, false);
   assert.equal(trigger.children[0].textContent, "已显示 2/3 个模型");
 
@@ -22316,6 +22356,603 @@ test("任务清单正文起始滚动不被清单接管，释放后撤销所有�
   assert.equal(h.root.listeners.size, 0);
   assert.equal(h.window.listeners.size, 0);
   assert.equal(h.document.listeners.size, 0);
+});
+
+test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
+  const [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+  ]);
+  const stripModule = source => source
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|class)\b)/g, "");
+  const makeNode = (tag, className = "", text = "") => {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tag: String(tag).toUpperCase(), className, textContent: String(text), children: [], parentNode: null,
+      attributes: {}, dataset: {}, style: {}, hidden: false, disabled: false, checked: false, indeterminate: false,
+      value: "", isConnected: true,
+      classList: {
+        add(...items) { for (const i of items) classes.add(i); node.className = [...classes].join(" "); },
+        remove(...items) { for (const i of items) classes.delete(i); node.className = [...classes].join(" "); },
+        toggle(item, force) {
+          const next = force === undefined ? !classes.has(item) : !!force;
+          if (next) classes.add(item); else classes.delete(item);
+          node.className = [...classes].join(" ");
+          return next;
+        },
+        contains: item => classes.has(item),
+      },
+      append(...children) {
+        for (const c of children) {
+          if (c == null) continue;
+          const child = typeof c === "string" ? makeNode("#text", "", c) : c;
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      },
+      replaceChildren(...children) { this.children = []; this.append(...children); },
+      remove() {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        this.parentNode = null;
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+      removeAttribute(k) { delete this.attributes[k]; },
+      closest(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : "";
+        for (let cur = this; cur; cur = cur.parentNode) if (cls && cur.classList.contains(cls)) return cur;
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = n => sel.startsWith(".") ? n.classList?.contains(sel.slice(1))
+          : n.tag === sel.toUpperCase();
+        const walk = n => { for (const c of n.children || []) { if (match(c)) out.push(c); walk(c); } };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      focus() {}, blur() {}, addEventListener() {}, removeEventListener() {},
+      click() { if (!this.disabled) this.onclick?.({ target: this, preventDefault() {}, stopPropagation() {} }); },
+    };
+    return node;
+  };
+
+  async function mountScenario({
+    desktopCapability,
+    connection,
+    websocket,
+    memories = true,
+    backend = "codex",
+    instanceId = "codex:local",
+  }) {
+    const body = makeNode("body");
+    const document = {
+      body, activeElement: body,
+      createElement: tag => makeNode(tag),
+      createTextNode: text => makeNode("#text", "", text),
+      addEventListener() {}, removeEventListener() {},
+      querySelector: () => null,
+    };
+    const element = (tag, cls = "", text = "") => makeNode(tag, cls, text);
+    const button = (label, aria, onClick, cls = "") => {
+      const b = makeNode("button", cls, label);
+      if (aria) b.setAttribute("aria-label", aria);
+      b.onclick = onClick;
+      return b;
+    };
+    const instances = [{ id: instanceId, backend, label: backend === "antigravity" ? "Antigravity" : "Codex", error: "" }];
+    const apiCalls = [], confirms = [], mountedApiViews = [];
+    let currentWs = { ...websocket };
+    const makeRecord = () => ({
+      ok: true, instanceId, backend, path: "/home/codex/config.toml",
+      revision: "rev-1", preferenceRevision: "pref-1", readOnly: false, readOnlyReason: "",
+      updated: false, capabilities: {}, capabilityError: "",
+      connection: { ...connection },
+      websocket: { ...currentWs },
+      extraSettings: [
+        { id: "remoteCompactionV2", kind: "boolean", label: "Remote Compaction V2", group: "缓存与压缩",
+          description: "", readOnly: false, options: [] },
+        { id: "threadStoreCompression", kind: "boolean", label: "压缩本地聊天历史", group: "高级选项",
+          description: "", readOnly: false, options: [] },
+      ],
+      models: [{ model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [], hiddenByInstance: false }],
+      settings: {
+        todo: true, memories, memoriesAllowTools: true, multiAgent: true, goals: false,
+        persistentSideThreads: false, remoteCompactionV2: true, threadStoreCompression: false,
+        responsesWebsocketEnabled: currentWs.enabled, ultraReasoningEnabled: false, hiddenModelIds: [],
+      },
+    });
+    const context = rawVm.createContext({
+      AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+      setTimeout, clearTimeout,
+      window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+      navigator: { platform: "Win32", userAgent: "" },
+      document, element, button, icon: name => makeNode("span", "ui-icon", name),
+      confirmAction: async (title, msg, action, danger) => {
+        confirms.push({ title, msg, action, danger });
+        return true;
+      },
+      openSettingsPrompt: () => null,
+      mountInstanceApiSettings: opts => {
+        mountedApiViews.push(opts);
+        return { dispose() {} };
+      },
+      connected: true, nativeConnectionVersion: 1,
+      session: { scope: "local", readOnly: false, capabilities: { desktopInstanceApiSettings: desktopCapability } },
+      readCache: { remove: async () => {} },
+      loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer: () => {},
+      privateInputScope: s => s?.scope || "",
+      activeInstanceId: () => instanceId,
+      availableSessionInstances: () => instances, sessionInstances: instances,
+      sessionInstanceEnabled: () => true, loadSessionInstances: async () => instances,
+      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+      selectedEffort: "", setSelectedEffort: () => {},
+      sharedSettingsWritable: () => true,
+      sharedSettingsState: { epoch: 1, instanceRevision: 1 },
+      subscribeSharedSettings: () => () => {},
+      notice: () => {},
+      api: async (path, payload) => {
+        apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
+        if (payload.operation === "save" && typeof payload.settings?.responsesWebsocketEnabled === "boolean") {
+          currentWs = { ...currentWs, enabled: payload.settings.responsesWebsocketEnabled };
+        }
+        return makeRecord();
+      },
+    });
+    rawVm.runInContext(
+      [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      context,
+    );
+    const page = makeNode("div", "appearance-settings-page");
+    body.append(page);
+    const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+    await mounted.show();
+    const findById = id => {
+      const stack = [page];
+      while (stack.length) {
+        const n = stack.pop();
+        if (n.id === id) return n;
+        for (const c of n.children || []) stack.push(c);
+      }
+      return null;
+    };
+    return { page, mounted, apiCalls, confirms, mountedApiViews, findById };
+  }
+
+  // 1. 远程网页端 API 模式（有名称时优先显示名称），绝不显示「设置」入口；官方接入 WebSocket 开关只读。
+  const remoteNamed = await mountScenario({
+    desktopCapability: false,
+    connection: { mode: "api", apiName: "我的中转", apiUrl: "http://127.0.0.1:45221/v1", canConfigureApi: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。" },
+  });
+  assert.equal(remoteNamed.page.querySelector(".instance-identity-api-name")?.textContent, "我的中转");
+  assert.equal(remoteNamed.page.querySelector(".instance-identity-url"), null);
+  assert.equal(remoteNamed.page.querySelector(".instance-api-entry-btn"), null, "远程端必须隐藏 API 设置按钮");
+  assert.equal(remoteNamed.findById("settings-general-websocket-probe"), null, "不再渲染 WebSocket 探测按钮");
+  assert.equal(remoteNamed.findById("settings-general-responsesWebsocketEnabled")?.disabled, true);
+  remoteNamed.mounted.dispose();
+
+  // 2. 本机端 API 模式（无名称回退 URL），显示「设置」按钮并进入独立 API 设置页；自定义 provider 直接开关 WebSocket，并支持删除记忆确认。
+  const desktopUnnamed = await mountScenario({
+    desktopCapability: true,
+    connection: { mode: "api", apiName: "", apiUrl: "https://api.example.com/v1", canConfigureApi: true },
+    websocket: { state: "custom", enabled: false, canToggle: true, message: "" },
+    memories: true,
+  });
+  assert.equal(desktopUnnamed.page.querySelector(".instance-identity-url")?.textContent, "https://api.example.com/v1");
+  assert.equal(desktopUnnamed.findById("settings-general-memoriesAllowTools")?.disabled, false, "开启记忆总开关后工具记忆开关可用");
+  assert.equal(desktopUnnamed.findById("settings-general-threadStoreCompression")?.type, "checkbox", "压缩本地聊天历史渲染为开关");
+
+  // 直接切换 WebSocket 开关保存 supports_websockets，无需探测。
+  const wsSwitch = desktopUnnamed.findById("settings-general-responsesWebsocketEnabled");
+  assert.equal(wsSwitch?.disabled, false);
+  wsSwitch.checked = true;
+  wsSwitch.onchange();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "save" && call.payload.settings?.responsesWebsocketEnabled === true));
+  assert.equal(desktopUnnamed.findById("settings-general-responsesWebsocketEnabled")?.checked, true);
+
+  // 点击「删除」按钮经二次危险确认后调用 resetMemories。
+  desktopUnnamed.findById("settings-general-resetMemories").click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(desktopUnnamed.confirms.length, 1);
+  assert.equal(desktopUnnamed.confirms[0].danger, true);
+  assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
+
+  // 点击本机端「设置」按钮进入独立 API 设置页，隐藏主视图并挂载 API 视图。
+  const entryBtn = desktopUnnamed.findById("settings-general-api-entry");
+  assert.ok(entryBtn && !entryBtn.disabled);
+  entryBtn.click();
+  assert.equal(desktopUnnamed.mountedApiViews.length, 1);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, true);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, false);
+  desktopUnnamed.mountedApiViews[0].onBack();
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, false);
+  assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, true);
+  desktopUnnamed.mounted.dispose();
+
+  // 3. Antigravity 不支持 API 模式接入与设置：即使本机端且收到异常 API 响应，仍绝不展示 API 接入行或「设置」按钮。
+  const agyDesktop = await mountScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    connection: { mode: "api", apiName: "非法中转", apiUrl: "https://api.example.com/v1", email: "user@example.com", plan: "Pro", canConfigureApi: true },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+  });
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-api-name"), null, "Antigravity 不得渲染 API 名称");
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-url"), null, "Antigravity 不得渲染 API 地址");
+  assert.equal(agyDesktop.page.querySelector(".instance-api-entry-btn"), null, "Antigravity 不得展示 API 设置入口按钮");
+  assert.equal(agyDesktop.page.querySelector(".instance-identity-email")?.textContent, "use***@example.com");
+  agyDesktop.mounted.dispose();
+});
+
+test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
+  const apiPageCode = await readFile(
+    new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url),
+    "utf8",
+  );
+  const stripModule = code => code
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
+
+  const makeNode = (tag, cls = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: cls,
+      textContent: text,
+      value: "",
+      type: "",
+      checked: false,
+      hidden: false,
+      disabled: false,
+      required: false,
+      spellcheck: true,
+      noValidate: false,
+      autocomplete: "",
+      maxLength: 0,
+      placeholder: "",
+      id: "",
+      name: "",
+      tabIndex: 0,
+      title: "",
+      dataset: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      isConnected: true,
+      classList: {
+        add(...names) { node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove(...names) { node.className = node.className.split(/\s+/).filter(c => c && !names.includes(c)).join(" "); },
+        contains(name) { return node.className.split(/\s+/).includes(name); },
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item == null) continue;
+          const child = typeof item === "string" ? makeNode("#text", "", item) : item;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (node.parentNode) {
+          const idx = node.parentNode.children.indexOf(node);
+          if (idx >= 0) node.parentNode.children.splice(idx, 1);
+          node.parentNode = null;
+        }
+        node.isConnected = false;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) { if (cur === node) return true; cur = cur.parentNode; }
+        return false;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners.has(type)) return;
+        listeners.set(type, listeners.get(type).filter(item => item !== fn));
+      },
+      focus() {},
+      getBoundingClientRect() { return { left: 100, top: 200, right: 320, bottom: 236, width: 220, height: 36 }; },
+      click() { if (!node.disabled && typeof node.onclick === "function") node.onclick({ preventDefault() {} }); },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = el => {
+          if (sel === "input, button") return el.tagName === "INPUT" || el.tagName === "BUTTON";
+          if (sel === "tr") return el.tagName === "TR";
+          if (sel === "tr:last-child input[data-field='request']") return false;
+          if (sel.startsWith(".")) return el.className.split(/\s+/).includes(sel.slice(1));
+          const attrMatch = sel.match(/^([a-z]+)\[data-field='([^']+)'\]$/);
+          if (attrMatch) return el.tagName === attrMatch[1].toUpperCase() && el.dataset.field === attrMatch[2];
+          return el.tagName === sel.toUpperCase();
+        };
+        const walk = cur => {
+          for (const c of cur.children) {
+            if (match(c)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) {
+        if (sel === "tr:last-child input[data-field='request']") {
+          const rows = node.querySelectorAll("tr");
+          const last = rows[rows.length - 1];
+          return last ? last.querySelector("input[data-field='request']") : null;
+        }
+        return node.querySelectorAll(sel)[0] || null;
+      },
+    };
+    return node;
+  };
+
+  const body = makeNode("body");
+  const container = makeNode("div", "instance-settings-api-view");
+  body.append(container);
+  const document = {
+    body,
+    createElement: tag => makeNode(tag),
+    createTextNode: text => makeNode("#text", "", text),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+  };
+  const apiCalls = [];
+  const savedResults = [];
+  const notices = [];
+  const context = rawVm.createContext({
+    Set, Map, JSON, Array, Object, Number, String, Boolean, Math, Error, Promise, URL,
+    setTimeout, clearTimeout,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, setTimeout },
+    document,
+    element: (tag, cls = "", text = "") => makeNode(tag, cls, text),
+    button: (label, aria, onClick, cls = "") => {
+      const b = makeNode("button", cls, label);
+      if (aria) b.setAttribute("aria-label", aria);
+      b.onclick = onClick;
+      return b;
+    },
+    icon: name => makeNode("span", "ui-icon", name),
+    confirmAction: async () => true,
+    notice: (msg, isErr) => notices.push({ msg, isErr: !!isErr }),
+    api: async (endpoint, payload) => {
+      apiCalls.push({ endpoint, payload: JSON.parse(JSON.stringify(payload)) });
+      if (payload.operation === "read") {
+        return {
+          ok: true,
+          instanceId: "claude:wsl:test",
+          backend: "claude",
+          revision: "rev-claude-1",
+          preferenceRevision: "pref-claude-1",
+          name: "中转 Claude",
+          url: "https://gateway.example.com",
+          key: "sk-ant-preview",
+          authMode: "auth_token",
+          mappings: [
+            { role: "sonnet", alias: "GPT 6.1 Sol", request: "gpt-6.1-sol", supports1m: true },
+            { role: "opus", alias: "GPT 6.1 Sol", request: "gpt-6.1-sol", supports1m: true },
+            { role: "fable", alias: "", request: "", supports1m: false },
+            { role: "haiku", alias: "", request: "", supports1m: false },
+          ],
+          modelChoices: [
+            { model: "gpt-6.1-sol", context: 1000000 },
+            { model: "deepseek-reasoner", context: 128000 },
+          ],
+        };
+      }
+      return { ok: true, updated: true };
+    },
+  });
+
+  rawVm.runInContext(stripModule(apiPageCode), context);
+  const view = context.mountInstanceApiSettings({
+    container,
+    instanceId: "claude:wsl:test",
+    instanceLabel: "Claude · WSL",
+    backend: "claude",
+    onSaved: res => savedResults.push(res),
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // 1. 渲染验证：4 行固定角色（无删除按钮），标题为「模型映射」，API 请求地址与 Key 下方无描述。
+  const tbody = container.querySelector("tbody");
+  const initialRows = tbody.querySelectorAll("tr");
+  assert.equal(initialRows.length, 4);
+  assert.deepEqual(
+    initialRows.map(r => r.dataset.role),
+    ["sonnet", "opus", "fable", "haiku"],
+  );
+  assert.equal(tbody.querySelectorAll(".instance-api-remove-btn").length, 0, "固定 4 档角色不可删除");
+  assert.equal(container.querySelector(".instance-api-map-table") !== null, true);
+  assert.equal(container.querySelector(".instance-api-map-desc"), null, "模型映射不显示描述信息");
+  assert.deepEqual(
+    container.querySelector(".instance-api-map-table").querySelectorAll("th").map(th => th.textContent),
+    ["模型角色", "菜单显示名", "实际请求模型", "支持 1M", ""],
+  );
+
+  // 2. 切换鉴权方式为 api_key，点「手动添加」追加 1 行自定义模型并从组合框选择 deepseek-reasoner。
+  const apiKeyAuthBtn = container.querySelectorAll(".instance-api-auth-btn").find(b => b.dataset.authMode === "api_key");
+  assert.ok(apiKeyAuthBtn);
+  apiKeyAuthBtn.click();
+  assert.equal(apiKeyAuthBtn.getAttribute("aria-pressed"), "true");
+
+  const addBtn = container.querySelectorAll(".instance-api-btn").find(b => b.getAttribute("aria-label") === "手动添加模型");
+  assert.ok(addBtn);
+  addBtn.click();
+  const rowsAfterAdd = tbody.querySelectorAll("tr");
+  assert.equal(rowsAfterAdd.length, 5);
+  assert.equal(rowsAfterAdd[4].dataset.role, "custom");
+  assert.equal(rowsAfterAdd[4].classList.contains("is-custom-first"), true);
+  assert.equal(tbody.querySelectorAll(".instance-api-remove-btn").length, 1);
+
+  const customReq = rowsAfterAdd[4].querySelector("input[data-field='request']");
+  const customAlias = rowsAfterAdd[4].querySelector("input[data-field='alias']");
+  const custom1m = rowsAfterAdd[4].querySelector("input[data-field='supports1m']");
+  assert.equal(customReq.getAttribute("aria-controls"), "instance-api-model-listbox");
+  customReq.onfocus();
+  const comboOptions = body.querySelectorAll(".instance-api-model-option");
+  const dsOption = comboOptions.find(opt => opt.textContent === "deepseek-reasoner");
+  assert.ok(dsOption, "实际请求模型组合框应展示预设候选");
+  // 键盘高亮同步 aria-activedescendant，Esc 先收起下拉菜单而非直接关页。
+  customReq.onkeydown({ key: "ArrowDown", isComposing: false, preventDefault() {} });
+  assert.equal(customReq.getAttribute("aria-activedescendant"), "instance-api-model-opt-0");
+  assert.equal(view.handleEscape(), true);
+  assert.equal(customReq.getAttribute("aria-expanded"), "false");
+  assert.equal(customReq.getAttribute("aria-activedescendant"), null);
+  customReq.onfocus();
+  const dsOption2 = body.querySelectorAll(".instance-api-model-option").find(opt => opt.textContent === "deepseek-reasoner");
+  dsOption2.onmousedown({ preventDefault() {} });
+  assert.equal(customReq.value, "deepseek-reasoner");
+  assert.equal(customAlias.value, "deepseek-reasoner", "空显示名应跟随组合框选择同步填入");
+  custom1m.checked = false;
+  custom1m.onchange();
+
+  // 3. 提交表单，确认发送 authMode 与完整 5 行 mappings（不发送 Codex 的 models），且保存按钮保持稳定标签占位不撑宽。
+  const form = container.querySelector("form");
+  const saveButton = form.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
+  assert.equal(saveButton.querySelector(".instance-api-btn-label")?.textContent, "保存");
+  await form.onsubmit({ preventDefault() {} });
+  const saveCall = apiCalls.find(c => c.payload.operation === "save");
+  assert.ok(saveCall, "校验通过应触发保存请求");
+  assert.equal(saveCall.payload.authMode, "api_key");
+  assert.equal(saveCall.payload.models, undefined);
+  assert.equal(saveCall.payload.mappings.length, 5);
+  assert.deepEqual(saveCall.payload.mappings[4], {
+    role: "custom",
+    alias: "deepseek-reasoner",
+    request: "deepseek-reasoner",
+    supports1m: false,
+  });
+  assert.equal(savedResults.length, 1);
+  view.dispose();
+
+  // 4. 初始读取失败：遵循 DESIGN.md 第 9.1 节隐藏空表单并展示错误缺省状态，支持点击重试恢复表单。
+  let readAttempt = 0;
+  const errContainer = makeNode("div");
+  const errBody = makeNode("body");
+  const errContext = rawVm.createContext({
+    document: {
+      body: errBody,
+      createElement: tag => makeNode(tag),
+      createTextNode: text => makeNode("#text", "", String(text ?? "")),
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    window: {
+      innerHeight: 900,
+      innerWidth: 1280,
+      setTimeout: fn => fn(),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    URL,
+    element(tag, className, text) {
+      return makeNode(tag, className || "", text === undefined ? "" : String(text));
+    },
+    button(text, aria, onClick, className) {
+      const node = makeNode("button", className || "", text || "");
+      node.type = "button";
+      if (aria) node.setAttribute("aria-label", aria);
+      if (onClick) node.onclick = onClick;
+      return node;
+    },
+    icon: name => {
+      const node = makeNode("span", "ui-icon");
+      node.dataset.icon = name;
+      return node;
+    },
+    confirmAction: async () => true,
+    notice: () => {},
+    api: async (_endpoint, payload) => {
+      if (payload.operation === "read") {
+        readAttempt += 1;
+        if (readAttempt === 1) throw new Error("WSL 实例配置暂不可达");
+        return {
+          ok: true,
+          instanceId: "claude:wsl:test",
+          backend: "claude",
+          revision: "rev-2",
+          preferenceRevision: "pref-2",
+          name: "重试成功",
+          url: "https://gateway.example.com",
+          key: "sk-ant-retry",
+          authMode: "auth_token",
+          mappings: [{ role: "sonnet", alias: "GPT", request: "gpt-6.1-sol", supports1m: true }],
+          modelChoices: [],
+        };
+      }
+      return { ok: true, updated: true };
+    },
+  });
+  rawVm.runInContext(stripModule(apiPageCode), errContext);
+  const errView = errContext.mountInstanceApiSettings({
+    container: errContainer,
+    instanceId: "claude:wsl:test",
+    instanceLabel: "Claude · WSL",
+    backend: "claude",
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const errForm = errContainer.querySelector("form");
+  const errBlock = errContainer.querySelector(".instance-api-load-error");
+  assert.equal(errForm.hidden, true, "读取失败时不得继续展示无效空表单");
+  assert.equal(errBlock.hidden, false, "读取失败时应展示错误缺省状态");
+  assert.match(errBlock.querySelector("p").textContent, /WSL 实例配置暂不可达/);
+  const retryBtn = errBlock.querySelectorAll(".instance-api-btn").find(b => b.classList.contains("primary"));
+  assert.ok(retryBtn);
+  retryBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(readAttempt, 2);
+  assert.equal(errBlock.hidden, true, "重试成功后应隐藏错误缺省状态");
+  assert.equal(errForm.hidden, false, "重试成功后应恢复表单");
+  // 手输 [1m] 后缀与 supports1m 复选框语义等价，且不影响脏状态判断。
+  const sonnetReq = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='request']");
+  const sonnet1m = errForm.querySelector("tbody").querySelectorAll("tr")[0].querySelector("input[data-field='supports1m']");
+  sonnet1m.checked = false;
+  sonnet1m.onchange();
+  assert.equal(errView.isDirty(), true);
+  sonnetReq.value = "gpt-6.1-sol[1m]";
+  sonnetReq.oninput();
+  assert.equal(errView.isDirty(), false, "手输 [1m] 与初始 supports1m=true 语义等价");
+  sonnetReq.value = "gpt-6.2-astra";
+  sonnetReq.oninput();
+  assert.equal(errView.isDirty(), true);
+  errView.dispose();
+
+  // 5. 样式规范防线：无横向滚动条、鉴权不撑高标题行、不被设置页后置通用规则覆写、按钮配色与层级符合 DESIGN.md。
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /\.instance-api-field-label-row\{[^}]*min-height:22px;/);
+  assert.match(styleCss, /\.instance-api-auth-seg\{[^}]*box-sizing:border-box;height:22px;padding:1px;/);
+  assert.match(styleCss, /\.instance-api-auth-btn\{[^}]*height:18px;/);
+  assert.match(styleCss, /\.instance-api-model-scroll\{width:100%;overflow:visible\}/);
+  assert.match(styleCss, /\.instance-api-map-table\{width:100%;min-width:0;/);
+  assert.match(styleCss, /\.instance-api-map-table col\.ctx1m\{width:68px\}/);
+  assert.match(styleCss, /\.instance-api-model-table\{width:100%;min-width:0;/);
+  assert.doesNotMatch(styleCss, /\.instance-api-map-table col\.(?:alias|request)\{width:/);
+  assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-input\{width:100%;min-width:0\}/);
+  assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-secret-wrap>\.instance-api-input\{padding-right:42px\}/);
+  assert.match(styleCss, /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]*\.instance-api-auth-btn[^)]*\.instance-api-back-btn[^)]*\.instance-api-drag-handle[^)]*\)/);
+  assert.match(styleCss, /\.instance-api-btn\.primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
+  assert.doesNotMatch(styleCss, /--accent-fg/);
+  assert.match(styleCss, /\.instance-api-model-menu\{position:fixed;z-index:var\(--layer-menu\);/);
+  assert.match(styleCss, /\.instance-api-map-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
+  assert.match(styleCss, /@media\(max-width:520px\)\{\.instance-api-connection-grid\{grid-template-columns:1fr\}\}/);
 });
 
 test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {

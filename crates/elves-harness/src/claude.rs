@@ -2508,6 +2508,10 @@ impl Claude {
         Ok(Arc::new(process))
     }
 
+    pub async fn invalidate_models_cache(&self, instance_id: &str) {
+        self.metadata.lock().await.remove(instance_id);
+    }
+
     pub async fn models(self: &Arc<Self>, cwd: &str, force: bool) -> anyhow::Result<Value> {
         let config = self.config()?;
         self.models_in(config, cwd, force).await
@@ -2528,7 +2532,7 @@ impl Claude {
             && let Some((at, data)) = self.metadata.lock().await.get(&key)
             && at.elapsed() < MODEL_CATALOG_TTL
         {
-            return self.model_visibility(&key, data.clone());
+            return self.model_visibility(&key, data.clone()).await;
         }
         let process = self.catalog_process(config, cwd).await?;
         let data = normalize_models(&process.initialization);
@@ -2540,14 +2544,27 @@ impl Claude {
             .lock()
             .await
             .insert(key.clone(), (Instant::now(), data.clone()));
-        self.model_visibility(&key, data)
+        self.model_visibility(&key, data).await
     }
 
-    fn model_visibility(&self, instance: &str, catalog: Value) -> anyhow::Result<Value> {
+    async fn model_visibility(&self, instance: &str, catalog: Value) -> anyhow::Result<Value> {
+        // 仅在目标 Claude 实例当前原生配置确为 API 模式时叠加 apiModels 显示名，
+        // 切回账号登录后即使残留旧 apiModels 偏好也不覆盖账号原生目录。
+        let environments = crate::preferences::detect(&self.directory, false).await;
+        let is_api_mode = super::permissions::config_target(&environments, instance)
+            .ok()
+            .and_then(|target| super::permissions::read_file(&target.path).ok())
+            .and_then(|(text, _)| crate::instance_settings::native_document("claude", &text).ok())
+            .is_some_and(|doc| crate::instance_settings::is_claude_api_mode(&doc));
         // 模型能力仍来自同一 WSL CLI；展示偏好按请求时的实例重新叠加，不污染五分钟原生目录缓存。
-        Ok(crate::instance_settings::decorate_claude_model_visibility(
-            &self.directory, instance, catalog,
-        )?)
+        Ok(
+            crate::instance_settings::decorate_claude_model_visibility_for_mode(
+                &self.directory,
+                instance,
+                catalog,
+                is_api_mode,
+            )?,
+        )
     }
 
     async fn catalog_process(
@@ -2603,7 +2620,7 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         if Self::is_subagent_id(id) {
             let catalog = self.subagent_models(id).await?;
-            return self.model_visibility(&self.instance_id(id).await?, catalog);
+            return self.model_visibility(&self.instance_id(id).await?, catalog).await;
         }
         let c = self.conversation(id).await?;
         let key = c.config.instance_id();
@@ -2611,7 +2628,7 @@ impl Claude {
             && (!include_available || !force && at.elapsed() < MODEL_CATALOG_TTL)
         {
             // 浏览历史只复用实例目录，不启动 CLI；显式打开选择器时按相同有效期核对完整选项。
-            return self.model_visibility(&key, data.clone());
+            return self.model_visibility(&key, data.clone()).await;
         }
         let process = self
             .processes
@@ -2627,7 +2644,7 @@ impl Claude {
                     .lock()
                     .await
                     .insert(key.clone(), (Instant::now(), data.clone()));
-                return self.model_visibility(&key, data);
+                return self.model_visibility(&key, data).await;
             }
         }
         if c.discovered && !include_available {
@@ -2646,7 +2663,7 @@ impl Claude {
             return self.model_visibility(&key,
                 json!({"ok":true,"backend":"claude","data":rows,"catalogComplete":false,
                 "defaultModel":c.model,"defaultReasoningEffort":c.effort}),
-            );
+            ).await;
         }
         // 历史与新建共用同一实例目录及默认值，当前模型/等级仍由各会话自身保存。
         self.models_in(c.config.clone(), &c.cwd, force).await
@@ -2860,7 +2877,7 @@ impl Claude {
         };
         let process = self.spawn(&c).await?;
         // 用户要求实例默认思考深度用于后续新会话；仅首条消息补齐缺省值，显式等级和显式恢复默认保持优先。
-        let catalog = self.model_visibility(&c.config.instance_id(), normalize_models(&process.initialization))?;
+        let catalog = self.model_visibility(&c.config.instance_id(), normalize_models(&process.initialization)).await?;
         let initial_payload = new_session_model_defaults(payload, &catalog);
         apply_model(&process, &mut c, &initial_payload, authorization).await?;
         authorization.check().await?;

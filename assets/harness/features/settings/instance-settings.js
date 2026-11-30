@@ -1,6 +1,8 @@
-// 用户确认的实例设置：共享的显示开关与原生常规配置分开；模型、思考和扩展页面共用实例选择及请求隔离。
+// 用户确认的实例设置：顶部实例栏统一展示实例选择、显示开关与接入方式；
+// 主体按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体与常规设置 → 记忆 → 高级选项」分组，
+// 本机端在 API 接入行提供独立 API 设置页入口，远程网页/PWA/Android 隐藏且后端拒绝。
 import { button, element } from "../../ui/dom.js";
-import { openSettingsPrompt } from "../../ui/dialog.js";
+import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
@@ -13,11 +15,11 @@ import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
 import { loadSessionInstances, setInstanceDisplay } from "../session/instance-catalog.js";
 import { invalidateModelSettings, selectedEffort, setSelectedEffort } from "../composer/options-state.js";
-import { effortLabels } from "../composer/prompt-editor.js";
 import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
   cachedInstanceSettings, instanceSettingsIdentity, invalidateInstanceSettings, readInstanceSettings, storeInstanceSettings
 } from "./instance-settings-cache.js";
+import { mountInstanceApiSettings } from "./instance-api-settings.js";
 import { notice } from "../../ui/notice.js";
 
 const sections = {
@@ -49,7 +51,7 @@ export const settingsNavigation = [
   ] }
 ];
 export const instanceSettingPages = [
-  { id: "types", label: "会话实例", section: "general", description: "按实例管理显示模型、思考、缓存压缩和原生能力。" },
+  { id: "types", label: "会话实例", section: "general", description: "按实例管理接入方式、显示模型、缓存压缩、连接推理与高级选项。" },
   { id: "skills", label: "Skills", section: "skills", description: "查看和管理所选实例的 Skills。" },
   { id: "mcp", label: "MCP", section: "mcp", description: "查看和管理所选实例的 MCP 服务。" },
   { id: "hooks", label: "钩子", section: "hooks", description: "查看和管理所选实例的原生钩子。" }
@@ -60,6 +62,12 @@ function brand(backend) {
   node.classList.add("instance-settings-brand");
   node.dataset.backend = backend;
   return node;
+}
+function maskAccountEmail(account) {
+  const email = typeof account === "string" ? account.trim() : "";
+  const at = email.lastIndexOf("@");
+  // 与额度弹窗保持同一脱敏规则：@ 前保留前 3 个字符并固定追加 ***，域名完整保留。
+  return at < 0 ? email : `${[...email.slice(0, at)].slice(0, 3).join("")}***${email.slice(at)}`;
 }
 function fieldCopy(label, description) {
   const copy = element("span", "appearance-field-copy");
@@ -97,8 +105,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   setSelectedInstance = () => {} }) {
   const scope = privateInputScope(session);
   let disposed = false, selected = "", record = null, detecting = false, loading = false, saving = false, needsRead = false;
+  let resettingMemories = false, emailRevealed = false;
   let savingHidden = false, pendingHidden = null, queuedHidden = null, recordIdentity = "", promptEditor = null;
   let generation = 0, message = "", externalRefresh = false, inventoryQuery = "";
+  let apiSettingsView = null, apiReturnFocus = null;
   const inventoryControls = new Set();
   const alive = () => !disposed && page.isConnected && scope === privateInputScope(session);
   // 过期缓存后台核对时可继续编辑；已知跨端变化或服务、CLI 身份变化后，旧记录只供查看。
@@ -109,7 +119,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     && recordIdentity === instanceSettingsIdentity(selected, name)
     && !!currentInstance() && !currentInstance().error && record.backend === currentInstance().backend;
   const baseWritable = () => identityWritable() && !cachedInstanceSettings(selected, name)?.blocked;
-  const writable = () => baseWritable() && !saving;
+  const writable = () => baseWritable() && !saving && !resettingMemories;
   const currentInstance = () => availableSessionInstances().find(instance => instance.id === selected);
   const promptReadable = () => alive() && connected && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name);
@@ -117,6 +127,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     generation++; loading = false;
     return generation;
   }
+
+  // 主视图容器与本机独立 API 设置页容器互斥显示，避免破坏外层设置页滚动与页签结构。
+  const mainView = element("div", "instance-settings-main-view");
+  const apiView = element("div", "instance-settings-api-view");
+  apiView.hidden = true;
+
   const head = element("div", "appearance-card instance-settings-target");
   const targetRow = element("div", "appearance-field");
   const instances = selectControl(`settings-${name}-instance`,
@@ -125,10 +141,16 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       element("span", "select-label", option?.label || "请选择会话实例"), icon("chevron")]);
   targetRow.append(element("span", "", "会话实例"), instances); head.append(targetRow);
   const display = switchControl("显示此实例", false);
+  const identityRow = element("div", "appearance-field instance-identity-row");
+  const identityValue = element("div", "instance-identity-value");
   if (name === "general") {
     const row = element("label", "appearance-field");
     row.append(fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。"), display);
     head.append(row);
+    // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址。
+    identityRow.append(element("span", "instance-identity-label", "接入方式"), identityValue);
+    identityRow.hidden = true;
+    head.append(identityRow);
   }
   const content = element("div", "instance-settings-content");
   const status = element("p", "appearance-hint instance-settings-status");
@@ -137,7 +159,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const actions = element("div", "appearance-action-buttons instance-settings-actions");
   actions.append(reload);
   // 用户要求设置页移除“重新检测实例”按钮；实例目录仍由进入设置及服务状态变化自动检测，当前配置保留“重新读取”。
-  page.append(head, content, status, actions);
+  mainView.append(head, content, status, actions);
+  page.append(mainView, apiView);
+
   // 用户要求所有会话实例统一提供「显示模型」且改用多选菜单，避免长开关列表占用页面；
   // 持久复用同一触发器并在连续勾选保存期间保持弹层不关闭，保留搜索词、焦点与滚动位置。
   const visibilityTrigger = button("", "显示模型", () => togglePopup(visibilityTrigger),
@@ -159,17 +183,136 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
   };
   const controls = new Set(), promptControls = new Set();
+
+  function closeApiSettings({ restoreFocus = true } = {}) {
+    if (!apiSettingsView) return;
+    apiSettingsView.dispose();
+    apiSettingsView = null;
+    apiView.hidden = true;
+    mainView.hidden = false;
+    if (restoreFocus && apiReturnFocus?.isConnected && !apiReturnFocus.disabled) {
+      apiReturnFocus.focus({ preventScroll: true });
+    }
+    apiReturnFocus = null;
+  }
+
+  function openApiSettings(trigger) {
+    if (name !== "general" || !alive() || !record || apiSettingsView) return;
+    // 用户明确要求：Antigravity 不支持 API 模式接入与设置，仅 Codex 与 Claude 可打开独立 API 设置页。
+    if (record.backend === "antigravity") return;
+    if (record.connection?.canConfigureApi !== true || session?.capabilities?.desktopInstanceApiSettings !== true) return;
+    closePopup();
+    apiReturnFocus = trigger || null;
+    mainView.hidden = true;
+    apiView.hidden = false;
+    const targetId = selected;
+    const targetBackend = record.backend;
+    const targetLabel = currentInstance()?.label || targetId;
+    apiSettingsView = mountInstanceApiSettings({
+      container: apiView,
+      instanceId: targetId,
+      instanceLabel: targetLabel,
+      backend: targetBackend,
+      onBack() {
+        apiSettingsView = null;
+        apiView.hidden = true;
+        mainView.hidden = false;
+        if (apiReturnFocus?.isConnected && !apiReturnFocus.disabled) {
+          apiReturnFocus.focus({ preventScroll: true });
+        }
+        apiReturnFocus = null;
+      },
+      onSaved() {
+        apiSettingsView = null;
+        apiView.hidden = true;
+        mainView.hidden = false;
+        invalidateInstanceSettings(targetId);
+        const removed = readCache.remove(scope, "models", targetId === "codex:local" ? "global" : targetId).catch(() => {});
+        if (targetId === activeInstanceId()) {
+          invalidateModelSettings();
+          updateComposer();
+          void removed.then(() => {
+            if (scope === privateInputScope(session) && targetId === activeInstanceId()) return loadModels(true);
+          }).catch(() => {});
+        }
+        void refresh(true).then(() => {
+          const entryBtn = identityRow.querySelector(".instance-api-entry-btn");
+          if (entryBtn?.isConnected && !entryBtn.disabled) entryBtn.focus({ preventScroll: true });
+        });
+        apiReturnFocus = null;
+      }
+    });
+  }
+
+  function renderIdentity() {
+    if (name !== "general") return;
+    const connection = record?.connection;
+    if (!connection) {
+      identityRow.hidden = true;
+      identityValue.replaceChildren();
+      return;
+    }
+    identityRow.hidden = false;
+    identityValue.replaceChildren();
+    // 用户明确要求：Antigravity 不支持 API 模式接入与设置，固定按账号模式展示，仅 Codex 与 Claude 支持 API 模式。
+    if (record.backend !== "antigravity" && connection.mode === "api") {
+      // 用户要求：API 接入行优先显示用户设置的名称，留空时回退显示等宽 API 地址；设置入口仅本机端显示。
+      const apiName = typeof connection.apiName === "string" ? connection.apiName.trim() : "";
+      const apiUrl = typeof connection.apiUrl === "string" ? connection.apiUrl.trim() : "";
+      if (apiName) {
+        const nameNode = element("span", "instance-identity-api-name", apiName);
+        nameNode.title = apiUrl ? `${apiName} · ${apiUrl}` : apiName;
+        identityValue.append(nameNode);
+      } else {
+        const urlNode = element("span", "instance-identity-url", apiUrl || "API 接入");
+        urlNode.title = apiUrl;
+        identityValue.append(urlNode);
+      }
+      if (connection.canConfigureApi === true && session?.capabilities?.desktopInstanceApiSettings === true) {
+        const entryButton = button("设置", "打开 API 设置", null, "instance-api-entry-btn");
+        entryButton.id = `settings-${name}-api-entry`;
+        entryButton.onclick = () => openApiSettings(entryButton);
+        controls.add(entryButton);
+        identityValue.append(entryButton);
+      }
+      return;
+    }
+    const email = typeof connection.email === "string" ? connection.email.trim() : "";
+    const plan = typeof connection.plan === "string" ? connection.plan.trim() : "";
+    if (email) {
+      const emailNode = element("span", "instance-identity-email", emailRevealed ? email : maskAccountEmail(email));
+      emailNode.title = emailRevealed ? email : "点击右侧按钮显示完整邮箱";
+      const eyeButton = button("", emailRevealed ? "隐藏邮箱" : "显示完整邮箱", () => {
+        emailRevealed = !emailRevealed;
+        renderIdentity();
+      }, "icon-button instance-identity-eye");
+      eyeButton.setAttribute("aria-pressed", String(emailRevealed));
+      eyeButton.append(icon(emailRevealed ? "eyeOff" : "eye"));
+      identityValue.append(emailNode, eyeButton);
+    } else if (!plan) {
+      identityValue.append(element("span", "muted", "账号登录"));
+    }
+    if (plan) {
+      identityValue.append(element("span", "instance-identity-plan", plan));
+    }
+  }
+
   function sync() {
-    instances.disabled = !alive() || detecting || saving || !availableSessionInstances().length;
-    reload.disabled = !alive() || detecting || saving || loading || !session || !connected
-      || !currentInstance() || !!currentInstance().error;
+    instances.disabled = !alive() || detecting || saving || resettingMemories
+      || !availableSessionInstances().length;
+    reload.disabled = !alive() || detecting || saving || resettingMemories || loading
+      || !session || !connected || !currentInstance() || !!currentInstance().error;
     display.checked = sessionInstanceEnabled(selected);
     display.indeterminate = !currentInstance();
     // 显示开关来自服务端共享偏好，不等待原生配置读取；实例检测或保存期间仍锁定目标。
-    display.disabled = !alive() || detecting || saving || !currentInstance()
+    display.disabled = !alive() || detecting || saving || resettingMemories || !currentInstance()
       || !connected || !sharedSettingsWritable(session);
     // 用户要求已有配置在后台核对时继续显示，不再反复进入整页读取状态；首次无缓存时才显示读取提示。
-    status.textContent = detecting ? "正在检测会话实例…" : loading && !record ? "正在读取实例设置…" : saving ? "正在保存…" : message;
+    status.textContent = detecting ? "正在检测会话实例…"
+      : loading && !record ? "正在读取实例设置…"
+      : resettingMemories ? "正在删除 Codex 记忆…"
+      : saving ? "正在保存…"
+      : message;
     const canWrite = writable();
     // 仅本次显示模型保存（savingHidden）飞行中忽略自身 invalidateInstanceSettings() 导致的 blocked，
     // 保留全部身份、授权、只读与错误状态校验；非本保存期或保存其他设置时仍与 canWrite 一致。
@@ -181,14 +324,16 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (activePopup?.trigger && (!activePopup.trigger.isConnected || activePopup.trigger.disabled)
         && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger)))
       closePopup();
-    const canReadPrompt = promptReadable() && !detecting && !saving;
+    const canReadPrompt = promptReadable() && !detecting && !saving && !resettingMemories;
     for (const control of promptControls) control.disabled = !canReadPrompt;
     if (promptEditor) alive() ? promptEditor.sync() : promptEditor.close();
   }
-  function addSwitch(card, key, label, description, value, unsupported = false) {
+
+  function addSwitch(card, key, label, description, value, unsupported = false, disabledTitle = "") {
     const row = element("label", "appearance-field");
     const control = switchControl(label, value);
     control.id = `settings-${name}-${key}`; control.settingsUnsupported = unsupported;
+    if (disabledTitle && unsupported) control.title = disabledTitle;
     const inherited = value == null ? "当前使用原生默认设置。" : "";
     const copyText = [description, inherited].filter(Boolean).join(" ");
     row.append(fieldCopy(label, copyText), control);
@@ -198,7 +343,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         void save({ [key]: control.checked });
     };
     controls.add(control); card.append(row);
+    return control;
   }
+
   function settingSelect(key, label, options, value, transform = apiValue, unsupported = false) {
     if (!options.some(option => option.value === value))
       options = [...options, { value, label: `${value}（当前配置）`, disabled: true }];
@@ -212,62 +359,283 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     controls.add(control);
     return control;
   }
+
   function addSelect(card, key, label, description, options, value, transform = apiValue, unsupported = false) {
     const row = element("div", "appearance-field");
     row.append(fieldCopy(label, description), settingSelect(key, label, options, value, transform, unsupported));
     card.append(row);
   }
-  function renderGeneral() {
-    const backend = record.backend, values = record.settings;
-    if (backend === "antigravity") {
-      // 用户要求移除 Antigravity 实例页的只读常规说明卡片（执行协议/默认权限/全局自定义指令），保留目录异常与底部提示。
-      if (record.capabilityError)
-        content.append(element("p", "appearance-hint error-text", `无法读取当前 Antigravity 实例模型目录：${record.capabilityError}`));
-      content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
+
+  function appendExtraOptionRow(card, option, { booleanAsSwitch = false } = {}) {
+    const value = record.settings[option.id];
+    if (option.readOnly) {
+      const row = element("div", "appearance-field");
+      const label = option.options?.find(choice => choice.value === value)?.label;
+      const configured = label || String(value);
+      const text = option.id === "compactionModel"
+        ? (option.enabledKey && record.settings[option.enabledKey] === false ? "已关闭" : configured)
+        : option.cliPreview ? option.cliPreview
+        : option.id === "compactionPrompt" ? "不支持"
+        : option.id === "remoteCompactionV2" ? (value === true ? "默认开启" : "已关闭")
+        : option.valueInvalid ? "配置值无效" : value == null ? "使用原生默认" : `配置值：${configured}`;
+      row.append(fieldCopy(option.label, option.readOnlyReason || option.description),
+        element("span", "muted", text));
+      card.append(row);
       return;
     }
-    const label = backend === "claude" ? "Claude" : "Codex";
-    const card = section(content, `${label} 常规设置`, backend);
+    if (option.kind === "boolean") {
+      if (booleanAsSwitch || option.id === "remoteCompactionV2" || option.id === "threadStoreCompression") {
+        addSwitch(card, option.id, option.label, option.description, value);
+      } else {
+        addSelect(card, option.id, option.label, option.description, booleanOptions, boolValue(value));
+      }
+    } else if (option.kind === "enum" && option.modeKey && Array.isArray(option.modeOptions)) {
+      // 用户要求「手动压缩模型」增加独立开关（默认关闭，避免默认就生效）：
+      // 关闭时禁用模型与策略选择并保留已选配置；开启后右侧按 [模型 Select] [策略菜单按钮] [开关] 排列（手机端开关置于首行右侧）。
+      const row = element("div", "appearance-field instance-setting-compaction-model-row");
+      const enabledKey = option.enabledKey || "";
+      const enabled = enabledKey ? record.settings[enabledKey] === true : true;
+      const modeKey = option.modeKey;
+      const modeValue = record.settings[modeKey] ?? option.modeValue ?? option.modeOptions[0]?.value ?? "";
+      const currentMode = option.modeOptions.find(choice => choice.value === modeValue) || option.modeOptions[0];
+      const owner = record, ownerId = selected;
+      let toggle = null;
+      if (enabledKey) {
+        toggle = switchControl(`启用${option.label}`, enabled);
+        toggle.id = `settings-${name}-${enabledKey}`;
+        toggle.classList.add("instance-setting-compaction-model-switch");
+        toggle.onchange = () => {
+          if (record === owner && selected === ownerId && toggle.isConnected)
+            void save({ [enabledKey]: toggle.checked });
+        };
+        controls.add(toggle);
+      }
+      const modeTrigger = button("", `${option.label}使用策略`, () => togglePopup(modeTrigger),
+        "select-trigger instance-setting-mode-trigger");
+      modeTrigger.id = `settings-${name}-${modeKey}`;
+      modeTrigger.settingsUnsupported = !enabled;
+      modeTrigger.setAttribute("aria-haspopup", "menu");
+      modeTrigger.setAttribute("aria-expanded", "false");
+      modeTrigger.setAttribute("aria-description", `当前策略：${currentMode?.label || ""}`);
+      modeTrigger.title = `${option.label}策略：${currentMode?.label || ""}${currentMode?.description ? ` · ${currentMode.description}` : ""}`;
+      modeTrigger.replaceChildren(element("span", "select-label", currentMode?.label || "选择策略"), icon("chevron"));
+      modeTrigger.menuOptions = option.modeOptions.map(choice => ({
+        value: choice.value,
+        label: choice.label,
+        description: choice.description || "",
+        checkable: true,
+        selected: choice.value === modeValue,
+        action: () => {
+          if (record !== owner || selected !== ownerId || !modeTrigger.isConnected) return;
+          if (choice.value !== modeValue) void save({ [modeKey]: choice.value });
+        }
+      }));
+      modeTrigger.onkeydown = event => {
+        if (modeTrigger.disabled || event.isComposing) return;
+        if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+          event.preventDefault();
+          openPopup(modeTrigger, { edge: event.key === "Home" ? "first" : event.key === "End" ? "last" : null, focusSearch: false });
+        }
+      };
+      const modelOptions = option.options.length ? option.options : [{ value: "session", label: "跟随会话模型" }];
+      const modelValue = value || "session";
+      // 选择「跟随会话模型」提交 "session"，与服务端返回的 settings.compactionModel 一致（服务端落盘时仍移除偏好键，不改动策略）。
+      const modelSelect = settingSelect(
+        option.id,
+        option.label,
+        modelOptions,
+        modelValue,
+        next => next,
+        !enabled
+      );
+      modelSelect.classList.add("instance-setting-compaction-model-select");
+      modelSelect.searchMode = "auto";
+      configureModelMenuWidth(modelSelect);
+      modelSelect.selectSearchLabel = "搜索手动压缩模型";
+      modelSelect.selectSearchPlaceholder = "搜索手动压缩模型";
+      controls.add(modeTrigger);
+      const box = element("span", "instance-setting-compaction-model-control");
+      box.append(modelSelect, modeTrigger);
+      if (toggle) row.append(fieldCopy(option.label, option.description), box, toggle);
+      else row.append(fieldCopy(option.label, option.description), box);
+      card.append(row);
+    } else if (option.kind === "enum") {
+      addSelect(card, option.id, option.label, option.description,
+        [inherit, ...option.options], value || "", value => value || null);
+    } else if (option.kind === "text") {
+      addPromptSetting(card, option, value);
+    } else if (option.kind === "integer") {
+      // 用户要求自动压缩阈值三端统一用百分比输入（50～98%），右侧紧邻输入框展示对应数值与未设置默认值。
+      const unit = option.unit || "";
+      const hasMeta = Boolean(option.cliPreview || unit);
+      const row = element("label", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
+      const input = element("input");
+      input.type = "number"; input.step = "1";
+      input.id = `settings-${name}-${option.id}`; input.setAttribute("aria-label", option.label);
+      input.min = String(option.min); input.max = String(option.max);
+      input.placeholder = option.defaultLabel || "使用原生默认"; input.value = value == null ? "" : String(value);
+      const owner = record, ownerId = selected;
+      input.onchange = () => {
+        // 数字控件失焦可能晚于切换实例或重新读取；旧控件不能借用新目标及新版本保存。
+        if (record !== owner || selected !== ownerId || !input.isConnected) return;
+        const raw = input.value.trim(), next = raw === "" ? null : Number(raw);
+        if (input.validity?.badInput || raw !== "" && (!Number.isSafeInteger(next) || next < option.min || next > option.max)) {
+          input.value = value == null ? "" : String(value);
+          input.setAttribute("aria-invalid", "true");
+          const unitSuffix = unit ? (unit === "%" ? unit : ` ${unit}`) : "";
+          message = `${option.label}需要填写 ${option.min}～${option.max}${unitSuffix} 的整数，或留空使用原生默认。`;
+          sync(); return;
+        }
+        if (next !== value) void save({ [option.id]: next });
+      };
+      input.oninput = () => input.removeAttribute("aria-invalid");
+      input.onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); input.blur(); } };
+      // 与现有数字设置共用容器；带对应 CLI 数值预览或单位时在右侧并排展示，窄屏自动折行避免挤占说明列。
+      const box = element("span", option.cliPreview || unit
+        ? "appearance-number instance-setting-number-control"
+        : "appearance-number");
+      if (option.cliPreview) {
+        const preview = element("span", "instance-setting-cli-value", option.cliPreview);
+        preview.title = option.cliPreview;
+        box.append(preview);
+      }
+      if (unit) {
+        // 大整数单位（如 TK）保持 100px/82px 宽度，百分比沿用 76px/68px 紧凑宽度。
+        const wrap = element("span", option.max > 999
+          ? "instance-setting-unit-input is-wide"
+          : "instance-setting-unit-input");
+        wrap.append(input, element("span", "instance-setting-unit", unit));
+        box.append(wrap);
+      } else {
+        box.append(input);
+      }
+      row.append(fieldCopy(option.label, option.description), box);
+      controls.add(input); card.append(row);
+    }
+  }
+
+  function renderCodexConnectionAndReasoning() {
+    if (record.backend !== "codex") return;
+    // 用户确认按方案 A：连接与模型推理（WebSocket、开放 Ultra 思考深度、思考摘要、默认服务档位）归入同一卡片，紧随缓存与压缩。
+    const card = section(content, "连接与模型推理");
+    const ws = record.websocket;
+    if (ws) {
+      // 用户要求彻底简化 WebSocket 设置：不再探测上游也不限制本地代理，自定义 provider 直接开关 supports_websockets。
+      const wsDescription = ws.state === "official"
+        ? "官方 OpenAI 接入由 Codex 原生自动管理 WebSocket。"
+        : "直接修改 config.toml 的 supports_websockets，并同步目录 prefer_websockets。";
+      const disabledTitle = ws.canToggle
+        ? ""
+        : (ws.message || "当前接入方式不支持手动切换 WebSocket");
+      addSwitch(
+        card,
+        "responsesWebsocketEnabled",
+        "WebSocket",
+        wsDescription,
+        ws.enabled === true,
+        !ws.canToggle,
+        disabledTitle
+      );
+    }
+    if (typeof record.settings.ultraReasoningEnabled === "boolean") {
+      addSwitch(card, "ultraReasoningEnabled", "开放 Ultra 思考深度",
+        "仅支持的模型可见。", record.settings.ultraReasoningEnabled);
+    }
+    const extraReasoning = (record.extraSettings || []).filter(option => option.group === "连接与模型推理");
+    for (const option of extraReasoning) appendExtraOptionRow(card, option);
+    content.append(element("p", "appearance-hint",
+      "连接与推理原生项写入所选实例的 config.toml，新会话或重新加载后生效。"));
+  }
+
+  function renderSubagentsAndGeneral() {
+    const backend = record.backend, values = record.settings;
+    if (backend === "antigravity") {
+      if (record.capabilityError)
+        content.append(element("p", "appearance-hint error-text", `无法读取当前 Antigravity 实例模型目录：${record.capabilityError}`));
+      return;
+    }
     if (backend === "codex") {
-      // 用户要求精简设置项描述：标题与控件已自解释的开关不再重复介绍，仅保留影响范围、依赖或副作用说明。
-      for (const [key, label, description] of [
-        ["todo", "任务清单（Todo）", ""],
-        ["memories", "记忆", ""],
-        ["multiAgent", "子智能体", ""],
-        ["goals", "目标模式", ""]
-      ]) addSwitch(card, key, label, description, values[key]);
+      // 用户要求：将子智能体 V2 开关与子智能体并发上限收拢到独立卡片，与常规/记忆/高级选项职责清晰分离。
+      const card = section(content, "子智能体");
+      addSwitch(card, "multiAgent", "子智能体（V2 模式）",
+        "控制 features.multi_agent_v2.enabled。", values.multiAgent);
+      const subagentExtras = (record.extraSettings || []).filter(option => option.group === "子智能体与常规设置");
+      for (const option of subagentExtras) appendExtraOptionRow(card, option);
       content.append(element("p", "appearance-hint",
-        "仅修改所选实例的原生配置，新会话或重新加载后生效。"));
-      // 用户要求按 Codex 实例提供默认关闭的持久侧边开关；旧服务缺字段时禁用，不能假装已支持。
-      const sides = section(content, "侧边会话");
-      addSwitch(sides, "persistentSideThreads", "持久侧边会话",
+        "仅修改所选实例的 config.toml，新会话或重新加载后生效。"));
+      return;
+    }
+    const card = section(content, "Claude 常规设置", "claude");
+    addSwitch(card, "awaySummaryEnabled", "离开期间回顾",
+      "关闭后保留已有回顾。", values.awaySummaryEnabled);
+    addSelect(card, "promptSuggestionEnabled", "输入建议", "",
+      booleanOptions, boolValue(values.promptSuggestionEnabled), apiValue,
+      record.capabilities?.promptSuggestions !== true);
+    content.append(element("p", "appearance-hint",
+      "回顾和输入建议保存在所选实例的原生配置，新会话生效。"));
+    if (record.capabilities?.promptSuggestions !== true) {
+      content.append(element("p", "appearance-hint",
+        "该实例的 Claude CLI 尚未确认支持输入建议，对应控件暂不可用。"));
+    }
+  }
+
+  function renderCodexMemory() {
+    if (record.backend !== "codex") return;
+    // 用户要求记忆设置严格对齐 Codex App：启用记忆功能（已按要求定名）、允许从使用工具的聊天中生成记忆、删除 Codex 记忆。
+    const values = record.settings;
+    const card = section(content, "记忆");
+    addSwitch(card, "memories", "启用记忆功能",
+      "根据本地聊天创建记忆，并用于后续对话的个性化体验。", values.memories);
+    const memoriesEnabled = values.memories === true;
+    const allowTools = Object.hasOwn(values, "memoriesAllowTools") ? values.memoriesAllowTools : true;
+    addSwitch(
+      card,
+      "memoriesAllowTools",
+      "允许从使用工具的聊天中生成记忆",
+      "从使用过 MCP 工具或网页搜索的聊天生成记忆。",
+      memoriesEnabled ? allowTools : false,
+      !memoriesEnabled,
+      "请先开启上方“启用记忆功能”"
+    );
+    const deleteRow = element("div", "appearance-field");
+    const deleteButton = button("删除", "删除本机上的全部 Codex 记忆", () => {
+      void resetCodexMemories();
+    }, "danger-button instance-danger-btn");
+    deleteButton.id = `settings-${name}-resetMemories`;
+    deleteButton.settingsUnsupported = selected !== "codex:local";
+    controls.add(deleteButton);
+    deleteRow.append(fieldCopy("删除 Codex 记忆", "删除本机上的全部 Codex 记忆。"), deleteButton);
+    card.append(deleteRow);
+    content.append(element("p", "appearance-hint",
+      "开关写入所选实例的 config.toml；删除通过独立 Codex CLI app-server memory/reset 清空本地记忆。"));
+  }
+
+  function renderAdvancedOptions() {
+    const backend = record.backend, values = record.settings;
+    if (backend === "antigravity") return;
+    const advancedExtras = (record.extraSettings || []).filter(option => option.group === "高级选项");
+    if (backend === "codex") {
+      // 用户要求：将任务清单（Todo）、目标模式、持久侧边会话、压缩本地聊天历史统一归入高级选项，废弃 Chronicle 与实验性上下文管理。
+      const card = section(content, "高级选项");
+      addSwitch(card, "todo", "任务清单（Todo）", "", values.todo);
+      addSwitch(card, "goals", "目标模式", "", values.goals);
+      addSwitch(card, "persistentSideThreads", "持久侧边会话",
         "仅影响新建侧边，关闭标签或重启后保留历史。",
         values.persistentSideThreads === true, typeof values.persistentSideThreads !== "boolean");
-    } else {
-      addSwitch(card, "awaySummaryEnabled", "离开期间回顾",
-        "关闭后保留已有回顾。", values.awaySummaryEnabled);
-      addSelect(card, "promptSuggestionEnabled", "输入建议", "",
-        booleanOptions, boolValue(values.promptSuggestionEnabled), apiValue,
-        record.capabilities?.promptSuggestions !== true);
+      for (const option of advancedExtras) appendExtraOptionRow(card, option, { booleanAsSwitch: true });
       content.append(element("p", "appearance-hint",
-        "回顾和输入建议保存在所选实例的原生配置，新会话生效。"));
-      if (record.capabilities?.promptSuggestions !== true) {
-        content.append(element("p", "appearance-hint",
-          "该实例的 Claude CLI 尚未确认支持输入建议，对应控件暂不可用。"));
-      }
-      // 兼容没有额外设置返回值的旧服务；新服务在下方统一展示实际失败原因，避免漏报 doctor 校验失败。
-      if (record.capabilityError && !record.extraSettings?.length)
-        content.append(element("p", "appearance-hint", `无法核对当前 Claude CLI 能力：${record.capabilityError}`));
+        "原生配置项仅修改所选实例的 config.toml，新会话或重新加载后生效。"));
+      if (record.capabilityError)
+        content.append(element("p", "appearance-hint", `部分原生设置能力核对失败：${record.capabilityError}`));
+      return;
     }
-    content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
+    if (record.capabilityError)
+      content.append(element("p", "appearance-hint", `部分原生设置能力核对失败：${record.capabilityError}`));
+    if (!advancedExtras.length) return;
+    const card = section(content, "高级选项");
+    for (const option of advancedExtras) appendExtraOptionRow(card, option);
   }
-  // 用户要求移除设置页「实例默认值」：新会话模型与思考深度由新建页输入区按实例自动记住并跨端共享，未记忆时沿用引擎原生默认。
-  function renderCodexReasoning() {
-    if (record.backend !== "codex") return;
-    const reasoning = section(content, "思考深度");
-    addSwitch(reasoning, "ultraReasoningEnabled", "开放 Ultra 思考深度",
-      "仅支持的模型可见。", record.settings.ultraReasoningEnabled);
-  }
+
   function currentHiddenModelIds() {
     return pendingHidden ?? (Array.isArray(record?.settings?.hiddenModelIds) ? record.settings.hiddenModelIds : []);
   }
@@ -479,180 +847,55 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     row.append(fieldCopy(option.label, option.description), control);
     promptControls.add(control); card.append(row);
   }
-  function renderExtraSettings() {
-    const options = arguments[0] || {};
+  function renderExtraSettings({ onlyGroup = "", excludeGroups = [], showCapabilityError = true } = {}) {
     const allRows = record.extraSettings || [];
     if (!allRows.length) return;
     const rows = allRows.filter(option =>
-      (options.onlyGroup ? option.group === options.onlyGroup : true)
-      && (options.excludeGroup ? option.group !== options.excludeGroup : true));
-    if (options.showCapabilityError !== false && record.capabilityError)
+      (onlyGroup ? option.group === onlyGroup : true)
+      && !excludeGroups.includes(option.group));
+    if (showCapabilityError && record.capabilityError)
       content.append(element("p", "appearance-hint", `部分原生设置能力核对失败：${record.capabilityError}`));
     if (!rows.length) return;
     const groups = new Map();
     for (const option of rows) {
       if (!groups.has(option.group)) groups.set(option.group, section(content, option.group));
-      const card = groups.get(option.group), value = record.settings[option.id];
-      // 用户要求额外配置也按真实实例保存；失效、能力未确认或只读诊断值只展示，不伪装成可用开关。
-      if (option.readOnly) {
-        const row = element("div", "appearance-field");
-        const label = option.options?.find(choice => choice.value === value)?.label;
-        const configured = label || (option.id.startsWith("nativeModelEffort:") ? effortLabels[value] : "") || String(value);
-        // 诊断项只说明文件中的值；不能把已移除或未确认的原生能力显示成“已开启”。
-        // 用户要求所有实例均展示压缩提示词，不支持时右侧改为纯文字“不支持”，不渲染设置按钮。
-        const text = option.id === "compactionModel"
-          ? (option.enabledKey && record.settings[option.enabledKey] === false ? "已关闭" : configured)
-          : option.cliPreview ? option.cliPreview
-          : option.id === "compactionPrompt" ? "不支持"
-          : option.valueInvalid ? "配置值无效" : value == null ? "使用原生默认" : `配置值：${configured}`;
-        row.append(fieldCopy(option.label, option.readOnlyReason || option.description),
-          element("span", "muted", text));
-        card.append(row); continue;
-      }
-      if (option.kind === "boolean") {
-        addSelect(card, option.id, option.label, option.description, booleanOptions, boolValue(value));
-      } else if (option.kind === "enum" && option.modeKey && Array.isArray(option.modeOptions)) {
-        // 用户要求「手动压缩模型」增加独立开关（默认关闭，避免默认就生效）：
-        // 关闭时禁用模型与策略选择并保留已选配置；开启后右侧按 [模型 Select] [策略菜单按钮] [开关] 排列（手机端开关置于首行右侧）。
-        const row = element("div", "appearance-field instance-setting-compaction-model-row");
-        const enabledKey = option.enabledKey || "";
-        const enabled = enabledKey ? record.settings[enabledKey] === true : true;
-        const modeKey = option.modeKey;
-        const modeValue = record.settings[modeKey] ?? option.modeValue ?? option.modeOptions[0]?.value ?? "";
-        const currentMode = option.modeOptions.find(choice => choice.value === modeValue) || option.modeOptions[0];
-        const owner = record, ownerId = selected;
-        let toggle = null;
-        if (enabledKey) {
-          toggle = switchControl(`启用${option.label}`, enabled);
-          toggle.id = `settings-${name}-${enabledKey}`;
-          toggle.classList.add("instance-setting-compaction-model-switch");
-          toggle.onchange = () => {
-            if (record === owner && selected === ownerId && toggle.isConnected)
-              void save({ [enabledKey]: toggle.checked });
-          };
-          controls.add(toggle);
-        }
-        const modeTrigger = button("", `${option.label}使用策略`, () => togglePopup(modeTrigger),
-          "select-trigger instance-setting-mode-trigger");
-        modeTrigger.id = `settings-${name}-${modeKey}`;
-        modeTrigger.settingsUnsupported = !enabled;
-        modeTrigger.setAttribute("aria-haspopup", "menu");
-        modeTrigger.setAttribute("aria-expanded", "false");
-        modeTrigger.setAttribute("aria-description", `当前策略：${currentMode?.label || ""}`);
-        modeTrigger.title = `${option.label}策略：${currentMode?.label || ""}${currentMode?.description ? ` · ${currentMode.description}` : ""}`;
-        modeTrigger.replaceChildren(element("span", "select-label", currentMode?.label || "选择策略"), icon("chevron"));
-        modeTrigger.menuOptions = option.modeOptions.map(choice => ({
-          value: choice.value,
-          label: choice.label,
-          description: choice.description || "",
-          checkable: true,
-          selected: choice.value === modeValue,
-          action: () => {
-            if (record !== owner || selected !== ownerId || !modeTrigger.isConnected) return;
-            if (choice.value !== modeValue) void save({ [modeKey]: choice.value });
-          }
-        }));
-        modeTrigger.onkeydown = event => {
-          if (modeTrigger.disabled || event.isComposing) return;
-          if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-            event.preventDefault();
-            openPopup(modeTrigger, { edge: event.key === "Home" ? "first" : event.key === "End" ? "last" : null, focusSearch: false });
-          }
-        };
-        const modelOptions = option.options.length ? option.options : [{ value: "session", label: "跟随会话模型" }];
-        const modelValue = value || "session";
-        // 选择「跟随会话模型」提交 "session"，与服务端返回的 settings.compactionModel 一致（服务端落盘时仍移除偏好键，不改动策略）。
-        const modelSelect = settingSelect(
-          option.id,
-          option.label,
-          modelOptions,
-          modelValue,
-          next => next,
-          !enabled
-        );
-        modelSelect.classList.add("instance-setting-compaction-model-select");
-        modelSelect.searchMode = "auto";
-        configureModelMenuWidth(modelSelect);
-        modelSelect.selectSearchLabel = "搜索手动压缩模型";
-        modelSelect.selectSearchPlaceholder = "搜索手动压缩模型";
-        controls.add(modeTrigger);
-        const box = element("span", "instance-setting-compaction-model-control");
-        box.append(modelSelect, modeTrigger);
-        if (toggle) row.append(fieldCopy(option.label, option.description), box, toggle);
-        else row.append(fieldCopy(option.label, option.description), box);
-        card.append(row);
-      } else if (option.kind === "enum") {
-        addSelect(card, option.id, option.label, option.description,
-          [inherit, ...option.options], value || "", value => value || null);
-      } else if (option.kind === "text") {
-        addPromptSetting(card, option, value);
-      } else if (option.kind === "integer") {
-        // 用户要求自动压缩阈值三端统一用百分比输入（50～98%），右侧紧邻输入框展示对应数值与未设置默认值。
-        const unit = option.unit || "";
-        const hasMeta = Boolean(option.cliPreview || unit);
-        const row = element("label", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
-        const input = element("input");
-        input.type = "number"; input.step = "1";
-        input.id = `settings-${name}-${option.id}`; input.setAttribute("aria-label", option.label);
-        input.min = String(option.min); input.max = String(option.max);
-        input.placeholder = option.defaultLabel || "使用原生默认"; input.value = value == null ? "" : String(value);
-        const owner = record, ownerId = selected;
-        input.onchange = () => {
-          // 数字控件失焦可能晚于切换实例或重新读取；旧控件不能借用新目标及新版本保存。
-          if (record !== owner || selected !== ownerId || !input.isConnected) return;
-          const raw = input.value.trim(), next = raw === "" ? null : Number(raw);
-          if (input.validity?.badInput || raw !== "" && (!Number.isSafeInteger(next) || next < option.min || next > option.max)) {
-            input.value = value == null ? "" : String(value);
-            input.setAttribute("aria-invalid", "true");
-            const unitSuffix = unit ? (unit === "%" ? unit : ` ${unit}`) : "";
-            message = `${option.label}需要填写 ${option.min}～${option.max}${unitSuffix} 的整数，或留空使用原生默认。`;
-            sync(); return;
-          }
-          if (next !== value) void save({ [option.id]: next });
-        };
-        input.oninput = () => input.removeAttribute("aria-invalid");
-        input.onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); input.blur(); } };
-        // 与现有数字设置共用容器；带对应 CLI 数值预览或单位时在右侧并排展示，窄屏自动折行避免挤占说明列。
-        const box = element("span", option.cliPreview || unit
-          ? "appearance-number instance-setting-number-control"
-          : "appearance-number");
-        if (option.cliPreview) {
-          const preview = element("span", "instance-setting-cli-value", option.cliPreview);
-          preview.title = option.cliPreview;
-          box.append(preview);
-        }
-        if (unit) {
-          // 大整数单位（如 TK）保持 100px/82px 宽度，百分比沿用 76px/68px 紧凑宽度。
-          const wrap = element("span", option.max > 999
-            ? "instance-setting-unit-input is-wide"
-            : "instance-setting-unit-input");
-          wrap.append(input, element("span", "instance-setting-unit", unit));
-          box.append(wrap);
-        } else {
-          box.append(input);
-        }
-        row.append(fieldCopy(option.label, option.description), box);
-        controls.add(input); card.append(row);
-      }
+      appendExtraOptionRow(groups.get(option.group), option);
     }
   }
   function render() {
     content.replaceChildren(); controls.clear(); inventoryControls.clear(); promptControls.clear();
+    renderIdentity();
     if (record) {
       if (name === "general") {
-        // 合并页面只读取当前实例的一份设置；旧服务未返回模型目录时仍可显示已有常规配置。
-        // 用户要求按「显示模型 → 缓存与压缩」排列，其余扩展分组继续留在常规设置下方。
+        // 用户确认的最终 7 区块顺序（含顶部实例栏）：
+        // 1. 顶部实例栏（会话实例、显示此实例、接入方式）
+        // 2. 显示模型
+        // 3. 缓存与压缩（Codex 6 项含 Remote Compaction V2 / Claude 5 项 / AGY 5 项）
+        // 4. 连接与模型推理（仅 Codex：WebSocket、开放 Ultra 思考深度、思考摘要、默认服务档位）
+        // 5. 子智能体与常规设置（Codex 子智能体 / Claude 常规）
+        // 6. 记忆（仅 Codex：启用记忆功能、允许从使用工具的聊天中生成记忆、删除 Codex 记忆）
+        // 7. 高级选项（Codex：Todo、目标模式、持久侧边会话、压缩本地聊天历史 / Claude 5 项）
         renderModelVisibility();
         renderExtraSettings({ onlyGroup: "缓存与压缩", showCapabilityError: false });
-        if (Array.isArray(record.models)) renderCodexReasoning();
-        renderGeneral();
+        renderCodexConnectionAndReasoning();
+        renderSubagentsAndGeneral();
+        renderCodexMemory();
+        renderAdvancedOptions();
+        renderExtraSettings({
+          excludeGroups: ["缓存与压缩", "连接与模型推理", "子智能体与常规设置", "高级选项"],
+          showCapabilityError: false
+        });
+        content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
       }
       else if (name === "models") {
         renderModelVisibility();
-        renderCodexReasoning();
+        renderCodexConnectionAndReasoning();
+        renderExtraSettings({ excludeGroups: ["连接与模型推理"] });
       }
-      else renderInventory();
-      renderExtraSettings(name === "general" ? { excludeGroup: "缓存与压缩" } : {});
+      else {
+        renderInventory();
+        renderExtraSettings({});
+      }
       if (record.readOnly || session?.readOnly) message ||= record.readOnlyReason || "当前为只读访问";
     }
     sync();
@@ -668,6 +911,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         || !result.settings || Array.isArray(result.settings) || typeof result.settings !== "object")
       throw new Error("实例设置返回结果无法确认，请重新读取。");
     const values = result.settings;
+    if (result.connection != null) {
+      const conn = result.connection;
+      if (typeof conn !== "object" || !["account", "api"].includes(conn.mode)
+          || typeof conn.canConfigureApi !== "boolean")
+        throw new Error("实例接入方式返回格式无效，请重新读取。");
+    }
+    if (result.websocket != null) {
+      const ws = result.websocket;
+      if (typeof ws !== "object"
+          || !["custom", "official"].includes(ws.state)
+          || typeof ws.enabled !== "boolean"
+          || typeof ws.canToggle !== "boolean")
+        throw new Error("实例 WebSocket 状态返回格式无效，请重新读取。");
+    }
     if (values.hiddenModelIds != null
         && (!Array.isArray(values.hiddenModelIds) || values.hiddenModelIds.length > 512
           || new Set(values.hiddenModelIds).size !== values.hiddenModelIds.length
@@ -714,6 +971,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         : result.backend === "claude" ? ["awaySummaryEnabled", "promptSuggestionEnabled"] : [];
       if (keys.some(key => !Object.hasOwn(values, key) || values[key] !== null && typeof values[key] !== "boolean"))
         throw new Error("实例常规设置字段不完整，请重新读取。");
+      if (result.backend === "codex" && Object.hasOwn(values, "memoriesAllowTools")
+          && values.memoriesAllowTools !== null && typeof values.memoriesAllowTools !== "boolean")
+        throw new Error("记忆工具开关字段无效，请重新读取。");
       if (result.backend === "codex" && Object.hasOwn(values, "persistentSideThreads")
           && typeof values.persistentSideThreads !== "boolean")
         throw new Error("持久侧边开关字段无效，请重新读取。");
@@ -738,11 +998,54 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
     return result;
   }
+
+  async function resetCodexMemories() {
+    if (!writable() || record?.backend !== "codex" || selected !== "codex:local") return;
+    const confirmed = await confirmAction(
+      "删除全部 Codex 记忆？",
+      "会清空本机上的全部 Codex 记忆且无法撤销。",
+      "确认删除",
+      true
+    );
+    if (!confirmed || !writable() || selected !== "codex:local") return;
+    const id = selected, before = record, identity = instanceSettingsIdentity(id, name);
+    retireRead(); invalidateInstanceSettings(id);
+    resettingMemories = true; message = "";
+    render();
+    try {
+      const result = await api("/api/settings/instance", {
+        instanceId: id,
+        section: "general",
+        operation: "resetMemories",
+        expectedRevision: before.revision,
+        expectedPreferenceRevision: before.preferenceRevision
+      });
+      if (scope !== privateInputScope(session) || selected !== id) return;
+      if (identity !== instanceSettingsIdentity(id, name))
+        throw new Error("实例或服务已变化，请重新读取核对结果。");
+      record = storeInstanceSettings(id, name, checkedResult(result, id));
+      message = "已删除本机上的全部 Codex 记忆。";
+      notice("已删除本机上的全部 Codex 记忆");
+    } catch (error) {
+      if (alive() && selected === id) {
+        record = before; needsRead = true;
+        message = error.message || "删除 Codex 记忆失败。";
+        notice(message, true);
+      }
+    } finally {
+      if (alive() && selected === id) {
+        resettingMemories = false;
+        render();
+        if (externalRefresh) { externalRefresh = false; void read(); }
+      }
+    }
+  }
+
   async function read() {
     return refresh();
   }
   async function refresh(force = false) {
-    if (!alive() || saving || detecting) return;
+    if (!alive() || saving || resettingMemories || detecting) return;
     const id = selected, version = retireRead(), previous = record;
     needsRead = false;
     if (!id || !currentInstance() || currentInstance().error) {
@@ -882,7 +1185,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
   }
   async function show(force = false) {
-    if (!alive() || saving) return;
+    if (!alive() || saving || resettingMemories) return;
+    if (apiSettingsView) {
+      const closed = await confirmLeaveApiSettings();
+      if (!closed || !alive()) return;
+    }
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
     // 重新检测开始即撤销旧读取和写入口；迟到的旧回包不能盖掉“实例不可用”，也不能恢复旧控件。
@@ -910,10 +1217,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           choices.push({ value: preferred, label: previous?.label || preferred,
             icon: previous?.icon || preferred.split(":")[0], disabled: true });
         }
-        selected = preferred; setSelectOptions(instances, choices, selected);
+        selected = preferred; emailRevealed = false; setSelectOptions(instances, choices, selected);
         record = null; message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。"; render(); return;
       }
-      selected = preferred || choices.find(option => !option.disabled)?.value || "";
+      const nextSelected = preferred || choices.find(option => !option.disabled)?.value || "";
+      if (nextSelected !== selected) emailRevealed = false;
+      selected = nextSelected;
       setSelectedInstance(selected);
       setSelectOptions(instances, choices, selected);
       if (selected) await refresh(force);
@@ -925,13 +1234,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
   }
   instances.onchange = () => {
-    if (!alive() || saving || detecting) { sync(); return; }
+    if (!alive() || saving || resettingMemories || detecting) { sync(); return; }
+    closeApiSettings({ restoreFocus: false });
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
+    emailRevealed = false;
     selected = instances.value; setSelectedInstance(selected); void read();
   };
   display.onchange = () => {
-    if (alive() && !detecting && !saving && sharedSettingsWritable(session))
+    if (alive() && !detecting && !saving && !resettingMemories && sharedSettingsWritable(session))
       void setInstanceDisplay(selected, display.checked).catch(error => { notice(error.message, true); sync(); });
     sync();
   };
@@ -939,16 +1250,29 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (!alive()) return;
     sync();
     if (change.instance && (!change.instanceId || change.instanceId === selected)
-        && !page.closest?.(".appearance-settings-page")?.hidden) {
-      if (saving || detecting || loading) externalRefresh = true;
+        && !page.closest?.(".appearance-settings-page")?.hidden && !apiSettingsView) {
+      if (saving || resettingMemories || detecting || loading) externalRefresh = true;
       else void read();
     }
   });
+  const confirmLeaveApiSettings = async () => {
+    if (!apiSettingsView) return true;
+    const closed = await apiSettingsView.requestClose?.();
+    return closed === true;
+  };
+  const handleApiSettingsEscape = () => {
+    if (!apiSettingsView || apiView.hidden) return false;
+    return apiSettingsView.handleEscape?.() === true;
+  };
   render();
   return {
     show,
+    hasActiveApiSettings: () => !!apiSettingsView && !apiView.hidden,
+    confirmLeaveApiSettings,
+    handleApiSettingsEscape,
     dispose() {
       disposed = true;
+      closeApiSettings({ restoreFocus: false });
       pendingHidden = null; queuedHidden = null;
       if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
       promptEditor?.close(); retireRead(); unsubscribe();

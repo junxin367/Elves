@@ -2359,6 +2359,141 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-inventory-empty{margin:0;padding:16px;border-top:1px solid var(--line);text-align:center}
 .instance-settings-status:empty{display:none}
 .instance-settings-actions{justify-content:flex-end;margin-top:12px}
+/* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
+ * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮。 */
+.instance-identity-row{gap:16px}
+.instance-identity-label{flex:0 0 auto}
+.instance-identity-value{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0;flex:1 1 auto}
+.instance-identity-email,.instance-identity-api-name,.instance-identity-url{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;user-select:text}
+.instance-identity-email,.instance-identity-api-name{flex:0 1 auto;color:var(--text)}
+.instance-identity-url{flex:0 1 auto;font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:.85714rem;color:var(--muted)}
+.instance-identity-eye{display:inline-grid;place-items:center;flex:0 0 24px;width:24px;height:28px;padding:0;border-radius:6px;color:var(--muted)}
+.instance-identity-eye:hover{color:var(--text);background:var(--hover)}
+.instance-identity-eye .ui-icon{width:14px;height:14px}
+.instance-identity-plan{flex:0 0 auto;height:20px;padding:0 6px;border:1px solid color-mix(in srgb,#ad83e7 45%,transparent);border-radius:6px;background:color-mix(in srgb,#ad83e7 15%,transparent);color:color-mix(in srgb,#ad83e7 65%,var(--text));font-size:.78571rem;font-weight:600;line-height:18px;white-space:nowrap}
+.instance-api-entry-btn{height:28px;flex:0 0 auto;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:.85714rem;white-space:nowrap;cursor:pointer}
+.instance-api-entry-btn:hover:not(:disabled){background:var(--composer-hover)}
+.instance-api-entry-btn:disabled{opacity:.45;cursor:not-allowed}
+/* 用户要求 Codex 记忆卡片「删除 Codex 记忆」提供危险红按钮，与普通按钮形成明确视觉区分。 */
+.instance-danger-btn{height:32px;padding:0 12px;border:1px solid color-mix(in srgb,var(--danger) 45%,transparent);border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger);font:inherit;font-size:.85714rem;font-weight:500;white-space:nowrap;cursor:pointer}
+.instance-danger-btn:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}
+.instance-danger-btn:disabled{opacity:.45;cursor:not-allowed}
+/* 用户要求本机端「API 设置」以独立子视图呈现，仅保留名称、API 请求地址、API Key、模型列表/模型映射四项，控件统一 36px 外框。 */
+.instance-settings-main-view[hidden],.instance-settings-api-view[hidden]{display:none}
+.instance-api-settings-page{width:100%;min-width:0}
+.instance-api-breadcrumb{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-height:32px;margin:0 0 16px;color:var(--muted);font-size:var(--control-font-size-sm)}
+.instance-api-back-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 0;border:0;border-radius:4px;background:transparent;color:var(--text);font:inherit;cursor:pointer}
+.instance-api-back-btn:hover:not(:disabled){color:var(--accent,var(--text))}
+.instance-api-back-btn .ui-icon{width:16px;height:16px}
+.instance-api-breadcrumb [aria-current=page]{color:var(--text)}
+.instance-api-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding-bottom:20px;border-bottom:1px solid var(--line);margin-bottom:24px}
+.instance-api-heading h3{margin:0;font-size:1.42857rem;line-height:1.3;font-weight:600}
+.instance-api-heading p{margin:6px 0 0;color:var(--muted);font-size:var(--control-font-size-md)}
+.instance-api-instance-tag{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:var(--control-font-size-sm);white-space:nowrap}
+.instance-api-field{margin-bottom:20px;min-width:0}
+/* 用户要求 API 请求地址与 API Key 始终同行两列等分宽度，去除下方冗余描述，输入与显隐按钮不得撑破列边界；
+ * Auth Token / API Key 切换控件总高严格收敛为 22px（边框 2px + 内边距 2px + 按钮 18px），不超过标题行 min-height:22px，确保左右输入框严格水平对齐。 */
+.instance-api-connection-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:20px}
+.instance-api-connection-grid>.instance-api-field{margin-bottom:0}
+.instance-api-field-label-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px;margin:0 0 8px}
+.instance-api-field-label-row>.instance-api-field-label{margin:0}
+.instance-api-field-label{display:flex;align-items:center;gap:4px;margin:0 0 8px;font-size:var(--control-font-size-md);line-height:1.4;font-weight:500}
+.instance-api-auth-seg{display:inline-flex;align-items:center;gap:2px;box-sizing:border-box;height:22px;padding:1px;border:1px solid var(--line);border-radius:6px;background:var(--side)}
+.instance-api-auth-btn{display:inline-flex;align-items:center;height:18px;padding:0 7px;border:0;border-radius:4px;background:transparent;color:var(--muted);font:inherit;font-size:var(--menu-description-font-size);line-height:1;white-space:nowrap;cursor:pointer}
+.instance-api-auth-btn:hover:not(:disabled){color:var(--text)}
+.instance-api-auth-btn[aria-pressed=true]{background:var(--composer-bg);color:var(--text);font-weight:500;box-shadow:0 1px 2px #0001}
+.instance-api-auth-btn:disabled{opacity:.45;cursor:not-allowed}
+.instance-api-required{color:var(--danger)}
+.instance-api-input{width:100%;min-width:0;height:36px;padding:0 var(--settings-control-padding,10px);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-md)}
+.instance-api-input:hover:not(:disabled){background:var(--composer-hover)}
+.instance-api-field-error{margin:6px 0 0;color:var(--danger);font-size:var(--control-font-size-sm)}
+.instance-api-field-error[hidden]{display:none}
+.instance-api-secret-wrap{position:relative}
+.instance-api-secret-wrap>.instance-api-input{padding-right:42px}
+.instance-api-secret-toggle{position:absolute;top:2px;right:2px;width:32px;height:32px;padding:0;color:var(--muted);border-radius:var(--radius-control)}
+.instance-api-secret-toggle:hover:not(:disabled){color:var(--text);background:var(--hover)}
+.instance-api-secret-toggle .ui-icon{width:16px;height:16px}
+.instance-api-model-section{margin-top:28px}
+.instance-api-model-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.instance-api-model-heading>h4{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:var(--control-font-size-md);font-weight:500}
+.instance-api-model-count{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:4px;background:var(--side);color:var(--muted);font-size:var(--menu-description-font-size)}
+/* 普通操作按钮遵循 DESIGN.md：36px 高、每侧 10px 内边距、图标与文字间隔 5px；主按钮复用外观统一 --button-* 变量与状态层，Loading 态保持原宽度不跳动。 */
+.instance-api-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:36px;padding:0 var(--settings-control-padding,10px);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-md);white-space:nowrap;cursor:pointer}
+.instance-api-btn .ui-icon{width:16px;height:16px}
+.instance-api-btn:hover:not(:disabled){background:var(--composer-hover)}
+.instance-api-btn.primary{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent));color:var(--surface-button-text,var(--button-text));font-weight:500}
+.instance-api-btn.primary:hover:not(:disabled){background:var(--surface-button-hover,var(--button-hover))}
+.instance-api-btn.primary:active:not(:disabled){background:var(--surface-button-active,var(--button-active))}
+.instance-api-btn:disabled{opacity:.45;cursor:not-allowed}
+.instance-api-btn[aria-busy=true]>.instance-api-btn-label{visibility:hidden}
+.instance-api-btn-spinner{display:none;position:absolute;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
+.instance-api-btn[aria-busy=true]>.instance-api-btn-spinner{display:inline-block;animation:thread-spin .75s linear infinite}
+/* 用户要求 API 模型表格与模型映射表在桌面常规宽度下完整自适应展示，不出现横向滚动条：
+ * 固定窄列使用精确像素，菜单显示名与实际请求模型两列不设百分比以自动均分剩余空间，避免“百分比 + px > 100%”溢出。 */
+.instance-api-model-scroll{width:100%;overflow:visible}
+.instance-api-model-scroll[hidden]{display:none}
+.instance-api-model-table{width:100%;min-width:0;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.instance-api-model-table th{padding:0 4px 8px;font-size:var(--control-font-size-sm);font-weight:400;color:var(--muted);text-align:left;white-space:nowrap}
+.instance-api-model-table td{padding:4px;vertical-align:middle}
+.instance-api-model-table th:first-child,.instance-api-model-table td:first-child{padding-left:0}
+.instance-api-model-table th:last-child,.instance-api-model-table td:last-child{padding-right:0}
+.instance-api-model-table col.drag{width:26px}
+.instance-api-model-table col.context{width:116px}
+.instance-api-model-table col.remove{width:40px}
+.instance-api-model-table .instance-api-input{font-size:var(--control-font-size-sm)}
+.instance-api-context-input{text-align:right;font-variant-numeric:tabular-nums}
+.instance-api-model-table tr[data-drop-target=true] td{box-shadow:0 -2px 0 var(--focus-ring)}
+/* 用户确认 Claude API 设置采用单表合并「模型映射」：前 4 档固定原生角色（Sonnet/Opus/Fable/Haiku），下方可追加自定义行写入原生 modelPicker；所有行控件严格 36px 等高，无横向滚动条，不展示标题下方描述信息；「支持 1M」列收窄至 68px 减少宽度占用，剩余宽度由菜单显示名与实际请求模型均分。 */
+.instance-api-map-table{width:100%;min-width:0;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.instance-api-map-table th{padding:0 6px 8px;font-size:var(--control-font-size-sm);font-weight:400;color:var(--muted);text-align:left;white-space:nowrap}
+.instance-api-map-table td{padding:5px 6px;vertical-align:middle}
+.instance-api-map-table th:first-child,.instance-api-map-table td:first-child{padding-left:0}
+.instance-api-map-table th:last-child,.instance-api-map-table td:last-child{padding-right:0}
+.instance-api-map-table col.role{width:112px}
+.instance-api-map-table col.ctx1m{width:68px}
+.instance-api-map-table col.remove{width:40px}
+.instance-api-map-table .instance-api-input{font-size:var(--control-font-size-sm)}
+.instance-api-map-table tr.is-custom-first td{padding-top:12px;border-top:1px dashed var(--line)}
+.instance-api-role-pill{display:flex;align-items:center;width:100%;height:36px;padding:0 12px;border:1px solid color-mix(in srgb,var(--line) 75%,transparent);border-radius:var(--radius-control);background:var(--side);color:var(--text);font-size:var(--control-font-size-md);font-weight:500;user-select:none}
+.instance-api-role-pill.is-custom{border-style:dashed;background:transparent;color:var(--muted);font-weight:400}
+.instance-api-map-check{display:inline-flex;align-items:center;gap:6px;height:36px;color:var(--text);font-size:var(--control-font-size-md);cursor:pointer;user-select:none;white-space:nowrap}
+.instance-api-map-checkbox{appearance:none;-webkit-appearance:none;width:16px;height:16px;margin:0;flex:0 0 16px;border:1px solid var(--line);border-radius:4px;background:var(--composer-bg);display:inline-grid;place-items:center;cursor:pointer;transition:background-color var(--duration-control),border-color var(--duration-control)}
+.instance-api-map-checkbox:hover:not(:disabled){border-color:var(--muted)}
+.instance-api-map-checkbox:checked{background:var(--button-bg,var(--primary-bg));border-color:var(--button-bg,var(--primary-bg))}
+.instance-api-map-checkbox:checked::after{content:"";width:9px;height:5px;margin-top:-2px;border-left:2px solid var(--button-text,var(--primary-text));border-bottom:2px solid var(--button-text,var(--primary-text));transform:rotate(-45deg)}
+.instance-api-map-checkbox:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.instance-api-map-checkbox:disabled{opacity:.45;cursor:not-allowed}
+.instance-api-drag-handle{display:inline-grid;place-items:center;width:22px;height:36px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);cursor:grab}
+.instance-api-drag-handle:hover:not(:disabled){color:var(--text);background:var(--hover)}
+.instance-api-drag-handle:active{cursor:grabbing}
+.instance-api-drag-handle .ui-icon{width:16px;height:16px}
+.instance-api-model-combo{position:relative;min-width:0}
+.instance-api-remove-btn{width:36px;height:36px;padding:0;color:var(--muted);border-radius:var(--radius-control)}
+.instance-api-remove-btn:hover:not(:disabled){color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent)}
+.instance-api-remove-btn .ui-icon{width:16px;height:16px}
+.instance-api-empty{padding:24px 16px;border:1px dashed var(--line);border-radius:var(--radius-control);text-align:center;color:var(--muted);font-size:var(--control-font-size-md)}
+.instance-api-empty strong{display:block;color:var(--text);font-weight:500;margin-bottom:4px}
+.instance-api-empty[hidden]{display:none}
+/* 遵循 DESIGN.md 第 9.1 节：初始读取失败时以错误缺省状态替换表单主体，保留标题、面包屑与重试入口，不展示无效空表单。 */
+.instance-api-load-error{display:flex;align-items:flex-start;gap:12px;padding:20px 16px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 6%,var(--side))}
+.instance-api-load-error[hidden]{display:none}
+.instance-api-load-error-icon{flex:0 0 20px;width:20px;height:20px;margin-top:1px;color:var(--danger)}
+.instance-api-load-error-body{flex:1 1 auto;min-width:0}
+.instance-api-load-error-body strong{display:block;color:var(--text);font-size:var(--control-font-size-md);font-weight:600;line-height:1.4}
+.instance-api-load-error-body p{margin:4px 0 0;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1.5;overflow-wrap:anywhere}
+.instance-api-load-error-actions{display:flex;align-items:center;gap:8px;margin-top:12px}
+.instance-api-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
+.instance-api-status{margin:0;flex:1 1 auto;min-width:0}
+.instance-api-footer-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+/* 实际请求模型内联下拉菜单挂在 body 顶层，遵循统一菜单层级 var(--layer-menu) 与弹层圆角/阴影/字号变量。 */
+.instance-api-model-menu{position:fixed;z-index:var(--layer-menu);max-height:220px;overflow-y:auto;padding:var(--menu-padding);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow);scrollbar-width:thin;animation:popup-appear var(--duration-popup) ease-out}
+.instance-api-model-menu[hidden]{display:none}
+.instance-api-model-option{display:block;width:100%;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font:inherit;font-size:var(--menu-font-size);line-height:1.4;text-align:left;overflow-wrap:anywhere;cursor:pointer}
+.instance-api-model-option:hover,.instance-api-model-option[aria-selected=true],.instance-api-model-option.is-highlighted{background:var(--control-hover,var(--hover))}
+.instance-api-model-menu-empty{padding:8px var(--menu-item-padding-inline);color:var(--muted);font-size:var(--control-font-size-sm)}
+@media(prefers-reduced-motion:reduce){.instance-api-btn[aria-busy=true]>.instance-api-btn-spinner,.instance-api-model-menu{animation:none}}
+@media(max-width:640px){.instance-api-model-scroll{overflow-x:auto}.instance-api-map-table,.instance-api-model-table{min-width:560px}}
+@media(max-width:520px){.instance-api-connection-grid{grid-template-columns:1fr}}
 /* 用户要求命名实例与模型保持同排，左侧实例、右侧关联模型；长名称省略，不把模型挤到下一行。
  * PC 的组合宽度最多占当前卡片 65% 并靠右对齐；760px 及以下说明移至上方，两个选择器共同使用整行宽度。 */
 .conversation-naming-target-selectors{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:8px;flex:0 1 480px;min-width:0;max-width:65%}
@@ -2391,6 +2526,8 @@ body{font-weight:var(--ui-font-weight,400)}
  .instance-settings-content .instance-setting-number-row>.appearance-field-copy{flex:none}
  .instance-settings-content .instance-setting-number-row>.instance-setting-number-control{flex:none;max-width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px 10px}
  .instance-setting-cli-value{white-space:normal;overflow-wrap:anywhere}
+ .instance-api-heading{flex-direction:column;gap:8px}
+ .instance-api-instance-tag{display:none}
  .shortcut-setting-row{align-items:flex-start}
  .shortcut-setting-row>kbd{max-width:60%}
 }
@@ -2443,10 +2580,13 @@ body{font-weight:var(--ui-font-weight,400)}
   border:1px solid var(--line);border-radius:var(--settings-control-radius);
   font-size:var(--control-font-size-md);line-height:1.4;background:var(--settings-control-bg,var(--composer-bg))
 }
-.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search){
+.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input){
   width:var(--settings-input-width,100px)
 }
 .appearance-screen input[type=number][placeholder]{--settings-input-width:160px}
+/* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，且密钥输入框保留右侧显隐按钮留白，避免被设置页默认 100px/160px 及 80px 最小宽覆写。 */
+.appearance-screen .instance-api-settings-page .instance-api-input{width:100%;min-width:0}
+.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{padding-right:42px}
 .appearance-screen .instance-setting-number-control .instance-setting-unit-input>input{width:76px}
 .appearance-screen .instance-setting-number-control .instance-setting-unit-input.is-wide>input{width:100px}
 .appearance-screen .select-trigger{
@@ -2480,7 +2620,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-model){width:var(--settings-model-width)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-effort){width:var(--settings-effort-width)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-model,#prompt-optimization-effort){max-width:100%}
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back){
+/* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、危险红按钮）豁免设置页 36px 通用按钮覆写。 */
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.4;white-space:nowrap

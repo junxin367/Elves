@@ -53,11 +53,6 @@ fn raw_value(document: &Value, item: &Definition) -> Value {
     if item.id == "defaultServiceTier" && document["service_tier"] == "fast" {
         return json!("priority");
     }
-    if item.id == "experimentalContextManagement"
-        && document["features"]["context_management"].is_boolean()
-    {
-        return document["features"]["context_management"].clone();
-    }
     item.path
         .iter()
         .fold(document, |value, key| &value[key])
@@ -160,33 +155,6 @@ pub(super) fn apply_codex(
     } else {
         Some(toml_edit::Value::from(value.as_str().unwrap()))
     };
-    let context = document
-        .get("features")
-        .and_then(toml_edit::Item::as_table_like)
-        .and_then(|table| table.get("context_management"));
-    let context_is_bool = context.and_then(toml_edit::Item::as_bool).is_some();
-    if key == "experimentalContextManagement"
-        && value.is_null()
-        && (context_is_bool
-            || context
-                .and_then(toml_edit::Item::as_table_like)
-                .is_some_and(|table| {
-                    table.is_empty() || table.len() == 1 && table.contains_key("experimental_mode")
-                }))
-    {
-        super::set_toml(
-            document.as_item_mut(),
-            &["features", "context_management"],
-            None,
-        )?;
-        return Ok(true);
-    }
-    if key == "experimentalContextManagement" && context_is_bool {
-        // 原生配置同时接受布尔值与带 experimental_mode 的表；改成表时只替换此特性，不动其他配置。
-        let mut table = toml_edit::Table::new();
-        table.set_implicit(true);
-        document["features"]["context_management"] = toml_edit::Item::Table(table);
-    }
     let path = item.path.iter().map(String::as_str).collect::<Vec<_>>();
     super::set_toml(document.as_item_mut(), &path, replacement)?;
     Ok(true)
@@ -235,35 +203,6 @@ pub(super) fn append_view(
             "defaultValue":default_value
         }));
     }
-    if backend == "claude" && matches!(section, "general" | "models") {
-        // 当前 CLI 未确认 modelSettings.<model>.effortLevel 的持久化合同；只展示安全的模型 ID 和已知深度。
-        for (model, settings) in document["modelSettings"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .take(64)
-        {
-            if model.is_empty()
-                || model.len() > 200
-                || !model
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:".contains(&byte))
-            {
-                continue;
-            }
-            let effort = settings["effortLevel"]
-                .as_str()
-                .filter(|value| ["low", "medium", "high", "xhigh", "max"].contains(value));
-            let id = format!("nativeModelEffort:{model}");
-            let value = json!(effort);
-            values[&id] = value.clone();
-            rows.push(json!({
-                "id":id,"kind":"text","label":format!("{model} 的原生思考深度"),
-                "description":"","group":"原生配置诊断","value":value,"readOnly":true,
-                "readOnlyReason":"当前 CLI 未确认逐模型 effortLevel 的持久化合同；仅展示已有配置，不认定其实际生效，也不改写其他模型。",
-                "options":[],"valueInvalid":effort.is_none() && !settings["effortLevel"].is_null()
-            }));
-        }
-    }
+    // 用户确认废弃「原生配置诊断」区块，不再输出 modelSettings.<model>.effortLevel 只读诊断项。
     rows
 }

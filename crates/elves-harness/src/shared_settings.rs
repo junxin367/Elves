@@ -305,8 +305,16 @@ impl SharedSettings {
         // 用户要求常规设置不重复探测模型与 Skills；只传目录影响标记，不在事件中传播原生配置值。
         // 新增会影响目录的设置时须同步此列表；其他原生更新入口继续用 instance_changed 完整撤销缓存。
         let changed = |keys: &[&str]| keys.iter().any(|key| changes.get(*key).is_some());
-        let models = changed(&["model", "reasoningEffort", "effortLevel", "ultraReasoningEnabled",
-            "defaultServiceTier", "hiddenModelIds"]);
+        let models = changed(&[
+            "model",
+            "reasoningEffort",
+            "effortLevel",
+            "ultraReasoningEnabled",
+            "defaultServiceTier",
+            "hiddenModelIds",
+            "apiSettings",
+            "instanceApiSettings",
+        ]);
         let skills = changed(&["skill", "syncClaudeAiSkills", "syncClaudeAiPlugins", "disableBundledSkills"]);
         self.publish_instance_change(controller, instance, Some((models, skills, changes.get("instructions").is_some())));
     }
@@ -737,5 +745,28 @@ mod shared_settings_development {
             auth.controller.shared_settings.snapshot().await.unwrap()["revision"],
             0
         );
+    }
+
+    #[tokio::test]
+    async fn instance_api_settings_change_marks_model_catalog_without_leaking_credentials() {
+        let (_directory, auth) = fixture().await;
+        let mut events = auth.controller.events.subscribe();
+        for payload in [
+            json!({"apiSettings": {"url": "https://gateway.example.com", "key": "sk-secret-must-not-leak"}}),
+            json!({"instanceApiSettings": true}),
+        ] {
+            auth.controller.shared_settings.instance_settings_changed(
+                &auth.controller,
+                "claude:wsl:test",
+                &payload,
+            );
+            let event = events.recv().await.unwrap();
+            assert_eq!(event["method"], "remote/settingsChanged");
+            assert_eq!(event["params"]["kind"], "instance");
+            assert_eq!(event["params"]["instanceId"], "claude:wsl:test");
+            assert_eq!(event["params"]["modelCatalogChanged"], true);
+            assert_eq!(event["params"]["skillCatalogChanged"], false);
+            assert!(!event.to_string().contains("sk-secret-must-not-leak"));
+        }
     }
 }

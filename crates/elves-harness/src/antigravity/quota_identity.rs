@@ -240,6 +240,32 @@ impl Antigravity {
         self.update_quota_identity(config, None).await
     }
 
+    /// 只读返回该 Antigravity 实例的登录展示邮箱与订阅等级标签，不触发认证或上游探测。
+    pub async fn cached_account_profile(
+        &self,
+        config: &EnvConfig,
+    ) -> (Option<String>, Option<String>) {
+        let identity = self.quota_identity(config).await;
+        if identity.signed_out {
+            return (None, None);
+        }
+        let email = identity.email.clone();
+        let plan = identity.tier().map(|raw| {
+            let trimmed = raw.trim();
+            let stripped = trimmed
+                .strip_prefix("Google AI ")
+                .or_else(|| trimmed.strip_prefix("google ai "))
+                .unwrap_or(trimmed)
+                .trim();
+            if stripped.is_empty() {
+                trimmed.to_owned()
+            } else {
+                stripped.to_owned()
+            }
+        });
+        (email, plan)
+    }
+
     pub(super) async fn update_quota_identity(
         &self,
         config: &EnvConfig,

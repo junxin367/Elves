@@ -1,7 +1,7 @@
 //! 设置页通过独立引擎读取用户 Home 下的扩展，不借用当前会话或 Codex App。
 use serde_json::{Value, json};
 
-use super::{CodexHarness, error};
+use super::{CodexHarness, error, runtime::UnsupportedMethod};
 use crate::{HarnessAuthorization, execution};
 
 impl CodexHarness {
@@ -24,19 +24,13 @@ impl CodexHarness {
                         .as_array()
                         .ok_or_else(|| error(503, "原生特性目录格式无效"))?;
                     for row in rows {
-                        let Some(name) = row["name"].as_str().filter(|name| {
-                            [
-                                "chronicle",
-                                "context_management",
-                                "local_thread_store_compression",
-                                "js_repl",
-                                "personality",
-                            ]
-                            .contains(name)
-                        }) else {
+                        let Some(name) = row["name"]
+                            .as_str()
+                            .filter(|name| *name == "local_thread_store_compression")
+                        else {
                             continue;
                         };
-                        // 用户要求按真实实例确认实验能力；移除、弃用和未知状态不能成为可写开关。
+                        // 用户要求移除 Chronicle、实验性上下文管理与原生配置诊断，仅保留本地聊天历史压缩特性核对。
                         result[name] = json!({"stage":row["stage"]});
                     }
                     let Some(next) = page["nextCursor"].as_str() else {
@@ -50,6 +44,37 @@ impl CodexHarness {
                 Err(error(503, "原生特性目录分页超过限制"))
             })
             .await
+    }
+
+    /// 通过独立 Codex CLI app-server 的 `memory/reset` 清空本机 Codex 记忆，不桥接 Codex App。
+    pub(crate) async fn reset_memories(
+        &self,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<()> {
+        execution::Scope::service(self.audit.clone(), "settings-memory-reset", &json!({}), None)
+            .run(async {
+                match self
+                    .runtime
+                    .request("memory/reset", json!({}), Some(authorization))
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(failure) if failure.downcast_ref::<UnsupportedMethod>().is_some() => Err(
+                        error(
+                            409,
+                            "当前 Codex CLI 版本暂不支持原生 memory/reset 接口，请在更新 Codex CLI 后重试。",
+                        ),
+                    ),
+                    Err(failure) => Err(failure),
+                }
+            })
+            .await
+    }
+
+    pub(crate) async fn invalidate_api_config_caches(&self) {
+        self.runtime.invalidate_read("model/list").await;
+        self.runtime.invalidate_read("config/read").await;
+        self.runtime.invalidate_read("account/read").await;
     }
 
     pub(crate) async fn settings_skills(

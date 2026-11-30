@@ -4217,6 +4217,286 @@ fn move_model_providers_before_profiles(contents: &str) -> String {
     ensure_trailing_newline(output.join("\n"))
 }
 
+pub const INSTANCE_MODEL_CATALOG_FILENAME: &str = GENERATED_MODEL_CATALOG_FILENAME;
+
+/// 本机会话实例独立 API 设置页中的单条模型配置（实际请求模型、菜单显示名、上下文窗口）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceApiModelSpec {
+    pub request_model: String,
+    pub alias: String,
+    pub context_window: u64,
+}
+
+/// 读取 Codex Home 中 `auth.json` 的 ChatGPT 登录邮箱与订阅计划标签（仅 ChatGPT 登录态有效）。
+pub fn chatgpt_account_identity_from_home(home: &Path) -> Option<(Option<String>, Option<String>)> {
+    let contents = std::fs::read_to_string(home.join("auth.json")).ok()?;
+    let value = serde_json::from_str::<Value>(&contents).ok()?;
+    let is_chatgpt = value
+        .get("auth_mode")
+        .and_then(Value::as_str)
+        .map(|mode| mode.eq_ignore_ascii_case("chatgpt"))
+        .unwrap_or(false);
+    let tokens = value.get("tokens")?;
+    if !is_chatgpt || !tokens_have_login_secret(tokens) {
+        return None;
+    }
+    let email = account_label_from_tokens(tokens);
+    let plan = account_plan_from_tokens(tokens);
+    Some((email, plan))
+}
+
+/// 从 Codex Home 当前引用的模型目录文件读取已有模型列表，便于 API 设置页回显。
+pub fn read_instance_model_catalog_specs(home: &Path, config_text: &str) -> Vec<InstanceApiModelSpec> {
+    let mut candidates = Vec::new();
+    if let Some(catalog_path) = root_key_string(config_text, "model_catalog_json")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let path = PathBuf::from(&catalog_path);
+        candidates.push(if path.is_absolute() {
+            path
+        } else {
+            home.join(path)
+        });
+    }
+    let generated = home.join(GENERATED_MODEL_CATALOG_FILENAME);
+    if !candidates.iter().any(|item| item == &generated) {
+        candidates.push(generated);
+    }
+    for path in candidates {
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
+            continue;
+        };
+        let Some(models) = parsed.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut specs = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in models {
+            let slug = entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let Some(slug) = slug else {
+                continue;
+            };
+            if !seen.insert(slug.to_string()) {
+                continue;
+            }
+            let display_name = entry
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let alias = if display_name.is_empty() || display_name == slug {
+                String::new()
+            } else {
+                display_name.to_string()
+            };
+            let context_window = entry
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+                .or_else(|| {
+                    entry
+                        .get("max_context_window")
+                        .and_then(Value::as_u64)
+                        .filter(|value| *value > 0)
+                })
+                .or_else(|| crate::model_capabilities::known_model_context_window(slug))
+                .unwrap_or(1_000_000);
+            specs.push(InstanceApiModelSpec {
+                request_model: slug.to_string(),
+                alias,
+                context_window,
+            });
+        }
+        if !specs.is_empty() {
+            return specs;
+        }
+    }
+    Vec::new()
+}
+
+/// 将本机实例 API 设置页的模型列表生成为 Codex 所需的 `codex-elves-model-catalog.json`。
+/// 保留 `slug` 为实际请求模型，将非空菜单显示名写入 `display_name`。
+pub fn write_instance_model_catalog_to_home(
+    home: &Path,
+    config_text: &str,
+    models: &[InstanceApiModelSpec],
+    prefer_websockets: bool,
+) -> anyhow::Result<&'static str> {
+    let mut profile = RelayProfile {
+        relay_mode: crate::settings::RelayMode::PureApi,
+        base_url: "https://api.openai.com/v1".to_string(),
+        config_contents: config_text.to_string(),
+        responses_websocket_enabled: Some(prefer_websockets),
+        ..RelayProfile::default()
+    };
+    if prefer_websockets {
+        profile.responses_websocket = crate::settings::ResponsesWebsocketCapability {
+            state: crate::settings::ResponsesWebsocketCapabilityState::Supported,
+            endpoint: crate::responses_websocket::responses_websocket_url(&profile.base_url)
+                .unwrap_or_default(),
+            checked_at_ms: None,
+            message: String::new(),
+        };
+    }
+    let rows = models
+        .iter()
+        .map(|spec| CatalogModelRow {
+            model: spec.request_model.trim().to_string(),
+            catalog_slug: spec.request_model.trim().to_string(),
+            context_window: spec.context_window.to_string(),
+            protocol: RelayProtocol::Responses,
+        })
+        .collect::<Vec<_>>();
+    let mut catalog = generated_model_catalog_json_for_home(home, &profile, config_text, rows)?;
+    if let Some(entries) = catalog.get_mut("models").and_then(Value::as_array_mut) {
+        for (entry, spec) in entries.iter_mut().zip(models.iter()) {
+            let alias = spec.alias.trim();
+            if !alias.is_empty()
+                && let Some(object) = entry.as_object_mut()
+            {
+                object.insert("display_name".to_string(), json!(alias));
+            }
+        }
+    }
+    write_generated_model_catalog_if_changed(home, &catalog)?;
+    Ok(GENERATED_MODEL_CATALOG_FILENAME)
+}
+
+/// 同步 Codex Home 中由 Elves 管理的模型目录里的 `prefer_websockets` 字段，不改写用户自定义外部目录。
+pub fn sync_instance_model_catalog_websockets_in_home(
+    home: &Path,
+    enabled: bool,
+) -> anyhow::Result<bool> {
+    let live_config = read_optional_text(&home.join("config.toml"))?;
+    if root_key_string(&live_config, "model_catalog_json").as_deref()
+        != Some(GENERATED_MODEL_CATALOG_FILENAME)
+    {
+        return Ok(false);
+    }
+    let path = home.join(GENERATED_MODEL_CATALOG_FILENAME);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut catalog: Value = serde_json::from_str(&contents).context("读取 Elves 模型目录失败")?;
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for model in models {
+        let Some(entry) = model.as_object_mut() else {
+            continue;
+        };
+        if entry.get("prefer_websockets").and_then(Value::as_bool) == Some(enabled) {
+            continue;
+        }
+        entry.insert("prefer_websockets".to_string(), json!(enabled));
+        changed = true;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&catalog)?;
+    crate::settings::atomic_write(&path, &bytes).context("同步模型目录 WebSocket 偏好失败")?;
+    Ok(true)
+}
+
+/// 提供本机 API 设置页「实际请求模型」组合框的常用候选模型与默认上下文窗口。
+pub fn default_api_model_choices(backend: &str) -> Vec<(String, u64)> {
+    const CODEX_CHOICES: &[&str] = &[
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.3-codex",
+        "gpt-5.2",
+        "o4-mini",
+        "o3",
+        "gpt-4.1",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "deepseek-reasoner",
+        "qwen3-coder-plus",
+    ];
+    const CLAUDE_CHOICES: &[&str] = &[
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-fable-5",
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "gpt-5.4",
+        "deepseek-reasoner",
+        "qwen3-coder-plus",
+    ];
+    let list = if backend == "claude" {
+        CLAUDE_CHOICES
+    } else {
+        CODEX_CHOICES
+    };
+    list.iter()
+        .map(|model| {
+            let window =
+                crate::model_capabilities::known_model_context_window(model).unwrap_or(1_000_000);
+            ((*model).to_string(), window)
+        })
+        .collect()
+}
+
+fn account_plan_from_tokens(tokens: &Value) -> Option<String> {
+    ["id_token", "access_token"].iter().find_map(|key| {
+        tokens
+            .get(*key)
+            .and_then(Value::as_str)
+            .and_then(account_plan_from_jwt)
+    })
+}
+
+fn account_plan_from_jwt(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.as_bytes())
+        .ok()
+        .or_else(|| {
+            base64::engine::general_purpose::URL_SAFE
+                .decode(payload.as_bytes())
+                .ok()
+        })?;
+    let value: Value = serde_json::from_slice(&decoded).ok()?;
+    let raw = value
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .or_else(|| value.get("chatgpt_plan_type").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty())?;
+    Some(match raw.to_ascii_lowercase().as_str() {
+        "plus" => "Plus".to_string(),
+        "pro" => "Pro".to_string(),
+        "team" => "Team".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        "edu" => "Edu".to_string(),
+        "free" => "Free".to_string(),
+        "go" => "Go".to_string(),
+        _ => {
+            let mut chars = raw.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    })
+}
+
 fn auth_json_chatgpt_account_label(path: &Path) -> Option<Option<String>> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return None;

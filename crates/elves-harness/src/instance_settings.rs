@@ -17,6 +17,11 @@ use super::{ApiError, HarnessAuthorization, WebState};
 
 #[path = "instance_settings_options.rs"]
 mod options;
+#[path = "instance_settings_api.rs"]
+mod api_config;
+
+pub(crate) use api_config::is_claude_api_mode;
+pub(super) use api_config::api_settings;
 
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -108,10 +113,61 @@ pub(super) fn decorate_codex_model_visibility(
 pub(super) fn decorate_claude_model_visibility(
     directory: &Path,
     instance: &str,
+    catalog: Value,
+) -> Result<Value, ApiError> {
+    decorate_claude_model_visibility_for_mode(directory, instance, catalog, true)
+}
+
+pub(super) fn decorate_claude_model_visibility_for_mode(
+    directory: &Path,
+    instance: &str,
     mut catalog: Value,
+    is_api_mode: bool,
 ) -> Result<Value, ApiError> {
     let (preference, _) = preferences(directory)?;
-    let hidden = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
+    let pref_entry = &preference["instances"][instance];
+    let api_models = api_config::stored_api_models(pref_entry);
+    if is_api_mode && !api_models.is_empty() {
+        // 仅在 Claude 实例处于 API 模式时，按保存的自定义模型顺序与显示名装饰原生 CLI 确认的模型行；
+        // 严禁改写原生 model/id（如 [1m] 后缀）或伪造原生未返回的假模型，防止发送时与原生目录精确校验失配返回 400。
+        let native_rows = catalog["data"].as_array().cloned().unwrap_or_default();
+        let mut used = vec![false; native_rows.len()];
+        let mut merged = Vec::with_capacity(native_rows.len());
+        for spec in api_models {
+            let target_lower = spec.request_model.to_lowercase();
+            let display_name = if spec.alias.is_empty() {
+                spec.request_model.clone()
+            } else {
+                spec.alias.clone()
+            };
+            if let Some((idx, existing)) = native_rows.iter().enumerate().find(|(idx, row)| {
+                if used[*idx] {
+                    return false;
+                }
+                let matches = |value: &str| {
+                    let (base, _) = api_config::strip_1m_suffix(value);
+                    base.to_lowercase() == target_lower
+                };
+                row["model"].as_str().is_some_and(matches)
+                    || row["resolvedModel"].as_str().is_some_and(matches)
+            }) {
+                used[idx] = true;
+                let mut row = existing.clone();
+                row["displayName"] = json!(display_name);
+                if row.get("contextWindow").and_then(Value::as_u64).is_none() {
+                    row["contextWindow"] = json!(spec.context_window);
+                }
+                merged.push(row);
+            }
+        }
+        for (idx, row) in native_rows.into_iter().enumerate() {
+            if !used[idx] {
+                merged.push(row);
+            }
+        }
+        catalog["data"] = json!(merged);
+    }
+    let hidden = hidden_model_ids(&pref_entry["hiddenModelIds"])?;
     // 用户要求移除设置页「实例默认值」；仅叠加显示模型偏好，不再覆写原生默认深度。
     apply_hidden_model_visibility(&mut catalog, &hidden);
     Ok(catalog)
@@ -1290,7 +1346,7 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
     Ok(value)
 }
 
-fn native_document(backend: &str, text: &str) -> Result<Value, ApiError> {
+pub(super) fn native_document(backend: &str, text: &str) -> Result<Value, ApiError> {
     if backend == "codex" {
         let value = toml::from_str::<toml::Value>(text)
             .map_err(|_| ApiError::new(422, "Codex 配置格式无效，未覆盖原文件"))?;
@@ -1465,9 +1521,19 @@ fn general_view(backend: &str, document: &Value) -> Result<Value, ApiError> {
         } else {
             Value::Null
         };
+        // 用户要求记忆区对齐 Codex App：第二项「允许从使用工具的聊天中生成记忆」映射官方 memories.disable_on_external_context
+        //（兼顾旧键 no_memories_if_mcp_or_web_search），反向语义且原生未设置时默认为允许（true）。
+        let disable_external = optional_bool(&document["memories"]["disable_on_external_context"])?;
+        let legacy_no_tools =
+            optional_bool(&document["memories"]["no_memories_if_mcp_or_web_search"])?;
+        let memories_allow_tools = match disable_external.as_bool().or_else(|| legacy_no_tools.as_bool()) {
+            Some(disabled) => json!(!disabled),
+            None => json!(true),
+        };
         Ok(json!({
             "todo":optional_bool(&document["tools"]["update_plan"]["enabled"])?,
             "memories":optional_bool(&document["features"]["memories"])?,
+            "memoriesAllowTools":memories_allow_tools,
             "multiAgent":agents,
             "goals":optional_bool(&document["features"]["goals"])?
         }))
@@ -1550,6 +1616,29 @@ fn updated_native(
                 let window = validate_context_window("codex", value)?;
                 let replacement = window.map(|tokens| toml_edit::Value::from(tokens as i64));
                 set_toml(document.as_item_mut(), &["model_context_window"], replacement)?;
+                continue;
+            }
+            if section == "general" && key == "memoriesAllowTools" {
+                // 允许工具聊天生成记忆与 Codex 官方字段 memories.disable_on_external_context 语义相反，
+                // 写入时同步清理旧别名 memories.no_memories_if_mcp_or_web_search，避免双键冲突。
+                let replacement = if value.is_null() {
+                    None
+                } else {
+                    let allow = value
+                        .as_bool()
+                        .ok_or_else(|| ApiError::new(400, "记忆开关必须为布尔值"))?;
+                    Some(toml_edit::Value::from(!allow))
+                };
+                set_toml(
+                    document.as_item_mut(),
+                    &["memories", "disable_on_external_context"],
+                    replacement,
+                )?;
+                set_toml(
+                    document.as_item_mut(),
+                    &["memories", "no_memories_if_mcp_or_web_search"],
+                    None,
+                )?;
                 continue;
             }
             // 用户要求移除设置页「实例默认值」，不再通过实例设置改写原生 model / model_reasoning_effort。
@@ -1968,7 +2057,7 @@ async fn settings_capabilities(
     {
         match state.controller.harness.settings_features().await {
             Ok(value) => native_features = value,
-            Err(_) => capability_error = "所选 Codex 原生引擎未成功返回特性目录，实验能力暂不可修改，原生诊断项保持只读，请重新读取。".into(),
+            Err(_) => capability_error = "所选 Codex 原生引擎未成功返回特性目录，压缩本地聊天历史暂不可修改，请重新读取。".into(),
         }
     }
     (capabilities, native_features, capability_error)
@@ -2330,6 +2419,17 @@ async fn antigravity_settings(
     if let Some(inv) = inventory {
         response["inventory"] = inv;
     }
+    if section == "general" {
+        response["connection"] = api_config::connection_view(
+            state,
+            target,
+            &json!({}),
+            &preference["instances"][instance],
+            false,
+            false,
+        )
+        .await;
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
 }
 
@@ -2347,20 +2447,25 @@ pub(super) async fn settings(
     if !["general", "models", "skills", "mcp", "hooks"].contains(&section) {
         return Err(ApiError::new(400, "实例设置分类无效"));
     }
-    let write = match payload["operation"].as_str().unwrap_or("read") {
+    let operation = payload["operation"].as_str().unwrap_or("read");
+    let write = match operation {
         "read" => false,
-        "save" => true,
+        "save" | "resetMemories" => true,
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
     if write && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
+    let can_configure_desktop_api = api_config::desktop_api_writable(&state, &device);
     let authorization = state
         .controller
         .authorization(device, write.then_some("setInstanceSettings"));
     let environments = super::preferences::detect(&state.controller.state_dir, false).await;
     let target = permissions::config_target(&environments, instance)?;
     if target.backend == "antigravity" {
+        if operation != "read" && operation != "save" {
+            return Err(ApiError::new(400, "Antigravity 实例不支持此操作"));
+        }
         return antigravity_settings(
             &state,
             &target,
@@ -2425,7 +2530,19 @@ pub(super) async fn settings(
     let document = native_document(&target.backend, &text)?;
     let directory = &state.controller.state_dir;
     let mut updated = false;
-    if write {
+    if operation == "resetMemories" {
+        if target.backend != "codex" || section != "general" || instance != "codex:local" {
+            return Err(ApiError::new(400, "当前实例不支持删除 Codex 记忆"));
+        }
+        // 通过独立 Codex CLI app-server 的 memory/reset 清空本地记忆，不桥接 Codex App。
+        state
+            .controller
+            .harness
+            .reset_memories(&authorization)
+            .await
+            .map_err(super::authorization_error)?;
+        updated = true;
+    } else if write {
         let changes = payload["settings"]
             .as_object()
             .filter(|changes| !changes.is_empty())
@@ -2453,6 +2570,48 @@ pub(super) async fn settings(
             validate_hidden_model_selection(&ids, &previous, catalog.as_ref())?;
             save_preference(directory, instance, "hiddenModelIds", &json!(ids),
                 payload["expectedPreferenceRevision"].as_str().unwrap_or(""), &authorization).await?;
+        } else if changes.contains_key("remoteCompactionV2") && target.backend == "codex" {
+            if section != "general" || changes.len() != 1 {
+                return Err(ApiError::new(400, "Remote Compaction V2 开关需要单独保存"));
+            }
+            let enabled = changes["remoteCompactionV2"]
+                .as_bool()
+                .ok_or_else(|| ApiError::new(400, "Remote Compaction V2 开关必须为布尔值"))?;
+            if payload["expectedRevision"] != revision {
+                return Err(ApiError::new(409, "实例配置已变化，请重新读取后再保存"));
+            }
+            let updated_text = api_config::apply_codex_remote_compaction_v2(&text, enabled)?;
+            permissions::save_settings_file(
+                &target,
+                &updated_text,
+                &payload["settings"],
+                &revision,
+                &authorization,
+            )
+            .await?;
+        } else if changes.contains_key("responsesWebsocketEnabled") && target.backend == "codex" {
+            if section != "general" || changes.len() != 1 {
+                return Err(ApiError::new(400, "WebSocket 开关需要单独保存"));
+            }
+            let enabled = changes["responsesWebsocketEnabled"]
+                .as_bool()
+                .ok_or_else(|| ApiError::new(400, "WebSocket 开关必须为布尔值"))?;
+            if payload["expectedRevision"] != revision {
+                return Err(ApiError::new(409, "实例配置已变化，请重新读取后再保存"));
+            }
+            let updated_text = api_config::apply_codex_websocket_enabled(&text, enabled)?;
+            permissions::save_settings_file(
+                &target,
+                &updated_text,
+                &payload["settings"],
+                &revision,
+                &authorization,
+            )
+            .await?;
+            let codex_home = target.path.parent().unwrap_or(Path::new(""));
+            let _ = elves_core::relay_config::sync_instance_model_catalog_websockets_in_home(
+                codex_home, enabled,
+            );
         } else if changes.contains_key("persistentSideThreads") {
             if section != "general" || target.backend != "codex" || changes.len() != 1
                 || !changes["persistentSideThreads"].is_boolean()
@@ -2737,10 +2896,15 @@ pub(super) async fn settings(
         let (mut cache_rows, other_rows): (Vec<Value>, Vec<Value>) = extra_settings
             .into_iter()
             .partition(|row| row["group"] == "缓存与压缩");
-        // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词。
+        // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词；Codex 末尾追加第 6 项 Remote Compaction V2。
         let mut ordered_cache = vec![context_row, compact_row, cache_ttl_row, compaction_model_row];
         ordered_cache.append(&mut cache_rows);
-        if target.backend == "claude" {
+        if target.backend == "codex" {
+            let (rc_value, rc_row) =
+                api_config::codex_remote_compaction_v2_row(&document, adapter_read_only);
+            values["remoteCompactionV2"] = rc_value;
+            ordered_cache.push(rc_row);
+        } else if target.backend == "claude" {
             // 用户要求 Claude 的「压缩提示词」改为不支持，右侧展示纯文字「不支持」且不保留冗余描述。
             values["compactionPrompt"] = Value::Null;
             ordered_cache.push(unsupported_compaction_prompt_row(""));
@@ -2748,6 +2912,28 @@ pub(super) async fn settings(
         ordered_cache.extend(other_rows);
         extra_settings = ordered_cache;
     }
+    let websocket_view = if target.backend == "codex" && section == "general" {
+        let view = api_config::codex_websocket_view(&document, adapter_read_only);
+        values["responsesWebsocketEnabled"] = view["enabled"].clone();
+        Some(view)
+    } else {
+        None
+    };
+    let connection = if section == "general" {
+        Some(
+            api_config::connection_view(
+                &state,
+                &target,
+                &document,
+                &preference["instances"][instance],
+                can_configure_desktop_api,
+                adapter_read_only,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     authorization
         .check()
         .await
@@ -2765,10 +2951,22 @@ pub(super) async fn settings(
         } else {""},
         "updated":updated
     });
+    if let Some(ws) = websocket_view {
+        response["websocket"] = ws;
+    }
+    if let Some(conn) = connection {
+        response["connection"] = conn;
+    }
     if let Some(mut catalog) = catalog {
         if target.backend == "claude" {
-            // 隐藏名单可能在本次保存中改变；返回前按已确认的新偏好标记，完整模型与能力不变。
-            catalog = decorate_claude_model_visibility(directory, instance, catalog)?;
+            // 隐藏名单可能在本次保存中改变；返回前按当前原生模式与新偏好标记，完整模型与能力不变。
+            let is_api_mode = api_config::is_claude_api_mode(&document);
+            catalog = decorate_claude_model_visibility_for_mode(
+                directory,
+                instance,
+                catalog,
+                is_api_mode,
+            )?;
         } else if target.backend == "codex" {
             catalog = decorate_codex_model_visibility(directory, instance, catalog)?;
         }
@@ -3044,8 +3242,6 @@ mod tests {
 
     fn features() -> Value {
         json!({
-            "chronicle":{"stage":"underDevelopment"},
-            "context_management":{"stage":"underDevelopment"},
             "local_thread_store_compression":{"stage":"underDevelopment"}
         })
     }
@@ -3059,13 +3255,23 @@ mod tests {
             "codex",
             "general",
             before,
-            &json!({"generateMemories":false,"useMemories":true,"maxConcurrentThreads":12}),
+            &json!({"memories":true,"memoriesAllowTools":false,"maxConcurrentThreads":12}),
         )
         .unwrap();
-        let second = updated_native("codex", "general", &first,
-            &json!({"chronicle":false,"experimentalContextManagement":true,"threadStoreCompression":true})).unwrap();
-        let after = updated_native("codex", "models", &second,
-            &json!({"reasoningSummary":"detailed","defaultServiceTier":"priority"})).unwrap();
+        let second = updated_native(
+            "codex",
+            "general",
+            &first,
+            &json!({"threadStoreCompression":true}),
+        )
+        .unwrap();
+        let after = updated_native(
+            "codex",
+            "models",
+            &second,
+            &json!({"reasoningSummary":"detailed","defaultServiceTier":"priority"}),
+        )
+        .unwrap();
         assert!(after.starts_with('\u{feff}'));
         assert!(after.contains("# 模型注释\r\n"));
         assert!(!after.replace("\r\n", "").contains('\n'));
@@ -3074,56 +3280,43 @@ mod tests {
         assert_eq!(saved["model"], original["model"]);
         assert_eq!(saved["mcp_servers"], original["mcp_servers"]);
         assert_eq!(saved["agents"]["max_concurrent_threads_per_session"], 12);
-        assert_eq!(saved["memories"]["generate_memories"], false);
-        assert_eq!(
-            saved["features"]["context_management"]["experimental_mode"],
-            true
-        );
+        assert_eq!(saved["features"]["memories"], true);
+        assert_eq!(saved["memories"]["disable_on_external_context"], true);
+        assert_eq!(saved["features"]["local_thread_store_compression"], true);
         assert_eq!(saved["model_reasoning_summary"], "detailed");
-        let reset = updated_native("codex", "general", &after,
-            &json!({"generateMemories":null,"maxConcurrentThreads":null,"experimentalContextManagement":null})).unwrap();
+        let reset = updated_native(
+            "codex",
+            "general",
+            &after,
+            &json!({"memoriesAllowTools":true,"maxConcurrentThreads":null,"threadStoreCompression":null}),
+        )
+        .unwrap();
         let reset = native_document("codex", &reset).unwrap();
-        assert!(reset["memories"]["generate_memories"].is_null());
+        assert_eq!(reset["memories"]["disable_on_external_context"], false);
         assert!(reset["agents"]["max_concurrent_threads_per_session"].is_null());
-        assert!(reset["features"]["context_management"].is_null());
+        assert!(reset["features"]["local_thread_store_compression"].is_null());
         assert_eq!(reset["mcp_servers"], original["mcp_servers"]);
     }
 
     #[test]
-    fn extra_codex_context_accepts_boolean_and_empty_native_defaults() {
-        let before = "[features]\ncontext_management = true\nmemories = true\n";
-        let disabled = updated_native(
+    fn codex_memories_allow_tools_maps_official_disable_flag_and_cleans_legacy_key() {
+        // 默认未配置时允许工具聊天生成记忆。
+        let empty = general_view("codex", &json!({})).unwrap();
+        assert_eq!(empty["memoriesAllowTools"], true);
+        // 兼容旧键 no_memories_if_mcp_or_web_search = true → memoriesAllowTools = false。
+        let legacy = general_view(
             "codex",
-            "general",
-            before,
-            &json!({"experimentalContextManagement":false}),
+            &json!({"memories":{"no_memories_if_mcp_or_web_search":true}}),
         )
         .unwrap();
-        let document = native_document("codex", &disabled).unwrap();
-        assert_eq!(
-            document["features"]["context_management"]["experimental_mode"],
-            false
-        );
-        assert_eq!(document["features"]["memories"], true);
-        let reset = updated_native(
-            "codex",
-            "general",
-            before,
-            &json!({"experimentalContextManagement":null}),
-        )
-        .unwrap();
-        assert!(
-            native_document("codex", &reset).unwrap()["features"]["context_management"].is_null()
-        );
-        assert!(
-            updated_native(
-                "codex",
-                "general",
-                "",
-                &json!({"experimentalContextManagement":true})
-            )
-            .is_ok()
-        );
+        assert_eq!(legacy["memoriesAllowTools"], false);
+        // 写入 memoriesAllowTools = true 时写 disable_on_external_context = false 并清理旧键。
+        let before = "[memories]\nno_memories_if_mcp_or_web_search = true\n";
+        let updated = updated_native("codex", "general", before, &json!({"memoriesAllowTools":true})).unwrap();
+        let doc = native_document("codex", &updated).unwrap();
+        assert_eq!(doc["memories"]["disable_on_external_context"], false);
+        assert!(doc["memories"]["no_memories_if_mcp_or_web_search"].is_null());
+        assert_eq!(general_view("codex", &doc).unwrap()["memoriesAllowTools"], true);
     }
 
     #[test]
@@ -3144,23 +3337,27 @@ mod tests {
             native_document("codex", &untouched).unwrap()["service_tier"],
             "fast"
         );
-        for changes in [
-            json!({"chronicle":true}),
-            json!({"experimentalContextManagement":false}),
-            json!({"threadStoreCompression":null}),
-        ] {
-            assert!(options::validate_changes("codex", "general", &changes, &features()).is_ok());
-            assert!(options::validate_changes("codex", "general", &changes, &json!({})).is_err());
-        }
-        let removed = json!({"chronicle":{"stage":"removed"}});
+        let compression_change = json!({"threadStoreCompression":null});
+        assert!(options::validate_changes("codex", "general", &compression_change, &features()).is_ok());
+        assert!(options::validate_changes("codex", "general", &compression_change, &json!({})).is_err());
+        let removed = json!({"local_thread_store_compression":{"stage":"removed"}});
         assert!(
-            options::validate_changes("codex", "general", &json!({"chronicle":true}), &removed)
-                .is_err()
+            options::validate_changes(
+                "codex",
+                "general",
+                &json!({"threadStoreCompression":true}),
+                &removed
+            )
+            .is_err()
         );
         for changes in [
             json!({"maxConcurrentThreads":0}),
             json!({"maxConcurrentThreads":1.5}),
-            json!({"generateMemories":"true"}),
+            json!({"chronicle":true}),
+            json!({"experimentalContextManagement":true}),
+            json!({"generateMemories":true}),
+            json!({"useMemories":true}),
+            json!({"memoriesAllowTools":"true"}),
             json!({"unknownSetting":true}),
         ] {
             assert!(updated_native("codex", "general", "", &changes).is_err());
@@ -3195,26 +3392,36 @@ mod tests {
     }
 
     #[test]
-    fn extra_views_expose_only_safe_whitelisted_values_and_invalid_state() {
+    fn extra_views_expose_only_safe_whitelisted_values_and_deprecated_diagnostics_are_removed() {
         let document = json!({
-            "features":{"chronicle":"fixture-secret","js_repl":true},
+            "features":{"local_thread_store_compression":"fixture-secret","js_repl":true},
+            "personality":"friendly",
             "env":{"API_KEY":"fixture-secret"},
             "mcp_servers":{"fixture":{"http_headers":{"Authorization":"fixture-secret"}}}
         });
         let mut values = general_view("codex", &document).unwrap();
-        let mut native = features();
-        native["js_repl"] = json!({"stage":"removed"});
-        let rows = options::append_view("codex", "general", &document, &mut values, &native);
-        let invalid = rows.iter().find(|row| row["id"] == "chronicle").unwrap();
+        let rows = options::append_view("codex", "general", &document, &mut values, &features());
+        let invalid = rows
+            .iter()
+            .find(|row| row["id"] == "threadStoreCompression")
+            .unwrap();
         assert_eq!(invalid["valueInvalid"], true);
         assert_eq!(invalid["readOnly"], true);
-        let removed = rows.iter().find(|row| row["id"] == "legacyJsRepl").unwrap();
-        assert!(
-            removed["readOnlyReason"]
-                .as_str()
-                .unwrap()
-                .contains("已移除")
-        );
+        assert_eq!(invalid["group"], "高级选项");
+        assert_eq!(invalid["label"], "压缩本地聊天历史");
+        for removed_id in [
+            "chronicle",
+            "experimentalContextManagement",
+            "legacyJsRepl",
+            "legacyPersonality",
+            "generateMemories",
+            "useMemories",
+        ] {
+            assert!(
+                !rows.iter().any(|row| row["id"] == removed_id),
+                "{removed_id} 已废弃，不应再出现在实例设置视图中"
+            );
+        }
         let serialized =
             serde_json::to_string(&json!({"settings":values,"extraSettings":rows})).unwrap();
         assert!(!serialized.contains("fixture-secret"));
@@ -3254,27 +3461,19 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_environment_and_model_overrides_remain_readonly_and_redacted() {
+    fn claude_deprecated_diagnostics_are_omitted_and_secrets_redacted() {
         let document = json!({"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"1h",
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600000","CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"95",
             "ANTHROPIC_AUTH_TOKEN":"fixture-secret"},
             "modelSettings":{"claude-fixture":{"effortLevel":"xhigh"},"invalid model":{"effortLevel":"fixture-secret"}}});
         let mut values = general_view("claude", &document).unwrap();
         let rows = options::append_view("claude", "general", &document, &mut values, &json!({}));
-        for key in [
-            "nativePromptCacheTtl",
-            "nativeAutoCompactWindow",
-            "nativeAutoCompactPercent",
-        ] {
-            assert!(
-                !rows.iter().any(|row| row["id"] == key),
-                "{key} 已提升至「缓存与压缩」正式配置项，不再重复作为只读诊断项展示"
-            );
-        }
+        assert!(
+            rows.iter().all(|row| row["group"] == "高级选项"),
+            "Claude 全部额外开关均归入「高级选项」，不再输出「原生配置诊断」"
+        );
         let models = options::append_view("claude", "models", &document, &mut values, &json!({}));
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["value"], "xhigh");
-        assert_eq!(models[0]["readOnly"], true);
+        assert!(models.is_empty(), "已废弃逐模型只读诊断项");
         assert!(
             !serde_json::to_string(&json!({"values":values,"rows":rows,"models":models}))
                 .unwrap()
@@ -3289,6 +3488,362 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn codex_remote_compaction_v2_and_websocket_rules_enforce_provider_boundaries() {
+        // 1. 官方接入无自定义 provider 时 Remote Compaction V2 与 WebSocket 均只读。
+        let official = json!({"model":"gpt-5.4"});
+        let (rc_val, rc_row) = api_config::codex_remote_compaction_v2_row(&official, false);
+        assert_eq!(rc_val, true);
+        assert_eq!(rc_row["readOnly"], true);
+        assert!(api_config::apply_codex_remote_compaction_v2("model = \"gpt-5.4\"\n", false).is_err());
+        let ws_official = api_config::codex_websocket_view(&official, false);
+        assert_eq!(ws_official["state"], "official");
+        assert_eq!(ws_official["enabled"], true);
+        assert_eq!(ws_official["canToggle"], false);
+        assert!(api_config::apply_codex_websocket_enabled("model = \"gpt-5.4\"\n", true).is_err());
+
+        // 2. 自定义 provider 切换 Remote Compaction V2 仅修改 provider name。
+        let custom_toml = "# 保留注释\nmodel_provider = \"relay\"\n[model_providers.relay]\nname = \"relay\"\nbase_url = \"https://api.example.com/v1\"\n";
+        let enabled_toml = api_config::apply_codex_remote_compaction_v2(custom_toml, true).unwrap();
+        assert!(enabled_toml.contains("# 保留注释"));
+        let enabled_doc = native_document("codex", &enabled_toml).unwrap();
+        assert_eq!(enabled_doc["model_providers"]["relay"]["name"], "OpenAI");
+        let (rc_on, rc_on_row) = api_config::codex_remote_compaction_v2_row(&enabled_doc, false);
+        assert_eq!(rc_on, true);
+        assert_eq!(rc_on_row["readOnly"], false);
+        let disabled_toml = api_config::apply_codex_remote_compaction_v2(&enabled_toml, false).unwrap();
+        let disabled_doc = native_document("codex", &disabled_toml).unwrap();
+        assert_eq!(disabled_doc["model_providers"]["relay"]["name"], "relay");
+
+        // 3. 自定义 provider（含本地代理 45221）可直接读写 supports_websockets，不做探测也不封禁。
+        let ws_default = api_config::codex_websocket_view(&enabled_doc, false);
+        assert_eq!(ws_default["state"], "custom");
+        assert_eq!(ws_default["canToggle"], true);
+        assert_eq!(ws_default["enabled"], false);
+        let ws_on_toml = api_config::apply_codex_websocket_enabled(&enabled_toml, true).unwrap();
+        assert!(ws_on_toml.contains("# 保留注释"));
+        let ws_on_doc = native_document("codex", &ws_on_toml).unwrap();
+        assert_eq!(ws_on_doc["model_providers"]["relay"]["supports_websockets"], true);
+        let ws_on_view = api_config::codex_websocket_view(&ws_on_doc, false);
+        assert_eq!(ws_on_view["enabled"], true);
+        assert_eq!(ws_on_view["canToggle"], true);
+        let ws_off_toml = api_config::apply_codex_websocket_enabled(&ws_on_toml, false).unwrap();
+        let ws_off_doc = native_document("codex", &ws_off_toml).unwrap();
+        assert_eq!(ws_off_doc["model_providers"]["relay"]["supports_websockets"], false);
+
+        // 本地代理（45221）同样直接开关 supports_websockets，adapter 只读实例仅禁用开关。
+        let local_proxy_toml = "model_provider = \"relay\"\n[model_providers.relay]\nbase_url = \"http://127.0.0.1:45221/v1\"\nsupports_websockets = true\n";
+        let local_proxy_doc = native_document("codex", local_proxy_toml).unwrap();
+        let ws_local = api_config::codex_websocket_view(&local_proxy_doc, false);
+        assert_eq!(ws_local["state"], "custom");
+        assert_eq!(ws_local["canToggle"], true);
+        assert_eq!(ws_local["enabled"], true);
+        let ws_local_off = api_config::apply_codex_websocket_enabled(local_proxy_toml, false).unwrap();
+        let ws_local_off_doc = native_document("codex", &ws_local_off).unwrap();
+        assert_eq!(ws_local_off_doc["model_providers"]["relay"]["supports_websockets"], false);
+        let ws_readonly = api_config::codex_websocket_view(&local_proxy_doc, true);
+        assert_eq!(ws_readonly["canToggle"], false);
+    }
+
+    #[test]
+    fn instance_api_models_merge_into_claude_catalog_and_codex_catalog_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Claude 自定义 apiModels 合并到模型目录并保留原生能力字段。
+        crate::storage::test_write(
+            dir.path(),
+            crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({
+                "instances": {
+                    "claude:wsl:api": {
+                        "apiDisplayName": "我的中转",
+                        "apiModels": [
+                            {"request": "claude-opus-4-6", "alias": "Opus 4.6 主力", "context": 1000000},
+                            {"request": "custom-fast", "alias": "", "context": 200000}
+                        ],
+                        "hiddenModelIds": ["custom-fast"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let native_catalog = json!({
+            "data": [
+                {"id":"claude-opus-4-6","model":"claude-opus-4-6","displayName":"Claude Opus 4.6",
+                 "supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"max"}]},
+                {"id":"custom-fast","model":"custom-fast","displayName":"Custom Fast",
+                 "supportedReasoningEfforts":[{"reasoningEffort":"high"}]}
+            ]
+        });
+        let decorated = decorate_claude_model_visibility_for_mode(
+            dir.path(),
+            "claude:wsl:api",
+            native_catalog.clone(),
+            true,
+        )
+        .unwrap();
+        let rows = decorated["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["model"], "claude-opus-4-6");
+        assert_eq!(rows[0]["displayName"], "Opus 4.6 主力");
+        assert_eq!(rows[0]["contextWindow"], 1_000_000);
+        assert_eq!(rows[0]["hiddenByInstance"], false);
+        assert_eq!(rows[0]["supportedReasoningEfforts"].as_array().unwrap().len(), 2);
+        assert_eq!(rows[1]["model"], "custom-fast");
+        assert_eq!(rows[1]["displayName"], "custom-fast");
+        assert_eq!(rows[1]["hiddenByInstance"], true);
+
+        // 切回账号模式（is_api_mode = false）时，即使残留旧 apiModels 偏好也不覆盖账号原生目录。
+        let account_decorated = decorate_claude_model_visibility_for_mode(
+            dir.path(),
+            "claude:wsl:api",
+            native_catalog,
+            false,
+        )
+        .unwrap();
+        let acc_rows = account_decorated["data"].as_array().unwrap();
+        assert_eq!(acc_rows[0]["displayName"], "Claude Opus 4.6");
+        assert_eq!(acc_rows[1]["displayName"], "Custom Fast");
+
+        // 2. Codex API 模型目录生成与读回，slug 保持实际请求模型，display_name 保存菜单显示名。
+        let codex_home = dir.path().join("codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let specs = vec![
+            elves_core::relay_config::InstanceApiModelSpec {
+                request_model: "gpt-5.4".into(),
+                alias: "GPT-5.4 主力".into(),
+                context_window: 1_000_000,
+            },
+            elves_core::relay_config::InstanceApiModelSpec {
+                request_model: "o4-mini".into(),
+                alias: String::new(),
+                context_window: 200_000,
+            },
+        ];
+        let filename = elves_core::relay_config::write_instance_model_catalog_to_home(
+            &codex_home,
+            "",
+            &specs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(filename, "codex-elves-model-catalog.json");
+        let config_text = format!("model_catalog_json = \"{filename}\"\n");
+        let read_back =
+            elves_core::relay_config::read_instance_model_catalog_specs(&codex_home, &config_text);
+        assert_eq!(read_back, specs);
+        std::fs::write(codex_home.join("config.toml"), &config_text).unwrap();
+        assert!(
+            elves_core::relay_config::sync_instance_model_catalog_websockets_in_home(
+                &codex_home,
+                false
+            )
+            .unwrap()
+        );
+        let catalog_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(codex_home.join(filename)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(catalog_json["models"][0]["slug"], "gpt-5.4");
+        assert_eq!(catalog_json["models"][0]["display_name"], "GPT-5.4 主力");
+        assert_eq!(catalog_json["models"][0]["prefer_websockets"], false);
+    }
+
+    #[test]
+    fn codex_chatgpt_jwt_identity_and_claude_api_config_text_preserve_boundaries() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"email":"alice@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}"#,
+        );
+        let jwt = format!("{header}.{payload}.sig");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::to_string(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": { "id_token": jwt }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let identity =
+            elves_core::relay_config::chatgpt_account_identity_from_home(dir.path()).unwrap();
+        assert_eq!(
+            identity,
+            (Some("alice@example.com".into()), Some("Pro".into()))
+        );
+
+        // Claude API 设置写入保留其他 env 和设置，支持 4 档固定角色 + 自定义行单表合并落盘至原生 env + modelPicker + availableModels。
+        let before = "{\n  \"awaySummaryEnabled\": true,\n  \"model\": \"legacy-removed\",\n  \"env\": {\n    \"ANTHROPIC_API_KEY\": \"legacy-key\",\n    \"ANTHROPIC_SMALL_FAST_MODEL\": \"old-haiku\",\n    \"ANTHROPIC_MODEL\": \"legacy-removed\",\n    \"CLAUDE_CODE_PROMPT_CACHE_TTL\": \"1h\"\n  }\n}\n";
+        let cfg = api_config::ClaudeApiConfigPayload {
+            url: "https://relay.example.com".into(),
+            key: "sk-ant-new".into(),
+            auth_mode: "auth_token".into(),
+            mappings: vec![
+                api_config::ClaudeMappingRow {
+                    role: "sonnet".into(),
+                    alias: "GPT 6.1 Sol".into(),
+                    request: "gpt-6.1-sol".into(),
+                    supports_1m: true,
+                },
+                api_config::ClaudeMappingRow {
+                    role: "opus".into(),
+                    alias: "Opus 4.7".into(),
+                    request: "claude-opus-4-7".into(),
+                    supports_1m: true,
+                },
+                api_config::ClaudeMappingRow {
+                    role: "fable".into(),
+                    alias: String::new(),
+                    request: String::new(), // 留空自动沿用 Sonnet
+                    supports_1m: false,
+                },
+                api_config::ClaudeMappingRow {
+                    role: "haiku".into(),
+                    alias: String::new(),
+                    request: String::new(), // 留空自动沿用 Sonnet
+                    supports_1m: false,
+                },
+                api_config::ClaudeMappingRow {
+                    role: "custom".into(),
+                    alias: "DeepSeek".into(),
+                    request: "deepseek-reasoner".into(),
+                    supports_1m: false,
+                },
+            ],
+        };
+        let (change_payload, pref_models, mapping_meta) =
+            api_config::resolve_claude_api_plan(&cfg).unwrap();
+        assert_eq!(pref_models.len(), 3);
+        assert_eq!(pref_models[0].request_model, "gpt-6.1-sol");
+        assert_eq!(pref_models[0].context_window, 1_000_000);
+        assert_eq!(pref_models[1].request_model, "claude-opus-4-7");
+        assert_eq!(pref_models[2].request_model, "deepseek-reasoner");
+        assert_eq!(pref_models[2].alias, "DeepSeek");
+        assert_eq!(
+            mapping_meta["inheritedRoles"],
+            json!({"fable": "gpt-6.1-sol[1m]", "haiku": "gpt-6.1-sol[1m]"})
+        );
+
+        let after = api_config::update_claude_api_config_text(before, &change_payload).unwrap();
+        let doc = native_document("claude", &after).unwrap();
+        assert_eq!(doc["awaySummaryEnabled"], true);
+        assert_eq!(doc["env"]["ANTHROPIC_BASE_URL"], "https://relay.example.com");
+        assert_eq!(doc["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-ant-new");
+        assert!(doc["env"]["ANTHROPIC_API_KEY"].is_null());
+        assert!(doc["env"]["ANTHROPIC_SMALL_FAST_MODEL"].is_null());
+        assert_eq!(doc["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "gpt-6.1-sol[1m]");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"], "GPT 6.1 Sol");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "claude-opus-4-7[1m]");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"], "Opus 4.7");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "gpt-6.1-sol[1m]");
+        assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gpt-6.1-sol[1m]");
+        assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol");
+        assert_eq!(doc["model"], "gpt-6.1-sol");
+        assert_eq!(doc["modelPicker"]["replaceBuiltInOptions"], true);
+        let options = doc["modelPicker"]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[0], json!({"model": "gpt-6.1-sol[1m]", "label": "GPT 6.1 Sol"}));
+        assert_eq!(options[1], json!({"model": "claude-opus-4-7[1m]", "label": "Opus 4.7"}));
+        assert_eq!(options[2], json!({"model": "deepseek-reasoner", "label": "DeepSeek"}));
+        assert_eq!(
+            doc["availableModels"],
+            json!(["gpt-6.1-sol", "claude-opus-4-7", "deepseek-reasoner"])
+        );
+
+        // 回读验证：保留留空角色（fable/haiku）的跟随语义，不展开为硬编码，且取消 1M 的模型不再从窗口大小反推勾回。
+        let pref_for_read = json!({
+            "apiModels": [
+                {"request": "claude-sonnet-4-6", "alias": "Sonnet", "context": 1000000}
+            ],
+            "claudeMappingMeta": mapping_meta
+        });
+        let (_, _, _, read_rows) = api_config::read_claude_api_state(&doc, &pref_for_read);
+        assert_eq!(read_rows[0].request, "gpt-6.1-sol");
+        assert_eq!(read_rows[0].supports_1m, true);
+        assert_eq!(read_rows[2].role, "fable");
+        assert_eq!(read_rows[2].request, "");
+        assert_eq!(read_rows[3].role, "haiku");
+        assert_eq!(read_rows[3].request, "");
+
+        // 仅原生无 [1m] 后缀时，即使已知模型默认窗口 1M 也不自动勾回 supports_1m，且合并原生 availableModels 避免丢失白名单。
+        let non_1m_doc = json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "ANTHROPIC_API_KEY": "sk-ant-only-key",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6"
+            },
+            "availableModels": ["claude-sonnet-4-6", "extra-whitelisted-model"]
+        });
+        let (fallback_url, fallback_key, fallback_mode, merged_rows) =
+            api_config::read_claude_api_state(&non_1m_doc, &pref_for_read);
+        assert_eq!(fallback_url, "https://api.anthropic.com");
+        assert_eq!(fallback_key, "sk-ant-only-key");
+        assert_eq!(fallback_mode, "api_key");
+        assert_eq!(merged_rows[0].supports_1m, false);
+        assert!(merged_rows.iter().any(|row| row.role == "custom" && row.request == "extra-whitelisted-model"));
+
+        // 切换为 api_key 鉴权模式时，写入 ANTHROPIC_API_KEY 并清理 ANTHROPIC_AUTH_TOKEN。
+        let mut api_key_cfg = cfg.clone();
+        api_key_cfg.auth_mode = "api_key".into();
+        let (api_key_change, _, _) = api_config::resolve_claude_api_plan(&api_key_cfg).unwrap();
+        let after_key = api_config::update_claude_api_config_text(&after, &api_key_change).unwrap();
+        let doc_key = native_document("claude", &after_key).unwrap();
+        assert_eq!(doc_key["env"]["ANTHROPIC_API_KEY"], "sk-ant-new");
+        assert!(doc_key["env"]["ANTHROPIC_AUTH_TOKEN"].is_null());
+
+        // 装饰目录时兼容原生带 `[1m]` 后缀的模型 ID 匹配已有能力字段，且保留原生 model 执行 ID 避免发送 400。
+        let dir2 = tempfile::tempdir().unwrap();
+        crate::storage::test_write(
+            dir2.path(),
+            crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({
+                "instances": {
+                    "claude:wsl:1m": {
+                        "apiModels": [
+                            {"request": "gpt-6.1-sol", "alias": "GPT 6.1 Sol", "context": 1000000},
+                            {"request": "not-in-native-cli", "alias": "幽灵模型", "context": 200000}
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let decorated_1m = decorate_claude_model_visibility_for_mode(
+            dir2.path(),
+            "claude:wsl:1m",
+            json!({
+                "data": [
+                    {"id": "gpt-6.1-sol[1m]", "model": "gpt-6.1-sol[1m]", "displayName": "gpt-6.1-sol",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "high"}, {"reasoningEffort": "max"}]}
+                ]
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(decorated_1m["data"].as_array().unwrap().len(), 1);
+        assert_eq!(decorated_1m["data"][0]["model"], "gpt-6.1-sol[1m]");
+        assert_eq!(decorated_1m["data"][0]["displayName"], "GPT 6.1 Sol");
+        assert_eq!(decorated_1m["data"][0]["contextWindow"], 1_000_000);
+        assert_eq!(
+            decorated_1m["data"][0]["supportedReasoningEfforts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 损坏的 auth.json 拒绝覆写，避免清空原有登录配置。
+        let broken_home = tempfile::tempdir().unwrap();
+        std::fs::write(broken_home.path().join("auth.json"), "{broken json").unwrap();
+        let broken_err =
+            api_config::prepare_codex_auth_api_key_bytes(broken_home.path(), "sk-new").unwrap_err();
+        assert_eq!(broken_err.code, 422);
     }
 
     #[test]

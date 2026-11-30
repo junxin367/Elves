@@ -3868,6 +3868,10 @@ fn scoped_router(
         .route("/api/settings/permissions", post(permissions::settings))
         .route("/api/settings/instance", post(instance_settings::settings))
         .route(
+            "/api/settings/instance-api",
+            post(instance_settings::api_settings),
+        )
+        .route(
             "/api/settings/conversation-naming",
             get(conversation_naming::status),
         )
@@ -4156,6 +4160,10 @@ async fn access_boundary_response(
     } else if path == "/api/desktop/remote-access" || path.starts_with("/api/desktop/remote-access/")
     {
         Some("远程会话管理仅可在 Elves 本机客户端使用")
+    } else if path == "/api/settings/instance-api" || path.starts_with("/api/settings/instance-api/")
+    {
+        // 用户要求会话实例独立 API 设置仅限本机桌面端使用；在鉴权和正文解析前即返回 403 且禁止缓存。
+        Some("会话实例 API 设置仅限 Elves 本机客户端使用")
     } else {
         None
     };
@@ -4794,6 +4802,9 @@ async fn session(
     // 用户要求远程会话配置保留在 Elves 本机 Harness 中；仅本机桌面入口声明此能力，远程网页与 Android 始终为 false。
     response["capabilities"]["desktopRemoteAccess"] =
         json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID);
+    // 用户要求会话实例独立 API 设置页（含 API Key 与模型列表）仅在 Elves 本机端开放；远程网页、PWA 与 Android 始终为 false。
+    response["capabilities"]["desktopInstanceApiSettings"] =
+        json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID && !policy.read_only);
     Ok(Json(response))
 }
 

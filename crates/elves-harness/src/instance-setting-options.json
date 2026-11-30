@@ -1,52 +1,28 @@
 [
   {
-    "backend": "codex", "section": "general", "id": "chronicle",
-    "path": ["features", "chronicle"], "kind": "boolean", "feature": "chronicle",
-    "group": "实验能力", "label": "Chronicle 实验功能",
-    "description": ""
-  },
-  {
-    "backend": "codex", "section": "general", "id": "experimentalContextManagement",
-    "path": ["features", "context_management", "experimental_mode"], "kind": "boolean", "feature": "context_management",
-    "group": "实验能力", "label": "实验性上下文管理",
-    "description": ""
-  },
-  {
     "backend": "codex", "section": "general", "id": "threadStoreCompression",
     "path": ["features", "local_thread_store_compression"], "kind": "boolean", "feature": "local_thread_store_compression",
-    "group": "实验能力", "label": "本地会话存储压缩",
-    "description": ""
-  },
-  {
-    "backend": "codex", "section": "general", "id": "generateMemories",
-    "path": ["memories", "generate_memories"], "kind": "boolean",
-    "group": "记忆与子智能体", "label": "生成记忆",
-    "description": "需开启上方“记忆”，关闭不删已有记忆。"
-  },
-  {
-    "backend": "codex", "section": "general", "id": "useMemories",
-    "path": ["memories", "use_memories"], "kind": "boolean",
-    "group": "记忆与子智能体", "label": "使用记忆",
-    "description": "需开启上方“记忆”。"
+    "group": "高级选项", "label": "压缩本地聊天历史",
+    "description": "压缩较早的本地聊天历史以节省磁盘空间。"
   },
   {
     "backend": "codex", "section": "general", "id": "maxConcurrentThreads",
     "path": ["agents", "max_concurrent_threads_per_session"], "kind": "integer", "min": 1, "max": 2147483647,
-    "group": "记忆与子智能体", "label": "子智能体并发上限",
-    "description": ""
+    "group": "子智能体与常规设置", "label": "子智能体并发上限",
+    "description": "写入 agents.max_concurrent_threads_per_session，与 V2 模式开关独立生效。"
   },
   {
     "backend": "codex", "section": "models", "id": "reasoningSummary",
     "path": ["model_reasoning_summary"], "kind": "enum",
     "options": [{"value": "auto", "label": "自动"}, {"value": "concise", "label": "简洁"}, {"value": "detailed", "label": "详细"}, {"value": "none", "label": "不生成"}],
-    "group": "模型与思考", "label": "思考摘要",
+    "group": "连接与模型推理", "label": "思考摘要",
     "description": ""
   },
   {
     "backend": "codex", "section": "models", "id": "defaultServiceTier",
     "path": ["service_tier"], "kind": "enum",
     "options": [{"value": "default", "label": "标准"}, {"value": "priority", "label": "优先（Fast）"}, {"value": "flex", "label": "Flex"}],
-    "group": "模型与思考", "label": "默认服务档位",
+    "group": "连接与模型推理", "label": "默认服务档位",
     "description": "不影响已有会话的 Fast 选择。"
   },
   {
@@ -56,46 +32,33 @@
     "description": ""
   },
   {
-    "backend": "codex", "section": "general", "id": "legacyJsRepl",
-    "path": ["features", "js_repl"], "kind": "boolean", "configuredOnly": true, "feature": "js_repl",
-    "group": "原生配置诊断", "label": "旧 JavaScript REPL 开关",
-    "readOnlyReason": "旧 JavaScript REPL 配置仅供诊断；保留原值，不根据此字段认定当前实例已提供 JavaScript 工具。"
-  },
-  {
-    "backend": "codex", "section": "models", "id": "legacyPersonality",
-    "path": ["personality"], "kind": "enum", "configuredOnly": true, "feature": "personality",
-    "options": [{"value": "friendly", "label": "友好"}, {"value": "pragmatic", "label": "务实"}],
-    "group": "原生配置诊断", "label": "旧回答风格",
-    "readOnlyReason": "旧回答风格配置仅供诊断；保留原值，不将其显示为仍可生效的风格设置。"
-  },
-  {
     "backend": "claude", "section": "general", "id": "syncClaudeAiSkills",
     "path": ["syncClaudeAiSkills"], "kind": "boolean",
-    "group": "同步与内置能力", "label": "同步 Claude.ai Skills",
+    "group": "高级选项", "label": "同步 Claude.ai Skills",
     "description": ""
   },
   {
     "backend": "claude", "section": "general", "id": "syncClaudeAiPlugins",
     "path": ["syncClaudeAiPlugins"], "kind": "boolean",
-    "group": "同步与内置能力", "label": "同步 Claude.ai 插件",
+    "group": "高级选项", "label": "同步 Claude.ai 插件",
     "description": ""
   },
   {
     "backend": "claude", "section": "general", "id": "disableBundledSkills",
     "path": ["disableBundledSkills"], "kind": "boolean",
-    "group": "同步与内置能力", "label": "禁用内置 Skills",
+    "group": "高级选项", "label": "禁用内置 Skills",
     "description": ""
   },
   {
     "backend": "claude", "section": "general", "id": "skipDangerousModePermissionPrompt",
     "path": ["skipDangerousModePermissionPrompt"], "kind": "boolean",
-    "group": "原生启动选项", "label": "跳过绕过权限确认",
+    "group": "高级选项", "label": "跳过绕过权限确认",
     "description": "仅跳过启动确认，不改变默认权限。"
   },
   {
     "backend": "claude", "section": "general", "id": "switchModelsOnFlag",
     "path": ["switchModelsOnFlag"], "kind": "boolean",
-    "group": "原生启动选项", "label": "跟随模型参数切换",
+    "group": "高级选项", "label": "跟随模型参数切换",
     "description": "仅对新启动的 CLI 生效，不切换已有会话。"
   }
 ]

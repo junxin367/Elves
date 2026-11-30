@@ -548,26 +548,33 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     page.scrollTop = 0;
     return true;
   };
-  customizationEntry.onclick = () => showAppearancePage(customizationPage, "外观", customizationEntry);
+  const guardSubpageLeave = action => {
+    const typesPage = instancePages?.get("types");
+    if (!typesPage?.hasActiveApiSettings?.()) return action();
+    return void typesPage.confirmLeaveApiSettings().then(allowed => {
+      if (allowed && isOpen()) action();
+    });
+  };
+  customizationEntry.onclick = () => guardSubpageLeave(() => showAppearancePage(customizationPage, "外观", customizationEntry));
   const instructionsEntry = find("#appearance-instructions-entry");
-  instructionsEntry.onclick = () => {
+  instructionsEntry.onclick = () => guardSubpageLeave(() => {
     if (showAppearancePage(find("#appearance-instructions-page"), "自定义指令", instructionsEntry))
       void remoteSettings.show("instructions");
-  };
+  });
   for (const page of instanceSettingPages) {
     const entry = find(`#appearance-${page.id}-entry`);
-    entry.onclick = () => {
+    entry.onclick = () => guardSubpageLeave(() => {
       if (showAppearancePage(find(`#appearance-${page.id}-page`), page.label, entry))
         void instancePages.get(page.id).show();
-    };
+    });
   }
-  find("#appearance-shortcuts-entry").onclick = () => showAppearancePage(
-    find("#appearance-shortcuts-page"), "快捷键", find("#appearance-shortcuts-entry"));
-  find("#appearance-naming-entry").onclick = () => {
+  find("#appearance-shortcuts-entry").onclick = () => guardSubpageLeave(() => showAppearancePage(
+    find("#appearance-shortcuts-page"), "快捷键", find("#appearance-shortcuts-entry")));
+  find("#appearance-naming-entry").onclick = () => guardSubpageLeave(() => {
     if (showAppearancePage(find("#appearance-naming-page"), "会话命名", find("#appearance-naming-entry")))
       void namingSettings.show();
-  };
-  find("#appearance-permissions-entry").onclick = async () => {
+  });
+  find("#appearance-permissions-entry").onclick = () => guardSubpageLeave(async () => {
     const page = find("#appearance-permissions-page");
     if (!showAppearancePage(page, "权限", find("#appearance-permissions-entry"))) return;
     try {
@@ -576,11 +583,11 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     } catch (error) {
       if (isOpen() && !page.hidden) notice(error.message, true);
     }
-  };
-  generalEntry.onclick = () => showAppearancePage(primaryBody, "常规", generalEntry);
-  diagnosticsEntry.onclick = () => {
+  });
+  generalEntry.onclick = () => guardSubpageLeave(() => showAppearancePage(primaryBody, "常规", generalEntry));
+  diagnosticsEntry.onclick = () => guardSubpageLeave(() => {
     if (!diagnosticsEntry.hidden) showAppearancePage(diagnosticsPage, "诊断日志", diagnosticsEntry);
-  };
+  });
   if (androidContainer) notificationEntry.onclick = () => {
     if (!isOpen() || notificationOperations) return;
     clearNotificationPage();
@@ -791,8 +798,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     screen.inert = true;
     leaving = setTimeout(onBack, 220);
   };
-  closeButton.onclick = returnFromSettings;
-  if (loginReturn) loginReturn.onclick = returnFromSettings;
+  closeButton.onclick = () => guardSubpageLeave(returnFromSettings);
+  if (loginReturn) loginReturn.onclick = () => guardSubpageLeave(returnFromSettings);
   const onNativeBack = event => {
     if (event.defaultPrevented || !isOpen()) return;
     const dialog = [...document.querySelectorAll("dialog[open]")].at(-1);
@@ -805,14 +812,15 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     else returnFromSettings();
   };
   const onAppearanceEscape = event => {
-    // 设置是普通页面；其上的确认弹窗优先处理返回，设置内先退出编辑或下拉，再返回原页面。
+    // 设置是普通页面；其上的确认弹窗优先处理返回，设置内先退出组合框/编辑子页或下拉，再返回原页面。
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || !isOpen() || $("dialog[open]")) return;
     // 外观输入先恢复未确认的 HEX/数值；捕获阶段不能抢在输入框的 Escape 处理前关闭整个设置页。
     if (event.target?.getAttribute?.("data-appearance-escape") === "restore") return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (activePopup) closePopup(true);
-    else returnFromSettings();
+    if (activePopup) { closePopup(true); return; }
+    if (instancePages?.get("types")?.handleApiSettingsEscape?.()) return;
+    returnFromSettings();
   };
   if (androidContainer) {
     // 原生返回先于隐藏会话的返回处理；有真正的弹窗时交还它自己的处理器。

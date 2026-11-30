@@ -38,6 +38,50 @@ pub(super) struct CachedLocalUsage {
 }
 
 impl Claude {
+    /// 只读返回该 WSL Claude 实例已缓存的官方账号邮箱与订阅类型；不启动 CLI，也不读取任何凭据文件。
+    pub async fn cached_account_profile(
+        &self,
+        config: &WslConfig,
+    ) -> (Option<String>, Option<String>) {
+        let instance = config.instance_id();
+        let cache = self.subscription_usage_cache.lock().await;
+        let Some(entry) = cache.get(&instance).filter(|entry| entry.config == *config) else {
+            return (None, None);
+        };
+        let Some(usage) = entry
+            .retained
+            .as_ref()
+            .and_then(|response| response.get("usage"))
+            .filter(|usage| usage.is_object())
+        else {
+            return (None, None);
+        };
+        let email = usage["accountEmail"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let plan = usage["subscriptionType"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|raw| match raw.to_ascii_lowercase().as_str() {
+                "max" => "Max".to_owned(),
+                "pro" => "Pro".to_owned(),
+                "team" => "Team".to_owned(),
+                "enterprise" => "Enterprise".to_owned(),
+                "free" => "Free".to_owned(),
+                _ => {
+                    let mut chars = raw.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+            });
+        (email, plan)
+    }
+
     pub async fn session_subscription_usage(
         self: &Arc<Self>,
         id: &str,
