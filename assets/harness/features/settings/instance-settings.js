@@ -5,6 +5,7 @@ import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
+import { createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
@@ -501,12 +502,17 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         box.append(preview);
       }
       if (unit) {
-        // 大整数单位（如 TK）保持 100px/82px 宽度，百分比沿用 76px/68px 紧凑宽度。
-        const wrap = element("span", option.max > 999
-          ? "instance-setting-unit-input is-wide"
-          : "instance-setting-unit-input");
-        wrap.append(input, element("span", "instance-setting-unit", unit));
-        box.append(wrap);
+        // 用户要求设置页带单位数字框统一接入公共 ui/input.js 内嵌后缀组件：
+        // 大整数单位（如 TK）采用 120px 宽档（手机 100px），百分比等短数值采用 100px 标准档（手机 80px）。
+        const wide = option.max > 999;
+        const unitField = createUnitInput({
+          input,
+          unit,
+          width: wide ? 120 : 100,
+          className: wide ? "instance-setting-unit-input is-wide" : "instance-setting-unit-input",
+          unitClassName: "instance-setting-unit",
+        });
+        box.append(unitField.wrap);
       } else {
         box.append(input);
       }

@@ -365,8 +365,10 @@ export function mountInstanceApiSettings({
   const loadErrorState = element("section", "instance-api-load-error");
   loadErrorState.setAttribute("role", "alert");
   loadErrorState.hidden = true;
-  const loadErrorIcon = icon("warning");
-  loadErrorIcon.classList.add("instance-api-load-error-icon");
+  // 遵循 DESIGN.md 第 12.1 / 56.1 条：图标对齐由独立容器承载，内部图标仅按 20px 图形规格设置。
+  const loadErrorIcon = element("span", "instance-api-load-error-icon");
+  loadErrorIcon.setAttribute("aria-hidden", "true");
+  loadErrorIcon.append(icon("warning"));
   const loadErrorBody = element("div", "instance-api-load-error-body");
   const loadErrorTitle = element("strong", "", "无法读取当前实例 API 设置");
   const loadErrorReason = element("p", "");

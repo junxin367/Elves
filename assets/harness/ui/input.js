@@ -1,0 +1,154 @@
+// 统一带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距与单圈 1px 内描边规范。
+// 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；外层 Flex 容器承载边框、状态与内嵌后缀，避免在输入框外拼接零散单位文本。
+
+import { element } from "./dom.js";
+
+// 高度与宽度档位对应 DESIGN.md 普通单行 Input 规范：
+// 高度 32px / 36px（默认）/ 40px；标准宽度 80 / 100（默认）/ 120 / 160 / 200 / 240px，最小宽 60px；
+// 左右内边距默认 10px（紧凑模式与 <=760px 窄屏 5px），与 style.css 的 .ui-input-unit 同步核对。
+export const INPUT_HEIGHTS = Object.freeze({ sm: 32, md: 36, lg: 40 });
+export const INPUT_WIDTHS = Object.freeze([80, 100, 120, 160, 200, 240]);
+export const INPUT_SIZES = Object.freeze(["sm", "md", "lg"]);
+
+function normalizeUnitSize(size) {
+  return INPUT_SIZES.includes(size) ? size : "md";
+}
+
+function joinUnitClasses(existing = "", tokens = []) {
+  const seen = new Set();
+  const ordered = [];
+  for (const raw of `${existing} ${tokens.join(" ")}`.split(/\s+/)) {
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    ordered.push(raw);
+  }
+  return ordered.join(" ");
+}
+
+function createUnitNode(tag, className = "", text = undefined) {
+  if (typeof element === "function") return element(tag, className, text);
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function setUnitAttr(node, name, value) {
+  if (typeof node?.setAttribute === "function") node.setAttribute(name, value);
+}
+
+function applyUnitWidthStyle(node, width) {
+  if (!node?.style || width == null || width === "") return;
+  const resolved = typeof width === "number" ? `${width}px` : String(width);
+  if (typeof node.style.setProperty === "function") node.style.setProperty("--ui-input-width", resolved);
+  else node.style.width = resolved;
+}
+
+function bindUnitFocusForward(wrap, input) {
+  if (!wrap || !input || wrap.dataset?.uiUnitBound === "true") return;
+  if (wrap.dataset) wrap.dataset.uiUnitBound = "true";
+  const handler = event => {
+    if (!input.isConnected || input.disabled || event?.target === input) return;
+    if (typeof event?.preventDefault === "function") event.preventDefault();
+    input.focus?.({ preventScroll: true });
+  };
+  if (typeof wrap.addEventListener === "function") wrap.addEventListener("pointerdown", handler);
+  else wrap.onpointerdown = handler;
+}
+
+/**
+ * 为已存在的静态 HTML 带单位后缀容器补齐统一 .ui-input-unit 类名、尺寸档位与点击后缀聚焦行为。
+ */
+export function applyUnitInput(wrap, {
+  size = "md",
+  width = null,
+  compact = false,
+  className = "",
+  inputClassName = "",
+  unitClassName = "",
+} = {}) {
+  if (!wrap) return null;
+  const safeSize = normalizeUnitSize(size);
+  const existing = String(wrap.className || "")
+    .split(/\s+/)
+    .filter(token => token && !token.startsWith("ui-input-unit--") && token !== "ui-input-unit");
+  wrap.className = joinUnitClasses(existing.join(" "), [
+    "ui-input-unit",
+    `ui-input-unit--${safeSize}`,
+    ...(compact ? ["ui-input-unit--compact"] : []),
+    ...(className ? [className] : []),
+  ]);
+  applyUnitWidthStyle(wrap, width);
+  const input = typeof wrap.querySelector === "function"
+    ? wrap.querySelector("input")
+    : (wrap.children || []).find(child => String(child?.tagName || "").toLowerCase() === "input") || null;
+  const suffix = typeof wrap.querySelector === "function"
+    ? wrap.querySelector(".ui-input-unit-suffix") || wrap.querySelector("span")
+    : (wrap.children || []).find(child => child !== input) || null;
+  if (input) {
+    input.className = joinUnitClasses(input.className || "", ["ui-input-unit-field", inputClassName]);
+  }
+  if (suffix) {
+    suffix.className = joinUnitClasses(suffix.className || "", ["ui-input-unit-suffix", unitClassName]);
+    setUnitAttr(suffix, "aria-hidden", "true");
+  }
+  bindUnitFocusForward(wrap, input);
+  return { wrap, input, suffix };
+}
+
+/**
+ * 创建符合 DESIGN.md 的统一带单位后缀数字输入框，也可直接包裹已创建的 <input> 节点。
+ */
+export function createUnitInput({
+  input: existingInput = null,
+  id = "",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  min = null,
+  max = null,
+  step = "1",
+  value = null,
+  placeholder = "",
+  unit = "",
+  size = "md",
+  width = null,
+  compact = false,
+  disabled = false,
+  inputMode = "numeric",
+  className = "",
+  inputClassName = "",
+  unitClassName = "",
+} = {}) {
+  const safeSize = normalizeUnitSize(size);
+  const wrap = createUnitNode("span", joinUnitClasses("", [
+    "ui-input-unit",
+    `ui-input-unit--${safeSize}`,
+    ...(compact ? ["ui-input-unit--compact"] : []),
+    ...(className ? [className] : []),
+  ]));
+  applyUnitWidthStyle(wrap, width);
+
+  const input = existingInput || createUnitNode("input", "ui-input-unit-field");
+  input.className = joinUnitClasses(input.className || "", ["ui-input-unit-field", inputClassName]);
+  if (!existingInput) {
+    input.type = "number";
+    if (inputMode) setUnitAttr(input, "inputmode", inputMode);
+    if (step != null && step !== "") input.step = String(step);
+    if (min != null && min !== "") input.min = String(min);
+    if (max != null && max !== "") input.max = String(max);
+    if (id) input.id = id;
+    if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
+    if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
+    if (placeholder) input.placeholder = placeholder;
+    if (value != null) input.value = String(value);
+    if (disabled) input.disabled = true;
+  } else if (inputMode && !input.getAttribute?.("inputmode")) {
+    setUnitAttr(input, "inputmode", inputMode);
+  }
+
+  const suffix = createUnitNode("span", joinUnitClasses("ui-input-unit-suffix", [unitClassName]), unit);
+  setUnitAttr(suffix, "aria-hidden", "true");
+  wrap.append(input, suffix);
+  bindUnitFocusForward(wrap, input);
+  return { wrap, input, suffix };
+}

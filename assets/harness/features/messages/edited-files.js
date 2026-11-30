@@ -365,7 +365,11 @@ export function renderEditedFiles(turn, previous) {
     }, { additions: 0, deletions: 0 });
     title.append(counts(total));
   }
-  heading.append(icon("fileChange"), title);
+  // 用户要求图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸与居中由独立容器承载，内部图标保持纯图形尺寸。
+  const headingIcon = element("span", "edited-files-icon");
+  headingIcon.setAttribute("aria-hidden", "true");
+  headingIcon.append(icon("fileChange"));
+  heading.append(headingIcon, title);
   const list = element("div", "edited-files-list");
   const rows = [...files.values()].map(file => {
     const row = element("details", "edited-files-row");

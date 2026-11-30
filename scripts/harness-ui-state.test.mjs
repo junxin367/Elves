@@ -57,7 +57,7 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
     },
     mutate: async () => ({ ok: true }),
   });
-  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.moduleText("features/settings/conversation-naming.js"), context);
+  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.moduleText("ui/input.js") + "\n" + source.moduleText("features/settings/conversation-naming.js"), context);
   const page = element("div"), mounted = context.mountConversationNaming(page);
   await mounted.show();
   const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
@@ -484,8 +484,9 @@ async function instanceOptionUiFixture(settings, extraSettings, backend = "codex
     },
     save: value => saved.push(JSON.parse(JSON.stringify(value))), sync() {},
   };
+  const inputSource = (await loadHarnessAppSource()).moduleText("ui/input.js");
   rawVm.createContext(context);
-  rawVm.runInContext(`${module.slice(rowStart, rowEnd)}\n${module.slice(start, end)}`, context);
+  rawVm.runInContext(`${inputSource}\n${module.slice(rowStart, rowEnd)}\n${module.slice(start, end)}`, context);
   context.renderExtraSettings();
   return { context, selections, switches, saved, module };
 }
@@ -638,7 +639,8 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），右侧展
   assert.equal(controlBox.children[0].className, "instance-setting-cli-value");
   assert.equal(controlBox.children[0].textContent, "510,000");
   const unitWrap = controlBox.children[1];
-  assert.equal(unitWrap.className, "instance-setting-unit-input");
+  assert.match(unitWrap.className, /\bui-input-unit\b/);
+  assert.match(unitWrap.className, /\binstance-setting-unit-input\b/);
   assert.equal(unitWrap.children[1].textContent, "%");
   const input = [...fixture.context.controls][0];
   assert.equal(input.value, "85");
@@ -781,7 +783,9 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），右侧展
     },
   ], "claude");
   const ctxRow = ctxAndTtlFixture.context.content.children[0].children[0];
-  assert.equal(ctxRow.children[1].children[1].className, "instance-setting-unit-input is-wide");
+  assert.match(ctxRow.children[1].children[1].className, /\bui-input-unit\b/);
+  assert.match(ctxRow.children[1].children[1].className, /\binstance-setting-unit-input\b/);
+  assert.match(ctxRow.children[1].children[1].className, /\bis-wide\b/);
   assert.equal(ctxRow.children[1].children[1].children[1].textContent, "TK");
   const ctxInput = [...ctxAndTtlFixture.context.controls][0];
   assert.equal(ctxInput.value, "600000");
@@ -23971,7 +23975,8 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.match(styleCss, /\.instance-api-model-table\{width:100%;min-width:0;/);
   assert.doesNotMatch(styleCss, /\.instance-api-map-table col\.(?:alias|request)\{width:/);
   assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-input\{width:100%;min-width:0\}/);
-  assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-secret-wrap>\.instance-api-input\{padding-right:42px\}/);
+  assert.match(styleCss, /\.instance-api-secret-wrap\{display:flex;align-items:center;[^}]*height:var\(--settings-control-height,36px\);/);
+  assert.match(styleCss, /\.instance-api-secret-toggle\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/);
   assert.match(styleCss, /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]*\.instance-api-auth-btn[^)]*\.instance-api-back-btn[^)]*\.instance-api-drag-handle[^)]*\)/);
   assert.match(styleCss, /\.instance-api-btn\.primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
   assert.doesNotMatch(styleCss, /--accent-fg/);
@@ -24646,11 +24651,11 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.sidebar-search-control\{[^}]*min-width:60px;height:36px;min-height:36px\}/);
-  assert.match(css, /\.sidebar-search-control>\.search\{[^}]*min-width:60px;height:36px;min-height:36px;padding:0 36px 0 10px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
-  assert.match(css, /\.sidebar-search-control>\.search:focus\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.sidebar-search-clear\{[^}]*right:5px;width:28px;height:28px;/);
-  assert.match(css, /@media\(max-width:760px\)\{\.sidebar-search-control>\.search\{padding:0 32px 0 5px\}\.sidebar-search-clear\{right:1px;width:26px;height:26px\}\}/);
+  assert.match(css, /\.sidebar-search-control\{--search-pad-x:10px;[^}]*min-width:60px;height:36px;min-height:36px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
+  assert.match(css, /\.sidebar-search-control:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.sidebar-search-control>\.search\{flex:1 1 auto;[^}]*padding:0 var\(--search-pad-x\);border:0;/);
+  assert.match(css, /\.sidebar-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--search-pad-x\) 0 8px;/);
+  assert.match(css, /@media\(max-width:760px\)\{\.sidebar-search-control\{--search-pad-x:5px\}\}/);
   assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
   assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:10px;[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
   assert.match(css, /\.ui-datetime-trigger:focus-visible,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
@@ -25048,4 +25053,149 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.match(css, /\.ui-datetime-time-select\{width:80px;height:32px;min-height:32px;/);
   assert.match(css, /\.ui-datetime-footer\{display:flex;align-items:center;justify-content:space-between;/);
   assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-body\{flex-direction:column\}/);
+});
+
+test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
+  const [css, editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/edited-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1. 全量校验 .ui-icon 规则不得叠加非零 padding 或 margin 来凑间距/居中
+  const violations = [];
+  css.split(/\r?\n/).forEach((line, idx) => {
+    const rules = line.match(/[^{}]*\.ui-icon[^{]*\{[^}]*\}/gi) || [];
+    for (const rule of rules) {
+      if (/(padding\s*:\s*(?!0(?:[;\s}]|$))|margin\s*:\s*(?!0(?:[;\s}]|$))|margin-(?:top|right|bottom|left))/i.test(rule)) {
+        violations.push(`L${idx + 1}: ${rule}`);
+      }
+    }
+  });
+  assert.deepEqual(violations, [], `禁止在 .ui-icon 上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
+
+  // 2. 图标底框与居中槽位由独立容器承载
+  assert.match(editedFilesJs, /element\("span",\s*"edited-files-icon"\)/);
+  assert.match(taskViewsJs, /element\("span",\s*"task-detail-state-check"\)/);
+  assert.match(dialogJs, /element\("span",\s*"confirmation-icon"\)/);
+  assert.match(apiSettingsJs, /element\("span",\s*"instance-api-load-error-icon"\)/);
+  assert.match(css, /\.edited-files-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:40px;height:40px;/);
+  assert.match(css, /\.edited-files-icon>\.ui-icon\{width:20px;height:20px\}/);
+  assert.match(css, /\.task-detail-state-check\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:12px;height:12px;/);
+  assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:24px;/);
+  assert.match(css, /\.instance-api-load-error-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:20px;/);
+
+  // 3. 四类带后置图标普通单行输入框均采用外层 Flex 边框容器 + 全高 ≥32px 独立交互区 + 16px 图标规格
+  for (const selector of [
+    /\.sidebar-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--search-pad-x\) 0 8px;/,
+    /\.instance-settings-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/,
+    /\.instance-api-secret-toggle\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/,
+    /\.remote-key-action\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/,
+    /\.remote-key-action \.ui-icon\{width:16px;height:16px\}/,
+  ]) {
+    assert.match(css, selector);
+  }
+  assert.doesNotMatch(css, /\.instruction-selector-field \.select-trigger\{[^}]*padding:8px/);
+
+  // 4. 公共菜单项统一高度与防压缩契约（DESIGN.md 第 54.1 条）：无描述项在含描述分组内留空但不缩高，且菜单项禁止被弹性容器压扁
+  assert.match(css, /:root\{--menu-item-described-height:calc\(var\(--menu-font-size\) \* 1\.4 \+ var\(--menu-label-gap\) \+ var\(--menu-description-font-size\) \* 1\.5 \+ var\(--menu-item-padding-block\) \* 2\)\}/);
+  assert.match(css, /\.menu-item\{[^}]*flex-shrink:0;[^}]*min-height:var\(--menu-item-height\);/);
+  assert.match(css, /:is\(\.popup-list,\.popup-options,\.menu-group\):has\(>\.menu-item:not\(\.popup-option-footer\)>\.menu-item-label:not\(\.menu-item-label-inline\)>\.menu-description\)>\.menu-item:not\(\.popup-option-footer\)\{min-height:var\(--menu-item-described-height\)\}/);
+});
+
+test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地（常规、外观、会话命名、会话实例）", async () => {
+  const inputModule = await import(new URL("../assets/harness/ui/input.js", import.meta.url));
+  const [css, dialogJs, namingJs, instanceJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.deepEqual(inputModule.INPUT_HEIGHTS, { sm: 32, md: 36, lg: 40 });
+  assert.deepEqual(inputModule.INPUT_WIDTHS, [80, 100, 120, 160, 200, 240]);
+
+  // 1. 组件创建、后缀渲染与点击后缀转发聚焦
+  let focused = 0;
+  const makeFakeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      attributes: {},
+      dataset: {},
+      style: {
+        vars: {},
+        setProperty(k, v) { this.vars[k] = v; },
+      },
+      children: [],
+      isConnected: true,
+      disabled: false,
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      append(...nodes) { this.children.push(...nodes); },
+      focus() { focused += 1; },
+      querySelector(sel) {
+        if (sel === "input") return this.children.find(c => c.tagName === "INPUT") || null;
+        if (sel === ".ui-input-unit-suffix") return this.children.find(c => c.className.includes("ui-input-unit-suffix")) || null;
+        if (sel === "span") return this.children.find(c => c.tagName === "SPAN") || null;
+        return null;
+      },
+    };
+    return el;
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { createElement: makeFakeEl };
+  try {
+    const created = inputModule.createUnitInput({
+      id: "demo-pct", ariaLabel: "压缩阈值", min: 50, max: 98, value: 85, unit: "%", width: 100,
+    });
+    assert.match(created.wrap.className, /\bui-input-unit\b/);
+    assert.match(created.wrap.className, /\bui-input-unit--md\b/);
+    assert.equal(created.wrap.style.vars["--ui-input-width"], "100px");
+    assert.equal(created.input.type, "number");
+    assert.equal(created.input.value, "85");
+    assert.equal(created.suffix.textContent, "%");
+    assert.equal(created.suffix.attributes["aria-hidden"], "true");
+
+    let prevented = false;
+    created.wrap.onpointerdown({ target: created.suffix, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(focused, 1, "点击单位后缀应自动聚焦输入框");
+    created.input.disabled = true;
+    created.wrap.onpointerdown({ target: created.suffix, preventDefault() {} });
+    assert.equal(focused, 1, "禁用态点击后缀不聚焦");
+
+    // 2. applyUnitInput 增强静态 HTML 节点
+    const staticWrap = makeFakeEl("span");
+    const staticInput = makeFakeEl("input");
+    const staticSuffix = makeFakeEl("span");
+    staticSuffix.textContent = "px";
+    staticWrap.append(staticInput, staticSuffix);
+    const enhanced = inputModule.applyUnitInput(staticWrap, { size: "sm", compact: true });
+    assert.match(enhanced.wrap.className, /\bui-input-unit--sm\b/);
+    assert.match(enhanced.wrap.className, /\bui-input-unit--compact\b/);
+    assert.match(enhanced.input.className, /\bui-input-unit-field\b/);
+    assert.match(enhanced.suffix.className, /\bui-input-unit-suffix\b/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+
+  // 3. 设置页三处模块全部接入 ui/input.js，无残留外置单位拼装
+  assert.match(dialogJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
+  assert.match(namingJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
+  assert.match(instanceJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
+  assert.equal((dialogJs.match(/data-unit-input="true"/g) || []).length, 5, "常规与外观 5 处带单位数字框均应接入 ui-input-unit");
+  assert.doesNotMatch(dialogJs, /class="appearance-number"/, "常规与外观页不再使用旧的外置单位 appearance-number 包装");
+  assert.doesNotMatch(namingJs, /appearance-number conversation-naming-number/, "会话命名页不再使用旧的外置单位包装");
+  assert.match(instanceJs, /createUnitInput\(/, "会话实例设置带单位数字框统一调用 createUnitInput");
+
+  // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、桌面 100/120px 与窄屏 80/100px 联动
+  assert.match(css, /\.ui-input-unit\{--ui-input-height:36px;--ui-input-width:100px;--ui-input-pad-x:10px;/);
+  assert.match(css, /\.ui-input-unit:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.ui-input-unit:has\(>\.ui-input-unit-field\[aria-invalid=true\]\):focus-within\{outline-color:var\(--danger\);border-color:transparent\}/);
+  assert.match(css, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,/);
+  assert.match(css, /\.appearance-screen \.ui-input-unit\{--ui-input-mobile-width:80px\}/);
 });

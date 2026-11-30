@@ -31,8 +31,9 @@ function mountTaskDetail(section,note,onStop,owned) {
   const meta=element("div","task-detail-meta"), left=element("div","task-detail-facts"), right=element("div","task-detail-action");
   left.tabIndex=0;left.setAttribute("aria-label","执行信息");
   const status=element("span","task-state"), duration=element("span","task-detail-duration");
-  const statusDot=element("span","task-detail-state-dot"),statusCheck=icon("check"),statusText=element("span");
-  statusDot.setAttribute("aria-hidden","true");status.append(statusDot,statusCheck,statusText);
+  // 圆形状态边框与居中由独立容器承载，内部勾选图标仅按图形规格设置，不在 .ui-icon 上叠加内边距。
+  const statusDot=element("span","task-detail-state-dot"),statusCheck=element("span","task-detail-state-check"),statusText=element("span");
+  statusDot.setAttribute("aria-hidden","true");statusCheck.setAttribute("aria-hidden","true");statusCheck.append(icon("check"));status.append(statusDot,statusCheck,statusText);
   duration.setAttribute("aria-label","耗时");
   const separator=()=>{const node=element("span","task-detail-separator");node.setAttribute("aria-hidden","true");return node;};
   const durationSeparator=separator(),startSeparator=separator(),started=element("span","task-detail-started"),stamp=element("time");

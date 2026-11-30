@@ -20,7 +20,11 @@ export function confirmAction(title, message, action, danger = false, className 
     createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => dialog.close("confirm") })
   );
   const content = element("div", "confirmation-content"), text = element("div");
-  text.append(heading, description); content.append(icon("warning"), text);
+  // 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标的垂直对齐由独立槽位容器承载，不在 .ui-icon 上叠加外边距。
+  const warningSlot = element("span", "confirmation-icon");
+  warningSlot.setAttribute("aria-hidden", "true");
+  warningSlot.append(icon("warning"));
+  text.append(heading, description); content.append(warningSlot, text);
   dialog.append(content, actions); document.body.append(dialog);
   return new Promise(resolve => {
     dialog.onclose = () => {

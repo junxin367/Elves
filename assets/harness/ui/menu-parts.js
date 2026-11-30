@@ -71,6 +71,7 @@ export function createMenuItem({
   appendMenuIcon(node, iconName, renderIcon);
   const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
   labels.append(element(labelTag, "menu-item-name", label));
+  // 用户要求同一菜单组内菜单项高度保持统一：无描述项不填充假文案、直接留空，由 style.css 按组内是否含下方描述统一行高基线。
   if (description) {
     const detail = createMenuDescription(description, descriptionClassName);
     detail.title = description;

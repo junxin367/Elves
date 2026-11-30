@@ -165,10 +165,11 @@ html.theme-transition{
 .remote-secondary-button:hover:not(:disabled){background:var(--hover)}
 .remote-secondary-button:disabled,.remote-action-button:disabled{opacity:.45;cursor:not-allowed}
 .remote-secondary-button .ui-icon,.remote-device-revoke .ui-icon{width:1em;height:1em}
-.remote-input{width:100%;height:36px;min-height:36px;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
-.remote-input:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-1px}
+.remote-input{--remote-input-pad-x:10px;width:100%;height:36px;min-height:36px;padding:0 var(--remote-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
+.remote-input:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .remote-input:disabled{opacity:.6;cursor:not-allowed}
 .remote-input[aria-invalid=true]{border-color:var(--danger)}
+.remote-input[aria-invalid=true]:focus-visible{outline-color:var(--danger);border-color:transparent}
 .remote-access-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;margin-top:14px}
 .remote-access-fields-top{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:10px}
 .remote-access-fields-flush{margin-top:0}
@@ -182,19 +183,29 @@ html.theme-transition{
 .remote-heading-inline{display:inline-flex;align-items:center;gap:10px;flex-shrink:0}
 .remote-external-link{display:inline-flex;align-items:center;gap:4px;color:var(--accent-text);font-size:.78rem;text-decoration:none}
 .remote-external-link:hover{text-decoration:underline}
-.remote-external-link .ui-icon{width:13px;height:13px}
+.remote-external-link .ui-icon{width:1em;height:1em}
 .remote-access-wide{grid-column:1/-1}
 .remote-access-input-row{display:flex;align-items:center;gap:10px;min-width:0}
 .remote-access-input-row>.remote-input{flex:1;min-width:0}
 .remote-access-input-row>button{flex-shrink:0}
-.remote-access-key-input{position:relative;display:flex;align-items:center;flex:1;min-width:0}
-.remote-access-key-input input{padding-right:68px}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：带后置图标的输入框统一由外层 Flex 边框容器承载 10px/5px 边距与全高独立点击区，
+ * 避免绝对定位靠按钮宽与图标宽差值拼边距，内部图标固定 16px 图形规格且热区宽度不低于 32px。 */
+.remote-access-key-input{--remote-input-pad-x:10px;display:flex;align-items:center;flex:1;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
+@media(hover:hover) and (pointer:fine){.remote-access-key-input:hover:not(:has(>input:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
+:is(:root,:root[data-input-modality=pointer]) .remote-access-key-input:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.remote-access-key-input:has(>input[aria-invalid=true]){border-color:var(--danger)}
+:is(:root,:root[data-input-modality=pointer]) .remote-access-key-input:has(>input[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
+.remote-access-key-input:has(>input:disabled){opacity:.6;cursor:not-allowed}
+.remote-access-key-input>input{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--remote-input-pad-x);border:0;border-radius:0;background:transparent;outline:none;box-shadow:none}
+.remote-access-key-input>input:focus,.remote-access-key-input>input:focus-visible{outline:none;box-shadow:none;border-color:transparent}
+.remote-access-key-input>input:disabled{opacity:1}
 .remote-access-key-input input::-ms-reveal{display:none}
-.remote-access-public-input input{padding-right:38px}
-.remote-access-key-actions{position:absolute;right:4px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:2px}
-.remote-key-action{width:28px;height:28px;min-width:28px;min-height:28px;border-radius:6px;color:var(--muted);background:transparent}
-.remote-key-action .ui-icon{width:15px;height:15px}
-.remote-key-action:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.remote-access-key-actions{display:inline-flex;align-items:stretch;flex:0 0 auto;height:100%}
+.remote-key-action{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;border:0;border-radius:0;color:var(--muted);background:transparent}
+.remote-key-action:last-child{padding-right:var(--remote-input-pad-x);border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0}
+.remote-key-action .ui-icon{width:16px;height:16px}
+.remote-key-action:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+.remote-key-action:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .remote-key-action:disabled{opacity:.4;cursor:not-allowed}
 .remote-public-title-row{display:flex;align-items:center;gap:18px;min-width:0;flex-wrap:wrap}
 .remote-public-title-row>h2{flex-shrink:0}
@@ -245,7 +256,7 @@ html.theme-transition{
 .remote-access-inline-error{color:var(--danger)!important}
 .remote-access-devices{margin-top:16px}
 .remote-access-device{display:flex;gap:12px;align-items:center;border-top:1px solid var(--line);padding:12px 0}
-.remote-access-device>.ui-icon{width:18px;height:18px;flex-shrink:0;color:var(--muted)}
+.remote-access-device>.ui-icon{width:20px;height:20px;flex-shrink:0;color:var(--muted)}
 .remote-access-device-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;font-size:.85714rem}
 .remote-access-device-info small{color:var(--muted);font-size:.78rem}
 .remote-device-revoke{display:inline-flex;align-items:center;gap:5px;color:var(--danger);font-size:var(--control-font-size-sm)}
@@ -261,6 +272,7 @@ html.theme-transition{
   .remote-access-workspace{padding:20px 16px 32px}
   .remote-access-section{padding:18px 16px}
   .remote-panel-head{flex-direction:column}
+  .remote-input,.remote-access-key-input{--remote-input-pad-x:5px}
   .zrok-setup-row,.remote-access-public-row{flex-wrap:wrap}
   .remote-access-public-row .remote-access-public-input{flex-basis:100%}
 }
@@ -384,6 +396,27 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button--accent:disabled,.ui-button--accent:disabled:hover,.ui-button--accent:disabled:active{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-accent)}
 .ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 @media(max-width:760px){.ui-button{--ui-button-pad-x:5px}}
+/* 用户要求设置页带单位后缀数字框统一收口到公共组件 ui/input.js（.ui-input-unit）：
+ * 遵循根 DESIGN.md 普通单行 Input 规范：三档高度 32/36（默认）/40px，宽度档位 80/100（默认）/120/160/200/240px（最小宽 60px），
+ * 左右内边距默认 10px（紧凑/≤760px 5px），单位后缀内嵌在输入框右侧并以静音辅助色呈现，隐藏原生上下微调箭头，
+ * 焦点与校验无效统一采用单圈 1px 内描边（Inside Stroke），状态切换不改变外框尺寸。 */
+.ui-input-unit{--ui-input-height:36px;--ui-input-width:100px;--ui-input-pad-x:10px;--ui-input-gap:6px;display:inline-flex;align-items:center;gap:var(--ui-input-gap);flex-shrink:0;width:var(--ui-input-mobile-width,var(--ui-input-width));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;font-variant-numeric:tabular-nums;cursor:text}
+.ui-input-unit--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
+.ui-input-unit--md{--ui-input-height:36px;font-size:var(--control-font-size-md)}
+.ui-input-unit--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
+.ui-input-unit--compact{--ui-input-pad-x:5px;--ui-input-gap:4px}
+@media(hover:hover) and (pointer:fine){.ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
+:is(:root,:root[data-input-modality=pointer]) .ui-input-unit:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]){border-color:var(--danger)}
+:is(:root,:root[data-input-modality=pointer]) .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
+.ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:.45;cursor:not-allowed}
+.ui-input-unit>.ui-input-unit-field{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;line-height:1.4;font-variant-numeric:tabular-nums;outline:none;box-shadow:none;appearance:textfield;-moz-appearance:textfield}
+.ui-input-unit>.ui-input-unit-field::-webkit-inner-spin-button,.ui-input-unit>.ui-input-unit-field::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.ui-input-unit>.ui-input-unit-field::placeholder{color:var(--muted)}
+.ui-input-unit>.ui-input-unit-field:focus{outline:none;box-shadow:none;border-color:transparent}
+.ui-input-unit>.ui-input-unit-field:disabled{opacity:1;cursor:not-allowed}
+.ui-input-unit-suffix{flex:0 0 auto;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1;white-space:nowrap;user-select:none}
+@media(max-width:760px){.ui-input-unit{--ui-input-pad-x:5px;--ui-input-gap:4px}}
 /* 用户要求 Harness 日期时间选择统一收口到公共组件 ui/datetime.js（.ui-datetime-trigger / .ui-datetime-popover）：
  * 触发器支持两种触发方式并默认采用 icon 触发方式（triggerMode="icon"：左侧文本直接编辑、仅点右侧日历图标触发；triggerMode="trigger"：点击整块触发）；
  * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距 10px（紧凑/≤760px 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
@@ -428,8 +461,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-calendar{width:326px;padding:12px;display:flex;flex-direction:column}
 .ui-datetime-cal-head{display:flex;align-items:center;justify-content:space-between;gap:6px;height:30px;margin-bottom:8px}
 .ui-datetime-month-label{font-size:var(--control-font-size-md);font-weight:600;color:var(--text)}
-.ui-datetime-nav-btn{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
-.ui-datetime-nav-btn>.ui-icon{width:14px;height:14px}
+.ui-datetime-nav-btn{display:inline-grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.ui-datetime-nav-btn>.ui-icon{width:16px;height:16px}
 @media(hover:hover) and (pointer:fine){.ui-datetime-nav-btn:hover:not(:disabled){background:var(--control-hover,var(--hover));color:var(--text)}}
 .ui-datetime-nav-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .ui-datetime-weekdays{display:grid;grid-template-columns:repeat(7,var(--dt-cell-w));column-gap:var(--dt-col-gap);margin-bottom:6px}
@@ -446,7 +479,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--side) 45%,var(--bg))}
 .ui-datetime-time-group{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .ui-datetime-time-label{display:inline-flex;align-items:center;gap:4px;font-size:var(--control-font-size-sm);font-weight:500;color:var(--muted);white-space:nowrap}
-.ui-datetime-time-label>.ui-icon{width:14px;height:14px}
+.ui-datetime-time-label>.ui-icon{width:1em;height:1em}
 .ui-datetime-time-selects{display:inline-flex;align-items:center;gap:4px}
 .ui-datetime-time-select{width:80px;height:32px;min-height:32px;padding:0 10px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums}
 @media(hover:hover) and (pointer:fine){.ui-datetime-time-select:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
@@ -477,7 +510,7 @@ html{scrollbar-color:var(--muted) transparent}
 .pair-key-field input{width:100%;height:50px;padding:11px 52px 11px 13px;font-size:var(--control-font-size-lg);line-height:1.5}
 .pair-key-toggle{position:absolute;top:7px;right:7px;display:grid;width:36px;height:36px;place-items:center;padding:0;border:0;border-radius:6px;color:var(--muted)}
 .pair-key-toggle:hover{color:var(--text)}
-.pair-key-toggle .ui-icon{width:18px;height:18px}
+.pair-key-toggle .ui-icon{width:20px;height:20px}
 .pair-key-field input[aria-invalid=true]{border-color:var(--danger)}
 .pair-key-field input[aria-invalid=true]:focus{outline-color:var(--danger)}
 .pair-hint,.pair-status{margin:0;font-size:.78571rem;line-height:1.6}
@@ -493,7 +526,7 @@ html{scrollbar-color:var(--muted) transparent}
 .pair-help{margin-top:30px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .pair-help summary{display:flex;min-height:44px;align-items:center;justify-content:space-between;gap:12px;color:var(--muted);font-size:.85714rem;line-height:1.5;cursor:pointer;list-style:none}
 .pair-help summary::-webkit-details-marker{display:none}
-.pair-help summary .ui-icon{width:15px;height:15px;flex-shrink:0;transition:transform .15s ease}
+.pair-help summary .ui-icon{width:16px;height:16px;flex-shrink:0;transition:transform .15s ease}
 .pair-help[open] summary .ui-icon{transform:rotate(180deg)}
 .pair-help>p{margin:0;padding:0 26px 14px 0;color:var(--muted);font-size:.78571rem;line-height:1.7}
 .pair-footer{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:18px}
@@ -550,7 +583,7 @@ html{scrollbar-color:var(--muted) transparent}
 .thread-ownership-banner strong{font-size:1rem;font-weight:600}
 .thread-ownership-copy>span{font-size:.85714rem;color:var(--muted)}
 #thread-ownership-icon{display:flex;flex-shrink:0}
-#thread-ownership-icon>.ui-icon{width:18px;height:18px}
+#thread-ownership-icon>.ui-icon{width:20px;height:20px}
 .thread-ownership-actions{display:flex;flex-shrink:0;align-items:center;gap:8px;border-inline-start:1px solid var(--line);padding-inline-start:12px}
 .thread-ownership-actions>.text-button{min-width:64px;min-height:32px;font-size:var(--control-font-size-sm);white-space:nowrap}
 /* 用户要求“关闭其他占用”并排在重试右侧：会结束别的应用的进程，用危险语义色；进入“关闭中…”时保持原宽度（6 个汉字 + 左右各 9px 内边距）。 */
@@ -669,7 +702,8 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .prompt-optimization-settings-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:18px 20px 12px;border-bottom:1px solid var(--line)}
 .prompt-optimization-settings-header h2{margin:0 0 4px;font-size:1.285714rem;line-height:1.3}
 .prompt-optimization-settings-header small{font-size:.857143rem}
-.prompt-optimization-settings-header>.icon-button{width:28px;height:28px;padding:0;font-size:22px}
+.prompt-optimization-settings-header>.icon-button{width:var(--control-icon-size);height:var(--control-icon-size);padding:0;font-size:20px}
+.prompt-optimization-settings-header>.icon-button>.ui-icon{width:16px;height:16px}
 .prompt-optimization-settings-body{flex:1;min-height:0;padding:16px 20px 20px;overflow:auto;scrollbar-gutter:stable}
 .prompt-optimization-settings-body:empty{display:none}
 .prompt-optimization-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
@@ -836,24 +870,28 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .sidebar-search-toggle[aria-pressed=true]{color:#3076df}
 .sidebar-action{display:flex;flex-shrink:0;margin-bottom:0}
 .sidebar-action>.new-chat{width:100%;margin-bottom:0}
-/* 用户要求侧栏搜索框按 DESIGN.md 普通单行 Input 规范调整并统一使用 36px 高度：
- * - 外框高度 36px（最小宽 60px），与同槽位互斥切换的 .new-chat 保持 36px 等高，展开/收起时不引起下方会话列表跳动；
- * - 桌面左内边距 10px、清除图标（16px，按钮宽 28px、right: 5px）右缘距输入框右侧内边框精确 10px（1px 边框 + 4px 间距 + 6px 按钮内留白）；
- * - 760px 及以下窄屏左内边距 5px、清除图标（按钮宽 26px、right: 1px）右缘距右侧内边框精确 5px；
- * - 焦点使用 1px 内描边（Inside Stroke），覆盖全局 pointer 模式清焦规则，确保鼠标点击与键盘聚焦均保留单圈内描边且尺寸零跳动。 */
-.sidebar-search-control{position:relative;display:flex;width:100%;min-width:60px;height:36px;min-height:36px}
-.sidebar-search-control>.search{width:100%;min-width:60px;height:36px;min-height:36px;padding:0 36px 0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.4}
-@media(hover:hover) and (pointer:fine){.sidebar-search-control>.search:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
-.sidebar-search-control>.search:disabled{opacity:.45;cursor:not-allowed}
-:is(:root,:root[data-input-modality=pointer]) .sidebar-search-control>.search:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+/* 用户要求侧栏搜索框按 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范调整并统一使用 36px 高度：
+ * - 外层 .sidebar-search-control 承载统一 36px 外框（最小宽 60px）、10px/5px 边距变量（--search-pad-x）与 1px 单圈内描边焦点，与 .new-chat 等高防跳动；
+ * - 清除按钮改为全高独立 Flex 交互容器（padding-right: var(--search-pad-x)，热区宽度不低于 32px），不再用绝对定位或缩窄热区拼接右距；
+ * - 内部清除图标固定 16px 图形规格且不承担布局职责，桌面/窄屏自动同步切换 10px/5px 边距。 */
+.sidebar-search-control{--search-pad-x:10px;position:relative;display:flex;align-items:center;width:100%;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
+.sidebar-search-control[hidden]{display:none}
+@media(hover:hover) and (pointer:fine){.sidebar-search-control:hover:not(:has(>.search:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
+.sidebar-search-control:has(>.search:disabled){opacity:.45;cursor:not-allowed}
+:is(:root,:root[data-input-modality=pointer]) .sidebar-search-control:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.sidebar-search-control>.search{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 var(--search-pad-x);border:0;border-radius:0;background:transparent;color:inherit;line-height:1.4;outline:none;box-shadow:none}
+.sidebar-search-control:has(>.sidebar-search-clear:not([hidden]))>.search{padding-right:0}
+.sidebar-search-control>.search:focus{outline:none;box-shadow:none;border-color:transparent}
+.sidebar-search-control>.search:disabled{opacity:1;cursor:not-allowed}
 /* 会话搜索使用自有清除按钮，避免 Chromium 原生搜索 × 只在焦点状态显示。 */
 .sidebar-search-control>.search::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
 .sidebar-search-control>.search::-ms-clear{display:none}
-.sidebar-search-clear{position:absolute;top:50%;right:5px;width:28px;height:28px;transform:translateY(-50%);color:var(--muted);border-radius:var(--radius-control)}
-.sidebar-search-clear:hover{background:var(--hover);color:var(--text)}
+.sidebar-search-clear{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--search-pad-x) 0 8px;border:0;border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;color:var(--muted)}
+.sidebar-search-clear[hidden]{display:none}
+.sidebar-search-clear:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
 .sidebar-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .sidebar-search-clear .ui-icon{width:16px;height:16px}
-@media(max-width:760px){.sidebar-search-control>.search{padding:0 32px 0 5px}.sidebar-search-clear{right:1px;width:26px;height:26px}}
+@media(max-width:760px){.sidebar-search-control{--search-pad-x:5px}}
 .new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 .select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;border-radius:var(--radius-control);font-size:var(--control-font-size-md);text-align:left}
 .select-trigger[aria-expanded=true]{background:var(--hover);color:var(--text)}
@@ -912,7 +950,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-state.error>svg{width:14px;height:14px}
 .thread-state-header{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;color:var(--danger)}
 .thread-state-header::before{content:"!";display:grid;place-items:center;width:14px;height:14px;border:1.5px solid currentColor;border-radius:50%;font-size:10px;font-weight:700;line-height:1}
-.thread-row>.ui-icon,.project-header>.ui-icon{width:12px;height:12px;color:var(--muted);margin-right:4px}
+.thread-row>.ui-icon,.project-header>.ui-icon{width:12px;height:12px;color:var(--muted)}
 /* 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。 */
 .thread-row>.thread-state.error{color:var(--danger)}
 .thread-row>.thread-state:is(.waiting,.reply){color:var(--session-status-reply)}
@@ -955,9 +993,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * 菜单行使用独立变量 --menu-item-height（桌面、窄窗与触屏统一 32px，满足 32×32px 触摸底线）与 5px 10px 内边距，
  * 避免改动 --control-menu-height 影响菜单外按钮；大字号与多行说明仍允许自然撑高。 */
 :root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--menu-shadow:0 8px 28px #0002}
+/* 用户要求同一菜单组内菜单项高度保持统一：无描述项可留空但不得缩小高度；
+ * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
+:root{--menu-item-described-height:calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)}
 .ui-menu{padding:var(--menu-padding);background:var(--control-bg,var(--side));color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);box-shadow:var(--menu-shadow);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;z-index:var(--layer-menu)}
 .menu-group{min-width:0}
-.menu-item{display:flex;align-items:center;gap:var(--menu-item-gap);width:100%;min-width:0;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;text-align:left;cursor:pointer}
+.menu-item{display:flex;align-items:center;gap:var(--menu-item-gap);flex-shrink:0;width:100%;min-width:0;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;text-align:left;cursor:pointer}
+:is(.popup-list,.popup-options,.menu-group):has(>.menu-item:not(.popup-option-footer)>.menu-item-label:not(.menu-item-label-inline)>.menu-description)>.menu-item:not(.popup-option-footer){min-height:var(--menu-item-described-height)}
 .menu-item-label{display:flex;flex-direction:column;gap:var(--menu-label-gap);flex:1;min-width:0;overflow-wrap:anywhere}
 .menu-item-name{font-weight:inherit}
 .menu-description{font-size:var(--menu-description-font-size);font-weight:var(--ui-font-weight,400);line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
@@ -1082,7 +1124,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求在远程确认具体实例和完整项目目录；保留换行，长路径不能被截断或撑出弹窗。 */
 .project-trust-confirmation p{white-space:pre-line;overflow-wrap:anywhere}
 .confirmation-content{display:flex;align-items:flex-start;gap:12px}
-.confirmation-content>.ui-icon{width:24px;height:24px;color:var(--danger);margin-top:2px}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标垂直居中由独立槽位容器与首行高对齐承载，内部 .ui-icon 仅设 24px 图形规格。 */
+.confirmation-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 24px;width:24px;min-height:1.67em;color:var(--danger)}
+.confirmation-icon>.ui-icon{width:24px;height:24px}
 .confirmation-content>div{min-width:0}
 .confirmation-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .confirmation-actions button{min-height:36px}
@@ -1493,7 +1537,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 @media(hover:none),(max-width:760px){.message-action-space,.message-actions{min-height:var(--control-inline-size)}.user-message{padding-bottom:14px}.user-message-action,.agent-message>.message-action-space .message-time{opacity:1}}
 .edited-files-card{width:100%;min-width:0;margin:0 0 20px;border:1px solid var(--line);border-radius:12px;background:var(--side);overflow:hidden;font-size:1rem}
 .edited-files-heading{display:flex;align-items:center;gap:12px;padding:12px 14px;font-weight:600;line-height:1.5}
-.edited-files-heading>.ui-icon{width:40px;height:40px;padding:10px;border-radius:10px;background:var(--bg);color:var(--muted)}
+/* 用户要求图标尺寸仅按图形规格设置，不承担布局职责：40×40 底框与居中由 .edited-files-icon 承载，内部图标固定 20px 规格。 */
+.edited-files-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 40px;width:40px;height:40px;border-radius:10px;background:var(--bg);color:var(--muted)}
+.edited-files-icon>.ui-icon{width:20px;height:20px}
 .edited-files-title{display:grid;gap:3px;min-width:0}
 .edited-files-counts{display:inline-flex;gap:4px;white-space:nowrap;font-size:.85714rem;font-weight:400}
 .edited-files-counts .diff-added{color:var(--green)}
@@ -1635,7 +1681,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * 同步核对上方 .composer-attachment-image/.composer-attachment-preview，删除按钮继续贴图标框右上角。 */
 .composer-attachment.composer-local-attachment{height:auto;min-height:60px}
 .composer-local-attachment-icon{display:grid;place-items:center;cursor:default;background:color-mix(in srgb,var(--text) 7%,var(--composer-bg,var(--side)));border:1px solid var(--line);color:var(--muted)}
-.composer-local-attachment-icon>.ui-icon{width:22px;height:22px}
+.composer-local-attachment-icon>.ui-icon{width:20px;height:20px}
 .composer-local-attachment>figcaption{display:block;width:40px;margin-top:4px;font-size:.71429rem;line-height:16px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .composer-attachment-remove{position:absolute;top:-5px;right:-5px;display:grid;place-items:center;width:18px;height:18px;padding:0;border-radius:50%;background:var(--composer-bg,var(--side));font-size:14px;line-height:1}
 .composer-attachment-remove>svg{display:block;width:12px;height:12px}
@@ -1917,7 +1963,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-detail-facts>.task-state,.task-detail-duration{flex:none}
 .task-detail-facts>.task-state{display:inline-flex;align-items:center;gap:4px}
 .task-detail-state-dot{width:6px;height:6px;margin-inline:3px;border-radius:50%;background:currentColor}
-.task-detail-facts .task-state>.ui-icon{width:12px;height:12px;padding:1px;border:1px solid currentColor;border-radius:50%}
+/* 用户要求图标尺寸仅按图形规格设置，不承担布局职责：圆形边框与居中由 .task-detail-state-check 容器承载，不在 .ui-icon 上叠加内边距。 */
+.task-detail-state-check{display:inline-flex;align-items:center;justify-content:center;flex:0 0 12px;width:12px;height:12px;border:1px solid currentColor;border-radius:50%}
+.task-detail-state-check[hidden]{display:none}
+.task-detail-state-check>.ui-icon{width:8px;height:8px}
 .task-detail-separator{flex:none;width:1px;height:10px;background:var(--line)}
 .task-detail-started{display:flex;align-items:center;gap:4px;min-width:0;flex:none}
 .task-detail-started time{min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -2323,13 +2372,10 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-number>input[aria-invalid=true]{border-color:var(--danger)}
 /* 用户要求缓存与压缩数值项（上下文大小、自动压缩阈值）右侧并排展示“对应 CLI 实际数值 + 输入框”；PC 单行靠右对齐，手机折行避免挤压说明。 */
 .instance-setting-number-control{gap:10px;max-width:65%;min-width:0;justify-content:flex-end}
-.instance-setting-number-control>input{text-align:right;font-variant-numeric:tabular-nums}
+.instance-setting-number-control>input,.instance-setting-unit-input>.ui-input-unit-field{text-align:right;font-variant-numeric:tabular-nums}
 .instance-setting-cli-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums}
-.instance-setting-unit-input{display:inline-flex;align-items:center;gap:5px;flex-shrink:0}
-.instance-setting-unit-input>input{width:76px;padding:7px 9px;text-align:right;font-variant-numeric:tabular-nums}
-.instance-setting-unit-input.is-wide>input{width:100px}
-.instance-setting-unit-input>input[aria-invalid=true]{border-color:var(--danger)}
-.instance-setting-unit{color:var(--muted);font-size:var(--control-font-size-md);flex-shrink:0}
+.instance-setting-unit-input{--ui-input-width:100px}
+.instance-setting-unit-input.is-wide{--ui-input-width:120px}
 /* 用户要求「手动压缩模型」增加独立开关（默认关闭）并与 [模型 Select] [策略菜单按钮] 同行排列；PC 靠右齐排，手机首行标题+开关、次行占满。 */
 .instance-setting-compaction-model-row>.appearance-field-copy{flex:1 1 auto;min-width:0}
 .instance-setting-compaction-model-control{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;max-width:65%;min-width:0;flex-shrink:0}
@@ -2355,7 +2401,7 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 用户要求自定义指令的实例 Select 与下方编辑区保留清晰间隔，不改变编辑区高度和卡片剩余空间分配。 */
 .instruction-selectors{display:flex;align-items:flex-end;gap:12px;min-width:0;margin-bottom:12px}
 .instruction-selector-field{display:flex;flex:0 1 200px;flex-direction:column;gap:6px;min-width:0;font-size:.85714rem}
-.instruction-selector-field .select-trigger{width:100%;max-width:100%;padding:8px}
+.instruction-selector-field .select-trigger{width:100%;max-width:100%}
 .instruction-selectors>.instruction-path{flex:1 1 auto;min-width:0;margin:0 0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .instruction-path{user-select:text}
 .instruction-content{display:block;width:100%;height:45dvh;min-height:180px;resize:vertical;font-size:var(--code-font-size,12px);line-height:1.7;tab-size:2}
@@ -2404,13 +2450,13 @@ body{font-weight:var(--ui-font-weight,400)}
   html.theme-transition .appearance-screen .appearance-card{--settings-frame-bg:var(--appearance-card-bg)}
   html.theme-transition .appearance-screen .appearance-code-preview{--settings-frame-bg:var(--code)}
   html.theme-transition .appearance-screen .ui-popup{--settings-frame-bg:var(--control-bg)}
-  html.theme-transition .appearance-screen :is(.select-trigger,textarea,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden])){--settings-frame-bg:var(--composer-bg)}
+  html.theme-transition .appearance-screen :is(.select-trigger,.ui-input-unit,textarea,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden])){--settings-frame-bg:var(--composer-bg)}
   html.theme-transition .appearance-screen .select-trigger:is(:focus-visible,[aria-expanded=true]){--settings-frame-bg:var(--composer-hover)}
   @media(hover:hover) and (pointer:fine){
     html.theme-transition .appearance-screen .select-trigger:hover:not(:disabled){--settings-frame-bg:var(--composer-hover)}
   }
   html.theme-transition :is(.appearance-screen,.appearance-screen :is(.appearance-nav,.appearance-card,.appearance-font-preview,.appearance-code-preview,
-    .ui-popup,.select-trigger,textarea,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]))){
+    .ui-popup,.select-trigger,.ui-input-unit,textarea,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]))){
     --text:contrast-color(var(--settings-frame-bg));--text-secondary:var(--text);--muted:var(--text);color:var(--text)
   }
   html.theme-transition .appearance-nav-item[aria-current=page]{color:contrast-color(var(--appearance-nav-selection))}
@@ -2493,13 +2539,20 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-content .appearance-section{margin-bottom:14px}
 .instance-settings-content .appearance-section:not(:first-child){margin-top:26px}
 .instance-settings-content .appearance-notification-switch:indeterminate::after{transform:translateX(6px);opacity:.5}
-/* 用户要求 Skills 与 MCP 搜索框统一为 240px；窄屏按剩余空间收缩，输入有内容时显示清除按钮。 */
-.appearance-screen .instance-settings-search-control{position:relative;display:block;width:240px;max-width:100%;margin:0 0 12px auto}
-.appearance-screen .instance-settings-search-control>.instance-settings-search{display:block;width:100%;padding-right:40px}
+/* 用户要求 Skills 与 MCP 搜索框统一为 240px；窄屏按剩余空间收缩，输入有内容时显示清除按钮。
+ * 遵循 DESIGN.md 第 12.1 / 56.1 条：外层 Flex 边框容器承载 36px 外框、10px/5px 边距与 1px 内描边，
+ * 右侧清除按钮为全高独立交互区（热区宽不低于 32px），图标固定 16px 图形规格不承担布局职责。 */
+.appearance-screen .instance-settings-search-control{display:flex;align-items:center;width:240px;min-width:var(--settings-control-min-width,60px);max-width:100%;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);margin:0 0 12px auto;border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--settings-control-bg,var(--composer-bg));color:var(--text)}
+@media(hover:hover) and (pointer:fine){.appearance-screen .instance-settings-search-control:hover:not(:has(>.instance-settings-search:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .instance-settings-search-control:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.appearance-screen .instance-settings-search-control>.instance-settings-search{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 var(--settings-control-padding,10px);border:0;border-radius:0;background:transparent;color:inherit;outline:none;box-shadow:none}
+.appearance-screen .instance-settings-search-control:has(>.instance-settings-search-clear:not([hidden]))>.instance-settings-search{padding-right:0}
 .instance-settings-search-control>.instance-settings-search::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
 .instance-settings-search-control>.instance-settings-search::-ms-clear{display:none}
-.instance-settings-search-clear{position:absolute;top:50%;right:4px;width:28px;height:28px;transform:translateY(-50%);padding:0;color:var(--muted);border-radius:var(--radius-control);cursor:pointer}
-.instance-settings-search-clear:hover{background:var(--hover);color:var(--text);cursor:pointer}
+.instance-settings-search-clear{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--settings-control-padding,10px) 0 8px;border:0;border-radius:0 calc(var(--settings-control-radius,var(--radius-control)) - 1px) calc(var(--settings-control-radius,var(--radius-control)) - 1px) 0;color:var(--muted);cursor:pointer}
+.instance-settings-search-clear[hidden]{display:none}
+.instance-settings-search-clear:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text);cursor:pointer}
+.instance-settings-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .instance-settings-search-clear .ui-icon{width:16px;height:16px}
 .instance-settings-inventory-list{min-width:0}
 .instance-settings-inventory-empty{margin:0;padding:16px;border-top:1px solid var(--line);text-align:center}
@@ -2554,10 +2607,18 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-input:hover:not(:disabled){background:var(--composer-hover)}
 .instance-api-field-error{margin:6px 0 0;color:var(--danger);font-size:var(--control-font-size-sm)}
 .instance-api-field-error[hidden]{display:none}
-.instance-api-secret-wrap{position:relative}
-.instance-api-secret-wrap>.instance-api-input{padding-right:42px}
-.instance-api-secret-toggle{position:absolute;top:2px;right:2px;width:32px;height:32px;padding:0;color:var(--muted);border-radius:var(--radius-control)}
-.instance-api-secret-toggle:hover:not(:disabled){color:var(--text);background:var(--hover)}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：API Key 显隐框改由外层 Flex 边框容器承载 36px 外框、10px/5px 边距与单圈内描边，
+ * 右侧显隐按钮为全高独立交互区（热区宽不低于 32px），图标固定 16px 图形规格不承担布局职责。 */
+.instance-api-secret-wrap{display:flex;align-items:center;width:100%;min-width:0;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--composer-bg);color:var(--text)}
+@media(hover:hover) and (pointer:fine){.instance-api-secret-wrap:hover:not(:has(>.instance-api-input:disabled),:focus-within){background:var(--composer-hover)}}
+:is(:root,:root[data-input-modality=pointer]) .instance-api-secret-wrap:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.instance-api-secret-wrap:has(>.instance-api-input[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
+:is(:root,:root[data-input-modality=pointer]) .instance-api-secret-wrap:has(>.instance-api-input[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
+.instance-api-secret-wrap:has(>.instance-api-input:disabled){opacity:.45;cursor:not-allowed}
+.instance-api-secret-wrap>.instance-api-input{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--settings-control-padding,10px);border:0;border-radius:0;background:transparent;outline:none;box-shadow:none}
+.instance-api-secret-toggle{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--settings-control-padding,10px) 0 8px;border:0;border-radius:0 calc(var(--settings-control-radius,var(--radius-control)) - 1px) calc(var(--settings-control-radius,var(--radius-control)) - 1px) 0;color:var(--muted)}
+.instance-api-secret-toggle:hover:not(:disabled){color:var(--text);background:color-mix(in srgb,var(--text) 7%,transparent)}
+.instance-api-secret-toggle:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .instance-api-secret-toggle .ui-icon{width:16px;height:16px}
 .instance-api-model-section{margin-top:28px}
 .instance-api-model-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
@@ -2623,7 +2684,9 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 遵循 DESIGN.md 第 9.1 节：初始读取失败时以错误缺省状态替换表单主体，保留标题、面包屑与重试入口，不展示无效空表单。 */
 .instance-api-load-error{display:flex;align-items:flex-start;gap:12px;padding:20px 16px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 6%,var(--side))}
 .instance-api-load-error[hidden]{display:none}
-.instance-api-load-error-icon{flex:0 0 20px;width:20px;height:20px;margin-top:1px;color:var(--danger)}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：告警图标与标题首行居中由独立槽位容器承载，内部 .ui-icon 仅设 20px 图形规格。 */
+.instance-api-load-error-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 20px;width:20px;min-height:1.4em;color:var(--danger)}
+.instance-api-load-error-icon>.ui-icon{width:20px;height:20px}
 .instance-api-load-error-body{flex:1 1 auto;min-width:0}
 .instance-api-load-error-body strong{display:block;color:var(--text);font-size:var(--control-font-size-md);font-weight:600;line-height:1.4}
 .instance-api-load-error-body p{margin:4px 0 0;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1.5;overflow-wrap:anywhere}
@@ -2651,9 +2714,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .conversation-naming-check-heading>small{color:var(--text-secondary);font-size:.85714rem}
 .conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0}
 .conversation-naming-thresholds[aria-disabled=true]{opacity:.45}
-.conversation-naming-thresholds[aria-disabled=true] input:disabled{opacity:1}
-.conversation-naming-number>input{text-align:right;font-variant-numeric:tabular-nums}
-.conversation-naming-number>span{min-width:28px;color:var(--text-secondary);font-size:.92857rem}
+.conversation-naming-thresholds[aria-disabled=true] input:disabled,.conversation-naming-thresholds[aria-disabled=true] .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:1}
+.conversation-naming-number>.ui-input-unit-field{text-align:right;font-variant-numeric:tabular-nums}
 .conversation-naming-failure{display:flex;align-items:center;gap:12px}
 .conversation-naming-failure>.appearance-hint{margin:0;flex:1}
 .conversation-naming-failure[hidden]{display:none}
@@ -2730,11 +2792,29 @@ body{font-weight:var(--ui-font-weight,400)}
   width:var(--settings-input-width,100px)
 }
 .appearance-screen input[type=number][placeholder]{--settings-input-width:160px}
-/* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，且密钥输入框保留右侧显隐按钮留白，避免被设置页默认 100px/160px 及 80px 最小宽覆写。 */
+/* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/单位后缀输入框由外层 Flex 边框容器承载边框与焦点，内部输入保持无边框弹性排版。 */
 .appearance-screen .instance-api-settings-page .instance-api-input{width:100%;min-width:0}
-.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{padding-right:42px}
-.appearance-screen .instance-setting-number-control .instance-setting-unit-input>input{width:76px}
-.appearance-screen .instance-setting-number-control .instance-setting-unit-input.is-wide>input{width:100px}
+.appearance-screen .ui-input-unit{--ui-input-height:var(--settings-control-height);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
+@media(hover:hover) and (pointer:fine){.appearance-screen .ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
+.appearance-screen .ui-input-unit>.ui-input-unit-field,
+.appearance-screen .instance-settings-search-control>.instance-settings-search,
+.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{
+  flex:1 1 auto;width:100%;min-width:0;height:100%;min-height:0;
+  border:0;border-radius:0;background:transparent
+}
+.appearance-screen .ui-input-unit>.ui-input-unit-field{padding:0}
+.appearance-screen .instance-settings-search-control>.instance-settings-search{padding:0 var(--settings-control-padding)}
+.appearance-screen .instance-settings-search-control:has(>.instance-settings-search-clear:not([hidden]))>.instance-settings-search{padding-right:0}
+.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{padding:0 0 0 var(--settings-control-padding)}
+.appearance-screen .ui-input-unit>.ui-input-unit-field:focus,
+.appearance-screen .instance-settings-search-control>.instance-settings-search:focus,
+.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input:focus{outline:none;box-shadow:none;border-color:transparent}
+.appearance-screen .ui-input-unit>.ui-input-unit-field:disabled,
+.appearance-screen .instance-settings-search-control>.instance-settings-search:disabled,
+.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input:disabled{opacity:1}
 .appearance-screen .select-trigger{
   display:inline-flex;justify-content:space-between;gap:var(--settings-select-gap);
   width:var(--settings-select-width,120px);flex-shrink:1
@@ -2830,8 +2910,8 @@ body{font-weight:var(--ui-font-weight,400)}
   .appearance-screen .instance-settings-content .appearance-field:not(.instance-model-visibility-row)>.select-trigger{
     max-width:58%;flex-shrink:1
   }
-  .appearance-screen .instance-setting-number-control .instance-setting-unit-input>input{width:68px}
-  .appearance-screen .instance-setting-number-control .instance-setting-unit-input.is-wide>input{width:82px}
+  .appearance-screen .ui-input-unit{--ui-input-mobile-width:80px}
+  .appearance-screen .ui-input-unit.is-wide,.appearance-screen .ui-input-unit.conversation-naming-number--wide{--ui-input-mobile-width:100px}
 }
 .appearance-screen{--settings-control-active:color-mix(in srgb,var(--composer-hover),var(--text) 6%)}
 

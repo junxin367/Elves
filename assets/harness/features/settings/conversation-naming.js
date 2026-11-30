@@ -2,6 +2,7 @@
 import { createButton } from "../../ui/button.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { notice } from "../../ui/notice.js";
@@ -82,10 +83,13 @@ export function mountConversationNaming(page) {
   targetSelectors.append(instances, models);
   row("命名实例与模型", "所有会话共用，不改变原会话的模型。",
     targetSelectors, "div").classList.add("conversation-naming-target-row");
-  const unitControl = (input, unit) => {
-    const box = element("span", "appearance-number conversation-naming-number");
-    box.append(input, element("span", "", unit)); return box;
-  };
+  // 用户要求设置页带单位数字框统一接入公共 ui/input.js 内嵌后缀组件；百万级字符数采用 120px 宽档，其余采用 100px 标准档。
+  const unitControl = (input, unit, wide = false) => createUnitInput({
+    input,
+    unit,
+    width: wide ? 120 : 100,
+    className: wide ? "conversation-naming-number conversation-naming-number--wide" : "conversation-naming-number",
+  }).wrap;
   row(namingLabels.maxTitleChars, "", unitControl(length, "字符"));
   const promptSettings = createButton({
     label: "设置", accessibleLabel: `设置${namingLabels.systemPrompt}`, variant: "secondary", onClick: openNamingPrompt,
@@ -98,7 +102,7 @@ export function mountConversationNaming(page) {
   condition.append(element("span", "", "检查条件"), element("small", "", "满足任一条件时检查"));
   thresholds.append(condition);
   row(namingLabels.refreshEveryMessages, "仅统计已接收的用户文字消息。", unitControl(interval, "条"), "label", thresholds);
-  row(namingLabels.refreshAfterChars, "不包含助手回复和工具输出。", unitControl(characters, "字符"), "label", thresholds);
+  row(namingLabels.refreshAfterChars, "不包含助手回复和工具输出。", unitControl(characters, "字符", true), "label", thresholds);
   refreshCard.append(thresholds);
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");

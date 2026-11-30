@@ -12,6 +12,7 @@ import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { applyUnitInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
@@ -345,7 +346,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户确认“个人 → 会话”改为“常规”；Claude 专属选项移入所选实例，不再混在设备显示偏好中。 -->
     <h3 class="appearance-panel-title">常规</h3>
     <section class="appearance-section"><h4>会话显示</h4><div class="appearance-card">
-    <label class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="appearance-number"><input id="appearance-conversation-width" type="number" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span>px</span></span></label>
+    <label class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-conversation-width" class="ui-input-unit-field" type="number" inputmode="numeric" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field appearance-thread-limit-field"><span>每个项目显示会话数</span><div id="appearance-project-thread-limit-slot"></div></div>
     <div id="appearance-cache-state" class="appearance-field" role="status"></div>
     </div></section>
@@ -396,8 +397,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section class="appearance-section"><h4>背景图片</h4><div class="appearance-card">
     <div class="appearance-field appearance-background-field"><span>图片</span><div class="appearance-background-actions"><input id="appearance-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><button type="button" id="appearance-background-action" class="ui-button ui-button--secondary ui-button--md"></button></div></div>
     <div id="appearance-background-preview" class="appearance-background-preview" hidden><img id="appearance-background-thumbnail" alt=""><span id="appearance-background-name"></span></div>
-    <!-- 用户要求背景透明度改为数字输入，保留 1～100% 和无背景图片时禁用的约束。 -->
-    <label class="appearance-field"><span>透明度</span><span class="appearance-number"><input id="appearance-background-opacity" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span>%</span></span></label>
+    <!-- 用户要求背景透明度改为数字输入，统一接入带单位后缀数字框组件（ui/input.js），保留 1～100% 和无背景图片时禁用的约束。 -->
+    <label class="appearance-field"><span>透明度</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-background-opacity" class="ui-input-unit-field" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span class="ui-input-unit-suffix" aria-hidden="true">%</span></span></label>
     <div class="appearance-field"><span>图片铺法</span><div id="appearance-background-fit-slot"></div></div>
     <p id="appearance-background-status" class="appearance-background-status" role="status" hidden></p>
     </div></section>
@@ -405,15 +406,15 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section class="appearance-section"><h4>字体与排版</h4><div class="appearance-card">
     <!-- 用户要求界面字体位于界面字号上方；两者同属字体与排版分组。 -->
     <div class="appearance-field"><span>界面字体</span><div id="appearance-ui-font-slot"></div></div>
-    <!-- 用户要求字号均改为数值输入；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留。 -->
-    <label class="appearance-field"><span>界面字号</span><span class="appearance-number"><input id="appearance-font" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span>px</span></span></label>
+    <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留。 -->
+    <label class="appearance-field"><span>界面字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field"><span>界面字重</span><div id="appearance-ui-font-weight-slot"></div></div>
     <p class="appearance-font-preview">Elves · 你好，开始新的会话 Aa 012345</p>
     <div class="appearance-field"><span>代码字体</span><div id="appearance-code-font-slot"></div></div>
-    <label class="appearance-field"><span>代码字号</span><span class="appearance-number"><input id="appearance-code-font-size" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span>px</span></span></label>
+    <label class="appearance-field"><span>代码字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field"><span>代码字重</span><div id="appearance-code-font-weight-slot"></div></div>
     <pre class="appearance-code-preview">const greeting = "Hello, 你好";\n0123456789  () [] {} =&gt;</pre>
-    <label class="appearance-field"><span>文件阅读字号</span><span class="appearance-number"><input id="appearance-file-reading-font" type="number" inputmode="numeric" min="${fileReadingFontMin}" max="${fileReadingFontMax}" step="1" aria-label="文件阅读字号" aria-describedby="appearance-file-reading-font-hint"><span>px</span></span></label>
+    <label class="appearance-field"><span>文件阅读字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-file-reading-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="${fileReadingFontMin}" max="${fileReadingFontMax}" step="1" aria-label="文件阅读字号" aria-describedby="appearance-file-reading-font-hint"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div id="appearance-file-reading-font-hint" class="appearance-reading-font-hint"><span>用于变更预览与文件查看。</span><button type="button" id="appearance-file-reading-font-reset" class="ui-button ui-button--text ui-button--sm text-button" title="恢复为 ${fileReadingFontDefault}px">恢复默认</button></div>
     </div></section>
     </details>
@@ -431,6 +432,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     content.append(...page.childNodes); page.append(content);
   };
   for (const page of screen.querySelectorAll(".appearance-settings-page")) wrapSettingsPage(page);
+  // 用户要求设置页所有带单位数字输入框统一接入公共 ui/input.js 内嵌后缀组件（点击后缀自动聚焦、单圈内描边）。
+  for (const unitBox of screen.querySelectorAll("[data-unit-input='true']")) applyUnitInput(unitBox);
   // 用户要求设置复用主题 Select：指令实例与两种字重也使用统一组件。
   for (const [id, label, options, value] of [
     ["instruction-instance", "会话实例", [], ""],
