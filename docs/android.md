@@ -86,7 +86,9 @@ CODEX_ELVES_ANDROID_KEY_PASSWORD
   -GradlePath "C:\path\to\gradle-8.11.1\bin\gradle.bat"
 ```
 
-未完整提供这些变量时，Windows 本地入口会自动调用现有的 `%LOCALAPPDATA%/Elves/signing/android/Build-Release.ps1`，向它传入仓库位置，并复用其正式签名及默认 JDK、SDK、Gradle；显式传入的工具链参数优先。签名辅助脚本运行于子 PowerShell 进程，解密后的签名变量不会保留在父进程中。没有环境变量和现有辅助脚本时明确失败，不能创建替代证书或生成 Debug 包冒充正式包。
+未完整提供这些变量时，Windows 本地入口优先调用现有的 `%LOCALAPPDATA%/CodexElves/signing/android/Build-Release.ps1`，保留历史签名目录。该脚本不存在时，使用项目内的 `signing/android/Build-Release.ps1`，从同目录 `signing.json` 读取既有 keystore、别名、密码及本机 JDK、SDK 路径；显式传入的工具链参数优先。签名配置只在子 PowerShell 进程中加载，私钥与本机参数由 `.gitignore` 排除。
+
+项目辅助入口只复用已配置的证书，配置缺失时明确失败，普通构建不能自动换证书或生成 Debug 包冒充正式包。用户明确授权更换签名后，新证书必须持久保存并供后续构建复用；新签名 APK 无法覆盖使用旧证书安装的版本，首次需要卸载旧版再安装，卸载会清除手机上的 App 本地数据。
 
 正式构建必须执行 `lintRelease`，不允许 `-SkipLint`。随后使用 SDK `build-tools/35.0.0` 中的 `apksigner` 验证签名并拒绝 Debug 证书，使用 `aapt` 核对包名、显示版本、`versionCode` 和 `minSdk`。
 

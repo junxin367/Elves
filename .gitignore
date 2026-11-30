@@ -51,3 +51,6 @@ apps/codex-elves-android/.idea/
 apps/codex-elves-android/local.properties
 apps/codex-elves-android/app/build/
 dist/android/
+# 项目内持久保存的 Android 私钥和本机签名参数，构建辅助脚本仍纳入源码。
+/signing/android/*.jks
+/signing/android/signing.json

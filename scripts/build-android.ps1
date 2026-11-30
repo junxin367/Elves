@@ -35,6 +35,10 @@ if ($releaseRequested -and -not $hasSigning) {
         # 签名材料沿用既有目录，产品更名不得换证书或遗漏正式签名配置。
         Join-Path $env:LOCALAPPDATA "CodexElves/signing/android/Build-Release.ps1"
     } else { "" }
+    if (-not $signingHelper -or -not (Test-Path -LiteralPath $signingHelper -PathType Leaf)) {
+        # 用户允许在项目内持久保存正式签名；仅复用已配置的证书，不在普通构建中生成或更换签名。
+        $signingHelper = Join-Path $repositoryRoot "signing/android/Build-Release.ps1"
+    }
     if (-not $signingHelper -or -not (Test-Path -LiteralPath $signingHelper -PathType Leaf) -or
         $env:CODEX_ELVES_ANDROID_SIGNING_HELPER_ACTIVE -eq "1") {
         throw "正式 APK 缺少签名配置，需完整设置 $($signingVariableNames -join ', ')，或提供现有本机正式签名辅助脚本。"
