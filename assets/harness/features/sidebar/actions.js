@@ -84,7 +84,7 @@ export function bindSidebarRowMenu(container, menu) {
     window.addEventListener("pointerup", finish, { capture: true, signal: controller.signal });
     window.addEventListener("pointercancel", finish, { capture: true, signal: controller.signal });
     const isRowEvent = pointerEvent => press.container.contains(pointerEvent.target)
-      || pointerEvent.target.closest(".thread-row")?.querySelector(".row-menu-button")?.id === press.rowId;
+      || pointerEvent.target.closest(".thread-row,.project-header")?.querySelector(".row-menu-button")?.id === press.rowId;
     window.addEventListener("mousedown", pointerEvent => {
       if (press.opened && isRowEvent(pointerEvent)) pointerEvent.preventDefault();
     }, { capture: true, signal: controller.signal });

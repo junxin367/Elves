@@ -131,8 +131,8 @@ function recheckOwnershipAfterTerminalOpen(threadId) {
 }
 
 const workspaceOpenRequests = new Set();
-async function performWorkspaceOpenIn(context, chosen, owns) {
-  const key = JSON.stringify([context.scope, context.threadId, context.path || ""]);
+async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreference = !context?.path && !context?.projectId } = {}) {
+  const key = JSON.stringify([context?.scope, ...(context?.projectId ? ["project", context.projectId] : [context?.threadId]), context?.path || ""]);
   if (!owns(context) || workspaceOpenRequests.has(key)) return null;
   workspaceOpenRequests.add(key);
   let releaseHarness = false;
@@ -146,10 +146,12 @@ async function performWorkspaceOpenIn(context, chosen, owns) {
   try {
     const controller = new AbortController();
     timer = setTimeout(() => controller.abort(), 45000);
-    // 顶部 Open in 与会话右键菜单共用持久回执；结果未知时仅核对同一请求，不能重复启动应用。
-    // 文件操作按路径隔离回执；目录操作保留既有存储键，结果未知时不能被另一个文件的点击覆盖。
-    operationKey = `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target,
-      ...(context.path ? [context.path] : [])])}`;
+    // 顶部 Open in、会话与项目右键菜单共用持久回执；结果未知时仅核对同一请求，不能重复启动应用。
+    // 文件与项目操作各自按身份隔离回执；会话目录操作保留既有存储键，结果未知时不能互相覆盖。
+    operationKey = context.projectId
+      ? `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target])}`
+      : `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target,
+        ...(context.path ? [context.path] : [])])}`;
     let requestId;
     try {
       requestId = sessionStorage.getItem(operationKey);
@@ -160,8 +162,9 @@ async function performWorkspaceOpenIn(context, chosen, owns) {
     } catch { throw new Error("无法保留工作区打开请求，请允许客户端存储后重试。"); }
     if (!owns(context)) return null;
     dispatching = true;
+    const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };
     const response = await api("/api/workspace/open-in",
-      { threadId: context.threadId, target: chosen.target, ...(context.path ? { path: context.path } : {}),
+      { ...identityPayload, target: chosen.target, ...(context.path ? { path: context.path } : {}),
         ...(releaseHarness ? { releaseHarness: true } : {}) },
       requestId, controller.signal);
     const receipt = validateRemoteReceipt(response, requestId);
@@ -177,8 +180,8 @@ async function performWorkspaceOpenIn(context, chosen, owns) {
       throw new Error("无法确认应用启动结果");
     sessionStorage.removeItem(operationKey);
     if (!owns(context)) return null;
-    // 正文选择某个文件的打开程序，不改变顶部按工作目录记忆的首选应用。
-    if (!context.path) {
+    // 正文选择某个文件的打开程序或项目右键直达资源管理器，均不改变顶部按工作目录记忆的首选应用。
+    if (rememberPreference) {
       try { localStorage.setItem(preferenceKey(context, opened.root), chosen.target); }
       catch { notice("应用启动请求已提交，但首选打开方式未能保存。", true); }
     }
@@ -384,6 +387,32 @@ export function fileOpenInMenu(path, { getItem } = {}) {
       ? { ...context, path, key: JSON.stringify([context.key, path]) } : null;
   };
   return createWorkspaceOpenInMenu(current(), current);
+}
+
+function projectOpenInContext(project) {
+  if (pageLeaving || !project?.id || typeof project.cwd !== "string" || !project.cwd.trim()
+      || !workspaceOpenInAvailable() || session?.readOnly) return null;
+  const scope = privateInputScope(session);
+  if (!scope) return null;
+  return {
+    scope,
+    projectId: project.id,
+    key: JSON.stringify([scope, "project", project.id, nativeConnectionVersion, project.cwd]),
+  };
+}
+
+export function projectOpenInExplorer(project) {
+  // 用户要求项目右键菜单增加“在资源管理器中打开”；仅本机桌面可写工作区提供，远程 PC、手机、PWA 和 Android 不显示。
+  if (!workspaceOpenInAvailable()) return null;
+  const context = projectOpenInContext(project);
+  const current = () => projectOpenInContext(
+    (sidebar?.projects || []).find(value => value?.id === project?.id)
+  );
+  const owns = expected => !!expected && current()?.key === expected.key;
+  return {
+    disabled: !context,
+    open: () => performWorkspaceOpenIn(context, { target: "fileManager" }, owns, { rememberPreference: false }),
+  };
 }
 
 function createWorkspaceOpenInMenu(context, current) {

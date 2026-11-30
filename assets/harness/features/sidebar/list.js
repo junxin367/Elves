@@ -17,7 +17,7 @@ import { markVisibleThreadRead } from "../messages/user-content.js";
 import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { foregroundReadGeneration, initialAuthenticationRequired } from "../session/connection-state.js";
 import { enabledInstanceIds } from "../session/instances.js";
-import { threadOpenInMenu } from "../session/open-in.js";
+import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { syncWorkspaceSidePanelState, workspaceSidePanel } from "../session/side-panel.js";
 import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
@@ -81,6 +81,22 @@ export function threadMenuOptions(item, {
       disabled: deleting ? deletion?.state === "submitting" || deletionCheckPending
         : !!deletion || deletionConflict,
       action: deleteThread }
+  ];
+}
+
+// 用户要求项目右键菜单增加“在资源管理器中打开”；仅本机桌面可写工作区显示，复用 Open in 的彩色 File Explorer 图标，
+// 远程 PC、手机、PWA 和 Android 不显示该项且不保留禁用占位。
+export function projectMenuOptions(project, { openInExplorer = null, startChat, togglePinned } = {}) {
+  return [
+    { value: "newChat", label: "在此项目新建会话", icon: "plus", action: startChat },
+    { value: "pin", label: project?.pinned ? "取消置顶项目" : "置顶项目", icon: "pin", action: togglePinned },
+    ...(openInExplorer ? [{
+      value: "openInExplorer",
+      label: "在资源管理器中打开",
+      renderIcon: () => applicationIcon("fileManager"),
+      disabled: !!openInExplorer.disabled,
+      action: () => void openInExplorer.open()
+    }] : [])
   ];
 }
 
@@ -435,10 +451,26 @@ export function renderSidebar() {
     projectTitle.append(icon(projectExpanded ? "folder" : "folderClosed"), element("span", "project-label", project.name));
     projectTitle.title = project.cwd || project.name;
     header.append(projectTitle);
-    if (!session.readOnly) header.append(rowMenu(domId("project-menu", project.id), `${project.name} 的项目菜单`, [
-      { label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
-      { label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin", action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
-    ]));
+    if (!session.readOnly) {
+      const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
+      const projectMenu = rowMenu(domId("project-menu", project.id), `${project.name} 的项目菜单`,
+        typeof projectMenuOptions === "function"
+          ? projectMenuOptions(project, {
+              openInExplorer,
+              startChat: () => startNewChat(project.id),
+              togglePinned: () => changeSidebar({ projectId: project.id, pinned: !project.pinned })
+            })
+          : [
+              { value: "newChat", label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
+              { value: "pin", label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin",
+                action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
+            ]);
+      projectMenu.popupClassName = "thread-row-popup";
+      projectMenu.popupAutoWidth = true;
+      header.append(projectMenu);
+      // 项目行右键、触屏长按、ContextMenu/Shift+F10 与“…”按钮共用同一项目菜单。
+      bindSidebarRowMenu(header, projectMenu);
+    }
     group.append(header);
     if (projectExpanded) {
       const visible = search ? items : items.slice(0, projectVisibleThreadCounts.get(project.id) ?? projectThreadLimit);

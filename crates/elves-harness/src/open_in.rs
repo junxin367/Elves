@@ -183,6 +183,31 @@ fn response(value: Value) -> Response {
 }
 
 #[cfg(not(windows))]
+fn application_for(_: &Path, _: &str, _: Option<&WslSession>) -> Option<Application> {
+    None
+}
+
+#[cfg(windows)]
+fn application_for(
+    root: &Path,
+    target: &str,
+    wsl_session: Option<&WslSession>,
+) -> Option<Application> {
+    let &(target, label) = TARGETS.iter().find(|&&(id, _)| id == target)?;
+    // 用户要求 WSL 菜单只属于实际由 WSL 实例执行且可恢复的当前对话，不能靠项目目录或本机装有 wsl.exe 判定。
+    if target == "wsl" && wsl_session.is_none() {
+        return None;
+    }
+    windows::find_application(target, root).map(|executable| Application {
+        target,
+        label,
+        executable,
+        wsl_session: (target == "wsl").then(|| wsl_session.cloned()).flatten(),
+        file: None,
+    })
+}
+
+#[cfg(not(windows))]
 fn applications(_: &Path, _: Option<&WslSession>) -> Vec<Application> {
     Vec::new()
 }
@@ -191,19 +216,7 @@ fn applications(_: &Path, _: Option<&WslSession>) -> Vec<Application> {
 fn applications(root: &Path, wsl_session: Option<&WslSession>) -> Vec<Application> {
     TARGETS
         .iter()
-        .filter_map(|&(target, label)| {
-            // 用户要求 WSL 菜单只属于实际由 WSL 实例执行且可恢复的当前对话，不能靠项目目录或本机装有 wsl.exe 判定。
-            if target == "wsl" && wsl_session.is_none() {
-                return None;
-            }
-            windows::find_application(target, root).map(|executable| Application {
-                target,
-                label,
-                executable,
-                wsl_session: (target == "wsl").then(|| wsl_session.cloned()).flatten(),
-                file: None,
-            })
-        })
+        .filter_map(|&(target, _)| application_for(root, target, wsl_session))
         .collect()
 }
 
@@ -442,9 +455,8 @@ pub(super) async fn dispatch(
         }
         let target = target.to_owned();
         tokio::task::spawn_blocking(move || {
-            let application = applications(&root, wsl_session.as_ref())
-                .into_iter()
-                .find(|app| app.target == target)
+            // 直接按选定 target 定位可执行文件，避免打开资源管理器时额外扫描全部 IDE 与终端安装目录。
+            let application = application_for(&root, &target, wsl_session.as_ref())
                 .ok_or_else(|| ApiError::new(409, "该应用已不可用，请重新选择打开方式"))?;
             Ok::<_, ApiError>((root, Some(application)))
         })
@@ -520,14 +532,14 @@ mod tests {
     #[tokio::test]
     async fn remote_open_workspace_action_is_rejected_before_engine_lookup() {
         let (_directory, authorization) = crate::tests::service_dispatch_fixture().await;
-        for target in ["fileManager", DEFAULT_FILE_APP] {
+        for payload in [
+            json!({"threadId":"unknown-session","path":"src/app.ts","target":"fileManager"}),
+            json!({"threadId":"unknown-session","path":"src/app.ts","target":DEFAULT_FILE_APP}),
+            json!({"projectId":"project-1","target":"fileManager"}),
+        ] {
             let error = authorization
                 .controller
-                .call_authorized(
-                    "openWorkspace",
-                    json!({"threadId":"unknown-session","path":"src/app.ts","target":target}),
-                    &authorization,
-                )
+                .call_authorized("openWorkspace", payload, &authorization)
                 .await
                 .unwrap_err();
             let error = error.downcast_ref::<ApiError>().unwrap();
@@ -551,6 +563,16 @@ mod tests {
             assert!(validate_open(&payload).is_err(), "{payload}");
         }
         assert!(validate_open(&json!({"threadId":"main","target":"vscode"})).is_ok());
+        assert_eq!(
+            validate_open(&json!({"projectId":"project-1","target":"fileManager"})).unwrap(),
+            json!({"projectId":"project-1"})
+        );
+        for payload in [
+            json!({"projectId":"project-1","target":"fileManager","cwd":"E:/other"}),
+            json!({"projectId":"project-1","threadId":"main","target":"fileManager"}),
+        ] {
+            assert!(validate_open(&payload).is_err(), "{payload}");
+        }
         assert!(
             validate_open(
                 &json!({"threadId":"main","path":"./README.md","target":DEFAULT_FILE_APP})

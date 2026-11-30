@@ -5846,6 +5846,10 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
     const openIn = context.threadOpenInMenu(item);
     assert.equal(openIn, null, fixture.label);
     assert.equal(context.fileOpenInMenu("src/app.ts", { getItem: () => item }), null, fixture.label);
+    const projectExplorer = context.projectOpenInExplorer({ id: "project-1", cwd: "E:/repo" });
+    assert.equal(projectExplorer, null, fixture.label);
+    assert.deepEqual(Array.from(context.projectMenuOptions({ id: "project-1", cwd: "E:/repo" }, { openInExplorer: projectExplorer }), option => option.value),
+      ["newChat", "pin"], fixture.label);
     assert.deepEqual(Array.from(context.threadMenuOptions(item, { openIn }), option => option.value),
       ["rename", "pin", "copy", "deleteThread"], fixture.label);
     const files = context.localFileReferenceActions({ openFile: (...args) => opened.push(args) })
@@ -5857,6 +5861,72 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
     assert.deepEqual(copied, ["src/app.ts"], fixture.label);
     assert.equal(requests.length, 0, fixture.label);
   }
+});
+
+test("项目右键菜单在本机桌面端提供“在资源管理器中打开”，仅传 projectId 且不覆盖首选应用", async () => {
+  const requests = [], notices = [], sessionDisk = new Map(), localDisk = new Map([
+    ['codex-elves-open-in-v1:["device-a","E:\\\\repo"]', "vscode"]
+  ]);
+  const project = { id: "project-1", name: "cpa-apikey-manager", cwd: "E:\\repo", pinned: false, threads: [] };
+  const makeNode = (tag, className = "") => ({
+    tag, className, children: [], attributes: {}, innerHTML: "", textContent: "",
+    setAttribute(k, v) { this.attributes[k] = v; },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+  });
+  const context = rawVm.createContext({
+    nativeConnectionVersion: 1, pageLeaving: false, creating: false, selectedId: null, thread: null,
+    sidebar: { projects: [project], recent: [], pinnedThreads: [] },
+    session: { transport: "desktop", readOnly: false, device: { id: "device-a" }, capabilities: { workspaceOpenIn: true } },
+    privateInputScope: value => value?.device?.id || null,
+    randomId: () => "req-project-explorer-1",
+    validateRemoteReceipt: (response, requestId) => ({ state: "completed", requestId, result: response }),
+    sessionStorage: { getItem: k => sessionDisk.get(k) ?? null, setItem: (k, v) => sessionDisk.set(k, v), removeItem: k => sessionDisk.delete(k) },
+    localStorage: { getItem: k => localDisk.get(k) ?? null, setItem: (k, v) => localDisk.set(k, v) },
+    element: makeNode, icon: name => makeNode("span", `ui-icon ${name}`),
+    notice: (message, error) => notices.push({ message, error }),
+    setTimeout() { return 1; }, clearTimeout() {}, AbortController,
+    api: async (path, payload, requestId) => {
+      requests.push({ path, payload, requestId });
+      return { ok: true, target: payload.target, root: "E:\\repo", foreground: true };
+    },
+  });
+  rawVm.runInContext(
+    workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("const applicationIds ="),
+      workspaceOpenInSource.indexOf("export function mountWorkspaceOpenIn(")).replace(/^export /gm, "")
+    + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function sidebarOpenInContext(")).replace(/^export /gm, "")
+    + sourceSection("function threadMenuOptions(", "function syncClientUnreadBadge("), context);
+  const explorer = context.projectOpenInExplorer(project);
+  assert.ok(explorer && explorer.disabled === false);
+  const options = context.projectMenuOptions(project, { openInExplorer: explorer, startChat() {}, togglePinned() {} });
+  assert.deepEqual(Array.from(options, option => [option.value, option.label]), [
+    ["newChat", "在此项目新建会话"],
+    ["pin", "置顶项目"],
+    ["openInExplorer", "在资源管理器中打开"],
+  ]);
+  const renderedIcon = options[2].renderIcon();
+  assert.match(renderedIcon.className, /workspace-open-in-fileManager/, "复用 Open in 彩色 File Explorer 图标");
+  await explorer.open();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/api/workspace/open-in");
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].payload)), { projectId: "project-1", target: "fileManager" });
+  assert.equal(requests[0].requestId, "req-project-explorer-1");
+  assert.equal(localDisk.get('codex-elves-open-in-v1:["device-a","E:\\\\repo"]'), "vscode",
+    "项目右键打开资源管理器不得改写顶部 Open in 记住的首选 IDE");
+  assert.equal(notices.length, 0);
+
+  // 缺少 cwd 时保持禁用；项目移除后旧点击不再派发。
+  const noCwd = context.projectOpenInExplorer({ id: "project-empty", name: "empty", cwd: "" });
+  assert.equal(noCwd.disabled, true);
+  context.sidebar.projects = [];
+  await explorer.open();
+  assert.equal(requests.length, 1, "项目消失后不得继续派发旧操作");
+
+  // 侧栏项目行必须绑定右键/长按菜单并同时传入项目菜单选项。
+  const listSource = await readFile(new URL("../assets/harness/features/sidebar/list.js", import.meta.url), "utf8");
+  assert.match(listSource, /bindSidebarRowMenu\(header,\s*projectMenu\)/);
+  const actionsSource = await readFile(new URL("../assets/harness/features/sidebar/actions.js", import.meta.url), "utf8");
+  assert.match(actionsSource, /\.closest\("\.thread-row,\.project-header"\)/);
 });
 
 test("Open in 按执行实例显示 WSL，Windows 挂载目录保留 WSL 身份且更换用户使旧请求失效", () => {
