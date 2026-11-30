@@ -246,10 +246,13 @@ export function mergeItemProjection(previous, item) {
   // 单条状态事件也可能晚于正文到达，不能用同 ID 的 steered 把已接受的引导内容改回空状态。
   if (previous?.id === item.id && previous.type === "userMessage" && item.type === "steered") return previous;
   const projection = {};
+  const sameFileInput = typeof item.id === "string" && item.id.length > 0
+    && item.type === "userMessage" && previous?.id === item.id && previous.type === "userMessage"
+    && (item.content == null || Array.isArray(item.content)
+      && (!item.content.length || JSON.stringify(previous.content) === JSON.stringify(item.content)));
   // 附件展示原文只能跟随同一条未改变正文的消息，不能让旧缓存遮住编辑后的新内容。
   if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string"
-      && previous.id === item.id && (!item.content?.length
-        || JSON.stringify(previous.content) === JSON.stringify(item.content)))
+      && sameFileInput)
     projection.displayText = previous.displayText;
   // ACP 的“工具已返回”可能晚于后台终态到达。仅同一命令保留已核对的终态，不覆盖新错误或不同任务。
   if (previous?.type === "commandExecution" && item.type === previous.type && previous.id === item.id
@@ -271,8 +274,7 @@ export function mergeItemProjection(previous, item) {
     "remoteImages", "remoteVideos", "fileAttachments", "clientId", "remoteCompactionInput",
     "remoteHistoryContext", "remoteItemCompleted"])
     if (!Object.hasOwn(item, field) && Object.hasOwn(previous || {}, field)
-        && (field !== "fileAttachments" || !item.content?.length
-          || JSON.stringify(previous.content) === JSON.stringify(item.content))) projection[field] = previous[field];
+        && (field !== "fileAttachments" || sameFileInput)) projection[field] = previous[field];
   // Token hover 的观测时间只随同一原生条目合并，历史快照缺失时不能撤回已记录的时间边界。
   const hoverTiming = {};
   if (previous?.id === item.id)

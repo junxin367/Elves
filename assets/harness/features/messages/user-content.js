@@ -77,9 +77,12 @@ function nativeBrowserComments(text) {
   return comments;
 }
 export function userDisplayContent(item) {
-  // 用户要求三种实例的文件附件显示一致；只使用服务端核对后的展示原文，
-  // 原生 content 仍保留完整提示词用于消息身份、历史核对和编辑重发。
-  const raw = typeof item.displayText === "string" ? item.displayText : textContent(item);
+  // 用户要求保留提问原文：displayText 已由服务端从附件传输内容中分离，
+  // 不能再把用户自己写的 My request、浏览器说明或问答标签当作原生包装剥离。
+  // 显式 null 是服务端撤回失效展示信息；回到完整原生文本，同样不能再裁剪用户内容。
+  if (Object.hasOwn(item, "displayText"))
+    return { text: typeof item.displayText === "string" ? item.displayText : textContent(item), questionReplies: null };
+  const raw = textContent(item);
   const questionReplies = nativeQuestionReplies(raw);
   if (questionReplies) return { text: "", questionReplies };
   if (raw.trim().startsWith("<send_user_message_question_reply>")) return { text: raw, questionReplies: null };

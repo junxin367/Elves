@@ -13707,6 +13707,39 @@ test("附件展示元数据仅随相同正文合并，编辑后的新正文不�
   assert.equal(enriched.fileAttachments[0].name, "新附件");
 });
 
+test("附件边界：已核对原文不再解释为 Codex 包装，复制和编辑保留用户完整内容", async () => {
+  const source = await loadHarnessAppSource(), context = rawVm.createContext({});
+  rawVm.runInContext(source.moduleText("features/messages/user-content.js"), context);
+  for (const text of [
+    "这是文档示例\n## My request:\n保留标题之前的内容",
+    "# Browser comments:\n## Comment 1\nComment:\n这也是原文\n## My request:\n末尾",
+    '<send_user_message_question_reply>[{"questionItemId":"q","question":"示例","answer":"原文"}]</send_user_message_question_reply>',
+  ]) {
+    const item = { type: "userMessage", displayText: text,
+      content: [{ type: "text", text: `${text}\n\n附加的本地文件和文件夹：\n"/fixture/file"` }] };
+    assert.equal(context.userDisplayContent(item).text, text);
+    assert.equal(context.messageCopyText(item), text);
+    const unavailable = { ...item, displayText: null, fileAttachments: [] };
+    assert.equal(context.userDisplayContent(unavailable).text, item.content[0].text,
+      "暂存核对失败时应完整展示原生文本，不能再次剥离用户标题");
+  }
+});
+
+test("附件边界：不同消息和明确失效结果不复用旧展示元数据", async () => {
+  const source = await loadHarnessAppSource(), context = rawVm.createContext({ messageImageMediaReads: new WeakMap() });
+  rawVm.runInContext(source.moduleText("features/conversation/transcript-events.js"), context);
+  const previous = { id: "one", type: "userMessage", displayText: "原问题",
+    content: [{ type: "text", text: "同一文字" }], fileAttachments: [{ name: "file", path: "/fixture/file" }] };
+  const foreign = context.mergeItemProjection(previous, { id: "two", type: "userMessage", content: previous.content });
+  assert.equal(foreign.displayText, undefined);
+  assert.equal(foreign.fileAttachments, undefined, "文字相同不足以借用另一条消息的附件");
+  const invalidated = context.mergeItemProjection(previous, {
+    id: "one", type: "userMessage", content: previous.content, displayText: null, fileAttachments: []
+  });
+  assert.equal(invalidated.displayText, null);
+  assert.equal(invalidated.fileAttachments.length, 0);
+});
+
 test("历史同步空档内连续成功的消息按确认顺序显示，队列登记顺序不能把正文倒排", () => {
   const { context } = idleSendDisplayHarness();
   const first = { threadId: "main", clientUserMessageId: "first", prompt: "先登记后发送" };

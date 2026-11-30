@@ -734,18 +734,20 @@ impl HarnessController {
             return;
         }
         let bridged = input_files::project_file_message(&self.state_dir, item);
-        let historical = item["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|content| content["type"] == "text")
-            .filter_map(|content| content["text"].as_str())
-            .flat_map(input_files::mentioned_file_attachments)
-            .collect::<Vec<_>>();
-        if !bridged && !historical.is_empty() {
-            // Codex App 历史消息把附件写在用户正文的兼容块中；保留原正文供模型和编辑使用，
-            // 另提供独立附件列表供各端按文件芯片显示，不能再把路径当普通正文渲染。
-            item["fileAttachments"] = Value::Array(historical);
+        if !bridged {
+            let historical = item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|content| content["type"] == "text")
+                .filter_map(|content| content["text"].as_str())
+                .flat_map(input_files::mentioned_file_attachments)
+                .collect::<Vec<_>>();
+            if !historical.is_empty() {
+                // Codex App 历史消息把附件写在用户正文的兼容块中；保留原正文供模型和编辑使用，
+                // 另提供独立附件列表供各端按文件芯片显示，不能再把路径当普通正文渲染。
+                item["fileAttachments"] = Value::Array(historical);
+            }
         }
         for content in item["content"].as_array_mut().into_iter().flatten() {
             if content["type"] != "mention" || content["kind"].is_string() {

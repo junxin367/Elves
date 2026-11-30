@@ -395,12 +395,36 @@ fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>
     (!files.is_empty()).then_some((texts.join("\n"), files))
 }
 
+fn has_owned_bridge(directory: &Path, item: &Value) -> bool {
+    if item["type"] != "userMessage" {
+        return false;
+    }
+    let root = attachment_path_key(&directory.to_string_lossy());
+    item["content"].as_array().into_iter().flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .filter_map(bridged_paths)
+        .any(|(_, paths)| paths.iter().any(|path| {
+            let path = attachment_path_key(path);
+            [STAGED_ROOT, "remote-input-files"].iter().any(|kind|
+                path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
+        }))
+}
+
+/// true 表示已处理本服务的附件传输块；核对失败会显式清除展示字段，仍保留完整原生正文。
 pub(super) fn project_file_message(directory: &Path, item: &mut Value) -> bool {
     if let Some((text, files)) = bridged_message(directory, item) {
         // 用户要求 Claude/AGY 与 Codex 共用文件附件显示。CLI 正文保持原样用于回执、历史和重发，
         // 展示字段由已落盘附件恢复；刷新、分页、实时接替均调用同一投影，不依赖浏览器发送缓存。
         item["displayText"] = json!(text);
         item["fileAttachments"] = json!(files);
+        return true;
+    }
+    if has_owned_bridge(directory, item) {
+        // 用户要求无法核对时保留原文：明确失效必须同时撤回两个展示字段，
+        // 不能用“字段缺失”让客户端把上一份已失效的附件和隐藏后的文字合并回来。
+        item["displayText"] = Value::Null;
+        item["fileAttachments"] = json!([]);
         return true;
     }
     false
@@ -413,16 +437,7 @@ pub(super) fn retain_history_files(
 ) -> Result<Value, ApiError> {
     let mut updated = payload.clone();
     let Some((_, files)) = bridged_message(directory, item) else {
-        let root = attachment_path_key(&directory.to_string_lossy());
-        let had_owned_files = item["content"].as_array().into_iter().flatten()
-            .filter_map(|part| part["text"].as_str())
-            .filter_map(bridged_paths)
-            .any(|(_, paths)| paths.iter().any(|path| {
-                let path = attachment_path_key(path);
-                [STAGED_ROOT, "remote-input-files"].iter().any(|kind|
-                    path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
-            }));
-        if had_owned_files {
+        if has_owned_bridge(directory, item) {
             return Err(invalid("原消息附件记录无法核对，尚未重发"));
         }
         return Ok(updated);
@@ -431,13 +446,19 @@ pub(super) fn retain_history_files(
         let source = file["path"].as_str().unwrap_or("");
         let (path, _, _, _, _) = owned_attachment_path(directory, source)
             .ok_or_else(|| invalid("原消息附件已不可用，尚未重发"))?;
-        if !staged_attachment_is_readable(&path, file["kind"].as_str().unwrap_or(""), None) {
-            return Err(invalid("原消息附件已不可读，尚未重发"));
+        // 与 Codex 普通发送共用校验：本机文件的大小以已发布暂存清单为准，零字节同样有效。
+        if !staged_attachment_is_readable(&path, file["kind"].as_str().unwrap_or(""), file["size"].as_u64()) {
+            return Err(invalid("原消息附件已变化或不可读，尚未重发"));
         }
     }
     // 编辑框只回传用户原文；附件只从同一原消息恢复，禁止接收页面任意指定的路径。
-    let paths = files.iter().filter_map(|file| file["path"].as_str().map(str::to_owned)).collect();
-    updated["inputPrompt"] = payload["prompt"].clone();
+    let paths: Vec<String> = files.iter().filter_map(|file| file["path"].as_str().map(str::to_owned)).collect();
+    let prompt = payload["prompt"].as_str().unwrap_or("");
+    // 编辑缓存或重复准备可能已含原附件说明；只分离与本条原消息全部路径完全相同的末尾块，
+    // 其他路径引用仍是用户原文，不能裁剪，也不能把它们登记成附件。
+    let prompt = bridged_paths(prompt).filter(|(_, attached)| attached == &paths)
+        .map(|(text, _)| text).unwrap_or(prompt);
+    updated["inputPrompt"] = json!(prompt);
     updated["files"] = json!(files);
     append_paths(&mut updated, paths);
     Ok(updated)
@@ -1094,7 +1115,9 @@ mod tests {
             original[0]["text"].as_str().unwrap()));
         mixed.as_object_mut().unwrap().remove("displayText");
         mixed.as_object_mut().unwrap().remove("fileAttachments");
-        assert!(!project_file_message(directory.path(), &mut mixed), "不能只隐藏部分已核对路径");
+        assert!(project_file_message(directory.path(), &mut mixed));
+        assert!(mixed["displayText"].is_null(), "不能只隐藏部分已核对路径");
+        assert_eq!(mixed["fileAttachments"], json!([]));
     }
 
     #[test]
@@ -1111,6 +1134,57 @@ mod tests {
         std::fs::remove_file(&paths[1]).unwrap();
         assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"新问题"})).is_err(),
             "展示元数据缺失时不能把编辑重发降成纯文字");
+    }
+
+    #[test]
+    fn input_files_boundary_edit_does_not_duplicate_matching_transport_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let (item, _) = bridge_fixture(directory.path(), "原问题");
+        let transport = item["content"][0]["text"].clone();
+        let edited = retain_history_files(directory.path(), &item, &json!({"prompt":transport})).unwrap();
+        assert_eq!(edited["prompt"], transport, "编辑器携带原路径说明时不能再次追加");
+        assert_eq!(edited["inputPrompt"], "原问题");
+        let repeated = retain_history_files(directory.path(), &item, &edited).unwrap();
+        assert_eq!(repeated, edited, "重建同一编辑输入不能累积内部路径");
+        let quoted = "用户保留的引用\n\n附加的本地文件和文件夹：\n\"/outside/quoted.txt\"";
+        let literal = retain_history_files(directory.path(), &item, &json!({"prompt":quoted})).unwrap();
+        assert_eq!(literal["inputPrompt"], quoted, "不同路径的用户原文不能被当成原附件说明移除");
+    }
+
+    #[test]
+    fn input_files_boundary_edit_rejects_changed_desktop_file_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("empty-source");
+        std::fs::write(&source, b"").unwrap();
+        let inputs = stage_desktop_files(directory.path(), "display-device",
+            json!([{"kind":"file","name":"empty.txt","size":0,"directories":[],
+                "files":[{"path":"empty.txt","size":0}]}]),
+            vec![std::fs::File::open(&source).unwrap()]).unwrap();
+        let paths = store(directory.path(), "display-device", "request",
+            &parse(&json!({"files":inputs}), true).unwrap()).unwrap();
+        let mut payload = json!({"prompt":"检查"});
+        append_paths(&mut payload, vec![paths[0].to_string_lossy().into_owned()]);
+        let item = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+        assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"再查"})).is_ok());
+        std::fs::write(&paths[0], b"changed").unwrap();
+        assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"再查"})).is_err(),
+            "本机附件被改写后，编辑重发应与普通发送一样核对暂存大小");
+    }
+
+    #[test]
+    fn input_files_boundary_unavailable_projection_explicitly_retires_cached_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let (original, paths) = bridge_fixture(directory.path(), "原问题");
+        let mut cached = original.clone();
+        assert!(project_file_message(directory.path(), &mut cached));
+        std::fs::remove_file(&paths[1]).unwrap();
+        for mut item in [original.clone(), cached] {
+            project_file_message(directory.path(), &mut item);
+            assert!(item.get("displayText").is_some_and(Value::is_null),
+                "失效结果要明确撤回展示原文，不能让旧浏览器缓存继续隐藏路径");
+            assert_eq!(item["fileAttachments"], json!([]));
+            assert_eq!(item["content"], original["content"]);
+        }
     }
 
     #[test]
