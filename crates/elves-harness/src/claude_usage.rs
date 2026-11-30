@@ -1,4 +1,4 @@
-//! Claude 订阅额度只经对应 WSL 内的原生 CLI 读取，不读取凭据或自行请求额度接口。
+//! Claude 订阅额度与多端统一账号档案：只经对应 WSL 内的原生 CLI 读取，不读取凭据或自行请求额度接口。
 use super::{Claude, WslConfig, now_ms};
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -11,8 +11,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 // - 只保留同一账号最后一份完整 5h/7d 快照；读取失败或部分响应不覆盖、不延长原采集时间；
 // - 距上次读取超过 60 秒（与网页 claudeUsageRefreshMs 一致）即重新经原生 CLI 读取：已有保留结果时先返回并在后台刷新，
 //   响应带 refreshing 让网页提前复查；没有可显示结果时等待本次读取。失败同样按 60 秒退避，不反复启动 CLI。
-// 本地统计详情同样 60 秒刷新、72 小时保留。网页 features/composer/claude-usage.js 的刷新周期与显示上限须同步核对。
+// - 账号邮箱与订阅版本标签作为多端统一的持久化业务数据保存（不因重启或超过 72 小时自动清空），
+//   仅在显式退出、换号、切 API 模式或实例配置变化时失效；会话/目录/额度链路自然触发更新，24 小时无自然更新时后台定期复核。
 const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
+const PROFILE_REVALIDATE_MS: u64 = crate::cache::ACCOUNT_PROFILE_REVALIDATE_MS;
+const PROFILE_PROBE_RETRY: Duration = Duration::from_secs(600);
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
@@ -20,11 +23,97 @@ const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
 const TIMEZONE_PROBE: &str = r#"printf '__CODEX_ELVES_TZ__%s\n' "${TZ-}"; printf '__CODEX_ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__CODEX_ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
+#[derive(Clone)]
+pub(super) struct AccountProfile {
+    config: WslConfig,
+    pub scope: String,
+    pub email: Option<String>,
+    pub subscription_type: Option<String>,
+    pub updated_at: u64,
+    pub signed_out: bool,
+}
+
+impl AccountProfile {
+    fn display_pair(&self) -> (Option<String>, Option<String>) {
+        if self.signed_out {
+            return (None, None);
+        }
+        (
+            self.email.clone(),
+            self.subscription_type
+                .as_deref()
+                .map(format_subscription_label),
+        )
+    }
+
+    fn needs_revalidate(&self) -> bool {
+        if self.signed_out {
+            return false;
+        }
+        let now = now_ms();
+        self.email.is_none()
+            || self.subscription_type.is_none()
+            || self.updated_at == 0
+            || self.updated_at > now + 30_000
+            || now.saturating_sub(self.updated_at) >= PROFILE_REVALIDATE_MS
+    }
+}
+
+fn format_subscription_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "max" => "Max".to_owned(),
+        "pro" => "Pro".to_owned(),
+        "team" => "Team".to_owned(),
+        "enterprise" => "Enterprise".to_owned(),
+        "free" => "Free".to_owned(),
+        _ => {
+            let trimmed = raw.trim();
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> {
+    let kind = raw?.trim();
+    if !kind.is_empty()
+        && kind.len() <= 64
+        && kind.as_bytes()[0].is_ascii_alphanumeric()
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" _+()./-".contains(&byte))
+    {
+        Some(kind.to_owned())
+    } else {
+        None
+    }
+}
+
+fn account_scope_from_value(account: &Value) -> (Option<String>, Option<String>) {
+    let email = normalize_account_email(account["email"].as_str()).map(|s| s.to_lowercase());
+    let scope = email.as_ref().map(|e| {
+        crate::hash(
+            &json!([
+                e,
+                account["organizationUuid"].as_str(),
+                account["organizationId"].as_str(),
+                account["organization"].as_str(),
+                account["apiKeySource"].as_str()
+            ])
+            .to_string(),
+        )
+    });
+    (email, scope)
+}
+
 pub(super) struct CachedUsage {
     config: WslConfig,
     // 最近一次 CLI 读取（成功或失败）的完成时间：60 秒内复用，也作为失败退避。
     checked: Instant,
-    // 最近一次读到有效额度的原始响应；失败不覆盖，按其 observedAtMs 保留 72 小时。
+    // 最近一次读到有效额度的原始响应；失败不覆盖，按其 observedAtMs 长期保留并按 60 秒后台刷新。
     retained: Option<Value>,
 }
 
@@ -37,12 +126,366 @@ pub(super) struct CachedLocalUsage {
     retained: Option<(u64, Value)>,
 }
 
+fn claude_account_scope_key(profile: &AccountProfile) -> String {
+    if !profile.scope.trim().is_empty() {
+        profile.scope.clone()
+    } else if let Some(email) = profile.email.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("claude:email:{}", email.to_lowercase())
+    } else {
+        "claude:default".to_owned()
+    }
+}
+
+fn claude_profile_to_record(
+    instance_id: &str,
+    profile: &AccountProfile,
+) -> crate::account_profile::AccountProfileRecord {
+    let account_scope = claude_account_scope_key(profile);
+    let profile_id = crate::account_profile::account_profile_id(instance_id, &account_scope);
+    let (email, plan) = profile.display_pair();
+    let now = now_ms();
+    crate::account_profile::AccountProfileRecord {
+        profile_id,
+        backend: "claude".to_owned(),
+        instance_id: instance_id.to_owned(),
+        account_scope,
+        email,
+        plan,
+        subscription_type: profile.subscription_type.clone(),
+        status: if profile.signed_out {
+            "signed_out".to_owned()
+        } else {
+            "active".to_owned()
+        },
+        observed_at: profile.updated_at,
+        rpc_verified_at: profile.updated_at,
+        last_used_at: now,
+        metadata: json!({
+            "config": profile.config,
+            "scope": profile.scope,
+        }),
+    }
+}
+
+fn claude_profile_from_record(
+    record: &crate::account_profile::AccountProfileRecord,
+    cfg: &WslConfig,
+) -> Option<AccountProfile> {
+    if record.backend != "claude" {
+        return None;
+    }
+    let stored_cfg: WslConfig =
+        serde_json::from_value(record.metadata.get("config")?.clone()).ok()?;
+    if stored_cfg != *cfg {
+        return None;
+    }
+    let scope = record.metadata["scope"]
+        .as_str()
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| record.account_scope.clone());
+    Some(AccountProfile {
+        config: stored_cfg,
+        scope,
+        email: record.email.clone(),
+        subscription_type: record.subscription_type.clone(),
+        updated_at: record.observed_at,
+        signed_out: record.is_signed_out(),
+    })
+}
+
 impl Claude {
-    /// 只读返回该 WSL Claude 实例已缓存的官方账号邮箱与订阅类型；不启动 CLI，也不读取任何凭据文件。
+    /// 切换至 API 模式：停用当前活跃账号（在 SQLite 中降为 `inactive` 完整保留账号档案与历史 5h/7d 额度，不丢失数据），
+    /// 并释放当前内存槽位，确保 API 模式下不误回显旧账号或旧额度。
+    pub async fn deactivate_for_api_mode(&self, instance_id: &str, config: Option<&WslConfig>) {
+        let gate = self
+            .lock(&format!("claude-account-profile:{instance_id}"))
+            .await;
+        let _guard = gate.lock().await;
+        let removed_mem = self
+            .account_profiles
+            .lock()
+            .await
+            .remove(instance_id)
+            .is_some();
+        self.subscription_usage_cache
+            .lock()
+            .await
+            .remove(instance_id);
+        self.local_usage_cache.lock().await.remove(instance_id);
+        if let Some(cfg) = config {
+            let binding = crate::quota_snapshot::binding("claude", cfg);
+            self.quota_snapshots.unbind_memory(&binding);
+        }
+        let dir = self.directory.clone();
+        let inst = instance_id.to_owned();
+        let switched = tokio::task::spawn_blocking(move || {
+            crate::account_profile::deactivate_account_for_api(&dir, &inst, "claude")
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if (removed_mem || switched)
+            && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
+        {
+            controller.shared_settings.instance_settings_changed(
+                &controller,
+                instance_id,
+                &json!({}),
+            );
+        }
+    }
+
+    async fn load_account_profile(&self, config: &WslConfig) -> Option<AccountProfile> {
+        let instance = config.instance_id();
+        if let Some(cached) = self
+            .account_profiles
+            .lock()
+            .await
+            .get(&instance)
+            .filter(|entry| entry.config == *config)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        let dir = self.directory.clone();
+        let inst_read = instance.clone();
+        let cfg = config.clone();
+        let (is_api_mode, stored) = tokio::task::spawn_blocking(move || {
+            let conn = crate::account_profile::read_connection(&dir, &inst_read)
+                .ok()
+                .flatten();
+            if conn.as_ref().is_some_and(|c| c.active_mode == "api") {
+                return (true, None);
+            }
+            let active = crate::account_profile::read_active_account(&dir, &inst_read)
+                .ok()
+                .flatten()
+                .and_then(|record| claude_profile_from_record(&record, &cfg));
+            (false, active)
+        })
+        .await
+        .unwrap_or((false, None));
+        if is_api_mode {
+            return None;
+        }
+        if let Some(profile) = stored {
+            self.account_profiles
+                .lock()
+                .await
+                .insert(instance, profile.clone());
+            return Some(profile);
+        }
+        None
+    }
+
+    async fn save_account_profile(
+        &self,
+        config: &WslConfig,
+        scope: Option<&str>,
+        email: Option<String>,
+        subscription_type: Option<String>,
+        signed_out: bool,
+    ) -> AccountProfile {
+        let instance = config.instance_id();
+        let gate = self.lock(&format!("claude-account-profile:{instance}")).await;
+        let _guard = gate.lock().await;
+        let previous = self.load_account_profile(config).await;
+        let previous_display = previous.as_ref().map(AccountProfile::display_pair);
+        let normalized_email = email
+            .as_deref()
+            .and_then(|raw| normalize_account_email(Some(raw)))
+            .map(|s| s.to_lowercase());
+        let normalized_tier = sanitize_subscription_type(subscription_type.as_deref());
+        let next = if signed_out {
+            if let Some(prev) = previous.as_ref()
+                && !prev.scope.is_empty()
+            {
+                let binding = crate::quota_snapshot::binding("claude", config);
+                self.quota_snapshots.clear_scope(&binding, &prev.scope);
+            }
+            AccountProfile {
+                config: config.clone(),
+                scope: String::new(),
+                email: None,
+                subscription_type: None,
+                updated_at: now_ms(),
+                signed_out: true,
+            }
+        } else {
+            let prev = previous.as_ref().filter(|p| !p.signed_out);
+            let incoming_scope = scope.map(str::trim).filter(|s| !s.is_empty());
+            let next_scope = incoming_scope
+                .map(str::to_owned)
+                .or_else(|| prev.map(|p| p.scope.clone()))
+                .unwrap_or_default();
+            let switched = prev.is_some_and(|p| {
+                (!p.scope.is_empty() && !next_scope.is_empty() && p.scope != next_scope)
+                    || (p.email.is_some()
+                        && normalized_email.is_some()
+                        && p.email != normalized_email)
+            });
+            // 多账号切回恢复：如果目标账号在 account_profiles 表里已有历史 inactive 档案，恢复该账号自己的版本标签。
+            let stored_target = if switched || prev.is_none() {
+                let dir_lookup = self.directory.clone();
+                let inst_lookup = instance.clone();
+                let scope_lookup = next_scope.clone();
+                let email_lookup = normalized_email.clone();
+                let cfg_lookup = config.clone();
+                tokio::task::spawn_blocking(move || {
+                    if !scope_lookup.is_empty()
+                        && let Ok(Some(record)) = crate::account_profile::find_account_by_scope(
+                            &dir_lookup,
+                            &inst_lookup,
+                            &scope_lookup,
+                        )
+                        && !record.is_signed_out()
+                        && let Some(profile) = claude_profile_from_record(&record, &cfg_lookup)
+                    {
+                        return Some(profile);
+                    }
+                    if let Some(mail) = email_lookup
+                        && let Ok(all) =
+                            crate::account_profile::list_account_profiles(&dir_lookup, &inst_lookup)
+                    {
+                        return all
+                            .into_iter()
+                            .find(|r| !r.is_signed_out() && r.email.as_deref() == Some(mail.as_str()))
+                            .and_then(|r| claude_profile_from_record(&r, &cfg_lookup));
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let next_email = normalized_email.or_else(|| {
+                if switched {
+                    stored_target.as_ref().and_then(|p| p.email.clone())
+                } else {
+                    prev.and_then(|p| p.email.clone())
+                }
+            });
+            let next_tier = normalized_tier.or_else(|| {
+                if switched {
+                    stored_target
+                        .as_ref()
+                        .and_then(|p| p.subscription_type.clone())
+                } else {
+                    prev.and_then(|p| p.subscription_type.clone())
+                }
+            });
+            AccountProfile {
+                config: config.clone(),
+                scope: next_scope,
+                email: next_email,
+                subscription_type: next_tier,
+                updated_at: now_ms(),
+                signed_out: false,
+            }
+        };
+        let write_dir = self.directory.clone();
+        let write_inst = instance.clone();
+        let write_copy = next.clone();
+        let write_cfg = config.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if write_copy.signed_out {
+                let _ = crate::account_profile::mark_active_account_signed_out(
+                    &write_dir,
+                    &write_inst,
+                    "claude",
+                    json!({"config": write_cfg}),
+                );
+            } else {
+                let record = claude_profile_to_record(&write_inst, &write_copy);
+                let _ = crate::account_profile::upsert_active_account(&write_dir, record);
+            }
+        })
+        .await;
+        let next_display = next.display_pair();
+        self.account_profiles
+            .lock()
+            .await
+            .insert(instance.clone(), next.clone());
+        // 账号邮箱或版本标签发生实质变化时通知多端设置页原地刷新。
+        if previous_display != Some(next_display)
+            && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
+        {
+            controller.shared_settings.instance_settings_changed(
+                &controller,
+                &instance,
+                &json!({}),
+            );
+        }
+        next
+    }
+
+    /// 触发式更新：会话或模型目录启动拿到原生 `initialize` 响应后，顺带更新持久化账号邮箱；
+    /// 若该账号尚缺版本标签或已超 24 小时复核周期且未处于退避期，后台触发一次原生 `get_usage` 补齐。
+    pub(super) async fn observe_native_account_init(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        initialization: &Value,
+    ) {
+        let (email, scope) = account_scope_from_value(&initialization["account"]);
+        let Some(email) = email else {
+            return;
+        };
+        let profile = self
+            .save_account_profile(config, scope.as_deref(), Some(email), None, false)
+            .await;
+        if profile.needs_revalidate()
+            && self.controller.get().is_some()
+            && config.validate().is_ok()
+        {
+            self.spawn_account_profile_refresh(config, false).await;
+        }
+    }
+
+    async fn spawn_account_profile_refresh(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        signed_out_retry: bool,
+    ) {
+        let instance = config.instance_id();
+        let cooldown = if signed_out_retry {
+            PROFILE_PROBE_RETRY
+        } else {
+            USAGE_REFRESH
+        };
+        let in_cooldown = self
+            .subscription_usage_cache
+            .lock()
+            .await
+            .get(&instance)
+            .is_some_and(|entry| entry.config == *config && entry.checked.elapsed() < cooldown);
+        if in_cooldown {
+            return;
+        }
+        let lock = self.lock(&format!("subscription-usage:{instance}")).await;
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let claude = Arc::clone(self);
+        let cfg = config.clone();
+        tokio::spawn(async move {
+            let _ = claude.read_account_usage(&cfg, None).await;
+        });
+    }
+
+    /// 只读返回该 WSL Claude 实例已持久化的官方账号邮箱与订阅类型；不启动 CLI，也不读取任何凭据文件。
     pub async fn cached_account_profile(
         &self,
         config: &WslConfig,
     ) -> (Option<String>, Option<String>) {
+        if let Some(profile) = self.load_account_profile(config).await {
+            let pair = profile.display_pair();
+            if pair.0.is_some() || pair.1.is_some() || profile.signed_out {
+                return pair;
+            }
+        }
         let instance = config.instance_id();
         let cache = self.subscription_usage_cache.lock().await;
         let Some(entry) = cache.get(&instance).filter(|entry| entry.config == *config) else {
@@ -65,21 +508,68 @@ impl Claude {
             .as_str()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|raw| match raw.to_ascii_lowercase().as_str() {
-                "max" => "Max".to_owned(),
-                "pro" => "Pro".to_owned(),
-                "team" => "Team".to_owned(),
-                "enterprise" => "Enterprise".to_owned(),
-                "free" => "Free".to_owned(),
-                _ => {
-                    let mut chars = raw.chars();
-                    match chars.next() {
-                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                        None => String::new(),
-                    }
-                }
-            });
+            .map(format_subscription_label);
         (email, plan)
+    }
+
+    /// 会话实例设置页入口（仅在确认当前非 API 模式时调用）：
+    /// 立即返回跨重启持久化的账号与版本标签；若此前刚从 API 模式切回账号模式，自动重新激活上次留存的账号档案，
+    /// 当允许探测且数据为空或距上次核对超过 24 小时时，后台触发所属 WSL 原生 Claude CLI 补齐并自动刷新多端设置页。
+    pub async fn account_profile_for_settings(
+        self: &Arc<Self>,
+        config: &WslConfig,
+        allow_probe: bool,
+    ) -> (Option<String>, Option<String>) {
+        let mut profile = self.load_account_profile(config).await;
+        if profile.is_none() {
+            // 若此前处于 API 模式而现在原生配置已切回账号模式，自动从 account_profiles 恢复上一次留存的账号档案。
+            let instance = config.instance_id();
+            let dir = self.directory.clone();
+            let cfg = config.clone();
+            let restored = tokio::task::spawn_blocking(move || {
+                let conn = crate::account_profile::read_connection(&dir, &instance)
+                    .ok()
+                    .flatten()?;
+                if conn.active_mode != "api" {
+                    return None;
+                }
+                let last = crate::account_profile::read_last_account(&dir, &instance)
+                    .ok()
+                    .flatten()
+                    .filter(|r| !r.is_signed_out())?;
+                let restored_profile = claude_profile_from_record(&last, &cfg)?;
+                let mut reactivated = last;
+                reactivated.last_used_at = now_ms();
+                let _ = crate::account_profile::upsert_active_account(&dir, reactivated);
+                Some(restored_profile)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(restored_profile) = restored {
+                self.account_profiles
+                    .lock()
+                    .await
+                    .insert(config.instance_id(), restored_profile.clone());
+                profile = Some(restored_profile);
+            }
+        }
+        let pair = self.cached_account_profile(config).await;
+        if !allow_probe || config.validate().is_err() {
+            return pair;
+        }
+        let signed_out = profile.as_ref().is_some_and(|p| p.signed_out);
+        let missing = pair.0.is_none() || pair.1.is_none();
+        let overdue = profile
+            .as_ref()
+            .is_some_and(AccountProfile::needs_revalidate);
+        if signed_out {
+            // 已标记退出时按 10 分钟退避复核，支持用户在终端重登录后直接打开设置页自愈。
+            self.spawn_account_profile_refresh(config, true).await;
+        } else if missing || overdue {
+            self.spawn_account_profile_refresh(config, false).await;
+        }
+        pair
     }
 
     pub async fn session_subscription_usage(
@@ -149,11 +639,46 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         let instance = config.instance_id();
         // 先查缓存且不持有实例锁：其他请求或后台刷新正在等待 CLI 时，打开会话仍能立即拿到保留结果。
-        let (cached, refresh) = cached_usage(
-            self.subscription_usage_cache.lock().await.get(&instance),
-            config,
-            allow_probe,
-        );
+        let (has_memory_entry, cached, refresh) = {
+            let guard = self.subscription_usage_cache.lock().await;
+            let entry = guard.get(&instance).filter(|e| e.config == *config);
+            let (cached, refresh) = cached_usage(entry, config, allow_probe);
+            (entry.is_some(), cached, refresh)
+        };
+        if !has_memory_entry
+            && let Some(profile) = self.load_account_profile(config).await
+            && !profile.signed_out
+            && !profile.scope.is_empty()
+        {
+            // 多端统一持久数据：重启后内存为空时，先立即恢复磁盘保存的账号、版本与完整额度，再在允许探测时后台刷新。
+            let binding = crate::quota_snapshot::binding("claude", config);
+            let mut persisted =
+                self.quota_snapshots
+                    .bind(&binding, &profile.scope, profile.email.is_some());
+            if persisted.is_object() {
+                if persisted["accountEmail"].is_null()
+                    && let Some(email) = &profile.email
+                {
+                    persisted["accountEmail"] = json!(email);
+                }
+                if persisted["subscriptionType"].is_null()
+                    && let Some(tier) = &profile.subscription_type
+                {
+                    persisted["subscriptionType"] = json!(tier);
+                }
+                if allow_probe {
+                    self.spawn_account_profile_refresh(config, false).await;
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "backend": "claude",
+                    "instanceId": instance,
+                    "accountScope": profile.scope,
+                    "usage": persisted,
+                    "refreshing": allow_probe
+                }));
+            }
+        }
         if refresh {
             let lock = self.lock(&format!("subscription-usage:{instance}")).await;
             // 已有读取在途时不再排队后台任务；在途读取完成后网页复查即可拿到新结果。
@@ -198,6 +723,9 @@ impl Claude {
         let mut scope = None;
         let mut unavailable = false;
         let mut query_error = Value::Null;
+        let mut observed_ok = false;
+        let mut observed_email = None;
+        let mut observed_tier = None;
         crate::cache::load(crate::cache::Kind::ClaudeQuota);
         let usage = match native_usage(config, |account| {
             scope = Some(self.bind_quota_account(config, account, early));
@@ -205,6 +733,9 @@ impl Claude {
         .await
         {
             Ok((value, account_email)) => {
+                observed_ok = true;
+                observed_email = account_email.clone();
+                observed_tier = sanitize_subscription_type(value["subscription_type"].as_str());
                 unavailable = value["rate_limits_available"] == false;
                 if unavailable { query_error = crate::cache::failure("unsupported", "所属 Claude CLI 未提供当前授权的额度信息"); }
                 let mut usage =
@@ -228,37 +759,55 @@ impl Claude {
         if query_error.is_null() && !crate::quota_snapshot::complete(&usage) {
             query_error = crate::cache::failure("incomplete", "所属 Claude CLI 没有返回同次完整的 5h / 7d 额度，已保留上次记录");
         }
-        let mut cache = self.subscription_usage_cache.lock().await;
-        let scope = scope.or_else(|| {
-            cache
-                .get(&instance)
-                .filter(|e| e.config == *config)
-                .and_then(|e| {
-                    e.retained.as_ref()?["accountScope"]
-                        .as_str()
-                        .map(str::to_owned)
-                })
-        });
-        let usage = if let Some(key) = scope.as_deref() {
-            if unavailable {
-                self.quota_snapshots.clear(&binding, key);
-                Value::Null
+        let (scope, response) = {
+            let mut cache = self.subscription_usage_cache.lock().await;
+            let scope = scope.or_else(|| {
+                cache
+                    .get(&instance)
+                    .filter(|e| e.config == *config)
+                    .and_then(|e| {
+                        e.retained.as_ref()?["accountScope"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+            });
+            let usage = if let Some(key) = scope.as_deref() {
+                if unavailable {
+                    self.quota_snapshots.clear(&binding, key);
+                    Value::Null
+                } else {
+                    self.quota_snapshots.publish(&binding, key, &usage, false)
+                }
             } else {
-                self.quota_snapshots.publish(&binding, key, &usage, false)
-            }
-        } else {
-            Value::Null
+                Value::Null
+            };
+            let response = json!({"ok":true,"backend":"claude","instanceId":instance,"accountScope":scope,"usage":usage,"invalidate":unavailable,"queryError":query_error});
+            let retained = Some(response.clone());
+            cache.insert(
+                instance,
+                CachedUsage {
+                    config: config.clone(),
+                    checked: Instant::now(),
+                    retained,
+                },
+            );
+            (scope, response)
         };
-        let response = json!({"ok":true,"backend":"claude","instanceId":instance,"accountScope":scope,"usage":usage,"invalidate":unavailable,"queryError":query_error});
-        let retained = Some(response.clone());
-        cache.insert(
-            instance,
-            CachedUsage {
-                config: config.clone(),
-                checked: Instant::now(),
-                retained,
-            },
-        );
+        if observed_ok {
+            if observed_email.is_none() && unavailable {
+                self.save_account_profile(config, None, None, None, true)
+                    .await;
+            } else if observed_email.is_some() || observed_tier.is_some() {
+                self.save_account_profile(
+                    config,
+                    scope.as_deref(),
+                    observed_email,
+                    observed_tier,
+                    false,
+                )
+                .await;
+            }
+        }
         Ok(response)
     }
 
@@ -1163,5 +1712,158 @@ mod tests {
             ..config
         };
         assert!(claude.cached_local_usage(&changed, &usage).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn claude_account_profile_persists_multi_account_and_api_switch_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = WslConfig::default();
+        let binding = crate::quota_snapshot::binding("claude", &config);
+
+        // 1. 正式表 account_profiles 与 quota_observations 持久保存，超过 72 小时重启后直接恢复邮箱、版本与冷启动额度。
+        let first = Claude::new(directory.path()).unwrap();
+        let account = json!({"email":"sarah@example.test","organizationUuid":"org-1"});
+        let scope = first.bind_quota_account(&config, &account, None);
+        let old_at = now_ms() - 8 * 24 * 60 * 60 * 1000;
+        first
+            .save_account_profile(
+                &config,
+                Some(&scope),
+                Some("sarah@example.test".to_owned()),
+                Some("pro".to_owned()),
+                false,
+            )
+            .await;
+        // 将观测时间回拨到 8 天前，验证超过 72 小时也不自动清空。
+        let mut stored_old =
+            crate::account_profile::read_active_account(directory.path(), &config.instance_id())
+                .unwrap()
+                .unwrap();
+        stored_old.observed_at = old_at;
+        stored_old.rpc_verified_at = old_at;
+        crate::account_profile::upsert_active_account(directory.path(), stored_old).unwrap();
+        first.quota_snapshots.publish(
+            &binding,
+            &scope,
+            &json!({
+                "source": "claude-native-usage",
+                "observedAtMs": old_at,
+                "accountEmail": "sarah@example.test",
+                "subscriptionType": "pro",
+                "fiveHour": {"usedPercentage": 32.0, "resetsAt": null},
+                "sevenDay": {"usedPercentage": 15.0, "resetsAt": null}
+            }),
+            false,
+        );
+        drop(first);
+
+        let reopened = Claude::new(directory.path()).unwrap();
+        assert_eq!(
+            reopened.cached_account_profile(&config).await,
+            (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+            "重启后未开会话也应从持久化记录立即回显账号与版本（超过 72 小时也不清空）"
+        );
+        let db_record =
+            crate::account_profile::read_active_account(directory.path(), &config.instance_id())
+                .unwrap()
+                .expect("迁移后应统一写入 harness.db 的正式表 account_profiles");
+        assert_eq!(db_record.backend, "claude");
+        assert_eq!(db_record.email.as_deref(), Some("sarah@example.test"));
+        assert_eq!(db_record.subscription_type.as_deref(), Some("pro"));
+        assert!(
+            !directory
+                .path()
+                .join(format!("claude-account-{}.json", crate::hash(&config.instance_id())))
+                .exists(),
+            "统一存入 SQLite 后不得再写入散落 claude-account-*.json 文件"
+        );
+        assert_eq!(
+            reopened.account_profile_for_settings(&config, false).await,
+            (Some("sarah@example.test".to_owned()), Some("Pro".to_owned()))
+        );
+        let cold_usage = reopened
+            .subscription_usage(config.clone(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(cold_usage["usage"]["accountEmail"], "sarah@example.test");
+        assert_eq!(cold_usage["usage"]["subscriptionType"], "pro");
+        assert_eq!(cold_usage["usage"]["fiveHour"]["usedPercentage"], 32.0);
+
+        // 2. 会话/目录 initialize 触发更新：同账号保留已有版本；换号后保留旧账号档案为 inactive 且不把旧版本串给新账号；
+        //    切回原账号时自动恢复原账号留存的版本标签。
+        reopened
+            .observe_native_account_init(&config, &json!({"account": account}))
+            .await;
+        assert_eq!(
+            reopened.cached_account_profile(&config).await,
+            (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+            "同账号 initialize 更新不应误清已有版本标签"
+        );
+        let switched_account = json!({"email":"other@example.test","organizationUuid":"org-2"});
+        reopened
+            .observe_native_account_init(&config, &json!({"account": switched_account}))
+            .await;
+        assert_eq!(
+            reopened.cached_account_profile(&config).await,
+            (Some("other@example.test".to_owned()), None),
+            "换号后新账号不得继承上一账号的旧版本标签"
+        );
+        let all_accounts =
+            crate::account_profile::list_account_profiles(directory.path(), &config.instance_id())
+                .unwrap();
+        assert_eq!(all_accounts.len(), 2, "同实例多账号档案应共存而不互相覆盖");
+        assert!(all_accounts.iter().any(|a| {
+            a.email.as_deref() == Some("sarah@example.test")
+                && a.status == "inactive"
+                && a.subscription_type.as_deref() == Some("pro")
+        }));
+        // 切回原账号 sarah：自动恢复其历史保留的版本标签 Pro 与历史额度。
+        reopened
+            .observe_native_account_init(&config, &json!({"account": account}))
+            .await;
+        assert_eq!(
+            reopened.cached_account_profile(&config).await,
+            (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+            "切回已存档账号应自动恢复其保留的版本标签"
+        );
+
+        // 3. 切换至 API 模式（deactivate_for_api_mode）：API 模式下不回显旧账号，但 SQLite 保留账号档案与历史额度；
+        //    切回账号模式进入设置页时自动重新激活并秒级恢复原账号。
+        reopened
+            .deactivate_for_api_mode(&config.instance_id(), Some(&config))
+            .await;
+        assert_eq!(reopened.cached_account_profile(&config).await, (None, None));
+        assert!(
+            crate::account_profile::read_active_account(directory.path(), &config.instance_id())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .quota_snapshots
+                .persisted_record_for_scope(&binding, &scope)
+                .is_some(),
+            "切去 API 模式应保留原账号历史完整额度快照供切回时恢复"
+        );
+        assert_eq!(
+            reopened.account_profile_for_settings(&config, false).await,
+            (Some("sarah@example.test".to_owned()), Some("Pro".to_owned())),
+            "从 API 模式切回账号模式时应自动重新激活并恢复原账号与版本"
+        );
+
+        // 4. 显式退出当前活跃账号：仅当前账号清空并标 signed_out，同实例其他历史账号档案仍保留。
+        reopened
+            .save_account_profile(&config, None, None, None, true)
+            .await;
+        drop(reopened);
+        let after_logout = Claude::new(directory.path()).unwrap();
+        assert_eq!(after_logout.cached_account_profile(&config).await, (None, None));
+        let remaining =
+            crate::account_profile::list_account_profiles(directory.path(), &config.instance_id())
+                .unwrap();
+        assert!(remaining.iter().any(|a| a.status == "signed_out" && a.email.is_none()));
+        assert!(remaining.iter().any(|a| {
+            a.email.as_deref() == Some("other@example.test") && a.status == "inactive"
+        }));
     }
 }

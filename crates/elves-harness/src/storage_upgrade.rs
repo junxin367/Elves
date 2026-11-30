@@ -710,12 +710,16 @@ fn validate_domain(domain: Domain, value: &Value) -> anyhow::Result<()> {
             for (id, record) in value.as_object().context("额度记录必须是对象")? {
                 crate::quota_snapshot::validate_storage(record)?;
                 ensure!(
-                    record["binding"] == *id,
+                    crate::quota_snapshot::record_key_matches(id, record),
                     "额度快照绑定与记录身份不符，原记录未覆盖"
                 );
             }
             Ok(())
         }
+        Domain::InstanceConnections => crate::account_profile::validate_connections_storage(value),
+        Domain::AccountProfiles => crate::account_profile::validate_accounts_storage(value),
+        Domain::ApiProfiles => crate::account_profile::validate_apis_storage(value),
+        Domain::ProfilePreferences => crate::account_profile::validate_preferences_storage(value),
     }
 }
 
@@ -786,10 +790,16 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             "额度快照文件与实例绑定不符"
         );
         crate::quota_snapshot::validate_storage(&record)?;
+        let scope = record["scope"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("额度快照缺少账号范围")?
+            .to_owned();
         record.as_object_mut().unwrap().remove("version");
         let mut values =
             storage::read_document(&connection, Domain::Quota)?.unwrap_or_else(|| json!({}));
-        values.as_object_mut().unwrap().insert(binding, record);
+        let key = crate::quota_snapshot::scoped_key(&binding, &scope);
+        values.as_object_mut().unwrap().insert(key, record);
         storage::replace_document(&mut connection, Domain::Quota, &values, None)?;
         *report.imported_records.entry("quota".into()).or_default() += 1;
     }
@@ -1187,10 +1197,8 @@ mod tests {
         std::fs::write(directory.path().join(&file), record.to_string()).unwrap();
         migrate_fixture(directory.path()).unwrap();
         let database = storage::Database::open(directory.path()).unwrap();
-        let restored = database
-            .record(Domain::Quota, "instance-binding")
-            .unwrap()
-            .unwrap();
+        let key = crate::quota_snapshot::scoped_key("instance-binding", "account-scope");
+        let restored = database.record(Domain::Quota, &key).unwrap().unwrap();
         assert_eq!(restored["usage"], usage);
         assert_eq!(restored["scope"], "account-scope");
         assert!(!directory.path().join(file).exists());

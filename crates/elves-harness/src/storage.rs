@@ -104,10 +104,14 @@ pub(crate) enum Domain {
     ClaudeDeletions,
     AntigravityDeletions,
     Quota,
+    InstanceConnections,
+    AccountProfiles,
+    ApiProfiles,
+    ProfilePreferences,
 }
 
 impl Domain {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Codex,
         Self::Claude,
         Self::Antigravity,
@@ -120,6 +124,10 @@ impl Domain {
         Self::ClaudeDeletions,
         Self::AntigravityDeletions,
         Self::Quota,
+        Self::InstanceConnections,
+        Self::AccountProfiles,
+        Self::ApiProfiles,
+        Self::ProfilePreferences,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -136,6 +144,10 @@ impl Domain {
             Self::ClaudeDeletions => "claude-deletions",
             Self::AntigravityDeletions => "antigravity-deletions",
             Self::Quota => "quota",
+            Self::InstanceConnections => "instance-connection",
+            Self::AccountProfiles => "account-profile",
+            Self::ApiProfiles => "api-profile",
+            Self::ProfilePreferences => "profile-preference",
         }
     }
 
@@ -153,7 +165,11 @@ impl Domain {
             Self::Receipts => "remote-access-receipts.json",
             Self::ClaudeDeletions => "claude-permanent-deletions.json",
             Self::AntigravityDeletions => "antigravity-permanent-deletions.json",
-            Self::Quota => return None,
+            Self::Quota
+            | Self::InstanceConnections
+            | Self::AccountProfiles
+            | Self::ApiProfiles
+            | Self::ProfilePreferences => return None,
         })
     }
 
@@ -165,6 +181,10 @@ impl Domain {
                 | Self::ClaudeDeletions
                 | Self::AntigravityDeletions
                 | Self::Quota
+                | Self::InstanceConnections
+                | Self::AccountProfiles
+                | Self::ApiProfiles
+                | Self::ProfilePreferences
         )
     }
 
@@ -172,6 +192,10 @@ impl Domain {
         match self {
             Self::Receipts => "operation_receipts",
             Self::Quota => "quota_observations",
+            Self::InstanceConnections => "instance_connections",
+            Self::AccountProfiles => "account_profiles",
+            Self::ApiProfiles => "api_profiles",
+            Self::ProfilePreferences => "profile_preferences",
             Self::Permissions => "permission_selections",
             Self::ClaudeDeletions | Self::AntigravityDeletions => "deletion_guards",
             Self::Priority => "priority_records",
@@ -194,6 +218,7 @@ impl Domain {
     }
 }
 
+/// Harness 正式 SQLite 表清单（17 张表，同属 FORMAT = 1，不做运行时旧表兼容补建）。
 const TABLES: &[&str] = &[
     "projects",
     "session_records",
@@ -208,6 +233,10 @@ const TABLES: &[&str] = &[
     "priority_records",
     "quota_observations",
     "deletion_guards",
+    "instance_connections",
+    "account_profiles",
+    "api_profiles",
+    "profile_preferences",
 ];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -515,6 +544,76 @@ impl Database {
         })
     }
 
+    /// 按 `(domain, instance_id)` 索引读取该实例下的全部记录（按 `observed_at` 倒序、`record_key` 升序）。
+    pub(crate) fn records_by_instance(
+        &self,
+        domain: Domain,
+        instance_id: &str,
+    ) -> anyhow::Result<Vec<(String, Value)>> {
+        let instance_id = instance_id.to_owned();
+        self.call(move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持按实例列表读取");
+            let tx = connection.unchecked_transaction()?;
+            read_shape(&tx, domain)?;
+            let mut query = tx.prepare(&format!(
+                "SELECT record_key, payload FROM {} WHERE domain=?1 AND section='' AND instance_id=?2 ORDER BY COALESCE(observed_at, 0) DESC, record_key ASC",
+                domain.table("")
+            ))?;
+            let rows = query
+                .query_map(params![domain.name(), instance_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (key, text) in rows {
+                out.push((key, serde_json::from_str(&text)?));
+            }
+            drop(query);
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// 在单个 SQLite 事务内原子提交跨多个 direct_map 数据域的新增/更新/删除，保证账号或模式切换不留半截状态。
+    pub(crate) fn apply_records(
+        &self,
+        updates: Vec<(Domain, String, Option<Value>)>,
+    ) -> anyhow::Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut checked = HashSet::new();
+            for (domain, _, _) in &updates {
+                ensure!(domain.direct_map(), "该记录类型不支持事务批处理更新");
+                if checked.insert(domain.name()) {
+                    read_shape(&tx, *domain)?;
+                }
+            }
+            for (domain, key, value) in updates {
+                if let Some(value) = value {
+                    put_row(&tx, domain, "", &key, 0, &value)?;
+                } else {
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                            domain.table("")
+                        ),
+                        params![domain.name(), key],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+                    ON CONFLICT(domain) DO NOTHING",
+                    [domain.name()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn counts(&self) -> anyhow::Result<Value> {
         self.call(|connection| {
             let mut counts = Map::new();
@@ -740,9 +839,17 @@ fn put_row(
         .as_str()
         .or_else(|| value["id"].as_str())
         .unwrap_or(key);
-    let state = value["state"].as_str().or_else(|| value["phase"].as_str());
+    let state = value["state"]
+        .as_str()
+        .or_else(|| value["status"].as_str())
+        .or_else(|| value["activeMode"].as_str())
+        .or_else(|| value["phase"].as_str());
     let at = value["observedAtMs"]
         .as_i64()
+        .or_else(|| value["lastUsedAt"].as_i64())
+        .or_else(|| value["observedAt"].as_i64())
+        .or_else(|| value["updatedAt"].as_i64())
+        .or_else(|| value["switchedAt"].as_i64())
         .or_else(|| value["usage"]["observedAtMs"].as_i64());
     connection.execute(&format!("INSERT INTO {}(domain,section,record_key,ordinal,payload,instance_id,thread_id,state,observed_at)
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -1391,5 +1498,49 @@ mod tests {
                 .join("remote-access-receipts.journal")
                 .exists()
         );
+    }
+
+    #[test]
+    fn account_tables_support_atomic_multi_domain_writes_and_reject_missing_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::open(directory.path()).unwrap();
+        db.apply_records(vec![
+            (
+                Domain::AccountProfiles,
+                "acc:codex:local::1".to_owned(),
+                Some(json!({
+                    "profileId": "acc:codex:local::1",
+                    "backend": "codex",
+                    "instanceId": "codex:local",
+                    "status": "active",
+                    "lastUsedAt": 100
+                })),
+            ),
+            (
+                Domain::InstanceConnections,
+                "codex:local".to_owned(),
+                Some(json!({
+                    "instanceId": "codex:local",
+                    "backend": "codex",
+                    "activeMode": "account",
+                    "activeProfileId": "acc:codex:local::1",
+                    "switchedAt": 100
+                })),
+            ),
+        ])
+        .unwrap();
+        let rows = db
+            .records_by_instance(Domain::AccountProfiles, "codex:local")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "acc:codex:local::1");
+        drop(db);
+
+        // 缺少任何一张正式表（不做运行时偷偷补建）时必须拒绝打开，防止损坏或旧开发库被静默覆盖。
+        let conn = Connection::open(directory.path().join(FILE)).unwrap();
+        conn.execute("DROP TABLE account_profiles", []).unwrap();
+        drop(conn);
+        assert!(Database::open(directory.path()).is_err());
+        assert!(read_only(directory.path(), Domain::Codex).is_err());
     }
 }

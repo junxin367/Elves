@@ -139,6 +139,14 @@ impl Runtime {
         }
     }
 
+    pub async fn has_live_connection(&self) -> bool {
+        self.connection
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.alive.load(Ordering::Acquire))
+    }
+
     pub async fn connection(&self) -> anyhow::Result<Arc<Connection>> {
         let mut current = self.connection.lock().await;
         if let Some(connection) = current.as_ref().filter(|c| c.alive.load(Ordering::Acquire)) {

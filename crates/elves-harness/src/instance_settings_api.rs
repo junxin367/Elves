@@ -16,9 +16,8 @@ use super::{
     toml_output,
 };
 use elves_core::relay_config::{
-    INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, chatgpt_account_identity_from_home,
-    default_api_model_choices, read_instance_model_catalog_specs,
-    write_instance_model_catalog_to_home,
+    INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, default_api_model_choices,
+    read_instance_model_catalog_specs, write_instance_model_catalog_to_home,
 };
 
 const MAX_API_NAME_CHARS: usize = 100;
@@ -140,19 +139,53 @@ fn pref_api_display_name(pref_entry: &Value) -> String {
 }
 
 /// 生成「接入方式」行所需的只读展示视图；严禁返回 API Key。
+/// 三端（Codex、Claude、Antigravity）统一使用 `harness.db`（`Domain::AccountProfiles`）持久化账号与版本标签：
+/// - 切 API 模式时清除对应实例的账号档案；
+/// - 账号模式下立即返回已持久化/已识别的数据；当 `allow_probe` 为真且数据缺失或超过 24 小时定期复核间隔时，
+///   在后台异步触发对应实例的官方读取补齐（不阻塞当前设置页响应，完成后经共享设置事件原地刷新）。
 pub(super) async fn connection_view(
     state: &WebState,
+    instance: &str,
     target: &ConfigFile,
     document: &Value,
     pref_entry: &Value,
     can_configure_desktop_api: bool,
     adapter_read_only: bool,
+    allow_probe: bool,
 ) -> Value {
     match target.backend.as_str() {
         "codex" => {
             let codex_home = target.path.parent().unwrap_or(Path::new(""));
             let custom_url = codex_custom_provider_base_url(document);
             if let Some(url) = custom_url {
+                if !state.settings.read_only {
+                    let api_name = pref_api_display_name(pref_entry);
+                    let models = api_models_to_json(&stored_api_models(pref_entry));
+                    let ws_enabled = codex_websocket_view(document, adapter_read_only)["enabled"]
+                        .as_bool()
+                        .unwrap_or(false);
+                    let (_, rc_val) = codex_remote_compaction_v2_row(document, adapter_read_only);
+                    let rc_enabled = rc_val.as_bool().unwrap_or(false);
+                    crate::account_profile::sync_codex_api_mode(
+                        &state.controller.state_dir,
+                        instance,
+                        api_name.clone(),
+                        url.clone(),
+                        models,
+                        ws_enabled,
+                        rc_enabled,
+                        Some(&state.controller),
+                    )
+                    .await;
+                    return json!({
+                        "mode": "api",
+                        "apiName": api_name,
+                        "apiUrl": url,
+                        "email": Value::Null,
+                        "plan": Value::Null,
+                        "canConfigureApi": can_configure_desktop_api && !adapter_read_only
+                    });
+                }
                 return json!({
                     "mode": "api",
                     "apiName": pref_api_display_name(pref_entry),
@@ -162,7 +195,15 @@ pub(super) async fn connection_view(
                     "canConfigureApi": can_configure_desktop_api && !adapter_read_only
                 });
             }
-            if let Some((email, plan)) = chatgpt_account_identity_from_home(codex_home) {
+            if let Some((email, plan)) = crate::account_profile::codex_profile_for_settings(
+                &state.controller.state_dir,
+                instance,
+                codex_home,
+                allow_probe,
+                Some(&state.controller),
+            )
+            .await
+            {
                 return json!({
                     "mode": "account",
                     "apiName": "",
@@ -173,9 +214,24 @@ pub(super) async fn connection_view(
                 });
             }
             if codex_active_api_key(codex_home, document).is_some() {
+                let api_name = pref_api_display_name(pref_entry);
+                if !state.settings.read_only {
+                    let models = api_models_to_json(&stored_api_models(pref_entry));
+                    crate::account_profile::sync_codex_api_mode(
+                        &state.controller.state_dir,
+                        instance,
+                        api_name.clone(),
+                        DEFAULT_OPENAI_API_URL.to_owned(),
+                        models,
+                        true,
+                        true,
+                        Some(&state.controller),
+                    )
+                    .await;
+                }
                 return json!({
                     "mode": "api",
-                    "apiName": pref_api_display_name(pref_entry),
+                    "apiName": api_name,
                     "apiUrl": DEFAULT_OPENAI_API_URL,
                     "email": Value::Null,
                     "plan": Value::Null,
@@ -198,9 +254,32 @@ pub(super) async fn connection_view(
                 .filter(|value| !value.is_empty());
             let has_key = claude_env_credential(document).is_some();
             if let Some(url) = base_url {
+                let api_name = pref_api_display_name(pref_entry);
+                if !state.settings.read_only {
+                    state
+                        .controller
+                        .claude
+                        .deactivate_for_api_mode(instance, target.claude_config.as_ref())
+                        .await;
+                    let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
+                    let models = api_models_to_json(&stored_api_models(pref_entry));
+                    crate::account_profile::sync_claude_api_mode(
+                        &state.controller.state_dir,
+                        instance,
+                        api_name.clone(),
+                        url.to_owned(),
+                        auth_mode,
+                        models,
+                        json!({
+                            "mappings": claude_mappings_to_json(&mappings),
+                            "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
+                        }),
+                    )
+                    .await;
+                }
                 return json!({
                     "mode": "api",
-                    "apiName": pref_api_display_name(pref_entry),
+                    "apiName": api_name,
                     "apiUrl": url,
                     "email": Value::Null,
                     "plan": Value::Null,
@@ -208,9 +287,32 @@ pub(super) async fn connection_view(
                 });
             }
             if has_key {
+                let api_name = pref_api_display_name(pref_entry);
+                if !state.settings.read_only {
+                    state
+                        .controller
+                        .claude
+                        .deactivate_for_api_mode(instance, target.claude_config.as_ref())
+                        .await;
+                    let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
+                    let models = api_models_to_json(&stored_api_models(pref_entry));
+                    crate::account_profile::sync_claude_api_mode(
+                        &state.controller.state_dir,
+                        instance,
+                        api_name.clone(),
+                        DEFAULT_ANTHROPIC_API_URL.to_owned(),
+                        auth_mode,
+                        models,
+                        json!({
+                            "mappings": claude_mappings_to_json(&mappings),
+                            "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
+                        }),
+                    )
+                    .await;
+                }
                 return json!({
                     "mode": "api",
-                    "apiName": pref_api_display_name(pref_entry),
+                    "apiName": api_name,
                     "apiUrl": DEFAULT_ANTHROPIC_API_URL,
                     "email": Value::Null,
                     "plan": Value::Null,
@@ -218,7 +320,13 @@ pub(super) async fn connection_view(
                 });
             }
             let (email, plan) = match target.claude_config.as_ref() {
-                Some(config) => state.controller.claude.cached_account_profile(config).await,
+                Some(config) => {
+                    state
+                        .controller
+                        .claude
+                        .account_profile_for_settings(config, allow_probe)
+                        .await
+                }
                 None => (None, None),
             };
             json!({
@@ -238,7 +346,7 @@ pub(super) async fn connection_view(
                     state
                         .controller
                         .antigravity
-                        .cached_account_profile(config)
+                        .account_profile_for_settings(config, allow_probe)
                         .await
                 }
                 None => (None, None),
@@ -1282,8 +1390,21 @@ pub(crate) async fn api_settings(
                 prefer_websockets,
             )
             .map_err(|failure| ApiError::new(500, format!("生成模型目录失败：{failure}")))?;
-            // 原生配置落盘后立即失效运行时缓存，避免后续偏好写入失败导致缓存陈旧。
+            // 原生配置落盘后立即失效运行时缓存，并将唯一 API 方案同步写入 api_profiles（保留原活跃账号为 inactive 不丢失）。
             state.controller.harness.invalidate_api_config_caches().await;
+            let updated_doc = native_document("codex", &updated_config).unwrap_or(Value::Null);
+            let (_, rc_val) = codex_remote_compaction_v2_row(&updated_doc, false);
+            crate::account_profile::sync_codex_api_mode(
+                directory,
+                instance,
+                name.clone(),
+                url.clone(),
+                api_models_value.clone(),
+                prefer_websockets,
+                rc_val.as_bool().unwrap_or(false),
+                None,
+            )
+            .await;
             save_instance_preferences_patch(
                 directory,
                 instance,
@@ -1320,12 +1441,34 @@ pub(crate) async fn api_settings(
                 &authorization,
             )
             .await?;
-            // 原生 Claude 配置落盘后立即失效模型缓存，不因后续 Elves 偏好写入异常而跳过。
+            // 原生 Claude 配置落盘后立即失效模型缓存，并将原活跃账号降为 inactive 保留、同步保存唯一 API 方案。
             state
                 .controller
                 .claude
                 .invalidate_models_cache(instance)
                 .await;
+            state
+                .controller
+                .claude
+                .deactivate_for_api_mode(instance, target.claude_config.as_ref())
+                .await;
+            let updated_claude_doc =
+                native_document("claude", &updated_json).unwrap_or(Value::Null);
+            let (_, _, synced_auth_mode, synced_mappings) =
+                read_claude_api_state(&updated_claude_doc, &json!({"apiModels": api_models_value, "claudeMappingMeta": mapping_meta}));
+            crate::account_profile::sync_claude_api_mode(
+                directory,
+                instance,
+                name.clone(),
+                claude_cfg.url.clone(),
+                synced_auth_mode,
+                api_models_value.clone(),
+                json!({
+                    "mappings": claude_mappings_to_json(&synced_mappings),
+                    "claudeMappingMeta": mapping_meta.clone(),
+                }),
+            )
+            .await;
             save_instance_preferences_patch(
                 directory,
                 instance,
@@ -1386,10 +1529,12 @@ pub(crate) async fn api_settings(
         .collect::<Vec<_>>();
     let connection = connection_view(
         &state,
+        instance,
         &target,
         &document,
         pref_entry,
         desktop_api_writable(&state, &device),
+        false,
         false,
     )
     .await;

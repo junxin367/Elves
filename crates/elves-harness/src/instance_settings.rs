@@ -1342,6 +1342,7 @@ async fn save_preference(
     } else {
         entry.insert(key.to_owned(), value.clone());
     }
+    let updated_entry = Value::Object(entry.clone());
     let permit = authorization
         .prepare_dispatch()
         .await
@@ -1349,7 +1350,10 @@ async fn save_preference(
     permit
         .commit(|| crate::storage::Database::open(directory)?.write_checked(
             crate::storage::Domain::InstancePreferences, document, Some(expected.into())))
-        .map_err(super::authorization_error)
+        .map_err(super::authorization_error)?;
+    // 同步镜像当前激活接入方案的独立偏好（隐藏模型、上下文大小、自动压缩阈值等），方便后续多账号/API 切换零丢失。
+    let _ = crate::account_profile::sync_active_profile_preference(directory, instance, &updated_entry);
+    Ok(())
 }
 
 async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiError> {
@@ -2153,6 +2157,7 @@ async fn antigravity_settings(
     instance: &str,
     section: &str,
     write: bool,
+    allow_account_probe: bool,
     payload: &Value,
     authorization: &HarnessAuthorization,
 ) -> Result<Response, ApiError> {
@@ -2536,11 +2541,13 @@ async fn antigravity_settings(
     if section == "general" {
         response["connection"] = api_config::connection_view(
             state,
+            instance,
             target,
             &json!({}),
             &preference["instances"][instance],
             false,
             false,
+            allow_account_probe,
         )
         .await;
     }
@@ -2571,6 +2578,8 @@ pub(super) async fn settings(
         return Err(ApiError::new(403, "当前为只读访问"));
     }
     let can_configure_desktop_api = api_config::desktop_api_writable(&state, &device);
+    let allow_account_probe =
+        !write && (device.key_id == crate::desktop::DEVICE_KEY_ID || !state.settings.read_only);
     let authorization = state
         .controller
         .authorization(device, write.then_some("setInstanceSettings"));
@@ -2586,6 +2595,7 @@ pub(super) async fn settings(
             instance,
             section,
             write,
+            allow_account_probe,
             &payload,
             &authorization,
         )
@@ -3037,11 +3047,13 @@ pub(super) async fn settings(
         Some(
             api_config::connection_view(
                 &state,
+                instance,
                 &target,
                 &document,
                 &preference["instances"][instance],
                 can_configure_desktop_api,
                 adapter_read_only,
+                allow_account_probe,
             )
             .await,
         )

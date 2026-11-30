@@ -86,9 +86,9 @@ function receiveUsageStatus(state, result) {
 }
 function rememberClaudeUsage(state = claudeUsageState) {
   const owner = privateInputScope(session);
-  // AGY 账号资料独立于额度；查询失败或尚无窗口数据时仍可复用，同一结果重新渲染不延期。
-  const usable = entry => !!entry.failure?.message || claudeUsageAllWindows(entry.value).length || !!entry.profile?.accountEmail
-    && Number.isFinite(entry.profileCheckedAt) && Date.now() - entry.profileCheckedAt < claudeUsageMaxAgeMs;
+  // 用户明确要求账号和版本标签作为多端统一数据长期复用，仅在换号、退出或撤销授权时清空，不按 72 小时自动淘汰。
+  const usable = entry => !!entry.failure?.message || claudeUsageAllWindows(entry.value).length
+    || !!entry.profile?.accountEmail || !!entry.profile?.subscriptionType;
   for (const [key, cached] of claudeUsageCache) {
     if (cached.owner !== owner || !usable(cached)) claudeUsageCache.delete(key);
   }

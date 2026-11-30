@@ -60,6 +60,7 @@ use tokio::sync::{Mutex, broadcast};
 use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
 use crate::settings::{RemoteAccessSettings, SettingsStore};
 
+mod account_profile;
 mod antigravity;
 mod background_tasks;
 mod browser;

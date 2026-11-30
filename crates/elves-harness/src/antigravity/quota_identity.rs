@@ -1,11 +1,11 @@
 //! 额度弹窗只消费所属实例已有的登录展示信息和原生等级，不发起认证或目录探测。
 use super::{Antigravity, acp::EnvConfig, now_ms};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
+const PROFILE_REVALIDATE_MS: u64 = crate::cache::ACCOUNT_PROFILE_REVALIDATE_MS;
 
 pub(super) fn email(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -75,8 +75,7 @@ pub(super) fn app_email(path: &Path) -> Option<String> {
         .and_then(email)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub(super) struct Identity {
     config: EnvConfig,
     desktop: Option<String>,
@@ -86,10 +85,8 @@ pub(super) struct Identity {
     tier: Option<String>,
     tier_at: u64,
     pub signed_out: bool,
-    #[serde(default)]
     pub changed_at: u64,
     // 只在当前进程复用未改动的 AGY 显示配置，重启或换路径后重新读取，不延长 CLI 证据有效期。
-    #[serde(skip)]
     desktop_stamp: Option<(PathBuf, u64, SystemTime)>,
 }
 
@@ -110,33 +107,32 @@ impl Identity {
     }
 
     pub fn tier(&self) -> Option<&str> {
-        // 用户明确要求账号与版本可由两个官方通道分别补齐：
-        // 已认证实例由 ACP 返回的官方等级不再因邮箱尚未经 TUI 确认而被隐藏；退出登录或换号时统一清除。
-        self.tier
-            .as_deref()
-            .filter(|_| fresh(self.tier_at) && !self.signed_out)
+        // 用户明确要求账号与版本标签作为多端统一持久数据长期复用，不按固定时长自动清空；
+        // 仅在显式退出登录、已知邮箱换号或 CLI 配置变化时清除，超时未自然更新时由后台定期复核覆盖。
+        self.tier.as_deref().filter(|_| !self.signed_out)
+    }
+
+    pub(super) fn needs_email_revalidate(&self) -> bool {
+        !self.signed_out && (self.email.is_none() || overdue(self.native_at))
+    }
+
+    pub(super) fn needs_tier_revalidate(&self) -> bool {
+        !self.signed_out && (self.tier.is_none() || overdue(self.tier_at))
+    }
+
+    pub(super) fn has_desktop_login(&self) -> bool {
+        self.desktop.is_some()
     }
 
     fn reconcile(&mut self, config: &EnvConfig, desktop: Option<String>) -> bool {
-        if self.config==*config && self.desktop==desktop && desktop.is_some() && self.email==desktop &&
-            self.native_at>0 && !fresh(self.native_at) {
-            // 原生证明过期但 AGY 当前展示账号仍一致时，只退回该账号来源，不换掉长期额度快照的身份。
-            self.native_at=0;return true;
-        }
-        if self.config != *config
-            || self.desktop != desktop
-            || self.scope.is_empty()
-            || self.native_at > 0 && !fresh(self.native_at)
-        {
-            let stale_conflict = self.config == *config && self.desktop == desktop
-                && self.native_at > 0 && !fresh(self.native_at) && self.email != desktop;
+        // 账号与版本仅在实例配置变更或桌面登录账号切换时重置，不因超过 72 小时自动清空已有邮箱与等级。
+        if self.config != *config || self.desktop != desktop || self.scope.is_empty() {
             let changed_at = if self.email != desktop || self.config != *config {
                 now_ms()
             } else {
                 self.changed_at
             };
             *self = Self::new(config, desktop);
-            if stale_conflict { self.email = None; }
             self.changed_at = changed_at;
             true
         } else {
@@ -168,7 +164,7 @@ impl Identity {
             && !self.signed_out
             && self.email.is_none()
             && email.is_some()
-            && fresh(self.tier_at)
+            && self.tier_at > 0
             && self.tier_at >= self.changed_at;
         if email_changed {
             self.scope = uuid::Uuid::new_v4().to_string();
@@ -192,9 +188,110 @@ impl Identity {
     }
 }
 
-fn fresh(at: u64) -> bool {
+fn overdue(at: u64) -> bool {
     let now = now_ms();
-    at > 0 && at <= now + 30_000 && now.saturating_sub(at) < RETENTION_MS
+    at == 0 || at > now + 30_000 || now.saturating_sub(at) >= PROFILE_REVALIDATE_MS
+}
+
+pub(super) fn format_account_profile(identity: &Identity) -> (Option<String>, Option<String>) {
+    if identity.signed_out {
+        return (None, None);
+    }
+    let email = identity.email.clone();
+    let plan = identity.tier().map(|raw| {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("Google AI ")
+            .or_else(|| trimmed.strip_prefix("google ai "))
+            .unwrap_or(trimmed)
+            .trim();
+        if stripped.is_empty() {
+            trimmed.to_owned()
+        } else {
+            stripped.to_owned()
+        }
+    });
+    (email, plan)
+}
+
+fn antigravity_account_scope(config: &EnvConfig, identity: &Identity) -> String {
+    if let Some(email) = identity.email.as_deref().filter(|s| !s.trim().is_empty()) {
+        format!("agy:{}:email:{}", config.instance_id(), email.to_lowercase())
+    } else {
+        format!("agy:{}:pending:{}", config.instance_id(), identity.scope)
+    }
+}
+
+fn identity_to_account_record(
+    instance_id: &str,
+    account: &Identity,
+) -> crate::account_profile::AccountProfileRecord {
+    let account_scope = antigravity_account_scope(&account.config, account);
+    let profile_id = crate::account_profile::account_profile_id(instance_id, &account_scope);
+    let (email, plan) = format_account_profile(account);
+    let now = now_ms();
+    crate::account_profile::AccountProfileRecord {
+        profile_id,
+        backend: "antigravity".to_owned(),
+        instance_id: instance_id.to_owned(),
+        account_scope,
+        email,
+        plan,
+        subscription_type: account.tier().map(str::to_owned),
+        status: if account.signed_out {
+            "signed_out".to_owned()
+        } else {
+            "active".to_owned()
+        },
+        observed_at: account.native_at.max(account.tier_at).max(account.changed_at),
+        rpc_verified_at: account.tier_at,
+        last_used_at: now,
+        metadata: serde_json::json!({
+            "config": account.config,
+            "desktop": account.desktop,
+            "scope": account.scope,
+            "nativeAt": account.native_at,
+            "tier": account.tier,
+            "tierAt": account.tier_at,
+            "changedAt": account.changed_at,
+        }),
+    }
+}
+
+fn identity_from_account_record(
+    record: &crate::account_profile::AccountProfileRecord,
+    cfg: &EnvConfig,
+) -> Option<Identity> {
+    if record.backend != "antigravity" {
+        return None;
+    }
+    let stored_cfg: EnvConfig =
+        serde_json::from_value(record.metadata.get("config")?.clone()).ok()?;
+    if stored_cfg != *cfg {
+        return None;
+    }
+    let scope = record.metadata["scope"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let desktop = record.metadata["desktop"].as_str().map(str::to_owned);
+    let tier = record.metadata["tier"]
+        .as_str()
+        .or(record.subscription_type.as_deref())
+        .map(str::to_owned);
+    Some(Identity {
+        config: stored_cfg,
+        desktop,
+        scope,
+        email: record.email.clone(),
+        native_at: record.metadata["nativeAt"].as_u64().unwrap_or(record.observed_at),
+        tier,
+        tier_at: record.metadata["tierAt"].as_u64().unwrap_or(record.rpc_verified_at),
+        signed_out: record.is_signed_out(),
+        changed_at: record.metadata["changedAt"].as_u64().unwrap_or(0),
+        desktop_stamp: None,
+    })
 }
 
 impl Antigravity {
@@ -260,24 +357,7 @@ impl Antigravity {
         config: &EnvConfig,
     ) -> (Option<String>, Option<String>) {
         let identity = self.quota_identity(config).await;
-        if identity.signed_out {
-            return (None, None);
-        }
-        let email = identity.email.clone();
-        let plan = identity.tier().map(|raw| {
-            let trimmed = raw.trim();
-            let stripped = trimmed
-                .strip_prefix("Google AI ")
-                .or_else(|| trimmed.strip_prefix("google ai "))
-                .unwrap_or(trimmed)
-                .trim();
-            if stripped.is_empty() {
-                trimmed.to_owned()
-            } else {
-                stripped.to_owned()
-            }
-        });
-        (email, plan)
+        format_account_profile(&identity)
     }
 
     pub(super) async fn update_quota_identity(
@@ -289,35 +369,76 @@ impl Antigravity {
         let gate = self.lock(&format!("quota-identity:{id}")).await;
         let _guard = gate.lock().await;
         let app = self.app_login_path(config).await;
-        let path = self
-            .directory
-            .join(format!("antigravity-account-{}.json", crate::hash(&id)));
+        let dir = self.directory.clone();
         let cached = self.quota_identities.lock().await.get(&id).cloned();
         let cfg = config.clone();
-        let (mut account, changed) = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || {
-                let stamp=app.as_ref().and_then(|p|{
-                    let m=p.symlink_metadata().ok()?;
-                    (m.is_file() && m.len()<=2*1024*1024 && p.parent()?.symlink_metadata().ok()?.is_dir())
-                        .then_some((p.clone(),m.len(),m.modified().ok()?))
-                });
-                let desktop = if stamp.is_some() && cached.as_ref().is_some_and(|i|i.desktop_stamp==stamp) {
-                    cached.as_ref().and_then(|i|i.desktop.clone())
-                } else {
-                    app.as_deref().and_then(app_email)
-                };
-                let previous=cached.or_else(|| read_json::<Identity>(&path,4096));
-                let first=previous.is_none() && desktop.is_some();
-                let mut account = previous
-                    .unwrap_or_else(|| Identity::new(&cfg, desktop.clone()));
-                let changed = account.reconcile(&cfg, desktop) || first;
-                account.desktop_stamp=stamp;
-                (account, changed)
-            }
-        })
-        .await
-        .unwrap_or_else(|_| (Identity::new(config, None), false));
+        let (mut account, changed, previous_profile, prev_pending_profile_id) =
+            tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                let id_read = id.clone();
+                move || {
+                    let stamp = app.as_ref().and_then(|p| {
+                        let m = p.symlink_metadata().ok()?;
+                        (m.is_file()
+                            && m.len() <= 2 * 1024 * 1024
+                            && p.parent()?.symlink_metadata().ok()?.is_dir())
+                        .then_some((p.clone(), m.len(), m.modified().ok()?))
+                    });
+                    let desktop = if stamp.is_some()
+                        && cached.as_ref().is_some_and(|i| i.desktop_stamp == stamp)
+                    {
+                        cached.as_ref().and_then(|i| i.desktop.clone())
+                    } else {
+                        app.as_deref().and_then(app_email)
+                    };
+                    let previous = cached.or_else(|| {
+                        crate::account_profile::read_active_account(&dir, &id_read)
+                            .ok()
+                            .flatten()
+                            .and_then(|record| identity_from_account_record(&record, &cfg))
+                    });
+                    let previous_profile = previous.as_ref().map(format_account_profile);
+                    let prev_pending_id = previous.as_ref().and_then(|prev| {
+                        prev.email.is_none().then(|| {
+                            let scope = antigravity_account_scope(&cfg, prev);
+                            crate::account_profile::account_profile_id(&id_read, &scope)
+                        })
+                    });
+                    let first = previous.is_none() && desktop.is_some();
+                    // 多账号无缝切回：若桌面登录邮箱切换到另一个已存档历史账号，直接恢复其原 scope、等级与额度绑定。
+                    let switched_to_stored = desktop.as_deref().and_then(|mail| {
+                        let changing_user = previous
+                            .as_ref()
+                            .is_none_or(|prev| prev.desktop.as_deref() != Some(mail));
+                        if !changing_user {
+                            return None;
+                        }
+                        let target_scope =
+                            format!("agy:{}:email:{}", cfg.instance_id(), mail.to_lowercase());
+                        crate::account_profile::find_account_by_scope(&dir, &id_read, &target_scope)
+                            .ok()
+                            .flatten()
+                            .filter(|record| !record.is_signed_out())
+                            .and_then(|record| identity_from_account_record(&record, &cfg))
+                            .map(|mut restored| {
+                                restored.desktop = desktop.clone();
+                                restored
+                            })
+                    });
+                    let (mut account, changed) = if let Some(restored) = switched_to_stored {
+                        (restored, true)
+                    } else {
+                        let mut account =
+                            previous.unwrap_or_else(|| Identity::new(&cfg, desktop.clone()));
+                        let changed = account.reconcile(&cfg, desktop) || first;
+                        (account, changed)
+                    };
+                    account.desktop_stamp = stamp;
+                    (account, changed, previous_profile, prev_pending_id)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| (Identity::new(config, None), false, None, None));
         let updated = if let Some((scope, who, tier, logout)) = observation
             && scope == account.scope
         {
@@ -327,9 +448,33 @@ impl Antigravity {
         };
         if changed || updated {
             let write = account.clone();
+            let id_write = id.clone();
+            let cleanup_pending = prev_pending_profile_id.filter(|_| write.email.is_some());
             let saved = tokio::task::spawn_blocking(move || {
-                serde_json::to_vec(&write)
-                    .is_ok_and(|bytes| crate::settings::atomic_write(&path, &bytes).is_ok())
+                if write.signed_out {
+                    let record = identity_to_account_record(&id_write, &write);
+                    crate::account_profile::mark_active_account_signed_out(
+                        &dir,
+                        &id_write,
+                        "antigravity",
+                        record.metadata,
+                    )
+                    .is_ok()
+                } else {
+                    let record = identity_to_account_record(&id_write, &write);
+                    let ok = crate::account_profile::upsert_active_account(&dir, record.clone()).is_ok();
+                    if ok
+                        && let Some(old_pending) = cleanup_pending
+                        && old_pending != record.profile_id
+                    {
+                        let _ = crate::account_profile::remove_account_profile(
+                            &dir,
+                            &id_write,
+                            &old_pending,
+                        );
+                    }
+                    ok
+                }
             })
             .await;
             if !matches!(saved, Ok(true)) {
@@ -339,14 +484,31 @@ impl Antigravity {
                 );
             }
         }
-        let binding=crate::quota_snapshot::binding("antigravity",config);
-        self.quota_snapshots.bind(&binding,&account.scope,
-            account.email.is_some() && !account.signed_out);
-        if account.signed_out && (changed || updated) {self.quota_snapshots.clear(&binding,&account.scope);}
+        let binding = crate::quota_snapshot::binding("antigravity", config);
+        self.quota_snapshots.bind(
+            &binding,
+            &account.scope,
+            account.email.is_some() && !account.signed_out,
+        );
+        if account.signed_out && (changed || updated) {
+            self.quota_snapshots.clear(&binding, &account.scope);
+        }
+        let current_profile = format_account_profile(&account);
         self.quota_identities
             .lock()
             .await
-            .insert(id, account.clone());
+            .insert(id.clone(), account.clone());
+        // 当展示的账号邮箱或版本标签发生实质变化时，广播实例设置刷新事件，让多端已打开的设置页原地更新。
+        if (changed || updated)
+            && previous_profile.as_ref() != Some(&current_profile)
+            && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade)
+        {
+            controller.shared_settings.instance_settings_changed(
+                &controller,
+                &id,
+                &serde_json::json!({}),
+            );
+        }
         account
     }
 }

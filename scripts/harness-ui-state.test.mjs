@@ -22459,6 +22459,10 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   assert.equal(requests.length,3,"空额度响应和保持弹窗打开不会发起第二次读取");
   assert.equal(rawVm.runInContext("claudeUsageCache.get(claudeUsageState.key)?.profile?.accountEmail",context),
     "new.user@example.com","账号资料独立于额度窗口缓存");
+  tick += 8 * 24 * 60 * 60 * 1000;
+  rawVm.runInContext("rememberClaudeUsage(claudeUsageState)", context);
+  assert.equal(rawVm.runInContext("claudeUsageCache.get(claudeUsageState.key)?.profile?.accountEmail",context),
+    "new.user@example.com","账号资料超过 72 小时仍应长期保留复用，不按时间自动淘汰");
   context.document.hidden = true;
   tick += 60001;
   context.sync();

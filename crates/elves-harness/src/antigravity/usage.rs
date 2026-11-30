@@ -155,7 +155,156 @@ impl Antigravity {
         )
     }
 
-    async fn read_quota_account_usage(&self, config: &EnvConfig, owner: &Identity) -> Value {
+    /// 会话实例设置页入口：立即返回多端统一的持久化账号邮箱与订阅等级；
+    /// 当允许探测且数据为空（缺邮箱或版本）或距上次核对已超 24 小时定期复核周期时，
+    /// 后台触发所属实例的官方通道补齐/复核（缺邮箱或邮箱超期走 TUI+ACP，仅缺版本或版本超期走轻量 ACP），
+    /// 更新后由 `update_quota_identity` 广播刷新事件原地更新设置页，不阻塞当前页面渲染。
+    pub async fn account_profile_for_settings(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        allow_probe: bool,
+    ) -> (Option<String>, Option<String>) {
+        let identity = self.quota_identity(config).await;
+        let profile = super::quota_identity::format_account_profile(&identity);
+        if !allow_probe || !self.is_accepting() || config.validate().is_err() {
+            return profile;
+        }
+        let instance = config.instance_id();
+        let should_probe_full = if identity.signed_out {
+            // 桌面端显示存在登录账号且不在 10 分钟退避期时，打开设置页触发一次复核以支持终端重登后自愈。
+            identity.has_desktop_login()
+                && !self
+                    .quota_usage_cache
+                    .lock()
+                    .await
+                    .get(&instance)
+                    .is_some_and(|c| c.config == *config && c.checked.elapsed() < TIER_PROBE_RETRY)
+        } else {
+            identity.needs_email_revalidate()
+        };
+        if should_probe_full {
+            let recent = self
+                .quota_usage_cache
+                .lock()
+                .await
+                .get(&instance)
+                .is_some_and(|c| {
+                    c.config == *config
+                        && c.scope == identity.scope
+                        && c.checked.elapsed() < USAGE_REFRESH
+                });
+            if !recent {
+                let lock = self.lock(&format!("quota-usage:{instance}")).await;
+                if lock.try_lock().is_ok() {
+                    let (service, cfg, owner) = (Arc::clone(self), config.clone(), identity);
+                    tokio::spawn(async move {
+                        let _ = service.read_quota_account_usage(&cfg, &owner).await;
+                    });
+                }
+            }
+        } else if identity.needs_tier_revalidate() {
+            self.spawn_tier_revalidate(config, &identity.scope, identity.email.clone(), true)
+                .await;
+        }
+        profile
+    }
+
+    async fn spawn_tier_revalidate(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        expected_scope: &str,
+        expected_email: Option<String>,
+        record_cooldown: bool,
+    ) {
+        let instance = config.instance_id();
+        if record_cooldown {
+            let in_cooldown = self
+                .quota_usage_cache
+                .lock()
+                .await
+                .get(&instance)
+                .filter(|entry| entry.config == *config)
+                .and_then(|entry| entry.tier_probe.as_ref())
+                .is_some_and(|(probed_scope, at)| {
+                    probed_scope == expected_scope && at.elapsed() < TIER_PROBE_RETRY
+                });
+            if in_cooldown {
+                return;
+            }
+        }
+        let lock = self.lock(&format!("quota-tier:{instance}")).await;
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let (service, cfg, scope) = (
+            Arc::clone(self),
+            config.clone(),
+            expected_scope.to_owned(),
+        );
+        tokio::spawn(async move {
+            let lock = service.lock(&format!("quota-tier:{instance}")).await;
+            let _guard = lock.lock().await;
+            if record_cooldown {
+                let now = Instant::now();
+                let mut cache = service.quota_usage_cache.lock().await;
+                if let Some(entry) = cache.get_mut(&instance).filter(|e| e.config == cfg) {
+                    if entry
+                        .tier_probe
+                        .as_ref()
+                        .is_some_and(|(s, at)| s == &scope && at.elapsed() < TIER_PROBE_RETRY)
+                    {
+                        return;
+                    }
+                    entry.tier_probe = Some((scope.clone(), now));
+                } else {
+                    cache.insert(
+                        instance.clone(),
+                        CachedQuotaUsage {
+                            config: cfg.clone(),
+                            scope: scope.clone(),
+                            checked: now.checked_sub(USAGE_REFRESH).unwrap_or(now),
+                            retained: None,
+                            failure: Value::Null,
+                            tier_probe: Some((scope.clone(), now)),
+                        },
+                    );
+                }
+            }
+            match probe_quota_tier_acp(&cfg).await {
+                Ok((acp_email, Some(acp_tier))) => {
+                    if acp_email
+                        .as_ref()
+                        .is_none_or(|who| Some(who) == expected_email.as_ref())
+                    {
+                        let _ = service
+                            .update_quota_identity(
+                                &cfg,
+                                Some((&scope, acp_email, Some(acp_tier.as_str()), false)),
+                            )
+                            .await;
+                    }
+                }
+                Ok((_, None)) => {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_tier_probe_empty",
+                        json!({ "instanceId": instance }),
+                    );
+                }
+                Err(err) => {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_tier_probe_failed",
+                        json!({ "instanceId": instance, "error": format!("{err:#}") }),
+                    );
+                }
+            }
+        });
+    }
+
+    async fn read_quota_account_usage(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        owner: &Identity,
+    ) -> Value {
         let instance = config.instance_id();
         let lock = self.lock(&format!("quota-usage:{instance}")).await;
         let _guard = lock.lock().await;
@@ -205,8 +354,8 @@ impl Antigravity {
                 }
                 expected = renewed.scope.clone();
                 // 用户明确要求通过两个官方通道分别补齐账号和版本：
-                // 当后台 TUI statusLine 未提供 plan_tier 且同账号尚无有效等级缓存时，
-                // 通过隔离的官方 ACP authenticate 补齐 _meta.antigravity.tier（失败按 10 分钟退避，不影响额度返回）。
+                // - 首次缺等级时同步补齐一次，确保首次弹窗即展示完整等级；
+                // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
                 if renewed.tier().is_none() {
                     let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
                         probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
@@ -240,6 +389,15 @@ impl Antigravity {
                                 );
                             }
                         }
+                    }
+                } else if renewed.needs_tier_revalidate() {
+                    let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+                        probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
+                    });
+                    if !in_cooldown {
+                        tier_probe = Some((expected.clone(), Instant::now()));
+                        self.spawn_tier_revalidate(config, &expected, renewed.email.clone(), false)
+                            .await;
                     }
                 }
                 let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
@@ -704,9 +862,8 @@ fn cached_quota_usage(
 ) -> (bool, Value) {
     let cached = cached.filter(|c| c.config == *config && c.scope == scope);
     let recent = cached.is_some_and(|c| c.checked.elapsed() < USAGE_REFRESH);
-    let retained = cached
-        .and_then(|c| c.retained.as_ref())
-        .filter(|usage| within_retention(usage["observedAtMs"].as_u64()));
+    // 完整额度观测长期保留，不因超过 72 小时自动丢弃；60 秒刷新周期仍由 recent 控制。
+    let retained = cached.and_then(|c| c.retained.as_ref());
     (recent, retained.cloned().unwrap_or(Value::Null))
 }
 
@@ -1192,7 +1349,7 @@ mod tests {
         assert!(switched.tier().is_none(), "换号必须清除上一账号的订阅等级");
         assert_ne!(switched.scope, tui_confirmed.scope);
 
-        // 3. 复现历史旧版已落盘的半恢复死锁文件（desktop 有值、signedOut=false、email/tier 全空）可自动自愈。
+        // 3. 复现已落盘的半恢复空邮箱记录（desktop 有值、status=active、email/tier 全空）可经双通道自动自愈。
         let stuck_dir = tempfile::tempdir().unwrap();
         let stuck_root = stuck_dir.path();
         let stuck_app = stuck_root.join("fixture-agy/app_storage.json");
@@ -1202,24 +1359,34 @@ mod tests {
             json!({"agy.onboarding.lastLoginUsername":"junxin6376@gmail.com"}).to_string(),
         )
         .unwrap();
-        let cache_path = stuck_root.join(format!(
-            "antigravity-account-{}.json",
-            crate::hash(&cfg.instance_id())
-        ));
-        std::fs::write(
-            &cache_path,
-            json!({
-                "config": cfg,
-                "desktop": "junxin6376@gmail.com",
-                "scope": "stuck-scope-1",
-                "email": null,
-                "nativeAt": 0,
-                "tier": null,
-                "tierAt": 0,
-                "signedOut": false,
-                "changedAt": 1796004074272u64
-            })
-            .to_string(),
+        let stuck_scope = format!("agy:{}:pending:stuck-scope-1", cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            stuck_root,
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &cfg.instance_id(),
+                    &stuck_scope,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: cfg.instance_id(),
+                account_scope: stuck_scope,
+                email: None,
+                plan: None,
+                subscription_type: None,
+                status: "active".to_owned(),
+                observed_at: 0,
+                rpc_verified_at: 0,
+                last_used_at: 1796004074272u64,
+                metadata: json!({
+                    "config": cfg,
+                    "desktop": "junxin6376@gmail.com",
+                    "scope": "stuck-scope-1",
+                    "nativeAt": 0,
+                    "tier": null,
+                    "tierAt": 0,
+                    "changedAt": 1796004074272u64
+                }),
+            },
         )
         .unwrap();
         let stuck_service = Antigravity::new(stuck_root).unwrap();
@@ -1245,8 +1412,185 @@ mod tests {
             .await;
         assert_eq!(after_tui.email.as_deref(), Some("junxin6376@gmail.com"));
         assert_eq!(after_tui.tier(), Some("Google AI Ultra"));
+
+        // 4. 账号与版本标签作为多端统一持久数据，超过 72 小时（例如 8 天）仍保留展示，
+        // 仅标记需定期复核，绝不自动清空；重启重新打开仍完整复用。
+        let aged_dir = tempfile::tempdir().unwrap();
+        let aged_root = aged_dir.path();
+        let wsl_cfg = EnvConfig {
+            distribution: "Ubuntu".into(),
+            user: "dev".into(),
+            executable: "/usr/local/bin/agy".into(),
+        };
+        let eight_days_ago = now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000);
+        let aged_scope = format!("agy:{}:email:wsl.user@example.test", wsl_cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            aged_root,
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &aged_scope,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: aged_scope,
+                email: Some("wsl.user@example.test".to_owned()),
+                plan: Some("Ultra".to_owned()),
+                subscription_type: Some("Google AI Ultra".to_owned()),
+                status: "active".to_owned(),
+                observed_at: eight_days_ago,
+                rpc_verified_at: eight_days_ago,
+                last_used_at: eight_days_ago,
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "wsl-persistent-scope",
+                    "nativeAt": eight_days_ago,
+                    "tier": "Google AI Ultra",
+                    "tierAt": eight_days_ago,
+                    "changedAt": eight_days_ago
+                }),
+            },
+        )
+        .unwrap();
+        let aged_service = Antigravity::new(aged_root).unwrap();
+        let aged_identity = aged_service.quota_identity(&wsl_cfg).await;
+        assert_eq!(aged_identity.email.as_deref(), Some("wsl.user@example.test"));
+        assert_eq!(aged_identity.tier(), Some("Google AI Ultra"));
+        assert!(aged_identity.needs_email_revalidate());
+        assert!(aged_identity.needs_tier_revalidate());
+        assert_eq!(
+            aged_service
+                .account_profile_for_settings(&wsl_cfg, false)
+                .await,
+            (Some("wsl.user@example.test".to_owned()), Some("Ultra".to_owned())),
+            "只读读取超过 72 小时的持久化账号与版本仍应直接复用展示"
+        );
+        let restarted_aged = Antigravity::new(aged_root).unwrap();
+        assert_eq!(
+            restarted_aged
+                .account_profile_for_settings(&wsl_cfg, false)
+                .await,
+            (Some("wsl.user@example.test".to_owned()), Some("Ultra".to_owned())),
+            "重启应直接从正式表 account_profiles 恢复账号与版本"
+        );
+        // 验证全新实例（root）写入 SQLite 正式表（且多账号共存，不创建散落 JSON）。
+        let root_accounts =
+            crate::account_profile::list_account_profiles(root, &cfg.instance_id()).unwrap();
+        assert!(
+            root_accounts.len() >= 2,
+            "同实例换号后应保留多个历史账号档案供切换不丢数据"
+        );
+        assert!(
+            !root
+                .join(format!("antigravity-account-{}.json", crate::hash(&cfg.instance_id())))
+                .exists(),
+            "统一存入 SQLite 后不得再生成散落 antigravity-account-*.json 文件"
+        );
         service.release().await;
         stuck_service.release().await;
+        aged_service.release().await;
+        restarted_aged.release().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn settings_open_triggers_background_tier_and_email_fill_for_logged_in_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app,
+            json!({"agy.onboarding.lastLoginUsername":"settings.user@example.test"}).to_string(),
+        )
+        .unwrap();
+        let cli = root.join("fake-agy.cmd");
+        std::fs::write(
+            &cli,
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-acp.ps1"),
+            r#"
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $req = $line | ConvertFrom-Json
+  if ($req.method -eq 'initialize') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
+  } elseif ($req.method -eq 'session/list') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
+  } elseif ($req.method -eq 'authenticate') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-ultra'; name='Google AI Ultra' } } } } }
+  } else { continue }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
+  [Console]::Out.Flush()
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake.ps1"),
+            r#"
+$script:boot = $true
+function Publish-Quota {
+  $data = @{
+    email = 'settings.user@example.test'
+    agent_state = 'idle'
+    conversation_id = ''
+    quota = @{
+      'gemini-5h' = @{ remaining_fraction = 0.8; reset_time = '1970-01-01T00:00:00Z' }
+      'gemini-weekly' = @{ remaining_fraction = 0.7; reset_time = '1970-01-01T00:00:00Z' }
+    }
+  }
+  if ($script:boot) { $data.quota = @{}; $data.email = ''; $script:boot = $false }
+  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 10 -Compress), [Text.UTF8Encoding]::new($false))
+}
+[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
+Start-Sleep -Milliseconds 120
+Publish-Quota
+$text = ''
+while ($true) {
+  $key = [Console]::ReadKey($true)
+  if ([int]$key.KeyChar -eq 3) { exit }
+  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
+  if ($key.Key -eq 'Enter') {
+    if ($text -eq '/usage') {
+      Publish-Quota
+      [Console]::WriteLine('Models & Quota')
+    }
+    $text = ''
+  } else { $text += $key.KeyChar }
+}
+"#,
+        )
+        .unwrap();
+        let cfg = EnvConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+        // 未使用会话，直接打开设置页：先立即返回已知桌面邮箱，后台触发双通道补齐版本标签。
+        let first = service.account_profile_for_settings(&cfg, true).await;
+        assert_eq!(first, (Some("settings.user@example.test".to_owned()), None));
+        let mut resolved = first;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            resolved = service.cached_account_profile(&cfg).await;
+            if resolved.1.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            resolved,
+            (
+                Some("settings.user@example.test".to_owned()),
+                Some("Ultra".to_owned())
+            ),
+            "设置页在未打开过会话时应主动后台补齐官方版本标签"
+        );
+        service.release().await;
     }
 
     #[cfg(windows)]
@@ -1412,25 +1756,35 @@ while ($true) {
             executable: exe.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        // 预置旧版卡死的空邮箱/空等级缓存，验证双通道可自动自愈。
-        let cache_path = dir.path().join(format!(
-            "antigravity-account-{}.json",
-            crate::hash(&cfg.instance_id())
-        ));
-        std::fs::write(
-            &cache_path,
-            json!({
-                "config": cfg,
-                "desktop": null,
-                "scope": "live-stuck-scope",
-                "email": null,
-                "nativeAt": 0,
-                "tier": null,
-                "tierAt": 0,
-                "signedOut": false,
-                "changedAt": 1796004074272u64
-            })
-            .to_string(),
+        // 预置空的半恢复账号记录，验证真实双通道可自动补齐邮箱与版本。
+        let live_scope = format!("agy:{}:pending:live-stuck-scope", cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &cfg.instance_id(),
+                    &live_scope,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: cfg.instance_id(),
+                account_scope: live_scope,
+                email: None,
+                plan: None,
+                subscription_type: None,
+                status: "active".to_owned(),
+                observed_at: 0,
+                rpc_verified_at: 0,
+                last_used_at: 1796004074272u64,
+                metadata: json!({
+                    "config": cfg,
+                    "desktop": null,
+                    "scope": "live-stuck-scope",
+                    "nativeAt": 0,
+                    "tier": null,
+                    "tierAt": 0,
+                    "changedAt": 1796004074272u64
+                }),
+            },
         )
         .unwrap();
         let service = Antigravity::new(dir.path()).unwrap();

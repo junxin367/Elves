@@ -608,6 +608,7 @@ pub(super) struct Claude {
     lifecycle_gate: RwLock<()>,
     // 用户要求账号额度按 WSL 实例隔离；只缓存白名单百分比与重置时间，不保存登录凭据。
     subscription_usage_cache: Mutex<HashMap<String, subscription_usage::CachedUsage>>,
+    account_profiles: Mutex<HashMap<String, subscription_usage::AccountProfile>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
     local_usage_cache: Mutex<HashMap<String, subscription_usage::CachedLocalUsage>>,
     requests: Mutex<HashMap<String, BTreeMap<String, Value>>>,
@@ -712,6 +713,7 @@ impl Claude {
             reconnect_enabled: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
             subscription_usage_cache: Mutex::new(HashMap::new()),
+            account_profiles: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
             local_usage_cache: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
@@ -2514,6 +2516,9 @@ impl Claude {
                     "clients":c.native_clients,"pending":pending,"native_control":c.native_control})
             } else {json!({"subtype":"initialize"})}, None)
             .await?;
+        // 触发式更新：会话或模型目录启动时原生 initialize 已返回所属 WSL 账号信息，顺带更新持久化账号档案并在缺失版本标签时按需补齐。
+        self.observe_native_account_init(&c.config, &process.initialization)
+            .await;
         Ok(Arc::new(process))
     }
 

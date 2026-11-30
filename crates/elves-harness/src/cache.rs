@@ -10,6 +10,9 @@ use tokio::sync::Mutex;
 
 // 用户要求多端共享 60 秒刷新与失败退避；AGY 自动读取复用所属实例的后台 TUI。
 pub(crate) const QUOTA_REFRESH: Duration = Duration::from_secs(60);
+// 账号与版本标签属于低频变化的多端统一持久数据，仅在显式退出/换号/切 API/配置变更时失效；
+// 若期间未通过会话、目录探测等自然路径触发更新，则按 24 小时周期在后台静默复核，复核期间继续展示已有数据。
+pub(crate) const ACCOUNT_PROFILE_REVALIDATE_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const QUOTA_PROFILE_MAX_AGE_MS: u64 = 72 * 60 * 60 * 1000;
 pub(crate) const PRICE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const PRICE_RETRY: Duration = Duration::from_secs(5 * 60);

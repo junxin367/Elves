@@ -330,6 +330,23 @@ pub(crate) struct Snapshots {
     slots: Mutex<HashMap<String, Entry>>,
     errors: Mutex<HashMap<String, String>>,
 }
+/// 多账号隔离额度键：同一实例下每个已核对账号（`scope`）拥有独立的 `quota_observations` 记录，
+/// 切换账号或切至 API 模式后不丢失原账号历史完整额度，切回原账号可立即按 `(binding, scope)` 恢复。
+pub(crate) fn scoped_key(binding: &str, scope: &str) -> String {
+    format!("{binding}::{scope}")
+}
+
+/// 校验 `Domain::Quota` 磁盘键与记录体是否严格匹配正式多账号隔离键 `binding::scope`。
+pub(crate) fn record_key_matches(key: &str, record: &Value) -> bool {
+    let Some(binding) = record["binding"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(scope) = record["scope"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    key == scoped_key(binding, scope)
+}
+
 impl Snapshots {
     pub(crate) fn new(root: &Path) -> Self {
         Self {
@@ -339,18 +356,29 @@ impl Snapshots {
         }
     }
     fn disk(&self, id: &str, scope: &str) -> anyhow::Result<Option<Value>> {
-        let Some(v) = crate::storage::Database::open(&self.root)?.record(crate::storage::Domain::Quota, id)?
-            else { return Ok(None) };
+        if scope.is_empty() {
+            return Ok(None);
+        }
+        let db = crate::storage::Database::open(&self.root)?;
+        let Some(v) = db.record(crate::storage::Domain::Quota, &scoped_key(id, scope))? else {
+            return Ok(None);
+        };
         validate_storage(&v)?;
         // 用户要求保留原额度观测：损坏身份不能冒充换号并删除记录；
-        // 只有完整有效且属于本实例的旧账号记录才允许按已核对的新账号清除。
-        anyhow::ensure!(v["binding"] == id, "额度快照绑定与记录身份不符，原记录未覆盖");
-        if v["scope"] != scope { return Ok(None); }
+        // 只有完整有效且属于本实例和当前账号的记录才允许读取。
+        anyhow::ensure!(
+            v["binding"] == id && v["scope"] == scope,
+            "额度快照绑定与记录身份不符，原记录未覆盖"
+        );
         let mut usage = v["usage"].clone();
-        if usage.is_null() { return Ok(None); }
+        if usage.is_null() {
+            return Ok(None);
+        }
         usage["historical"] = json!(true);
         if let Some(groups) = usage.get_mut("groups").and_then(Value::as_array_mut) {
-            for group in groups { group["historical"] = json!(true); }
+            for group in groups {
+                group["historical"] = json!(true);
+            }
         }
         Ok(Some(usage))
     }
@@ -359,14 +387,21 @@ impl Snapshots {
             .map(|message| crate::cache::failure("storage_failed", message.clone())).unwrap_or(Value::Null)
     }
     fn save(&self, id: &str, e: &mut Entry) {
-        // 用户要求完整额度跨升级保留：这是业务观测记录，不进入普通缓存的容量/72 小时淘汰。
-        // 已有明确的新观测或清除意图后，不再用重读的旧磁盘值覆盖它。
+        // 用户要求完整额度跨升级且跨多账号切换保留：这是业务观测记录，按 `(binding, scope)` 独立存盘，
+        // 不进入普通缓存的容量/72 小时淘汰，也不会因换号或切 API 模式抹掉其他账号的历史快照。
         e.read_failed_at = None;
+        if e.scope.is_empty() {
+            return;
+        }
+        let key = scoped_key(id, &e.scope);
         let record = json!({"binding":id,"scope":e.scope,"usage":e.usage});
         let result = (|| -> anyhow::Result<()> {
             anyhow::ensure!(serde_json::to_vec(&record)?.len() as u64 <= LIMIT, "完整额度记录超过 256 KiB");
-            crate::storage::Database::open(&self.root)?.set_record(crate::storage::Domain::Quota, id,
-                (e.durable && e.usage.is_object()).then_some(record))
+            crate::storage::Database::open(&self.root)?.set_record(
+                crate::storage::Domain::Quota,
+                &key,
+                (e.durable && e.usage.is_object()).then_some(record),
+            )
         })();
         e.write_pending = result.is_err();
         let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,19 +432,27 @@ impl Snapshots {
         if !read_failed {
             self.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         }
-        let mut e = Entry {
+        let e = Entry {
             scope: scope.into(),
             usage: on_disk.unwrap_or(Value::Null),
             durable,
             write_pending: false,
             read_failed_at: read_failed.then(Instant::now),
         };
-        if durable && e.usage.is_null() && !read_failed {
-            self.save(id, &mut e);
-        }
         let result = e.usage.clone();
         slots.insert(id.into(), e);
         result
+    }
+    /// 切换至 API 模式或停用当前槽位时，仅释放该实例内存中的活跃额度槽，保留 SQLite 中各账号的历史完整快照。
+    pub(crate) fn unbind_memory(&self, id: &str) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
     pub(crate) fn get(&self, id: &str, scope: &str) -> Value {
         self.slots
@@ -436,6 +479,21 @@ impl Snapshots {
             }
         }
     }
+    /// 显式清除指定实例与账号作用域的持久化额度快照（例如该账号显式退出或官方确认无额度），不影响同实例其他账号。
+    pub(crate) fn clear_scope(&self, id: &str, scope: &str) {
+        if scope.is_empty() {
+            return;
+        }
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.get(id).is_some_and(|e| e.scope == scope) {
+                slots.remove(id);
+            }
+        }
+        if let Ok(db) = crate::storage::Database::open(&self.root) {
+            let _ = db.set_record(crate::storage::Domain::Quota, &scoped_key(id, scope), None);
+        }
+    }
     // 身份改变后的迟到刷新和明细不能写入新账号；同一窗口的金额与 Token 可分别补齐。
     pub(crate) fn publish(&self, id: &str, scope: &str, new: &Value, details: bool) -> Value {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,6 +512,11 @@ impl Snapshots {
         }
         e.usage.clone()
     }
+    /// 只读读取本实例指定账号的持久化额度记录，不修改内存槽位或磁盘。
+    pub(crate) fn persisted_record_for_scope(&self, id: &str, scope: &str) -> Option<Value> {
+        self.disk(id, scope).ok().flatten()
+    }
+
     pub(crate) fn has_group(v: &Value, group: &str) -> bool {
         v["groups"]
             .as_array()
@@ -467,6 +530,7 @@ mod tests {
 
     #[test]
     fn storage_handoff_invalid_identity_does_not_delete_an_existing_quota_record() {
+        let key = scoped_key("instance", "account");
         for corrupted in [
             json!({"binding":"another-instance","scope":"account","usage":null}),
             json!({"binding":"instance","scope":"","usage":null}),
@@ -474,11 +538,16 @@ mod tests {
         ] {
             let directory = tempfile::tempdir().unwrap();
             let database = crate::storage::Database::open(directory.path()).unwrap();
-            database.set_record(crate::storage::Domain::Quota, "instance", Some(corrupted.clone())).unwrap();
+            database
+                .set_record(crate::storage::Domain::Quota, &key, Some(corrupted.clone()))
+                .unwrap();
             let store = Snapshots::new(directory.path());
             assert!(store.bind("instance", "account", true).is_null());
             assert_eq!(store.error("instance")["kind"], "storage_failed");
-            assert_eq!(database.record(crate::storage::Domain::Quota, "instance").unwrap(), Some(corrupted));
+            assert_eq!(
+                database.record(crate::storage::Domain::Quota, &key).unwrap(),
+                Some(corrupted)
+            );
         }
     }
 
@@ -505,18 +574,26 @@ mod tests {
     fn boundary_quota_read_failure_never_turns_into_a_pending_empty_write() {
         let directory = tempfile::tempdir().unwrap();
         let database = crate::storage::Database::open(directory.path()).unwrap();
+        let key = scoped_key("instance", "account");
         let broken = json!({"binding":"instance","scope":"account","usage":{
             "source":"claude-native-usage","observedAtMs":crate::now_ms(),
             "fiveHour":{"usedPercentage":10,"resetsAt":null}}});
-        database.set_record(crate::storage::Domain::Quota, "instance", Some(broken.clone())).unwrap();
+        database
+            .set_record(crate::storage::Domain::Quota, &key, Some(broken.clone()))
+            .unwrap();
         let store = Snapshots::new(directory.path());
         assert!(store.bind("instance", "account", true).is_null());
         assert!(store.publish("instance", "account", &broken["usage"], false).is_null());
         assert_eq!(store.error("instance")["kind"], "storage_failed");
-        assert_eq!(database.record(crate::storage::Domain::Quota, "instance").unwrap(), Some(broken.clone()));
+        assert_eq!(
+            database.record(crate::storage::Domain::Quota, &key).unwrap(),
+            Some(broken.clone())
+        );
         let mut restored = broken;
         restored["usage"]["sevenDay"] = json!({"usedPercentage":20,"resetsAt":null});
-        database.set_record(crate::storage::Domain::Quota, "instance", Some(restored.clone())).unwrap();
+        database
+            .set_record(crate::storage::Domain::Quota, &key, Some(restored.clone()))
+            .unwrap();
         assert!(store.bind("instance", "account", true).is_null(), "失败后不能因轮询立即重读");
         store.slots.lock().unwrap().get_mut("instance").unwrap().read_failed_at =
             Some(Instant::now() - crate::cache::QUOTA_REFRESH - std::time::Duration::from_secs(1));
@@ -565,14 +642,20 @@ mod tests {
         let next = store.publish(id, a, &next, false);
         assert_eq!(next["historical"], false);
         assert!(next["fiveHour"]["metrics"].is_null());
-        assert!(store.bind(id, b, true).is_null());
+        assert!(store.bind(id, b, true).is_null(), "换到新账号 B 时绝不展示账号 A 的旧额度");
         assert!(
             store.publish(id, a, &details, true).is_null(),
             "换号后的迟到结果不能写回"
         );
+        // 用户要求支持多账号切换不丢失原账号数据：切回账号 A 仍可恢复 A 自己的历史完整额度，
+        // 只有显式登出/清除账号 A（clear_scope）才从磁盘移除 A 的额度记录且不影响账号 B。
+        let back_to_a = Snapshots::new(dir.path()).bind(id, a, true);
+        assert_eq!(back_to_a["observedAtMs"], next["observedAtMs"]);
+        assert_eq!(back_to_a["historical"], true);
+        store.clear_scope(id, a);
         assert!(
             Snapshots::new(dir.path()).bind(id, a, true).is_null(),
-            "换号后磁盘不恢复旧授权"
+            "显式清除账号 A 后磁盘不再恢复 A 的额度"
         );
     }
 

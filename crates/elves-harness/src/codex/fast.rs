@@ -1,7 +1,14 @@
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
 use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
 
 use super::{CodexHarness, error, required};
 use crate::HarnessAuthorization;
+
+const CODEX_PROFILE_PROBE_RETRY: Duration = Duration::from_secs(600);
+static CODEX_PROFILE_PROBE_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn model<'a>(catalog: &'a Value, name: &str) -> Option<&'a Value> {
     let models = catalog["data"].as_array()?;
@@ -137,6 +144,17 @@ impl CodexHarness {
                     "reason":"当前引擎暂不能确认 Fast 的账号或管理员限制，请刷新后重试"});
             }
         };
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            let home = self.codex_home_dir().await;
+            crate::account_profile::observe_codex_account_read(
+                &controller.state_dir,
+                "codex:local",
+                &home,
+                &account,
+                Some(&controller),
+            )
+            .await;
+        }
         let known_account = matches!(
             account["account"]["type"].as_str(),
             Some("apiKey" | "apikey" | "chatgpt" | "chatgptAuthTokens")
@@ -164,6 +182,42 @@ impl CodexHarness {
             "reason":if available == true { "" } else if available.is_null() {
                 "暂不能确认当前 Fast 配置，请刷新后重试"
             } else { "当前账号或配置未开放 Fast" }})
+    }
+
+    /// 后台触发式复核 Codex 账号与版本标签（通过原生 `account/read`），按 10 分钟退避防止重复探测。
+    pub(crate) async fn spawn_account_profile_probe(self: &Arc<Self>, require_live: bool) {
+        if require_live && !self.runtime.has_live_connection().await {
+            return;
+        }
+        let gate = CODEX_PROFILE_PROBE_AT.get_or_init(|| Mutex::new(None));
+        {
+            let mut last = gate.lock().await;
+            if last.is_some_and(|at| at.elapsed() < CODEX_PROFILE_PROBE_RETRY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let harness = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(account) = harness
+                .runtime
+                .request("account/read", json!({"refreshToken": false}), None)
+                .await
+            else {
+                return;
+            };
+            if let Some(controller) = harness.controller.get().and_then(Weak::upgrade) {
+                let home = harness.codex_home_dir().await;
+                crate::account_profile::observe_codex_account_read(
+                    &controller.state_dir,
+                    "codex:local",
+                    &home,
+                    &account,
+                    Some(&controller),
+                )
+                .await;
+            }
+        });
     }
 
     pub(super) async fn fast_preference(&self, id: &str) -> bool {
