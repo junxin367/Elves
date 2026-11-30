@@ -511,9 +511,9 @@ function renderClaudeUsage() {
     claudeUsageState?.accountScope || "", ...windows.map(window => [window.key, window.remaining])]);
   if (trigger.dataset.usage !== signature) {
     trigger.dataset.usage = signature;
-    // 用户要求底部额度按“5h xx%  7d xx%”紧凑展示，去掉“剩余”前缀和窗口之间的圆点分隔符。
+    // 用户要求底部额度只按“5h xx%  7d xx%”紧凑展示：去掉窗口之间的圆点分隔符，且 5h 前不得出现“剩余”“上次记录”或任何描述词；
+    // 历史记录状态与原采集时间仅在点击展开的详情弹层和按钮读屏标签中保留。
     const nodes = [];
-    if (historical) nodes.push(element("span", "muted", "上次记录"));
     for (const window of windows) {
       const row = element("span", "claude-usage-window");
       row.append(element("span", "", window.short), element("span", "claude-usage-percent", `${window.remaining}%`));

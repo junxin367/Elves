@@ -2889,6 +2889,8 @@ test("额度刷新只回 7d 时冻结双窗口；拿到新一对后原子替换�
   const partial = h.usage(70);delete partial.fiveHour;partial.sevenDay.usedPercentage=80;
   reply(1,partial);await flush();
   assert.deepEqual(["5h","7d"].map(k=>usageBarPercent(h.trigger,k)),["60%","48%"]);
+  assert.deepEqual(Array.from(h.trigger.children, node => node.children[0]?.textContent), ["5h", "7d"],
+    "历史记录态底栏 5h 前不得出现“上次记录”或任何描述词");
   assert.equal(c.claudeUsageState.value.observedAtMs,at);
   assert.match(h.trigger.attributes["aria-label"],/上次记录/);
   h.advance(61000); c.syncClaudeUsage();
@@ -3275,6 +3277,8 @@ test("Claude 刷新在途时跨过重置时间保留完整历史，不恢复假�
   h.advance(72 * 60 * 60 * 1000 - 150000 + 1);
   c.renderClaudeUsage();
   assert.equal(h.trigger.hidden, false);
+  assert.deepEqual(Array.from(h.trigger.children, node => node.children[0]?.textContent), ["5h", "7d"],
+    "跨重置进入历史态后底栏仍只显示 5h 和 7d，不添加前缀描述词");
   assert.equal(usageBarPercent(h.trigger, "5h"), "76%");
   assert.equal(usageBarPercent(h.trigger, "7d"), "48%");
   assert.match(h.trigger.attributes["aria-label"], /上次记录/);
@@ -21402,6 +21406,7 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(trigger.hidden, false);
+  assert.deepEqual(Array.from(trigger.children, node => node.children[0]?.textContent), ["5h", "7d"]);
   assert.equal(usageBarPercent(trigger, "5h"), "84%");
   assert.equal(usageBarPercent(trigger, "7d"), "70%");
 

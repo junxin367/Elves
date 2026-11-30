@@ -435,8 +435,8 @@ html{scrollbar-color:var(--muted) transparent}
 @media(max-width:760px){.thread-ownership-banner{gap:8px;padding:12px;border-radius:20px}.thread-ownership-actions{padding-inline-start:8px}.thread-ownership-actions>.text-button{min-width:56px}}
 /* 用户确认额度放在输入框下方现有空位：20px 高度复用 .composer-area 已有的至少 20px 下边距。
  * 绝对定位不参与布局，禁止为额度增加 margin/padding/行高或移动输入框；右侧保持原内侧对齐。 */
-/* 用户要求额度底栏只显示“5h xx%  7d xx%”：去掉“剩余”前缀和中间圆点，单项名称与百分比保持 5px 间距，
- * 不改变底行高度或右侧对齐。 */
+/* 用户要求额度底栏只显示“5h xx%  7d xx%”：去掉中间圆点，且 5h 前不得显示“剩余”“上次记录”或任何描述词；
+ * 单项名称与百分比保持 5px 间距，不改变底行高度或右侧对齐。 */
 .composer-anchor>.claude-usage{position:absolute;top:100%;right:12px;display:flex;align-items:center;justify-content:flex-end;gap:5px;max-width:calc(100% - 24px);height:20px;min-height:0;margin:0;padding:0 2px;border:0;border-radius:0;background:transparent;color:var(--text);font:inherit;font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;cursor:pointer}
 .composer-anchor>.claude-usage:is(:hover,:active,[aria-expanded=true]){background:transparent}
 /* 用户确认“48tk/s 本轮 20步 1m 总 5m”放在输入框外侧左下方，与右侧额度共用既有 20px 空位。
