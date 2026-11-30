@@ -1,3 +1,4 @@
+import { isAndroidContainer } from "./platform.js";
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
 import { formatDurationMs } from "./format.js";
@@ -80,7 +81,7 @@ export function mountSessionMenu({
   trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", id);
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches;
-  // 用户要求手机和 PC 的会话菜单都保持展开；正文点击、关联页面进入及返回不自动收起，仅图标或生命周期清理关闭。
+  // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击主会话区域中菜单以外的位置应关闭。
   const pinned = () => true;
 
   function listen(target, name, handler, options) {
@@ -912,32 +913,110 @@ export function mountSessionMenu({
       event.preventDefault(); event.stopPropagation(); document.activeElement.click();
     }
   }, true);
+  // 用户要求手机端打开会话菜单后，点击主会话区域中菜单以外的位置关闭会话菜单，
+  // 且不得影响从会话菜单进入子页面后返回时的原有行为；PC（含缩窄的 Windows 独立客户端）保持原固定展开行为。
+  // 手机端判定与主导航一致：非独立客户端，且为 <=760px 窄屏、粗指针无悬停（兼顾手机横屏）或 Android 容器。
+  let outsideDismiss = null;
+  const isMobileOutsideDismiss = () => {
+    if (typeof globalThis.__ELVES_CLIENT__?.open === "function") return false;
+    const android = typeof isAndroidContainer === "function"
+      ? isAndroidContainer()
+      : typeof (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid)?.postMessage === "function";
+    if (android) return true;
+    if (!desktop()) return true;
+    return globalThis.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;
+  };
+  const canDismissOutside = rawTarget => {
+    if (!opened || suspended || covered || !isMobileOutsideDismiss()) return false;
+    const target = rawTarget?.nodeType === 1 ? rawTarget : rawTarget?.parentElement || rawTarget;
+    if (!target) return false;
+    if (layer.contains?.(target) || trigger.contains?.(target) || target === trigger) return false;
+    if (target.closest?.("#related-session-back, .session-tools-screen")) return false;
+    if (trigger.closest?.(".related-session-view") || readContext?.()?.sideThreadView) return false;
+    const conversation = trigger.closest?.(".conversation");
+    if (!conversation || conversation.inert || conversation.closest?.("[inert], .related-session-view")) return false;
+    if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+      // 变更、文件、任务记录、新建侧边等待页等手机全屏子页或模态弹窗覆盖期间，不关闭下层会话菜单。
+      const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden])") || [];
+      for (const screen of screens) {
+        if (!screen.closest?.(".workspace-reader-view")) return false;
+      }
+      if (document.querySelector("dialog[open]")) return false;
+    }
+    return conversation.contains?.(target) === true;
+  };
   listen(window, "pointerdown", event => {
     if (!press && event.isPrimary !== false) { suppressedClick = null; blockedContext = null; }
     if (press && event.pointerId !== press.pointerId) cancelPress({ suppress: true, blockContext: true });
+    const primary = event.isPrimary !== false && (event.button == null || event.button === 0);
+    if (outsideDismiss && !outsideDismiss.completedAt && outsideDismiss.pointerId !== event.pointerId) {
+      outsideDismiss.eligible = false;
+    } else {
+      // 按下时即判定是否属于主会话区菜单外轻点，避免长按、滑屏、双指缩放、点击入口或子页返回触发误关。
+      outsideDismiss = {
+        pointerId: event.pointerId,
+        x: Number(event.clientX) || 0,
+        y: Number(event.clientY) || 0,
+        startedAt: Date.now(),
+        completedAt: 0,
+        eligible: primary && canDismissOutside(event.target),
+      };
+    }
     if (opened && !actionMenu.hidden && !actionMenu.contains(event.target)) hideContext();
   }, true);
   listen(window, "pointermove", event => {
+    if (outsideDismiss && outsideDismiss.pointerId === event.pointerId
+        && Math.hypot((Number(event.clientX) || 0) - outsideDismiss.x, (Number(event.clientY) || 0) - outsideDismiss.y) > 10) {
+      outsideDismiss.eligible = false;
+    }
     if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) {
       cancelPress({ suppress: true, blockContext: true });
     }
   }, true);
   const finishPress = event => {
+    if (outsideDismiss && outsideDismiss.pointerId === event.pointerId) {
+      const current = outsideDismiss;
+      const moved = Math.hypot((Number(event.clientX) || 0) - current.x, (Number(event.clientY) || 0) - current.y) > 10;
+      if (event.type === "pointercancel" || moved || Date.now() - current.startedAt >= 500) {
+        current.eligible = false;
+      }
+      if (event.type === "pointerup" && current.eligible && canDismissOutside(event.target)) {
+        // 触控轻点在 pointerup 立即关闭（兼顾 iOS Safari 点击普通空白区不派发 click 的行为），
+        // 不拦截原事件且不将焦点抢回菜单入口，避免打断主会话输入框或按钮操作。
+        outsideDismiss = null;
+        close(false, true);
+      } else if (event.type === "pointercancel") {
+        outsideDismiss = null;
+      } else {
+        current.completedAt = Date.now();
+      }
+    }
     if (!press || event.pointerId !== press.pointerId) return;
     if (press.opened) { event.preventDefault(); event.stopImmediatePropagation(); }
     cancelPress({ suppress: press.opened || event.type === "pointercancel" });
   };
   listen(window, "pointerup", finishPress, true);
   listen(window, "pointercancel", finishPress, true);
+  listen(window, "contextmenu", () => {
+    if (outsideDismiss) outsideDismiss.eligible = false;
+  }, true);
   listen(window, "click", event => {
-    if (!suppressedClick) return;
-    const suppressed = suppressedClick;
-    if (Date.now() > suppressed.until) { suppressedClick = null; return; }
-    if (suppressed.button.contains(event.target)) {
-      suppressedClick = null; event.preventDefault(); event.stopImmediatePropagation();
+    if (suppressedClick) {
+      const suppressed = suppressedClick;
+      if (Date.now() > suppressed.until) { suppressedClick = null; }
+      else if (suppressed.button.contains(event.target)) {
+        suppressedClick = null; event.preventDefault(); event.stopImmediatePropagation();
+        outsideDismiss = null;
+        return;
+      }
     }
+    const pointer = outsideDismiss;
+    outsideDismiss = null;
+    if (pointer && !pointer.eligible && (!pointer.completedAt || Date.now() - pointer.completedAt < 1000)) return;
+    if (canDismissOutside(event.target)) close(false, true);
   }, true);
   listen(window, "scroll", event => {
+    if (outsideDismiss) outsideDismiss.eligible = false;
     cancelPress({ suppress: true, blockContext: true });
     if (opened && !layer.contains(event.target)) fit();
   }, true);
@@ -949,7 +1028,10 @@ export function mountSessionMenu({
   if (window.visualViewport) {
     listen(window.visualViewport, "resize", fit); listen(window.visualViewport, "scroll", fit);
   }
-  listen(window, "blur", () => cancelPress({ suppress: true, blockContext: true }));
+  listen(window, "blur", () => {
+    outsideDismiss = null;
+    cancelPress({ suppress: true, blockContext: true });
+  });
   listen(document, "visibilitychange", () => {
     if (document.hidden) { stopPositionTracking(); close(); }
     else if (opened && !suspended) { fit(); startPositionTracking(); }

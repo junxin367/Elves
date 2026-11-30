@@ -5076,30 +5076,353 @@ test("手机和 PC 会话菜单的普通操作保持展开，图标切换及生�
   }
 });
 
-test("手机与 PC 点击正文、返回按钮或菜单内容均不自动隐藏会话菜单", () => {
-  for (const desktop of [true, false]) {
-    for (const sideThreadView of [true, false]) {
-      for (const target of ["page", "back", "menu", "trigger"]) {
-        let closed = false;
-        const clickHandlers = [];
-        const context = vm.createContext({ nativeConnectionVersion: 1,
-          opened: true, suspended: false, press: null, suppressedClick: null, blockedContext: null,
-          desktop: () => desktop, window: {}, Date, cancelPress() {}, hideContext() {},
-          actionMenu: { hidden: true },
-          listen(_target, type, handler) { if (type === "click") clickHandlers.push(handler); },
-          readContext: () => ({ sideThreadView }),
-          layer: { contains: value => value === "menu" },
-          trigger: { contains: value => value === "trigger" },
-          close: (_restoreFocus, force) => { assert.equal(force, true); closed = true; },
-        });
-        vm.runInContext(sessionMenuSource.slice(sessionMenuSource.indexOf('  listen(window, "pointerdown"'),
-          sessionMenuSource.indexOf('  listen(window, "scroll"')), context);
-        for (const handler of clickHandlers) handler({ target });
-        assert.equal(closed, false,
-          JSON.stringify({ desktop, sideThreadView, target }));
-      }
+test("PC 保持点击正文不关会话菜单，手机端点击主会话菜单外关闭且不影响子页进入与返回", () => {
+  const outsideSlice = sessionMenuSource.slice(
+    sessionMenuSource.indexOf("  let outsideDismiss = null;"),
+    sessionMenuSource.indexOf('  listen(window, "scroll"')
+  );
+  function makeTarget(id, { inConversation = false, inLayer = false, inTrigger = false,
+      selectorMatches = [], nodeType = 1, parentElement = null } = {}) {
+    return {
+      id, nodeType, parentElement, inConversation, inLayer, inTrigger,
+      closest: selector => selectorMatches.some(item => selector.includes(item)) ? {} : null,
+      contains(node) { return node === this || node?.parentElement === this; },
+    };
+  }
+  function createHarness({ desktop = false, coarse = false, android = false, elvesClient = false,
+      covered = false, sideThreadView = false, relatedView = false, conversationInert = false,
+      toolScreenOpen = false, dialogOpen = false } = {}) {
+    let closed = false, restoredFocus = null, now = 1000;
+    const handlers = new Map();
+    const conversation = {
+      inert: conversationInert,
+      closest: selector => (conversationInert && selector.includes("[inert]"))
+        || (relatedView && selector.includes(".related-session-view")) ? {} : null,
+      contains: node => node?.inConversation === true,
+    };
+    const trigger = {
+      contains: node => node?.inTrigger === true,
+      closest: selector => selector === ".conversation" ? conversation
+        : relatedView && selector === ".related-session-view" ? {} : null,
+    };
+    const layer = { contains: node => node?.inLayer === true };
+    const screenNode = { closest: () => null };
+    const context = vm.createContext({
+      nativeConnectionVersion: 1,
+      opened: true, suspended: false, covered, press: null, suppressedClick: null, blockedContext: null,
+      desktop: () => desktop,
+      isAndroidContainer: () => android,
+      __ELVES_CLIENT__: elvesClient ? { open() {} } : undefined,
+      matchMedia: query => ({ matches: query.includes("pointer: coarse") ? coarse : !desktop }),
+      window: {},
+      document: {
+        querySelectorAll: selector => toolScreenOpen && selector.includes(".session-tools-screen") ? [screenNode] : [],
+        querySelector: selector => dialogOpen && selector === "dialog[open]" ? {} : null,
+      },
+      Date: { now: () => now },
+      cancelPress() {}, hideContext() {},
+      actionMenu: { hidden: true, contains: () => false },
+      listen(_target, type, handler) {
+        if (!handlers.has(type)) handlers.set(type, []);
+        handlers.get(type).push(handler);
+      },
+      readContext: () => ({ sideThreadView }),
+      layer, trigger,
+      close: (restoreFocus, force) => {
+        assert.equal(force, true, "外点关闭必须使用显式 force");
+        restoredFocus = restoreFocus;
+        closed = true;
+        context.opened = false;
+      },
+    });
+    vm.runInContext(outsideSlice, context);
+    const fire = (type, event) => {
+      for (const fn of handlers.get(type) || []) fn({ type, ...event });
+    };
+    return {
+      context, fire,
+      advance(ms) { now += ms; },
+      get closed() { return closed; },
+      get restoredFocus() { return restoredFocus; },
+    };
+  }
+
+  const bodyNode = makeTarget("messages", { inConversation: true });
+  const textNode = makeTarget("text", { nodeType: 3, parentElement: bodyNode, inConversation: false });
+  const backNode = makeTarget("back", { inConversation: true, selectorMatches: ["#related-session-back"] });
+  const menuNode = makeTarget("menu", { inLayer: true });
+  const triggerNode = makeTarget("trigger", { inConversation: true, inTrigger: true });
+  const toolScreenNode = makeTarget("tool-back", { selectorMatches: [".session-tools-screen"] });
+  const outsideConversationNode = makeTarget("sidebar");
+
+  // 1) PC 宽屏和缩窄后的 Windows 独立客户端点击主会话正文均保持不关闭。
+  for (const scenario of [{ desktop: true }, { desktop: false, elvesClient: true }]) {
+    const h = createHarness(scenario);
+    h.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 50, clientY: 120 });
+    h.fire("pointerup", { target: bodyNode, pointerId: 1, button: 0, clientX: 50, clientY: 120 });
+    h.fire("click", { target: bodyNode });
+    assert.equal(h.closed, false, `PC/独立客户端不得关闭: ${JSON.stringify(scenario)}`);
+  }
+
+  // 2) 手机端三种形态（<=760px、粗指针横屏、Android 容器）轻点主会话菜单外（含文本节点）应关闭且不抢回焦点。
+  for (const scenario of [
+    { desktop: false },
+    { desktop: true, coarse: true },
+    { desktop: true, android: true },
+  ]) {
+    for (const target of [bodyNode, textNode]) {
+      const tap = createHarness(scenario);
+      tap.fire("pointerdown", { target, pointerId: 1, button: 0, clientX: 80, clientY: 180 });
+      tap.fire("pointerup", { target, pointerId: 1, button: 0, clientX: 82, clientY: 181 });
+      assert.equal(tap.closed, true, `触控轻点应关闭: ${JSON.stringify({ scenario, target: target.id })}`);
+      assert.equal(tap.restoredFocus, false, "不得将焦点抢回菜单入口");
+      const clickOnly = createHarness(scenario);
+      clickOnly.fire("click", { target });
+      assert.equal(clickOnly.closed, true, `直接 click 也应关闭: ${JSON.stringify({ scenario, target: target.id })}`);
+      assert.equal(clickOnly.restoredFocus, false);
     }
   }
+
+  // 3) 手机端点击菜单内部、入口图标、关联页返回按钮、工具子页或主会话外区域，以及子页/弹窗覆盖期间，均不得误关。
+  for (const [label, opts, target] of [
+    ["菜单内部", {}, menuNode],
+    ["菜单入口图标", {}, triggerNode],
+    ["关联会话返回按钮", {}, backNode],
+    ["全屏工具页内容/返回按钮", {}, toolScreenNode],
+    ["主会话区域之外（如侧栏）", {}, outsideConversationNode],
+    ["关联会话覆盖期间", { covered: true }, bodyNode],
+    ["related-session-view 期间", { relatedView: true }, bodyNode],
+    ["侧边会话视图期间", { sideThreadView: true }, bodyNode],
+    ["主会话 inert（侧栏/子页动画期间）", { conversationInert: true }, bodyNode],
+    ["全屏工具子页显示期间", { toolScreenOpen: true }, bodyNode],
+    ["模态 dialog 打开期间", { dialogOpen: true }, bodyNode],
+  ]) {
+    const h = createHarness({ desktop: false, ...opts });
+    h.fire("pointerdown", { target, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+    h.fire("pointerup", { target, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+    h.fire("click", { target });
+    assert.equal(h.closed, false, `场景不应误关会话菜单: ${label}`);
+  }
+
+  // 4) 手机端滑屏拖动、长按、右键、双指缩放不误关会话菜单（包括其后可能派发的 click）。
+  {
+    const drag = createHarness({ desktop: false });
+    drag.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+    drag.fire("pointermove", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
+    drag.fire("pointerup", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
+    drag.fire("click", { target: bodyNode });
+    assert.equal(drag.closed, false, "上下滑动消息区不得误关会话菜单");
+
+    const longPress = createHarness({ desktop: false });
+    longPress.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+    longPress.advance(550);
+    longPress.fire("pointerup", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 100 });
+    longPress.fire("click", { target: bodyNode });
+    assert.equal(longPress.closed, false, "长按主会话内容不得误关会话菜单");
+
+    const rightClick = createHarness({ desktop: false });
+    rightClick.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 2, clientX: 40, clientY: 100 });
+    rightClick.fire("contextmenu", { target: bodyNode });
+    rightClick.fire("pointerup", { target: bodyNode, pointerId: 1, button: 2, clientX: 40, clientY: 100 });
+    rightClick.fire("click", { target: bodyNode });
+    assert.equal(rightClick.closed, false, "右键/上下文菜单不得误关会话菜单");
+
+    const pinch = createHarness({ desktop: false });
+    pinch.fire("pointerdown", { target: bodyNode, pointerId: 1, isPrimary: true, button: 0, clientX: 40, clientY: 100 });
+    pinch.fire("pointerdown", { target: bodyNode, pointerId: 2, isPrimary: false, button: 0, clientX: 120, clientY: 100 });
+    pinch.fire("pointerup", { target: bodyNode, pointerId: 1, isPrimary: true, button: 0, clientX: 40, clientY: 100 });
+    pinch.fire("click", { target: bodyNode });
+    assert.equal(pinch.closed, false, "双指手势不得误关会话菜单");
+  }
+});
+
+test("手机端完整流程：从会话菜单进入变更或关联子页返回仍保持展开，回到主会话后点菜单外可关闭", async () => {
+  const windowListeners = new Map();
+  let relatedView = false, toolScreenOpen = false, changesOpened = 0, sideOpened = 0;
+  function makeNode(tag) {
+    const classes = new Set(), attrs = new Map(), listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(), nodeType: 1, className: "", textContent: "", title: "", innerHTML: "",
+      hidden: false, disabled: false, inert: false, isConnected: true, tabIndex: 0, scrollTop: 0,
+      dataset: {}, style: {}, children: [], parentElement: null,
+      get childElementCount() { return this.children.length; },
+      classList: {
+        add(...names) { names.forEach(n => classes.add(n)); },
+        remove(...names) { names.forEach(n => classes.delete(n)); },
+        toggle(name, force) { force ? classes.add(name) : classes.delete(name); },
+        contains: name => classes.has(name),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...items) { for (const i of items) { i.parentElement = this; this.children.push(i); } },
+      insertBefore(item, ref) {
+        item.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, item); else this.children.push(item);
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      contains(target) {
+        if (!target) return false;
+        if (target === this) return true;
+        return this.children.some(child => child.contains?.(target));
+      },
+      querySelector(selector) {
+        const cls = selector.startsWith(".") ? selector.slice(1) : "";
+        for (const child of this.children) {
+          if (cls && (child.className.split(/\s+/).includes(cls) || child.classList.contains(cls))) return child;
+          const nested = child.querySelector?.(selector);
+          if (nested) return nested;
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+      closest(selector) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (selector.includes(".conversation-header") && cur.className.includes("conversation-header")) return cur;
+          if (selector.includes(".conversation") && cur.className === "conversation") return cur;
+          if (selector.includes(".related-session-view") && relatedView && cur.className === "workspace") return cur;
+          if (selector.includes("#related-session-back") && cur.id === "related-session-back") return cur;
+          if (selector.includes(".session-tools-screen") && cur.className.includes("session-tools-screen")) return cur;
+          if (selector.includes("[inert]") && cur.inert) return cur;
+        }
+        return null;
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 390, bottom: 600, width: 390, height: 600 }; },
+      focus() {}, blur() {},
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener() {},
+      dispatch(type, extra = {}) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, ...extra };
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+    };
+  }
+  const body = makeNode("body");
+  const workspace = makeNode("div"); workspace.className = "workspace";
+  const conversation = makeNode("main"); conversation.className = "conversation";
+  const header = makeNode("header"); header.className = "conversation-header";
+  const trigger = makeNode("button"); trigger.id = "open-session-tools";
+  trigger.getBoundingClientRect = () => ({ left: 340, top: 10, right: 372, bottom: 42, width: 32, height: 32 });
+  const relatedBack = makeNode("button"); relatedBack.id = "related-session-back";
+  const messages = makeNode("div"); messages.id = "messages";
+  header.append(trigger, relatedBack);
+  conversation.append(header, messages);
+  const toolsScreen = makeNode("section"); toolsScreen.className = "session-tools-screen"; toolsScreen.hidden = true;
+  const toolsBack = makeNode("button"); toolsBack.className = "session-tools-back";
+  toolsScreen.append(toolsBack);
+  workspace.append(conversation, toolsScreen);
+  body.append(workspace);
+
+  const fireWindow = (type, event) => {
+    for (const fn of windowListeners.get(type) || []) fn({
+      type, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, ...event
+    });
+  };
+  const context = rawVm.createContext({
+    Date,
+    document: {
+      createElement: makeNode, body, hidden: false, activeElement: null,
+      addEventListener() {}, removeEventListener() {},
+      querySelectorAll: selector => toolScreenOpen && selector.includes(".session-tools-screen") ? [toolsScreen] : [],
+      querySelector: () => null,
+    },
+    window: {
+      innerWidth: 390, innerHeight: 844,
+      addEventListener: (k, fn) => { if (!windowListeners.has(k)) windowListeners.set(k, []); windowListeners.get(k).push(fn); },
+      removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+    },
+    navigator: { platform: "Linux armv8l" },
+    matchMedia: query => ({ matches: query.includes("760px") }),
+    isAndroidContainer: () => false,
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    menuHorizontalLeft: () => 0, icon: () => makeNode("span"), formatDurationMs: () => "0s",
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria() {},
+  });
+  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), context);
+  const menuApi = context.mountSessionMenu({
+    trigger,
+    getContext: () => ({
+      deviceId: "dev", cacheScope: "scope", threadId: "main-thread", connected: true,
+      subagentsEnabled: true, sideThreadsEnabled: true, sideThreadView: relatedView,
+    }),
+    load: async () => ({
+      ok: true, threadId: "main-thread", subagents: [], completedSubagents: [], completedSubagentCount: 0,
+      sideThreads: [{ id: "side-1", title: "侧边 1" }],
+    }),
+    openChanges: () => {
+      changesOpened++;
+      menuApi.close(); // 模拟 sessionTools beforeOpen 普通关闭入口
+      toolScreenOpen = true; toolsScreen.hidden = false; conversation.inert = true;
+    },
+    openFiles() {}, openBrowser() {},
+    openSideThread: () => {
+      sideOpened++;
+      relatedView = true;
+      menuApi.setCovered(true);
+    },
+  });
+
+  // 1) 打开菜单 → 点菜单中“变更”进入子页 → 在子页点“返回” → 返回主会话后菜单仍保持展开。
+  await menuApi.open();
+  assert.equal(menuApi.isOpen(), true);
+  const menuNode = body.children.find(n => n.className === "session-related-menu-layer").children[0];
+  const changesButton = menuNode.children[0].children[0];
+  fireWindow("pointerdown", { target: changesButton, pointerId: 1, button: 0, clientX: 200, clientY: 120 });
+  fireWindow("pointerup", { target: changesButton, pointerId: 1, button: 0, clientX: 200, clientY: 120 });
+  fireWindow("click", { target: changesButton });
+  changesButton.dispatch("click");
+  assert.equal(changesOpened, 1);
+  assert.equal(menuApi.isOpen(), true, "从菜单进入变更子页后菜单仍应保持展开");
+  // 点击变更子页的“返回”按钮退回主会话
+  fireWindow("pointerdown", { target: toolsBack, pointerId: 2, button: 0, clientX: 350, clientY: 20 });
+  fireWindow("pointerup", { target: toolsBack, pointerId: 2, button: 0, clientX: 350, clientY: 20 });
+  fireWindow("click", { target: toolsBack });
+  toolScreenOpen = false; toolsScreen.hidden = true; conversation.inert = false;
+  assert.equal(menuApi.isOpen(), true, "从变更子页返回主会话后原有菜单必须保持展开");
+
+  // 2) 从菜单进入侧边会话关联整页 → 在关联整页点正文和“返回” → 返回主会话后菜单仍保持展开。
+  const sideButton = menuNode.children.at(-1).children.at(-1);
+  fireWindow("pointerdown", { target: sideButton, pointerId: 3, button: 0, clientX: 200, clientY: 220 });
+  fireWindow("pointerup", { target: sideButton, pointerId: 3, button: 0, clientX: 200, clientY: 220 });
+  fireWindow("click", { target: sideButton });
+  sideButton.dispatch("click");
+  assert.equal(sideOpened, 1);
+  assert.equal(menuApi.isOpen(), true);
+  // 关联整页内点正文与返回按钮（节点位于 .conversation 内，但菜单被覆盖）
+  for (const target of [messages, relatedBack]) {
+    fireWindow("pointerdown", { target, pointerId: 4, button: 0, clientX: 120, clientY: 300 });
+    fireWindow("pointerup", { target, pointerId: 4, button: 0, clientX: 120, clientY: 300 });
+    fireWindow("click", { target });
+  }
+  relatedView = false;
+  menuApi.setCovered(false);
+  assert.equal(menuApi.isOpen(), true, "从关联会话整页返回主会话后原菜单必须继续保持展开");
+
+  // 3) 回到主会话后点击主会话区域菜单外空白 → 关闭会话菜单。
+  fireWindow("pointerdown", { target: messages, pointerId: 5, button: 0, clientX: 80, clientY: 400 });
+  fireWindow("pointerup", { target: messages, pointerId: 5, button: 0, clientX: 80, clientY: 400 });
+  fireWindow("click", { target: messages });
+  assert.equal(menuApi.isOpen(), false, "回到主会话后点击主会话区域菜单以外位置应关闭会话菜单");
+
+  // 4) 再次点击图标重新打开，再点击图标正常关闭（不得出现先关后开）。
+  await menuApi.open();
+  assert.equal(menuApi.isOpen(), true);
+  fireWindow("pointerdown", { target: trigger, pointerId: 6, button: 0, clientX: 355, clientY: 24 });
+  fireWindow("pointerup", { target: trigger, pointerId: 6, button: 0, clientX: 355, clientY: 24 });
+  fireWindow("click", { target: trigger });
+  assert.equal(menuApi.isOpen(), true, "外点监听不得抢先关闭 trigger 点击");
+  trigger.dispatch("click");
+  assert.equal(menuApi.isOpen(), false, "点击 trigger 应正常切换关闭菜单");
+  menuApi.dispose();
 });
 
 test("Open in 前端接受独立服务的全部目标，IDEA、WSL 和 PowerShell 不被二次过滤", async () => {
