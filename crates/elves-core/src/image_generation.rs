@@ -302,6 +302,15 @@ impl ImageGenerationSseBridge {
     }
 
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.push_bytes_observed(bytes, |_| {})
+    }
+
+    // 重试判定先看原始事件：图片活动可能暂时没有改写后的输出，不能误判为尚未执行。
+    pub(crate) fn push_bytes_observed(
+        &mut self,
+        bytes: &[u8],
+        mut observe: impl FnMut(&[u8]),
+    ) -> Vec<u8> {
         self.buffer.extend_from_slice(bytes);
         let mut output = Vec::new();
         while self.cursor < self.buffer.len() {
@@ -318,6 +327,7 @@ impl ImageGenerationSseBridge {
             let end = self.cursor + newline;
             if self.cursor == self.line_start {
                 let frame: Vec<_> = self.buffer.drain(..end).collect();
+                observe(&frame);
                 output.extend(self.rewrite_frame(&frame));
                 self.cursor = 0;
                 self.line_start = 0;

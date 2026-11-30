@@ -2727,6 +2727,234 @@ fn websocket_settings_test_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn live_response_event(kind: &str, payload: serde_json::Value) -> String {
+    format!("event: {kind}\ndata: {payload}\n\n")
+}
+
+async fn responses_live_stream_case(retry_failures: usize, fail_after_output: bool) {
+    let _settings_lock = websocket_settings_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, waiting) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let failure = live_response_event("response.failed", serde_json::json!({
+            "type":"response.failed","response":{"id":"resp_capacity","status":"failed","output":[],
+            "error":{"code":"server_is_overloaded","message":"Selected model is at capacity. Please try a different model."}}
+        }));
+        for attempt in 0..retry_failures {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_upgrade_request(&mut socket).await;
+            let (status, content_type, body) = if attempt == 0 {
+                ("200 OK", "text/event-stream", live_response_event("response.created", serde_json::json!({
+                    "type":"response.created","response":{"id":"resp_capacity","status":"in_progress","output":[]}
+                })) + &failure)
+            } else {
+                // 模拟管理器在同一请求的重试间隙更换账号，后续尝试仍必须使用已冻结的配置。
+                let mut settings = SettingsStore::default().load().unwrap();
+                settings.relay_profiles[0].api_key = "sk-replacement-fixture".into();
+                settings.relay_profiles[0].auth_contents = r#"{"OPENAI_API_KEY":"sk-replacement-fixture"}"#.into();
+                SettingsStore::default().save(&settings).unwrap();
+                ("503 Service Unavailable", "application/json",
+                    r#"{"error":{"code":"server_is_overloaded","message":"Selected model is at capacity. Please try a different model."}}"#.into())
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let incoming = read_upgrade_request(&mut socket).await;
+        assert!(String::from_utf8_lossy(&incoming).to_ascii_lowercase()
+            .contains("authorization: bearer sk-websocket-test"),
+            "同次重试不能借用中途切换的账号");
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+        let prefix = live_response_event("response.created", serde_json::json!({
+            "type":"response.created","response":{"id":"resp_live","status":"in_progress","output":[]}
+        })) + &live_response_event("response.output_text.delta", serde_json::json!({
+            "type":"response.output_text.delta","item_id":"msg_live","output_index":0,"content_index":0,"delta":"first-live"
+        }));
+        // 上游必须等客户端实际收到第一段再结束，证明代理没有等 EOF 才集中下发。
+        for chunk in prefix.as_bytes().chunks(7) {
+            socket.write_all(chunk).await.unwrap();
+        }
+        let _ = waiting.await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let tail = if fail_after_output { failure } else {
+            live_response_event("response.output_text.delta", serde_json::json!({
+                "type":"response.output_text.delta","item_id":"msg_live","output_index":0,"content_index":0,"delta":"second-live"
+            })) + &live_response_event("response.completed", serde_json::json!({
+                "type":"response.completed","response":{"id":"resp_live","status":"completed","model":"gpt-live-stream","output":[]}
+            }))
+        };
+        socket.write_all(tail.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        // 部分输出后不再重发；留出一次原有重试间隔检查多余请求。
+        if fail_after_output {
+            assert!(tokio::time::timeout(Duration::from_millis(1500), listener.accept()).await.is_err(),
+                "已经下发输出的请求不能因模型繁忙重试");
+        }
+    });
+    save_supported_websocket_settings(address, "gpt-live-stream");
+    let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bound.local_addr().unwrap().port();
+    drop(bound);
+    let proxy = elves_core::protocol_server::start_on_port(&SettingsStore::default().load().unwrap(), port).await.unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = http.post(format!("http://127.0.0.1:{port}/v1/responses"))
+        .json(&serde_json::json!({"model":"gpt-live-stream","input":"fixture","stream":true}))
+        .send().await.unwrap();
+    let mut chunks = response.bytes_stream();
+    let mut bytes = Vec::new();
+    let early = tokio::time::timeout(Duration::from_secs(if retry_failures > 1 { 6 } else { 3 }), async {
+        while let Some(chunk) = chunks.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+            if String::from_utf8_lossy(&bytes).contains("first-live") { return true; }
+        }
+        false
+    }).await;
+    let first_received = std::time::Instant::now();
+    let _ = release.send(());
+    let tail = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(chunk) = chunks.next().await { bytes.extend_from_slice(&chunk.unwrap()); }
+    }).await;
+    upstream.await.unwrap();
+    proxy.shutdown().await;
+    assert!(matches!(early, Ok(true)), "模型第一段必须在上游结束前送达，不能缓冲整次请求");
+    assert!(tail.is_ok(), "尾部或错误事件必须及时结束");
+    assert!(first_received.elapsed() >= Duration::from_millis(80),
+        "输出区间必须保留上游片段之间的真实间隔");
+    let body = String::from_utf8(bytes).unwrap();
+    if retry_failures > 0 { assert!(!body.contains("resp_capacity"), "未派发的失败尝试不能混入成功响应"); }
+    assert!(body.contains(if fail_after_output { "response.failed" } else { "second-live" }));
+    elves_core::proxy_log::flush_pending_records().unwrap();
+    let records = elves_core::proxy_log::read_summaries(10).unwrap();
+    let final_record = records.iter().find(|r| r.state == ProxyRequestState::Completed).unwrap();
+    assert_eq!(final_record.audit.upstream_attempts.len(), retry_failures + 1);
+    assert_eq!(final_record.audit.outcome,
+        Some(if fail_after_output { elves_core::proxy_log::ProxyRequestOutcome::Failed }
+            else { elves_core::proxy_log::ProxyRequestOutcome::Succeeded }));
+}
+
+#[tokio::test]
+async fn http_responses_live_first_delta_arrives_before_upstream_finishes() {
+    responses_live_stream_case(0, false).await;
+}
+
+#[tokio::test]
+async fn http_responses_live_capacity_retry_also_streams_its_successful_attempt() {
+    responses_live_stream_case(1, false).await;
+}
+
+#[tokio::test]
+async fn http_responses_live_does_not_retry_after_output_was_sent() {
+    responses_live_stream_case(0, true).await;
+}
+
+#[tokio::test]
+async fn http_responses_live_capacity_503_retry_preserves_attempts_and_streaming() {
+    responses_live_stream_case(2, false).await;
+}
+
+#[tokio::test]
+async fn http_responses_live_client_disconnect_cancels_the_open_upstream() {
+    let _settings_lock = websocket_settings_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (closed, observed) = tokio::sync::oneshot::channel();
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_upgrade_request(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+        let event = live_response_event("response.output_text.delta", serde_json::json!({
+            "type":"response.output_text.delta","delta":"cancel-live"
+        }));
+        socket.write_all(event.as_bytes()).await.unwrap();
+        let mut buffer = [0; 1024];
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => { let _ = closed.send(()); break; }
+                _ => {}
+            }
+        }
+    });
+    save_supported_websocket_settings(address, "gpt-live-stream");
+    let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bound.local_addr().unwrap().port();
+    drop(bound);
+    let proxy = elves_core::protocol_server::start_on_port(&SettingsStore::default().load().unwrap(), port).await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let body = r#"{"model":"gpt-live-stream","input":"fixture","stream":true}"#;
+    client.write_all(format!("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        while !String::from_utf8_lossy(&bytes).contains("cancel-live") {
+            let n = client.read(&mut buffer).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buffer[..n]);
+        }
+    }).await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), observed).await.unwrap().unwrap();
+    upstream.await.unwrap();
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_responses_live_retry_http_error_keeps_a_valid_native_failure() {
+    let _settings_lock = websocket_settings_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _settings_path = SettingsPathGuard::new(temp.path().join("settings.json"));
+    let _proxy_log_path = ProxyLogPathGuard::new(temp.path().join("proxy-requests.jsonl"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut expected = serde_json::json!({"code":"usage_limit_reached","type":"usage_limit_reached",
+        "message":"fixture limit","resetAt":123});
+    let error = expected.clone();
+    expected["statusCode"] = serde_json::json!(429);
+    let upstream = tokio::spawn(async move {
+        let busy = live_response_event("response.failed", serde_json::json!({
+            "type":"response.failed","response":{"id":"resp_busy","status":"failed","output":[],
+            "error":{"code":"server_is_overloaded","message":"Selected model is at capacity."}}
+        }));
+        for (status, kind, body) in [
+            ("200 OK","text/event-stream",busy),
+            ("429 Too Many Requests","application/json",serde_json::json!({"error":error}).to_string()),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_upgrade_request(&mut socket).await;
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(1500), listener.accept()).await.is_err(),
+            "重试收到限流后不能再次重试");
+    });
+    save_supported_websocket_settings(address, "gpt-live-stream");
+    let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bound.local_addr().unwrap().port();
+    drop(bound);
+    let proxy = elves_core::protocol_server::start_on_port(&SettingsStore::default().load().unwrap(), port).await.unwrap();
+    let body = tokio::time::timeout(Duration::from_secs(5), async {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .json(&serde_json::json!({"model":"gpt-live-stream","input":"fixture","stream":true}))
+            .send().await.unwrap().text().await.unwrap()
+    }).await.unwrap();
+    upstream.await.unwrap();
+    proxy.shutdown().await;
+    let failure = body.lines().filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["type"] == "response.failed").unwrap();
+    assert!(failure["response"]["id"].as_str().is_some_and(|id| !id.is_empty()),
+        "已经发送 SSE 响应头后，HTTP 错误仍需封装成原生可识别的失败响应");
+    assert_eq!(failure["response"]["status"], "failed");
+    assert_eq!(failure["response"]["error"], expected);
+}
 #[tokio::test]
 async fn helper_allows_client_http_retries_and_ignores_legacy_disabled_setting() {
     let _settings_lock = websocket_settings_test_lock().lock().await;

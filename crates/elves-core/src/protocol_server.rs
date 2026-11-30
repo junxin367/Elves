@@ -383,6 +383,249 @@ fn should_retry_model_capacity_for_proxy_request(
         && !original_request.is_some_and(crate::layered_compaction::is_any_compaction_request)
 }
 
+/// 只暂存尚未交付的启动元数据和繁忙错误，不能为透明重试而攒完整的正常输出。
+struct LiveResponsesStream {
+    images: crate::image_generation::ImageGenerationSseBridge,
+    pending: Vec<u8>,
+    retryable: bool,
+    startup_bytes: usize,
+}
+
+impl LiveResponsesStream {
+    fn new(context: &crate::request_headers::RequestContext, request: Option<&Value>, retryable: bool) -> Self {
+        Self {
+            images: crate::image_generation::ImageGenerationSseBridge::new(
+                crate::image_generation::ImageGenerationBridge::for_request(Some(context), request)),
+            pending: Vec::new(), retryable, startup_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let retryable = &mut self.retryable;
+        let forwarded = self.images.push_bytes_observed(bytes, |frame| {
+            if *retryable { *retryable = retryable_responses_prefix(frame); }
+        });
+        if self.retryable {
+            self.startup_bytes = self.startup_bytes.saturating_add(bytes.len());
+            // 64 KiB 仅是重试前奏预算；超过后继续转发并禁止重试，不截断模型输出。
+            self.retryable = self.startup_bytes <= 64 * 1024;
+        }
+        self.pending.extend(forwarded);
+        if self.retryable { Vec::new() } else { std::mem::take(&mut self.pending) }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let tail = self.images.finish();
+        if self.retryable && !tail.is_empty() {
+            self.retryable = retryable_responses_prefix(&tail);
+        }
+        self.pending.extend(tail);
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn retryable_responses_prefix(frame: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(frame) else { return false };
+    let data = text.trim_start_matches('\u{feff}').split(['\r', '\n'])
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
+    if data.is_empty() || data.trim() == "[DONE]" { return true; }
+    let Ok(value) = serde_json::from_str::<Value>(&data) else { return false };
+    let no_output = value.pointer("/response/output").is_none_or(|output|
+        output.is_null() || output.as_array().is_some_and(Vec::is_empty));
+    match value["type"].as_str() {
+        Some("response.created" | "response.in_progress") => no_output,
+        Some("error" | "response.failed" | "response.incomplete") => no_output
+            && crate::protocol_proxy::value_has_retryable_model_capacity_error(&value),
+        // 任何正文、思考、工具、图片活动或未知事件都关闭透明重试，不能重复派发已发生的输出。
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct LiveResponsesResult {
+    capture: Vec<u8>,
+    bytes: usize,
+    truncated: bool,
+    first_token_ms: Option<u64>,
+    model: Option<String>,
+    error: Option<String>,
+}
+
+impl LiveResponsesResult {
+    async fn write(&mut self, writer: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> anyhow::Result<()> {
+        if bytes.is_empty() { return Ok(()); }
+        writer.write_all(bytes).await?;
+        self.bytes += bytes.len();
+        self.truncated |= crate::proxy_log::append_capture(&mut self.capture, bytes);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_live_responses(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut upstream: crate::protocol_proxy::UpstreamProxyResponse,
+    context: &crate::request_headers::RequestContext,
+    request: Option<&Value>,
+    retry_request: Option<&Value>,
+    audit: &mut crate::proxy_log::ProxyRequestAudit,
+    started_at: Instant,
+    mut first_token: impl FnMut(u64),
+) -> anyhow::Result<LiveResponsesResult> {
+    use crate::protocol_proxy::UpstreamResponseProtocol::Responses;
+    let mut result = LiveResponsesResult::default();
+    let retry_enabled = should_retry_model_capacity_for_proxy_request(request, retry_request)
+        && retry_request.and_then(|r| r["model"].as_str()).is_some_and(crate::protocol_proxy::is_gpt_model);
+    let idle = crate::protocol_proxy::stream_idle_timeout_for_request(retry_request.or(request));
+    let mut retry_index = 0;
+    // 同次重试沿用首次取得的配置；管理器中途切换供应商或账号只影响后续独立请求。
+    let mut retry_settings: Option<crate::settings::BackendSettings> = None;
+    loop {
+        let status = upstream.status_code;
+        let protocol = upstream.response_protocol;
+        let diagnostic = upstream.diagnostic_id.clone();
+        let mut cache = upstream.take_cache_observer();
+        let mut observer = crate::proxy_log::UpstreamResponseModelObserver::default();
+        let mut live = LiveResponsesStream::new(context, request,
+            retry_enabled && ((200..300).contains(&status) || status == 503));
+        let native_stream = protocol == Responses && upstream.is_stream && upstream.body_override.is_none()
+            && (200..300).contains(&status);
+        let mut chunks = if native_stream {
+            upstream.into_response()?.bytes_stream()
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec()).map_err(anyhow::Error::from)).boxed()
+        } else {
+            // 上游本身只返回完整 JSON 或重试后切换协议时，沿用原转换；不伪造流式时间。
+            let content_type = upstream.content_type.clone();
+            let converted: anyhow::Result<Vec<u8>> = async {
+                let body = upstream.into_body_bytes_with_idle_timeout(idle).await?;
+                if let Some(cache) = cache.as_mut() { cache.observe_bytes(&body); }
+                if (200..300).contains(&status) {
+                    Ok(crate::protocol_proxy::buffered_upstream_response_as_responses_sse(
+                        &body, protocol, retry_request.or(request).context("缺少原请求")?)?.into_bytes())
+                } else {
+                    let mut error = crate::protocol_proxy::responses_error_from_upstream(status, &content_type, &body);
+                    if protocol == Responses
+                        && let Ok(native) = serde_json::from_slice::<Value>(&body)
+                        && let Some(fields) = native["error"].as_object()
+                    {
+                        // 保留原生限流窗口等扩展证据；基础字段沿用规范化结果和真实 HTTP 状态。
+                        for (key, value) in fields {
+                            if !matches!(key.as_str(), "message" | "type" | "code" | "param" | "statusCode") {
+                                error["error"][key] = value.clone();
+                            }
+                        }
+                    }
+                    Ok(responses_stream_http_error_bytes(request, &diagnostic, &error["error"]))
+                }
+            }.await;
+            let converted = match converted {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let message = format!("无法读取或转换重试响应：{error}");
+                    audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
+                    audit.error_code = Some("stream_error".into());
+                    if let Some(attempt) = audit.upstream_attempts.last_mut() {
+                        attempt.outcome = audit.outcome;
+                        attempt.error_code = audit.error_code.clone();
+                        attempt.error = Some(message.clone());
+                    }
+                    let failure = responses_stream_failure_bytes(request, Some(&diagnostic),
+                        Some(Responses), message.clone(), Some("stream_error".into()));
+                    result.write(writer, &failure).await?;
+                    result.error = Some(message);
+                    break;
+                }
+            };
+            futures_util::stream::once(async move { Ok::<_, anyhow::Error>(converted) }).boxed()
+        };
+        let mut read_error = None;
+        loop {
+            let bytes = match next_stream_chunk_with_idle_timeout(&mut chunks, idle).await {
+                Ok(Some(Ok(bytes))) => bytes,
+                Ok(None) => break,
+                Ok(Some(Err(error))) | Err(error) => {
+                    read_error = Some(format!("Stream error: {error}"));
+                    break;
+                }
+            };
+            if result.first_token_ms.is_none() {
+                let ms = started_at.elapsed().as_millis() as u64;
+                result.first_token_ms = Some(ms);
+                first_token(ms);
+            }
+            if native_stream && let Some(cache) = cache.as_mut() { cache.observe_bytes(&bytes); }
+            observer.observe_sse_chunk(&bytes, Responses);
+            let forwarded = live.push(&bytes);
+            result.write(writer, &forwarded).await?;
+        }
+        observer.finish_sse(Responses);
+        if let Some(message) = &read_error {
+            observer.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
+            observer.error_code = Some("stream_error".into());
+            observer.error = Some(message.clone());
+        }
+        audit.observe_response(&observer);
+        result.model = observer.model().or(result.model);
+        if let Some(message) = read_error {
+            audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
+            let failure = responses_stream_failure_bytes(request, Some(&diagnostic), Some(Responses),
+                message.clone(), Some("stream_error".into()));
+            result.write(writer, &failure).await?;
+            result.error = Some(message);
+            break;
+        }
+        if let Some(cache) = cache.take() { cache.finish(); }
+        let pending = live.finish();
+        let delay = crate::protocol_proxy::MODEL_CAPACITY_RETRY_DELAYS.get(retry_index).copied();
+        let retry = live.retryable && delay.is_some()
+            && crate::protocol_proxy::responses_stream_has_retryable_model_capacity_error(
+                &String::from_utf8_lossy(&pending));
+        if !retry {
+            result.write(writer, &pending).await?;
+            break;
+        }
+        // 用户要求修复生成计时：重试成功的响应也走同一分段转发路径，不能再次整段缓冲。
+        let settings = match &retry_settings {
+            Some(settings) => settings.clone(),
+            None => match SettingsStore::default().load_or_last_good() {
+                Ok(settings) => {
+                    retry_settings = Some(settings.clone());
+                    settings
+                }
+                Err(_) => { result.write(writer, &pending).await?; break; }
+            },
+        };
+        let original = retry_request.context("缺少重试请求")?;
+        let model = original["model"].as_str().unwrap_or_default();
+        let delay = delay.unwrap();
+        let _ = crate::diagnostic_log::append_diagnostic_log("protocol_proxy.model_capacity_retry",
+            serde_json::json!({"model":model,"attempt":retry_index+1,
+                "maxRetries":crate::protocol_proxy::MODEL_CAPACITY_RETRY_DELAYS.len(),"delayMs":delay.as_millis()}));
+        tokio::time::sleep(delay).await;
+        let opened = crate::protocol_proxy::open_responses_proxy_request_with_settings_request_context_and_timeout(
+            &serde_json::to_string(original)?, settings, context, Some(idle)).await;
+        match opened {
+            Ok(next) => {
+                audit.record_attempt(model, Some(next.status_code),
+                    (!next.is_success()).then(|| format!("上游返回 HTTP {}", next.status_code)));
+                audit.outcome = None;
+                audit.error_code = None;
+                upstream = next;
+                retry_index += 1;
+            }
+            Err(error) => {
+                audit.record_attempt(model, None, Some(error.to_string()));
+                audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
+                result.error = Some(error.to_string());
+                result.write(writer, &pending).await?;
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
 // 分层压缩：若命中 Codex 上下文压缩请求且功能已启用，则在 LLM 摘要
 // 之上追加“最近原始对话 / 工具调用记录”，避免纯摘要压缩导致的断片。
 // 作用于已经转换为 Responses 协议的 SSE 文本，与上游协议无关。
@@ -539,6 +782,34 @@ fn responses_stream_failure_bytes(
         })
         .unwrap_or_default();
     converter.fail(message, error_type)
+}
+
+fn responses_stream_http_error_bytes(
+    request: Option<&Value>,
+    diagnostic: &str,
+    error: &Value,
+) -> Vec<u8> {
+    // 响应头已发出后不能改 HTTP 状态；复用完整原生失败结构，并保留上游错误 code/type 等字段。
+    let template = responses_stream_failure_bytes(
+        request, Some(diagnostic), Some(crate::protocol_proxy::UpstreamResponseProtocol::Responses),
+        error["message"].as_str().unwrap_or("上游返回错误").to_owned(),
+        error["type"].as_str().map(str::to_owned),
+    );
+    let text = String::from_utf8(template).expect("本地 JSON 失败事件必须是 UTF-8");
+    let mut output = String::new();
+    for line in text.lines() {
+        if let Some(data) = line.strip_prefix("data:")
+            && let Ok(mut event) = serde_json::from_str::<Value>(data)
+            && event["type"] == "response.failed"
+        {
+            event["response"]["error"] = error.clone();
+            output.push_str(&format!("data: {event}\n"));
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    output.into_bytes()
 }
 
 async fn handle_protocol_proxy_connection(
@@ -1144,6 +1415,7 @@ async fn handle_protocol_proxy_connection_inner(
             let mut response_truncated = false;
             let mut stream_log = LocalStreamLog::default();
             let mut layered_compaction_log = LocalLayeredCompactionLog::default();
+            let mut response_error = None;
             if upstream.body_override.is_some() {
                 let raw_body = upstream.into_body_bytes().await?;
                 record_observed_upstream_model(
@@ -1164,6 +1436,24 @@ async fn handle_protocol_proxy_connection_inner(
                 response_truncated |=
                     crate::proxy_log::append_capture(&mut response_capture, &body);
                 stream.write_all(&body).await?;
+            } else if !request_json.as_ref().is_some_and(crate::layered_compaction::is_any_compaction_request) {
+                // 普通 Responses 保持真实流式交付；只有明确的压缩响应才保留整段改写。
+                let first_metadata = request_metadata.clone();
+                let live = forward_live_responses(
+                    stream, upstream, request_context, request_json.as_ref(), logged_request_json.as_ref(),
+                    &mut request_metadata.audit, started_at, |ms| {
+                        append_local_proxy_first_token_record(&log_id, timestamp_ms, method, path,
+                            remote_addr_text.clone(), &first_metadata, relay_id.clone(), relay_name.clone(),
+                            endpoint.clone(), Some(response_protocol_label.clone()), status_code, true,
+                            request_body, ms);
+                    },
+                ).await?;
+                record_observed_upstream_model(&mut request_metadata, live.model);
+                response_capture = live.capture;
+                response_bytes = live.bytes;
+                response_truncated = live.truncated;
+                stream_log.first_token_ms = live.first_token_ms;
+                response_error = live.error;
             } else {
                 let mut cache_observer = upstream.take_cache_observer();
                 let mut bytes_stream = upstream.into_response()?.bytes_stream();
@@ -1309,36 +1599,11 @@ async fn handle_protocol_proxy_connection_inner(
                     ),
                 );
                 let first_round_sse_text = String::from_utf8_lossy(&first_round_bytes).into_owned();
-                let final_sse_text = if should_retry_model_capacity_for_proxy_request(
-                    request_json.as_ref(),
-                    logged_request_json.as_ref(),
-                ) {
-                    let request = logged_request_json
-                        .as_ref()
-                        .expect("只有可解析的上游请求才会进入模型繁忙重试");
-                    // 用户要求删除 GPT 推理续接；这里只对模型繁忙错误重试原请求，不追加思考或工具调用。
-                    // 设置读取失败且本进程没有可用快照时不重试，避免按默认供应商重发请求（2026-11-29）。
-                    match SettingsStore::default().load_or_last_good() {
-                        Ok(settings) => {
-                            crate::protocol_proxy::retry_model_capacity_responses_stream(
-                                request,
-                                &settings,
-                                request_context,
-                                first_round_sse_text,
-                                &mut request_metadata.audit,
-                            )
-                            .await
-                        }
-                        Err(_) => first_round_sse_text,
-                    }
-                } else {
-                    first_round_sse_text
-                };
                 let (final_sse_text, compaction_log) = apply_layered_compaction_if_enabled(
                     // 提示词替换只作用于上游转发副本；压缩识别和最近记录提取必须使用
                     // Codex 发来的原始请求，否则自定义/项目默认提示词会破坏固定前缀检测。
                     request_json.as_ref(),
-                    final_sse_text,
+                    first_round_sse_text,
                     layered_compaction_options,
                 );
                 layered_compaction_log = compaction_log;
@@ -1354,7 +1619,8 @@ async fn handle_protocol_proxy_connection_inner(
                 stream.write_all(&final_bytes).await?;
             }
             log_helper_response(
-                "helper.protocol_proxy_stream_ok",
+                if response_error.is_some() { "helper.protocol_proxy_stream_failed" }
+                else { "helper.protocol_proxy_stream_ok" },
                 method,
                 path,
                 &status,
@@ -1378,7 +1644,7 @@ async fn handle_protocol_proxy_connection_inner(
                 &response_capture,
                 response_bytes,
                 response_truncated,
-                None,
+                response_error,
                 stream_log,
                 layered_compaction_log,
             );

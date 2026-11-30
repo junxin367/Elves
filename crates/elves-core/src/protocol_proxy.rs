@@ -33,7 +33,7 @@ const STREAM_IDLE_TIMEOUT_HIGH_OR_LOWER: Duration = Duration::from_secs(900);
 const STREAM_IDLE_TIMEOUT_XHIGH: Duration = Duration::from_secs(1500);
 const STREAM_IDLE_TIMEOUT_MAX: Duration = Duration::from_secs(1800);
 const REMOTE_COMPACTION_CANDIDATE_BODY_TIMEOUT: Duration = Duration::from_secs(900);
-const MODEL_CAPACITY_RETRY_DELAYS: [Duration; 5] = [
+pub(crate) const MODEL_CAPACITY_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -5892,7 +5892,7 @@ mod response_sse_tests {
     }
 }
 
-fn is_gpt_model(model: &str) -> bool {
+pub(crate) fn is_gpt_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().starts_with("gpt")
 }
 
@@ -5908,7 +5908,7 @@ fn retryable_model_capacity_message(message: &str) -> bool {
     .any(|pattern| message.contains(pattern))
 }
 
-fn value_has_retryable_model_capacity_error(value: &Value) -> bool {
+pub(crate) fn value_has_retryable_model_capacity_error(value: &Value) -> bool {
     match value {
         Value::Object(object) => {
             let code = object
@@ -5952,6 +5952,7 @@ pub(crate) fn responses_stream_has_retryable_model_capacity_error(sse_text: &str
     value_has_retryable_model_capacity_error(&response)
 }
 
+#[cfg(test)]
 fn responses_body_has_retryable_model_capacity_error(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     if responses_stream_has_retryable_model_capacity_error(&text) {
@@ -5974,13 +5975,14 @@ fn responses_body_has_retryable_model_capacity_error(body: &[u8]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn upstream_response_has_retryable_model_capacity_error(status_code: u16, body: &[u8]) -> bool {
     responses_body_has_retryable_model_capacity_error(body)
         || (!(200..300).contains(&status_code)
             && retryable_model_capacity_message(&String::from_utf8_lossy(body)))
 }
 
-fn buffered_upstream_response_as_responses_sse(
+pub(crate) fn buffered_upstream_response_as_responses_sse(
     body: &[u8],
     protocol: UpstreamResponseProtocol,
     original_request: &Value,
@@ -6163,184 +6165,6 @@ fn buffered_upstream_response_as_responses_sse(
             )
         }
     })
-}
-
-fn observe_model_capacity_attempt(
-    audit: &mut crate::proxy_log::ProxyRequestAudit,
-    body: &[u8],
-    protocol: UpstreamResponseProtocol,
-) {
-    let mut observer = crate::proxy_log::UpstreamResponseModelObserver::default();
-    observer.observe_json(body, protocol);
-    observer.observe_sse_chunk(body, protocol);
-    observer.finish_sse(protocol);
-    let response_model = observer.model();
-    let attempt = audit
-        .upstream_attempts
-        .last_mut()
-        .expect("capacity retry attempt");
-    if response_model.is_some() {
-        attempt.upstream_response_model = response_model;
-    }
-    attempt.outcome = observer.outcome.or(attempt.outcome);
-    attempt.error_code = observer.error_code.or_else(|| attempt.error_code.clone());
-    attempt.error = observer.error.or_else(|| attempt.error.clone());
-    audit.outcome = attempt.outcome;
-    audit.error_code = attempt.error_code.clone();
-}
-
-pub(crate) async fn retry_model_capacity_responses_stream(
-    original_request: &Value,
-    settings: &crate::settings::BackendSettings,
-    request_context: &RequestContext,
-    first_round_sse_text: String,
-    audit: &mut crate::proxy_log::ProxyRequestAudit,
-) -> String {
-    let model = original_request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !is_gpt_model(model)
-        || !responses_stream_has_retryable_model_capacity_error(&first_round_sse_text)
-    {
-        return first_round_sse_text;
-    }
-
-    let Ok(request_body) = serde_json::to_string(original_request) else {
-        return first_round_sse_text;
-    };
-    if audit.upstream_attempts.is_empty() {
-        audit.record_attempt(model, None, None);
-    }
-    observe_model_capacity_attempt(
-        audit,
-        first_round_sse_text.as_bytes(),
-        UpstreamResponseProtocol::Responses,
-    );
-    let mut current_sse_text = first_round_sse_text;
-    let stream_idle_timeout = stream_idle_timeout_for_request(Some(original_request));
-
-    for (retry_index, delay) in MODEL_CAPACITY_RETRY_DELAYS.into_iter().enumerate() {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.model_capacity_retry",
-            json!({
-                "model": model,
-                "attempt": retry_index + 1,
-                "maxRetries": MODEL_CAPACITY_RETRY_DELAYS.len(),
-                "delayMs": delay.as_millis()
-            }),
-        );
-        tokio::time::sleep(delay).await;
-
-        // 部分 GPT 上游会在模型完成推理后才返回 HTTP 响应头；这里有意让
-        // 响应头等待与当前请求的业务空闲预算一致，避免短头超时提前关闭请求。
-        let upstream = match open_responses_proxy_request_with_settings_request_context_and_timeout(
-            &request_body,
-            settings.clone(),
-            request_context,
-            Some(stream_idle_timeout),
-        )
-        .await
-        {
-            Ok(upstream) => upstream,
-            Err(error) => {
-                audit.record_attempt(model, None, Some(error.to_string()));
-                audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
-                audit.error_code = None;
-                break;
-            }
-        };
-        let status_code = upstream.status_code;
-        let is_success = upstream.is_success();
-        let is_stream = upstream.is_stream;
-        let response_protocol = upstream.response_protocol;
-        audit.record_attempt(
-            model,
-            Some(status_code),
-            (!is_success).then(|| format!("上游返回 HTTP {status_code}")),
-        );
-
-        let body = match upstream
-            .into_body_bytes_with_idle_timeout(stream_idle_timeout)
-            .await
-        {
-            Ok(body) => body,
-            Err(error) => {
-                let attempt = audit
-                    .upstream_attempts
-                    .last_mut()
-                    .expect("capacity retry attempt");
-                attempt.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
-                attempt.error = Some(error.to_string());
-                audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.model_capacity_retry_stream_failed",
-                    json!({
-                        "model": model,
-                        "attempt": retry_index + 1,
-                        "error": error.to_string()
-                    }),
-                );
-                break;
-            }
-        };
-
-        observe_model_capacity_attempt(audit, &body, response_protocol);
-        let is_capacity_error =
-            upstream_response_has_retryable_model_capacity_error(status_code, &body);
-        if is_capacity_error {
-            if is_success || status_code == 503 {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.model_capacity_retry_response",
-                    json!({
-                        "model": model,
-                        "attempt": retry_index + 1,
-                        "statusCode": status_code,
-                        "isStream": is_stream,
-                        "bodyMatched": true
-                    }),
-                );
-                if is_success
-                    && let Ok(converted) = buffered_upstream_response_as_responses_sse(
-                        &body,
-                        response_protocol,
-                        original_request,
-                    )
-                {
-                    current_sse_text = converted;
-                }
-                continue;
-            }
-            break;
-        }
-        if !is_success {
-            break;
-        }
-
-        match buffered_upstream_response_as_responses_sse(
-            &body,
-            response_protocol,
-            original_request,
-        ) {
-            Ok(converted) => return converted,
-            Err(error) => {
-                let attempt = audit
-                    .upstream_attempts
-                    .last_mut()
-                    .expect("capacity retry attempt");
-                attempt.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
-                attempt.error = Some(error.to_string());
-                audit.outcome = Some(crate::proxy_log::ProxyRequestOutcome::Failed);
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.model_capacity_retry_conversion_failed",
-                    json!({"model":model,"error":error.to_string()}),
-                );
-                break;
-            }
-        }
-    }
-
-    current_sse_text
 }
 
 fn effective_user_agent(configured_user_agent: &str, original_user_agent: Option<&str>) -> String {
