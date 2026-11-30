@@ -454,7 +454,12 @@ export function shell() {
     && !thread?.ephemeral && thread?.viewKind!=="subagent",
     scope:JSON.stringify([privateInputScope(session),selectedId,nativeConnectionVersion])});
   const taskList=watchTaskList(taskContext,(id,signal)=>api("/api/read/backgroundTasks",{threadId:id},null,signal,
-    {resourcePriority:"background"}),()=>sessionMenu?.updateContext());
+    {resourcePriority:"background"}),()=>{
+      const had=sessionMenu?.hasBackgroundTasks?.()===true;
+      sessionMenu?.updateContext();
+      // 用户要求当前会话存在后台任务时同步更新编辑框强调色发光描边与提示文字前缀；轮询结果变化时立即刷新输入区。
+      if(had!==(sessionMenu?.hasBackgroundTasks?.()===true)) updateComposer();
+    });
   setSessionTools(mountSessionTools({
     workspace: $(".workspace"), trigger: $("#open-session-tools"),
     sidePanel: workspaceSidePanel,

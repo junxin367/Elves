@@ -1036,18 +1036,42 @@ export function mountSessionMenu({
     if (document.hidden) { stopPositionTracking(); close(); }
     else if (opened && !suspended) { fit(); startPositionTracking(); }
   });
+  // 关联整页或 PC 侧边 iframe 处于 covered 状态时，主菜单节点须冻结保留原父会话内容；
+  // 此时输入框仍归属当前可见会话，需独立跟踪当前会话的实时后台任务并防止断线/切换前的旧快照复燃。
+  let activeBackgroundSource = null, activeBackgroundScope = "", activeBackgroundSummary = "",
+    activeBackgroundConnected = false, activeBackgroundHasTasks = false;
+  const retiredActiveBackgroundSources = new WeakSet();
+  function syncActiveBackgroundTasks() {
+    let value = null;
+    try { value = getBackgroundTasks?.() || null; } catch {}
+    const scope = typeof value?.scope === "string" ? value.scope : "";
+    const live = !!scope && value?.connected === true;
+    const source = live ? Array.isArray(value.items) ? value.items : value.snapshot || null : null;
+    const summary = live ? value.summary : "";
+    if ((!live || activeBackgroundScope !== scope) && activeBackgroundSource && typeof activeBackgroundSource === "object")
+      retiredActiveBackgroundSources.add(activeBackgroundSource);
+    if (activeBackgroundSource === source && activeBackgroundScope === scope
+        && activeBackgroundSummary === summary && activeBackgroundConnected === live) return;
+    activeBackgroundSource = source; activeBackgroundScope = scope; activeBackgroundSummary = summary; activeBackgroundConnected = live;
+    const fresh = !source || typeof source !== "object" || !retiredActiveBackgroundSources.has(source);
+    activeBackgroundHasTasks = live && fresh && normalizeBackgroundTasks(value.items, summary).length > 0;
+  }
   syncContext();
   syncBackgroundTasks();
+  syncActiveBackgroundTasks();
   return { toggle, open, close, suspend, resume, setCovered, refresh, reposition: fit,
     isOpen: () => opened && !suspended, isSuspended: () => opened && suspended,
+    // 用户要求编辑框发光描边及提示前缀与会话实时后台任务严格同步：主视图直接复用菜单同源列表，covered 侧边视图读取当前可见会话。
+    hasBackgroundTasks: () => !disposed && (covered ? activeBackgroundHasTasks : backgroundItems.length > 0),
     canCreateSideThread() {
       return !disposed && canMutate(syncContext()) && cached?.data.canCreateSideThread !== false;
     },
     updateContext() {
       const value = syncContext();
-      if (covered) return;
+      if (covered) { syncActiveBackgroundTasks(); return; }
       const entry = entryFor(value);
       syncBackgroundTasks();
+      syncActiveBackgroundTasks();
       restore(entry);
       if (entry && value.connected && (!entry.snapshot || entry.dirty
           || Date.now() - entry.snapshot.loadedAtMs >= refreshAgeMs))
@@ -1119,7 +1143,7 @@ export function mountSessionMenu({
       for (const [name, value] of originalAria) {
         if (value == null) trigger.removeAttribute(name); else trigger.setAttribute(name, value);
       }
-      times.length = 0; backgroundTimes.length = 0; mutationButtons.clear(); layer.remove();
+      times.length = 0; backgroundTimes.length = 0; activeBackgroundHasTasks = false; mutationButtons.clear(); layer.remove();
       trigger.classList.remove("has-background-tasks");
       trigger.removeAttribute("data-background-list-error");
       trigger.removeAttribute("data-background-task-count");

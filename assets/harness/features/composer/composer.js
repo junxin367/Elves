@@ -5,6 +5,7 @@ import {
   composerAttachmentsPayload, composerCanAddImages, composerCanAddLocalInputs, composerHasAttachments,
   composerLocalInputsPayload, composerLocalInputsSupported, setComposerAttachmentsDisabled
 } from "../../attachments.js";
+import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { validateRemoteReceipt } from "../../channels.js";
 import { composerInputContent } from "./input-content.js";
 import { recordDiagnostic } from "../../diagnostics.js";
@@ -108,7 +109,7 @@ import { renderRelatedOperationStatus, syncRelatedSessionLayout } from "../sessi
 import { syncRequestedSideInput, syncWorkspaceSidePanelState } from "../session/side-panel.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay, syncRelatedModelDisplay } from "../session/thread-display.js";
-import { sessionTools, workspaceOpenIn } from "../shell-state.js";
+import { sessionMenu, sessionTools, workspaceOpenIn } from "../shell-state.js";
 import { sidebarBusy } from "../sidebar/actions.js";
 import {
   threadDeleted, threadDeletionChecks, threadDeletionKey, threadDeletionLocked, threadDeletions
@@ -218,6 +219,20 @@ export async function releaseThreadHolders() {
   }
 }
 
+// 用户要求当前会话存在后台任务时，编辑框显示强调色发光描边，并为编辑区内的所有提示文字添加“后台任务执行中，”前缀。
+function currentSessionHasBackgroundTasks() {
+  if (creating || !connected || !selectedId || thread?.id !== selectedId) return false;
+  if (typeof sessionMenu !== "undefined" && typeof sessionMenu?.hasBackgroundTasks === "function")
+    return sessionMenu.hasBackgroundTasks() === true;
+  return normalizeBackgroundTasks(thread?.backgroundTaskItems, thread?.backgroundTasks).length > 0;
+}
+function withBackgroundTaskPlaceholder(text, hasTasks = currentSessionHasBackgroundTasks()) {
+  const prefix = "后台任务执行中，";
+  const value = typeof text === "string" ? text : "";
+  if (!hasTasks || !value || value.startsWith(prefix)) return value;
+  return `${prefix}${value}`;
+}
+
 export function syncPendingFeedbackTimer() {
   clearPendingFeedbackTimer();
   const record = pending;
@@ -241,6 +256,8 @@ export function updateComposer({ followEnd = false } = {}) {
   sessionTools?.updateContext();
   syncRelatedSessionLayout();
   if (!$("#composer")) return;
+  // 用户要求仅在当前对应会话存在实时后台任务时点亮编辑框发光描边；切换会话、新建会话、断线或任务归零后立即熄灭。
+  $("#composer").classList?.toggle("has-background-tasks", currentSessionHasBackgroundTasks());
   renderThreadOwnership();
   if (typeof restoreUnfinishedQueuedMessageEdit === "function") restoreUnfinishedQueuedMessageEdit();
   // 先恢复当前会话的缓存及保存状态，再决定发送按钮是否等待该会话的 Fast 写入。
@@ -432,15 +449,18 @@ export function updateComposer({ followEnd = false } = {}) {
   updatePromptOptimization();
   for (const control of document.querySelectorAll(".row-menu-button")) control.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere() || sidebarBusy || !connected;
   fitPopup();
-  $("#prompt").placeholder = threadReadOnly() ? threadReadOnlyMessage() : compacting && !editing && !goalMode
-    ? queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…"
-    : goalMode ? goalComposerPlaceholder
-    : isClaude() ? active ? claudeNativeQueue()
-      ? thread?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…"
-      : "Claude 正在执行，可停止后发送新消息…" : "给 Claude 发送消息…"
-    : isAntigravity() ? active ? "继续输入，消息会排队等待发送…" : "给 Antigravity 发送消息，输入 / 选择命令…"
-    : active ? serviceSideThread() ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…"
-    : "给 Codex 发送消息，输入 / 选择命令或 Skill…";
+  // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
+  $("#prompt").placeholder = withBackgroundTaskPlaceholder(
+    threadReadOnly() ? threadReadOnlyMessage() : compacting && !editing && !goalMode
+      ? queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…"
+      : goalMode ? goalComposerPlaceholder
+      : isClaude() ? active ? claudeNativeQueue()
+        ? thread?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…"
+        : "Claude 正在执行，可停止后发送新消息…" : "给 Claude 发送消息…"
+      : isAntigravity() ? active ? "继续输入，消息会排队等待发送…" : "给 Antigravity 发送消息，输入 / 选择命令…"
+      : active ? serviceSideThread() ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…"
+      : "给 Codex 发送消息，输入 / 选择命令或 Skill…"
+  );
   const model = currentModel(), effort = currentEffort();
   const name = model?.displayName || currentModelId()
     || (modelsPromise || selectedId && !thread ? "正在读取模型…" : "模型信息暂不可用");

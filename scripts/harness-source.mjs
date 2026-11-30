@@ -166,10 +166,26 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         return { ${formatNames.join(", ")} };})()`, context);
       for (const name of formatNames) if (!Object.hasOwn(context, name)) context[name] = format[name];
     }
+    if (["normalizeBackgroundTasks", "backgroundTaskCount", "withBackgroundTaskPlaceholder", "currentSessionHasBackgroundTasks"].some(missing)) {
+      const background = runInContext(`(() => {${moduleText("background-tasks.js")}
+        return { normalizeBackgroundTasks, backgroundTaskCount };})()`, context);
+      for (const name of ["normalizeBackgroundTasks", "backgroundTaskCount"])
+        if (!Object.hasOwn(context, name)) context[name] = background[name];
+    }
     // 接入 Antigravity 后，被截取片段会引用下列跨区间辅助函数；默认装入真实实现，用例显式提供的同名桩优先。
     const define = (name, start, end) => {
       if (!Object.hasOwn(context, name)) definitions.push(section(start, end));
     };
+    if ((missing("withBackgroundTaskPlaceholder") || missing("currentSessionHasBackgroundTasks"))
+        && !code.includes("function withBackgroundTaskPlaceholder(")
+        && !code.includes("function currentSessionHasBackgroundTasks(")) {
+      if (!Object.hasOwn(context, "creating")) context.creating = false;
+      if (!Object.hasOwn(context, "connected")) context.connected = false;
+      if (!Object.hasOwn(context, "selectedId")) context.selectedId = null;
+      if (!Object.hasOwn(context, "thread")) context.thread = null;
+      if (!Object.hasOwn(context, "sessionMenu")) context.sessionMenu = null;
+      define("withBackgroundTaskPlaceholder", "function currentSessionHasBackgroundTasks(", "function syncPendingFeedbackTimer(");
+    }
     if (missing("composerInputContent") || missing("queuedMessageInputDraft")) {
       define("composerPrompt", "function composerPrompt(", "function resizeEditorInput(");
       if (!Object.hasOwn(context, "composerRemoteAttachmentSources")) context.composerRemoteAttachmentSources = () => [];

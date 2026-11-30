@@ -457,7 +457,17 @@ html{scrollbar-color:var(--muted) transparent}
  * 自定义配色由 JS 写入 --composer-bg，主题切换与全局颜色同样过渡 300ms，桌面和手机共用。 */
 @media(prefers-color-scheme:dark){:root{--composer-bg:#323232;--composer-hover:#414141;--control-bg:#2a2a2a;--control-hover:#393939;--menu-divider:#484848;--tooltip-bg:#2a2a2a;--tooltip-text:#ededed}}
 /* 用户指定输入框上下、左右内边距均为 8px，桌面与手机共用；过期提示的等高计算须同步核对。 */
-.composer{position:relative;background:var(--composer-bg,var(--side));padding:8px 8px}
+.composer{position:relative;background:var(--composer-bg,var(--side));padding:8px 8px;transition:border-color .2s ease-out,box-shadow .2s ease-out}
+/* 用户要求当前会话存在后台任务时，对应编辑框增加强调色发光描边，与右上角会话菜单任务提示同源联动。
+ * 保持 1px 边框宽度不变，不影响输入框高度及过期提示等高计算；外发光半径控制在 10px 内，保证桌面与手机 12px 留白均不被裁切。 */
+.composer.has-background-tasks{
+  border-color:color-mix(in srgb,var(--accent-indicator) 82%,var(--line));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent-indicator) 22%,transparent),
+    0 0 0 1px color-mix(in srgb,var(--accent-indicator) 32%,transparent),
+    0 0 10px color-mix(in srgb,var(--accent-indicator) 38%,transparent),
+    0 2px 8px #00000004
+}
+@media(prefers-reduced-motion:reduce){.composer{transition:none}}
 /* 用户要求 PC 会话编辑区减少 20px：桌面初始高度由 100px 调整为 80px；
  * resizeComposerInput 按 min-height 自动增高，手机沿用下方独立的 80px 规则。 */
 @media(min-width:761px){.composer .prompt-editor{height:80px;min-height:80px}}

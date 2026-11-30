@@ -24109,6 +24109,186 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(m.formatTimeOnly(localMidnight), formatTimeOnly(localMidnight));
 });
 
+test("会话存在后台任务时点亮对应编辑框强调色发光描边，并为编辑区全部提示文字添加统一前缀", async () => {
+  // 1. 编辑区所有占位提示文字在存在后台任务时统一加上“后台任务执行中，”前缀，状态清除后全部还原
+  const composerClasses = new Set();
+  const composerEl = {
+    classList: {
+      toggle(name, force) { force ? composerClasses.add(name) : composerClasses.delete(name); },
+      contains: name => composerClasses.has(name),
+    },
+  };
+  const promptEl = { placeholder: "" };
+  let hasTasks = false;
+  const ctx = nodeVm.createContext({
+    creating: false, connected: true, selectedId: "t-1",
+    thread: { id: "t-1", capabilities: {} },
+    sessionMenu: { hasBackgroundTasks: () => hasTasks },
+    compacting: false, editing: false, goalMode: false, queueOnly: false, active: false,
+    goalComposerPlaceholder: "描述你的目标，定义可衡量的成果，以获得最佳效果",
+    readOnly: false, readOnlyMessage: "当前设备为只读模式",
+    backend: "codex", nativeQueue: false, sideThread: false,
+    threadReadOnly: () => ctx.readOnly,
+    threadReadOnlyMessage: () => ctx.readOnlyMessage,
+    isClaude: () => ctx.backend === "claude",
+    isAntigravity: () => ctx.backend === "antigravity",
+    claudeNativeQueue: () => ctx.nativeQueue,
+    serviceSideThread: () => ctx.sideThread,
+    $: selector => selector === "#composer" ? composerEl : selector === "#prompt" ? promptEl : null,
+  });
+  nodeVm.runInContext([
+    sourceSection("function currentSessionHasBackgroundTasks(", "function syncPendingFeedbackTimer("),
+    `function syncBackgroundUi() {
+      $("#composer").classList?.toggle("has-background-tasks", currentSessionHasBackgroundTasks());
+      ${sourceSection('  $("#prompt").placeholder =', "  const model = currentModel(), effort = currentEffort();")}
+    }`,
+  ].join("\n"), ctx);
+
+  const cases = [
+    ["Codex 空闲", { backend: "codex", active: false, readOnly: false, compacting: false, goalMode: false }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    ["Codex 执行中（主会话）", { backend: "codex", active: true, sideThread: false }, "补充要求，会使用原生消息队列…"],
+    ["Codex 执行中（侧边会话）", { backend: "codex", active: true, sideThread: true }, "继续输入，消息会排队等待当前任务完成…"],
+    ["Claude 空闲", { backend: "claude", active: false }, "给 Claude 发送消息…"],
+    ["Claude 执行中（无队列）", { backend: "claude", active: true, nativeQueue: false }, "Claude 正在执行，可停止后发送新消息…"],
+    ["Claude 执行中（原生队列）", { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: {} } }, "继续输入，消息会进入 Claude 原生队列…"],
+    ["Claude 执行中（远程队列）", { backend: "claude", active: true, nativeQueue: true, thread: { id: "t-1", capabilities: { remoteQueue: true } } }, "继续输入，消息会排队等待发送…"],
+    ["Antigravity 空闲", { backend: "antigravity", active: false }, "给 Antigravity 发送消息，输入 / 选择命令…"],
+    ["Antigravity 执行中", { backend: "antigravity", active: true }, "继续输入，消息会排队等待发送…"],
+    ["目标模式", { backend: "codex", goalMode: true }, "描述你的目标，定义可衡量的成果，以获得最佳效果"],
+    ["压缩中可排队", { backend: "codex", goalMode: false, compacting: true, queueOnly: true }, "继续输入，发送后会排队等待压缩完成…"],
+    ["压缩中仅编辑草稿", { backend: "codex", goalMode: false, compacting: true, queueOnly: false }, "可继续编辑草稿，压缩期间暂不能发送…"],
+    ["只读模式", { backend: "codex", compacting: false, readOnly: true, readOnlyMessage: "当前设备为只读模式" }, "当前设备为只读模式"],
+  ];
+
+  for (const [label, patch, base] of cases) {
+    Object.assign(ctx, { readOnly: false, compacting: false, goalMode: false, queueOnly: false, active: false,
+      nativeQueue: false, sideThread: false, thread: { id: "t-1", capabilities: {} } }, patch);
+    hasTasks = false;
+    ctx.syncBackgroundUi();
+    assert.equal(composerClasses.has("has-background-tasks"), false, `${label} 无后台任务时不应亮描边`);
+    assert.equal(promptEl.placeholder, base, `${label} 无后台任务时保持原提示`);
+
+    hasTasks = true;
+    ctx.syncBackgroundUi();
+    assert.equal(composerClasses.has("has-background-tasks"), true, `${label} 有后台任务时应亮描边`);
+    assert.equal(promptEl.placeholder, `后台任务执行中，${base}`, `${label} 有后台任务时应加统一前缀`);
+  }
+
+  // 防重复前缀与非当前会话/断线/新建会话隔离
+  assert.equal(ctx.withBackgroundTaskPlaceholder("后台任务执行中，已是前缀", true), "后台任务执行中，已是前缀");
+  assert.equal(ctx.withBackgroundTaskPlaceholder("", true), "");
+  hasTasks = true;
+  Object.assign(ctx, { readOnly: false, compacting: false, goalMode: false, active: false, backend: "codex" });
+  for (const [reason, patch] of [
+    ["断线", { connected: false }],
+    ["新建会话", { connected: true, creating: true }],
+    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }],
+  ]) {
+    Object.assign(ctx, patch);
+    ctx.syncBackgroundUi();
+    assert.equal(composerClasses.has("has-background-tasks"), false, `${reason} 时应熄灭描边`);
+    assert.equal(promptEl.placeholder, "给 Codex 发送消息，输入 / 选择命令或 Skill…", `${reason} 时应恢复原提示`);
+  }
+
+  // 2. sessionMenu.hasBackgroundTasks() 在主视图与 covered 侧边视图间各自独立，且防止断线/切换前旧快照复燃
+  const makeNode = (tag = "div", className = "") => {
+    const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(), className, children: [], dataset: {}, style: { setProperty() {}, removeProperty() {} },
+      hidden: false, disabled: false, isConnected: true, tabIndex: 0, scrollTop: 0,
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        contains: name => classes.has(name),
+        toggle: (name, force) => { const next = force == null ? !classes.has(name) : !!force; next ? classes.add(name) : classes.delete(name); return next; },
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      removeAttribute: k => attrs.delete(k),
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      remove() { this.isConnected = false; },
+      contains(target) { return target === this || this.children.some(c => c?.contains?.(target)); },
+      querySelector: () => null, querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 32, bottom: 32, width: 32, height: 32 }),
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    };
+    return node;
+  };
+  const trigger = makeNode("button", "session-tools-trigger");
+  const body = makeNode("body");
+  let bgState = { scope: "dev:parent", connected: true, items: [{ id: "p-1", kind: "bash", name: "父任务", elapsedMs: 1000 }] };
+  const menuCtx = rawVm.createContext({
+    window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1200, innerHeight: 800,
+      matchMedia: () => ({ matches: false }), setTimeout, clearTimeout, requestAnimationFrame: () => 1, cancelAnimationFrame() {} },
+    document: { body, hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {},
+      querySelector: () => null, createElement: tag => makeNode(tag) },
+    Map, Set, WeakSet, Promise, Date, Number, Math, String, Array, Object, JSON, setTimeout, clearTimeout, setInterval, clearInterval,
+    element: (tag, cls = "", text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+    icon: name => makeNode("svg", `ui-icon ${name}`),
+    menuHorizontalLeft: () => 0, viewportRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
+    formatDurationMs, normalizeBackgroundTasks, backgroundTaskCount, updateSessionMenuAria,
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "", title: "" }),
+    describeSessionStatus: () => "",
+  });
+  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuCtx);
+  const menuApi = menuCtx.mountSessionMenu({
+    trigger,
+    getContext: () => ({ deviceId: "dev", cacheScope: "dev", threadId: "parent", connected: bgState.connected, readOnly: false }),
+    getBackgroundTasks: () => bgState,
+    read: async () => ({ subagents: [], completedSubagents: [], sideThreads: [] }),
+  });
+  assert.equal(trigger.classList.contains("has-background-tasks"), true);
+  assert.equal(menuApi.hasBackgroundTasks(), true);
+
+  // 切入 covered 侧边会话（无后台任务）：底层主菜单 trigger 保留原状态，但当前侧边会话 hasBackgroundTasks 为 false
+  menuApi.setCovered(true);
+  bgState = { scope: "dev:side", connected: true, items: [] };
+  menuApi.updateContext();
+  assert.equal(trigger.classList.contains("has-background-tasks"), true, "covered 时底层主会话菜单触发器不应被覆写");
+  assert.equal(menuApi.hasBackgroundTasks(), false, "无后台任务的侧边会话不能继承父会话的发光描边与前缀");
+
+  // 侧边会话自身出现后台任务 -> 点亮；断线 -> 熄灭；重连拿旧快照 -> 不复燃；新快照 -> 再点亮
+  const sideItems = [{ id: "s-1", kind: "bash", name: "侧边任务", elapsedMs: 500 }];
+  bgState = { scope: "dev:side", connected: true, items: sideItems };
+  menuApi.updateContext();
+  assert.equal(menuApi.hasBackgroundTasks(), true);
+  bgState = { scope: "dev:side", connected: false, items: sideItems };
+  menuApi.updateContext();
+  assert.equal(menuApi.hasBackgroundTasks(), false, "断线应立即熄灭侧边会话后台任务提示");
+  bgState = { scope: "dev:side", connected: true, items: sideItems };
+  menuApi.updateContext();
+  assert.equal(menuApi.hasBackgroundTasks(), false, "重连不能让断线前的同一份侧边任务快照复活");
+  bgState = { scope: "dev:side", connected: true, items: [{ ...sideItems[0], elapsedMs: 1500 }] };
+  menuApi.updateContext();
+  assert.equal(menuApi.hasBackgroundTasks(), true, "收到新的侧边任务快照后应重新点亮");
+
+  // 返回父会话并解除 covered，以及 dispose 后清理
+  bgState = { scope: "dev:parent", connected: true, items: [] };
+  menuApi.setCovered(false);
+  menuApi.updateContext();
+  assert.equal(menuApi.hasBackgroundTasks(), false);
+  assert.equal(trigger.classList.contains("has-background-tasks"), false);
+  menuApi.dispose();
+  assert.equal(menuApi.hasBackgroundTasks(), false);
+
+  // 3. 核对 shell.js 轮询回调联动与 style.css 强调色发光描边规则
+  const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  assert.match(shellSource, /watchTaskList\([\s\S]*?hasBackgroundTasks\?\.\(\)[\s\S]*?sessionMenu\?\.updateContext\(\)[\s\S]*?updateComposer\(\)/,
+    "Codex 后台任务轮询结果改变状态时必须联动刷新输入区");
+  const styleSource = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const glowMatch = styleSource.match(/\.composer\.has-background-tasks\{([^}]+)\}/);
+  assert.ok(glowMatch, "style.css 应定义 .composer.has-background-tasks 发光描边规则");
+  assert.match(glowMatch[1], /border-color:[^;]*var\(--accent-indicator\)/, "发光描边应使用当前主题强调色 --accent-indicator");
+  assert.match(glowMatch[1], /box-shadow:[^;]*var\(--accent-indicator\)/, "发光效果应通过外/内发光 box-shadow 呈现");
+  assert.doesNotMatch(glowMatch[1], /border-width\s*:/, "发光描边不得改变边框宽度以免引起布局抖动");
+  assert.match(styleSource, /@media\(prefers-reduced-motion:reduce\)\{\.composer\{transition:none\}\}/,
+    "减少动画模式下应关闭编辑框过渡动画");
+});
+
 test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态工具按 contentItems 展示结果正文", async () => {
   const toolInfoSource = (await readFile(new URL("../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"))
     .replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, "");
