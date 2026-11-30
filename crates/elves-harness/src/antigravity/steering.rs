@@ -8,20 +8,20 @@ impl Antigravity {
         runtime: &ActiveRuntime,
         blocks: &[Value],
         message_id: &str,
-    ) -> Option<(input_receipt::Cursor, String)> {
+    ) -> Option<(input_receipt::Cursor, input_receipt::ExpectedInput)> {
         let source = runtime
             .receipt_source
             .clone()
             .filter(|_| c.native_id == runtime.native_session_id)?;
-        let text = input_receipt::unique_text(blocks, &c.turns)?;
+        let expected = input_receipt::matchable_input(blocks, &c.turns)?;
         if c.remote_queue.messages.iter().any(|m| {
             m.id != message_id
                 && matches!(m.state.as_str(), "sending" | "unknown")
-                && m.payload["prompt"].as_str() == Some(text.as_str())
+                && m.payload["prompt"].as_str() == Some(expected.text.as_str())
         }) {
             return None;
         }
-        Some((source.baseline(false).await?, text))
+        Some((source.baseline(false).await?, expected))
     }
 
     pub(super) async fn deliver_steering(
@@ -32,7 +32,7 @@ impl Antigravity {
         turn_id: String,
         position: usize,
         blocks: Vec<Value>,
-        proof: Option<(input_receipt::Cursor, String)>,
+        proof: Option<(input_receipt::Cursor, input_receipt::ExpectedInput)>,
     ) -> anyhow::Result<Value> {
         let (sender, received) = oneshot::channel();
         let service = self.clone();
@@ -51,13 +51,13 @@ impl Antigravity {
             );
             tokio::pin!(prompt);
             let verify = async {
-                let Some((cursor, text)) = proof else {
+                let Some((cursor, expected)) = proof else {
                     return false;
                 };
                 // 与普通发送共用 15 秒转录观察预算；证据不完整后继续等本条原 RPC，不猜成功或重发。
                 let matched = tokio::time::timeout(Duration::from_secs(15), async {
                     write_observed.await.is_ok()
-                        && cursor.observe_steering(text, dispatched_at).await
+                        && cursor.observe_steering(expected, dispatched_at).await
                 })
                 .await
                 .unwrap_or(false);

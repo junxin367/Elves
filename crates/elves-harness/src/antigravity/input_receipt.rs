@@ -1,4 +1,4 @@
-//! 在官方 CLI 的本地会话转录中核对刚投递的普通文字。不把文件变大或管道写入当成送达。
+//! 在官方 CLI 的本地会话转录中核对刚投递的用户输入。不把文件变大或管道写入当成送达。
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -7,9 +7,16 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExpectedInput {
+    pub text: String,
+    pub image_count: usize,
+}
+
 #[derive(Clone)]
 pub(super) struct Source {
     root: PathBuf,
+    native: String,
     relative: PathBuf,
     new_session: bool,
 }
@@ -18,11 +25,33 @@ pub(super) struct Source {
 const READ_LIMIT: usize = 256 * 1024;
 const ANCHOR_BYTES: usize = 256;
 
-pub(super) fn unique_text(blocks: &[Value], turns: &[Value]) -> Option<String> {
-    // 只核对单个完整文字块；图片不能凭配文确认，同文旧消息、未结案输入和包装标记不能按文字猜归属。
-    let [block] = blocks else { return None };
-    let text = block["text"].as_str()?;
-    if block["type"] != "text"
+pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<ExpectedInput> {
+    // 支持单段正文（可附带图片块）在原生转录中快速核对；纯图片、斜杠命令、多段正文及包装标记仍交由 ACP 事件/终态确认。
+    let mut text = None;
+    let mut image_count = 0usize;
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => {
+                if text.is_some() {
+                    return None;
+                }
+                text = block["text"].as_str();
+            }
+            Some("image") => {
+                if !block["data"].as_str().is_some_and(|s| !s.is_empty())
+                    || !block["mimeType"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("image/") && m.len() > "image/".len())
+                {
+                    return None;
+                }
+                image_count += 1;
+            }
+            _ => return None,
+        }
+    }
+    let text = text?;
+    if text.is_empty()
         || text.len() > READ_LIMIT
         || text.trim_start().starts_with('/')
         || text.contains("<USER_REQUEST>")
@@ -30,7 +59,15 @@ pub(super) fn unique_text(blocks: &[Value], turns: &[Value]) -> Option<String> {
     {
         return None;
     }
-    let repeated = turns.iter().any(|turn| {
+    // 已完成轮次的旧输入早于基线偏移与 step_index 落盘，可安全复用快速核对；
+    // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求确认，不按文字猜归属。
+    let ambiguous = turns.iter().any(|turn| {
+        let settled_completed = turn["status"] == "completed"
+            && turn.get("_pendingUserItem").is_none()
+            && turn["_pendingPrompts"].as_u64().unwrap_or(0) == 0;
+        if settled_completed {
+            return false;
+        }
         turn["items"]
             .as_array()
             .into_iter()
@@ -43,7 +80,10 @@ pub(super) fn unique_text(blocks: &[Value], turns: &[Value]) -> Option<String> {
                         .is_some_and(|parts| parts.iter().any(|p| p["text"].as_str() == Some(text)))
             })
     });
-    (!repeated).then(|| text.to_owned())
+    (!ambiguous).then(|| ExpectedInput {
+        text: text.to_owned(),
+        image_count,
+    })
 }
 
 impl Source {
@@ -56,6 +96,7 @@ impl Source {
         }
         Some(Self {
             root,
+            native: native.to_owned(),
             relative: Path::new(product)
                 .join("brain")
                 .join(native)
@@ -138,11 +179,41 @@ pub(super) struct Cursor {
 
 impl Cursor {
     // Some(false) 表示证据有歧义，立即退出快速路径，不再跳过可疑记录继续寻找同名输入。
-    fn inspect(&self, text: &str, since: u64) -> Option<bool> {
-        self.inspect_input(text, since, false)
+    fn inspect(&self, expected: &ExpectedInput, since: u64) -> Option<bool> {
+        self.inspect_input(expected, since, false)
     }
 
-    fn inspect_input(&self, text: &str, since: u64, steering: bool) -> Option<bool> {
+    fn media_matches(&self, row: &Value, expected_images: usize) -> bool {
+        let media = match row.get("media") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(_) => return false,
+        };
+        if media.len() != expected_images {
+            return false;
+        }
+        if expected_images == 0 {
+            return true;
+        }
+        // 官方 agy CLI 保存大图时可能重编码格式（如 PNG 转为 JPEG），
+        // 因此校验图片数量、image/* 类型及落盘路径归属本会话 .user_uploaded 目录，不按原始字节或源 MIME 误拒。
+        let needle = format!("/brain/{}/.user_uploaded/", self.source.native);
+        media.iter().all(|entry| {
+            let mime_ok = entry["mime_type"]
+                .as_str()
+                .is_some_and(|mime| mime.starts_with("image/") && mime.len() > "image/".len());
+            let uri_ok = entry["uri"].as_str().is_some_and(|uri| {
+                let normalized = uri.replace('\\', "/");
+                !normalized.contains("/../")
+                    && !normalized.ends_with("/..")
+                    && normalized.contains(&needle)
+                    && !normalized.ends_with(&needle)
+            });
+            mime_ok && uri_ok
+        })
+    }
+
+    fn inspect_input(&self, expected: &ExpectedInput, since: u64, steering: bool) -> Option<bool> {
         // 常见的“还没落盘”只读一次元数据；文件增长才打开并校验路径与原末尾，避免反复读取 WSL 文件。
         match fs::symlink_metadata(self.source.root.join(&self.source.relative)) {
             Ok(meta) if !meta.is_file() => return Some(false),
@@ -202,16 +273,17 @@ impl Cursor {
                     .as_str()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .and_then(|t| u64::try_from(t.timestamp()).ok());
-                // 官方转录按整秒记时，身份依赖已核对的追加位置、用户角色和完整输入，不能只按时刻或子串匹配。
+                // 官方转录按整秒记时，身份依赖已核对的追加位置、用户角色、完整正文和媒体归属，不能只按时刻或子串匹配。
                 if row["type"] != "USER_INPUT"
                     || row["source"] != "USER_EXPLICIT"
                     || row["status"] != "DONE"
                     || !created.is_some_and(|t| t >= since / 1000 && t <= super::now_ms() / 1000)
+                    || !self.media_matches(&row, expected.image_count)
                     || !row["content"].as_str().is_some_and(|raw| {
                         raw.strip_prefix("<USER_REQUEST>\n")
                             .and_then(|s| s.split_once("\n</USER_REQUEST>"))
                             .is_some_and(|(body, rest)| {
-                                body == text
+                                body == expected.text
                                     && !rest.contains("</USER_REQUEST>")
                                     && !rest.contains("<USER_REQUEST>")
                                     && (rest.is_empty()
@@ -229,16 +301,16 @@ impl Cursor {
         if steering && !matched { None } else { Some(matched) }
     }
 
-    pub async fn observe(self, text: String, since: u64) -> bool {
-        self.observe_input(text, since, false).await
+    pub async fn observe(self, expected: ExpectedInput, since: u64) -> bool {
+        self.observe_input(expected, since, false).await
     }
 
-    pub async fn observe_steering(self, text: String, since: u64) -> bool {
-        self.observe_input(text, since, true).await
+    pub async fn observe_steering(self, expected: ExpectedInput, since: u64) -> bool {
+        self.observe_input(expected, since, true).await
     }
 
-    async fn observe_input(self, text: String, since: u64, steering: bool) -> bool {
-        let mut state = (self, text);
+    async fn observe_input(self, expected: ExpectedInput, since: u64, steering: bool) -> bool {
+        let mut state = (self, expected);
         loop {
             // 调用方限定本条消息的观察期；收到对应 RPC 终态后立即取消，不增加原生查询或重发。
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -266,6 +338,14 @@ impl Cursor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn text_input(text: &str) -> ExpectedInput {
+        ExpectedInput {
+            text: text.into(),
+            image_count: 0,
+        }
+    }
+
     #[tokio::test]
     async fn agy_steering_receipt_allows_model_interleaving_but_not_another_input() {
         let dir = tempfile::tempdir().unwrap();
@@ -279,37 +359,106 @@ mod tests {
         let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
         let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
             "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n引导内容\n</USER_REQUEST>"});
+        let expected = text_input("引导内容");
         fs::write(&path, format!("{base}{model}\n")).unwrap();
-        assert_eq!(cursor.inspect_input("引导内容", now, true), None);
+        assert_eq!(cursor.inspect_input(&expected, now, true), None);
         fs::write(&path, format!("{base}{model}\n{input}\n")).unwrap();
-        assert_eq!(cursor.inspect_input("引导内容", now, true), Some(true));
-        assert_eq!(cursor.inspect("引导内容", now), Some(false), "普通发送仍不跳过额外记录");
+        assert_eq!(cursor.inspect_input(&expected, now, true), Some(true));
+        assert_eq!(cursor.inspect(&expected, now), Some(false), "普通发送仍不跳过额外记录");
         for other in [
             json!({"step_index":6,"type":"GENERIC"}),
             json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
                 "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n另一条\n</USER_REQUEST>"}),
         ] {
             fs::write(&path, format!("{base}{other}\n{input}\n")).unwrap();
-            assert_eq!(cursor.inspect_input("引导内容", now, true), Some(false));
+            assert_eq!(cursor.inspect_input(&expected, now, true), Some(false));
         }
     }
 
     #[test]
-    fn agy_input_receipt_does_not_guess_repeated_input_or_attachments() {
+    fn agy_input_receipt_matches_images_and_completed_repeats_but_blocks_ambiguous_inputs() {
         let text = json!({"type":"text","text":"继续"});
+        let img = json!({"type":"image","data":"fixture","mimeType":"image/png"});
         let item = json!({"type":"userMessage","content":[text.clone()]});
         assert_eq!(
-            unique_text(std::slice::from_ref(&text), &[]).as_deref(),
-            Some("继续")
+            matchable_input(std::slice::from_ref(&text), &[]),
+            Some(ExpectedInput { text: "继续".into(), image_count: 0 })
         );
-        for turn in [
+        // 带图片消息允许结合媒体数量与落盘路径核对，纯图片、非法图片块和斜杠命令仍不走快速路径。
+        assert_eq!(
+            matchable_input(&[text.clone(), img.clone(), img.clone()], &[]),
+            Some(ExpectedInput { text: "继续".into(), image_count: 2 })
+        );
+        assert!(matchable_input(std::slice::from_ref(&img), &[]).is_none());
+        assert!(matchable_input(&[text.clone(), json!({"type":"image","data":"fixture"})], &[]).is_none());
+        assert!(matchable_input(&[json!({"type":"text","text":"/compact"})], &[]).is_none());
+        // 已彻底完成的旧轮次早于基线偏移，再次发送相同指令可安全核对；未完成/未结案轮次仍拒绝猜测。
+        let completed = json!({"status":"completed","_pendingPrompts":0,"items":[item.clone()]});
+        assert_eq!(
+            matchable_input(std::slice::from_ref(&text), &[completed]),
+            Some(ExpectedInput { text: "继续".into(), image_count: 0 })
+        );
+        for unsettled in [
             json!({"items":[item.clone()]}),
-            json!({"items":[],"_pendingUserItem":item}),
+            json!({"status":"inProgress","_pendingPrompts":1,"items":[item.clone()]}),
+            json!({"status":"completed","items":[],"_pendingUserItem":item.clone()}),
+            json!({"status":"interrupted","items":[item]}),
         ] {
-            assert!(unique_text(std::slice::from_ref(&text), &[turn]).is_none());
+            assert!(matchable_input(std::slice::from_ref(&text), &[unsettled]).is_none());
         }
-        assert!(unique_text(&[text, json!({"type":"image","data":"fixture"})], &[]).is_none());
-        assert!(unique_text(&[json!({"type":"text","text":"/compact"})], &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn agy_input_receipt_verifies_media_count_type_and_session_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
+        fs::write(&path, base).unwrap();
+        let cursor = source.baseline(false).await.unwrap();
+        let now = super::super::now_ms();
+        let row = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "step_index": 6,
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n优化菜单\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 2 image(s):\n</ADDITIONAL_METADATA>",
+            "media": [
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/uploaded_media_0_1.png"},
+                {"mime_type": "image/jpeg", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/uploaded_media_1_1.jpg"}
+            ]
+        });
+        fs::write(&path, format!("{base}{row}\n")).unwrap();
+        let two_images = ExpectedInput { text: "优化菜单".into(), image_count: 2 };
+        assert_eq!(cursor.inspect(&two_images, now), Some(true));
+        assert_eq!(cursor.inspect(&text_input("优化菜单"), now), Some(false), "带图记录不能冒充纯文本发送");
+        assert_eq!(
+            cursor.inspect(&ExpectedInput { text: "优化菜单".into(), image_count: 1 }, now),
+            Some(false),
+            "图片数量不一致不能确认"
+        );
+        for bad_media in [
+            json!([]),
+            json!([
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/other/.user_uploaded/a.png"},
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/b.png"}
+            ]),
+            json!([
+                {"mime_type": "application/octet-stream", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/a.bin"},
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/b.png"}
+            ]),
+            json!([
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/../evil.png"},
+                {"mime_type": "image/png", "uri": "C:/Users/demo/.gemini/antigravity-cli/brain/audit/.user_uploaded/b.png"}
+            ]),
+        ] {
+            let mut changed = row.clone();
+            changed["media"] = bad_media;
+            fs::write(&path, format!("{base}{changed}\n")).unwrap();
+            assert_eq!(cursor.inspect(&two_images, now), Some(false));
+        }
     }
 
     #[tokio::test]
@@ -329,18 +478,19 @@ mod tests {
         let now = super::super::now_ms();
         let row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":6,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n完整内容\n</USER_REQUEST>"});
+        let expected = text_input("完整内容");
         assert_eq!(
-            cursor.inspect("完整内容", now),
+            cursor.inspect(&expected, now),
             None,
             "基线本身不是接收证据"
         );
         fs::write(&path, format!("{base}{row}")).unwrap();
-        assert_eq!(cursor.inspect("完整内容", now), None, "不能读半行");
+        assert_eq!(cursor.inspect(&expected, now), None, "不能读半行");
         fs::write(&path, format!("{base}{row}\n")).unwrap();
-        assert_eq!(cursor.inspect("完整内容", now), Some(true));
-        assert_eq!(cursor.inspect("内容", now), Some(false));
+        assert_eq!(cursor.inspect(&expected, now), Some(true));
+        assert_eq!(cursor.inspect(&text_input("内容"), now), Some(false));
         assert_eq!(
-            fresh.inspect("完整内容", now),
+            fresh.inspect(&expected, now),
             Some(false),
             "新会话不认旧步骤"
         );
@@ -358,25 +508,25 @@ mod tests {
             let mut changed = row.clone();
             changed[key] = value;
             fs::write(&path, format!("{base}{changed}\n")).unwrap();
-            assert_eq!(cursor.inspect("完整内容", now), Some(false), "{key}");
+            assert_eq!(cursor.inspect(&expected, now), Some(false), "{key}");
         }
         let mut second = row.clone();
         second["step_index"] = json!(7);
         fs::write(&path, format!("{base}{row}\n{second}\n")).unwrap();
         assert_eq!(
-            cursor.inspect("完整内容", now),
+            cursor.inspect(&expected, now),
             Some(false),
             "多条新输入不猜归属"
         );
         fs::write(&path, format!("{}{row}\n", base.replace('5', "4"))).unwrap();
         assert_eq!(
-            cursor.inspect("完整内容", now),
+            cursor.inspect(&expected, now),
             Some(false),
             "即使长度相同也不能跨历史改写"
         );
         let mut first = row;
         first["step_index"] = json!(0);
         fs::write(&path, format!("{first}\n")).unwrap();
-        assert_eq!(fresh.inspect("完整内容", now), Some(true));
+        assert_eq!(fresh.inspect(&expected, now), Some(true));
     }
 }
