@@ -712,15 +712,25 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .sidebar-search-toggle[aria-pressed=true]{color:#3076df}
 .sidebar-action{display:flex;flex-shrink:0;margin-bottom:0}
 .sidebar-action>.new-chat{width:100%;margin-bottom:0}
-.sidebar-search-control{position:relative;display:flex;width:100%;min-width:0;height:40px}
-.sidebar-search-control>.search{width:100%;height:40px;padding-right:40px}
+/* 用户要求侧栏搜索框按 DESIGN.md 普通单行 Input 规范调整并统一使用 36px 高度：
+ * - 外框高度 36px（最小宽 60px），与同槽位互斥切换的 .new-chat 保持 36px 等高，展开/收起时不引起下方会话列表跳动；
+ * - 桌面左内边距 10px、清除图标（16px，按钮宽 28px、right: 5px）右缘距输入框右侧内边框精确 10px（1px 边框 + 4px 间距 + 6px 按钮内留白）；
+ * - 760px 及以下窄屏左内边距 5px、清除图标（按钮宽 26px、right: 1px）右缘距右侧内边框精确 5px；
+ * - 焦点使用 1px 内描边（Inside Stroke），覆盖全局 pointer 模式清焦规则，确保鼠标点击与键盘聚焦均保留单圈内描边且尺寸零跳动。 */
+.sidebar-search-control{position:relative;display:flex;width:100%;min-width:60px;height:36px;min-height:36px}
+.sidebar-search-control>.search{width:100%;min-width:60px;height:36px;min-height:36px;padding:0 36px 0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.4}
+@media(hover:hover) and (pointer:fine){.sidebar-search-control>.search:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
+.sidebar-search-control>.search:disabled{opacity:.45;cursor:not-allowed}
+:is(:root,:root[data-input-modality=pointer]) .sidebar-search-control>.search:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 /* 会话搜索使用自有清除按钮，避免 Chromium 原生搜索 × 只在焦点状态显示。 */
 .sidebar-search-control>.search::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
 .sidebar-search-control>.search::-ms-clear{display:none}
-.sidebar-search-clear{position:absolute;top:50%;right:4px;width:28px;height:28px;transform:translateY(-50%);color:var(--muted);border-radius:var(--radius-control)}
+.sidebar-search-clear{position:absolute;top:50%;right:5px;width:28px;height:28px;transform:translateY(-50%);color:var(--muted);border-radius:var(--radius-control)}
 .sidebar-search-clear:hover{background:var(--hover);color:var(--text)}
+.sidebar-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .sidebar-search-clear .ui-icon{width:16px;height:16px}
-.new-chat{min-height:40px;padding:8px;font-size:var(--control-font-size-md)}
+@media(max-width:760px){.sidebar-search-control>.search{padding:0 32px 0 5px}.sidebar-search-clear{right:1px;width:26px;height:26px}}
+.new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 .select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;border-radius:var(--radius-control);font-size:var(--control-font-size-md);text-align:left}
 .select-trigger[aria-expanded=true]{background:var(--hover);color:var(--text)}
 .select-trigger .ui-icon{width:12px;height:12px}
@@ -1427,9 +1437,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .scheduled-send-attachments{margin:0 0 12px;color:var(--muted);font-size:.85714rem}
 .scheduled-send-field{display:flex;flex-direction:column;gap:7px}
 .scheduled-send-label{font-size:.85714rem;color:var(--muted)}
-/* 用户要求定时发送时间字段不显示右侧箭头；点击字段打开选择器的行为在 scheduled-message.js 中保留。 */
-.scheduled-send-input{appearance:none;-webkit-appearance:none;width:100%;height:40px;padding:0 10px;font-size:var(--control-font-size-md);cursor:pointer}
+/* 用户要求定时发送时间字段不显示右侧箭头，并按 DESIGN.md 普通单行 Input 规范统一为 36px 高度、10px/5px 左右内边距、1px 内描边焦点与完整状态；点击字段打开选择器的行为在 scheduled-message.js 中保留。 */
+.scheduled-send-input{appearance:none;-webkit-appearance:none;width:100%;min-width:60px;height:36px;min-height:36px;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;cursor:pointer}
+@media(hover:hover) and (pointer:fine){.scheduled-send-input:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
+.scheduled-send-input:disabled{opacity:.45;cursor:not-allowed}
+:is(:root,:root[data-input-modality=pointer]) .scheduled-send-input:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.scheduled-send-input[aria-invalid=true]{border-color:var(--danger)}
+:is(:root,:root[data-input-modality=pointer]) .scheduled-send-input[aria-invalid=true]:focus{outline-color:var(--danger);border-color:transparent}
 .scheduled-send-input::-webkit-calendar-picker-indicator,.scheduled-send-input::-webkit-inner-spin-button{display:none}
+@media(max-width:760px){.scheduled-send-input{padding:0 5px}}
 .scheduled-send-hint,.scheduled-send-error{min-height:1.5em;margin:10px 0 0;font-size:.78571rem;color:var(--muted)}
 .scheduled-send-error{color:var(--danger)}
 .scheduled-send-actions{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}

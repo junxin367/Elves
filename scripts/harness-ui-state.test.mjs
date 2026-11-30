@@ -24200,3 +24200,17 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
   assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
 });
+
+test("侧栏搜索框与定时发送时间输入框遵循 DESIGN.md 普通单行 Input 规范：36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.sidebar-search-control\{[^}]*min-width:60px;height:36px;min-height:36px\}/);
+  assert.match(css, /\.sidebar-search-control>\.search\{[^}]*min-width:60px;height:36px;min-height:36px;padding:0 36px 0 10px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
+  assert.match(css, /\.sidebar-search-control>\.search:focus\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.sidebar-search-clear\{[^}]*right:5px;width:28px;height:28px;/);
+  assert.match(css, /@media\(max-width:760px\)\{\.sidebar-search-control>\.search\{padding:0 32px 0 5px\}\.sidebar-search-clear\{right:1px;width:26px;height:26px\}\}/);
+  assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
+  assert.match(css, /\.scheduled-send-input\{[^}]*min-width:60px;height:36px;min-height:36px;padding:0 10px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
+  assert.match(css, /\.scheduled-send-input:focus\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.scheduled-send-input\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
+  assert.match(css, /@media\(max-width:760px\)\{\.scheduled-send-input\{padding:0 5px\}\}/);
+});
