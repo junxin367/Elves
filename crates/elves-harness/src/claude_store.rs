@@ -39,6 +39,7 @@ pub(super) struct Turns {
     items: Arc<Vec<Value>>,
     rev: u64,
     flushed: Option<u64>,
+    finished_serial: u64,
     apart: bool,
 }
 
@@ -155,6 +156,9 @@ pub(super) struct Conversations {
     /// 主存档版本：任何会话被可变访问、新增或显式 `touch` 时递增。
     rev: u64,
     flushed: Option<u64>,
+    // 仅内存的写入批次顺序，不随业务回滚；每个文件分别记录已处理确认，防止迟到确认覆盖新状态。
+    next_write_serial: u64,
+    finished_serial: u64,
     undo: Option<Undo>,
 }
 
@@ -215,6 +219,7 @@ impl Conversations {
     ) -> Option<Conversation> {
         // 放入的对象可能是较早读出的副本，版本号与磁盘上的正文已经对不上：一律按落盘状态未知处理，下次写出。
         conversation.turns.flushed = None;
+        conversation.turns.finished_serial = self.next_write_serial;
         self.rev += 1;
         if let Some(undo) = &mut self.undo
             && !undo.touched.contains_key(&id)
@@ -342,6 +347,7 @@ pub(super) struct Prepared {
 }
 
 pub(super) struct Marks {
+    serial: u64,
     main: Option<u64>,
     turns: Vec<(String, u64)>,
 }
@@ -408,9 +414,13 @@ impl Saved {
         if files.is_empty() {
             return Ok(None);
         }
+        let serial = self.conversations.next_write_serial.checked_add(1)
+            .context("Claude 存档写入批次已达上限")?;
+        self.conversations.next_write_serial = serial;
         Ok(Some(Prepared {
             files,
             marks: Marks {
+                serial,
                 main: main_dirty.then_some(main_rev),
                 turns,
             },
@@ -419,12 +429,19 @@ impl Saved {
 
     /// 写入结束后更新落盘版本。失败时把对应文件标为“落盘状态未知”，下次一定重写。
     pub(super) fn finish(&mut self, marks: &Marks, written: bool) {
-        if let Some(rev) = marks.main {
+        // 用户要求失败后可恢复：较晚失败也推进确认顺序，旧成功回执不能解除侧文件的修复标记。
+        if let Some(rev) = marks.main
+            && marks.serial > self.conversations.finished_serial
+        {
             self.conversations.flushed = written.then_some(rev);
+            self.conversations.finished_serial = marks.serial;
         }
         for (id, rev) in &marks.turns {
-            if let Some(conversation) = self.conversations.map.get_mut(id) {
+            if let Some(conversation) = self.conversations.map.get_mut(id)
+                && marks.serial > conversation.turns.finished_serial
+            {
                 conversation.turns.flushed = written.then_some(*rev);
+                conversation.turns.finished_serial = marks.serial;
             }
         }
     }
@@ -591,6 +608,91 @@ mod tests {
         directory
             .join(TURNS_DIRECTORY)
             .join(format!("claude-{uuid}.json"))
+    }
+
+    #[test]
+    fn storage_handoff_ack_older_success_does_not_regress_a_newer_confirmed_batch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
+        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
+        write_files(&first.files).unwrap();
+        saved.conversations.get_mut(&format!("claude-{A}")).unwrap().turns[0]["status"] = json!("completed");
+        let second = saved.prepare(directory.path(), None).unwrap().unwrap();
+        write_files(&second.files).unwrap();
+        saved.finish(&second.marks, true);
+        saved.finish(&first.marks, true);
+        saved.finish(&first.marks, false);
+        assert!(saved.prepare(directory.path(), None).unwrap().is_none(),
+            "迟到的旧成功或失败确认都不能让已经完成的新版本再次变脏");
+    }
+
+    #[test]
+    fn storage_handoff_ack_tracks_each_conversation_body_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = state(vec![
+            conversation(A, true, turns("inProgress")),
+            conversation(B, true, turns("inProgress")),
+        ]);
+        write_all(directory.path(), &mut saved);
+        let a = format!("claude-{A}");
+        let b = format!("claude-{B}");
+        saved.conversations.get_mut(&a).unwrap().turns[0]["status"] = json!("completed");
+        saved.conversations.get_mut(&b).unwrap().turns[0]["status"] = json!("failed");
+        let first = saved.prepare(directory.path(), Some(&BTreeSet::from([a.clone()])))
+            .unwrap().unwrap();
+        write_files(&first.files).unwrap();
+        let second = saved.prepare(directory.path(), Some(&BTreeSet::from([b.clone()])))
+            .unwrap().unwrap();
+        write_files(&second.files).unwrap();
+        saved.finish(&second.marks, true);
+        saved.finish(&first.marks, true);
+        assert!(saved.prepare(directory.path(), None).unwrap().is_none(),
+            "主存档的新确认不能丢弃其他会话正文尚未处理的有效旧确认");
+        let reopened = reopen(directory.path());
+        assert_eq!(reopened.conversations[&a].turns[0]["status"], "completed");
+        assert_eq!(reopened.conversations[&b].turns[0]["status"], "failed");
+    }
+
+    #[test]
+    fn storage_handoff_ack_cannot_confirm_a_replaced_conversation_body() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = state(vec![conversation(A, true, turns("completed"))]);
+        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
+        write_files(&first.files).unwrap();
+        let id = format!("claude-{A}");
+        let mut replacement = saved.conversations[&id].clone();
+        replacement.turns.untracked()[0]["items"][0]["text"] = json!("重新读取的正文");
+        saved.conversations.insert(id.clone(), replacement);
+        saved.finish(&first.marks, true);
+        let pending = saved.prepare(directory.path(), None).unwrap().unwrap();
+        assert!(pending.files.iter().any(|(path, _)| path == &sidecar(directory.path(), A)),
+            "相同会话 ID 和修订号不能让旧确认认证新放入的正文");
+        write_files(&pending.files).unwrap();
+        saved.finish(&pending.marks, true);
+        assert_eq!(reopen(directory.path()).conversations[&id].turns[0]["items"][0]["text"], "重新读取的正文");
+    }
+
+    #[test]
+    fn storage_handoff_ack_old_success_does_not_hide_a_later_partial_write_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saved = state(vec![conversation(A, true, turns("inProgress"))]);
+        let first = saved.prepare(directory.path(), None).unwrap().unwrap();
+        write_files(&first.files).unwrap();
+        let id = format!("claude-{A}");
+        saved.conversations.begin();
+        saved.conversations.get_mut(&id).unwrap().turns[0]["status"] = json!("failed");
+        let second = saved.prepare(directory.path(), None).unwrap().unwrap();
+        let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Claude);
+        assert!(write_files(&second.files).is_err());
+        drop(blocked);
+        saved.conversations.rollback();
+        saved.finish(&second.marks, false);
+        saved.finish(&first.marks, true);
+        let repair = saved.prepare(directory.path(), None).unwrap()
+            .expect("较晚批次部分写入失败后仍必须修复侧文件，旧成功回执不能解除修复标记");
+        write_files(&repair.files).unwrap();
+        saved.finish(&repair.marks, true);
+        assert_eq!(reopen(directory.path()).conversations[&id].turns[0]["status"], "inProgress");
     }
 
     #[test]

@@ -2966,7 +2966,7 @@ impl HarnessController {
         let mut protected_deletions = self.harness.protected_delete_receipts().await;
         protected_deletions.extend(self.claude.deletions.protected_receipts());
         protected_deletions.extend(self.antigravity.deletions.protected_receipts());
-        {
+        let written = {
             let desktop = self.desktop_device.lock().await;
             let mut auth = self.auth.lock().await;
             if !auth
@@ -3033,28 +3033,30 @@ impl HarnessController {
             let written = self.receipt_log.append(&key, auth.receipts.get(&key));
             self.receipt_log.compact_if_needed(&auth.receipts);
             drop(auth);
-            // 受理回执刷盘后才派发：之后服务中断，重启会把它标成“结果未知”，客户端重试不会重复执行。
-            // 等待刷盘时不持有授权锁，其他请求和推送不再排在回执写盘后面。
+            written
+        };
+        let controller = self.clone();
+        let dispatch_authorization = authorization.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let operation_id = request_id.clone();
+        // 用户要求受理和持久化一致：排队后由独立任务接管写盘确认及失败清理，
+        // 客户端取消等待不能留下永远 pending 的回执；只有受理回执刷盘成功才派发。
+        tokio::spawn(async move {
             if let Err(error) = written.finished().await {
-                let mut auth = self.auth.lock().await;
+                let mut auth = controller.auth.lock().await;
                 if auth.receipts.get(&key).is_some_and(|receipt| {
                     receipt.state == "pending" && receipt.payload_hash == digest
                 }) {
                     auth.receipts.remove(&key);
-                    drop(self.receipt_log.append(&key, None));
+                    drop(controller.receipt_log.append(&key, None));
                 }
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "remote_access.receipt_save_failed",
                     json!({"action":action,"error":format!("{error:#}")}),
                 );
-                return Err(ApiError::new(503, "无法保存回执，操作未发送"));
+                let _ = sender.send(Err(ApiError::new(503, "无法保存回执，操作未发送")));
+                return;
             }
-        }
-        let controller = self.clone();
-        let dispatch_authorization = authorization.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let operation_id = request_id.clone();
-        tokio::spawn(async move {
             let result = controller
                 .call_authorized(&action, payload, &dispatch_authorization)
                 .await;
@@ -3117,13 +3119,14 @@ impl HarnessController {
             controller.receipt_log.compact_if_needed(&auth.receipts);
             drop(auth);
             if written.finished().await.is_err() {
-                let _ = sender.send(json!({"requestId":operation_id,"state":"unknown","result":{"message":"回执保存失败，请查看会话确认结果"}}));
+                let _ = sender.send(Ok(json!({"requestId":operation_id,"state":"unknown","result":{"message":"回执保存失败，请查看会话确认结果"}})));
             } else {
-                let _ = sender.send(response);
+                let _ = sender.send(Ok(response));
             }
         });
         let value = match tokio::time::timeout(Duration::from_secs(40), receiver).await {
-            Ok(Ok(value)) => value,
+            Ok(Ok(Ok(value))) => value,
+            Ok(Ok(Err(error))) => return Err(error),
             _ => json!({"requestId":request_id,"state":"pending"}),
         };
         self.authorization(device, None)
@@ -8503,6 +8506,53 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn storage_handoff_cancelled_admission_still_finishes_or_cleans_up_its_receipt() {
+        for write_fails in [false, true] {
+            let (directory, authorization) = service_dispatch_fixture().await;
+            let controller = authorization.controller.clone();
+            let blocked = write_fails.then(|| crate::storage::block_writes_for_tests(directory.path()));
+            let paused = crate::storage::pause_writes_for_tests(directory.path());
+            let request_id = "cancelled-during-receipt-write";
+            let key = format!("{}:{request_id}", authorization.device.id);
+            let task = {
+                let controller = controller.clone();
+                let device = authorization.device.clone();
+                tokio::spawn(async move {
+                    // 这是允许的写操作；非法参数在业务层返回错误，不启动任何原生进程。
+                    controller.execute(device, request_id.into(), "clearRecentPriority".into(), json!({})).await
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if controller.auth.lock().await.receipts.contains_key(&key) { break; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            task.abort();
+            let _ = task.await;
+            drop(paused);
+            let finished = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let receipts = controller.auth.lock().await;
+                    let settled = if write_fails { !receipts.receipts.contains_key(&key) }
+                        else { receipts.receipts.get(&key).is_some_and(|receipt| receipt.state == "failed") };
+                    drop(receipts);
+                    if settled { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await;
+            drop(blocked);
+            assert!(finished.is_ok(), "断开等待不能遗留永久 pending；写失败也必须撤销受理记录");
+            let replay = controller.execute(authorization.device.clone(), request_id.into(),
+                "clearRecentPriority".into(), json!({})).await.unwrap();
+            assert_eq!(replay["state"], "failed");
+            assert_eq!(replay["result"]["notSent"], true);
+            let persisted = receipts::persisted(directory.path());
+            assert_eq!(persisted[&key]["state"], "failed");
+        }
     }
 
     pub(super) async fn service_dispatch_fixture() -> (tempfile::TempDir, HarnessAuthorization) {

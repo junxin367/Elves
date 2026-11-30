@@ -97,7 +97,30 @@ fn compact_result(result: Option<Value>) -> Option<Value> {
 
 /// 正常运行只读当前业务库；旧 JSON/journal 在安装阶段导入。
 pub(crate) fn load(state_dir: &Path) -> anyhow::Result<(HashMap<String, Receipt>, bool)> {
-    Ok((crate::storage::load(state_dir, crate::storage::Domain::Receipts)?, false))
+    let records = crate::storage::load(state_dir, crate::storage::Domain::Receipts)?;
+    validate_records(&records)?;
+    Ok((records, false))
+}
+
+fn validate_records(records: &HashMap<String, Receipt>) -> anyhow::Result<()> {
+    for (key, receipt) in records {
+        anyhow::ensure!(
+            !receipt.device_id.is_empty()
+                && !receipt.request_id.is_empty()
+                && *key == format!("{}:{}", receipt.device_id, receipt.request_id),
+            "回执身份与主键不一致"
+        );
+        anyhow::ensure!(
+            matches!(receipt.state.as_str(), "pending" | "unknown" | "completed" | "failed"),
+            "不支持的回执状态，未改写原记录"
+        );
+    }
+    Ok(())
+}
+
+// 安装迁移和业务启动核对同一身份、状态约束，不在运行时尝试修补未知回执。
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    validate_records(&serde_json::from_value(value.clone())?)
 }
 
 pub(crate) struct ReceiptLog {
@@ -188,6 +211,26 @@ mod tests {
 
     fn devices(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn storage_handoff_receipt_load_and_upgrade_reject_the_same_invalid_records() {
+        for (key, device, request, state) in [
+            ("wrong-key", "device", "request", "pending"),
+            (":request", "", "request", "pending"),
+            ("device:", "device", "", "pending"),
+            ("device:request", "device", "request", "unsupported"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let value = serde_json::to_value(HashMap::from([
+                (key.to_owned(), receipt(device, request, state, 1, Value::Null)),
+            ])).unwrap();
+            crate::storage::save(directory.path(), crate::storage::Domain::Receipts, &value).unwrap();
+            assert!(validate_storage(&value).is_err());
+            assert!(load(directory.path()).is_err());
+            assert_eq!(crate::storage::read_only(directory.path(), crate::storage::Domain::Receipts)
+                .unwrap(), Some(value), "校验失败必须保留原回执");
+        }
     }
 
     #[test]

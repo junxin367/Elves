@@ -1049,6 +1049,44 @@ impl Drop for BlockDomain {
 
 #[cfg(test)]
 pub(crate) struct BlockWrites(Database);
+
+#[cfg(test)]
+pub(crate) struct PauseWrites {
+    release: Option<mpsc::Sender<()>>,
+    _database: Database,
+}
+
+#[cfg(test)]
+pub(crate) fn pause_writes_for_tests(directory: &Path) -> PauseWrites {
+    let database = Database::open(directory).unwrap();
+    let (release, resumed) = mpsc::channel();
+    let (started, ready) = mpsc::channel();
+    database
+        .0
+        .sender
+        .as_ref()
+        .unwrap()
+        .send(Box::new(move |_| {
+            let _ = started.send(());
+            let _ = resumed.recv();
+        }))
+        .unwrap();
+    ready.recv().unwrap();
+    PauseWrites {
+        release: Some(release),
+        _database: database,
+    }
+}
+
+#[cfg(test)]
+impl Drop for PauseWrites {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn block_writes_for_tests(directory: &Path) -> BlockWrites {
     let database = Database::open(directory).unwrap();

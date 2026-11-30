@@ -14,7 +14,7 @@ const WINDOWS: [&str; 2] = ["fiveHour", "sevenDay"];
 pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
     anyhow::ensure!(serde_json::to_vec(record)?.len() as u64 <= LIMIT, "完整额度快照超过 256 KiB");
     anyhow::ensure!(record["binding"].as_str().is_some_and(|s| !s.is_empty())
-        && record["scope"].is_string(), "额度快照缺少实例或账号范围");
+        && record["scope"].as_str().is_some_and(|s| !s.is_empty()), "额度快照缺少实例或账号范围");
     let usage = &record["usage"];
     if usage.is_null() { return Ok(()); }
     let valid = |value: &Value| value["observedAtMs"].as_u64().is_some_and(|at|
@@ -247,8 +247,11 @@ impl Snapshots {
     fn disk(&self, id: &str, scope: &str) -> anyhow::Result<Option<Value>> {
         let Some(v) = crate::storage::Database::open(&self.root)?.record(crate::storage::Domain::Quota, id)?
             else { return Ok(None) };
-        if v["binding"] != id || v["scope"] != scope { return Ok(None); }
         validate_storage(&v)?;
+        // 用户要求保留原额度观测：损坏身份不能冒充换号并删除记录；
+        // 只有完整有效且属于本实例的旧账号记录才允许按已核对的新账号清除。
+        anyhow::ensure!(v["binding"] == id, "额度快照绑定与记录身份不符，原记录未覆盖");
+        if v["scope"] != scope { return Ok(None); }
         let mut usage = v["usage"].clone();
         if usage.is_null() { return Ok(None); }
         usage["historical"] = json!(true);
@@ -367,6 +370,23 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_handoff_invalid_identity_does_not_delete_an_existing_quota_record() {
+        for corrupted in [
+            json!({"binding":"another-instance","scope":"account","usage":null}),
+            json!({"binding":"instance","scope":"","usage":null}),
+            json!({"binding":"instance","usage":null}),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = crate::storage::Database::open(directory.path()).unwrap();
+            database.set_record(crate::storage::Domain::Quota, "instance", Some(corrupted.clone())).unwrap();
+            let store = Snapshots::new(directory.path());
+            assert!(store.bind("instance", "account", true).is_null());
+            assert_eq!(store.error("instance")["kind"], "storage_failed");
+            assert_eq!(database.record(crate::storage::Domain::Quota, "instance").unwrap(), Some(corrupted));
+        }
+    }
 
     #[test]
     fn boundary_failed_quota_write_can_retry_identical_data_without_changing_collection_time() {

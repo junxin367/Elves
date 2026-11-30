@@ -609,20 +609,6 @@ fn read_receipts(pending: &mut Pending) -> anyhow::Result<Option<Value>> {
             }
         }
     }
-    for (key, value) in map.iter() {
-        let receipt: crate::Receipt = serde_json::from_value(value.clone())?;
-        ensure!(
-            *key == format!("{}:{}", receipt.device_id, receipt.request_id),
-            "回执身份与主键不一致"
-        );
-        ensure!(
-            matches!(
-                receipt.state.as_str(),
-                "pending" | "unknown" | "completed" | "failed"
-            ),
-            "不支持的回执状态，未改写原记录"
-        );
-    }
     Ok(Some(records))
 }
 
@@ -697,6 +683,38 @@ fn upgrade_prices(mut value: Value) -> Option<Value> {
     Some(value)
 }
 
+fn validate_domain(domain: Domain, value: &Value) -> anyhow::Result<()> {
+    // 用户要求兼容转换止于安装阶段：无论新导入还是已存在的库，都必须通过业务实际读取校验。
+    match domain {
+        Domain::Codex => crate::codex::validate_storage(value),
+        Domain::Claude => crate::claude::validate_storage(value),
+        Domain::Antigravity => crate::antigravity::validate_storage(value),
+        Domain::SharedSettings => crate::shared_settings::validate_storage(value),
+        Domain::InstancePreferences => crate::instance_settings::validate_storage(value),
+        Domain::Permissions => crate::permissions::validate_storage(value),
+        Domain::Naming => crate::conversation_naming::validate_storage(value),
+        Domain::Priority => {
+            let _: Vec<String> =
+                serde_json::from_value(value.clone()).context("优先事项名单损坏，未启用新版")?;
+            Ok(())
+        }
+        Domain::Receipts => crate::receipts::validate_storage(value),
+        Domain::ClaudeDeletions | Domain::AntigravityDeletions => {
+            crate::session_deletion::validate_storage(value)
+        }
+        Domain::Quota => {
+            for (id, record) in value.as_object().context("额度记录必须是对象")? {
+                crate::quota_snapshot::validate_storage(record)?;
+                ensure!(
+                    record["binding"] == *id,
+                    "额度快照绑定与记录身份不符，原记录未覆盖"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()> {
     let state = pending.state_directory.clone();
     ensure!(
@@ -709,7 +727,9 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
         let check: String = connection.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "现有 Harness 数据库完整性校验失败");
         for domain in Domain::ALL {
-            storage::read_document(&connection, domain)?;
+            if let Some(value) = storage::read_document(&connection, domain)? {
+                validate_domain(domain, &value)?;
+            }
         }
         pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
         report.already_current = true;
@@ -730,42 +750,10 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
         if domain == Domain::Codex {
             let object = value.as_object_mut().context("Codex 主存档不是对象")?;
             object.remove("taskRecords");
-            crate::codex::validate_storage(&value)?;
         } else if domain == Domain::Claude {
             migrate_claude(pending, &mut value)?;
-        } else if domain == Domain::Antigravity {
-            crate::antigravity::validate_storage(&value)?;
-        } else if domain == Domain::SharedSettings {
-            crate::shared_settings::validate_storage(&value)?;
-        } else if domain == Domain::InstancePreferences {
-            crate::instance_settings::validate_storage(&value)?;
-        } else if domain == Domain::Permissions {
-            crate::permissions::validate_storage(&value)?;
-        } else if domain == Domain::Naming {
-            crate::conversation_naming::validate_storage(&value)?;
-        } else if domain == Domain::Priority {
-            let _: Vec<String> =
-                serde_json::from_value(value.clone()).context("优先事项名单损坏，未启用新版")?;
-        } else if matches!(
-            domain,
-            Domain::ClaudeDeletions | Domain::AntigravityDeletions
-        ) {
-            let records: BTreeMap<String, crate::session_deletion::Record> =
-                serde_json::from_value(value.clone())?;
-            ensure!(
-                records.iter().all(|(id, record)| id == &record.thread_id
-                    && !record.instance_id.is_empty()
-                    && !record.native_ids.is_empty()
-                    && record
-                        .native_ids
-                        .iter()
-                        .all(|native| uuid::Uuid::parse_str(native).is_ok())
-                    && record.thread_ids.contains(id)
-                    && record.payload_hash.len() == 64
-                    && matches!(record.state.as_str(), "pending" | "deleted" | "cleaned")),
-                "删除保护记录无效，未启用新版"
-            );
         }
+        validate_domain(domain, &value)?;
         storage::replace_document(&mut connection, domain, &value, None)?;
         ensure!(
             storage::read_document(&connection, domain)? == Some(value.clone()),
@@ -920,6 +908,64 @@ pub(crate) fn migrate_fixture(state: &Path) -> anyhow::Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_handoff_current_database_business_values_are_validated_before_upgrade() {
+        for (domain, value) in [
+            (
+                Domain::SharedSettings,
+                json!({"revision":1,"values":"broken"}),
+            ),
+            (
+                Domain::Quota,
+                json!({"instance":{"binding":"another-instance","scope":"account","usage":null}}),
+            ),
+            (
+                Domain::Receipts,
+                json!({"device:request":{
+                    "deviceId":"device","requestId":"request","payloadHash":"a".repeat(64),
+                    "createdAtMs":1,"state":"unsupported","result":null,"compacted":false
+                }}),
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = storage::Database::open(directory.path()).unwrap();
+            database.write(domain, &value).unwrap();
+            drop(database);
+            let before = std::fs::read(directory.path().join(storage::FILE)).unwrap();
+            assert!(
+                migrate_fixture(directory.path()).is_err(),
+                "页面完整性与 JSON 合法不能替代业务校验：{domain:?}"
+            );
+            assert_eq!(
+                std::fs::read(directory.path().join(storage::FILE)).unwrap(),
+                before
+            );
+            assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+        }
+    }
+
+    #[test]
+    fn storage_handoff_oversized_deletion_guard_is_rejected_before_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = uuid::Uuid::new_v4().to_string();
+        let thread = format!("claude-{native}");
+        let record = json!({&thread:{
+            "threadId":thread,"instanceId":"claude:wsl:fixture","nativeIds":vec![native;4097],
+            "threadIds":[thread],"deviceId":"device","requestId":"request","state":"pending",
+            "plan":{},"environment":{},"payloadHash":"a".repeat(64)
+        }});
+        let original = serde_json::to_vec(&record).unwrap();
+        let path = directory.path().join("claude-permanent-deletions.json");
+        std::fs::write(&path, &original).unwrap();
+        assert!(
+            migrate_fixture(directory.path()).is_err(),
+            "不能迁入运行时必然拒绝的删除保护记录"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!directory.path().join(storage::FILE).exists());
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+    }
 
     #[test]
     fn boundary_recovery_rejects_a_pending_plan_that_disagrees_with_its_manifest() {

@@ -12,6 +12,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) mod agy;
 
+const MAX_NATIVE_IDS: usize = 4096;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Record {
@@ -25,6 +27,27 @@ pub(crate) struct Record {
     pub plan: Value,
     pub environment: Value,
     pub payload_hash: String,
+}
+
+fn validate_records(records: &BTreeMap<String, Record>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        records.iter().all(|(id, r)| id == &r.thread_id
+            && !r.thread_id.is_empty()
+            && !r.instance_id.is_empty()
+            && !r.native_ids.is_empty()
+            && r.native_ids.len() <= MAX_NATIVE_IDS
+            && r.native_ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok())
+            && r.thread_ids.contains(&r.thread_id)
+            && r.payload_hash.len() == 64
+            && matches!(r.state.as_str(), "pending" | "deleted" | "cleaned")),
+        "删除保护记录状态无效，禁止继续会话写入"
+    );
+    Ok(())
+}
+
+// 用户要求安装时完成迁移；安装与运行时复用同一校验，不能启用业务无法读取的记录。
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    validate_records(&serde_json::from_value(value.clone())?)
 }
 
 pub(crate) struct Store {
@@ -44,20 +67,7 @@ impl Store {
         };
         let storage = crate::storage::Database::open(directory)?;
         let records: BTreeMap<String, Record> = storage.load(domain)?;
-        anyhow::ensure!(
-            records.iter().all(|(id, r)| id == &r.thread_id
-                && !r.thread_id.is_empty()
-                && !r.instance_id.is_empty()
-                && !r.native_ids.is_empty()
-                && r.native_ids.len() <= 4096
-                && r.native_ids
-                    .iter()
-                    .all(|id| uuid::Uuid::parse_str(id).is_ok())
-                && r.thread_ids.contains(&r.thread_id)
-                && r.payload_hash.len() == 64
-                && matches!(r.state.as_str(), "pending" | "deleted" | "cleaned")),
-            "删除保护记录状态无效，禁止继续会话写入"
-        );
+        validate_records(&records)?;
         Ok(Self {
             storage,
             domain,
@@ -172,7 +182,7 @@ pub(crate) fn ids(plan: &Value) -> anyhow::Result<Vec<String>> {
     let ids: Vec<String> = serde_json::from_value(plan["ids"].clone())?;
     anyhow::ensure!(
         !ids.is_empty()
-            && ids.len() <= 4096
+            && ids.len() <= MAX_NATIVE_IDS
             && ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok()),
         "原生删除目标身份无效"
     );

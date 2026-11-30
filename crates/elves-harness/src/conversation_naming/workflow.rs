@@ -97,16 +97,17 @@ impl Record {
 impl ConversationNaming {
     pub fn manual(&self, id: &str) -> anyhow::Result<()> {
         let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        let record = state.saved.records.entry(id.to_owned()).or_default();
-        record.manual = true;
-        record.title_source = "manual".into();
-        record.revision += 1;
-        record.phase = "idle".into();
-        record.force = false;
-        record.attempt = None;
-        record.retry_at = None;
-        record.updated_at = now_ms();
-        self.persist(&state)
+        self.change_record(&mut state, id, |record| {
+            record.manual = true;
+            record.title_source = "manual".into();
+            record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
+            record.phase = "idle".into();
+            record.force = false;
+            record.attempt = None;
+            record.retry_at = None;
+            record.updated_at = now_ms();
+            Ok(())
+        })
     }
 
     pub fn observe(self: &Arc<Self>, event: &Value) {
@@ -599,26 +600,27 @@ impl ConversationNaming {
         let permit = authorization.prepare_dispatch().await?;
         permit.commit(|| {
             let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let record = state.saved.records.entry(id.to_owned()).or_default();
-            anyhow::ensure!(
-                !matches!(record.phase.as_str(), "generating" | "applying"),
-                "当前命名仍在进行，请稍后重试"
-            );
-            if mode == "resume" {
-                record.manual = false;
-                record.title_source = "auto".into();
-            }
-            record.owner = authorization.device.id.clone();
-            record.side = side;
-            record.revision += 1;
-            record.force = true;
-            record.phase = "queued".into();
-            record.attempt = None;
-            record.retry_count = 0;
-            record.retry_at = None;
-            record.error = None;
-            record.configuration = configuration(&settings);
-            self.persist(&state)
+            self.change_record(&mut state, id, |record| {
+                anyhow::ensure!(
+                    !matches!(record.phase.as_str(), "generating" | "applying"),
+                    "当前命名仍在进行，请稍后重试"
+                );
+                if mode == "resume" {
+                    record.manual = false;
+                    record.title_source = "auto".into();
+                }
+                record.owner = authorization.device.id.clone();
+                record.side = side;
+                record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
+                record.force = true;
+                record.phase = "queued".into();
+                record.attempt = None;
+                record.retry_count = 0;
+                record.retry_at = None;
+                record.error = None;
+                record.configuration = configuration(&settings);
+                Ok(())
+            })
         })?;
         self.schedule(id.to_owned());
         Ok(json!({"ok":true,"threadId":id,"state":"queued"}))

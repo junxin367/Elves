@@ -237,6 +237,26 @@ impl ConversationNaming {
         self.storage.write(crate::storage::Domain::Naming, &state.saved)
     }
 
+    fn change_record<T>(
+        &self,
+        state: &mut Runtime,
+        id: &str,
+        change: impl FnOnce(&mut Record) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let previous = state.saved.records.get(id).cloned();
+        let result = change(state.saved.records.entry(id.to_owned()).or_default())
+            .and_then(|value| self.persist(state).map(|()| value));
+        // 用户要求存储失败不能形成隐式操作：显式命名控制只有落盘成功才生效，
+        // 失败恢复该条记录，避免恢复扫描随后执行已向用户报告失败的请求。
+        if result.is_err() {
+            match previous {
+                Some(record) => { state.saved.records.insert(id.to_owned(), record); }
+                None => { state.saved.records.remove(id); }
+            }
+        }
+        result
+    }
+
     async fn generate(
         &self,
         controller: &HarnessController,
@@ -685,6 +705,68 @@ mod tests {
         let state = reopened.runtime.lock().unwrap();
         assert!(state.saved.records["fixture"].manual);
         assert_eq!(state.saved.records["fixture"].phase, "idle");
+    }
+
+    #[test]
+    fn storage_handoff_failed_manual_protection_does_not_modify_memory_or_future_saves() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = ConversationNaming::new(directory.path()).unwrap();
+        service.remember_owner("fixture", "device");
+        let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
+        let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
+        assert!(service.manual("fixture").is_err());
+        assert!(service.manual("new-fixture").is_err());
+        let after = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
+        drop(blocked);
+        assert_eq!(after, before, "失败的手动操作不能留在内存中等待后续意外落盘");
+        service.remember_owner("other", "device");
+        let reopened = ConversationNaming::new(directory.path()).unwrap();
+        let state = reopened.runtime.lock().unwrap();
+        assert!(!state.saved.records["fixture"].manual);
+        assert!(!state.saved.records.contains_key("new-fixture"));
+    }
+
+    #[tokio::test]
+    async fn storage_handoff_failed_naming_resume_does_not_queue_later_generation() {
+        let (directory, authorization, id, generation) = naming_fixture(false, false).await;
+        let service = &authorization.controller.conversation_naming;
+        wait_idle(service).await;
+        service.manual(&id).unwrap();
+        let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
+        let inputs_before = generation.inputs.lock().unwrap().len();
+        let blocked = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Naming);
+        let result = service.request(&json!({"threadId":id,"mode":"resume"}), &authorization).await;
+        let after = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
+        drop(blocked);
+        if before == after {
+            service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+            wait_idle(service).await;
+        }
+        release_engine(&authorization).await;
+        assert!(result.is_err());
+        assert_eq!(after, before, "受理失败不能遗留 force/queued 状态并被恢复任务重新派发");
+        assert_eq!(generation.inputs.lock().unwrap().len(), inputs_before);
+    }
+
+    #[test]
+    fn storage_handoff_naming_revision_limit_keeps_the_original_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = ConversationNaming::new(directory.path()).unwrap();
+        {
+            let mut state = service.runtime.lock().unwrap();
+            state.saved.records.insert("fixture".into(), Record {
+                revision: u64::MAX,
+                phase: "queued".into(),
+                force: true,
+                ..Default::default()
+            });
+            service.persist(&state).unwrap();
+        }
+        let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
+        assert!(service.manual("fixture").is_err());
+        assert_eq!(serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap(), before);
+        let reopened = ConversationNaming::new(directory.path()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened.runtime.lock().unwrap().saved).unwrap(), before);
     }
 
     async fn naming_fixture(
