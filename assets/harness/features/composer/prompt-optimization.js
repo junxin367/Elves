@@ -1,6 +1,7 @@
 // 提示词优化：调用设置的优化模型改写输入，支持恢复原文与设置对话框。
 
 import { isAndroidContainer } from "../../platform.js";
+import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
@@ -83,9 +84,9 @@ export async function openPromptOptimizationSettings() {
   const status = element("p", "prompt-optimization-settings-status muted", "正在读取设置…");
   status.setAttribute("role", "status");
   const footer = element("footer", "prompt-optimization-settings-footer");
-  const cancel = button("取消", "取消修改", () => { if (!saving) dialog.close(); });
-  const save = button("保存", "保存提示词优化设置", () => void persist(), "primary");
-  save.disabled = true; footer.append(cancel, save); dialog.append(header, body, status, footer);
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消修改", variant: "secondary", onClick: () => { if (!saving) dialog.close(); } });
+  const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", disabled: true, onClick: () => void persist() });
+  footer.append(cancel, save); dialog.append(header, body, status, footer);
   let saving = false, draft = null, revision = "", activeStyle = "", textarea = null;
   let modelControl = null, effortControl = null, styleControl = null, contextControl = null;
   const current = () => dialog.isConnected && promptOptimizationSettingsDialog === dialog
@@ -190,9 +191,10 @@ export async function openPromptOptimizationSettings() {
     field("优化风格", styleControl); field("最近一轮上下文", context);
     const promptArea = element("div", "prompt-optimization-settings-prompt");
     const promptHeader = element("div", "prompt-optimization-prompt-heading"), promptTitle = element("span");
-    const reset = button("恢复默认", "恢复当前风格的默认系统提示词", () => {
-      textarea.value = data.defaults.prompts[activeStyle]; textarea.focus();
-    }, "text-button");
+    const reset = createButton({
+      label: "恢复默认", accessibleLabel: "恢复当前风格的默认系统提示词", variant: "text", size: "sm",
+      onClick: () => { textarea.value = data.defaults.prompts[activeStyle]; textarea.focus(); },
+    });
     promptHeader.append(promptTitle, reset);
     textarea = element("textarea"); textarea.spellcheck = false;
     textarea.maxLength = 40000;

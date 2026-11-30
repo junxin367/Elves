@@ -7,6 +7,7 @@ import {
 import { remoteMediaUrl } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
 import { renderMermaidBlocks, withStableMessageLayout } from "../../markdown.js";
+import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
@@ -47,7 +48,10 @@ export function openImagePreview(link, image) {
   const loadingStatus = element("span", "media-preview-loading-label", "正在加载图片…");
   loadingStatus.setAttribute("role", "status");
   loadingStatus.prepend(element("span", "spinner"));
-  const cancel = button("取消", "取消加载图片", () => dialog.close(), "media-preview-loading-cancel");
+  const cancel = createButton({
+    label: "取消", accessibleLabel: "取消加载图片", variant: "secondary", size: "sm",
+    className: "media-preview-loading-cancel", onClick: () => dialog.close(),
+  });
   loading.append(loadingStatus, cancel);
   const preview = element("img", "image-preview-image");
   const viewport = element("div", "image-preview-viewport");

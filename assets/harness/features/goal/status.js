@@ -1,5 +1,6 @@
 // 目标状态：渲染目标状态与目标编辑器，提交目标编辑、状态修改与删除并核对回执；计时、编辑草稿与回执状态在 goal/state.js。
 
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -251,29 +252,38 @@ function renderGoalEditor(goal, pendingRecord) {
   const actions = element("div", "goal-edit-actions");
   const receiptActions = element("div", "goal-edit-receipt-actions");
   const primaryActions = element("div", "goal-edit-primary-actions");
-  const revert = button("还原", "还原目标编辑内容", () => {
-    if (goalEditPending) return;
-    input.value = baseline.objective;
-    sync();
-    input.focus();
+  const revert = createButton({
+    label: "还原", accessibleLabel: "还原目标编辑内容", variant: "secondary",
+    onClick: () => {
+      if (goalEditPending) return;
+      input.value = baseline.objective;
+      sync();
+      input.focus();
+    },
   });
-  const cancel = button("取消", "取消目标编辑草稿", cancelGoalEdit);
-  const check = button("查回执", "只查询目标操作回执，不会重复提交", () => {
-    check.disabled = true;
-    void resolveGoalEditReceipt().catch(error => notice(`查询目标操作回执失败：${error.message}`, true))
-      .finally(() => renderGoalStatus());
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消目标编辑草稿", variant: "secondary", onClick: cancelGoalEdit });
+  const check = createButton({
+    label: "查回执", accessibleLabel: "只查询目标操作回执，不会重复提交", variant: "secondary",
+    onClick: () => {
+      check.disabled = true;
+      void resolveGoalEditReceipt().catch(error => notice(`查询目标操作回执失败：${error.message}`, true))
+        .finally(() => renderGoalStatus());
+    },
   });
-  const unlock = button("已在桌面核对", "确认在桌面核对后解除目标操作锁定", async () => {
-    const current = goalEditPending;
-    if (await confirmAction("解除目标操作锁定",
-      "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-      "已核对，解除锁定", true) && goalEditPending === current) {
-      setGoalEditPending(null);
-      setGoalEditDraft(null);
-      renderGoalStatus();
-    }
+  const unlock = createButton({
+    label: "已在桌面核对", accessibleLabel: "确认在桌面核对后解除目标操作锁定", variant: "secondary",
+    onClick: async () => {
+      const current = goalEditPending;
+      if (await confirmAction("解除目标操作锁定",
+        "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
+        "已核对，解除锁定", true) && goalEditPending === current) {
+        setGoalEditPending(null);
+        setGoalEditDraft(null);
+        renderGoalStatus();
+      }
+    },
   });
-  const save = button("保存", "保存目标内容", () => void submitGoalEdit(), "primary");
+  const save = createButton({ label: "保存", accessibleLabel: "保存目标内容", variant: "primary", onClick: () => void submitGoalEdit() });
   receiptActions.append(check, unlock);
   primaryActions.append(revert, cancel, save);
   actions.append(receiptActions, primaryActions);
@@ -377,7 +387,7 @@ export function renderGoalStatus() {
     stopGoalLiveTimer();
     const recovery = element("div", "goal-recovery-row");
     recovery.append(icon("target"), element("span", "", "正在确认目标操作结果。"));
-    const recover = button("核对", "核对目标操作回执", () => beginGoalEdit(null), "text-button");
+    const recover = createButton({ label: "核对", accessibleLabel: "核对目标操作回执", variant: "text", size: "sm", onClick: () => beginGoalEdit(null) });
     recovery.append(recover);
     root.append(recovery);
     renderGoalEditor(goal, pendingRecord);

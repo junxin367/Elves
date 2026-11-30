@@ -3,6 +3,7 @@
 // Claude 保留名称、API 请求地址、API Key（含 Auth Token / API Key 鉴权切换）与单表合并「模型映射」
 // （前 4 行固定 Sonnet/Opus/Fable/Haiku 原生角色槽位，下方可手动追加自定义行写入原生 modelPicker）。
 // 远程网页、PWA 和 Android 不开放此入口，服务端 /api/settings/instance-api 亦强制校验本机授权。
+import { createButton, setButtonLoading } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
@@ -264,22 +265,25 @@ export function mountInstanceApiSettings({
   const modelTitle = element("h4", "");
   const modelCount = element("span", "instance-api-model-count", "0");
   modelTitle.append(document.createTextNode(isClaude ? "模型映射" : "模型列表"), modelCount);
-  const addModelButton = button("", "手动添加模型", () => {
-    if (loading || saving) return;
-    clearError(modelError);
-    if (isClaude) {
-      draft.mappings.push({ role: "custom", alias: "", request: "", supports1m: true });
-      renderClaudeMappings();
+  const addModelButton = createButton({
+    label: "手动添加", accessibleLabel: "手动添加模型", icon: "plus", variant: "secondary",
+    className: "instance-api-btn",
+    onClick: () => {
+      if (loading || saving) return;
+      clearError(modelError);
+      if (isClaude) {
+        draft.mappings.push({ role: "custom", alias: "", request: "", supports1m: true });
+        renderClaudeMappings();
+        const lastInput = modelRowsBody.querySelector("tr:last-child input[data-field='request']");
+        lastInput?.focus();
+        return;
+      }
+      draft.models.push({ request: "", alias: "", context: String(DEFAULT_CONTEXT_WINDOW) });
+      renderCodexModels();
       const lastInput = modelRowsBody.querySelector("tr:last-child input[data-field='request']");
       lastInput?.focus();
-      return;
-    }
-    draft.models.push({ request: "", alias: "", context: String(DEFAULT_CONTEXT_WINDOW) });
-    renderCodexModels();
-    const lastInput = modelRowsBody.querySelector("tr:last-child input[data-field='request']");
-    lastInput?.focus();
-  }, "instance-api-btn");
-  addModelButton.append(icon("plus"), document.createTextNode("手动添加"));
+    },
+  });
   modelHeading.append(modelTitle, addModelButton);
 
   // 用户要求去除模型映射标题下方的描述信息，仅保留标题、手动添加按钮与表格主体。
@@ -342,14 +346,15 @@ export function mountInstanceApiSettings({
   status.setAttribute("aria-live", "polite");
 
   const footer = element("footer", "instance-api-footer");
-  const cancelButton = button("取消", "取消编辑", () => void requestClose(), "instance-api-btn");
-  // 遵循 DESIGN.md 第 30/49 条：保存按钮内置隐藏文本占位与居中加载圈，进入保存态保持原始宽度不推开取消按钮。
-  const saveButton = button("", "保存 API 设置", null, "instance-api-btn primary");
-  saveButton.type = "submit";
-  const saveButtonLabel = element("span", "instance-api-btn-label", "保存");
-  const saveButtonSpinner = element("span", "instance-api-btn-spinner");
-  saveButtonSpinner.setAttribute("aria-hidden", "true");
-  saveButton.append(saveButtonLabel, saveButtonSpinner);
+  const cancelButton = createButton({
+    label: "取消", accessibleLabel: "取消编辑", variant: "secondary",
+    className: "instance-api-btn", onClick: () => void requestClose(),
+  });
+  // 遵循 DESIGN.md 第 30/49 条：复用公共按钮内置 Loading 锁宽能力，进入保存态保持原始宽度不推开取消按钮。
+  const saveButton = createButton({
+    label: "保存", accessibleLabel: "保存 API 设置", variant: "primary", type: "submit",
+    supportLoading: true, className: "instance-api-btn", labelClassName: "instance-api-btn-label",
+  });
   const footerActions = element("div", "instance-api-footer-actions");
   footerActions.append(cancelButton, saveButton);
   footer.append(status, footerActions);
@@ -366,9 +371,14 @@ export function mountInstanceApiSettings({
   const loadErrorTitle = element("strong", "", "无法读取当前实例 API 设置");
   const loadErrorReason = element("p", "");
   const loadErrorActions = element("div", "instance-api-load-error-actions");
-  const retryLoadButton = button("", "重新读取当前实例 API 设置", () => void loadApiSettings(), "instance-api-btn primary");
-  retryLoadButton.append(icon("retry"), document.createTextNode("重试"));
-  const errorBackButton = button("返回会话实例", "返回会话实例", () => void requestClose(), "instance-api-btn");
+  const retryLoadButton = createButton({
+    label: "重试", accessibleLabel: "重新读取当前实例 API 设置", icon: "retry", variant: "primary",
+    className: "instance-api-btn", onClick: () => void loadApiSettings(),
+  });
+  const errorBackButton = createButton({
+    label: "返回会话实例", accessibleLabel: "返回会话实例", variant: "secondary",
+    className: "instance-api-btn", onClick: () => void requestClose(),
+  });
   loadErrorActions.append(retryLoadButton, errorBackButton);
   loadErrorBody.append(loadErrorTitle, loadErrorReason, loadErrorActions);
   loadErrorState.append(loadErrorIcon, loadErrorBody);
@@ -427,9 +437,7 @@ export function mountInstanceApiSettings({
     nameInput.disabled = urlInput.disabled = keyInput.disabled = keyToggle.disabled = busy;
     for (const btn of authButtons) btn.disabled = busy;
     addModelButton.disabled = busy;
-    saveButton.disabled = busy;
-    saveButton.setAttribute("aria-busy", String(saving));
-    saveButton.setAttribute("aria-label", saving ? "正在保存" : "保存 API 设置");
+    setButtonLoading(saveButton, saving, { busyLabel: "正在保存", disabled: busy });
     backButton.disabled = cancelButton.disabled = saving;
     for (const control of modelRowsBody.querySelectorAll("input, button")) control.disabled = busy;
     status.textContent = loading ? "正在读取当前实例 API 设置…" : saving ? "正在保存…" : "";

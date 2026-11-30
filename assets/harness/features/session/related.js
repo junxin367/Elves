@@ -1,8 +1,9 @@
 // 关联会话：侧边会话与子代理会话的打开、返回、过期、创建回执及临时历史导航；视图、操作记录与侧边新建等共享状态在 related-state.js。
 
 import { isAndroidContainer } from "../../platform.js";
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, button, element } from "../../ui/dom.js";
+import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import {
@@ -517,7 +518,14 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
   const panel = element("section", "session-tools-screen side-creation-screen");
   panel.setAttribute("aria-label", "新建侧边会话");
   const header = element("header", "session-tools-heading");
-  const back = button("返回", "返回主会话", requestSideCreationBack, "text-button");
+  const back = createButton({
+    label: "返回",
+    ariaLabel: "返回主会话",
+    variant: "text",
+    size: "md",
+    className: "session-tools-back",
+    onClick: requestSideCreationBack
+  });
   header.append(element("h1", "", "新建侧边会话"), back);
   const status = element("div", "side-creation-status");
   status.setAttribute("role", "status");
@@ -741,9 +749,15 @@ export function renderRelatedOperationStatus(root) {
         || sideCreationView?.record === record || !pendingFeedbackReady(record)) continue;
     const box = element("div", "pending-banner", record.action === "createSideThread"
       ? "正在确认侧边会话创建结果。" : "正在确认侧边会话关闭结果。");
-    const check = button("查回执", "查询原操作回执，不会重复创建或关闭",
-      () => void resolveRelatedOperation(record, { allowSelection: true }), "text-button");
-    check.disabled = !connected || !!record.request || record.state === "submitting";
+    const check = createButton({
+      label: "查回执",
+      ariaLabel: "查询原操作回执，不会重复创建或关闭",
+      variant: "text",
+      size: "sm",
+      compact: true,
+      disabled: !connected || !!record.request || record.state === "submitting",
+      onClick: () => void resolveRelatedOperation(record, { allowSelection: true })
+    });
     box.append(check); root.append(box);
   }
 }

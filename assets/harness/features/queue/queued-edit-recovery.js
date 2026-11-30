@@ -1,8 +1,9 @@
 // 排队编辑恢复：核对未完成的排队编辑，放弃或继续恢复，并渲染恢复控件。
 
+import { createButton } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, button, element } from "../../ui/dom.js";
+import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, updateComposer } from "../../core/actions.js";
 import { busy, connected, selectedId, session, thread } from "../../core/state.js";
@@ -69,24 +70,33 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId) {
   const check = queuedEditChecks.get(editId);
   const result = check?.deviceId === session.device.id ? check.result : null;
   const actions = element("div", "queued-edit-recovery-actions");
-  const read = button(check?.loading ? "核对中…" : "核对编辑状态", "只读取本机编辑状态，不会重新保存或恢复消息",
-    () => void checkQueuedMessageEdit(threadId, editId), "text-button");
-  read.disabled = !connected || !!check?.loading;
+  const read = createButton({
+    label: check?.loading ? "核对中…" : "核对编辑状态", accessibleLabel: "只读取本机编辑状态，不会重新保存或恢复消息",
+    variant: "text", size: "sm", disabled: !connected || !!check?.loading,
+    onClick: () => void checkQueuedMessageEdit(threadId, editId),
+  });
   actions.append(read);
   const edit = queuedEdits.get(threadId);
   const draft = edit?.editId === editId ? edit.text : result?.draftText || "";
-  if (draft) actions.append(button("复制修改文字", "复制本次编辑的文字，不会发送消息", () => void copyText(draft), "text-button"));
+  if (draft) actions.append(createButton({
+    label: "复制修改文字", accessibleLabel: "复制本次编辑的文字，不会发送消息",
+    variant: "text", size: "sm", onClick: () => void copyText(draft),
+  }));
   if (result?.canResume && editingQueuedMessage?.editId === editId
       && queuedEditActions.has(pending?.action) && pending.payload.editId === editId) {
-    const resume = button("继续编辑", "核对后继续本机保留的编辑，不会重发上次请求",
-      () => void resumePendingQueuedMessageEdit(threadId, editId), "text-button");
-    resume.disabled = !connected || threadReadOnly(threadId) || busy || !!check?.loading;
+    const resume = createButton({
+      label: "继续编辑", accessibleLabel: "核对后继续本机保留的编辑，不会重发上次请求",
+      variant: "text", size: "sm", disabled: !connected || threadReadOnly(threadId) || busy || !!check?.loading,
+      onClick: () => void resumePendingQueuedMessageEdit(threadId, editId),
+    });
     actions.append(resume);
   }
   if (result?.canDismiss) {
-    const finish = button("结束待确认编辑", "核对后只结束编辑标记，不会修改队列或重发消息",
-      () => void dismissQueuedMessageEdit(threadId, editId), "text-button");
-    finish.disabled = !connected || threadReadOnly(threadId) || busy || !!check?.loading;
+    const finish = createButton({
+      label: "结束待确认编辑", accessibleLabel: "核对后只结束编辑标记，不会修改队列或重发消息",
+      variant: "text", size: "sm", disabled: !connected || threadReadOnly(threadId) || busy || !!check?.loading,
+      onClick: () => void dismissQueuedMessageEdit(threadId, editId),
+    });
     actions.append(finish);
   }
   root.append(actions);

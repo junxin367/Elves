@@ -2,7 +2,8 @@
 
 import { recordDiagnostic } from "../../diagnostics.js";
 import { preserveBackgroundTaskSnapshot } from "../../background-tasks.js";
-import { $, button, element } from "../../ui/dom.js";
+import { createButton } from "../../ui/button.js";
+import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
 import {
@@ -557,7 +558,7 @@ export function historyPlaceholder() {
   const node = element("div", "empty-conversation");
   if (historyError) {
     node.append(element("p", "error-text", historyError),
-      button("重试", "重试加载最新消息", () => void loadHistory(), "text-button"));
+      createButton({ label: "重试", accessibleLabel: "重试加载最新消息", variant: "text", onClick: () => void loadHistory() }));
   } else {
     node.setAttribute("role", "status");
     node.append(element("span", "spinner"), document.createTextNode(" 正在加载最新消息…"));

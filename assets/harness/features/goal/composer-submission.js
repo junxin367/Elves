@@ -1,8 +1,9 @@
 // 目标输入的提交确认：更新待确认状态、应用原生回执、手动结束，以及恢复提示的渲染。
 
 import { recoveryStorageMessage } from "../../recovery-store.js";
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, button, element } from "../../ui/dom.js";
+import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, reloadThread, resolvePending, selectThread, updateComposer } from "../../core/actions.js";
 import { busy, connected, creating, selectedId, selectionToken, session, thread } from "../../core/state.js";
@@ -174,44 +175,58 @@ export function renderGoalComposerRecovery(root) {
     : record.recoveryState === "unknown" ? "正在确认目标设置结果。"
       : goalComposerReceiptMessage(record, record.recoveryState));
   const dismiss = record.recoveryState === "failed"
-    ? button("不再恢复", "仅关闭本次本地恢复提示，保留当前草稿和已保存目标",
-      () => dismissGoalComposerRecovery(record), "text-button") : null;
+    ? createButton({
+      label: "不再恢复", accessibleLabel: "仅关闭本次本地恢复提示，保留当前草稿和已保存目标",
+      variant: "text", size: "sm", onClick: () => dismissGoalComposerRecovery(record),
+    }) : null;
   if (selectedId !== recoveryThreadId) {
-    const open = button("打开已创建会话", "打开已创建会话中的目标草稿，不会重建或重发首条",
-      () => void selectThread(recoveryThreadId, { closeSidebar: false }), "text-button");
-    open.disabled = !connected;
+    const open = createButton({
+      label: "打开已创建会话", accessibleLabel: "打开已创建会话中的目标草稿，不会重建或重发首条",
+      variant: "text", size: "sm", disabled: !connected,
+      onClick: () => void selectThread(recoveryThreadId, { closeSidebar: false }),
+    });
     box.append(open);
     if (dismiss) box.append(dismiss);
     root.append(box);
     return;
   }
   if (record.recoveryState === "unknown") {
-    const check = button("查原回执", "只查询原目标提交回执，不会重新设置目标", async () => {
-      if (pending?.id === record.id) return resolvePending();
-      try {
-        const receipt = await api(`/api/receipts/${record.id}`);
-        await applyGoalComposerReceipt(record, receipt);
-      } catch (error) { notice(`原目标回执尚未确认：${error.message}`, true); }
-    }, "text-button");
-    check.disabled = !connected;
-    const confirm = button("已人工核对", "在本机核对后解除目标设置锁定", async () => {
-      if (pending && pending.id !== record.id) { notice("请先核对当前提交回执", true); return; }
-      if (!pending) savePending(record);
-      await manuallyResolveGoalComposer(pending);
-    }, "text-button");
-    confirm.disabled = !connected || busy || !!pending;
+    const check = createButton({
+      label: "查原回执", accessibleLabel: "只查询原目标提交回执，不会重新设置目标",
+      variant: "text", size: "sm", disabled: !connected,
+      onClick: async () => {
+        if (pending?.id === record.id) return resolvePending();
+        try {
+          const receipt = await api(`/api/receipts/${record.id}`);
+          await applyGoalComposerReceipt(record, receipt);
+        } catch (error) { notice(`原目标回执尚未确认：${error.message}`, true); }
+      },
+    });
+    const confirm = createButton({
+      label: "已人工核对", accessibleLabel: "在本机核对后解除目标设置锁定",
+      variant: "text", size: "sm", disabled: !connected || busy || !!pending,
+      onClick: async () => {
+        if (pending && pending.id !== record.id) { notice("请先核对当前提交回执", true); return; }
+        if (!pending) savePending(record);
+        await manuallyResolveGoalComposer(pending);
+      },
+    });
     box.append(check, confirm);
   }
-  const restore = button("恢复目标草稿", "将本次保留的目标草稿恢复到输入框", () => {
-    if (busy || editingMessage || editingQueuedMessage || threadReadOnly() || threadDeletionLocked()) return;
-    const current = snapshotDraft(), payload = goalPayloadForThread(record, selectedId);
-    if (!matchingDraft(current, payload) && (current.text || current.skills.length || current.attachments.length || current.goalMode)) {
-      notice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true); return;
-    }
-    storeDraft(selectedId, record.draft); restoreDraft(selectedId); updateComposer();
-    $("#prompt").focus({ preventScroll: true });
-  }, "text-button");
-  restore.disabled = busy || !!editingMessage || !!editingQueuedMessage || threadReadOnly() || threadDeletionLocked();
+  const restore = createButton({
+    label: "恢复目标草稿", accessibleLabel: "将本次保留的目标草稿恢复到输入框",
+    variant: "text", size: "sm",
+    disabled: busy || !!editingMessage || !!editingQueuedMessage || threadReadOnly() || threadDeletionLocked(),
+    onClick: () => {
+      if (busy || editingMessage || editingQueuedMessage || threadReadOnly() || threadDeletionLocked()) return;
+      const current = snapshotDraft(), payload = goalPayloadForThread(record, selectedId);
+      if (!matchingDraft(current, payload) && (current.text || current.skills.length || current.attachments.length || current.goalMode)) {
+        notice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true); return;
+      }
+      storeDraft(selectedId, record.draft); restoreDraft(selectedId); updateComposer();
+      $("#prompt").focus({ preventScroll: true });
+    },
+  });
   box.append(restore);
   if (dismiss) box.append(dismiss);
   root.append(box);

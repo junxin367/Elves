@@ -8,6 +8,7 @@ import {
   subscribeAndroidNotificationSettings
 } from "../../platform.js";
 import { getPwaCacheState, retryPwaCache } from "../../pwa.js";
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -54,9 +55,12 @@ function renderPwaCacheState() {
     return;
   }
   root.replaceChildren(element("span", "muted", state.message));
-  if (state.retryable) root.append(button("重试", "重新检查离线页面缓存", async () => {
-    try { await retryPwaCache(); } catch (error) { notice(error.message || "缓存检查失败，请稍后重试。", true); }
-  }, "text-button"));
+  if (state.retryable) root.append(createButton({
+    label: "重试", accessibleLabel: "重新检查离线页面缓存", variant: "text",
+    onClick: async () => {
+      try { await retryPwaCache(); } catch (error) { notice(error.message || "缓存检查失败，请稍后重试。", true); }
+    },
+  }));
 }
 // 离线缓存状态变化时刷新设置页中的缓存说明。
 export function installPwaCacheStateListener() {
@@ -335,7 +339,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       </div>
     </nav>
     <div class="appearance-main">
-    ${fromLogin ? `<div class="appearance-login-return"><button type="button" class="text-button">返回登录</button></div>` : ""}
+    ${fromLogin ? `<div class="appearance-login-return"><button type="button" class="ui-button ui-button--text ui-button--md text-button">返回登录</button></div>` : ""}
     <div class="appearance-panels">
     <section id="appearance-general-page" class="appearance-body appearance-settings-page">
     <!-- 用户确认“个人 → 会话”改为“常规”；Claude 专属选项移入所选实例，不再混在设备显示偏好中。 -->
@@ -372,10 +376,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div class="instruction-selectors"><div class="instruction-selector-field"><span>会话实例</span><div id="instruction-instance-slot"></div></div><p id="instruction-path" class="appearance-hint instruction-path"></p></div>
     <textarea id="instruction-content" class="instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea>
     <!-- 用户要求提示替换操作栏左侧的原描述，不另占一行；没有提示时恢复描述，按钮仍在右侧。 -->
-    <div class="instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" type="button">重新读取</button><button id="instruction-save" type="button" class="primary" disabled>保存指令</button></div></div>
+    <div class="instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button><button id="instruction-save" type="button" class="ui-button ui-button--primary ui-button--md primary" disabled>保存指令</button></div></div>
     </div></section>
     <section id="appearance-customization-page" class="appearance-body appearance-settings-page" hidden>
-    <header class="appearance-panel-heading"><h3 class="appearance-panel-title">外观</h3><button type="button" id="appearance-reset">恢复默认外观</button></header>
+    <header class="appearance-panel-heading"><h3 class="appearance-panel-title">外观</h3><button type="button" id="appearance-reset" class="ui-button ui-button--secondary ui-button--md">恢复默认外观</button></header>
     <p class="appearance-hint">外观设置仅保存在当前客户端。</p>
     <!-- 用户要求单层设置页使用分组卡片，不再添加主题/字体/背景的内部导航。 -->
     <section class="appearance-section"><h4>视觉风格</h4>
@@ -390,7 +394,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       <label class="appearance-field"><span>对比度</span><span class="appearance-font"><input id="appearance-contrast" type="range" min="${appearanceContrastMin}" max="${appearanceContrastMax}" step="1" aria-label="外观对比度"><output id="appearance-contrast-value" for="appearance-contrast" aria-hidden="true"></output></span></label>
     </div></section>
     <section class="appearance-section"><h4>背景图片</h4><div class="appearance-card">
-    <div class="appearance-field appearance-background-field"><span>图片</span><div class="appearance-background-actions"><input id="appearance-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><button type="button" id="appearance-background-action"></button></div></div>
+    <div class="appearance-field appearance-background-field"><span>图片</span><div class="appearance-background-actions"><input id="appearance-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><button type="button" id="appearance-background-action" class="ui-button ui-button--secondary ui-button--md"></button></div></div>
     <div id="appearance-background-preview" class="appearance-background-preview" hidden><img id="appearance-background-thumbnail" alt=""><span id="appearance-background-name"></span></div>
     <!-- 用户要求背景透明度改为数字输入，保留 1～100% 和无背景图片时禁用的约束。 -->
     <label class="appearance-field"><span>透明度</span><span class="appearance-number"><input id="appearance-background-opacity" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span>%</span></span></label>
@@ -410,13 +414,13 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div class="appearance-field"><span>代码字重</span><div id="appearance-code-font-weight-slot"></div></div>
     <pre class="appearance-code-preview">const greeting = "Hello, 你好";\n0123456789  () [] {} =&gt;</pre>
     <label class="appearance-field"><span>文件阅读字号</span><span class="appearance-number"><input id="appearance-file-reading-font" type="number" inputmode="numeric" min="${fileReadingFontMin}" max="${fileReadingFontMax}" step="1" aria-label="文件阅读字号" aria-describedby="appearance-file-reading-font-hint"><span>px</span></span></label>
-    <div id="appearance-file-reading-font-hint" class="appearance-reading-font-hint"><span>用于变更预览与文件查看。</span><button type="button" id="appearance-file-reading-font-reset" class="text-button" title="恢复为 ${fileReadingFontDefault}px">恢复默认</button></div>
+    <div id="appearance-file-reading-font-hint" class="appearance-reading-font-hint"><span>用于变更预览与文件查看。</span><button type="button" id="appearance-file-reading-font-reset" class="ui-button ui-button--text ui-button--sm text-button" title="恢复为 ${fileReadingFontDefault}px">恢复默认</button></div>
     </div></section>
     </details>
     </section>
     <section id="appearance-diagnostics-page" class="appearance-body appearance-settings-page" hidden>
     <h3 class="appearance-panel-title">诊断日志</h3>
-    <div id="appearance-diagnostics-field" class="appearance-field" hidden><span>运行日志</span><div class="appearance-action-buttons"><button type="button" id="appearance-diagnostics-export" disabled>导出</button><button type="button" id="appearance-diagnostics-send" disabled>发送到电脑</button></div></div>
+    <div id="appearance-diagnostics-field" class="appearance-field" hidden><span>运行日志</span><div class="appearance-action-buttons"><button type="button" id="appearance-diagnostics-export" class="ui-button ui-button--secondary ui-button--md" disabled>导出</button><button type="button" id="appearance-diagnostics-send" class="ui-button ui-button--secondary ui-button--md" disabled>发送到电脑</button></div></div>
     <p id="appearance-diagnostics-status" class="appearance-notification-status" role="status" hidden></p>
     </section>
     </div>
@@ -624,24 +628,28 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       ["completed", "执行完成"]
     ]) addSwitch(key, label, categories);
     rows.append(categories);
-    const systemSettingsButton = button("打开系统通知设置", "打开系统通知设置", async () => {
-      if (!notificationPageIsCurrent(page, revision) || notificationOperations) return;
-      beginNotificationOperation();
-      try {
-        const result = await openAndroidNotificationSystemSettings();
-        if (!notificationPageIsCurrent(page, revision)) return;
-        if (result?.supported) {
-          queuedChangedStatus = null;
-          renderStatus(result);
+    const systemSettingsButton = createButton({
+      label: "打开系统通知设置", accessibleLabel: "打开系统通知设置", variant: "secondary",
+      className: "appearance-notification-action",
+      onClick: async () => {
+        if (!notificationPageIsCurrent(page, revision) || notificationOperations) return;
+        beginNotificationOperation();
+        try {
+          const result = await openAndroidNotificationSystemSettings();
+          if (!notificationPageIsCurrent(page, revision)) return;
+          if (result?.supported) {
+            queuedChangedStatus = null;
+            renderStatus(result);
+          }
+          else status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
+        } catch (error) {
+          if (notificationPageIsCurrent(page, revision))
+            status.textContent = `打开系统通知设置失败：${notificationErrorMessage(error)}`;
+        } finally {
+          finishPageOperation();
         }
-        else status.textContent = "当前 Android App 版本暂不支持通知设置，请更新 App。";
-      } catch (error) {
-        if (notificationPageIsCurrent(page, revision))
-          status.textContent = `打开系统通知设置失败：${notificationErrorMessage(error)}`;
-      } finally {
-        finishPageOperation();
-      }
-    }, "appearance-notification-action");
+      },
+    });
     systemSettingsButton.hidden = true;
     // 用户要求设置口径一致：共享的通知偏好与当前设备的系统通知权限、通知连接状态须分别说明。
     page.append(element("p", "appearance-hint",

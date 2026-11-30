@@ -149,6 +149,7 @@
   <link rel="modulepreload" href="/session-status.js">
   <link rel="modulepreload" href="/session-tools.js">
   <link rel="modulepreload" href="/sha256.js">
+  <link rel="modulepreload" href="/ui/button.js">
   <link rel="modulepreload" href="/ui/clipboard.js">
   <link rel="modulepreload" href="/ui/dialog.js">
   <link rel="modulepreload" href="/ui/dom.js">
@@ -174,7 +175,7 @@
       <details id="initial-loading-recovery">
         <summary>加载一直未完成？查看恢复说明</summary>
         <p>请先确认网络可用，再检查并准备完整的网页更新。</p>
-        <button id="initial-cache-retry" type="button" hidden>检查并准备更新</button>
+        <button id="initial-cache-retry" class="ui-button ui-button--secondary ui-button--md" type="button" hidden>检查并准备更新</button>
         <p>新版准备完成后，请关闭此网站的所有页面，再从原地址重新打开；普通刷新可能仍使用原有页面缓存。</p>
         <p>如果检查按钮未出现或重试仍失败，请<a href="/cache-recovery.html">打开独立恢复页</a>。恢复页保留本浏览器的授权和草稿，不会强制刷新其他页面。</p>
       </details>

@@ -2,6 +2,7 @@
 
 import { desktopWindowBridge } from "../../platform.js";
 import { normalizeWorkspacePreview, openWorkspacePreviewWindow } from "../../workspace-preview.js";
+import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
@@ -234,8 +235,17 @@ export function renameSidebarThread(item) {
   const error = element("p", "thread-rename-error");
   error.id = "thread-rename-error"; error.hidden = true; error.setAttribute("role", "alert");
   const actions = element("div", "confirmation-actions");
-  const cancel = button("取消", "取消重命名", () => dialog.close("cancel"));
-  const save = element("button", "primary", "保存"); save.type = "submit";
+  const cancel = createButton({
+    label: "取消",
+    ariaLabel: "取消重命名",
+    variant: "secondary",
+    onClick: () => dialog.close("cancel")
+  });
+  const save = createButton({
+    label: "保存",
+    variant: "primary",
+    type: "submit"
+  });
   actions.append(cancel, save); form.append(heading, field, error, actions); dialog.append(form);
   let saving = false;
   const automaticButtons = [];
@@ -261,8 +271,8 @@ export function renameSidebarThread(item) {
       }
     };
     automaticButtons.push(
-      button("重新生成标题", "重新生成标题", () => void runNaming("regenerate"), "text-button"),
-      button("恢复自动命名", "恢复自动命名", () => void runNaming("resume"), "text-button")
+      createButton({ label: "重新生成标题", ariaLabel: "重新生成标题", variant: "text", size: "sm", onClick: () => void runNaming("regenerate") }),
+      createButton({ label: "恢复自动命名", ariaLabel: "恢复自动命名", variant: "text", size: "sm", onClick: () => void runNaming("resume") })
     );
     automatic.append(...automaticButtons); field.after(automatic);
   }

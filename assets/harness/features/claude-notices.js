@@ -1,6 +1,7 @@
 // Claude 控制提示：目标、计划等原生控制提示；后台任务统一进入会话菜单。
 
-import { button, element } from "../ui/dom.js";
+import { createButton } from "../ui/button.js";
+import { element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { reloadThread } from "../core/actions.js";
 import { selectedId, session, thread } from "../core/state.js";
@@ -35,7 +36,7 @@ export function renderClaudeControlNotices(root) {
       : command.state === "unknown" ? "目标命令结果待确认，不会自动重发" : "目标命令未完成";
     const banner = element("div", "pending-banner", message);
     if (command.state !== "pending")
-      banner.append(button("重新读取", "读取原生状态", () => void reloadThread().catch(error => notice(error.message, true)), "text-button"));
+      banner.append(createButton({ label: "重新读取", accessibleLabel: "读取原生状态", variant: "text", size: "sm", onClick: () => void reloadThread().catch(error => notice(error.message, true)) }));
     root.append(banner);
   }
   const text = thread?.goalNotice;

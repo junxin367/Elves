@@ -1,6 +1,7 @@
 import { requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
+import { createButton } from "./ui/button.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
@@ -647,7 +648,13 @@ export function mountSessionFiles({
     const label = node("h1", "", title), location = createWorkspaceLocation();
     label.id = `${id}-title`; screen.setAttribute("aria-labelledby", label.id);
     copy.append(label, location.element);
-    heading.append(copy, control("返回", back, "text-button session-tools-back"));
+    heading.append(copy, createButton({
+      label: "返回",
+      variant: "text",
+      size: "md",
+      className: "session-tools-back",
+      onClick: back
+    }));
     screen.append(heading); workspace.append(screen); screens.push(screen);
     return { screen, heading, label, path: location.path, location };
   };
@@ -849,7 +856,7 @@ export function mountSessionFiles({
         listResponse = null; list.replaceChildren(); listing.location.set("");
       }
       message(listStatus, `${listResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
-      listStatus.append(control("重试", () => void openDirectory(path, { recordHistory: false })));
+      listStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }));
     }
   }
   function renderDirectory() {
@@ -983,7 +990,7 @@ export function mountSessionFiles({
         contentResponse = null; renderContent(); content.location.set(path);
       }
       message(fileStatus, `${contentResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
-      fileStatus.append(control("重试", () => void openFile(path, line, { recordHistory: false })));
+      fileStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openFile(path, line, { recordHistory: false }) }));
     }
   }
   function resolveDocumentReference(path) {
@@ -1121,7 +1128,7 @@ export function mountSessionFiles({
       if(disposed || epoch!==fileEpoch || error.name==="AbortError")return;
       if([401,403,404,409,422].includes(error.code)){contentResponse=null;responses.clear();renderContent();}
       message(fileStatus,error.message,true);
-      if(error.code!==401)fileStatus.append(control("重新打开",()=>void openFile(path,null,{recordHistory:false})));
+      if(error.code!==401)fileStatus.append(createButton({ label: "重新打开", variant: "text", size: "sm", onClick: () => void openFile(path, null, { recordHistory: false }) }));
     }
   }
   function renderSpreadsheetControlsChange() {

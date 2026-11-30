@@ -9,8 +9,9 @@ import { validateRemoteReceipt } from "../../channels.js";
 import { composerInputContent } from "./input-content.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, button, element } from "../../ui/dom.js";
+import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, fitPopup, renderPopup } from "../../ui/popup.js";
@@ -468,9 +469,11 @@ export function updateComposer({ followEnd = false } = {}) {
   if (deletion && !["confirming", "deleted"].includes(deletion.state) && pendingFeedbackReady(deletion)) {
     const box = element("div", "pending-banner", "正在确认会话删除结果。");
     if (deletion.state !== "submitting") {
-      const check = button("核对删除结果", "只查询删除回执，不会再次删除会话",
-        () => void checkThreadDeletion(deletion), "text-button");
-      check.disabled = !connected || threadDeletionChecks.has(threadDeletionKey(selectedId));
+      const check = createButton({
+        label: "核对删除结果", accessibleLabel: "只查询删除回执，不会再次删除会话", variant: "text", size: "sm",
+        disabled: !connected || threadDeletionChecks.has(threadDeletionKey(selectedId)),
+        onClick: () => void checkThreadDeletion(deletion),
+      });
       box.append(check);
     }
     $("#pending-area").append(box);
@@ -504,33 +507,48 @@ export function updateComposer({ followEnd = false } = {}) {
       : queuedEditActions.has(pending.action) ? "正在确认队列编辑结果。" : "正在确认消息送达结果。");
     if (!unavailable && queuedEditActions.has(pending.action))
       renderQueuedEditRecoveryControls(box, pending.payload.threadId, pending.payload.editId);
-    else if (!unavailable && !claudeMessage) box.append(button("查回执", pendingGoal ? "查询原目标提交回执，不会再次提交"
-      : pendingQueueItem ? "只查询原队列操作回执，不会重复引导或删除"
-      : pendingWithdrawal ? "查询原定时消息撤回回执，不会重复取回"
-      : pending.action === "forkThread" ? "查询原分支回执，不会重复创建" : "查询此消息的送达回执", () => void resolvePending(), "text-button"));
+    else if (!unavailable && !claudeMessage) box.append(createButton({
+      label: "查回执",
+      accessibleLabel: pendingGoal ? "查询原目标提交回执，不会再次提交"
+        : pendingQueueItem ? "只查询原队列操作回执，不会重复引导或删除"
+        : pendingWithdrawal ? "查询原定时消息撤回回执，不会重复取回"
+        : pending.action === "forkThread" ? "查询原分支回执，不会重复创建" : "查询此消息的送达回执",
+      variant: "text", size: "sm", onClick: () => void resolvePending(),
+    }));
     const createdGoalThreadId = pendingGoal && goalRecordThreadId(pending);
     if (!unavailable && createdGoalThreadId && selectedId !== createdGoalThreadId)
-      box.append(button("打开已创建会话", "打开已创建的会话，只读取数据",
-        () => void selectThread(createdGoalThreadId, { closeSidebar: false }), "text-button"));
-    if (pendingGoal && !unavailable) box.append(button("已人工核对", "在本机核对后解除目标提交锁定",
-      () => void manuallyResolveGoalComposer(pending), "text-button"));
-    else if (!queuedEditActions.has(pending.action) && !pendingQueueItem && !pendingWithdrawal && !claudeMessage) box.append(button("已人工确认", "确认检查会话后解除锁定", async () => {
-      const current = pending;
-      if (await confirmAction("解除发送锁定", "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。", "已核对，解除锁定", true)
-          && pending === current) { savePending(null); updateComposer(); }
-    }, "text-button"));
+      box.append(createButton({
+        label: "打开已创建会话", accessibleLabel: "打开已创建的会话，只读取数据", variant: "text", size: "sm",
+        onClick: () => void selectThread(createdGoalThreadId, { closeSidebar: false }),
+      }));
+    if (pendingGoal && !unavailable) box.append(createButton({
+      label: "已人工核对", accessibleLabel: "在本机核对后解除目标提交锁定", variant: "text", size: "sm",
+      onClick: () => void manuallyResolveGoalComposer(pending),
+    }));
+    else if (!queuedEditActions.has(pending.action) && !pendingQueueItem && !pendingWithdrawal && !claudeMessage) box.append(createButton({
+      label: "已人工确认", accessibleLabel: "确认检查会话后解除锁定", variant: "text", size: "sm",
+      onClick: async () => {
+        const current = pending;
+        if (await confirmAction("解除发送锁定", "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。", "已核对，解除锁定", true)
+            && pending === current) { savePending(null); updateComposer(); }
+      },
+    }));
     // Claude 的自动结案仍无结论（例如会话一直处于执行中）超过 3 分钟，才提供放弃等待；
     // 放弃时把输入恢复到输入框，不重发，也不要求用户去原生客户端核对。
     if (claudeMessage && Number.isFinite(pending.time) && Date.now() - pending.time >= claudeGiveUpDelayMs)
-      box.append(button("放弃等待", "放弃等待并把输入恢复到输入框，不会重发；若消息其实已送达，再次发送会重复", async () => {
-        const current = pending;
-        if (!await confirmAction("放弃等待送达结果", "等待较久仍无法确认这条消息是否送达。放弃后内容会恢复到输入框，不会自动重发；"
-            + "如果它其实已经送达，再次发送会重复。", "放弃并恢复输入", true) || pending !== current) return;
-        try { await recoverFailedInput(current); }
-        catch (error) { notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true); return; }
-        if (pending === current) savePending(null);
-        updateComposer();
-      }, "text-button"));
+      box.append(createButton({
+        label: "放弃等待", accessibleLabel: "放弃等待并把输入恢复到输入框，不会重发；若消息其实已送达，再次发送会重复",
+        variant: "text", size: "sm",
+        onClick: async () => {
+          const current = pending;
+          if (!await confirmAction("放弃等待送达结果", "等待较久仍无法确认这条消息是否送达。放弃后内容会恢复到输入框，不会自动重发；"
+              + "如果它其实已经送达，再次发送会重复。", "放弃并恢复输入", true) || pending !== current) return;
+          try { await recoverFailedInput(current); }
+          catch (error) { notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true); return; }
+          if (pending === current) savePending(null);
+          updateComposer();
+        },
+      }));
     $("#pending-area").append(box);
   }
   renderFailedInputRecovery($("#pending-area"));
@@ -559,20 +577,23 @@ function renderFailedInputRecovery(root) {
     : empty
     ? "上次发送失败，原文字、Skill 和图片已保留，可恢复到输入框。"
     : "上次发送失败，原输入已保留；清空当前输入后可恢复，当前内容不会被覆盖。");
-  const restore = button("恢复输入", "恢复保留的输入，不会自动发送", async () => {
-    if (threadReadOnly() || draftKey() !== key || privateInputScope(session) !== scope || editingQueuedMessage || editingMessage
-        || !inputDraftEmpty(snapshotDraft())) return;
-    storeDraft(key, record.draft); restoreDraft(key); resizeComposerInput();
-    if (!record.sessionRecovery) {
-      try {
-        await persistInputDraft(key);
-        await recoveryStore.remove(scope, "failed", record.id);
-        if (privateInputScope(session) === scope) failedInputRecoveries.delete(record.id);
-      } catch (error) { notice(recoveryStorageMessage(error), true); }
-    }
-    updateComposer();
-  }, "text-button");
-  restore.disabled = threadReadOnly() || !empty || busy || stopping || !!pending;
+  const restore = createButton({
+    label: "恢复输入", accessibleLabel: "恢复保留的输入，不会自动发送", variant: "text", size: "sm",
+    disabled: threadReadOnly() || !empty || busy || stopping || !!pending,
+    onClick: async () => {
+      if (threadReadOnly() || draftKey() !== key || privateInputScope(session) !== scope || editingQueuedMessage || editingMessage
+          || !inputDraftEmpty(snapshotDraft())) return;
+      storeDraft(key, record.draft); restoreDraft(key); resizeComposerInput();
+      if (!record.sessionRecovery) {
+        try {
+          await persistInputDraft(key);
+          await recoveryStore.remove(scope, "failed", record.id);
+          if (privateInputScope(session) === scope) failedInputRecoveries.delete(record.id);
+        } catch (error) { notice(recoveryStorageMessage(error), true); }
+      }
+      updateComposer();
+    },
+  });
   box.append(restore); root.append(box);
 }
 export async function sendMessage() {

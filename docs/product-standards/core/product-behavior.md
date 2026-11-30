@@ -189,6 +189,15 @@ Harness 共享工作区中的以下 9 类弹出菜单统一视觉、内容组件
 
 设置内先关闭下拉再处理页面返回。新建时的项目支持按名称或路径搜索。展开方向与边缘避让见[弹出菜单定位](#弹出菜单的水平展开方向)，组件接口见[公共组件](../frontend/workspace-architecture-and-components.md#通用-ui-组件)。
 
+### 公共 Button
+
+Harness 工作区中的普通矩形操作按钮统一通过 `assets/harness/ui/button.js`（`.ui-button` 样式体系）创建或声明，遵循根 [DESIGN.md](../../../DESIGN.md#普通-button-颜色与文字对比度) 与 [按钮尺寸与内容布局](../../../DESIGN.md#普通-button-按钮尺寸与内容布局)：
+
+- **变体语义**：`primary`（普通主操作，接入自定义按钮颜色 `B` 与 `8% / 12%` 状态层，卡片内自动切换为对应相邻表面令牌）、`secondary`（默认次操作描边按钮）、`text`（无框文本操作按钮，可叠加 `danger-text` 表达高危文本操作）、`danger`（实心危险确认）、`danger-soft`（浅底红边危险操作）、`accent`（强调色按钮）。
+- **尺寸与内容布局**：提供 `sm`（`32px`）、`md`（`36px`，默认，与单行 Input / Select 触发器等高）、`lg`（`40px`）三档高度；宽度按内容自适应并居中排布，最小宽度锁定为当前高度的 `1.5` 倍（`48px / 54px / 60px`），防止短文案在紧凑或窄屏模式下收缩成正方形或高大于宽；左右内边距默认 `10px`，紧凑模式（`compact: true`，不需与更高控件同行等高时优先配合 `sm` 高度）与 `760px` 及以下窄屏为 `5px`；按钮内图标与当前按钮文字等大（`1em`）、与文字整体水平与垂直居中，图标与文字间距 `5px`。
+- **状态与焦点**：键盘聚焦统一使用 `1px` 内描边（`outline: 1px solid var(--focus-ring); outline-offset: -1px`），外框尺寸不跳动；禁用态透明化为 `0.45` 并在组件层拦截点击；启用 `supportLoading` 且通过 `setButtonLoading(node, true)` 进入加载态时，隐藏原文字并居中显示加载环，保持按钮原宽度不变。
+- **专用按钮豁免**：以下非普通矩形或承载独立尺寸/交互契约的按钮保留原有专用样式，不强行套用 `.ui-button`：`#send` 28px 圆形发送/停止按钮、左侧主导航 36px 图标按钮、`.icon-button`（32×32 纯图标按钮）、输入框内显隐/清除按钮、`.context-info` 进度环、`.claude-usage` 额度胶囊、Open in 拆分按钮、`.select-trigger`、菜单项与菜单内按钮、颜色块/主题预览卡片、侧栏会话/项目折叠行按钮、文件预览 30px 信息栏内 25px 切换/翻页按钮与 `.instance-api-entry-btn`（28px 接入行按钮）。组件接口见[公共组件](../frontend/workspace-architecture-and-components.md#通用-ui-组件)。
+
 ### 悬停气泡与弹窗延迟
 
 工作区及代理管理器中，由鼠标 hover 触发的所有气泡、Tooltip、信息浮层与悬停弹窗统一遵循根 [DESIGN.md](../../../DESIGN.md#43-图标提示与分页) 第 57 条：**至少在稳定悬停 `300ms` 后再显示**，禁止零延迟或低于 `300ms` 立即弹出。

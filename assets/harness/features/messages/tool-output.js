@@ -1,5 +1,6 @@
 // 工具输出渲染：通用工具与命令结果的展示；命令文本、Skill 读取识别与结果分段在 tool-info.js。
 
+import { createButton } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -29,7 +30,7 @@ function renderGenericToolOutput(body, item) {
     return { ...part, node: section, output };
   });
   let shown = 20_000;
-  const more = button("显示更多输出", "显示更多输出", () => { shown += 20_000; update(); }, "text-button");
+  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
   const update = () => {
     let remaining = shown, truncated = false;
     for (const entry of outputs) {
@@ -76,7 +77,7 @@ export function renderToolOutput(details, item) {
     result = element("span", "command-result");
     output.append(element("span", "command-prompt", `$ ${commandText(item)}\n`), result);
   }
-  const more = button("显示更多输出", "显示更多输出", () => { shown += 20_000; update(); }, "text-button");
+  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
   const update = () => {
     if (item.type === "reasoning") setMarkdown(output, text.slice(0, shown));
     else result.textContent = text.slice(0, shown);

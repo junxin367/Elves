@@ -1,6 +1,7 @@
 // 定时任务页面：任务入口只在 Elves 本机主导航显示，实例选择完成后才加载模型目录。
 // 任务实际执行由 Harness 服务端按保存的 instanceId/model 派发，不借用当前会话的模型选择。
 
+import { createButton } from "../ui/button.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { confirmAction } from "../ui/dialog.js";
@@ -99,8 +100,10 @@ export function mountScheduledTasksPage(root) {
   const refresh = button("", "刷新定时任务", () => void refreshTasks(), "icon-button");
   refresh.append(icon("retry"));
   title.append(refresh);
-  const add = button("新建任务", "新建定时任务", () => openEditor(), "scheduled-primary-button");
-  add.prepend(icon("plus"));
+  const add = createButton({
+    label: "新建任务", accessibleLabel: "新建定时任务", icon: "plus", variant: "primary",
+    className: "scheduled-primary-button", onClick: () => openEditor(),
+  });
   heading.append(title, add);
 
   const list = element("section", "scheduled-list");
@@ -172,8 +175,11 @@ export function mountScheduledTasksPage(root) {
 
   const status = element("p", "scheduled-editor-status");
   const actions = element("div", "scheduled-editor-actions");
-  const cancel = button("取消", "取消编辑", () => closeEditorPanel(), "text-button");
-  const save = button("保存任务", "保存定时任务", () => void saveTask(), "primary-button");
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消编辑", variant: "text", onClick: () => closeEditorPanel() });
+  const save = createButton({
+    label: "保存任务", accessibleLabel: "保存定时任务", variant: "primary",
+    className: "primary-button", onClick: () => void saveTask(),
+  });
   actions.append(cancel, save);
   editor.append(
     editorHeading,

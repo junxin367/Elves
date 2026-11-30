@@ -2,6 +2,7 @@
 
 import { clearRemoteChannels } from "../../channels.js";
 import { isAndroidContainer, postPlatformMessage } from "../../platform.js";
+import { applyButton, createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon, productLogo } from "../../ui/icons.js";
@@ -129,7 +130,12 @@ export function showLogin() {
   const loginLockedMessage = "访问密钥连续输错超过3次，登录已锁定。请在本机客户端的远程会话页重新生成并保存密钥后再登录。";
   const hint = element("p", "pair-hint"); hint.id = "pair-key-hint"; hint.hidden = true;
   hint.setAttribute("aria-live", "polite"); hint.setAttribute("aria-atomic", "true");
-  const submit = element("button", "primary pair-submit"); submit.type = "submit"; submit.id = "pair-submit";
+  const submit = applyButton(element("button", "pair-submit"), {
+    variant: "primary",
+    size: "lg",
+    type: "submit"
+  });
+  submit.id = "pair-submit";
   const spinner = element("span", "spinner"); spinner.hidden = true; spinner.setAttribute("aria-hidden", "true");
   const submitText = element("span", "", "连接");
   submit.append(spinner, submitText);
@@ -312,21 +318,27 @@ export function showLogin() {
   const helpTitle = element("summary"); helpTitle.append(document.createTextNode("在哪里获取访问密钥？"), icon("chevron"));
   help.append(helpTitle, element("p", "muted", "访问密钥由Elves 的「远程会话」页面设置，请使用设置时保存的密钥。它不是 OpenAI API Key。"));
   const footer = element("footer", "pair-footer");
-  const appearanceButton = button("", "设置", () => {
-    if (disposed || disposeLoginSettings) return;
-    // 登录前没有主导航；设置仍作为整页显示，返回时恢复原登录表单，不重新授权。
-    const screen = element("main", "appearance-screen appearance-login-screen");
-    page.hidden = page.inert = true;
-    app.append(screen);
-    const unmount = mountSettingsPage(screen, { fromLogin: true, onBack: () => {
-      if (screen.contains(document.activeElement)) document.activeElement.blur();
-      disposeLoginSettings?.();
-      page.hidden = page.inert = false;
-      appearanceButton.focus({ preventScroll: true });
-    } });
-    disposeLoginSettings = () => { unmount(); screen.remove(); disposeLoginSettings = null; };
-  }, "pair-appearance-button text-button");
-  appearanceButton.append(icon("settings"), element("span", "", "设置"));
+  const appearanceButton = createButton({
+    label: "设置",
+    ariaLabel: "设置",
+    variant: "text",
+    icon: icon("settings"),
+    className: "pair-appearance-button",
+    onClick: () => {
+      if (disposed || disposeLoginSettings) return;
+      // 登录前没有主导航；设置仍作为整页显示，返回时恢复原登录表单，不重新授权。
+      const screen = element("main", "appearance-screen appearance-login-screen");
+      page.hidden = page.inert = true;
+      app.append(screen);
+      const unmount = mountSettingsPage(screen, { fromLogin: true, onBack: () => {
+        if (screen.contains(document.activeElement)) document.activeElement.blur();
+        disposeLoginSettings?.();
+        page.hidden = page.inert = false;
+        appearanceButton.focus({ preventScroll: true });
+      } });
+      disposeLoginSettings = () => { unmount(); screen.remove(); disposeLoginSettings = null; };
+    }
+  });
   footer.append(element("small", "muted", "密钥勿外传"), appearanceButton);
   panel.append(heading, form, help, footer); page.append(panel); app.append(page); updateForm();
   if (document.hidden) checkingLoginStatus = false;
@@ -345,7 +357,14 @@ function showNativeConnectionRecovery(error = null, working = false) {
   const message = element("p", `pair-status ${error ? "error-text" : "muted"}`,
     error?.message || "正在恢复本机会话…");
   message.setAttribute("role", error ? "alert" : "status");
-  const retry = button("重试本机连接", "重试本机连接", () => void recoverNativeAuthentication(), "primary pair-submit");
+  const retry = createButton({
+    label: "重试本机连接",
+    ariaLabel: "重试本机连接",
+    variant: "primary",
+    size: "lg",
+    className: "pair-submit",
+    onClick: () => void recoverNativeAuthentication()
+  });
   retry.hidden = working;
   panel.append(heading, message, retry, element("p", "muted", "Elves 独立客户端无需输入访问密钥。"));
   page.append(panel);
@@ -393,10 +412,18 @@ export function showConnectionRecovery(error) {
   const heading = createPairHeading("当前无法连接远程服务。");
   const message = element("p", "pair-status error-text", connectionErrorMessage(error));
   message.setAttribute("role", "alert");
-  const retry = element("button", "primary pair-submit", "重新连接");
-  retry.type = "button";
-  const exit = element("button", "pair-exit", "退出");
-  exit.type = "button";
+  const retry = createButton({
+    label: "重新连接",
+    variant: "primary",
+    size: "lg",
+    className: "pair-submit"
+  });
+  const exit = createButton({
+    label: "退出",
+    variant: "secondary",
+    size: "lg",
+    className: "pair-exit"
+  });
   const status = element("p", "pair-status muted", "设备授权仍保留，恢复连接后会继续打开会话。");
   const controller = new AbortController();
   let exiting = false;

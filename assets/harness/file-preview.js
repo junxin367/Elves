@@ -1,4 +1,5 @@
 import { mediaPreviewContainsPoint } from "./attachments.js";
+import { createButton } from "./ui/button.js";
 import { enableImagePreviewZoom } from "./ui/image-zoom.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 // 工作区预览只接受服务端声明的结构；本页不提供原文件下载，也不把远程路径当作宿主机命令。
@@ -180,7 +181,7 @@ export function mountPicture(v, body, invalidate = () => {}) {
       } catch { if (retired || current !== attempt) return; }
     }
     viewport.hidden = true; status.hidden = false; status.textContent = "图片载入失败，请检查线路后重试。";
-    status.append(button("重试", load));
+    status.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: load }));
   };
   bindImageContextMenu(viewport, img);
   viewport.append(img); stage.append(viewport, status); body.append(stage); load();
@@ -244,7 +245,7 @@ export function mountFileMedia(v, body, view, invalidate) {
   };
   const failure = reason => {
     clearWaiting(); status.textContent = reason; status.hidden = false;
-    status.append(button("重试", retry));
+    status.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: retry }));
   };
   media.addEventListener("loadedmetadata", () => {
     if (retired || suspended) return;

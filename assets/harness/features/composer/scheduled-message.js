@@ -1,5 +1,6 @@
 // 定时发送：时间选择与当前会话的独立定时消息列表。
 
+import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
@@ -95,27 +96,30 @@ function ensureDialog() {
   error.setAttribute("role", "status");
   error.setAttribute("aria-live", "polite");
   const actions = element("div", "scheduled-send-actions");
-  const cancel = button("取消", "取消定时发送设置", () => void closeScheduledDialog(), "text-button");
-  const confirm = button("确定", "确认定时发送时间", () => {
-    if (dialogScope !== scheduledScope() || !connected || threadReadOnly()) return dialog.close();
-    const value = inputValueMs(input.value);
-    if (!value || value <= Date.now() || value > maxScheduledAt()) {
-      error.textContent = "请选择未来 24 小时内的时间";
-      return;
-    }
-    setSelectedScheduledAt(value);
-    // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
-    renderSelectedSkills();
-    const shift = ensureScheduledPromptSpacing();
-    if (shift && dialogPromptSelection) {
-      const selection = dialogPromptSelection.selection;
-      dialogPromptSelection.selection = { ...selection, start: selection.start + shift, end: selection.end + shift };
-    }
-    rememberDraft();
-    updateComposer();
-    dialogRestorePrompt = true;
-    dialog.close();
-  }, "primary");
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消定时发送设置", variant: "text", onClick: () => void closeScheduledDialog() });
+  const confirm = createButton({
+    label: "确定", accessibleLabel: "确认定时发送时间", variant: "primary",
+    onClick: () => {
+      if (dialogScope !== scheduledScope() || !connected || threadReadOnly()) return dialog.close();
+      const value = inputValueMs(input.value);
+      if (!value || value <= Date.now() || value > maxScheduledAt()) {
+        error.textContent = "请选择未来 24 小时内的时间";
+        return;
+      }
+      setSelectedScheduledAt(value);
+      // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
+      renderSelectedSkills();
+      const shift = ensureScheduledPromptSpacing();
+      if (shift && dialogPromptSelection) {
+        const selection = dialogPromptSelection.selection;
+        dialogPromptSelection.selection = { ...selection, start: selection.start + shift, end: selection.end + shift };
+      }
+      rememberDraft();
+      updateComposer();
+      dialogRestorePrompt = true;
+      dialog.close();
+    },
+  });
   actions.append(cancel, confirm);
   body.append(label, hint, error);
   dialog.append(heading, body, actions);

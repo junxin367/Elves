@@ -770,7 +770,15 @@ async function imagePreviewHarness({ sidePanel = false, visible = true, onPost }
       dataset: { workspaceSidePanel: String(sidePanel), workspaceSidePanelVisible: String(visible) }
     } },
     desktopImagePattern, atob, TextDecoder,
-    $: () => null, element: node, button: () => node("button"), icon: () => node("icon"),
+    $: () => null, element: node, button: () => node("button"),
+    createButton: ({ label = "", ariaLabel = "", onClick } = {}) => {
+      const b = node("button");
+      b.textContent = label;
+      if (ariaLabel) b.title = ariaLabel;
+      if (typeof onClick === "function") b.addEventListener("click", onClick);
+      return b;
+    },
+    icon: () => node("icon"),
     rememberTransientHistory() {}, remoteMediaUrl: value => value,
     fitMediaPreview: () => ({ resize() {}, dispose() {} }),
     bindImageContextMenu() {}, bindMediaPreviewDismiss: () => () => {},
@@ -1163,6 +1171,7 @@ test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新�
 });
 
 const taskViewSource = await readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8");
+const buttonSource = await readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8");
 const settleTask = () => new Promise(resolve => setImmediate(resolve));
 function taskHarness({ detail = true, mobile = false } = {}) {
   const timers = new Map(), listeners = new Map(), windowListeners = new Map(), copies = [], reads = [], stops = [];
@@ -1207,7 +1216,9 @@ function taskHarness({ detail = true, mobile = false } = {}) {
     setTimeout: (action, delay) => { const id = ++serial; timers.set(id, { action, delay }); return id; },
     clearTimeout: id => timers.delete(id)
   });
-  vm.runInContext(taskViewSource.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+  vm.runInContext([buttonSource, taskViewSource]
+    .map(src => src.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""))
+    .join("\n"), context);
   const host = node("main"), pending = new Map();
   const h = { host, timers, listeners, windowListeners, copies, reads, stops, pending, document,
     identity: { deviceId: "device", cacheScope: "scope-a", connectionVersion: 1, threadId: "thread-a", connected: true },

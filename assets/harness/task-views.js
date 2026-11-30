@@ -1,4 +1,5 @@
 // 后台任务详情和新标签页。只接受所属标签的会话身份；页面关闭或隐藏只取消读取，不停止任务。
+import { createButton, setButtonLabel } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { element, button } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
@@ -37,8 +38,7 @@ function mountTaskDetail(section,note,onStop,owned) {
   const durationSeparator=separator(),startSeparator=separator(),started=element("span","task-detail-started"),stamp=element("time");
   const fullDate=element("span","task-detail-date"),shortDate=element("span","task-detail-short-date"),time=element("span");
   stamp.append(fullDate,shortDate,time);started.append(stamp,element("span","task-detail-start-label","开始"));
-  const action=button("","停止任务",onStop,"task-stop"),actionText=element("span","","停止任务");
-  action.append(icon("stop"),actionText);
+  const action=createButton({label:"停止任务",ariaLabel:"停止任务",variant:"danger-soft",size:"md",icon:icon("stop"),className:"task-stop",onClick:onStop});
   const exit=element("span","task-detail-exit"),exitLabel=element("span","task-detail-exit-label","退出码"),exitValue=element("span");
   exit.append(exitLabel,exitValue);right.append(action,exit);left.append(status,durationSeparator,duration,startSeparator,started);
   meta.append(left,right);summary.append(name,meta);
@@ -119,7 +119,7 @@ function mountTaskDetail(section,note,onStop,owned) {
     const requested=!ended(row.status)&&(state || row.stopRequested);
     action.hidden=ended(row.status)||!canStop&&!requested;action.disabled=!canStop||!!requested;
     const label=state?.label || (row.stopRequested?"已请求停止":"停止任务");
-    actionText.textContent=label==="正在请求停止"?"请求中…":label==="停止结果待核对"?"结果待确认":label;
+    setButtonLabel(action,label==="正在请求停止"?"请求中…":label==="停止结果待核对"?"结果待确认":label);
     action.title=label;action.setAttribute("aria-label",label);
     exit.hidden=!ended(row.status)||!Number.isInteger(row.exitCode);
     exitValue.textContent=exit.hidden?"":String(row.exitCode);exit.title=exit.hidden?"":`退出码 ${row.exitCode}`;
@@ -278,7 +278,7 @@ export function mountMobileTaskView(workspace,options) {
   const owner=crypto.randomUUID?.() || `task-${Math.random()}`, route="elvesTaskView";
   const panel=element("section","session-tools-screen session-tools-visible task-mobile");
   const head=element("header","session-tools-heading"), label=element("h1","");
-  const backButton=button("返回","返回",back,"text-button session-tools-back");
+  const backButton=createButton({label:"返回",ariaLabel:"返回",variant:"text",size:"md",className:"session-tools-back",onClick:back});
   head.append(label,backButton);const body=element("div","task-mobile-body");panel.append(head,body);
   const inert=[...workspace.children].map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
   let stack=[],view=null,gone=false;

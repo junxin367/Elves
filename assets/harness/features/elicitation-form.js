@@ -1,5 +1,6 @@
 // AGY 官方 ACP 表单：选项显示名称与原值分开，答案保留每题的字段身份和原生类型。
-import { button, element } from "../ui/dom.js";
+import { createButton } from "../ui/button.js";
+import { element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 
 export function elicitationContent(questions, draft) {
@@ -58,15 +59,18 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
         ? (draft.get(question.id) || []).includes(value) : draft.get(question.id) === value;
       for (const option of question.options || []) {
         const value = question.kind === "boolean" ? option.value === "true" : option.value;
-        const choice = button(option.label, option.label, () => {
-          if (choice.disabled) return;
-          if (question.kind === "multiSelect") {
-            const values = new Set(draft.get(question.id) || []);
-            values.has(value) ? values.delete(value) : values.add(value);
-            draft.set(question.id, [...values]);
-          } else if (selected(value)) draft.set(question.id, undefined);
-          else draft.set(question.id, value);
-          for (const [node, optionValue] of nodes) node.setAttribute("aria-pressed", String(selected(optionValue)));
+        const choice = createButton({
+          label: option.label, accessibleLabel: option.label, variant: "secondary", size: "sm",
+          onClick: () => {
+            if (choice.disabled) return;
+            if (question.kind === "multiSelect") {
+              const values = new Set(draft.get(question.id) || []);
+              values.has(value) ? values.delete(value) : values.add(value);
+              draft.set(question.id, [...values]);
+            } else if (selected(value)) draft.set(question.id, undefined);
+            else draft.set(question.id, value);
+            for (const [node, optionValue] of nodes) node.setAttribute("aria-pressed", String(selected(optionValue)));
+          },
         });
         choice.setAttribute("aria-pressed", String(selected(value)));
         nodes.push([choice, value]); choices.append(choice);
@@ -87,14 +91,19 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
     }
     card.append(field);
   }
-  const submit = button("提交回答", "按每个问题提交回答", () => {
-    if (submit.disabled) return;
-    let content;
-    try { content = elicitationContent(questions, draft); }
-    catch (error) { notice(error.message, true); return; }
-    return reply("answer", { response: { action: "accept", content } });
-  }, "primary");
-  actions.append(submit,
-    button("拒绝回答", "拒绝本次问题表单", () => reply("answer", { response: { action: "decline" } })),
-    button("取消问答", "取消本次问题表单", () => reply("answer", { response: { action: "cancel" } })));
+  const submit = createButton({
+    label: "提交回答", accessibleLabel: "按每个问题提交回答", variant: "primary",
+    onClick: () => {
+      if (submit.disabled) return;
+      let content;
+      try { content = elicitationContent(questions, draft); }
+      catch (error) { notice(error.message, true); return; }
+      return reply("answer", { response: { action: "accept", content } });
+    },
+  });
+  actions.append(
+    submit,
+    createButton({ label: "拒绝回答", accessibleLabel: "拒绝本次问题表单", variant: "secondary", onClick: () => reply("answer", { response: { action: "decline" } }) }),
+    createButton({ label: "取消问答", accessibleLabel: "取消本次问题表单", variant: "secondary", onClick: () => reply("answer", { response: { action: "cancel" } }) })
+  );
 }

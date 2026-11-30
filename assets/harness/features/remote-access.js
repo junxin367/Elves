@@ -2,6 +2,7 @@
 // 该页面只在 Elves 本机客户端主导航显示，调用本机独占的 /api/desktop/remote-access/{action} 接口；
 // 网页、PWA 与 Android 不显示入口，也不开放管理接口。
 
+import { createButton } from "../ui/button.js";
 import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
 import { button, element } from "../ui/dom.js";
@@ -296,7 +297,10 @@ export function mountRemoteAccessPage(root) {
   const webSwitch = createSwitchControl("启用远程会话网页", checked => {
     void toggleWebService(checked);
   });
-  const saveButton = button("保存并应用", "保存并应用远程会话设置", () => void saveServiceSettings(), "primary remote-action-button");
+  const saveButton = createButton({
+    label: "保存并应用", accessibleLabel: "保存并应用远程会话设置", variant: "primary",
+    className: "remote-action-button", onClick: () => void saveServiceSettings(),
+  });
   serviceActions.append(webSwitch.wrap, saveButton);
   serviceHead.append(serviceCopy, serviceActions);
 
@@ -473,7 +477,10 @@ export function mountRemoteAccessPage(root) {
     render();
   });
 
-  const zrokActionButton = button("检查中…", "zrok 操作", () => void handleZrokAction(), "remote-secondary-button");
+  const zrokActionButton = createButton({
+    label: "检查中…", accessibleLabel: "zrok 操作", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void handleZrokAction(),
+  });
   zrokActionButton.setAttribute("aria-describedby", "remote-service-guidance");
   zrokSetupRow.append(zrokInput, fixedNameInput, zrokActionButton);
 
@@ -504,7 +511,10 @@ export function mountRemoteAccessPage(root) {
   zrokUrlCopyButton.append(icon("copy"));
   zrokUrlActions.append(zrokUrlCopyButton);
   zrokUrlBox.append(zrokUrlInput, zrokUrlActions);
-  const zrokTestButton = button("测试访问", "测试公网访问", () => void testPublicUrl(), "remote-secondary-button");
+  const zrokTestButton = createButton({
+    label: "测试访问", accessibleLabel: "测试公网访问", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void testPublicUrl(),
+  });
   zrokUrlRow.append(zrokUrlBox, zrokTestButton);
   zrokUrlWrap.append(
     zrokUrlLabel,
@@ -656,10 +666,18 @@ export function mountRemoteAccessPage(root) {
   primaryFeedbackEl.setAttribute("aria-atomic", "true");
 
   const primaryButtons = element("div", "remote-primary-buttons");
-  const openFrpDirButton = button("打开服务端目录", "打开 frp 程序目录", () => void openProgramDirectory(), "remote-secondary-button");
-  openFrpDirButton.prepend(icon("folderClosed"));
-  const primaryTestButton = button("保存并测试", "保存并测试主入口", () => void executePrimary("test"), "remote-secondary-button");
-  const primaryApplyButton = button("应用为主链路", "应用为主链路", () => void executePrimary("apply"), "primary remote-action-button");
+  const openFrpDirButton = createButton({
+    label: "打开服务端目录", accessibleLabel: "打开 frp 程序目录", icon: "folderClosed", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void openProgramDirectory(),
+  });
+  const primaryTestButton = createButton({
+    label: "保存并测试", accessibleLabel: "保存并测试主入口", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void executePrimary("test"),
+  });
+  const primaryApplyButton = createButton({
+    label: "应用为主链路", accessibleLabel: "应用为主链路", variant: "primary",
+    className: "remote-action-button", onClick: () => void executePrimary("apply"),
+  });
   primaryButtons.append(openFrpDirButton, primaryTestButton, primaryApplyButton);
   primaryActionsRow.append(frpDownloadWrap, primaryFeedbackEl, primaryButtons);
 
@@ -687,7 +705,10 @@ export function mountRemoteAccessPage(root) {
     },
     onCopy: value => copyValue(value)
   });
-  const ngrokSaveButton = button("保存并测试", "保存并测试 ngrok Token", () => void saveNgrokToken(), "remote-secondary-button");
+  const ngrokSaveButton = createButton({
+    label: "保存并测试", accessibleLabel: "保存并测试 ngrok Token", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void saveNgrokToken(),
+  });
   ngrokRow.append(ngrokTokenControl.wrap, ngrokSaveButton);
   const ngrokHint = element("small", "");
   ngrokBody.append(ngrokRow, ngrokHint);
@@ -727,8 +748,14 @@ export function mountRemoteAccessPage(root) {
     },
     onCopy: value => copyValue(value)
   });
-  const generateKeyButton = button("生成", "生成随机访问密钥", () => void generateAccessKey(), "remote-secondary-button");
-  const saveKeyButton = button("保存", "保存访问密钥", () => void saveAccessKey(), "primary remote-action-button");
+  const generateKeyButton = createButton({
+    label: "生成", accessibleLabel: "生成随机访问密钥", variant: "secondary",
+    className: "remote-secondary-button", onClick: () => void generateAccessKey(),
+  });
+  const saveKeyButton = createButton({
+    label: "保存", accessibleLabel: "保存访问密钥", variant: "primary",
+    className: "remote-action-button", onClick: () => void saveAccessKey(),
+  });
   keyRow.append(keyControl.wrap, generateKeyButton, saveKeyButton);
   keyWide.append(keyLabel, keyRow, element("small", "", "8–64 位非空格 ASCII 字符；保存后以明文存于本机。"));
   keyFields.append(keyWide);
@@ -1471,9 +1498,11 @@ export function mountRemoteAccessPage(root) {
           element("strong", "", device.name || "未命名设备"),
           element("small", "", `到期：${expiryText} · 最近访问：${formatDateTime(device.lastSeenAtMs)}`)
         );
-        const revokeButton = button("撤销", `撤销 ${device.name || "设备"} 授权`, () => void revokeDevice(device), "text-button remote-device-revoke");
-        revokeButton.prepend(icon("trash"));
-        revokeButton.disabled = busy;
+        const revokeButton = createButton({
+          label: "撤销", accessibleLabel: `撤销 ${device.name || "设备"} 授权`, icon: "trash",
+          variant: "text", size: "sm", className: "remote-device-revoke",
+          disabled: busy, onClick: () => void revokeDevice(device),
+        });
         row.append(deviceIcon, info, revokeButton);
         devicesList.append(row);
       }

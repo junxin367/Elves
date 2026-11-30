@@ -1,6 +1,7 @@
 // 审批与提问的共享状态：草稿、回执与阻塞请求快照，以及命令、MCP 审批的展示与渲染辅助；审批面板与会话读取共用。
 
-import { button, element } from "../ui/dom.js";
+import { createButton } from "../ui/button.js";
+import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { notice } from "../ui/notice.js";
 import { reloadThread } from "../core/actions.js";
@@ -118,13 +119,17 @@ export function renderCommandApproval(card, params) {
   if (!view.command) return;
   const preview = element("div", "approval-command-preview collapsed");
   const code = element("pre", "approval-command-code", view.command);
-  const toggle = button("展开", "展开完整命令", () => {
-    const collapsed = preview.classList.toggle("collapsed");
-    toggle.textContent = collapsed ? "展开" : "收起";
-    toggle.setAttribute("aria-label", collapsed ? "展开完整命令" : "收起完整命令");
-    toggle.setAttribute("aria-expanded", String(!collapsed));
-    toggle.title = collapsed ? "展开完整命令" : "收起完整命令";
-  }, "text-button approval-command-toggle");
+  const toggle = createButton({
+    label: "展开", accessibleLabel: "展开完整命令", variant: "text", size: "sm",
+    className: "approval-command-toggle",
+    onClick: () => {
+      const collapsed = preview.classList.toggle("collapsed");
+      toggle.textContent = collapsed ? "展开" : "收起";
+      toggle.setAttribute("aria-label", collapsed ? "展开完整命令" : "收起完整命令");
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+      toggle.title = collapsed ? "展开完整命令" : "收起完整命令";
+    },
+  });
   toggle.hidden = true; toggle.setAttribute("aria-expanded", "false");
   preview.append(code, toggle); card.append(preview);
 }
@@ -213,9 +218,11 @@ export function updateBlockingApprovalControls(card, key) {
   const status = element("div", "remote-approval-reply-status");
   status.append(element("small", "muted", "正在确认操作结果。"));
   if (replyState !== "submitting") {
-    const check = button("核对状态", "重新读取原生待处理状态",
-      () => void reloadThread().catch(error => notice(error.message, true)), "text-button");
-    check.disabled = !connected; status.append(check);
+    const check = createButton({
+      label: "核对状态", accessibleLabel: "重新读取原生待处理状态", variant: "text", size: "sm",
+      disabled: !connected, onClick: () => void reloadThread().catch(error => notice(error.message, true)),
+    });
+    status.append(check);
   }
   card.remoteReplyStatus = status; card.append(status);
 }

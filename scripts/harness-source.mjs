@@ -122,6 +122,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/menu-parts.js")}\nreturn { ${menuParts.join(", ")} };\n})()`, context);
       for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    // 统一普通按钮组件复用真实 ui/button.js；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
+    const buttonParts = ["BUTTON_HEIGHTS", "BUTTON_MIN_WIDTHS", "BUTTON_SIZES", "BUTTON_VARIANTS",
+      "createButton", "applyButton", "setButtonLabel", "setButtonLoading"];
+    if (buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/button.js")}\nreturn { ${buttonParts.join(", ")} };\n})()`, context);
+      for (const name of buttonParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     // 会话切换与侧边聚焦片段共用真实的一次性末尾定位；请求状态在同一 VM 内共享，不用空桩掩盖异步焦点问题。
     const promptFocus = ["focusPromptEnd", "requestPromptEndFocus", "syncRequestedPromptEndFocus"];
     if (promptFocus.some(missing) && !code.includes("function focusPromptEnd(")) {

@@ -1,5 +1,6 @@
 // 设置页中的远程会话设置：环境/指令设置与 Claude 回顾设置。
 
+import { applyButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $ } from "../../ui/dom.js";
 import { setSelectOptions } from "../../ui/select.js";
@@ -230,8 +231,9 @@ export function mountClaudeRecapSettings({
   const status = element("p", "appearance-hint claude-recap-status", "连接远程服务后可读取 Claude 配置。");
   status.id = "claude-recap-status"; status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   control.setAttribute("aria-describedby", status.id);
-  const reload = element("button", "text-button", "重新读取");
-  reload.type = "button"; reload.id = "claude-recap-reload";
+  const reload = applyButton(element("button", "", "重新读取"), { variant: "text", type: "button" });
+  reload.id = "claude-recap-reload";
+  reload.setAttribute?.("aria-label", "重新读取");
   const actions = element("div", "appearance-action-buttons");
   actions.append(reload);
   row.append(copy, control);

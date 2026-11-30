@@ -57,7 +57,7 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
     },
     mutate: async () => ({ ok: true }),
   });
-  rawVm.runInContext(source.moduleText("features/settings/conversation-naming.js"), context);
+  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.moduleText("features/settings/conversation-naming.js"), context);
   const page = element("div"), mounted = context.mountConversationNaming(page);
   await mounted.show();
   const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
@@ -363,7 +363,7 @@ async function nativeAuthenticationFixture(failure = null) {
     clearPrivateInputs() { assert.fail("本机恢复不能清理草稿"); },
     showLogin() { assert.fail("本机恢复不能显示远程密码页"); },
   });
-  rawVm.runInContext(source.section("function createPairHeading(", "function showLogin(")
+  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.section("function createPairHeading(", "function showLogin(")
     + source.section("let nativeAuthenticationRecovery = null;", "function showConnectionRecovery("), context);
   return { context, complete, tags, messages, marks, counts: () => ({ recoveries, connections, remembered }) };
 }
@@ -18318,7 +18318,7 @@ function elicitationFormHarness(questions) {
     requestThreadId: "antigravity-form", request: { params: { nativeForm: true, questions } },
     reply: (action, value) => answers.push({ action, value }),
   });
-  rawVm.runInContext(remoteSource.moduleText("features/elicitation-form.js"), context);
+  rawVm.runInContext(remoteSource.moduleText("ui/button.js") + "\n" + remoteSource.moduleText("features/elicitation-form.js"), context);
   const render = () => {
     context.card = element("section"); context.actions = element("div");
     const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {',
@@ -22666,7 +22666,8 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   const stripModule = code => code
     .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
     .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
-  const [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+  const [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -22870,7 +22871,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   });
 
   rawVm.runInContext(
-    [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
     context,
   );
   const getActivePopup = () => rawVm.runInContext("activePopup", context);
@@ -23312,7 +23313,8 @@ test("任务清单正文起始滚动不被清单接管，释放后撤销所有�
 });
 
 test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
-  const [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+  const [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -23460,7 +23462,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       },
     });
     rawVm.runInContext(
-      [menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
       context,
     );
     const page = makeNode("div", "appearance-settings-page");
@@ -23547,10 +23549,10 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
 });
 
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-  const apiPageCode = await readFile(
-    new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url),
-    "utf8",
-  );
+  const [buttonCode, apiPageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+  ]);
   const stripModule = code => code
     .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
     .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
@@ -23713,7 +23715,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     },
   });
 
-  rawVm.runInContext(stripModule(apiPageCode), context);
+  rawVm.runInContext([buttonCode, apiPageCode].map(stripModule).join("\n"), context);
   const view = context.mountInstanceApiSettings({
     container,
     instanceId: "claude:wsl:test",
@@ -23854,7 +23856,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       return { ok: true, updated: true };
     },
   });
-  rawVm.runInContext(stripModule(apiPageCode), errContext);
+  rawVm.runInContext([buttonCode, apiPageCode].map(stripModule).join("\n"), errContext);
   const errView = errContext.mountInstanceApiSettings({
     container: errContainer,
     instanceId: "claude:wsl:test",
@@ -24199,6 +24201,197 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   const delayMatch = managerTooltip.match(/const\s+HOVER_SHOW_DELAY_MS\s*=\s*(\d+)/);
   assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
   assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
+});
+
+test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内边距、图标排列、禁用/Loading 锁宽与防重入点击拦截", async () => {
+  const buttonSource = await readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8");
+  const domSource = await readFile(new URL("../assets/harness/ui/dom.js", import.meta.url), "utf8");
+  const strip = code => code
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
+  const makeFakeNode = tag => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tag: String(tag).toLowerCase(),
+      className: "",
+      textContent: "",
+      type: "",
+      id: "",
+      title: "",
+      disabled: false,
+      children: [],
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      addEventListener(name, fn) { listeners.set(name, fn); },
+      click() { listeners.get("click")?.({ target: node }); },
+    };
+    return node;
+  };
+  const context = rawVm.createContext({
+    document: { createElement: makeFakeNode },
+    icon: name => { const n = makeFakeNode("svg"); n.className = `ui-icon icon-${name}`; return n; },
+    Object, Set, WeakMap, String, Boolean, Array,
+  });
+  rawVm.runInContext([strip(domSource), strip(buttonSource)].join("\n"), context);
+
+  const constants = rawVm.runInContext("({ BUTTON_HEIGHTS, BUTTON_MIN_WIDTHS, BUTTON_SIZES, BUTTON_VARIANTS })", context);
+  assert.deepEqual({ ...constants.BUTTON_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
+  assert.deepEqual({ ...constants.BUTTON_MIN_WIDTHS }, { sm: 48, md: 54, lg: 60 });
+  assert.deepEqual([...constants.BUTTON_SIZES], ["sm", "md", "lg"]);
+  assert.deepEqual([...constants.BUTTON_VARIANTS], ["secondary", "primary", "text", "danger", "danger-soft", "accent"]);
+
+  // 1. 默认 secondary + md 及变体兼容类
+  let clicks = 0;
+  const primary = context.createButton({
+    label: "保存",
+    ariaLabel: "保存配置",
+    variant: "primary",
+    size: "md",
+    onClick: () => { clicks++; },
+  });
+  assert.equal(primary.type, "button");
+  assert.equal(primary.textContent, "保存");
+  assert.equal(primary.getAttribute("aria-label"), "保存配置");
+  assert.ok(primary.className.includes("ui-button"));
+  assert.ok(primary.className.includes("ui-button--primary"));
+  assert.ok(primary.className.includes("primary"));
+  assert.ok(primary.className.includes("ui-button--md"));
+  primary.click();
+  assert.equal(clicks, 1);
+
+  // 2. 禁用态拦截点击
+  primary.disabled = true;
+  primary.click();
+  assert.equal(clicks, 1, "禁用按钮必须拦截点击回调");
+
+  // 3. 紧凑模式 + 图标前置/后置 + labelClassName
+  const withStartIcon = context.createButton({
+    label: "添加",
+    variant: "secondary",
+    size: "sm",
+    compact: true,
+    icon: "plus",
+    labelClassName: "custom-label",
+  });
+  assert.ok(withStartIcon.className.includes("ui-button--sm"));
+  assert.ok(withStartIcon.className.includes("ui-button--compact"));
+  assert.equal(withStartIcon.children.length, 2);
+  assert.ok(withStartIcon.children[0].className.includes("icon-plus"));
+  assert.ok(withStartIcon.children[1].className.includes("custom-label"));
+
+  const withEndIcon = context.createButton({
+    label: "下一步",
+    variant: "accent",
+    size: "lg",
+    icon: "chevron",
+    iconPosition: "end",
+  });
+  assert.ok(withEndIcon.className.includes("ui-button--accent"));
+  assert.ok(withEndIcon.className.includes("ui-button--lg"));
+  assert.equal(withEndIcon.children[0].textContent, "下一步");
+  assert.ok(withEndIcon.children[1].className.includes("icon-chevron"));
+
+  // 4. supportLoading + setButtonLoading 锁宽结构、setButtonLabel 与防重入拦截
+  let submitCount = 0;
+  const saveBtn = context.createButton({
+    label: "保存",
+    variant: "primary",
+    supportLoading: true,
+    labelClassName: "instance-api-btn-label",
+    onClick: () => { submitCount++; },
+  });
+  assert.equal(saveBtn.getAttribute("aria-busy"), "false");
+  assert.equal(saveBtn.children.length, 2);
+  assert.equal(saveBtn.children[0].className, "ui-button-content");
+  assert.equal(saveBtn.children[1].className, "ui-button-spinner");
+  assert.equal(saveBtn.children[0].children[0].textContent, "保存");
+  context.setButtonLabel(saveBtn, "确认保存");
+  assert.equal(saveBtn.children[0].children[0].textContent, "确认保存");
+  context.setButtonLoading(saveBtn, true, { busyLabel: "正在保存…" });
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(saveBtn.getAttribute("aria-busy"), "true");
+  assert.equal(saveBtn.getAttribute("aria-label"), "正在保存…");
+  saveBtn.click();
+  assert.equal(submitCount, 0, "Loading 中按钮禁止重复触发 onClick");
+  context.setButtonLoading(saveBtn, false);
+  assert.equal(saveBtn.disabled, false);
+  assert.equal(saveBtn.getAttribute("aria-busy"), "false");
+  assert.equal(saveBtn.getAttribute("aria-label"), "保存");
+  saveBtn.click();
+  assert.equal(submitCount, 1);
+
+  // 5. applyButton 对静态按钮补齐并切换变体与尺寸类（不重复叠加）
+  const staticNode = makeFakeNode("button");
+  staticNode.className = "custom-btn";
+  context.applyButton(staticNode, { variant: "danger-soft", size: "sm", compact: true });
+  assert.ok(staticNode.className.includes("ui-button"));
+  assert.ok(staticNode.className.includes("ui-button--danger-soft"));
+  assert.ok(staticNode.className.includes("ui-button--sm"));
+  assert.ok(staticNode.className.includes("ui-button--compact"));
+  assert.ok(staticNode.className.includes("custom-btn"));
+  context.applyButton(staticNode, { variant: "text", size: "lg" });
+  assert.equal(staticNode.className.includes("ui-button--danger-soft"), false);
+  assert.equal(staticNode.className.includes("ui-button--sm"), false);
+  assert.ok(staticNode.className.includes("ui-button--text"));
+  assert.ok(staticNode.className.includes("ui-button--lg"));
+});
+
+test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规范且核心页面已统一接入", async () => {
+  const [css, indexHtml, dialogJs, remoteJs, scheduledJs, apiSettingsJs, instanceJs, approvalsJs, loginJs, shellJs, taskViewsJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/index.html", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/approvals.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/login.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1. index.html 预加载 ui/button.js，启动缓存重试按钮使用 .ui-button
+  assert.ok(indexHtml.includes('<link rel="modulepreload" href="/ui/button.js">'));
+  assert.match(indexHtml, /id="initial-cache-retry"[^>]*ui-button/);
+
+  // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、内边距、图标间距、1px 内描边与锁宽 Loading
+  assert.match(css, /\.ui-button\{[^}]*--ui-button-height:36px;[^}]*--ui-button-pad-x:10px;[^}]*gap:5px;[^}]*width:max-content;min-width:calc\(var\(--ui-button-height\) \* 1\.5\);[^}]*line-height:1\.2;/);
+  assert.match(css, /\.ui-button>\.ui-icon,\.ui-button-content>\.ui-icon\{[^}]*flex:0 0 1em;width:1em;height:1em\}/);
+  assert.match(css, /\.ui-button--sm\{--ui-button-height:32px;font-size:var\(--control-font-size-sm\)\}/);
+  assert.match(css, /\.ui-button--md\{--ui-button-height:36px;font-size:var\(--control-font-size-md\)\}/);
+  assert.match(css, /\.ui-button--lg\{--ui-button-height:40px;font-size:var\(--control-font-size-lg\)\}/);
+  assert.match(css, /\.ui-button--compact\{--ui-button-pad-x:5px\}/);
+  assert.match(css, /@media\(max-width:760px\)\{\.ui-button\{--ui-button-pad-x:5px\}\}/);
+  assert.match(css, /\.ui-button:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-content\{visibility:hidden\}/);
+  assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-block;/);
+  assert.match(css, /\.ui-button--primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
+
+  // 3. 关键页面均已统一接入 ui/button.js / .ui-button
+  for (const [name, content] of [
+    ["ui/dialog.js", dialogJs],
+    ["features/remote-access.js", remoteJs],
+    ["features/scheduled-tasks.js", scheduledJs],
+    ["features/settings/instance-api-settings.js", apiSettingsJs],
+    ["features/settings/instance-settings.js", instanceJs],
+    ["features/approvals.js", approvalsJs],
+    ["features/session/login.js", loginJs],
+    ["task-views.js", taskViewsJs],
+  ]) {
+    assert.match(content, /from\s+["'][^"']*button\.js["']/, `${name} 应通过 ui/button.js 统一创建普通按钮`);
+  }
+  assert.match(taskViewsJs, /createButton\(\{[^}]*variant:"danger-soft"[^}]*className:"task-stop"/);
+  assert.doesNotMatch(css, /\.task-stop\{[^}]*border-radius:6px/);
+  assert.doesNotMatch(css, /\.task-stop:focus-visible/);
+  assert.match(shellJs, /id="related-session-back" class="ui-button ui-button--text/);
+  assert.match(shellJs, /id="thread-ownership-retry" class="ui-button ui-button--text/);
+  assert.match(shellJs, /id="thread-ownership-release" class="ui-button ui-button--text/);
+  // 专用按钮保持豁免（#send 圆形发送按钮不误加 ui-button）
+  assert.match(shellJs, /<button id="send" class="send-button"/);
 });
 
 test("侧栏搜索框与定时发送时间输入框遵循 DESIGN.md 普通单行 Input 规范：36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {

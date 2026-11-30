@@ -83,7 +83,7 @@ export function markdown(text, remoteImages = [], options = {}) {
   const retryLabel = attempt >= maximumRetries ? "刷新后重试格式加载" : "重试格式加载";
   return `<div class="markdown-plain-text">${escapeHtml(plain)}</div>`
     + `<div class="markdown-deferred"><span class="markdown-deferred-status">${message}</span>`
-    + `<button class="markdown-load-retry text-button" type="button"${status === "failed" ? "" : " hidden"}>${retryLabel}</button></div>`;
+    + `<button class="ui-button ui-button--text ui-button--sm ui-button--compact markdown-load-retry text-button" type="button"${status === "failed" ? "" : " hidden"}>${retryLabel}</button></div>`;
 }
 
 export function renderMermaidBlocks(node, onRender, withLayout) {

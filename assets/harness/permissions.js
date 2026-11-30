@@ -1,5 +1,6 @@
 // 实例设置修改原生全局配置；编辑区菜单只选择当前会话的权限，两者不能互相代写。
 // 用户要求 Codex 菜单与 App 同名同义，只保留这四项；不新增只读、实例设置或命名配置入口。
+import { applyButton } from "./ui/button.js";
 const codexModes = [
   { value: "auto", label: "请求批准", icon: "permissionAsk",
     description: "编辑外部文件和使用互联网时始终询问" },
@@ -72,7 +73,8 @@ export function mountInstancePermissions({
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const actions = element("div", "appearance-action-buttons permission-settings-actions");
-  const reload = element("button", "", "重新读取"), save = element("button", "primary", "保存权限");
+  const reload = applyButton(element("button", "", "重新读取"), { variant: "secondary" });
+  const save = applyButton(element("button", "", "保存权限"), { variant: "primary" });
   reload.type = save.type = "button";
   actions.append(reload, save);
   card.append(heading, fields, status, actions);

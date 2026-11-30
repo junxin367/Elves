@@ -1,7 +1,8 @@
 // 上下文压缩：压缩状态与回执、生命周期事件、横幅与压缩命令。
 
+import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { button, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { applyQueuedSendResult, reloadThread, updateComposer } from "../../core/actions.js";
 import { busy, connected, selectedId, selectionVersion, session, stopping, thread } from "../../core/state.js";
@@ -164,22 +165,29 @@ export function renderCompactionBanner(root, id, compaction) {
     ? `${sendReason}不会自动重发压缩请求。`
     : messages[compaction.state]);
   if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
-    const check = button("查回执", "只查询压缩请求回执，不会重新提交", () => void resolveCompactionReceipt(id), "text-button");
-    check.disabled = !connected;
+    const check = createButton({
+      label: "查回执", accessibleLabel: "只查询压缩请求回执，不会重新提交", variant: "text", size: "sm",
+      disabled: !connected, onClick: () => void resolveCompactionReceipt(id),
+    });
     box.append(check);
   }
-  const reload = button("重新读取", "从原生会话重新读取压缩状态", () => void recoverCompaction(id), "text-button");
-  reload.disabled = !connected || selectedId !== id;
+  const reload = createButton({
+    label: "重新读取", accessibleLabel: "从原生会话重新读取压缩状态", variant: "text", size: "sm",
+    disabled: !connected || selectedId !== id, onClick: () => void recoverCompaction(id),
+  });
   box.append(reload);
   if (unavailable || compaction.state === "unknown") {
-    box.append(button("已人工确认", "确认在本机核对后解除压缩锁定", async () => {
-      const current = compactions.get(id);
-      if (await confirmAction("解除压缩锁定", "请先检查本机原生会话。解除锁定不会重新压缩；仅在已确认压缩已完成或未执行后继续。", "已核对，解除锁定", true)
-          && compactions.get(id) === current) {
-        setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
-        updateComposer();
-      }
-    }, "text-button"));
+    box.append(createButton({
+      label: "已人工确认", accessibleLabel: "确认在本机核对后解除压缩锁定", variant: "text", size: "sm",
+      onClick: async () => {
+        const current = compactions.get(id);
+        if (await confirmAction("解除压缩锁定", "请先检查本机原生会话。解除锁定不会重新压缩；仅在已确认压缩已完成或未执行后继续。", "已核对，解除锁定", true)
+            && compactions.get(id) === current) {
+          setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
+          updateComposer();
+        }
+      },
+    }));
   }
   root.append(box);
 }

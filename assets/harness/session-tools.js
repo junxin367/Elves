@@ -2,6 +2,7 @@ import { requestRemote } from "./channels.js";
 import { createWorkspaceBranch, createWorkspaceLocation, displayWorkspaceName, displayWorkspacePath, mountPreviewControlsScroll, mountSessionFiles, setWorkspaceBranch } from "./session-files.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
+import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
@@ -943,7 +944,14 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   const pageTitle = node("h1", "", "变更");
   pageTitle.id = embedded ? `${panel.id}-title` : "session-tools-title";
   const rootLocation = createWorkspaceLocation("当前会话工作目录");
-  const backToConversation = control("返回", "返回会话", requestBack, "text-button session-tools-back");
+  const backToConversation = createButton({
+    label: "返回",
+    ariaLabel: "返回会话",
+    variant: "text",
+    size: "md",
+    className: "session-tools-back",
+    onClick: requestBack
+  });
   // 用户要求第一阶段补充手动刷新；两页只增加同一个刷新动作，不增加审阅或 Git 写操作。
   const refreshListButton = control("", "刷新变更", () => scheduleLive(0, true), "icon-button session-tools-refresh");
   refreshListButton.append(icon("retry"));
@@ -967,7 +975,14 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   detailTitle.id = embedded ? `${detailPanel.id}-title` : "session-tools-file-title";
   const detailLocation = createWorkspaceLocation();
   detailHeadingCopy.append(detailTitle, detailLocation.element);
-  const backToFiles = control("返回", "返回变更列表", requestBack, "text-button session-tools-back");
+  const backToFiles = createButton({
+    label: "返回",
+    ariaLabel: "返回变更列表",
+    variant: "text",
+    size: "md",
+    className: "session-tools-back",
+    onClick: requestBack
+  });
   const refreshDetailButton = control("", "刷新当前差异", () => scheduleLive(0, true), "icon-button session-tools-refresh");
   refreshDetailButton.append(icon("retry"));
   detailHeading.append(detailHeadingCopy, refreshDetailButton, backToFiles);
@@ -1817,7 +1832,13 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       } else {
         setDetailNotice(`读取差异失败：${error.message}`, true);
         detail.replaceChildren(
-          control("重试", "重新读取该文件差异", () => void loadDetail(file), "text-button"));
+          createButton({
+            label: "重试",
+            ariaLabel: "重新读取该文件差异",
+            variant: "text",
+            size: "sm",
+            onClick: () => void loadDetail(file)
+          }));
       }
     } finally {
       if (detailController === controller) detailController = null;

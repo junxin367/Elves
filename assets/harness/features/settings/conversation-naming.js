@@ -1,5 +1,6 @@
 // 用户要求所有实例共用一组命名实例与模型；配置由服务保存，页面草稿按授权隔离。
-import { button, element } from "../../ui/dom.js";
+import { createButton } from "../../ui/button.js";
+import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
@@ -86,7 +87,9 @@ export function mountConversationNaming(page) {
     box.append(input, element("span", "", unit)); return box;
   };
   row(namingLabels.maxTitleChars, "", unitControl(length, "字符"));
-  const promptSettings = button("设置", `设置${namingLabels.systemPrompt}`, openNamingPrompt);
+  const promptSettings = createButton({
+    label: "设置", accessibleLabel: `设置${namingLabels.systemPrompt}`, variant: "secondary", onClick: openNamingPrompt,
+  });
   promptSettings.setAttribute("aria-haspopup", "dialog");
   row(namingLabels.systemPrompt, "", promptSettings, "div");
   row(namingLabels.refresh, "手动命名的会话不自动更新。", refresh, "label", refreshCard);
@@ -102,20 +105,23 @@ export function mountConversationNaming(page) {
   const recent = element("p", "appearance-hint");
   const failure = element("div", "conversation-naming-failure"); failure.hidden = true;
   let recentFailure = null, retrying = false;
-  const retry = button("重试", "重试会话命名", async () => {
-    if (!recentFailure?.threadId || retrying || !writable()) return;
-    retrying = true; sync();
-    try {
-      await mutate("nameConversation", { threadId: recentFailure.threadId,
-        mode: recentFailure.state === "unknown" ? "regenerate" : "retry" });
-      if (alive()) { status.textContent = "已开始重新生成标题。"; failure.hidden = true; }
-    } catch (error) { if (alive()) status.textContent = error.message; }
-    finally { retrying = false; if (alive()) sync(); }
-  }, "text-button");
+  const retry = createButton({
+    label: "重试", accessibleLabel: "重试会话命名", variant: "text",
+    onClick: async () => {
+      if (!recentFailure?.threadId || retrying || !writable()) return;
+      retrying = true; sync();
+      try {
+        await mutate("nameConversation", { threadId: recentFailure.threadId,
+          mode: recentFailure.state === "unknown" ? "regenerate" : "retry" });
+        if (alive()) { status.textContent = "已开始重新生成标题。"; failure.hidden = true; }
+      } catch (error) { if (alive()) status.textContent = error.message; }
+      finally { retrying = false; if (alive()) sync(); }
+    },
+  });
   failure.append(recent, retry);
   const actions = element("div", "appearance-action-buttons");
-  const reload = button("重新读取", "重新读取会话命名设置", () => void show(true), "text-button");
-  const save = button("保存", "保存会话命名设置", () => void persist(), "primary");
+  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "text", onClick: () => void show(true) });
+  const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", onClick: () => void persist() });
   actions.append(reload, save);
   page.append(section("自动命名", card), section("后续标题更新", refreshCard), failure, status, actions);
 

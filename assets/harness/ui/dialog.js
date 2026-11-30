@@ -1,5 +1,6 @@
 // 通用确认与设置对话框，关闭后恢复触发前焦点。
 
+import { createButton } from "./button.js";
 import { $, button, element } from "./dom.js";
 import { icon } from "./icons.js";
 import { closeAppMenus, closePopup } from "./popup.js";
@@ -14,8 +15,10 @@ export function confirmAction(title, message, action, danger = false, className 
   const heading = element("h2", "", title); heading.id = "confirmation-title";
   const description = element("p", "muted", message); description.id = "confirmation-message";
   const actions = element("div", "confirmation-actions");
-  actions.append(button("取消", "取消操作", () => dialog.close("cancel")),
-    button(action, action, () => dialog.close("confirm"), danger ? "danger-button" : "primary"));
+  actions.append(
+    createButton({ label: "取消", accessibleLabel: "取消操作", variant: "secondary", onClick: () => dialog.close("cancel") }),
+    createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => dialog.close("confirm") })
+  );
   const content = element("div", "confirmation-content"), text = element("div");
   text.append(heading, description); content.append(icon("warning"), text);
   dialog.append(content, actions); document.body.append(dialog);
@@ -65,25 +68,31 @@ export function openSettingsPrompt({
   // 用户要求恢复默认只修改弹窗草稿；取消不写入，保存才提交当前文本或移除实例覆盖。
   // 操作区沿用设置页层级：恢复默认、取消为文字按钮，保存为唯一主按钮。
   const actions = element("div", "confirmation-actions settings-prompt-actions");
-  const restore = button("恢复默认", `恢复默认${title}`, () => {
-    if (restore.disabled) return;
-    input.value = fallback; input.scrollTop = 0; useDefault = true; errorMessage = ""; sync();
-  }, "text-button");
-  const cancelButton = button("取消", "取消编辑", cancel, "text-button");
-  const save = button("保存", `保存${title}`, async () => {
-    sync();
-    if (!dialog.open || save.disabled) return;
-    saving = true; errorMessage = ""; sync();
-    try {
-      await onSave(useDefault ? null : input.value);
-      if (dialog.open) dialog.close();
-    } catch (error) {
-      errorMessage = error.message || "保存未能确认，请重新打开设置核对。";
-    } finally {
-      saving = false;
-      if (dialog.open) sync();
-    }
-  }, "primary");
+  const restore = createButton({
+    label: "恢复默认", accessibleLabel: `恢复默认${title}`, variant: "text",
+    onClick: () => {
+      if (restore.disabled) return;
+      input.value = fallback; input.scrollTop = 0; useDefault = true; errorMessage = ""; sync();
+    },
+  });
+  const cancelButton = createButton({ label: "取消", accessibleLabel: "取消编辑", variant: "text", onClick: cancel });
+  const save = createButton({
+    label: "保存", accessibleLabel: `保存${title}`, variant: "primary",
+    onClick: async () => {
+      sync();
+      if (!dialog.open || save.disabled) return;
+      saving = true; errorMessage = ""; sync();
+      try {
+        await onSave(useDefault ? null : input.value);
+        if (dialog.open) dialog.close();
+      } catch (error) {
+        errorMessage = error.message || "保存未能确认，请重新打开设置核对。";
+      } finally {
+        saving = false;
+        if (dialog.open) sync();
+      }
+    },
+  });
   actions.append(restore, cancelButton, save);
   dialog.append(heading, body, actions); document.body.append(dialog);
 

@@ -73,6 +73,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | 模块 | 导出 | 说明 |
 | --- | --- | --- |
 | `ui/dom.js` | `$`、`element`、`button`、`escape` | DOM 查询与创建 |
+| `ui/button.js` | `BUTTON_HEIGHTS`、`BUTTON_MIN_WIDTHS`、`BUTTON_SIZES`、`BUTTON_VARIANTS`、`createButton`、`applyButton`、`setButtonLabel`、`setButtonLoading` | 统一公共普通按钮组件：封装变体、高度档位（32/36/40px）、最小宽度（高度 1.5 倍）、紧凑内边距、图标间距、禁用/加载保护与宽度锁定加载态 |
 | `ui/icons.js` | `icon` | 内置图标 |
 | `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
 | `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型菜单宽度配置及搜索显示判断，不持有业务状态 |
@@ -84,7 +85,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | `ui/tooltip.js` | `HOVER_POPUP_DELAY_MS`、`installComposerTooltips`、`composerTooltips`、`sideTooltipPoint` | 输入区与悬停气泡统一延迟（300ms）及主题化工具提示 |
 | `ui/position.js` | `menuHorizontalLeft` | Select、普通按钮菜单和模型菜单的共享水平对齐；会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则) |
 
-新增通用组件放在 `ui/`，只依赖 DOM 与其他 `ui/` 模块；需要业务行为时由调用方传入回调或通过注册函数接入。新增工作区下拉表单复用 `selectControl`，通过 `setSelectValue` 和 `setSelectOptions` 同步程序状态，不另建原生下拉或独立弹层。显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。
+新增通用组件放在 `ui/`，只依赖 DOM 与其他 `ui/` 模块；需要业务行为时由调用方传入回调或通过注册函数接入。新增工作区普通操作按钮统一复用 `ui/button.js` 的 `createButton` / `applyButton`，不在业务模块内零散拼装按钮外观；显示及豁免见[公共 Button](../core/product-behavior.md#公共-button)。新增工作区下拉表单复用 `selectControl`，通过 `setSelectValue` 和 `setSelectOptions` 同步程序状态，不另建原生下拉或独立弹层。显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。
 
 ### 菜单内容组件
 

@@ -1,7 +1,8 @@
 // 阻塞请求面板：渲染命令/MCP 审批与异步问题；请求的提交、合并与回执恢复在 approval-requests.js，共享状态在 approval-state.js。
 
+import { createButton } from "../ui/button.js";
 import { confirmAction } from "../ui/dialog.js";
-import { $, button, element } from "../ui/dom.js";
+import { $, element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { connected, session, thread } from "../core/state.js";
 import { renderQueueArea, renderSidebar } from "../core/actions.js";
@@ -67,11 +68,12 @@ function renderAsyncQuestion(card, request, requestThreadId) {
   const footer = element("div", "async-question-footer");
   const actions = element("div", "approval-actions");
   actions.hidden = threadReadOnly(requestThreadId);
-  const skip = button("跳过", "跳过此次问答", () => {
-    if (!skip.disabled) void submitAsyncQuestion(requestThreadId, request, null, { skip: true });
+  const skip = createButton({
+    label: "跳过", accessibleLabel: "跳过此次问答", variant: "secondary",
+    onClick: () => { if (!skip.disabled) void submitAsyncQuestion(requestThreadId, request, null, { skip: true }); },
   });
-  const submit = button("提交回答", "提交问答选择", () => {}, "primary");
-  submit.type = "submit"; actions.append(skip, submit);
+  const submit = createButton({ label: "提交回答", accessibleLabel: "提交问答选择", variant: "primary", type: "submit" });
+  actions.append(skip, submit);
   const update = () => {
     skip.disabled = !allowed || !!submissionState || !fields.length;
     submit.disabled = !allowed || !!submissionState || !fields.length
@@ -190,16 +192,20 @@ export function renderApprovals() {
       if (nativeDialog.remoteSupported && nativeDialog.state === "waiting"
           && ["model", "effort"].includes(nativeDialog.kind)) {
         const keep = nativeDialog.kind === "model" ? "保留原模型" : "保留原等级";
-        actions.append(button("确认切换", "确认原生模型或等级切换，并继续已经收到的消息",
-          () => reply("approve", { decision: "accept" }), "primary"),
-        button(keep, keep, () => reply("approve", { decision: "decline" })));
+        actions.append(
+          createButton({ label: "确认切换", accessibleLabel: "确认原生模型或等级切换，并继续已经收到的消息", variant: "primary", onClick: () => reply("approve", { decision: "accept" }) }),
+          createButton({ label: keep, accessibleLabel: keep, variant: "secondary", onClick: () => reply("approve", { decision: "decline" }) })
+        );
       } else if (nativeDialog.remoteSupported && nativeDialog.state === "waiting" && nativeDialog.kind === "plan") {
         // 用户要求网页处理计划审批：每个批准项对应原生编号（会同时决定后续权限模式，按钮提示保留原生原文）；
         // 修改意见对应原生 “Tell Claude what to change”，提交后 Claude 继续规划。
         const options = Array.isArray(nativeDialog.options) ? nativeDialog.options : [];
         for (const option of options.filter(option => option.action === "approve"))
-          actions.append(button(claudePlanOptionLabel(option.label), `原生选项：${option.label}`,
-            () => reply("approve", { decision: "accept", option: option.index }), option.index === 1 ? "primary" : ""));
+          actions.append(createButton({
+            label: claudePlanOptionLabel(option.label), accessibleLabel: `原生选项：${option.label}`,
+            variant: option.index === 1 ? "primary" : "secondary",
+            onClick: () => reply("approve", { decision: "accept", option: option.index }),
+          }));
         if (options.some(option => option.action === "feedback")) {
           const draft = blockingApprovalDraft(requestThreadId, request);
           const feedback = element("textarea", "plan-feedback");
@@ -208,33 +214,42 @@ export function renderApprovals() {
           feedback.value = draft.get("feedback") || "";
           feedback.oninput = () => draft.set("feedback", feedback.value);
           card.append(feedback);
-          actions.append(button("提交修改意见", "把修改意见交给 Claude，继续规划", () => {
-            const text = feedback.value.trim();
-            if (!text) { notice("请先填写修改意见", true); return; }
-            void reply("approve", { decision: "decline", feedback: text });
+          actions.append(createButton({
+            label: "提交修改意见", accessibleLabel: "把修改意见交给 Claude，继续规划", variant: "secondary",
+            onClick: () => {
+              const text = feedback.value.trim();
+              if (!text) { notice("请先填写修改意见", true); return; }
+              void reply("approve", { decision: "decline", feedback: text });
+            },
           }));
         }
       } else if (nativeDialog.remoteSupported && nativeDialog.state === "waiting" && nativeDialog.kind === "rewind") {
         // 用户要求网页可关闭原版终端的回退菜单：只取消、不回退，确认回退只能在终端操作（连接端 answer_rewind）。
         // 终端那边有人正在选择时会被打断，所以先二次确认。
-        actions.append(button("关闭终端回退菜单", "等同在终端取消回退，不会回退任何内容", async () => {
-          const deviceId = session?.device.id;
-          if (!await confirmAction("关闭终端回退菜单",
-            "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。", "关闭菜单")) return;
-          if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
-          void reply("approve", { decision: "decline" });
+        actions.append(createButton({
+          label: "关闭终端回退菜单", accessibleLabel: "等同在终端取消回退，不会回退任何内容", variant: "secondary",
+          onClick: async () => {
+            const deviceId = session?.device.id;
+            if (!await confirmAction("关闭终端回退菜单",
+              "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。", "关闭菜单")) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
+            void reply("approve", { decision: "decline" });
+          },
         }));
       }
     } else if (["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].includes(request.method)) {
       const allowed = request.params?.availableDecisions;
       for (const [label, decision] of [["允许一次", "accept"], ["本会话允许", "acceptForSession"], ["拒绝", "decline"], ["取消本轮", "cancel"]]) {
         if (Array.isArray(allowed) && !allowed.includes(decision)) continue;
-        actions.append(button(label, label, async () => {
-          const deviceId = session?.device.id;
-          if (decision === "acceptForSession" && !await confirmAction("本会话允许", "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。", "允许本会话")) return;
-          if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
-          void reply("approve", { decision });
-        }, decision === "accept" ? "primary" : ""));
+        actions.append(createButton({
+          label, accessibleLabel: label, variant: decision === "accept" ? "primary" : "secondary",
+          onClick: async () => {
+            const deviceId = session?.device.id;
+            if (decision === "acceptForSession" && !await confirmAction("本会话允许", "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。", "允许本会话")) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
+            void reply("approve", { decision });
+          },
+        }));
       }
       if (!actions.children.length) card.append(element("small", "muted", "当前服务暂不支持此请求的审批方式。"));
     } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {
@@ -252,17 +267,20 @@ export function renderApprovals() {
         const selected = new Set((draft.get(question.id) || "").split(", "));
         for (const option of question.options || []) {
           const optionValue = question.optionsOnly ? option.value || option.label : option.label;
-          const choice = button(option.label, option.description || option.label, () => {
-            if (question.multiSelect) {
-              selected.has(option.label) ? selected.delete(option.label) : selected.add(option.label);
-              input.value = [...selected].join(", ");
-              for (const node of choices.children) node.setAttribute("aria-pressed", String(selected.has(node.textContent)));
-            } else {
-              input.value = optionValue;
-              if (question.optionsOnly) for (const node of choices.children)
-                node.setAttribute("aria-pressed", String(node.dataset.optionValue === optionValue));
-            }
-            draft.set(question.id, input.value);
+          const choice = createButton({
+            label: option.label, accessibleLabel: option.description || option.label, variant: "secondary", size: "sm",
+            onClick: () => {
+              if (question.multiSelect) {
+                selected.has(option.label) ? selected.delete(option.label) : selected.add(option.label);
+                input.value = [...selected].join(", ");
+                for (const node of choices.children) node.setAttribute("aria-pressed", String(selected.has(node.textContent)));
+              } else {
+                input.value = optionValue;
+                if (question.optionsOnly) for (const node of choices.children)
+                  node.setAttribute("aria-pressed", String(node.dataset.optionValue === optionValue));
+              }
+              draft.set(question.id, input.value);
+            },
           });
           // Claude 原生多选问题允许同时选中多项，保留自由输入并按原生 answers 字符串回传。
           if (question.multiSelect) choice.setAttribute("aria-pressed", String(selected.has(option.label)));
@@ -277,29 +295,36 @@ export function renderApprovals() {
         if (!question.optionsOnly) label.append(input);
         card.append(label);
       }
-      actions.append(button("提交回答", "提交所有问题的回答", () => {
-        if (fields.some(([, input, question]) => (isClaude() || question.optionsOnly) && !input.value.trim())) {
-          notice("请回答所有问题", true); return;
-        }
-        return reply("answer", {
-          response: { answers: Object.fromEntries(fields.map(([id, input]) => [id, { answers: [input.value] }])) }
-        });
-      }, "primary"));
+      actions.append(createButton({
+        label: "提交回答", accessibleLabel: "提交所有问题的回答", variant: "primary",
+        onClick: () => {
+          if (fields.some(([, input, question]) => (isClaude() || question.optionsOnly) && !input.value.trim())) {
+            notice("请回答所有问题", true); return;
+          }
+          return reply("answer", {
+            response: { answers: Object.fromEntries(fields.map(([id, input]) => [id, { answers: [input.value] }])) }
+          });
+        },
+      }));
     } else if (request.method === "item/permissions/requestApproval") {
       card.append(element("pre", "approval-description", JSON.stringify(request.params?.permissions, null, 2)));
-      actions.append(button("仅本轮授予", "仅本轮授予所列权限", () => reply("answer", { response: { grant: true, scope: "turn" } }), "primary"),
-        button("拒绝", "不授予权限", () => reply("answer", { response: { grant: false, scope: "turn" } })));
+      actions.append(
+        createButton({ label: "仅本轮授予", accessibleLabel: "仅本轮授予所列权限", variant: "primary", onClick: () => reply("answer", { response: { grant: true, scope: "turn" } }) }),
+        createButton({ label: "拒绝", accessibleLabel: "不授予权限", variant: "secondary", onClick: () => reply("answer", { response: { grant: false, scope: "turn" } }) })
+      );
     } else if (toolApproval) {
       if (toolApproval.unsupported) card.append(element("small", "muted", "此工具授权需要在 Codex 桌面核对并处理。"));
       else {
         for (const [scope, label] of [["session", "本会话允许"], ["always", "始终允许"]]) {
-          if (toolApproval.persist.includes(scope)) actions.append(button(label, `按本次请求指定范围${label}`,
-            () => reply("answer", { response: { action: "accept", content: {}, _meta: { persist: scope } } })));
+          if (toolApproval.persist.includes(scope)) actions.append(createButton({
+            label, accessibleLabel: `按本次请求指定范围${label}`, variant: "secondary",
+            onClick: () => reply("answer", { response: { action: "accept", content: {}, _meta: { persist: scope } } }),
+          }));
         }
-        actions.append(button("拒绝", "拒绝此工具操作",
-          () => reply("answer", { response: { action: "decline", content: null, _meta: null } })),
-        button("允许一次", "仅允许本次工具操作",
-          () => reply("answer", { response: { action: "accept", content: {}, _meta: null } }), "primary"));
+        actions.append(
+          createButton({ label: "拒绝", accessibleLabel: "拒绝此工具操作", variant: "secondary", onClick: () => reply("answer", { response: { action: "decline", content: null, _meta: null } }) }),
+          createButton({ label: "允许一次", accessibleLabel: "仅允许本次工具操作", variant: "primary", onClick: () => reply("answer", { response: { action: "accept", content: {}, _meta: null } }) })
+        );
       }
     } else if (request.method === "mcpServer/elicitation/request" && ["form", "openai/form"].includes(request.params?.mode)) {
       const draft = blockingApprovalDraft(requestThreadId, request);
@@ -307,10 +332,16 @@ export function renderApprovals() {
       input.value = draft.get("content") || "";
       input.oninput = () => draft.set("content", input.value);
       card.append(input);
-      actions.append(button("提交", "提交工具询问", () => {
-        try { void reply("answer", { response: { action: "accept", content: JSON.parse(input.value) } }); }
-        catch { notice("请输入有效 JSON", true); }
-      }, "primary"), button("拒绝", "拒绝工具询问", () => reply("answer", { response: { action: "decline" } })));
+      actions.append(
+        createButton({
+          label: "提交", accessibleLabel: "提交工具询问", variant: "primary",
+          onClick: () => {
+            try { void reply("answer", { response: { action: "accept", content: JSON.parse(input.value) } }); }
+            catch { notice("请输入有效 JSON", true); }
+          },
+        }),
+        createButton({ label: "拒绝", accessibleLabel: "拒绝工具询问", variant: "secondary", onClick: () => reply("answer", { response: { action: "decline" } }) })
+      );
     } else card.append(element("small", "muted", "当前服务暂不支持处理此类请求。"));
     card.append(actions);
     if (!connected) {

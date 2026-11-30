@@ -2,6 +2,7 @@ import { activateRemoteChannels, clearRemoteChannels, requestRemote } from "./ch
 import { safeInlineImageSource, fitMediaPreview, bindMediaPreviewDismiss } from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
 import { mountWorkspacePreview } from "./session-tools.js";
+import { createButton } from "./ui/button.js";
 
 const appearanceKey = "codex-elves-preview-appearance";
 const colorTokens = new Set(["bg", "text", "accent", "on-accent", "muted", "side", "code", "hover", "line",
@@ -122,8 +123,8 @@ function startPreviewPage() {
     const status = document.createElement("p"); status.className = "session-tools-status error-text";
     status.setAttribute("role", "status"); status.textContent = message;
     if (!retryable) { host.replaceChildren(status); return; }
-    const retry = document.createElement("button"); retry.type = "button"; retry.textContent = "重试";
-    retry.onclick = () => void load(); host.replaceChildren(status, retry);
+    const retry = createButton({ label: "重试", variant: "secondary", onClick: () => void load() });
+    host.replaceChildren(status, retry);
   };
   async function load() {
     const version = ++generation; request?.abort(); renderer?.dispose(); renderer = null; clearRemoteChannels();

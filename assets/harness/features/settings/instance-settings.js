@@ -1,6 +1,7 @@
 // 用户确认的实例设置：顶部实例栏统一展示实例选择、显示开关与接入方式；
 // 主体按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体与常规设置 → 记忆 → 高级选项」分组，
 // 本机端在 API 接入行提供独立 API 设置页入口，远程网页/PWA/Android 隐藏且后端拒绝。
+import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
@@ -155,7 +156,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const content = element("div", "instance-settings-content");
   const status = element("p", "appearance-hint instance-settings-status");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-  const reload = button("重新读取", "重新读取当前实例设置", () => void refresh(true), "text-button");
+  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "text", onClick: () => void refresh(true) });
   const actions = element("div", "appearance-action-buttons instance-settings-actions");
   actions.append(reload);
   // 用户要求设置页移除“重新检测实例”按钮；实例目录仍由进入设置及服务状态变化自动检测，当前配置保留“重新读取”。
@@ -598,9 +599,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       "请先开启上方“启用记忆功能”"
     );
     const deleteRow = element("div", "appearance-field");
-    const deleteButton = button("删除", "删除本机上的全部 Codex 记忆", () => {
-      void resetCodexMemories();
-    }, "danger-button instance-danger-btn");
+    const deleteButton = createButton({
+      label: "删除", accessibleLabel: "删除本机上的全部 Codex 记忆", variant: "danger-soft", size: "sm",
+      className: "danger-button instance-danger-btn", onClick: () => { void resetCodexMemories(); },
+    });
     deleteButton.id = `settings-${name}-resetMemories`;
     deleteButton.settingsUnsupported = selected !== "codex:local";
     controls.add(deleteButton);
@@ -817,7 +819,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   function addPromptSetting(card, option, value) {
     const row = element("div", "appearance-field");
     const owner = record, ownerId = selected;
-    const control = button("设置", `设置${option.label}`, () => {
+    const control = createButton({
+      label: "设置", accessibleLabel: `设置${option.label}`, variant: "secondary",
+      onClick: () => {
       if (control.disabled || !control.isConnected || record !== owner || selected !== ownerId || promptEditor) return;
       const identity = recordIdentity;
       const expected = { revision: record.revision, preferenceRevision: record.preferenceRevision };
@@ -841,6 +845,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           if (error) throw new Error(error);
         }
       });
+      },
     });
     control.id = `settings-${name}-${option.id}-prompt`;
     control.setAttribute("aria-haspopup", "dialog");

@@ -1,6 +1,7 @@
 // 已发送消息的编辑：进入/取消编辑、编辑器与提交。
 
-import { $, button, element } from "../../ui/dom.js";
+import { createButton } from "../../ui/button.js";
+import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import {
   closeComposerMenus, loadSidebar, mutate, renderMessages, scheduleMessages, selectThread,
@@ -83,9 +84,14 @@ export function messageEditor() {
     const input = element("textarea", "message-editor-input");
     input.setAttribute("aria-label", thread?.capabilities?.messageEditHistory === true ? "编辑历史消息" : "编辑最后一条消息");
     input.value = edit.text; input.rows = 2;
-    const cancel = button("取消", "取消编辑消息", () => cancelMessageEdit(), "message-editor-cancel");
-    const send = element("button", "message-editor-send", "发送");
-    send.type = "submit"; send.setAttribute("aria-label", "发送修改后的消息");
+    const cancel = createButton({
+      label: "取消", accessibleLabel: "取消编辑消息", variant: "secondary", size: "sm", compact: true,
+      className: "message-editor-cancel", onClick: () => cancelMessageEdit(),
+    });
+    const send = createButton({
+      label: "发送", accessibleLabel: "发送修改后的消息", title: false, variant: "primary", size: "sm", compact: true,
+      type: "submit", className: "message-editor-send",
+    });
     const actions = element("div", "message-editor-actions");
     const status = element("small", "message-editor-status error-text");
     status.setAttribute("role", "status"); status.hidden = true;
