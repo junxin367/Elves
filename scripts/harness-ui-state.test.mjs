@@ -3029,7 +3029,8 @@ test("Claude 额度详情仅点击开关，悬停和聚焦不展开，跨重置�
   advance(72 * 60 * 60 * 1000 + 1);
   context.renderClaudeUsage();
   assert.equal(trigger.hidden, false);
-  assert.match(context.claudeUsageState.tip.node.children[1].textContent,/上次记录/);
+  assert.equal(context.claudeUsageState.tip.node.children[1].tag, "section", "历史态弹窗不再插入“上次记录”内容行");
+  assert.doesNotMatch(context.claudeUsageState.tip.node.textContent, /上次记录/);
 });
 
 test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区", async () => {
@@ -3254,7 +3255,8 @@ test("Claude 空额度响应保留历史数据和原采集时间，重置后不�
   assert.equal(h.nodes.at(-1).children.find(n=>n.tag==="section").children[2].children[0].children[0].children[3].textContent, "684.2k");
   h.advance(72 * 60 * 60 * 1000 + 1); c.renderClaudeUsage();
   assert.equal(h.trigger.hidden,false);
-  assert.match(c.claudeUsageState.tip.node.children[1].textContent,/上次记录/);
+  assert.equal(c.claudeUsageState.tip.node.children[1].tag, "section", "历史态弹窗不渲染“上次记录”文案行");
+  assert.doesNotMatch(c.claudeUsageState.tip.node.textContent, /上次记录/);
 });
 
 test("Claude 使用和预测单项先保留缓存，部分新数据不抹除金额", async () => {

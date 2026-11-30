@@ -426,8 +426,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
   if (claudeUsageState.failure?.message) {
     content.push(element("div", "muted", `额度信息异常：${claudeUsageState.failure.message}`));
   }
-  if (windows[0]?.historical) content.push(element("div", "claude-usage-reset",
-    `上次记录 · ${formatDateTime(windows[0].observedAt)}`));
+  // 用户要求额度底栏与详情弹窗均不展示“上次记录”文案及对应历史时间行；历史状态仅保留在内部状态与读屏标签中。
   if (groups.length > 1 && activeGroup) {
     const tabs = element("div", "claude-usage-groups");
     tabs.setAttribute("role", "tablist");
@@ -512,7 +511,7 @@ function renderClaudeUsage() {
   if (trigger.dataset.usage !== signature) {
     trigger.dataset.usage = signature;
     // 用户要求底部额度只按“5h xx%  7d xx%”紧凑展示：去掉窗口之间的圆点分隔符，且 5h 前不得出现“剩余”“上次记录”或任何描述词；
-    // 历史记录状态与原采集时间仅在点击展开的详情弹层和按钮读屏标签中保留。
+    // 详情弹窗同样不显示“上次记录”内容行，历史状态仅保留在内部状态与按钮读屏标签中。
     const nodes = [];
     for (const window of windows) {
       const row = element("span", "claude-usage-window");
