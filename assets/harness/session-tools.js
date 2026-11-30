@@ -215,6 +215,7 @@ export function mountSessionTools(options) {
     if (!dock.hidden && displayedContext) displayedContext.scrollLeft = tablist.scrollLeft;
     const visible = desktop() && currentContext?.expanded === true;
     const tabs = currentContext?.tabs;
+    if (!visible) closePanelPopup();
     dock.hidden = !visible; dock.inert = !visible;
     views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
     workspace.classList.toggle("workspace-reader-open", visible);
@@ -237,14 +238,16 @@ export function mountSessionTools(options) {
     if (visible) { mobile?.hide(); resize(); tablist.scrollLeft = currentContext.scrollLeft; }
     else finishDrag(false);
   }
-  function closeTabMenuIfOwned(target = null) {
+  function closePanelPopup(target = null) {
     const popupTrigger = activePopup?.trigger;
-    if (!popupTrigger || popupTrigger.workspaceReaderTabMenu !== owner) return;
+    if (!popupTrigger) return;
+    const owned = popupTrigger.workspaceReaderTabMenu === owner || dock.contains?.(popupTrigger) === true;
+    if (!owned) return;
     if (!target || popupTrigger === target) closePopup();
   }
   function hidePanel() {
     // 用户要求隐藏后恢复原页面：只收起容器，保留标签 DOM、iframe、滚动和草稿，不调用 dispose 或重载。
-    closeTabMenuIfOwned();
+    closePanelPopup();
     if (currentContext) currentContext.expanded = false;
     syncLayout();
     toggle.focus({ preventScroll: true });
@@ -260,6 +263,7 @@ export function mountSessionTools(options) {
   }
   function selectTab(record, focus = false, context = currentContext) {
     if (!record || disposed || !context) return;
+    if (context === currentContext) closePanelPopup();
     context.active = record.key;
     for (const candidate of context.tabs.values()) {
       const selected = candidate === record;
@@ -276,7 +280,7 @@ export function mountSessionTools(options) {
   function closeTab(key, focus = true, context = currentContext) {
     const tabs = context?.tabs, record = tabs?.get(key);
     if (!record) return;
-    closeTabMenuIfOwned();
+    closePanelPopup();
     const order = [...tabs.keys()], index = order.indexOf(key);
     record.renderer.dispose(); record.tab.remove(); record.view.remove(); tabs.delete(key);
     if (!tabs.size) context.expanded = false;
@@ -297,7 +301,7 @@ export function mountSessionTools(options) {
       if (record) targets.push(record);
     }
     if (!targets.length) return;
-    closeTabMenuIfOwned();
+    closePanelPopup();
     const activeClosed = targets.some(record => record.key === context.active);
     for (const record of targets) {
       record.renderer.dispose();
@@ -321,7 +325,7 @@ export function mountSessionTools(options) {
     for (const record of targets) record.item.onClose?.();
   }
   function clearContexts() {
-    closeTabMenuIfOwned();
+    closePanelPopup();
     finishDrag(false);
     for (const context of contexts.values())
       for (const key of [...context.tabs.keys()]) closeTab(key, false, context);
@@ -338,7 +342,7 @@ export function mountSessionTools(options) {
     }
     const next = identity(value);
     if (next !== contextKey || !currentContext) {
-      closeTabMenuIfOwned();
+      closePanelPopup();
       mobileTasks?.dispose();mobileTasks=null;
       finishDrag(false);
       contextKey = next;
@@ -471,7 +475,7 @@ export function mountSessionTools(options) {
       const order = [...context.tabs.keys()], index = order.indexOf(key);
       if (index < 0) return;
       tab.workspaceReaderTabMenu = owner;
-      tab.popupClassName = "workspace-reader-tab-popup";
+      tab.popupClassName = "workspace-reader-tab-popup thread-row-popup";
       tab.popupWidth = 172;
       tab.popupAutoWidth = true;
       tab.setAttribute("aria-label", `${labelNode.textContent || label}标签页操作`);
@@ -727,7 +731,7 @@ export function mountSessionTools(options) {
   });
   dock.addEventListener("keydown", event => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
-    if (activePopup?.trigger?.workspaceReaderTabMenu === owner) {
+    if (activePopup?.trigger && (activePopup.trigger.workspaceReaderTabMenu === owner || dock.contains?.(activePopup.trigger) === true)) {
       event.preventDefault(); event.stopPropagation(); closePopup(true);
       return;
     }
@@ -1620,10 +1624,16 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
             else void loadDetail(file);
           }, "session-tools-file");
           // 差异窗口须保留仓库及暂存分区，不能把多仓库同名文件或已删除文件替换成工作区文件预览。
-          if (typeof onFileContextMenu === "function") button.addEventListener("contextmenu", event => {
-            if (ownsProject(p)) onFileContextMenu(event, { kind: "change", path: file.path,
-              section: file.section, repository: file.repository || "" }, { ...getContext() });
-          });
+          if (typeof onFileContextMenu === "function") {
+            const openChangeMenu = event => {
+              if (ownsProject(p)) onFileContextMenu(event, { kind: "change", path: file.path,
+                section: file.section, repository: file.repository || "" }, { ...getContext() });
+            };
+            button.addEventListener("contextmenu", openChangeMenu);
+            button.addEventListener("keydown", event => {
+              if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openChangeMenu(event);
+            });
+          }
           const parts = fileParts(file), copy = node("span", "session-tools-file-copy");
           const directory = file.oldPath ? `${parts.directory} · 原路径：${displayWorkspacePath(file.oldPath)}` : parts.directory;
           copy.append(node("strong", "session-tools-file-name", parts.name), node("span", "session-tools-file-directory", directory));

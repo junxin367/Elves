@@ -16,8 +16,9 @@ export function bindImageContextMenu(trigger, image, { host = null } = {}) {
       icon: "copy",
       action: () => void copyImage(image)
     }];
-    trigger.popupClassName = "media-context-popup";
-    trigger.popupWidth = 180;
+    trigger.popupClassName = "media-context-popup thread-row-popup";
+    trigger.popupWidth = 172;
+    trigger.popupAutoWidth = true;
     openPopup(trigger, {
       position: { x: event.clientX, y: event.clientY },
       focus: false,

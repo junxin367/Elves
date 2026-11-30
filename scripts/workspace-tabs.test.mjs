@@ -152,7 +152,7 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
   const selected = () => visibleTabs().find(tab => tab.children[0].getAttribute("aria-selected") === "true");
   return { api, state, workspace, sidebar, conversation, trigger, dock, separator, views,
     tablist, header, toolbar, toggle, empty, renderers, document, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
-    popup: () => currentPopup, popupHistory, closePopup,
+    popup: () => currentPopup, popupHistory, openPopup, closePopup,
     message: event => { for (const callback of [...messageListeners]) callback(event); } };
 }
 
@@ -1791,5 +1791,24 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   h.state.threadId = "thread-other";
   h.api.updateContext();
   assert.equal(h.visibleTabs().length, 1);
+
+  // 面板内文件行打开的右键菜单在按 Esc、切换标签或隐藏面板时也自动收起
+  h.api.openFile("second.md");
+  const fileRow = { isConnected: true, disabled: false, menuOptions: [{ value: "openPreviewWindow", label: "在独立窗口中打开", action() {} }],
+    focus() { h.document.activeElement = this; } };
+  h.dock.contains = target => target === fileRow;
+  h.openPopup(fileRow, { position: { x: 240, y: 120 } });
+  assert.equal(h.popup()?.trigger, fileRow);
+  const fileEsc = h.dock.emit("keydown", { key: "Escape" });
+  assert.equal(fileEsc.prevented, true);
+  assert.equal(h.popup(), null, "在右侧面板内按 Esc 先关闭文件右键菜单，不隐藏整个面板");
+  assert.equal(h.dock.hidden, false);
+  assert.equal(h.document.activeElement, fileRow);
+  h.openPopup(fileRow, { position: { x: 240, y: 120 } });
+  h.visibleTabs()[0].children[0].emit("click");
+  assert.equal(h.popup(), null, "切换标签页时自动关闭右侧面板内的文件右键菜单");
+  h.openPopup(fileRow, { position: { x: 240, y: 120 } });
+  h.toggle.emit("click");
+  assert.equal(h.popup(), null, "隐藏右侧标签面板时自动关闭面板内的文件右键菜单");
   h.api.dispose();
 });

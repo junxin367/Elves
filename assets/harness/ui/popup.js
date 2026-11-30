@@ -21,10 +21,12 @@ export function closePopup(restoreFocus = false) {
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
   if (activePopup.submenu) closePopupSubmenu();
-  const { node, trigger, dismiss } = activePopup;
+  const { node, trigger, dismiss, managesAria } = activePopup;
   activePopup = null;
-  trigger.setAttribute("aria-expanded", "false");
-  trigger.removeAttribute("aria-controls");
+  if (managesAria) {
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.removeAttribute("aria-controls");
+  }
   if (node.hasAttribute("popover") && node.matches(":popover-open")) node.hidePopover();
   dismiss?.remove();
   node.remove();
@@ -42,7 +44,8 @@ export function openPopup(trigger, {
   const node = createMenuSurface(`ui-popup${trigger.popupClassName ? ` ${trigger.popupClassName}` : ""}`);
   node.id = "active-popup";
   const selecting = !!trigger.selectOptions;
-  node.setAttribute("aria-label", trigger.getAttribute("aria-label"));
+  const popupLabel = trigger.popupLabel || trigger.getAttribute?.("aria-label") || "";
+  node.setAttribute("aria-label", popupLabel);
   const title = trigger.popupTitle ? createMenuTitle(trigger.popupTitle, "popup-title") : null;
   let help = null;
   if (trigger.popupHelp) {
@@ -59,7 +62,7 @@ export function openPopup(trigger, {
   }
   const list = createMenuGroup("", "popup-list");
   list.setAttribute("role", selecting ? "listbox" : "menu");
-  list.setAttribute("aria-label", trigger.getAttribute("aria-label"));
+  list.setAttribute("aria-label", popupLabel);
   const note = trigger.popupNote ? createMenuDescription(trigger.popupNote, "popup-note", "div") : null;
   // 用户要求 Claude 权限菜单的说明位于选项上方；其他弹层继续沿用底部说明。
   if (note && trigger.popupNotePosition === "top") node.append(note);
@@ -67,10 +70,14 @@ export function openPopup(trigger, {
   if (note && trigger.popupNotePosition !== "top") node.append(note);
   if (help && !trigger.popupHelpAfterTitle) node.append(help);
   const choices = selecting ? trigger.selectOptions : trigger.menuOptions;
-  activePopup = { node, trigger, list, input: null, query, position,
+  // role="treeitem" / "tab" 自带展开或面板控制语义，弹出上下文菜单时不覆盖其 aria-expanded / aria-controls。
+  const managesAria = !["treeitem", "tab"].includes(trigger.getAttribute?.("role"));
+  activePopup = { node, trigger, list, input: null, query, position, managesAria,
     searchBefore: note && trigger.popupNotePosition === "top" ? note : list,
     index: Math.max(0, choices.findIndex(option => option.value === trigger.value)), choices: [] };
-  trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
+  if (managesAria) {
+    trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
+  }
   const popupHost = host || trigger.closest("dialog,[data-popup-host]") || document.body;
   if (trigger.popupDismissLayer) {
     const dismiss = element("div", "session-tools-menu-dismiss");
@@ -249,14 +256,15 @@ export function renderPopup() {
 export function fitPopup() {
   if (!activePopup) return;
   const { node, trigger, position } = activePopup;
-  if (!trigger.isConnected || trigger.hidden || trigger.disabled) { closePopup(); return; }
+  if (!trigger.isConnected || trigger.hidden || trigger.disabled || trigger.closest?.("[hidden]")) { closePopup(); return; }
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop || 0, left = viewport?.offsetLeft || 0;
   const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
   const box = trigger.getBoundingClientRect(), gap = 4, padding = 8;
-  const scroller = trigger.closest(".sidebar-content")?.getBoundingClientRect();
+  const scroller = trigger.closest?.(".sidebar-content,.session-tools-file-list,.workspace-reader-tabs")?.getBoundingClientRect();
   if (box.bottom <= top || box.top >= top + height || box.right <= left || box.left >= left + width
-      || (scroller && (box.bottom <= scroller.top || box.top >= scroller.bottom))) { closePopup(); return; }
+      || (scroller && (box.bottom <= scroller.top || box.top >= scroller.bottom
+        || box.right <= scroller.left || box.left >= scroller.right))) { closePopup(); return; }
   // 用户要求 Open in 固定向左：业务菜单注册定位函数后，所有重绘及滚动/缩放重定位均回调它，不能被通用方向规则覆盖。
   if (typeof trigger.popupFit === "function") {
     trigger.popupFit();
@@ -282,7 +290,9 @@ export function fitPopup() {
     node.style.minWidth = `${minWidth}px`;
     node.style.maxWidth = `${maxWidth}px`;
   } else {
-    node.style.width = `${Math.min(Math.max(box.width, preferredWidth), availableWidth)}px`;
+    // 右键/长按传入指针坐标时只按菜单偏好宽度排版，不能继承整行列表项或大图的 box.width 导致菜单被无意义拉宽。
+    const targetWidth = position ? preferredWidth : Math.max(box.width, preferredWidth);
+    node.style.width = `${Math.min(targetWidth, availableWidth)}px`;
   }
   node.style.maxHeight = `${Math.min(maxHeight, Math.max(availableAbove, availableBelow))}px`;
   const menuHeight = node.getBoundingClientRect().height;

@@ -870,9 +870,13 @@ export function mountSessionFiles({
       : embedded?.onOpenFile ? embedded.onOpenFile(file.path) : void openFile(file.path), "session-tools-file");
     button.title = displayWorkspacePath(file.path); button.disabled = file.kind === "unsupported";
     // 用户要求“文件”中的文件右键可独立预览；目录与不支持项仍保持原来的交互。
-    if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function")
-      button.addEventListener("contextmenu", event => onFileContextMenu(event,
-        { kind: "file", path: file.path }, { ...getContext() }));
+    if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
+      const openFileMenu = event => onFileContextMenu(event, { kind: "file", path: file.path }, { ...getContext() });
+      button.addEventListener("contextmenu", openFileMenu);
+      button.addEventListener("keydown", event => {
+        if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openFileMenu(event);
+      });
+    }
     button.style.setProperty("--file-depth", String(depth));
     button.dataset.path = file.path;
     button.dataset.depth = String(depth);

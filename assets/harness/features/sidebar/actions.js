@@ -182,8 +182,12 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   const trigger = event.currentTarget;
   if (!target || !trigger?.isConnected) return;
   event.preventDefault(); event.stopPropagation();
-  trigger.setAttribute("aria-label", trigger.getAttribute("aria-label") || trigger.title || preview.path);
-  trigger.setAttribute("aria-haspopup", "menu");
+  // 按统一菜单规范配置紧凑自适应宽度与统一样式，避免整行触发器把右键菜单拉宽；
+  // 菜单无障碍名通过 popupLabel 传递，不向 role="treeitem" 写入 aria-haspopup / aria-expanded 污染树节点语义。
+  trigger.popupLabel = `${trigger.title || preview.path} 文件操作`;
+  trigger.popupClassName = "workspace-file-context-popup thread-row-popup";
+  trigger.popupWidth = 172;
+  trigger.popupAutoWidth = true;
   trigger.menuOptions = [{ value: "openPreviewWindow", label: "在独立窗口中打开", icon: "window", action: () => {
     // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
     if (!independentWindowAvailable("openPreview") || context.deviceId !== session?.device.id

@@ -4049,6 +4049,10 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     assert.equal(stopped, supported ? 2 : 0, fixture.label);
     if (supported) {
       assert.deepEqual(opened, [item.id]);
+      assert.equal(trigger.popupClassName, "workspace-file-context-popup thread-row-popup");
+      assert.equal(trigger.popupWidth, 172);
+      assert.equal(trigger.popupAutoWidth, true);
+      assert.match(trigger.popupLabel, /src\/main\.rs 文件操作/);
       trigger.menuOptions[0].action();
       assert.deepEqual(JSON.parse(JSON.stringify(previews)), [{ ...file, threadId: item.id }]);
       context.session.transport = "remote";
@@ -6732,6 +6736,80 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
   const backendPopup = runFitPopup({ popupWidth: 200, popupAutoWidth: true }, 1280);
   assert.equal(backendPopup.minWidth, "200px");
   assert.equal(backendPopup.maxWidth, "1264px");
+  // 右键指针锚定在整行/大图触发器（如 680px 宽文件行）上时，不得继承整行 box.width 把菜单无意义拉宽
+  const runContextPopup = ({ triggerConfig = {}, position = { x: 260, y: 120 }, scrollerRect = null, hiddenAncestor = false } = {}) => {
+    let closed = 0;
+    const node = { style: {}, dataset: {}, getBoundingClientRect: () => ({ width: 172, height: 42 }) };
+    const trigger = {
+      isConnected: true, hidden: false, disabled: false,
+      closest: selector => selector === "[hidden]" ? (hiddenAncestor ? {} : null)
+        : scrollerRect ? { getBoundingClientRect: () => scrollerRect } : null,
+      getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 40, right: 720, width: 680, height: 30 }),
+      ...triggerConfig,
+    };
+    const context = vm.createContext({
+      activePopup: { node, trigger, position, submenu: null },
+      closePopup() { closed++; },
+      fitPopupSubmenu() {},
+      menuHorizontalLeft: () => 40,
+      window: { innerWidth: 1280, innerHeight: 800, visualViewport: null },
+    });
+    vm.runInContext(sourceSection("function fitPopup(", "function closePopupSubmenu("), context);
+    context.fitPopup();
+    return { style: node.style, closed };
+  };
+  const pointerContext = runContextPopup({ triggerConfig: { popupWidth: 172 } });
+  assert.equal(pointerContext.style.width, "172px", "指针右键菜单只按偏好宽度排版，不拉伸到 680px 整行宽");
+  const autoFileContext = runContextPopup({ triggerConfig: { popupWidth: 172, popupAutoWidth: true }, position: null });
+  assert.equal(autoFileContext.style.width, "max-content");
+  assert.equal(autoFileContext.style.minWidth, "172px", "键盘打开文件右键菜单也保持紧凑自适应宽度");
+  const scrolledOut = runContextPopup({ scrollerRect: { top: 140, bottom: 700, left: 0, right: 800 } });
+  assert.equal(scrolledOut.closed, 1, "文件行滚出 .session-tools-file-list 可视区时自动关闭右键菜单");
+  const hiddenView = runContextPopup({ hiddenAncestor: true });
+  assert.equal(hiddenView.closed, 1, "所属标签视图隐藏时自动关闭右键菜单");
+
+  // role="treeitem" 打开与关闭上下文菜单不得污染其 aria-expanded / aria-controls / aria-label
+  {
+    const attrs = new Map([["role", "treeitem"], ["aria-selected", "false"]]);
+    const trigger = {
+      isConnected: true, disabled: false, popupLabel: "AGENTS.md 文件操作",
+      menuOptions: [{ value: "openPreviewWindow", label: "在独立窗口中打开", action() {} }],
+      closest: () => null, focus() {},
+      getAttribute: k => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: k => attrs.delete(k),
+    };
+    const makeEl = (tag, className = "") => {
+      const a = new Map();
+      const el = { tag, className, children: [], style: {}, dataset: {},
+        append(...n) { this.children.push(...n); },
+        remove() {},
+        setAttribute: (k, v) => a.set(k, String(v)),
+        getAttribute: k => a.get(k) ?? null,
+        hasAttribute: k => a.has(k),
+        matches: () => false,
+        querySelectorAll: () => [],
+      };
+      return el;
+    };
+    const ctx = vm.createContext({
+      activePopup: null, closeAppMenus() {}, renderPopup() {}, fitPopup() {},
+      createMenuSurface: c => makeEl("div", c),
+      createMenuGroup: (_, c) => makeEl("div", c),
+      createMenuTitle: t => makeEl("div", t),
+      createMenuDescription: t => makeEl("div", t),
+      createMenuHelp: () => makeEl("a"),
+      element: makeEl,
+      document: { body: makeEl("body") },
+    });
+    vm.runInContext(sourceSection("function closePopup(", "function renderPopup("), ctx);
+    ctx.openPopup(trigger, { position: { x: 100, y: 120 }, focus: false });
+    assert.equal(attrs.has("aria-expanded"), false, "treeitem 打开右键菜单不得写入 aria-expanded");
+    assert.equal(attrs.has("aria-controls"), false, "treeitem 打开右键菜单不得写入 aria-controls");
+    assert.equal(ctx.activePopup.node.getAttribute("aria-label"), "AGENTS.md 文件操作");
+    ctx.closePopup(false);
+    assert.equal(attrs.has("aria-expanded"), false, "treeitem 关闭右键菜单后不得残留 aria-expanded=false");
+  }
 
   // 3) 核对设置与定时任务全部 5 处模型菜单均已接入统一宽度配置
   const [instanceSettings, naming, promptOpt, scheduledTasks] = await Promise.all([
