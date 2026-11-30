@@ -9,6 +9,7 @@ pub(crate) mod projection;
 pub(crate) mod queue;
 mod quota_identity;
 mod quota_tui;
+mod steering;
 mod task_notices;
 mod transcript_metrics;
 pub(crate) mod usage;
@@ -3213,6 +3214,7 @@ impl Antigravity {
         allow_steering: bool,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> anyhow::Result<Value> {
+        let mut steering_dispatched = false;
         let result = async {
             let lifecycle = self.lifecycle_gate.read().await;
             anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
@@ -3251,10 +3253,9 @@ impl Antigravity {
             let blocks = projection::build_prompt_blocks(&msg.payload, runtime.supports_image)?;
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
-            if !c.active() {
-                Self::apply_acp_options(&runtime, &mut c, &msg.payload).await?;
-                self.save_options(&c).await?;
-            }
+            let proof = if c.active() && allow_steering && runtime.supports_steering {
+                self.steering_receipt(&c, &runtime, &blocks, &msg.id).await
+            } else { None };
             let active = {
                 let mut saved = self.saved.lock().await;
                 let c = saved.conversations.get_mut(id).ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
@@ -3276,41 +3277,22 @@ impl Antigravity {
             };
             self.queue_changed(id).await;
             let mut response = if let Some((turn_id, position)) = active {
-                // 引导等待原生成功回执期间保留队列；释放会话锁，使审批、停止仍可使用。
+                // 用户要求统一引导：收到本条原生输入证据即可返回送达，原 RPC 继续处理执行终态。
+                // 释放会话锁与生命周期锁，等待接收或最终回执期间审批、停止及服务退出仍可使用。
                 drop(guard);
-                // 等待最终回执不阻塞服务释放；运行时已经登记，关闭流程仍能结束本次连接并返回未知回执。
                 drop(lifecycle);
-                let reply = runtime.client.session_prompt(&runtime.native_session_id, blocks).await;
-                if reply.is_ok() {
-                    let mut content = Vec::new();
-                    if let Some(text) = msg.payload["prompt"].as_str() {
-                        content.push(json!({"type":"text","text":text}));
-                    }
-                    for image in msg.payload["images"].as_array().into_iter().flatten() {
-                        content.push(json!({"type":"image","url":image["dataUrl"]}));
-                    }
-                    let item_id = format!("{turn_id}-steer-{}",msg.id);
-                    let item = json!({"id":item_id,"clientId":msg.id,
-                        "type":"userMessage","content":content,"sentAtMs":msg.created_at,
-                        "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":true}});
-                    {
-                        let mut saved = self.saved.lock().await;
-                        if let Some(turn) = saved.conversations.get_mut(id)
-                            .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id))
-                            && let Some(items) = turn["items"].as_array_mut() {
-                            items.insert(position.min(items.len()), item.clone());
-                        }
-                        let _ = self.persist_locked(&mut saved, Some(id)).await;
-                    }
-                    self.publish(json!({"method":"item/updated",
-                        "params":{"threadId":id,"turnId":turn_id,"item":item}}));
-                }
-                // 注入被拒绝不能把仍在执行的原任务标为失败；原任务本身的结果仍负责其终态。
-                let finish = reply.as_ref().map(Clone::clone).unwrap_or_else(|_| json!({}));
-                self.finish_turn(id, &turn_id, Ok(finish)).await;
-                reply?;
-                json!({"ok":true,"threadId":id,"turnId":turn_id,"steered":true})
+                steering_dispatched = true;
+                return self.deliver_steering(id.to_owned(), runtime, msg.clone(), turn_id, position, blocks, proof).await;
             } else {
+                // 转录基线准备期间原任务可能刚结束；按最新空闲状态重新应用这条消息的模型和权限。
+                // 同一会话锁仍在，不能漏掉引导退回普通发送时的设置，也不能恢复已结束的旧轮次。
+                let mut current = self.conversation(id).await?;
+                if let Some(mode) = msg.payload["permissionMode"].as_str() {
+                    current.permission_mode = Some(mode.to_owned());
+                }
+                let (runtime, _) = self.ensure_runtime(&current, false, None).await?;
+                Self::apply_acp_options(&runtime, &mut current, &msg.payload).await?;
+                self.save_options(&current).await?;
                 self.dispatch_turn(id, &runtime, &msg.payload).await?
             };
             {
@@ -3333,7 +3315,7 @@ impl Antigravity {
             }
             Ok(response)
         }.await;
-        if let Err(failure) = &result {
+        if let Err(failure) = &result && !steering_dispatched {
             let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
             let mut saved = self.saved.lock().await;
             if let Some(c) = saved.conversations.get_mut(id) {
@@ -4507,9 +4489,9 @@ mod tests {
     }
 
     // Windows 并行用例的进程启动和首次写盘不计入动作死锁判断；5 秒仍可检测锁重入，避免 2 秒调度抖动误报。
-    const AUDIT_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) const AUDIT_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-    async fn audit_fixture(
+    pub(super) async fn audit_fixture(
         reply: &str,
         active: bool,
         steering: bool,

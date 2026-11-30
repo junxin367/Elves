@@ -139,6 +139,10 @@ pub(super) struct Cursor {
 impl Cursor {
     // Some(false) 表示证据有歧义，立即退出快速路径，不再跳过可疑记录继续寻找同名输入。
     fn inspect(&self, text: &str, since: u64) -> Option<bool> {
+        self.inspect_input(text, since, false)
+    }
+
+    fn inspect_input(&self, text: &str, since: u64, steering: bool) -> Option<bool> {
         // 常见的“还没落盘”只读一次元数据；文件增长才打开并校验路径与原末尾，避免反复读取 WSL 文件。
         match fs::symlink_metadata(self.source.root.join(&self.source.relative)) {
             Ok(meta) if !meta.is_file() => return Some(false),
@@ -187,6 +191,13 @@ impl Cursor {
             }
             previous = Some(step);
             if !matched {
+                // 用户要求运行中引导收到即确认：原任务仍可追加模型/工具记录，
+                // 只跳过明确的 MODEL 记录；其他用户输入、缺失角色或不完整输入不能冒充本条引导。
+                if steering && row["source"] == "MODEL"
+                    && row["type"].as_str().is_some_and(|kind| !kind.is_empty() && kind != "USER_INPUT")
+                {
+                    continue;
+                }
                 let created = row["created_at"]
                     .as_str()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -215,16 +226,28 @@ impl Cursor {
                 return Some(false);
             }
         }
-        Some(matched)
+        if steering && !matched { None } else { Some(matched) }
     }
 
     pub async fn observe(self, text: String, since: u64) -> bool {
+        self.observe_input(text, since, false).await
+    }
+
+    pub async fn observe_steering(self, text: String, since: u64) -> bool {
+        self.observe_input(text, since, true).await
+    }
+
+    async fn observe_input(self, text: String, since: u64, steering: bool) -> bool {
         let mut state = (self, text);
         loop {
-            // 只在本条直接发送的原有 15 秒观察期内轮询；收到其他原生证据或失败后调用端立即取消。
+            // 调用方限定本条消息的观察期；收到对应 RPC 终态后立即取消，不增加原生查询或重发。
             tokio::time::sleep(Duration::from_millis(200)).await;
             let Ok((back, result)) = tokio::task::spawn_blocking(move || {
-                let result = state.0.inspect(&state.1, since);
+                let result = if steering {
+                    state.0.inspect_input(&state.1, since, true)
+                } else {
+                    state.0.inspect(&state.1, since)
+                };
                 (state, result)
             })
             .await
@@ -243,6 +266,34 @@ impl Cursor {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn agy_steering_receipt_allows_model_interleaving_but_not_another_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Source::new(dir.path().into(), "antigravity-cli", "audit", false).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
+        fs::write(&path, base).unwrap();
+        let cursor = source.baseline(false).await.unwrap();
+        let now = super::super::now_ms();
+        let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
+        let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+            "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n引导内容\n</USER_REQUEST>"});
+        fs::write(&path, format!("{base}{model}\n")).unwrap();
+        assert_eq!(cursor.inspect_input("引导内容", now, true), None);
+        fs::write(&path, format!("{base}{model}\n{input}\n")).unwrap();
+        assert_eq!(cursor.inspect_input("引导内容", now, true), Some(true));
+        assert_eq!(cursor.inspect("引导内容", now), Some(false), "普通发送仍不跳过额外记录");
+        for other in [
+            json!({"step_index":6,"type":"GENERIC"}),
+            json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+                "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n另一条\n</USER_REQUEST>"}),
+        ] {
+            fs::write(&path, format!("{base}{other}\n{input}\n")).unwrap();
+            assert_eq!(cursor.inspect_input("引导内容", now, true), Some(false));
+        }
+    }
+
     #[test]
     fn agy_input_receipt_does_not_guess_repeated_input_or_attachments() {
         let text = json!({"type":"text","text":"继续"});

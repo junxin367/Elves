@@ -8404,6 +8404,33 @@ test("结果未知或正在核对回执时不把队列消息变成可重复提�
   }
 });
 
+test("各实例引导正常 pending 保持进行中，只有真实未知才显示待确认", () => {
+  for (const backend of ["codex", "claude", "antigravity"]) {
+    const message = { id: "steer-message", text: "原引导内容", submission: { status: "sending" } };
+    const { context } = queueDeliveryHarness([message]);
+    context.thread.backend = backend;
+    context.thread.capabilities = { remoteQueue: true };
+    context.pending = { action: "steerQueued", payload: { threadId: "main", messageId: message.id } };
+    const action = () => context.renderQueuedMessages([message]).children[0].children
+      .find(node => node.className === "queued-steer-button");
+    context.queuedActionBusy.add(`main:${message.id}`);
+    assert.equal(action().children[1].text, "引导中", backend);
+    context.pending.receiptState = "pending";
+    context.queuedActionBusy.clear();
+    assert.equal(action().children[1].text, "引导中", backend);
+    assert.equal(action().children[0].className, "spinner", backend);
+    assert.equal(action().disabled, true, "正常等待仍禁止重复提交");
+    for (const state of ["checking", "unknown"]) {
+      context.pending.receiptState = state;
+      assert.equal(action().children[1].text, "待确认", `${backend}/${state}`);
+      assert.equal(action().disabled, true);
+    }
+    context.pending.receiptState = "pending";
+    message.submission.status = "outcome-unknown";
+    assert.equal(action().children[1].text, "待确认", "原生未知不能被 pending 遮住");
+  }
+});
+
 test("普通引导、原生禁止发送及已接受残留保持各自状态", () => {
   const messages = [
     { id: "normal", text: "普通消息" },

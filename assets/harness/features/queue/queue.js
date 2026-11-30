@@ -344,8 +344,13 @@ function renderQueuedMessages(messages, previous = null) {
       || !Array.isArray(thread.queuedMessages) || threadReadOnly(threadId) || !connected
       || busy || stopping || !!pending || queuedActionBusy.has(key)
       || !!message.submission?.status && message.submission.status !== "queued";
-    const steering = queuedActionBusy.has(key) && pending?.action === "steerQueued"
-      && pending.payload?.threadId === threadId && pending.payload?.messageId === messageId;
+    // 用户要求统一引导确认：HTTP 已返回 pending 仍是正常等待，不能仅因结束同步请求就改成“待确认”。
+    // 真实未知/核对中或原生 outcome-unknown 继续保留恢复状态，不显示假成功，也不允许重复引导。
+    const steering = pending?.action === "steerQueued"
+      && pending.payload?.threadId === threadId && pending.payload?.messageId === messageId
+      && (queuedActionBusy.has(key) || pending.receiptState === "pending")
+      && !["checking", "unknown", "failed"].includes(pending.receiptState)
+      && message.submission?.status !== "outcome-unknown";
     const steer = button("", compact ? active ? "等待当前任务结束后压缩" : "执行排队压缩" : accepted ? "消息已发送，队列记录待同步"
       : steering ? "正在引导此队列消息" : awaitingReceipt ? "队列消息结果待确认" : retryable ? "重试此队列消息" : "引导此队列消息",
       () => void steerQueuedMessage(threadId, messageId), "queued-steer-button");
