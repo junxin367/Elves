@@ -2816,9 +2816,11 @@ impl Claude {
             cwd: cwd.into(),
             linux_cwd: Self::linux_cwd(&config, cwd).await?,
             config,
-            title: payload["prompt"]
+            // 用户要求附件路径不进入会话标题；正文传输仍保留路径，标题只取原始输入。
+            title: super::queue_input::prompt(payload)
                 .as_str()
-                .unwrap_or("图片会话")
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("Claude 会话")
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -2989,6 +2991,10 @@ impl Claude {
                     return Err(error(409, "原生历史已变化，请重新打开编辑"));
                 }
                 let edit = json!({"native_user_id":turn["_nativeUserId"],"history_head":c.native_history_head});
+                let original = turn["items"].as_array().unwrap().iter()
+                    .find(|item| item["id"] == payload["messageId"]).unwrap();
+                let edited_payload = super::input_files::retain_history_files(&self.directory, original, payload)?;
+                let payload = &edited_payload;
                 let existing = self
                     .processes
                     .lock()

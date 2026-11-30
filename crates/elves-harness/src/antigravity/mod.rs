@@ -2697,7 +2697,8 @@ impl Antigravity {
         };
         let linux_cwd = Self::linux_cwd(&config, &resolved_cwd).await?;
         let now = now_ms();
-        let prompt_preview = payload["prompt"]
+        // 用户要求附件路径不进入会话标题；默认标题只使用暂存路径拼接前的用户原文。
+        let prompt_preview = crate::queue_input::prompt(payload)
             .as_str()
             .unwrap_or("")
             .split_whitespace()
@@ -3791,6 +3792,14 @@ impl Antigravity {
                             })
                     })
                     .ok_or_else(|| error(409, "历史消息已变化，请重新打开编辑"))?;
+                let original = c.turns[turn_idx]["items"].as_array().unwrap().iter()
+                    .find(|item| item["id"] == payload["messageId"]).unwrap();
+                let mut edited_payload = crate::input_files::retain_history_files(&self.directory, original, payload)?;
+                // 编辑仅修改文字；与文件混发的原图也从原消息恢复，不能因新编辑框隐藏传输路径而丢失。
+                edited_payload["images"] = json!(original["content"].as_array().into_iter().flatten()
+                    .filter(|part| part["type"] == "image")
+                    .map(|part| json!({"dataUrl":part["url"]})).collect::<Vec<_>>());
+                let payload = &edited_payload;
 
                 // 因官方 ACP 协议暂不支持原生历史截断与 session/fork，
                 // 这里严格通过 ACP `session/new` 开启新会话，并将截断点之前保留的轮次经 ACP 官方宣告的

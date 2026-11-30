@@ -20,6 +20,7 @@ const MAX_BYTES: usize = 12 * 1024 * 1024;
 // 512 个目录项，每条路径最多 4096 字节，再为 JSON 和大小字段留空间。这不是文件容量限制。
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_ROOT: &str = "desktop-input-files";
+const PATH_BLOCK_PREFIX: &str = "\n\n附加的本地文件和文件夹：\n";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -289,6 +290,157 @@ pub(super) fn mentioned_file_attachments(text: &str) -> Vec<Value> {
         attachments.push(json!({"name":name,"path":path,"kind":kind}));
     }
     attachments
+}
+
+fn bridged_paths(text: &str) -> Option<(&str, Vec<String>)> {
+    let (prompt, tail) = text.rsplit_once(PATH_BLOCK_PREFIX)?;
+    let paths: Vec<String> = tail.lines()
+        .map(serde_json::from_str::<String>)
+        .collect::<Result<_, _>>().ok()?;
+    (!paths.is_empty() && paths.len() <= MAX_ROOTS
+        && paths.iter().all(|path| !path.is_empty() && path.len() <= 32_767))
+        .then_some((prompt, paths))
+}
+
+fn attachment_path_key(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    // 原生提示词保留目标环境路径；展示只将 Windows 盘符的 WSL/ACP 写法映回本服务暂存区。
+    let path = if path.as_bytes().get(0..5) == Some(b"/mnt/")
+        && path.as_bytes().get(5).is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(6) == Some(&b'/')
+    {
+        format!("{}:{}", &path[5..6], &path[6..])
+    } else if path.starts_with('/') && path.as_bytes().get(2..4) == Some(b":/") {
+        path[1..].to_owned()
+    } else {
+        path
+    };
+    if path.as_bytes().get(1..3) == Some(b":/") {
+        format!("{}{}", path[..1].to_ascii_lowercase(), &path[1..])
+    } else {
+        path
+    }
+}
+
+fn owned_attachment_path(directory: &Path, source: &str) -> Option<(PathBuf, String, String, usize, String)> {
+    let root = attachment_path_key(directory.to_str()?);
+    let path = attachment_path_key(source);
+    let tail = path.strip_prefix(&format!("{}/", root.trim_end_matches('/')))?;
+    let parts: Vec<_> = tail.split('/').collect();
+    // 与 store/staged_slot 的布局一致：暂存类型、设备摘要、批次、槽位、原始名称，共五段。
+    if parts.len() != 5 || !matches!(parts[0], STAGED_ROOT | "remote-input-files") {
+        return None;
+    }
+    let hex = |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let index: usize = parts[3].parse().ok()?;
+    if !hex(parts[1]) || index >= MAX_ROOTS || parts[3] != index.to_string()
+        || !safe_component(parts[4])
+        || if parts[0] == STAGED_ROOT { !valid_id(parts[2]) } else { !hex(parts[2]) }
+    {
+        return None;
+    }
+    let mut slot = directory.to_owned();
+    // 不把正文中的任意路径提升为读取权限；每层均须位于服务暂存区，且不能经过链接或重解析点。
+    for part in &parts[..4] {
+        slot.push(part);
+        checked_directory(&slot).ok()?;
+    }
+    Some((slot.join(parts[4]), parts[0].into(), parts[2].into(), index, parts[4].into()))
+}
+
+fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
+    let (path, root, batch, index, name) = owned_attachment_path(directory, source)?;
+    let (kind, size) = if root == STAGED_ROOT {
+        let manifest = path.parent()?.parent()?.join("inputs.json");
+        if checked_file(&manifest).ok()?.len() > MAX_MANIFEST_BYTES as u64 {
+            return None;
+        }
+        let inputs: Vec<StagedInput> = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+        let input = inputs.get(index)?;
+        if input.name != name || input.staged.id != batch || input.staged.index != index
+            || !matches!(input.kind.as_str(), "file" | "folder")
+        {
+            return None;
+        }
+        (input.kind.clone(), input.size)
+    } else {
+        // 远程内联附件仍使用现有目录结构；不读取文件内容，也不新建第二套附件存储。
+        let metadata = plain_metadata(&path).ok()?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return None;
+        }
+        (if metadata.is_dir() { "folder" } else { "file" }.into(), metadata.len())
+    };
+    Some(json!({"kind":kind,"name":name,"path":source,"size":size}))
+}
+
+fn bridged_message(directory: &Path, item: &Value) -> Option<(String, Vec<Value>)> {
+    if item["type"] != "userMessage" {
+        return None;
+    }
+    let mut texts = Vec::new();
+    let mut files = Vec::new();
+    for part in item["content"].as_array()?.iter().filter(|part| part["type"] == "text") {
+        let text = part["text"].as_str()?;
+        if let Some((prompt, paths)) = bridged_paths(text) {
+            // 整个附件块都确认后才隐藏路径；格式损坏、普通引用及无法核对的路径保留原文。
+            let attachments = paths.iter().map(|path| stored_file_attachment(directory, path))
+                .collect::<Option<Vec<_>>>()?;
+            texts.push(prompt.to_owned());
+            files.extend(attachments);
+        } else {
+            texts.push(text.to_owned());
+        }
+    }
+    (!files.is_empty()).then_some((texts.join("\n"), files))
+}
+
+pub(super) fn project_file_message(directory: &Path, item: &mut Value) -> bool {
+    if let Some((text, files)) = bridged_message(directory, item) {
+        // 用户要求 Claude/AGY 与 Codex 共用文件附件显示。CLI 正文保持原样用于回执、历史和重发，
+        // 展示字段由已落盘附件恢复；刷新、分页、实时接替均调用同一投影，不依赖浏览器发送缓存。
+        item["displayText"] = json!(text);
+        item["fileAttachments"] = json!(files);
+        return true;
+    }
+    false
+}
+
+pub(super) fn retain_history_files(
+    directory: &Path,
+    item: &Value,
+    payload: &Value,
+) -> Result<Value, ApiError> {
+    let mut updated = payload.clone();
+    let Some((_, files)) = bridged_message(directory, item) else {
+        let root = attachment_path_key(&directory.to_string_lossy());
+        let had_owned_files = item["content"].as_array().into_iter().flatten()
+            .filter_map(|part| part["text"].as_str())
+            .filter_map(bridged_paths)
+            .any(|(_, paths)| paths.iter().any(|path| {
+                let path = attachment_path_key(path);
+                [STAGED_ROOT, "remote-input-files"].iter().any(|kind|
+                    path.starts_with(&format!("{}/{kind}/", root.trim_end_matches('/'))))
+            }));
+        if had_owned_files {
+            return Err(invalid("原消息附件记录无法核对，尚未重发"));
+        }
+        return Ok(updated);
+    };
+    for file in &files {
+        let source = file["path"].as_str().unwrap_or("");
+        let (path, _, _, _, _) = owned_attachment_path(directory, source)
+            .ok_or_else(|| invalid("原消息附件已不可用，尚未重发"))?;
+        if !staged_attachment_is_readable(&path, file["kind"].as_str().unwrap_or(""), None) {
+            return Err(invalid("原消息附件已不可读，尚未重发"));
+        }
+    }
+    // 编辑框只回传用户原文；附件只从同一原消息恢复，禁止接收页面任意指定的路径。
+    let paths = files.iter().filter_map(|file| file["path"].as_str().map(str::to_owned)).collect();
+    updated["inputPrompt"] = payload["prompt"].clone();
+    updated["files"] = json!(files);
+    append_paths(&mut updated, paths);
+    Ok(updated)
 }
 
 fn plain_metadata(path: &Path) -> Result<std::fs::Metadata, ApiError> {
@@ -743,9 +895,7 @@ pub(super) fn append_paths(payload: &mut Value, paths: Vec<String>) {
         .map(|path| serde_json::to_string(path).unwrap())
         .collect::<Vec<_>>()
         .join("\n");
-    payload["prompt"] = serde_json::json!(format!(
-        "{prompt}\n\n附加的本地文件和文件夹：\n{references}"
-    ));
+    payload["prompt"] = serde_json::json!(format!("{prompt}{PATH_BLOCK_PREFIX}{references}"));
 }
 
 #[cfg(test)]
@@ -861,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn input_files_append_server_paths_for_claude_keeps_legacy_prompt_bridge() {
+    fn input_files_append_server_paths_keeps_transport_and_original_prompt_separate() {
         let mut value = sample();
         value["prompt"] = json!("请处理");
         append_paths(&mut value, vec!["/tmp/含 空格/a.txt".into()]);
@@ -877,6 +1027,118 @@ mod tests {
         let mut empty = json!({"prompt":"","files":[]});
         append_paths(&mut empty, vec![]);
         assert_eq!(empty["prompt"], "");
+    }
+
+    fn bridge_fixture(root: &Path, prompt: &str) -> (Value, Vec<PathBuf>) {
+        let mut payload = sample();
+        payload["prompt"] = json!(prompt);
+        let paths = store(root, "display-device", &uuid::Uuid::new_v4().to_string(),
+            &parse(&payload, false).unwrap()).unwrap();
+        replace_paths(&mut payload, paths.clone()).unwrap();
+        append_paths(&mut payload, paths.iter().map(|path| path.to_string_lossy().into_owned()).collect());
+        (json!({"id":"message","type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]}), paths)
+    }
+
+    #[tokio::test]
+    async fn input_files_display_bridge_covers_history_events_and_success_receipts() {
+        let (directory, auth) = super::super::tests::service_dispatch_fixture().await;
+        let (item, _) = bridge_fixture(directory.path(), "查看附件");
+        let assert_item = |projected: &Value| {
+            assert_eq!(projected["content"], item["content"], "不能改动原生输入及其回执匹配");
+            assert_eq!(projected["displayText"], "查看附件");
+            assert_eq!(projected["fileAttachments"][0]["kind"], "folder");
+            assert_eq!(projected["fileAttachments"][0]["name"], "素材");
+            assert_eq!(projected["fileAttachments"][1]["name"], "empty.txt");
+        };
+        for method in ["item/started", "item/updated", "item/completed"] {
+            let mut event = json!({"method":method,"params":{"item":item}});
+            auth.controller.attach_event_images(&mut event);
+            assert_item(&event["params"]["item"]);
+        }
+        let mut event = json!({"method":"turn/started","params":{"turn":{"items":[item]}}});
+        auth.controller.attach_event_images(&mut event);
+        assert_item(&event["params"]["turn"]["items"][0]);
+        for scope in ["items", "turns"] {
+            let mut history = if scope == "items" { json!({"scope":scope,"data":[item]}) }
+                else { json!({"scope":scope,"data":[{"items":[item]}]}) };
+            auth.controller.attach_history_images(&mut history);
+            assert_item(if scope == "items" { &history["data"][0] } else { &history["data"][0]["items"][0] });
+        }
+        let mut receipt = json!({"item":item,"result":{"item":item}});
+        auth.controller.attach_response_images(&mut receipt);
+        assert_item(&receipt["item"]);
+        assert_item(&receipt["result"]["item"]);
+    }
+
+    #[test]
+    fn input_files_display_bridge_keeps_file_only_images_quotes_and_unknown_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut item, _) = bridge_fixture(directory.path(), "");
+        item["content"].as_array_mut().unwrap().push(json!({"type":"image","url":"inline:original"}));
+        let original = item["content"].clone();
+        assert!(project_file_message(directory.path(), &mut item));
+        assert_eq!(item["displayText"], "");
+        assert_eq!(item["content"], original);
+        assert_eq!(item["fileAttachments"].as_array().unwrap().len(), 2);
+        for text in [
+            "用户引用\n\n附加的本地文件和文件夹：\n\"/outside/example.txt\"",
+            "用户引用\n\n附加的本地文件和文件夹：\n不是 JSON 路径",
+        ] {
+            let mut quoted = json!({"type":"userMessage","content":[{"type":"text","text":text}]});
+            let original = quoted.clone();
+            assert!(!project_file_message(directory.path(), &mut quoted));
+            assert_eq!(quoted, original);
+        }
+        let mut mixed = item.clone();
+        mixed["content"][0]["text"] = json!(format!("{}\n\"/outside/missing.txt\"",
+            original[0]["text"].as_str().unwrap()));
+        mixed.as_object_mut().unwrap().remove("displayText");
+        mixed.as_object_mut().unwrap().remove("fileAttachments");
+        assert!(!project_file_message(directory.path(), &mut mixed), "不能只隐藏部分已核对路径");
+    }
+
+    #[test]
+    fn input_files_history_edit_preserves_only_original_files_and_rejects_missing_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let (item, paths) = bridge_fixture(directory.path(), "旧问题");
+        let edited = retain_history_files(directory.path(), &item,
+            &json!({"prompt":"新问题","files":[{"path":"/untrusted/injected"}]})).unwrap();
+        assert_eq!(edited["inputPrompt"], "新问题");
+        assert_eq!(edited["files"].as_array().unwrap().len(), 2);
+        assert!(edited["prompt"].as_str().unwrap().starts_with("新问题\n\n"));
+        assert!(!edited["prompt"].as_str().unwrap().contains("injected"));
+        assert_eq!(edited["files"][0]["path"], paths[0].to_string_lossy().as_ref());
+        std::fs::remove_file(&paths[1]).unwrap();
+        assert!(retain_history_files(directory.path(), &item, &json!({"prompt":"新问题"})).is_err(),
+            "展示元数据缺失时不能把编辑重发降成纯文字");
+    }
+
+    #[test]
+    fn input_files_display_uses_desktop_manifest_after_content_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = stage_desktop_files(directory.path(), "display-device",
+            json!([{"kind":"folder","name":"空 目录","size":0,"directories":[],"files":[]}]), vec![]).unwrap();
+        let paths = store(directory.path(), "display-device", "request",
+            &parse(&json!({"files":inputs}), true).unwrap()).unwrap();
+        let mut payload = json!({"prompt":"检查","files":inputs});
+        append_paths(&mut payload, vec![paths[0].to_string_lossy().into_owned()]);
+        let original = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+        std::fs::remove_dir(&paths[0]).unwrap();
+        let mut item = original.clone();
+        assert!(project_file_message(directory.path(), &mut item));
+        assert_eq!(item["fileAttachments"][0]["kind"], "folder");
+        assert!(retain_history_files(directory.path(), &original, &json!({"prompt":"再查"})).is_err());
+        #[cfg(windows)]
+        {
+            let path = paths[0].to_string_lossy().replace('\\', "/");
+            let mapped = format!("/mnt/{}{}", path[..1].to_ascii_lowercase(), &path[2..]);
+            payload["inputPrompt"] = json!("检查");
+            append_paths(&mut payload, vec![mapped]);
+            let mut wsl = json!({"type":"userMessage","content":[{"type":"text","text":payload["prompt"]}]});
+            assert!(project_file_message(directory.path(), &mut wsl));
+            assert_eq!(wsl["fileAttachments"][0]["name"], "空 目录");
+            assert_eq!(wsl["fileAttachments"][0]["kind"], "folder", "WSL 路径仍沿用原始目录类型");
+        }
     }
 
     #[test]

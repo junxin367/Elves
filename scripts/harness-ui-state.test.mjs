@@ -13652,6 +13652,61 @@ test("重进成功消息缓存后原生跨轮接替，正文和附件保留且�
   }
 });
 
+test("Claude 和 AGY 的文件展示原文随原生接替及历史重读保留，普通路径引用不被隐藏", async () => {
+  const source = await loadHarnessAppSource();
+  const display = rawVm.createContext({});
+  rawVm.runInContext(source.moduleText("features/messages/user-content.js"), display);
+  for (const backend of ["claude", "antigravity"]) for (const prompt of ["查看第一行", ""]) {
+    const { context } = idleSendDisplayHarness();
+    const files = [{ kind: "file", name: "SKILL (1).md", path: "/fixture/SKILL (1).md" },
+      { kind: "folder", name: "中文目录", path: "/fixture/中文目录" }];
+    const transport = `${prompt}\n\n附加的本地文件和文件夹：\n"/fixture/SKILL (1).md"\n"/fixture/中文目录"`;
+    const payload = { threadId: "main", clientUserMessageId: `${backend}-files`, prompt, files };
+    context.confirmSendDisplay(payload, { ok: true, threadId: "main", turnId: "native-turn", deliveryState: "accepted" });
+    assert.equal(displayedUserMessages(context)[0].content.filter(part => part.type === "mention").length, 2);
+    const native = { id: "native-user", type: "userMessage", clientId: payload.clientUserMessageId,
+      content: [{ type: "text", text: transport }], displayText: prompt, fileAttachments: files };
+    context.turns.set("native-turn", { id: "native-turn", items: [native] });
+    const adopted = displayedUserMessages(context);
+    assert.equal(adopted.length, 1);
+    assert.equal(adopted[0].fileAttachments.length, 2);
+    assert.equal(display.userDisplayContent(adopted[0]).text, prompt);
+    assert.equal(display.messageCopyText(adopted[0]), prompt);
+    assert.equal(adopted[0].content[0].text, transport, "展示不能改写原生输入");
+    context.clearSentMessageDisplays("main");
+    context.turns.clear();
+    context.turns.set("native-turn", { id: "native-turn", items: [JSON.parse(JSON.stringify(native))] });
+    assert.equal(displayedUserMessages(context)[0].fileAttachments.length, 2, "重开不能依赖发送窗口缓存");
+    assert.equal(display.userDisplayContent(displayedUserMessages(context)[0]).text, prompt);
+    const quote = { type: "userMessage", content: [{ type: "text", text: transport }] };
+    assert.equal(display.userDisplayContent(quote).text, transport, "没有后端核对信息时保留原文");
+  }
+});
+
+test("附件展示元数据仅随相同正文合并，编辑后的新正文不能沿用旧文件或旧文字", async () => {
+  const source = await loadHarnessAppSource();
+  const context = rawVm.createContext({ messageImageMediaReads: new WeakMap() });
+  rawVm.runInContext(source.moduleText("features/conversation/transcript-events.js"), context);
+  const previous = { id: "user", type: "userMessage", content: [{ type: "text", text: "原生路径块" }],
+    displayText: "原问题", fileAttachments: [{ kind: "folder", name: "目录", path: "/fixture/目录" }] };
+  const unchanged = context.mergeItemProjection(previous, {
+    id: "user", type: "userMessage", content: structuredClone(previous.content)
+  });
+  assert.equal(unchanged.displayText, "原问题");
+  assert.equal(unchanged.fileAttachments.length, 1);
+  const changed = context.mergeItemProjection(previous, {
+    id: "user", type: "userMessage", content: [{ type: "text", text: "新问题" }]
+  });
+  assert.equal(changed.displayText, undefined);
+  assert.equal(changed.fileAttachments, undefined);
+  const enriched = context.mergeItemProjection(previous, {
+    id: "user", type: "userMessage", content: [{ type: "text", text: "新原生路径块" }],
+    displayText: "", fileAttachments: [{ kind: "file", name: "新附件", path: "/fixture/new" }]
+  });
+  assert.equal(enriched.displayText, "");
+  assert.equal(enriched.fileAttachments[0].name, "新附件");
+});
+
 test("历史同步空档内连续成功的消息按确认顺序显示，队列登记顺序不能把正文倒排", () => {
   const { context } = idleSendDisplayHarness();
   const first = { threadId: "main", clientUserMessageId: "first", prompt: "先登记后发送" };

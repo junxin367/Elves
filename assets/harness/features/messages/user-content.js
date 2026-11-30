@@ -77,7 +77,9 @@ function nativeBrowserComments(text) {
   return comments;
 }
 export function userDisplayContent(item) {
-  const raw = textContent(item);
+  // 用户要求三种实例的文件附件显示一致；只使用服务端核对后的展示原文，
+  // 原生 content 仍保留完整提示词用于消息身份、历史核对和编辑重发。
+  const raw = typeof item.displayText === "string" ? item.displayText : textContent(item);
   const questionReplies = nativeQuestionReplies(raw);
   if (questionReplies) return { text: "", questionReplies };
   if (raw.trim().startsWith("<send_user_message_question_reply>")) return { text: raw, questionReplies: null };

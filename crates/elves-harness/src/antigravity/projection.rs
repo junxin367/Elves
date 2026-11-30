@@ -595,6 +595,9 @@ fn project_tool_call(
         .as_str()
         .or_else(|| existing.and_then(|e| e["_acpTitle"].as_str()))
         .unwrap_or("工具调用");
+    let tool_name = update["name"].as_str().filter(|name| !name.is_empty())
+        .or_else(|| existing.and_then(|item| item["tool"].as_str()))
+        .unwrap_or(title);
     let status = normalize_tool_status(
         update["status"].as_str(),
         existing
@@ -629,7 +632,12 @@ fn project_tool_call(
     };
 
     let content_text = extract_tool_content_text(&update["content"]);
-    let diff_changes = extract_tool_diffs(&update["content"], &update["locations"]);
+    // 用户要求读取附件与 Codex 一致：locations 仅表示工具访问的位置，不是修改证据。
+    // 只有 edit 工具可用位置补齐缺失 diff；明确 read/search 即使返回差异预览也不表示修改文件。
+    let diff_changes = if matches!(kind, "read" | "search") { Vec::new() } else {
+        extract_tool_diffs(&update["content"],
+            if kind == "edit" { &update["locations"] } else { &Value::Null })
+    };
 
     if kind == "execute" {
         let command = raw_input["CommandLine"]
@@ -733,7 +741,7 @@ fn project_tool_call(
         "id": item_id,
         "type": "dynamicToolCall",
         "source": "antigravity",
-        "tool": title,
+        "tool": tool_name,
         "arguments": arguments,
         "status": status,
         "success": status != "failed",
@@ -750,6 +758,48 @@ fn project_tool_call(
         item["completedAtMs"] = json!(at);
     }
     item
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn attachment_read_locations_do_not_become_file_changes_and_keep_native_tool_name() {
+        let started = project_tool_call("read", None, &json!({
+            "kind":"read","name":"read_file","title":"File /tmp/sample.md","status":"in_progress",
+            "rawInput":{"Path":"/tmp/sample.md","StartLine":1,"EndLine":1},
+            "locations":[{"path":"/tmp/sample.md"}]
+        }), 10);
+        assert_eq!(started["type"], "dynamicToolCall");
+        assert_eq!(started["tool"], "read_file");
+        assert_eq!(started["arguments"]["Path"], "/tmp/sample.md");
+        assert!(started["changes"].is_null());
+        let completed = project_tool_call("read", Some(&started),
+            &json!({"status":"completed","rawOutput":"first line","locations":[{"path":"/tmp/sample.md"}]}), 20);
+        assert_eq!(completed["type"], "dynamicToolCall");
+        assert_eq!(completed["tool"], "read_file");
+        assert_eq!(completed["result"]["text"], "first line");
+        assert_eq!(completed["completedAtMs"], 20);
+        for kind in ["read", "search"] {
+            let preview = project_tool_call("preview", None, &json!({"kind":kind,
+                "locations":[{"path":"/tmp/sample.md"}],
+                "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}), 1);
+            assert_eq!(preview["type"], "dynamicToolCall");
+        }
+    }
+
+    #[test]
+    fn attachment_edits_keep_location_fallback_and_actual_diff() {
+        let update = project_tool_call("edit", None, &json!({"kind":"edit",
+            "locations":[{"path":"/tmp/sample.md"}]}), 1);
+        assert_eq!(update["type"], "fileChange");
+        assert_eq!(update["changes"][0]["path"], "/tmp/sample.md");
+        let diff = project_tool_call("edit", None, &json!({"kind":"other",
+            "content":[{"type":"diff","path":"/tmp/sample.md","oldText":"a","newText":"b"}]}), 1);
+        assert_eq!(diff["type"], "fileChange");
+        assert!(diff["changes"][0]["diff"].as_str().unwrap().contains("+b"));
+    }
 }
 
 fn extract_tool_content_text(content: &Value) -> String {
