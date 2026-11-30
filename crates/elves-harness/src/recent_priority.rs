@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::{ApiError, notification_thread_id};
@@ -13,7 +12,7 @@ use super::{ApiError, notification_thread_id};
 pub(crate) const MAX_CLEAR_IDS: usize = 4096;
 
 pub(crate) struct RecentPriority {
-    path: PathBuf,
+    directory: PathBuf,
     state: Mutex<State>,
 }
 
@@ -108,12 +107,7 @@ fn clearable(sidebar: &Value) -> HashSet<&str> {
 
 impl RecentPriority {
     pub(crate) fn new(directory: &Path) -> Self {
-        let path = directory.join("harness-recent-priority.json");
-        let loaded = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<String>>(&bytes).context("优先事项名单损坏"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error.into()),
-        };
+        let loaded: anyhow::Result<Vec<String>> = crate::storage::load(directory, crate::storage::Domain::Priority);
         let state = match loaded {
             Ok(mut ids) => {
                 let mut seen = HashSet::new();
@@ -135,7 +129,7 @@ impl RecentPriority {
             }
         };
         Self {
-            path,
+            directory: directory.into(),
             state: Mutex::new(state),
         }
     }
@@ -148,7 +142,7 @@ impl RecentPriority {
     }
 
     fn save(&self, state: &mut State, ids: Vec<String>) -> anyhow::Result<()> {
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec(&ids)?)?;
+        crate::storage::save(&self.directory, crate::storage::Domain::Priority, &ids)?;
         state.ids = ids;
         state.revision += 1;
         Ok(())

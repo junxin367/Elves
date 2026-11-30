@@ -18,9 +18,9 @@ const READ_CONCURRENCY: usize = 4;
 // 现在按主会话缓存子智能体汇总：同一连接代次内，投影没有再为该主会话发出 `remote/relatedThreadsChanged`
 // （子智能体启动、结束、状态变化都会发出），且距上次重建不到 10 秒时直接返回缓存，执行时长按当前时间重算。
 // 结果不完整（部分读取失败）时不缓存，下一次补读照常重试；侧边会话部分每次仍实时读取。
-const RELATED_CACHE_TTL: Duration = Duration::from_secs(10);
+const RELATED_CACHE_TTL: Duration = crate::cache::RELATED_TTL;
 // 缓存只服务正在查看的少量主会话；超过此数时先丢掉已过期的条目，仍超出就整体清空。
-const MAX_RELATED_CACHE_ENTRIES: usize = 64;
+const MAX_RELATED_CACHE_ENTRIES: usize = crate::cache::RELATED_ENTRIES;
 
 struct RelatedEntry {
     generation: String,
@@ -489,6 +489,7 @@ impl CodexHarness {
             .lock()
             .await
             .fresh(root, &generation, version)?;
+        crate::cache::hit(crate::cache::Kind::Related);
         refresh_elapsed(&mut value, super::super::now_ms());
         Some(value)
     }
@@ -508,7 +509,8 @@ impl CodexHarness {
             let projection = self.projection.lock().await;
             (projection.generation.clone(), projection.related_version(root))
         };
-        let value = self.build_related_subagents(root).await?;
+        crate::cache::load(crate::cache::Kind::Related);
+        let value = self.build_related_subagents(root).await.inspect_err(|_| crate::cache::failed(crate::cache::Kind::Related))?;
         if value["subagentsComplete"] == true {
             self.related_cache
                 .lock()

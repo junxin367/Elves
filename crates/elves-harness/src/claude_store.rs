@@ -3,10 +3,9 @@
 //! 用户要求缩短操作等待：原先每次状态变更都整份重写 `remote-claude-sessions.json`，
 //! 实测该文件已达 62 MB（逼近 64 MiB 上限），克隆、序列化和同步落盘合计约 1.1 秒，持锁期间其他请求全部排队。
 //! 现在的约定（改动前先核对这里，不要把正文放回主存档）：
-//! - 主存档仍是 `remote-claude-sessions.json`，保存全部会话的元数据，格式不变，回退旧版本仍可读取；
-//!   旧版本读到空正文只会重新读取原生历史。
-//! - 共享会话（`shared`）的正文只是原生 JSONL 的投影缓存，单独放在 `claude-session-turns/<会话 ID>.json`，
-//!   仅在该会话正文改动后才重写；非共享的旧会话没有原生日志可重建，正文仍留在主存档。
+//! - 会话元数据进入 Harness SQLite，旧内联布局只由安装迁移处理；业务不会双写 JSON。
+//! - 规范 ID 的共享会话（`shared`）正文是原生 JSONL 的投影缓存，单独放在 `claude-session-turns/<会话 ID>.json`，
+//!   仅在该会话正文改动后才重写；非共享会话、不能安全生成规范侧文件名的身份，正文随会话持久记录保留。
 //! - 改动由 `Turns` 与 `Conversations` 的可变访问自动记录，调用方不需要手工标记；
 //!   每个文件各自限制 64 MiB，不再由所有会话共用一个上限。
 //! - 写入统一经单个写入任务按提交顺序执行，序列化发生在持锁期间，较晚的内容不会被较早的内容覆盖。
@@ -14,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use anyhow::Context;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,8 +24,6 @@ use super::{Conversation, Saved};
 
 const MAIN_FILE: &str = "remote-claude-sessions.json";
 const TURNS_DIRECTORY: &str = "claude-session-turns";
-// 迁移前的完整单文件备份：回退到旧版本时可手工换回，保留迁移前的全部正文。
-const LEGACY_BACKUP: &str = "remote-claude-sessions.json.pre-sharding";
 /// 单个文件的大小上限；主存档与每个正文文件各自计算。
 pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -128,7 +126,7 @@ impl std::fmt::Debug for Turns {
 impl Serialize for Turns {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if self.apart {
-            // 旧版本要求 `turns` 字段必须存在；写空数组，回退后由原生历史重新投影。
+            // 当前会话结构保留 `turns` 数组；分离正文只存侧文件，不把正文重复写入元数据记录。
             serializer.collect_seq(std::iter::empty::<&Value>())
         } else {
             self.items.as_slice().serialize(serializer)
@@ -284,12 +282,11 @@ impl Conversations {
     }
 
     /// 读取共享会话的正文侧文件，并把刚从主存档读出的内容标记为已落盘。
-    /// 返回 true 表示主存档里仍有旧布局内联的共享会话正文，需要调用 `migrate_legacy_layout`。
-    pub(super) fn load_turns(&mut self, directory: &Path) -> bool {
+    /// 当前结构中可生成规范侧文件路径的共享正文必须独立保存；不在业务启动时拆分旧内联布局。
+    pub(super) fn load_turns(&mut self, directory: &Path) -> anyhow::Result<()> {
         self.rev = 0;
         self.flushed = Some(0);
         self.undo = None;
-        let mut legacy = false;
         for conversation in self.map.values_mut() {
             conversation.turns.rev = 0;
             conversation.turns.flushed = Some(0);
@@ -298,11 +295,7 @@ impl Conversations {
             else {
                 continue;
             };
-            if !conversation.turns.items.is_empty() {
-                // 旧布局，或回退旧版本后写回的主存档：内联正文更新，以它为准并在迁移时重写侧文件。
-                legacy = true;
-                continue;
-            }
+            anyhow::ensure!(conversation.turns.items.is_empty(), "Claude 存档包含旧内联正文，请运行升级安装程序");
             conversation.turns.apart = true;
             match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<Vec<Value>>(&bytes) {
@@ -327,7 +320,7 @@ impl Conversations {
                 }
             }
         }
-        legacy
+        Ok(())
     }
 }
 
@@ -437,24 +430,15 @@ impl Saved {
     }
 }
 
-/// 把旧布局（共享会话正文内联在主存档）迁移到分文件布局。迁移前保留完整单文件备份。
-pub(super) fn migrate_legacy_layout(directory: &Path, saved: &mut Saved) -> anyhow::Result<()> {
-    let main = directory.join(MAIN_FILE);
-    let backup = directory.join(LEGACY_BACKUP);
-    if !backup.exists() {
-        std::fs::copy(&main, &backup)?;
-    }
-    let Some(prepared) = saved.prepare(directory, None)? else {
-        return Ok(());
-    };
-    let outcome = write_files(&prepared.files);
-    saved.finish(&prepared.marks, outcome.is_ok());
-    outcome
-}
-
 pub(super) fn write_files(files: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
     for (path, bytes) in files {
-        crate::settings::atomic_write(path, bytes)?;
+        if path.file_name().is_some_and(|name| name == MAIN_FILE) {
+            let directory = path.parent().context("Claude 状态目录无效")?;
+            let value: Value = serde_json::from_slice(bytes)?;
+            crate::storage::save(directory, crate::storage::Domain::Claude, &value)?;
+        } else {
+            crate::settings::atomic_write(path, bytes)?;
+        }
     }
     Ok(())
 }
@@ -583,11 +567,10 @@ mod tests {
     }
 
     /// 与 `Claude::new` 的读取步骤一致：解析主存档，再读取侧文件。
-    fn reopen(directory: &Path) -> (Saved, bool) {
-        let mut saved: Saved =
-            serde_json::from_slice(&std::fs::read(directory.join(MAIN_FILE)).unwrap()).unwrap();
-        let legacy = saved.conversations.load_turns(directory);
-        (saved, legacy)
+    fn reopen(directory: &Path) -> Saved {
+        let mut saved: Saved = crate::storage::load(directory, crate::storage::Domain::Claude).unwrap();
+        saved.conversations.load_turns(directory).unwrap();
+        saved
     }
 
     fn write_all(directory: &Path, saved: &mut Saved) {
@@ -616,8 +599,7 @@ mod tests {
         let mut saved = state(vec![conversation(A, true, turns("completed"))]);
         write_all(directory.path(), &mut saved);
 
-        let (mut loaded, legacy) = reopen(directory.path());
-        assert!(!legacy);
+        let mut loaded = reopen(directory.path());
         // 只读访问（遍历、取末项、长度、整体比较）不能让存档变脏。
         let id = format!("claude-{A}");
         let conversation = &loaded.conversations[&id];
@@ -656,7 +638,7 @@ mod tests {
         assert!(saved.prepare(directory.path(), None).unwrap().is_none());
 
         let main: Value =
-            serde_json::from_slice(&std::fs::read(directory.path().join(MAIN_FILE)).unwrap())
+            serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap())
                 .unwrap();
         for uuid in [A, B] {
             let stored = &main["conversations"][format!("claude-{uuid}")];
@@ -666,7 +648,7 @@ mod tests {
             main["conversations"][format!("claude-{A}")]["lastTurnStatus"],
             "inProgress"
         );
-        let (loaded, _) = reopen(directory.path());
+        let loaded = reopen(directory.path());
         assert_eq!(
             loaded.conversations[&format!("claude-{A}")].turns[0]["status"],
             "inProgress"
@@ -850,86 +832,50 @@ mod tests {
         ]);
         write_all(directory.path(), &mut saved);
         assert!(!directory.path().join(TURNS_DIRECTORY).exists());
-        let (loaded, legacy) = reopen(directory.path());
-        assert!(!legacy);
+        let loaded = reopen(directory.path());
         assert_eq!(loaded.conversations[&format!("claude-{B}")].turns.len(), 1);
         assert_eq!(loaded.conversations[&odd.id].turns.len(), 1);
+        let upgrade = tempfile::tempdir().unwrap();
+        std::fs::write(upgrade.path().join(MAIN_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+        crate::storage_upgrade::migrate_fixture(upgrade.path()).unwrap();
+        let migrated = reopen(upgrade.path());
+        assert_eq!(migrated.conversations[&format!("claude-{B}")].turns, loaded.conversations[&format!("claude-{B}")].turns);
+        assert_eq!(migrated.conversations[&odd.id].turns, loaded.conversations[&odd.id].turns);
+        assert!(!upgrade.path().join(TURNS_DIRECTORY).exists());
     }
 
     #[test]
-    fn legacy_inline_layout_is_migrated_with_a_backup() {
+    fn installer_migrates_inline_turns_and_keeps_the_original_backup() {
         let directory = tempfile::tempdir().unwrap();
-        let legacy_main = json!({"conversations":{
-            format!("claude-{A}"): serde_json::to_value(conversation(A, true, turns("completed"))).unwrap(),
-            format!("claude-{B}"): serde_json::to_value(conversation(B, false, turns("failed"))).unwrap(),
-        }});
-        let legacy_bytes = serde_json::to_vec(&legacy_main).unwrap();
-        std::fs::write(directory.path().join(MAIN_FILE), &legacy_bytes).unwrap();
-
-        let (mut saved, legacy) = reopen(directory.path());
-        assert!(legacy, "共享会话的正文还内联在主存档里");
-        assert_eq!(saved.conversations[&format!("claude-{A}")].turns.len(), 1);
-        migrate_legacy_layout(directory.path(), &mut saved).unwrap();
-
-        assert_eq!(
-            std::fs::read(directory.path().join(LEGACY_BACKUP)).unwrap(),
-            legacy_bytes,
-            "迁移前的完整单文件原样备份"
-        );
-        assert!(sidecar(directory.path(), A).exists());
-        assert!(
-            !sidecar(directory.path(), B).exists(),
-            "非共享会话没有原生日志可重建，正文留在主存档"
-        );
-        let (reloaded, legacy) = reopen(directory.path());
-        assert!(!legacy);
-        assert_eq!(
-            reloaded.conversations[&format!("claude-{A}")].turns[0]["status"],
-            "completed"
-        );
-        assert_eq!(
-            reloaded.conversations[&format!("claude-{B}")].turns[0]["status"],
-            "failed"
-        );
-        assert!(saved.prepare(directory.path(), None).unwrap().is_none());
-
-        // 备份只做一次：再次迁移不能覆盖第一次留下的完整备份。
-        std::fs::write(directory.path().join(LEGACY_BACKUP), b"first").unwrap();
-        migrate_legacy_layout(directory.path(), &mut saved).unwrap();
-        assert_eq!(
-            std::fs::read(directory.path().join(LEGACY_BACKUP)).unwrap(),
-            b"first"
-        );
+        let value = json!({"conversations":{
+            format!("claude-{A}"):serde_json::to_value(conversation(A,true,turns("completed"))).unwrap(),
+            format!("claude-{B}"):serde_json::to_value(conversation(B,false,turns("failed"))).unwrap()}});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(directory.path().join(MAIN_FILE), &bytes).unwrap();
+        assert!(crate::storage::Database::open(directory.path()).is_err());
+        let report = crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
+        assert!(std::fs::read_dir(report.backup_directory).unwrap().filter_map(Result::ok)
+            .any(|entry| std::fs::read(entry.path()).is_ok_and(|value| value == bytes)));
+        assert!(!directory.path().join(MAIN_FILE).exists());
+        assert!(sidecar(directory.path(), A).is_file());
+        assert!(!sidecar(directory.path(), B).exists());
+        let reloaded = reopen(directory.path());
+        assert_eq!(reloaded.conversations[&format!("claude-{A}")].turns[0]["status"], "completed");
+        assert_eq!(reloaded.conversations[&format!("claude-{B}")].turns[0]["status"], "failed");
+        assert!(crate::storage_upgrade::migrate_fixture(directory.path()).unwrap().already_current);
     }
 
     #[test]
-    fn inline_turns_win_over_a_stale_sidecar() {
+    fn installer_uses_inline_turns_over_the_older_sidecar() {
         let directory = tempfile::tempdir().unwrap();
-        let mut saved = state(vec![conversation(A, true, turns("completed"))]);
-        write_all(directory.path(), &mut saved);
-        // 回退到旧版本后，旧版本把较新的正文写回主存档，侧文件已经过期。
-        let mut main: Value =
-            serde_json::from_slice(&std::fs::read(directory.path().join(MAIN_FILE)).unwrap())
-                .unwrap();
-        main["conversations"][format!("claude-{A}")]["turns"] = turns("failed");
-        std::fs::write(
-            directory.path().join(MAIN_FILE),
-            serde_json::to_vec(&main).unwrap(),
-        )
-        .unwrap();
-
-        let (mut loaded, legacy) = reopen(directory.path());
-        assert!(legacy);
-        assert_eq!(
-            loaded.conversations[&format!("claude-{A}")].turns[0]["status"],
-            "failed"
-        );
-        migrate_legacy_layout(directory.path(), &mut loaded).unwrap();
-        let (reloaded, _) = reopen(directory.path());
-        assert_eq!(
-            reloaded.conversations[&format!("claude-{A}")].turns[0]["status"],
-            "failed"
-        );
+        std::fs::create_dir(directory.path().join(TURNS_DIRECTORY)).unwrap();
+        std::fs::write(sidecar(directory.path(), A), serde_json::to_vec(&turns("completed")).unwrap()).unwrap();
+        let value = json!({"conversations":{format!("claude-{A}"):
+            serde_json::to_value(conversation(A,true,turns("failed"))).unwrap()}});
+        std::fs::write(directory.path().join(MAIN_FILE), serde_json::to_vec(&value).unwrap()).unwrap();
+        crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
+        let reloaded = reopen(directory.path());
+        assert_eq!(reloaded.conversations[&format!("claude-{A}")].turns[0]["status"], "failed");
     }
 
     #[test]
@@ -943,8 +889,7 @@ mod tests {
         std::fs::write(sidecar(directory.path(), A), b"{broken").unwrap();
         std::fs::remove_file(sidecar(directory.path(), B)).unwrap();
 
-        let (mut loaded, legacy) = reopen(directory.path());
-        assert!(!legacy);
+        let mut loaded = reopen(directory.path());
         for uuid in [A, B] {
             assert!(
                 loaded.conversations[&format!("claude-{uuid}")]
@@ -966,7 +911,7 @@ mod tests {
             .turns
             .set(turns("completed").as_array().unwrap().clone());
         write_all(directory.path(), &mut loaded);
-        let (reloaded, _) = reopen(directory.path());
+        let reloaded = reopen(directory.path());
         assert_eq!(
             reloaded.conversations[&format!("claude-{A}")].turns.len(),
             1

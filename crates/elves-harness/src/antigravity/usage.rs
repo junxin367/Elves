@@ -20,8 +20,8 @@ use tokio::process::Command;
 use super::acp::EnvConfig;
 use super::{Antigravity, local_store, now_ms, quota_identity::Identity};
 
-const USAGE_REFRESH: Duration = Duration::from_secs(60);
-const USAGE_RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
+const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
+const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_USAGE_OUTPUT: u64 = 256 * 1024;
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
@@ -34,6 +34,7 @@ pub(super) struct CachedQuotaUsage {
     scope: String,
     pub(super) checked: Instant,
     pub(super) retained: Option<Value>,
+    failure: Value,
 }
 
 pub(super) struct CachedLocalQuotaMetrics {
@@ -144,9 +145,15 @@ impl Antigravity {
             usage["accountEmail"] = profile["accountEmail"].clone();
             usage["subscriptionType"] = profile["subscriptionType"].clone();
         }
+        let failure = self.quota_usage_cache.lock().await.get(&config.instance_id())
+            .filter(|entry| entry.config == config && entry.scope == current.scope)
+            .map(|entry| entry.failure.clone()).unwrap_or(Value::Null);
+        let storage_error = self.quota_snapshots.error(&binding);
+        let failure = if failure.is_null() { &storage_error } else { &failure };
+        let cache_status = crate::cache::usage_status(&usage, failure, false);
         Ok(
             json!({"ok":true,"backend":"antigravity","instanceId":config.instance_id(),
-            "accountScope":current.scope,"profile":profile,"usage":usage,
+            "accountScope":current.scope,"profile":profile,"usage":usage,"cacheStatus":cache_status,
             "bootstrapChanged":current.scope!=request_scope && !current.signed_out && usage.is_null()}),
         )
     }
@@ -171,10 +178,13 @@ impl Antigravity {
             scope,
         );
         if fresh {
+            crate::cache::hit(crate::cache::Kind::AntigravityQuota);
             return previous;
         }
         let mut expected = scope.clone();
         let mut retain_on_error = true;
+        let mut failure = Value::Null;
+        crate::cache::load(crate::cache::Kind::AntigravityQuota);
         let usage = match native_cli_usage(config).await {
             Ok(raw) => {
                 let mut normalized = normalize_cli_usage(&raw, now_ms(), config.is_local());
@@ -196,6 +206,8 @@ impl Antigravity {
                 normalized
             }
             Err(e) => {
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                failure = crate::cache::failure("query_failed", format!("{e:#}"));
                 if e.downcast_ref::<super::ApiError>()
                     .is_some_and(|e| e.code == 401)
                 {
@@ -207,12 +219,16 @@ impl Antigravity {
                     }
                     expected = out.scope;
                     retain_on_error = false;
+                    failure["kind"] = json!("unauthenticated");
                 }
                 Value::Null
             }
         };
         if self.quota_identity(config).await.scope != expected {
             return Value::Null;
+        }
+        if failure.is_null() && !crate::quota_snapshot::complete(&usage) {
+            failure = crate::cache::failure("incomplete", "所属 Antigravity CLI 没有返回完整的分组额度，已保留上次记录");
         }
         self.quota_snapshots.publish(
             &crate::quota_snapshot::binding("antigravity", config),
@@ -233,6 +249,7 @@ impl Antigravity {
                 checked: Instant::now(),
                 scope: expected,
                 retained: retained.is_object().then(|| retained.clone()),
+                failure,
             },
         );
         retained

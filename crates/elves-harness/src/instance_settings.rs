@@ -2,6 +2,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use anyhow::Context;
 use std::{collections::{BTreeMap, BTreeSet}, sync::OnceLock};
 
 use axum::Json;
@@ -17,7 +18,15 @@ use super::{ApiError, HarnessAuthorization, WebState};
 #[path = "instance_settings_options.rs"]
 mod options;
 
-const PREFERENCES_FILE: &str = "remote-instance-preferences.json";
+
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let instances = value["instances"].as_object().context("实例偏好缺少实例目录")?;
+    for (id, preferences) in instances {
+        anyhow::ensure!(!id.is_empty() && preferences.is_object(), "实例偏好身份或结构无效");
+        hidden_model_ids(&preferences["hiddenModelIds"])?;
+    }
+    Ok(())
+}
 // 用户要求三端统一用百分比设置自动压缩阈值，范围统一为 50～98%（留空恢复原生默认）。
 const AUTO_COMPACT_MIN_PERCENT: u64 = 50;
 const AUTO_COMPACT_MAX_PERCENT: u64 = 98;
@@ -45,13 +54,10 @@ const CLAUDE_BOOLEAN_OPTIONS: &[&str] = &[
 ];
 
 fn preferences(directory: &Path) -> Result<(Value, String), ApiError> {
-    let (text, revision) = permissions::read_file(&directory.join(PREFERENCES_FILE))?;
-    let value = if text.trim().is_empty() {
-        json!({"instances":{}})
-    } else {
-        serde_json::from_str::<Value>(&text)
-            .map_err(|_| ApiError::new(422, "实例偏好文件格式无效，未覆盖原文件"))?
-    };
+    let database = crate::storage::Database::open(directory).map_err(super::authorization_error)?;
+    let stored = database.read(crate::storage::Domain::InstancePreferences).map_err(super::authorization_error)?;
+    let revision = crate::storage::revision(stored.as_ref()).map_err(super::authorization_error)?;
+    let value = stored.unwrap_or_else(|| json!({"instances":{}}));
     if !value.is_object() || !value["instances"].is_object() {
         return Err(ApiError::new(422, "实例偏好文件格式无效，未覆盖原文件"));
     }
@@ -1194,13 +1200,13 @@ async fn save_preference(
     } else {
         entry.insert(key.to_owned(), value.clone());
     }
-    let output = serde_json::to_string_pretty(&document).unwrap() + "\n";
     let permit = authorization
         .prepare_dispatch()
         .await
         .map_err(super::authorization_error)?;
     permit
-        .commit(|| permissions::save_file(&directory.join(PREFERENCES_FILE), &output, expected))
+        .commit(|| crate::storage::Database::open(directory)?.write_checked(
+            crate::storage::Domain::InstancePreferences, document, Some(expected.into())))
         .map_err(super::authorization_error)
 }
 
@@ -2834,11 +2840,11 @@ mod tests {
     fn codex_persistent_sides_default_off_and_preferences_are_instance_scoped() {
         let directory = tempfile::tempdir().unwrap();
         assert!(!persistent_sides_enabled(directory.path(), "codex:local").unwrap());
-        std::fs::write(directory.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true},"codex:other":{"persistentSideThreads":false}}}"#).unwrap();
         assert!(persistent_sides_enabled(directory.path(), "codex:local").unwrap());
         assert!(!persistent_sides_enabled(directory.path(), "codex:other").unwrap());
-        std::fs::write(directory.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":"true"}}}"#).unwrap();
         assert!(persistent_sides_enabled(directory.path(), "codex:local").is_err());
     }
@@ -2854,7 +2860,7 @@ mod tests {
         assert_eq!(shown["data"].as_array().unwrap().len(), 2);
         assert_eq!(shown["data"][0]["hiddenByInstance"], false);
         assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-        std::fs::write(directory.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             serde_json::to_string(&json!({"instances":{
                 "codex:local":{"hiddenModelIds":["gpt-5.4-mini"]},
                 "codex:wsl:ubuntu":{"hiddenModelIds":["gpt-5.4"]}
@@ -2881,7 +2887,7 @@ mod tests {
         assert_eq!(shown["data"].as_array().unwrap().len(), 2);
         assert_eq!(shown["data"][0]["hiddenByInstance"], false);
         assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-        std::fs::write(directory.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             serde_json::to_string(&json!({"instances":{
                 "claude:wsl:one":{"hiddenModelIds":["first"]},
                 "claude:wsl:two":{"hiddenModelIds":["second"]}
@@ -2900,13 +2906,12 @@ mod tests {
     #[test]
     fn claude_model_visibility_new_models_show_and_reset_reuses_native_catalog() {
         let directory = tempfile::tempdir().unwrap();
-        let preference = directory.path().join(PREFERENCES_FILE);
-        std::fs::write(&preference, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":["old"]}}}"#).unwrap();
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":["old"]}}}"#).unwrap();
         let catalog = json!({"data":[{"model":"old"},{"model":"new"}],"catalogComplete":true});
         let shown = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog.clone()).unwrap();
         assert_eq!(shown["data"][0]["hiddenByInstance"], true);
         assert_eq!(shown["data"][1]["hiddenByInstance"], false);
-        std::fs::write(&preference, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":[]}}}"#).unwrap();
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences, r#"{"instances":{"claude:wsl:one":{"hiddenModelIds":[]}}}"#).unwrap();
         let restored = decorate_claude_model_visibility(directory.path(), "claude:wsl:one", catalog).unwrap();
         assert!(restored["data"].as_array().unwrap().iter().all(|row| row["hiddenByInstance"] == false));
         assert_eq!(restored["catalogComplete"], true);
@@ -3289,9 +3294,7 @@ mod tests {
     #[test]
     fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance_scoped() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(PREFERENCES_FILE);
-        std::fs::write(
-            &path,
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             serde_json::to_string(&json!({
                 "instances": {
                     "antigravity:local": {
@@ -3396,8 +3399,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
             serde_json::to_string(&json!({
                 "instances": {
                     "codex:local": { "autoCompactPercent": 85 },
@@ -3588,8 +3590,7 @@ mod tests {
             Some("gpt-6.1-sol")
         );
         // 已有策略在模型切回「跟随会话模型」或关闭开关后仍独立保留，不被重置。
-        std::fs::write(
-            dir.path().join(PREFERENCES_FILE),
+        crate::storage::test_write(dir.path(), crate::storage::Domain::InstancePreferences,
             serde_json::to_string(&json!({
                 "instances": {
                     "codex:saved": {

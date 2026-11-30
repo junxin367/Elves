@@ -21,6 +21,7 @@ const MIGRATION_LOCK_FILE: &str = "legacy-data-sync-v1.lock";
 const STATE_MIGRATION_MARKER: &str = "legacy-state-sync-v1.done";
 const DESKTOP_MIGRATION_MARKER: &str = "legacy-desktop-sync-v1.done";
 const CLI_MIGRATION_MARKER: &str = "legacy-cli-sync-v1.done";
+const INPUT_ATTACHMENTS_MARKER: &str = "legacy-input-attachments-v1.done";
 
 const DESKTOP_SETTINGS_FILE: &str = "settings.json";
 const DESKTOP_WEBVIEW_DIR: &str = "webview";
@@ -31,6 +32,7 @@ const STATE_SKIP_ROOT_DIRS: &[&str] = &[
     "locks",
     "codex-app-server",
     "tool-runtime",
+    // 附件由独立迁移步骤保留，不能按临时文件后缀过滤用户原件。
     "desktop-input-files",
     "remote-access-runtime",
     "desktop",
@@ -238,7 +240,8 @@ pub fn migrate_legacy_data_at(
         .lock_exclusive()
         .context("无法锁定旧版数据迁移流程")?;
 
-    let state = migrate_state_scope(sources.state_dir.as_deref(), target_state_dir, &migrations_dir)?;
+    let mut state = migrate_state_scope(sources.state_dir.as_deref(), target_state_dir, &migrations_dir)?;
+    migrate_input_attachments(sources.state_dir.as_deref(), target_state_dir, &migrations_dir, &mut state)?;
     let desktop = migrate_desktop_scope(
         &sources.desktop_candidates,
         &target_state_dir.join("desktop"),
@@ -256,6 +259,58 @@ pub fn migrate_legacy_data_at(
         desktop,
         cli,
     })
+}
+
+fn migrate_input_attachments(
+    source: Option<&Path>,
+    target: &Path,
+    migrations: &Path,
+    report: &mut ScopeReport,
+) -> anyhow::Result<()> {
+    let marker = migrations.join(INPUT_ATTACHMENTS_MARKER);
+    if marker.is_file() { return Ok(()); }
+    // 用户要求草稿与队列引用的附件升级后继续可用。独立标记覆盖早期已同步主目录、但曾跳过附件的安装。
+    let Some(source) = source.filter(|path| is_usable_source_dir(path, target)) else {
+        return write_marker(&marker, "no_legacy_source");
+    };
+    let from = source.join("desktop-input-files");
+    if !from.exists() { return write_marker(&marker, "no_attachments"); }
+    let mut stats = CopyStats::default();
+    copy_input_attachments(&from, &target.join("desktop-input-files"), &mut stats)?;
+    report.copied_files += stats.copied_files;
+    report.skipped_existing_files += stats.skipped_existing_files;
+    if stats.failed_files.is_empty() {
+        write_marker(&marker, "attachments_preserved")?;
+        if stats.copied_files > 0 {
+            report.outcome = ScopeOutcome::Migrated;
+            report.source = Some(source.into());
+            report.notes.push("已保留旧草稿和队列引用的附件原件，未覆盖当前附件".into());
+        }
+    } else {
+        report.outcome = ScopeOutcome::Partial;
+        report.failed_files.extend(stats.failed_files);
+    }
+    Ok(())
+}
+
+fn copy_input_attachments(source: &Path, target: &Path, stats: &mut CopyStats) -> anyhow::Result<()> {
+    anyhow::ensure!(!is_reparse_or_symlink(source)? && is_regular_dir(source), "旧附件目录不是普通目录");
+    if target.exists() {
+        anyhow::ensure!(!is_reparse_or_symlink(target)? && is_regular_dir(target), "目标附件目录不是普通目录");
+    }
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        anyhow::ensure!(!is_reparse_or_symlink(&from)?, "附件包含无法安全迁移的链接");
+        let to = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_input_attachments(&from, &to, stats)?;
+        } else if entry.file_type()?.is_file() {
+            // 用户附件允许名为 *.tmp；这里不套用运行态临时文件过滤。
+            copy_single_file(&from, &to, &from.display().to_string(), false, stats);
+        }
+    }
+    Ok(())
 }
 
 fn migrate_state_scope(
@@ -1006,6 +1061,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachments_are_preserved_even_after_an_older_directory_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("legacy");
+        let target = directory.path().join("current");
+        fs::create_dir_all(source.join("desktop-input-files/slot")).unwrap();
+        fs::create_dir_all(target.join("desktop-input-files/slot")).unwrap();
+        fs::create_dir_all(target.join(MIGRATIONS_DIR)).unwrap();
+        fs::write(target.join(MIGRATIONS_DIR).join(STATE_MIGRATION_MARKER), "done").unwrap();
+        fs::write(source.join("desktop-input-files/slot/user.tmp"), "attachment").unwrap();
+        fs::write(source.join("desktop-input-files/slot/keep.txt"), "old").unwrap();
+        fs::write(target.join("desktop-input-files/slot/keep.txt"), "current").unwrap();
+        let sources = LegacyDataSources { state_dir: Some(source.clone()), desktop_candidates: Vec::new(), cli_dir: None };
+        let report = migrate_legacy_data_at(&sources, &target).unwrap();
+        assert!(!report.has_failures());
+        assert_eq!(fs::read_to_string(target.join("desktop-input-files/slot/user.tmp")).unwrap(), "attachment");
+        assert_eq!(fs::read_to_string(target.join("desktop-input-files/slot/keep.txt")).unwrap(), "current");
+        assert_eq!(fs::read_to_string(source.join("desktop-input-files/slot/keep.txt")).unwrap(), "old");
+        assert!(target.join(MIGRATIONS_DIR).join(INPUT_ATTACHMENTS_MARKER).is_file());
+        assert_eq!(migrate_legacy_data_at(&sources, &target).unwrap().state.copied_files, 0);
+    }
+
+    #[test]
     fn migrates_state_desktop_and_cli_without_modifying_legacy_sources_and_skips_runtime_files() {
         let temp = tempfile::tempdir().unwrap();
         let legacy_state = temp.path().join(".codex-session-delete");
@@ -1119,7 +1196,7 @@ mod tests {
         assert!(!target_state.join("codex-app-server").exists());
         assert!(!target_state.join("locks").exists());
         assert!(!target_state.join("tool-runtime").exists());
-        assert!(!target_state.join("desktop-input-files").exists());
+        assert_eq!(fs::read_to_string(target_state.join("desktop-input-files/tmp.bin")).unwrap(), "tmp");
         for obsolete in [
             "updates",
             "task-board-webview2",

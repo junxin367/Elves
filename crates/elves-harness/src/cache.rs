@@ -1,3 +1,5 @@
+//! Harness 共享查询缓存。数据按业务范围共享，设备授权在 API 层逐次验证。
+//! 完整额度快照、草稿、回执和删除保护不属于可淘汰缓存。
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -5,6 +7,97 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+// 用户要求多端共享并保留各采集器的差异；这里统一预算与刷新规则，不把 AGY 改成自动轮询。
+pub(crate) const QUOTA_REFRESH: Duration = Duration::from_secs(60);
+pub(crate) const QUOTA_PROFILE_MAX_AGE_MS: u64 = 72 * 60 * 60 * 1000;
+pub(crate) const PRICE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const PRICE_RETRY: Duration = Duration::from_secs(5 * 60);
+pub(crate) const RELATED_TTL: Duration = Duration::from_secs(10);
+pub(crate) const RELATED_ENTRIES: usize = 64;
+
+pub(crate) fn native_read_ttl(method: &str) -> Duration {
+    match method {
+        "project/list"
+        | "model/list"
+        | "config/read"
+        | "account/read"
+        | "configRequirements/read" => Duration::from_secs(30),
+        "skills/list" => Duration::from_secs(5),
+        _ => Duration::from_millis(200),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    NativeRead,
+    ClaudeQuota,
+    AntigravityQuota,
+    PublicPrices,
+    Related,
+}
+
+fn counters() -> &'static [[std::sync::atomic::AtomicU64; 3]; 5] {
+    static COUNTERS: std::sync::OnceLock<[[std::sync::atomic::AtomicU64; 3]; 5]> =
+        std::sync::OnceLock::new();
+    COUNTERS.get_or_init(|| {
+        std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))
+    })
+}
+
+pub(crate) fn hit(kind: Kind) {
+    counters()[kind as usize][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn load(kind: Kind) {
+    counters()[kind as usize][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn failed(kind: Kind) {
+    counters()[kind as usize][2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn metrics() -> Value {
+    let names = [
+        "nativeRead",
+        "claudeQuota",
+        "antigravityQuota",
+        "publicPrices",
+        "related",
+    ];
+    Value::Object(
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let values: Vec<_> = counters()[i]
+                    .iter()
+                    .map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
+                    .collect();
+                (
+                    name.into(),
+                    serde_json::json!({"hits":values[0],"loads":values[1],"failures":values[2]}),
+                )
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn failure(kind: &str, message: impl Into<String>) -> Value {
+    serde_json::json!({"kind":kind,"message":message.into()})
+}
+
+pub(crate) fn usage_status(usage: &Value, failure: &Value, refreshing: bool) -> Value {
+    let historical = usage["historical"] == true
+        || usage["observedAtMs"]
+            .as_u64()
+            .is_some_and(|at| crate::now_ms().saturating_sub(at) >= QUOTA_PROFILE_MAX_AGE_MS)
+        || crate::quota_snapshot::historical(usage, crate::now_ms())
+        || usage["groups"].as_array().is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|group| crate::quota_snapshot::historical(group, crate::now_ms()))
+        });
+    serde_json::json!({"state":if !usage.is_object() {"empty"} else if historical {"historical"} else {"fresh"},
+        "observedAtMs":usage["observedAtMs"],"refreshing":refreshing,"error":failure})
+}
 
 // 用户要求优化服务读取：只合并只读请求，写入及派发前校验始终直读。
 // 64 项 × 每项最多 256 KiB，将额外响应缓存限制在约 16 MiB 内。
@@ -185,7 +278,7 @@ mod tests {
 }
 
 #[derive(Default)]
-pub(super) struct ReadCache {
+pub(crate) struct ReadCache {
     entries: Mutex<HashMap<(String, String), Arc<Mutex<Entry>>>>,
 }
 
@@ -209,7 +302,8 @@ impl ReadCache {
                 }
                 if entries.len() >= MAX_ENTRIES {
                     drop(entries);
-                    return load.await;
+                    crate::cache::load(Kind::NativeRead);
+                    return load.await.inspect_err(|_| failed(Kind::NativeRead));
                 }
                 let entry = Arc::new(Mutex::new(Entry::default()));
                 entries.insert(key, entry.clone());
@@ -221,9 +315,11 @@ impl ReadCache {
         if let Some((time, value)) = &cached.value
             && time.elapsed() < max_age
         {
+            hit(Kind::NativeRead);
             return Ok(value.clone());
         }
-        let value = load.await?;
+        crate::cache::load(Kind::NativeRead);
+        let value = load.await.inspect_err(|_| failed(Kind::NativeRead))?;
         cached.value = serde_json::to_vec(&value)
             .ok()
             .filter(|bytes| bytes.len() <= MAX_VALUE_BYTES)

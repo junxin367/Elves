@@ -9,7 +9,8 @@ Name "Elves"
 OutFile "${ROOT}\dist\windows\Elves-${VERSION}-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Elves"
 InstallDirRegKey HKCU "Software\Elves" "InstallDir"
-RequestExecutionLevel admin
+; 安装位置和注册表均属于当前用户。用户要求迁移实际使用者的数据，不能因 UAC 换账号而读错 Home。
+RequestExecutionLevel user
 !ifdef FAST_COMPRESSION
 ; 快速本地包使用 zlib，减少重复打包等待；正式包仍使用固实 LZMA 以保持较小体积。
 SetCompressor zlib
@@ -36,6 +37,7 @@ SetCompressor /SOLID lzma
 ; 卸载传 --shutdown-mode=uninstall，只用于提示“卸载后不会再有 Elves 接上”。
 ; 用户第三次确认（2026-11-21）：安装程序自己关闭 Elves，任何情况下都不要求用户先退出，也不中止安装或卸载；
 ; helper 的退出码只决定安装日志里的说明，随后 StopElves 一律结束剩余的 Elves 进程。
+; 用户要求（2026-11-30）：关闭进程后，数据迁移必须取得独占锁并校验成功；失败停止启用新版，保留备份。
 ; 用户要求（2026-11-26）：安装与卸载全程不得终止、删除或修改与 CodexElves 相关的程序、进程、
 ; 快捷方式及注册表项，仅管理 Elves 自身；旧版配置与数据在安装阶段单向同步到新版 `~/.elves` 目录，保留旧目录不变。
 !define SHUTDOWN_BUSY_EXIT_CODE 10
@@ -81,12 +83,14 @@ SetCompressor /SOLID lzma
 !macroend
 !macro MigrateLegacyData EXECUTABLE
   ; 用户要求在安装包阶段识别旧版目录并将配置与数据单向同步到新版 `~/.elves`（含 `desktop`、`cli`），
-  ; 旧目录保持只读不变，同步结果按系统代码页输出到安装日志，不因部分非核心锁文件阻塞安装。
+  ; 旧目录保持只读不变；进入新格式迁移前必须确认来源同步成功，不能带着不完整数据继续启用新版。
   DetailPrint "正在识别旧版配置并同步到新版目录…"
   nsExec::ExecToLog '"${EXECUTABLE}" --migrate-legacy-data'
   Pop $0
   ${If} $0 != 0
-    DetailPrint "旧版配置同步未完全完成（退出码 $0，见上方说明），安装将继续。"
+    DetailPrint "旧版配置同步未完成（退出码 $0，见上方说明），尚未替换已安装程序。"
+    SetErrorLevel 1
+    Abort "旧版数据同步未完成，请根据日志处理后重新运行安装程序。"
   ${EndIf}
 !macroend
 Section "Install"
@@ -94,15 +98,23 @@ Section "Install"
   SetOutPath "$PLUGINSDIR"
   ; 退出 helper 只是同一 Elves 程序的临时副本，不作为第二个应用安装。
   File /oname=elves-shutdown-helper.exe "${ROOT}\dist\windows\app\elves.exe"
+  File "${ROOT}\dist\windows\app\elves.exe"
+  File "${ROOT}\dist\windows\app\elves-manager.exe"
   !insertmacro PrepareShutdown "$PLUGINSDIR\elves-shutdown-helper.exe" install "安装"
   !insertmacro StopElves
+  !insertmacro MigrateLegacyData "$PLUGINSDIR\elves-shutdown-helper.exe"
+  ; 由临时 helper 同时管理数据和两个程序的备份、替换与失败恢复；不先覆盖当前 EXE。
+  DetailPrint "正在备份、转换并校验 Harness 数据…"
+  nsExec::ExecToLog '"$PLUGINSDIR\elves-shutdown-helper.exe" --install-harness-upgrade --install-dir "$INSTDIR" --package-dir "$PLUGINSDIR"'
+  Pop $0
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "Harness 数据升级未完成，未启用新版。请保留升级备份并按日志重试安装。"
+  ${EndIf}
   SetOutPath "$INSTDIR"
   !insertmacro RemoveObsoleteElvesFiles "$INSTDIR"
   !insertmacro RemoveObsoleteElvesShortcuts
-  ; Elves 负责 Harness 工作区；代理设置、会话管理由独立管理器承载。
-  File "${ROOT}\dist\windows\app\elves.exe"
-  File "${ROOT}\dist\windows\app\elves-manager.exe"
-  !insertmacro MigrateLegacyData "$INSTDIR\elves.exe"
+  ; 数据和程序已由升级 helper 校验启用，代理的配置与请求存储保持现状。
   CreateShortcut "$DESKTOP\Elves.lnk" "$INSTDIR\elves.exe" "" "$INSTDIR\elves.exe"
   CreateDirectory "$SMPROGRAMS\Elves"
   CreateShortcut "$SMPROGRAMS\Elves\Elves.lnk" "$INSTDIR\elves.exe" "" "$INSTDIR\elves.exe"

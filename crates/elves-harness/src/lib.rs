@@ -62,6 +62,7 @@ use crate::settings::{RemoteAccessSettings, SettingsStore};
 mod antigravity;
 mod background_tasks;
 mod browser;
+mod cache;
 mod channels;
 mod claude;
 mod codex;
@@ -101,6 +102,8 @@ mod session_deletion;
 mod generation_metrics;
 mod session_metrics_cost;
 mod shared_settings;
+mod storage;
+pub mod storage_upgrade;
 
 mod service;
 mod video;
@@ -502,6 +505,8 @@ struct LiveService {
 }
 
 pub struct HarnessController {
+    // 用户要求同一 Harness 统一存储；持有目录使用锁，安装迁移必须等全部使用者退出。
+    _storage: storage::Database,
     #[cfg(test)]
     test_backend: OnceLock<Arc<dyn TestRemoteBackend>>,
     harness: Arc<codex::CodexHarness>,
@@ -548,6 +553,7 @@ pub struct HarnessController {
 
 impl HarnessController {
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+        let storage = storage::Database::open(&state_dir)?;
         let devices = load_devices(&state_dir.join("remote-access-devices.json"));
         let (access_key, login_locked) = (|| -> anyhow::Result<_> {
             let mut store = lock_access_key_store(&state_dir)?;
@@ -574,7 +580,7 @@ impl HarnessController {
             );
             recovered = true;
         }
-        // 启动时把日志合并进主存档（含 pending → unknown 的恢复），之后每次改动只追加一行。
+        // pending → unknown 在接收请求前持久化；旧 JSON/journal 只由安装迁移读取。
         let receipt_log =
             receipts::ReceiptLog::start(&state_dir, &receipts, recovered || journal_dirty)?;
         let (events, _) = broadcast::channel(512);
@@ -591,6 +597,7 @@ impl HarnessController {
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
         harness.enabled.store(true, Ordering::Release);
         let controller = Arc::new(Self {
+            _storage: storage,
             #[cfg(test)]
             test_backend: OnceLock::new(),
             harness: harness.clone(),
@@ -1062,6 +1069,8 @@ impl HarnessController {
             "images":images,
             "imagePreviews":image_previews,
             "stateFiles":memory_report::state_file_sizes(&self.state_dir),
+            "sharedCaches":cache::metrics(),
+            "storageRecords":self._storage.counts().unwrap_or_else(|error| json!({"error":format!("{error:#}")})),
         });
         let _ = crate::diagnostic_log::append_diagnostic_log("harness.memory_usage", detail);
     }
@@ -7437,7 +7446,7 @@ mod tests {
         store.save(record).unwrap();
         assert!(store.protected_receipts().is_empty());
         assert!(store.barrier("antigravity:local", &native).is_err());
-        std::fs::write(temp.path().join("antigravity-permanent-deletions.json"), b"{").unwrap();
+        crate::storage::test_write(temp.path(), crate::storage::Domain::AntigravityDeletions, br#"{"invalid":{}}"#).unwrap();
         assert!(session_deletion::Store::new(temp.path(), "antigravity").is_err());
     }
 
@@ -8548,8 +8557,7 @@ mod tests {
     ) -> (tempfile::TempDir, HarnessAuthorization) {
         let (directory, authorization) = service_dispatch_fixture().await;
         if let Some(saved) = saved {
-            std::fs::write(
-                directory.path().join("remote-harness-state.json"),
+            crate::storage::test_write(directory.path(), crate::storage::Domain::Codex,
                 serde_json::to_vec(&saved).unwrap(),
             )
             .unwrap();
@@ -8847,8 +8855,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
       const policy=JSON.parse(fs.readFileSync(__dirname+'/delete-policy.json','utf8'));
       const complete=()=>{
         if(policy.blockStore){
-          fs.renameSync(__dirname+'/remote-harness-state.json',__dirname+'/harness-before-delete.json');
-          fs.mkdirSync(__dirname+'/remote-harness-state.json');
+          fs.writeFileSync(__dirname+'/test-storage-codex.blocked','blocked');
         }
         if(policy.error){output({id:q.id,error:policy.error});return;}
         if(policy.disconnect){process.exit(0);return;}
@@ -9103,10 +9110,10 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let stopped=ctrl.call_authorized("stopBackgroundTask",payload,&auth).await.unwrap_err();
         assert_eq!(stopped.downcast_ref::<ApiError>().unwrap().code,409);
         assert!(stopped.to_string().contains("普通命令"));
-        // 旧记录原样移到单独存档（2026-11-29），主存档不再携带，避免每次提交复制、重写。
-        let saved:Value=serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
+        // 旧记录由安装程序归档；业务库和后台任务接口均不读取它们。
+        let saved:Value=serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap()).unwrap();
         assert!(saved.get("taskRecords").is_none(),"主存档不再携带旧后台任务记录");
-        let kept:Value=serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-task-records.json")).unwrap()).unwrap();
+        let kept:Value=serde_json::from_slice(&std::fs::read(directory.path().join("migrations/test-background-records.json")).unwrap()).unwrap();
         assert_eq!(kept[t][0],legacy,"隔离旧记录不能删除或改写");
         assert_eq!(kept[t].as_array().unwrap().len(),2);
         assert_eq!(kept[other][0]["command"],"separate");
@@ -9291,7 +9298,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .unwrap();
         assert_eq!(original["data"][0]["id"], "fork-turn-104");
         let persisted: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
         )
         .unwrap();
         assert_eq!(persisted["forkSources"][branch]["threadId"], id);
@@ -10312,22 +10319,14 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(first["result"]["deleted"], true);
         assert_eq!(first["result"]["status"], "partial");
         // 只恢复隔离引擎故意阻塞的空目录；随后重复请求仅重做本地清理，不重放原生删除。
-        std::fs::remove_dir(directory.path().join("remote-harness-state.json")).unwrap();
-        std::fs::rename(
-            directory.path().join("harness-before-delete.json"),
-            directory.path().join("remote-harness-state.json"),
-        )
-        .unwrap();
+        std::fs::remove_file(directory.path().join("test-storage-codex.blocked")).unwrap();
         // 模拟清理失败后重启：磁盘仍是 pending，但独立成功回执可证明原生删除已完成。
         let original = controller.auth.lock().await.receipts
             [&format!("{}:delete-cleanup", authorization.device.id)]
             .clone();
         let receipt_directory = tempfile::tempdir().unwrap();
-        std::fs::copy(
-            directory.path().join("remote-harness-state.json"),
-            receipt_directory.path().join("remote-harness-state.json"),
-        )
-        .unwrap();
+        crate::storage::test_write(receipt_directory.path(), crate::storage::Domain::Codex,
+            crate::storage::test_bytes(directory.path(), crate::storage::Domain::Codex)).unwrap();
         let query_reopened = codex::CodexHarness::new(receipt_directory.path()).unwrap();
         assert!(
             query_reopened
@@ -10366,7 +10365,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .unwrap();
         assert_eq!(again["result"]["status"], "local_deleted");
         let state: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
         )
         .unwrap();
         assert!(state["settings"].get(&id).is_none());
@@ -10519,10 +10518,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     async fn harness_delete_intent_persistence_failure_does_not_dispatch() {
         let (directory, authorization, id) = deletion_fixture().await;
         let controller = &authorization.controller;
-        let path = directory.path().join("remote-harness-state.json");
-        let backup = directory.path().join("harness-before-delete.json");
-        std::fs::rename(&path, &backup).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        let blocker = crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Codex);
         let result = controller
             .execute(
                 authorization.device.clone(),
@@ -10539,8 +10535,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .iter()
                 .any(|frame| frame["method"] == "thread/delete")
         );
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(&backup, &path).unwrap();
+        drop(blocker);
         assert_eq!(
             controller
                 .execute(
@@ -11075,7 +11070,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(detail["thread"]["fastMode"], true);
         assert_eq!(detail["thread"]["serviceTier"], "default");
         let saved: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
         )
         .unwrap();
         assert_eq!(saved["settings"][id]["fastMode"], true);
@@ -11207,7 +11202,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let fast_auth = controller.authorization(authorization.device.clone(), Some("setFast"));
         let saved_fast = || {
             let saved: Value = serde_json::from_slice(
-                &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+                &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
             )
             .unwrap();
             saved["settings"][id]["fastMode"] == true
@@ -11348,7 +11343,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .unwrap();
         assert!(steer["params"].get("serviceTier").is_none());
         let saved: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
         )
         .unwrap();
         assert!(saved["settings"].get(id).is_none(), "临时侧边偏好不能落盘");
@@ -11471,7 +11466,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert!(
             delivered.is_ok(),
             "queue did not complete; state={}, methods={}",
-            std::fs::read_to_string(directory.path().join("remote-harness-state.json")).unwrap(),
+            crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).map(|bytes| String::from_utf8(bytes).unwrap()).unwrap(),
             std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap()
         );
         let history = controller
@@ -11653,7 +11648,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             approve_current().await;
             delivered("C").await;
             let saved: Value = serde_json::from_slice(
-                &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+                &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
             )
             .unwrap();
             assert_eq!(saved["edits"]["draft-B"]["state"], "editing");
@@ -11737,7 +11732,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 old_messages = queued["queuedMessages"].clone();
             }
             let saved: Value = serde_json::from_slice(
-                &std::fs::read(original_dir.path().join("remote-harness-state.json")).unwrap(),
+                &crate::storage::test_read(original_dir.path(), crate::storage::Domain::Codex).unwrap(),
             )
             .unwrap();
             let device = original_auth.device.clone();
@@ -11792,7 +11787,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let state: Value = serde_json::from_slice(
-                        &std::fs::read(recovered_dir.path().join("remote-harness-state.json"))
+                        &crate::storage::test_read(recovered_dir.path(), crate::storage::Domain::Codex)
                             .unwrap(),
                     )
                     .unwrap();
@@ -12597,7 +12592,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         }), &authorization).await.unwrap();
         assert_eq!(queued["deliveryState"], "queued");
         let state: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-harness-state.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
         )
         .unwrap();
         assert_eq!(state["queueGates"][id]["kind"], "compaction");
@@ -13519,7 +13514,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let controller = &authorization.controller;
         let parent = controller.call_authorized("create", json!({"projectId":"project-a","prompt":"父上下文"}),
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let id = controller.call_authorized("createSideThread", json!({"threadId":parent}), &authorization)
             .await.unwrap()["threadId"].as_str().unwrap().to_owned();
@@ -13624,7 +13619,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let controller = &authorization.controller;
         let parent = controller.call_authorized("create", json!({"projectId":"project-a","prompt":"父上下文"}),
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let mut ids = Vec::new();
         for _ in 0..11 {
@@ -13660,7 +13655,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let controller = &authorization.controller;
         let parent = controller.call_authorized("create", json!({"projectId":"project-a","prompt":"父上下文"}),
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let id = controller.call_authorized("createSideThread", json!({"threadId":parent}), &authorization)
             .await.unwrap()["threadId"].as_str().unwrap().to_owned();
@@ -13720,7 +13715,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let controller = &authorization.controller;
         let parent = controller.call_authorized("create", json!({"projectId":"project-a","prompt":"父上下文"}),
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         std::fs::write(directory.path().join("side-policy.json"), r#"{"boundaryDelayMs":500}"#).unwrap();
         let create_auth = authorization.clone();
@@ -13746,7 +13741,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let created = creating.await.unwrap().unwrap();
         assert_eq!(created["threadId"], id);
         assert_eq!(deleting.await.unwrap().unwrap()["deleted"], true);
-        let saved: Value = serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap()).unwrap();
         assert!(saved["persistentSides"].get(&id).is_none());
         controller.harness.enabled.store(false, Ordering::Release);
         controller.harness.release().await;
@@ -13765,7 +13760,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         std::fs::write(directory.path().join("delete-policy.json"),
             r#"{"error":{"code":-32000,"message":"unknown child deletion"}}"#).unwrap();
         assert!(controller.call_authorized("deleteThread", json!({"threadId":"external-parent"}), &authorization).await.is_err());
-        let saved: Value = serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap()).unwrap();
         assert_eq!(saved["deletions"]["external-child"]["attachedToThreadId"], "external-parent");
         assert_eq!(saved["deletions"]["external-child"]["state"], "unknown");
         assert!(saved["persistentSides"].get("external-child").is_none(), "外部侧边不能伪造创建权限快照");
@@ -13856,7 +13851,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
         let temporary = controller.call_authorized("createSideThread", json!({"threadId":parent}),
             &authorization).await.unwrap()["threadId"].clone();
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let persistent = controller.call_authorized("createSideThread", json!({"threadId":parent}),
             &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
@@ -13927,8 +13922,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(temporary["thread"]["ephemeral"], true, "缺少偏好时必须默认临时侧边");
         controller.call_authorized("closeSideThread",
             json!({"threadId":temporary["threadId"],"parentThreadId":parent}), &authorization).await.unwrap();
-        let preference_path = directory.path().join("remote-instance-preferences.json");
-        std::fs::write(&preference_path, r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
+            r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let side = controller.call_authorized("createSideThread",
             json!({"threadId":parent,"permissionMode":"read-only"}), &authorization).await.unwrap();
         let id = side["threadId"].as_str().unwrap();
@@ -13950,7 +13945,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let blocked = controller.call_authorized("deleteThread", json!({"threadId":parent}), &authorization).await.unwrap_err();
         assert!(blocked.to_string().contains("侧边会话执行中"), "{blocked}");
         controller.call_authorized("stop", json!({"threadId":id}), &authorization).await.unwrap();
-        std::fs::write(&preference_path, r#"{"instances":{"codex:local":{"persistentSideThreads":false}}}"#).unwrap();
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
+            r#"{"instances":{"codex:local":{"persistentSideThreads":false}}}"#).unwrap();
         controller.harness.enabled.store(false, Ordering::Release);
         controller.harness.release().await;
 
@@ -14008,7 +14004,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 "cwd":directory.path(),"status":{"type":"idle"},"turns":[]}
         ]})).await.unwrap();
         recovered.call_authorized("deleteThread", json!({"threadId":parent}), &recovered_auth).await.unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(directory.path().join("remote-harness-state.json")).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap()).unwrap();
         assert!(saved["persistentSides"].get(id).is_none());
         assert!(saved["queues"].get(id).is_none());
         let requests: Vec<Value> = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap()
@@ -14047,7 +14043,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             std::fs::write(directory.path().join("side-policy.json"), policy.to_string()).unwrap();
             let parent = controller.call_authorized("create", json!({"projectId":"project-a","prompt":"父任务"}),
                 &authorization).await.unwrap()["threadId"].as_str().unwrap().to_owned();
-            std::fs::write(directory.path().join("remote-instance-preferences.json"),
+            crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
                 r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
             let failure = controller.call_authorized("createSideThread", json!({"threadId":parent}), &authorization).await.unwrap_err();
             if policy.get("userAgent").is_some() {
@@ -14242,7 +14238,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .is_ok()
         );
         let state =
-            std::fs::read_to_string(directory.path().join("remote-harness-state.json")).unwrap();
+            crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).map(|bytes| String::from_utf8(bytes).unwrap()).unwrap();
         assert!(!state.contains(id));
         assert!(!state.contains("侧边专属内容"));
         let calls: Vec<Value> = std::fs::read_to_string(directory.path().join("requests.jsonl"))
@@ -14415,7 +14411,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .any(|frame| frame["method"] == "turn/steer" && frame["params"]["threadId"] == id)
         );
         assert!(
-            !std::fs::read_to_string(directory.path().join("remote-harness-state.json"))
+            !crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).map(|bytes| String::from_utf8(bytes).unwrap())
                 .unwrap()
                 .contains(&id)
         );
@@ -14687,7 +14683,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                         && frame["params"]["threadId"] == id)
             );
             assert!(
-                !std::fs::read_to_string(directory.path().join("remote-harness-state.json"))
+                !crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).map(|bytes| String::from_utf8(bytes).unwrap())
                     .unwrap()
                     .contains(&id),
                 "侧边压缩队列仍只保留在内存"
@@ -15415,7 +15411,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .is_ok()
         );
         delay.store(0, Ordering::SeqCst);
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         if controller.harness.require_persistent_sides().await.is_err() {
             let failure = controller.call_authorized("createSideThread",
@@ -19741,7 +19737,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         for enabled in [true, false] {
             settings.ngrok_enabled = enabled;
             controller.reconcile(settings.clone()).await;
-            let event = channel_events.try_recv().unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let event = channel_events.recv().await.unwrap();
+                    // 同一事件总线还包含会话通知；验证通道事件，不能假定它恰好排在第一条。
+                    if event["method"] == "remote/channelsChanged" { break event; }
+                }
+            }).await.unwrap();
             assert_eq!(event["method"], "remote/channelsChanged");
             assert_eq!(event["params"]["secondaryEnabled"], enabled);
             assert_eq!(event["channelEpoch"], controller.channels.epoch);

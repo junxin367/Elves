@@ -227,7 +227,7 @@ impl Antigravity {
             c.active_turn_id = None;
             c.compaction = Value::Null;
         }
-        let mut partial = self.persist_locked(&saved, None).await.is_err();
+        let mut partial = self.persist_locked(&mut saved, None).await.is_err();
         drop(saved);
         for id in &ids {
             match std::fs::remove_file(self.directory.join(TURNS_DIR).join(format!("{id}.json"))) {

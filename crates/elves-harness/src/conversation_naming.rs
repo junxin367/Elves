@@ -3,7 +3,7 @@ mod inference;
 mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::Context;
@@ -159,6 +159,11 @@ struct Saved {
     status: Value,
 }
 
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let _: Saved = serde_json::from_value(value.clone())?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Runtime {
     saved: Saved,
@@ -167,7 +172,7 @@ struct Runtime {
 }
 
 pub(super) struct ConversationNaming {
-    path: PathBuf,
+    storage: crate::storage::Database,
     runtime: Mutex<Runtime>,
     controller: OnceLock<Weak<HarnessController>>,
     locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -188,8 +193,8 @@ struct TestGeneration {
 
 impl ConversationNaming {
     pub fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        let path = directory.join("remote-conversation-naming.json");
-        let mut saved: Saved = super::read_json_or_default(&path)?;
+        let storage = crate::storage::Database::open(directory)?;
+        let mut saved: Saved = storage.load(crate::storage::Domain::Naming)?;
         for record in saved.records.values_mut() {
             // 重启不能把在途推理当成失败重发；有待写回标题时只读核对原名和候选名。
             if matches!(record.phase.as_str(), "generating" | "applying")
@@ -200,7 +205,7 @@ impl ConversationNaming {
             }
         }
         Ok(Arc::new(Self {
-            path,
+            storage,
             runtime: Mutex::new(Runtime {
                 saved,
                 ..Default::default()
@@ -229,7 +234,7 @@ impl ConversationNaming {
     }
 
     fn persist(&self, state: &Runtime) -> anyhow::Result<()> {
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec(&state.saved)?)
+        self.storage.write(crate::storage::Domain::Naming, &state.saved)
     }
 
     async fn generate(
@@ -612,7 +617,7 @@ mod tests {
     #[test]
     fn conversation_naming_restart_keeps_unknown_attempt_and_ignores_old_compaction_counter() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("remote-conversation-naming.json"), json!({"records":{
+        crate::storage::test_write(directory.path(), crate::storage::Domain::Naming, json!({"records":{
             "in-flight":{"phase":"generating","attempted":true,"firstPrompt":"任务"},
             "legacy":{"attempted":true},
             "old-window":{"generatedTitle":"原名","refreshWindow":{"completed":50,"checked":true,"compactionId":"old"}}
@@ -701,8 +706,7 @@ mod tests {
             model: "fixture-model".into(),
             ..Default::default()
         };
-        crate::settings::atomic_write(
-            &directory.path().join("remote-shared-settings.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
             &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
                 .unwrap(),
         )
@@ -816,8 +820,7 @@ mod tests {
             model: "fixture-model".into(),
             ..Default::default()
         };
-        crate::settings::atomic_write(
-            &directory.path().join("remote-shared-settings.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
             &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
                 .unwrap(),
         )
@@ -1204,7 +1207,7 @@ mod tests {
         let controller = &authorization.controller;
         let service = &controller.conversation_naming;
         wait_idle(service).await;
-        std::fs::write(directory.path().join("remote-instance-preferences.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::InstancePreferences,
             r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#).unwrap();
         let policy = directory.path().join("side-policy.json");
         std::fs::write(&policy, r#"{"sideUserMessagePending":true}"#).unwrap();
@@ -1318,8 +1321,7 @@ mod tests {
                 model: "fixture-model".into(),
                 ..Default::default()
             };
-            crate::settings::atomic_write(
-                &directory.path().join("remote-shared-settings.json"),
+            crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
                 &serde_json::to_vec(
                     &json!({"revision":2,"values":{"conversationNaming":settings}}),
                 )

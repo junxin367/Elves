@@ -1,0 +1,1357 @@
+//! Harness 自有持久记录。原生数据库、代理配置、客户端草稿和定时任务不进入此库。
+//!
+//! 用户要求旧格式只在安装时迁移：正常运行只打开当前 schema；发现旧数据而没有新库时拒绝建空库。
+//! 同一目录共享一个 SQLite 写线程。事务只包含数据库操作，不持有事务等待 CLI、网络或附件 I/O。
+use anyhow::{Context, bail, ensure};
+use fs2::FileExt;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    time::Duration,
+};
+
+pub(crate) const FILE: &str = "harness.db";
+// 存储格式独立于产品版本。破坏兼容的字段或表结构变更必须递增此值，并在安装迁移入口转换。
+pub(crate) const FORMAT: i64 = 1;
+pub(crate) const APPLICATION: i64 = 0x454c5653;
+pub(crate) const UPGRADE_PENDING: &str = "migrations/harness-storage-upgrade.pending.json";
+pub(crate) const USE_LOCK: &str = "harness-storage.lock";
+pub(crate) const FORMAT_MARKER: &str = "harness-storage-format.json";
+pub(crate) const COMPLETION_MARKER: &str = "migrations/harness-storage-v1.done.json";
+
+pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // 与旧目录迁移保持相同边界：拒绝所有 reparse point，包括非普通符号链接的 Windows 路径。
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn entry_exists(path: &Path) -> anyhow::Result<bool> {
+    // 损坏链接仍是已有数据的证据；权限、磁盘及路径检查失败不能按“不存在”处理。
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("无法核对存储路径 {}", path.display())),
+    }
+}
+
+pub(crate) fn missing_database(directory: &Path) -> anyhow::Result<bool> {
+    if entry_exists(&directory.join(FILE))? {
+        return Ok(false);
+    }
+    for name in [
+        FORMAT_MARKER,
+        COMPLETION_MARKER,
+        "harness.db-journal",
+        "harness.db-wal",
+        "harness.db-shm",
+    ] {
+        if entry_exists(&directory.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn format_marker() -> Value {
+    json!({"application":APPLICATION,"format":FORMAT})
+}
+
+pub(crate) fn check_format_marker(directory: &Path) -> anyhow::Result<()> {
+    let path = directory.join(FORMAT_MARKER);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        meta.is_file() && !is_link(&meta) && meta.len() <= 1024,
+        "Harness 存储格式标记无效，未覆盖数据"
+    );
+    let marker: Value = serde_json::from_slice(&std::fs::read(&path)?)
+        .context("Harness 存储格式标记损坏，未覆盖数据")?;
+    ensure!(
+        marker == format_marker(),
+        "Harness 存储格式标记与当前程序不匹配"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Domain {
+    Codex,
+    Claude,
+    Antigravity,
+    SharedSettings,
+    InstancePreferences,
+    Permissions,
+    Naming,
+    Priority,
+    Receipts,
+    ClaudeDeletions,
+    AntigravityDeletions,
+    Quota,
+}
+
+impl Domain {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Antigravity,
+        Self::SharedSettings,
+        Self::InstancePreferences,
+        Self::Permissions,
+        Self::Naming,
+        Self::Priority,
+        Self::Receipts,
+        Self::ClaudeDeletions,
+        Self::AntigravityDeletions,
+        Self::Quota,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::SharedSettings => "shared-settings",
+            Self::InstancePreferences => "instance-preferences",
+            Self::Permissions => "permissions",
+            Self::Naming => "naming",
+            Self::Priority => "priority",
+            Self::Receipts => "receipts",
+            Self::ClaudeDeletions => "claude-deletions",
+            Self::AntigravityDeletions => "antigravity-deletions",
+            Self::Quota => "quota",
+        }
+    }
+
+    // 这些名称只供安装迁移识别来源；业务路径不读写这些文件。
+    pub(crate) fn legacy_file(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Codex => "remote-harness-state.json",
+            Self::Claude => "remote-claude-sessions.json",
+            Self::Antigravity => "remote-antigravity-sessions.json",
+            Self::SharedSettings => "remote-shared-settings.json",
+            Self::InstancePreferences => "remote-instance-preferences.json",
+            Self::Permissions => "remote-session-permissions.json",
+            Self::Naming => "remote-conversation-naming.json",
+            Self::Priority => "harness-recent-priority.json",
+            Self::Receipts => "remote-access-receipts.json",
+            Self::ClaudeDeletions => "claude-permanent-deletions.json",
+            Self::AntigravityDeletions => "antigravity-permanent-deletions.json",
+            Self::Quota => return None,
+        })
+    }
+
+    fn direct_map(self) -> bool {
+        matches!(
+            self,
+            Self::Receipts
+                | Self::Permissions
+                | Self::ClaudeDeletions
+                | Self::AntigravityDeletions
+                | Self::Quota
+        )
+    }
+
+    fn table(self, field: &str) -> &'static str {
+        match self {
+            Self::Receipts => "operation_receipts",
+            Self::Quota => "quota_observations",
+            Self::Permissions => "permission_selections",
+            Self::ClaudeDeletions | Self::AntigravityDeletions => "deletion_guards",
+            Self::Priority => "priority_records",
+            Self::SharedSettings => "shared_preferences",
+            Self::InstancePreferences => "instance_preferences",
+            Self::Naming => "naming_records",
+            Self::Claude | Self::Antigravity => "session_records",
+            Self::Codex => match field {
+                "localProjects"
+                | "projectPins"
+                | "projectPinOverrides"
+                | "projectPinDesktopRevisions" => "projects",
+                "queues" | "queueGates" => "message_queues",
+                "preferences" | "settings" | "threadPins" => "session_preferences",
+                "forkSources" | "persistentSides" | "threadDevices" => "session_records",
+                "deletions" => "deletion_guards",
+                _ => "operation_records",
+            },
+        }
+    }
+}
+
+const TABLES: &[&str] = &[
+    "projects",
+    "session_records",
+    "session_preferences",
+    "message_queues",
+    "operation_receipts",
+    "operation_records",
+    "shared_preferences",
+    "instance_preferences",
+    "permission_selections",
+    "naming_records",
+    "priority_records",
+    "quota_observations",
+    "deletion_guards",
+];
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+struct Inner {
+    sender: Option<mpsc::Sender<Job>>,
+    path: PathBuf,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Database(Arc<Inner>);
+
+static DATABASES: OnceLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> = OnceLock::new();
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // 最后一个持有者退出前排空已提交写入；同目录的新句柄不能越过旧写队列。
+        let mut registry = DATABASES
+            .get()
+            .map(|registry| registry.lock().unwrap_or_else(|e| e.into_inner()));
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(registry) = &mut registry {
+            registry.remove(&self.path);
+        }
+    }
+}
+
+pub(crate) fn legacy_present(directory: &Path) -> anyhow::Result<bool> {
+    for name in Domain::ALL.iter().filter_map(|d| d.legacy_file()).chain([
+        "remote-access-receipts.journal",
+        "remote-harness-task-records.json",
+    ]) {
+        if entry_exists(&directory.join(name))? {
+            return Ok(true);
+        }
+    }
+    if !directory.try_exists()? {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("quota-snapshot-v1-") && name.ends_with(".json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn lock_file(path: &Path) -> anyhow::Result<File> {
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_file() && !is_link(&meta), "存储锁路径不是普通文件"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法核对存储锁"),
+    }
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+fn ensure_runtime_ready(directory: &Path) -> anyhow::Result<()> {
+    match directory.join("migrations").symlink_metadata() {
+        Ok(metadata) => ensure!(
+            metadata.is_dir() && !is_link(&metadata),
+            "Harness 迁移目录不是普通目录"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法核对 Harness 迁移目录"),
+    }
+    match directory.join(UPGRADE_PENDING).symlink_metadata() {
+        Ok(_) => bail!("Harness 数据升级尚未完成，请重新运行安装程序；未启用新程序或覆盖旧数据"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("无法核对 Harness 升级状态"),
+    }
+}
+
+fn runtime_lock(directory: &Path) -> anyhow::Result<File> {
+    let lock = lock_file(&directory.join(USE_LOCK))?;
+    FileExt::try_lock_shared(&lock).context("安装正在升级 Harness 数据，请完成安装后重试")?;
+    ensure_runtime_ready(directory)?;
+    Ok(lock)
+}
+
+impl Database {
+    pub(crate) fn open(directory: &Path) -> anyhow::Result<Self> {
+        ensure_runtime_ready(directory)?;
+        std::fs::create_dir_all(directory)?;
+        let directory = directory.canonicalize()?;
+        let path = directory.join(FILE);
+        let registry = DATABASES.get_or_init(Default::default);
+        let mut registry = loop {
+            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(value) = guard.get(&path) {
+                if let Some(inner) = value.upgrade() {
+                    return Ok(Self(inner));
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            break guard;
+        };
+        let use_lock = runtime_lock(&directory)?;
+        let init_lock = lock_file(&directory.join("harness-storage-init.lock"))?;
+        init_lock.lock_exclusive()?;
+        // 用户要求迁移完成前禁止业务启动：第一次检查之后可能发生安装，取得全部锁后必须重新核对。
+        ensure_runtime_ready(&directory)?;
+        let new = !entry_exists(&path)?;
+        ensure!(
+            !missing_database(&directory)?,
+            "Harness 主数据库缺失，但格式标记或恢复记录仍在；未创建空库，请恢复数据库或备份"
+        );
+        ensure!(
+            !new || !legacy_present(&directory)?,
+            "发现旧版 Harness 数据，请运行升级安装程序完成迁移；未创建空数据库"
+        );
+        check_format_marker(&directory)?;
+        let connection = open_connection(&path, new)?;
+        if !directory.join(FORMAT_MARKER).exists() {
+            // 用户要求损坏时保留数据：独立标记证明本目录已有业务库，后续主库丢失不能当成首次使用。
+            crate::settings::atomic_write(
+                &directory.join(FORMAT_MARKER),
+                &serde_json::to_vec(&format_marker())?,
+            )?;
+        }
+        drop(init_lock);
+        let (sender, receiver) = mpsc::channel::<Job>();
+        let worker = std::thread::Builder::new()
+            .name("harness-storage".into())
+            .spawn(move || {
+                let _use_lock = use_lock;
+                let mut connection = connection;
+                while let Ok(job) = receiver.recv() {
+                    job(&mut connection);
+                }
+            })
+            .context("无法启动 Harness 存储线程")?;
+        let inner = Arc::new(Inner {
+            sender: Some(sender),
+            path,
+            worker: Some(worker),
+        });
+        registry.insert(inner.path.clone(), Arc::downgrade(&inner));
+        Ok(Self(inner))
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.0
+            .sender
+            .as_ref()
+            .unwrap()
+            .send(Box::new(move |connection| {
+                let _ = send.send(work(connection));
+            }))
+            .map_err(|_| anyhow::anyhow!("Harness 存储线程已退出"))?;
+        receive.recv().context("Harness 存储线程未返回结果")?
+    }
+
+    pub(crate) fn read(&self, domain: Domain) -> anyhow::Result<Option<Value>> {
+        self.call(move |connection| read_document(connection, domain))
+    }
+
+    pub(crate) fn load<T: DeserializeOwned + Default>(&self, domain: Domain) -> anyhow::Result<T> {
+        self.read(domain)?
+            .map(serde_json::from_value)
+            .transpose()
+            .with_context(|| format!("Harness {} 记录格式无效，未覆盖数据库", domain.name()))
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn write(&self, domain: Domain, value: &impl Serialize) -> anyhow::Result<()> {
+        self.write_checked(domain, serde_json::to_value(value)?, None)
+    }
+
+    pub(crate) fn write_checked(
+        &self,
+        domain: Domain,
+        value: Value,
+        expected: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.call(move |connection| {
+            replace_document(connection, domain, &value, expected.as_deref())
+        })
+    }
+
+    pub(crate) fn submit(&self, domain: Domain, value: Value) -> Write {
+        self.submit_job(domain, move |connection| {
+            replace_document(connection, domain, &value, None)
+        })
+    }
+
+    pub(crate) fn submit_record(&self, domain: Domain, key: String, value: Option<Value>) -> Write {
+        self.submit_job(domain, move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            read_shape(&tx, domain)?;
+            if let Some(value) = value {
+                put_row(&tx, domain, "", &key, 0, &value)?;
+            } else {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                        domain.table("")
+                    ),
+                    params![domain.name(), key],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+                ON CONFLICT(domain) DO NOTHING",
+                [domain.name()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn submit_job(
+        &self,
+        domain: Domain,
+        work: impl FnOnce(&mut Connection) -> anyhow::Result<()> + Send + 'static,
+    ) -> Write {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // 用户要求受理成功必须已经持久化；取消等待不会撤销已进入写队列的事务，也不会自动重发。
+        let job: Job = Box::new(move |connection| {
+            let result = work(connection).map_err(|e| format!("{e:#}"));
+            if let Err(error) = &result {
+                // 后台整理可能没有等待者，失败仍须可诊断；只记录数据域与错误，不记录回执或正文内容。
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.storage_write_failed",
+                    json!({"domain":domain.name(),"error":error}),
+                );
+            }
+            let _ = send.send(result);
+        });
+        if self.0.sender.as_ref().unwrap().send(job).is_err() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.storage_write_failed",
+                json!({"domain":domain.name(),"error":"Harness 存储线程已退出"}),
+            );
+        }
+        Write(receive)
+    }
+
+    pub(crate) fn record(&self, domain: Domain, key: &str) -> anyhow::Result<Option<Value>> {
+        let key = key.to_owned();
+        self.call(move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持单条读取");
+            let tx = connection.unchecked_transaction()?;
+            read_shape(&tx, domain)?;
+            let text: Option<String> = tx
+                .query_row(
+                    &format!(
+                        "SELECT payload FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                        domain.table("")
+                    ),
+                    params![domain.name(), key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let value = text.map(|value| serde_json::from_str(&value)).transpose()?;
+            tx.commit()?;
+            Ok(value)
+        })
+    }
+
+    pub(crate) fn set_record(
+        &self,
+        domain: Domain,
+        key: &str,
+        value: Option<Value>,
+    ) -> anyhow::Result<()> {
+        let key = key.to_owned();
+        self.call(move |connection| {
+            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            read_shape(&tx, domain)?;
+            if let Some(value) = value {
+                put_row(&tx, domain, "", &key, 0, &value)?;
+            } else {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                        domain.table("")
+                    ),
+                    params![domain.name(), key],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+                ON CONFLICT(domain) DO NOTHING",
+                [domain.name()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn counts(&self) -> anyhow::Result<Value> {
+        self.call(|connection| {
+            let mut counts = Map::new();
+            for table in TABLES {
+                let count: u64 =
+                    connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                counts.insert((*table).into(), json!(count));
+            }
+            Ok(Value::Object(counts))
+        })
+    }
+}
+
+pub(crate) struct Write(tokio::sync::oneshot::Receiver<Result<(), String>>);
+impl Write {
+    pub(crate) fn failed(message: String) -> Self {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let _ = send.send(Err(message));
+        Self(receive)
+    }
+
+    pub(crate) async fn finished(self) -> anyhow::Result<()> {
+        self.0
+            .await
+            .context("Harness 存储线程未确认写入")?
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+pub(crate) fn open_connection(path: &Path, initialize: bool) -> anyhow::Result<Connection> {
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(
+            meta.is_file() && !is_link(&meta),
+            "Harness 数据库路径不是普通文件"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法核对 Harness 数据库路径"),
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | if initialize {
+            OpenFlags::SQLITE_OPEN_CREATE
+        } else {
+            OpenFlags::empty()
+        };
+    let mut connection = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("无法打开 Harness 数据库 {}", path.display()))?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    if !initialize {
+        validate_schema(&connection)?;
+    }
+    // 当前继续使用项目锁定的 SQLite；单写线程使用 DELETE journal + FULL，不启用未经验证的 WAL 并发。
+    connection.execute_batch(
+        "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+    )?;
+    if initialize {
+        initialize_schema(&mut connection)?;
+    }
+    validate_schema(&connection)?;
+    Ok(connection)
+}
+
+fn initialize_schema(connection: &mut Connection) -> anyhow::Result<()> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    tx.execute_batch(
+        "CREATE TABLE document_shapes(
+        domain TEXT PRIMARY KEY, shape TEXT NOT NULL CHECK(json_valid(shape)));
+        CREATE TABLE storage_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    for table in TABLES {
+        tx.execute_batch(&format!(
+            "CREATE TABLE {table}(
+            domain TEXT NOT NULL, section TEXT NOT NULL, record_key TEXT NOT NULL,
+            ordinal INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL CHECK(json_valid(payload)),
+            instance_id TEXT, thread_id TEXT, state TEXT, observed_at INTEGER,
+            PRIMARY KEY(domain,section,record_key));
+            CREATE INDEX {table}_thread ON {table}(domain,thread_id);
+            CREATE INDEX {table}_instance ON {table}(domain,instance_id);
+            CREATE INDEX {table}_state ON {table}(domain,state);"
+        ))?;
+    }
+    tx.pragma_update(None, "application_id", APPLICATION)?;
+    tx.pragma_update(None, "user_version", FORMAT)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn validate_schema(connection: &Connection) -> anyhow::Result<()> {
+    let app: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let format: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        app == APPLICATION && format == FORMAT,
+        "Harness 数据库格式不匹配（版本 {format}），请运行匹配的升级安装程序；未覆盖数据"
+    );
+    for table in TABLES
+        .iter()
+        .copied()
+        .chain(["document_shapes", "storage_metadata"])
+    {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            present,
+            "Harness 数据库缺少必要表 {table}，未重建或覆盖数据"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn read_only(directory: &Path, domain: Domain) -> anyhow::Result<Option<Value>> {
+    ensure_runtime_ready(directory)?;
+    if !directory.try_exists()? {
+        return Ok(None);
+    }
+    // 只读退出检查也要与安装互斥，不能读取刚切换一半的程序/数据组合。
+    let _use_lock = runtime_lock(directory)?;
+    let path = directory.join(FILE);
+    if !entry_exists(&path)? {
+        ensure!(
+            !missing_database(directory)?,
+            "Harness 主库缺失但仍有格式标记或恢复记录"
+        );
+        ensure!(
+            !legacy_present(directory)?,
+            "Harness 旧数据尚未由安装程序迁移"
+        );
+        return Ok(None);
+    }
+    let metadata = path.symlink_metadata()?;
+    ensure!(
+        metadata.is_file() && !is_link(&metadata),
+        "Harness 数据库路径不是普通文件"
+    );
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    validate_schema(&connection)?;
+    check_format_marker(directory)?;
+    read_document(&connection, domain)
+}
+
+#[derive(Debug)]
+struct Row {
+    table: &'static str,
+    section: String,
+    key: String,
+    ordinal: i64,
+    value: Value,
+}
+
+fn rows(domain: Domain, value: &Value) -> anyhow::Result<(Value, Vec<Row>)> {
+    let mut records = Vec::new();
+    let mut add = |section: &str, value: &Value, mode: &str| -> anyhow::Result<()> {
+        let entries: Vec<(String, Value)> = match mode {
+            "map" => value
+                .as_object()
+                .context("持久记录必须是对象")?
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            "list" => value
+                .as_array()
+                .context("持久记录必须是数组")?
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v.clone()))
+                .collect(),
+            _ => vec![("".into(), value.clone())],
+        };
+        for (ordinal, (key, value)) in entries.into_iter().enumerate() {
+            records.push(Row {
+                table: domain.table(section),
+                section: section.into(),
+                key,
+                ordinal: ordinal as i64,
+                value,
+            });
+        }
+        Ok(())
+    };
+    let shape = if domain.direct_map() {
+        add("", value, "map")?;
+        json!({"root":"map"})
+    } else if domain == Domain::Priority {
+        add("", value, "list")?;
+        json!({"root":"list"})
+    } else {
+        let object = value.as_object().context("业务记录必须是对象")?;
+        let mut fields = Map::new();
+        for (field, value) in object {
+            let mode = if value.is_object() {
+                "map"
+            } else if value.is_array() {
+                "list"
+            } else {
+                "value"
+            };
+            add(field, value, mode)?;
+            fields.insert(field.clone(), json!(mode));
+        }
+        json!({"root":"object","fields":fields})
+    };
+    Ok((shape, records))
+}
+
+fn put_row(
+    connection: &Connection,
+    domain: Domain,
+    section: &str,
+    key: &str,
+    ordinal: i64,
+    value: &Value,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_string(value)?;
+    let instance = value["instanceId"]
+        .as_str()
+        .or_else(|| value["binding"].as_str());
+    let thread = value["threadId"]
+        .as_str()
+        .or_else(|| value["id"].as_str())
+        .unwrap_or(key);
+    let state = value["state"].as_str().or_else(|| value["phase"].as_str());
+    let at = value["observedAtMs"]
+        .as_i64()
+        .or_else(|| value["usage"]["observedAtMs"].as_i64());
+    connection.execute(&format!("INSERT INTO {}(domain,section,record_key,ordinal,payload,instance_id,thread_id,state,observed_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        ON CONFLICT(domain,section,record_key) DO UPDATE SET ordinal=excluded.ordinal,payload=excluded.payload,
+        instance_id=excluded.instance_id,thread_id=excluded.thread_id,state=excluded.state,observed_at=excluded.observed_at
+        WHERE payload<>excluded.payload OR ordinal<>excluded.ordinal", domain.table(section)),
+        params![domain.name(), section, key, ordinal, payload, instance, thread, state, at])?;
+    Ok(())
+}
+
+pub(crate) fn replace_document(
+    connection: &mut Connection,
+    domain: Domain,
+    value: &Value,
+    expected: Option<&str>,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    check_write_fault(connection, domain)?;
+    let (shape, records) = rows(domain, value)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored_shape = read_shape(&tx, domain)?;
+    if let Some(expected) = expected {
+        let current = read_document(&tx, domain)?;
+        if revision(current.as_ref())? != expected {
+            return Err(
+                crate::ApiError::new(409, "设置已被其他操作修改，请重新读取后再保存").into(),
+            );
+        }
+    }
+    let wanted: HashSet<_> = records
+        .iter()
+        .map(|r| (r.table, r.section.as_str(), r.key.as_str()))
+        .collect();
+    for table in TABLES {
+        let keys: Vec<(String, String)> = {
+            let mut query = tx.prepare(&format!(
+                "SELECT section,record_key FROM {table} WHERE domain=?1"
+            ))?;
+            query
+                .query_map([domain.name()], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (section, key) in keys {
+            ensure!(
+                *table == domain.table(&section),
+                "Harness 记录位于错误的数据表，未覆盖数据"
+            );
+            let old_shape = stored_shape
+                .as_ref()
+                .context("Harness 记录缺少结构目录，未覆盖数据")?;
+            ensure!(
+                if old_shape["root"] == "object" {
+                    old_shape["fields"].get(&section).is_some()
+                } else {
+                    section.is_empty()
+                },
+                "Harness 记录包含未登记字段，未覆盖数据"
+            );
+            if !wanted.contains(&(*table, section.as_str(), key.as_str())) {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE domain=?1 AND section=?2 AND record_key=?3"
+                    ),
+                    params![domain.name(), section, key],
+                )?;
+            }
+        }
+    }
+    for row in records {
+        put_row(&tx, domain, &row.section, &row.key, row.ordinal, &row.value)?;
+    }
+    tx.execute(
+        "INSERT INTO document_shapes(domain,shape) VALUES (?1,?2)
+        ON CONFLICT(domain) DO UPDATE SET shape=excluded.shape WHERE shape<>excluded.shape",
+        params![domain.name(), serde_json::to_string(&shape)?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn read_document(
+    connection: &Connection,
+    domain: Domain,
+) -> anyhow::Result<Option<Value>> {
+    // 同一个 SELECT 事务读取 shape 与分表；独立安装/状态读取不能拼接不同提交的记录。
+    if connection.is_autocommit() {
+        let tx = connection.unchecked_transaction()?;
+        let result = read_document_inner(&tx, domain)?;
+        tx.commit()?;
+        return Ok(result);
+    }
+    read_document_inner(connection, domain)
+}
+
+pub(crate) fn record_count(connection: &Connection, domain: Domain) -> anyhow::Result<usize> {
+    let mut count = 0usize;
+    for table in TABLES {
+        let rows: i64 = connection.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE domain=?1"),
+            [domain.name()],
+            |row| row.get(0),
+        )?;
+        count = count
+            .checked_add(usize::try_from(rows)?)
+            .context("业务记录数量超出范围")?;
+    }
+    Ok(count)
+}
+
+fn read_shape(connection: &Connection, domain: Domain) -> anyhow::Result<Option<Value>> {
+    let shape: Option<String> = connection
+        .query_row(
+            "SELECT shape FROM document_shapes WHERE domain=?1",
+            [domain.name()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(shape) = shape else {
+        // 目录与分表在同一事务中建立；目录缺失但仍有记录表示损坏，不能按空库默认值覆盖原数据。
+        ensure!(
+            record_count(connection, domain)? == 0,
+            "Harness 记录缺少结构目录，未按空数据读取"
+        );
+        return Ok(None);
+    };
+    let shape: Value = serde_json::from_str(&shape)?;
+    let valid = if domain.direct_map() {
+        shape == json!({"root":"map"})
+    } else if domain == Domain::Priority {
+        shape == json!({"root":"list"})
+    } else {
+        shape["root"] == "object"
+            && shape["fields"].as_object().is_some_and(|fields| {
+                fields
+                    .values()
+                    .all(|mode| matches!(mode.as_str(), Some("map" | "list" | "value")))
+            })
+    };
+    ensure!(valid, "Harness 记录结构与数据域不匹配，未覆盖数据");
+    Ok(Some(shape))
+}
+
+fn read_document_inner(connection: &Connection, domain: Domain) -> anyhow::Result<Option<Value>> {
+    let Some(shape) = read_shape(connection, domain)? else {
+        return Ok(None);
+    };
+    let mut groups: BTreeMap<String, Vec<(String, i64, Value)>> = BTreeMap::new();
+    for table in TABLES {
+        let mut query = connection.prepare(&format!("SELECT section,record_key,ordinal,payload FROM {table} WHERE domain=?1 ORDER BY ordinal,record_key"))?;
+        let records = query.query_map([domain.name()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for record in records {
+            let (section, key, order, text) = record?;
+            ensure!(
+                *table == domain.table(&section),
+                "Harness 记录位于错误的数据表，未合并或忽略数据"
+            );
+            groups
+                .entry(section)
+                .or_default()
+                .push((key, order, serde_json::from_str(&text)?));
+        }
+    }
+    let mut take = |field: &str, mode: &str| -> anyhow::Result<Value> {
+        let mut values = groups.remove(field).unwrap_or_default();
+        values.sort_by_key(|(_, order, _)| *order);
+        match mode {
+            "map" => Ok(Value::Object(
+                values
+                    .into_iter()
+                    .map(|(key, _, value)| (key, value))
+                    .collect(),
+            )),
+            "list" => Ok(Value::Array(
+                values.into_iter().map(|(_, _, value)| value).collect(),
+            )),
+            "value" if values.len() == 1 => Ok(values.remove(0).2),
+            _ => bail!("Harness 记录形状无效：{}", domain.name()),
+        }
+    };
+    let result = match shape["root"].as_str() {
+        Some("map" | "list") => take("", shape["root"].as_str().unwrap())?,
+        Some("object") => {
+            let mut object = Map::new();
+            for (field, mode) in shape["fields"]
+                .as_object()
+                .context("业务记录字段目录损坏")?
+            {
+                object.insert(
+                    field.clone(),
+                    take(field, mode.as_str().context("业务记录字段类型损坏")?)?,
+                );
+            }
+            Value::Object(object)
+        }
+        _ => bail!("Harness 记录根类型无效"),
+    };
+    ensure!(groups.is_empty(), "Harness 记录包含未登记字段，未忽略数据");
+    Ok(Some(result))
+}
+
+pub(crate) fn revision(value: Option<&Value>) -> anyhow::Result<String> {
+    Ok(crate::hash(
+        &value
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_default(),
+    ))
+}
+
+pub(crate) fn load<T: DeserializeOwned + Default>(
+    directory: &Path,
+    domain: Domain,
+) -> anyhow::Result<T> {
+    Database::open(directory)?.load(domain)
+}
+
+pub(crate) fn save(directory: &Path, domain: Domain, value: &impl Serialize) -> anyhow::Result<()> {
+    Database::open(directory)?.write(domain, value)
+}
+
+#[cfg(test)]
+pub(crate) fn test_bytes(directory: &Path, domain: Domain) -> Vec<u8> {
+    serde_json::to_vec(
+        &Database::open(directory)
+            .unwrap()
+            .read(domain)
+            .unwrap()
+            .unwrap_or_else(|| json!({})),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_read(directory: &Path, domain: Domain) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &Database::open(directory)?
+            .read(domain)?
+            .unwrap_or_else(|| json!({})),
+    )?)
+}
+
+#[cfg(test)]
+pub(crate) fn test_write(
+    directory: &Path,
+    domain: Domain,
+    bytes: impl AsRef<[u8]>,
+) -> anyhow::Result<()> {
+    save(
+        directory,
+        domain,
+        &serde_json::from_slice::<Value>(bytes.as_ref())?,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_changes(directory: &Path) -> u64 {
+    Database::open(directory)
+        .unwrap()
+        .call(
+            |connection| Ok(connection.query_row("SELECT total_changes()", [], |row| row.get(0))?),
+        )
+        .unwrap()
+}
+
+#[cfg(test)]
+fn check_write_fault(connection: &Connection, domain: Domain) -> anyhow::Result<()> {
+    let file: String = connection.query_row(
+        "SELECT file FROM pragma_database_list WHERE name='main'",
+        [],
+        |row| row.get(0),
+    )?;
+    let root = Path::new(&file).parent().context("测试数据库缺少目录")?;
+    ensure!(
+        !root
+            .join(format!("test-storage-{}.blocked", domain.name()))
+            .exists(),
+        "测试注入：业务存储写入失败"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) struct BlockDomain(PathBuf);
+#[cfg(test)]
+pub(crate) fn block_domain_for_tests(directory: &Path, domain: Domain) -> BlockDomain {
+    let path = directory.join(format!("test-storage-{}.blocked", domain.name()));
+    assert!(!path.exists());
+    std::fs::write(&path, b"blocked").unwrap();
+    BlockDomain(path)
+}
+#[cfg(test)]
+impl Drop for BlockDomain {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct BlockWrites(Database);
+#[cfg(test)]
+pub(crate) fn block_writes_for_tests(directory: &Path) -> BlockWrites {
+    let database = Database::open(directory).unwrap();
+    database
+        .call(|connection| {
+            connection.pragma_update(None, "query_only", true)?;
+            Ok(())
+        })
+        .unwrap();
+    BlockWrites(database)
+}
+#[cfg(test)]
+impl Drop for BlockWrites {
+    fn drop(&mut self) {
+        let _ = self.0.call(|connection| {
+            connection.pragma_update(None, "query_only", false)?;
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_metadata_errors_are_not_mistaken_for_missing_data() {
+        let invalid = Path::new("\0invalid-state");
+        assert!(legacy_present(invalid).is_err());
+        assert!(missing_database(invalid).is_err());
+        assert!(Database::open(invalid).is_err());
+        assert!(read_only(invalid, Domain::Codex).is_err());
+        #[cfg(unix)]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(
+                directory.path().join("missing-original"),
+                directory.path().join("remote-harness-state.json"),
+            )
+            .unwrap();
+            assert!(legacy_present(directory.path()).unwrap());
+            assert!(Database::open(directory.path()).is_err());
+            assert!(!directory.path().join(FILE).exists());
+        }
+    }
+
+    #[test]
+    fn boundary_missing_document_shape_does_not_hide_or_erase_existing_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .write(
+                Domain::SharedSettings,
+                &json!({"revision":1,"values":{"width":950}}),
+            )
+            .unwrap();
+        database
+            .call(|connection| {
+                connection.execute(
+                    "DELETE FROM document_shapes WHERE domain='shared-settings'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            database.read(Domain::SharedSettings).is_err(),
+            "记录还在时不能当成空配置"
+        );
+        assert!(
+            database
+                .write(Domain::SharedSettings, &json!({"revision":2,"values":{}}))
+                .is_err()
+        );
+        assert_eq!(
+            database
+                .call(|c| record_count(c, Domain::SharedSettings))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn boundary_record_api_does_not_repair_missing_shapes() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .set_record(Domain::Quota, "account", Some(json!({"keep":true})))
+            .unwrap();
+        database
+            .call(|connection| {
+                connection.execute("DELETE FROM document_shapes WHERE domain='quota'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(database.record(Domain::Quota, "account").is_err());
+        assert!(database.set_record(Domain::Quota, "account", None).is_err());
+        assert!(
+            database
+                .submit_record(Domain::Quota, "account".into(), None)
+                .finished()
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            database.call(|c| record_count(c, Domain::Quota)).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn boundary_rows_in_the_wrong_table_are_not_silently_merged_or_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .write(
+                Domain::SharedSettings,
+                &json!({"revision":1,"values":{"width":950}}),
+            )
+            .unwrap();
+        database.call(|connection| {
+            connection.execute("INSERT INTO operation_records SELECT * FROM shared_preferences WHERE section='values'", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(database.read(Domain::SharedSettings).is_err());
+        assert!(
+            database
+                .write(Domain::SharedSettings, &json!({"revision":2,"values":{}}))
+                .is_err()
+        );
+        assert_eq!(
+            database
+                .call(|c| record_count(c, Domain::SharedSettings))
+                .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn boundary_runtime_rechecks_upgrade_after_acquiring_the_storage_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("migrations")).unwrap();
+        let init = lock_file(&directory.path().join("harness-storage-init.lock")).unwrap();
+        init.lock_exclusive().unwrap();
+        let path = directory.path().to_owned();
+        let opening =
+            std::thread::spawn(move || Database::open(&path).map(|database| drop(database)));
+        let probe = lock_file(&directory.path().join(USE_LOCK)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let reached = loop {
+            if probe.try_lock_exclusive().is_err() {
+                break true;
+            }
+            FileExt::unlock(&probe).unwrap();
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if reached {
+            std::fs::write(directory.path().join(UPGRADE_PENDING), b"{}").unwrap();
+        }
+        drop(init);
+        let result = opening.join().unwrap();
+        assert!(reached, "未进入受控的打开边界");
+        assert!(result.is_err(), "取得锁后必须重新核对升级状态");
+        assert!(!directory.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn boundary_read_only_cannot_bypass_an_exclusive_upgrade_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        database
+            .write(Domain::Codex, &json!({"threadPins":["keep"]}))
+            .unwrap();
+        drop(database);
+        let upgrading = lock_file(&directory.path().join(USE_LOCK)).unwrap();
+        upgrading.try_lock_exclusive().unwrap();
+        assert!(
+            read_only(directory.path(), Domain::Codex).is_err(),
+            "只读状态检查也不能读升级中的组合"
+        );
+    }
+
+    #[test]
+    fn business_changes_are_atomic_and_stale_writers_cannot_overwrite_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        let before = json!({"localProjects":{"p":{"path":"C:/project"}},"queues":{"a":[{"id":"m","state":"queued"}]}});
+        database.write(Domain::Codex, &before).unwrap();
+        let _blocked = block_writes_for_tests(directory.path());
+        let after = json!({"localProjects":{"p":{"path":"C:/changed"}},"queues":{"a":[]}});
+        assert!(database.write(Domain::Codex, &after).is_err());
+        assert_eq!(database.read(Domain::Codex).unwrap(), Some(before));
+        drop(_blocked);
+        let first = json!({"revision":1,"values":{"conversationWidth":950}});
+        database.write(Domain::SharedSettings, &first).unwrap();
+        let revision = revision(Some(&first)).unwrap();
+        let second = json!({"revision":2,"values":{"conversationWidth":1000}});
+        database
+            .write_checked(
+                Domain::SharedSettings,
+                second.clone(),
+                Some(revision.clone()),
+            )
+            .unwrap();
+        assert!(
+            database
+                .write_checked(Domain::SharedSettings, first, Some(revision))
+                .is_err()
+        );
+        assert_eq!(database.read(Domain::SharedSettings).unwrap(), Some(second));
+    }
+
+    #[test]
+    fn old_data_and_future_schema_never_create_a_replacement_database() {
+        let legacy = tempfile::tempdir().unwrap();
+        std::fs::write(
+            legacy.path().join("remote-harness-state.json"),
+            b"{\"threadPins\":[\"keep\"]}",
+        )
+        .unwrap();
+        assert!(Database::open(legacy.path()).is_err());
+        assert!(!legacy.path().join(FILE).exists());
+        let orphan = tempfile::tempdir().unwrap();
+        std::fs::write(orphan.path().join("harness.db-journal"), b"keep").unwrap();
+        assert!(Database::open(orphan.path()).is_err());
+        assert!(read_only(orphan.path(), Domain::Codex).is_err());
+        assert!(!orphan.path().join(FILE).exists());
+        assert_eq!(
+            std::fs::read(orphan.path().join("harness.db-journal")).unwrap(),
+            b"keep"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        drop(Database::open(directory.path()).unwrap());
+        let connection = Connection::open(directory.path().join(FILE)).unwrap();
+        connection.pragma_update(None, "user_version", 999).unwrap();
+        drop(connection);
+        assert!(Database::open(directory.path()).is_err());
+        assert_eq!(
+            Connection::open(directory.path().join(FILE))
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            999
+        );
+    }
+
+    #[test]
+    fn a_missing_used_database_and_invalid_format_markers_never_create_empty_state() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(Database::open(directory.path()).unwrap());
+        assert!(directory.path().join(FORMAT_MARKER).is_file());
+        std::fs::remove_file(directory.path().join(FILE)).unwrap();
+        assert!(Database::open(directory.path()).is_err());
+        assert!(read_only(directory.path(), Domain::Codex).is_err());
+        assert!(!directory.path().join(FILE).exists());
+
+        let invalid = tempfile::tempdir().unwrap();
+        drop(Database::open(invalid.path()).unwrap());
+        let original = std::fs::read(invalid.path().join(FILE)).unwrap();
+        std::fs::write(invalid.path().join(FORMAT_MARKER), b"{broken").unwrap();
+        assert!(Database::open(invalid.path()).is_err());
+        assert!(read_only(invalid.path(), Domain::Codex).is_err());
+        assert_eq!(std::fs::read(invalid.path().join(FILE)).unwrap(), original);
+        assert_eq!(
+            std::fs::read(invalid.path().join(FORMAT_MARKER)).unwrap(),
+            b"{broken"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_receipts_survive_dropped_waiters_and_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path()).unwrap();
+        drop(database.submit_record(
+            Domain::Receipts,
+            "d:r".into(),
+            Some(json!({"state":"pending"})),
+        ));
+        drop(database.submit_record(
+            Domain::Receipts,
+            "d:r".into(),
+            Some(json!({"state":"unknown"})),
+        ));
+        drop(database);
+        let database = Database::open(directory.path()).unwrap();
+        assert_eq!(
+            database.record(Domain::Receipts, "d:r").unwrap().unwrap()["state"],
+            "unknown"
+        );
+        assert!(
+            !directory
+                .path()
+                .join("remote-access-receipts.json")
+                .exists()
+        );
+        assert!(
+            !directory
+                .path()
+                .join("remote-access-receipts.journal")
+                .exists()
+        );
+    }
+}

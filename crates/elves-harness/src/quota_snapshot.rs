@@ -3,13 +3,41 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Instant,
 };
 
 const LIMIT: u64 = 256 * 1024;
 const WINDOWS: [&str; 2] = ["fiveHour", "sevenDay"];
+
+pub(crate) fn validate_storage(record: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(serde_json::to_vec(record)?.len() as u64 <= LIMIT, "完整额度快照超过 256 KiB");
+    anyhow::ensure!(record["binding"].as_str().is_some_and(|s| !s.is_empty())
+        && record["scope"].is_string(), "额度快照缺少实例或账号范围");
+    let usage = &record["usage"];
+    if usage.is_null() { return Ok(()); }
+    let valid = |value: &Value| value["observedAtMs"].as_u64().is_some_and(|at|
+        at <= crate::now_ms() + 30_000 && pair(value, at));
+    anyhow::ensure!(match usage["source"].as_str() {
+        Some("claude-native-usage") => valid(usage),
+        Some("antigravity-native-usage") => usage["groups"].as_array()
+            .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
+        _ => false,
+    }, "额度快照缺少同次完整窗口或来源无效，未丢弃旧记录");
+    Ok(())
+}
+
+pub(crate) fn complete(usage: &Value) -> bool {
+    let valid = |value: &Value| value["observedAtMs"].as_u64()
+        .or_else(|| usage["observedAtMs"].as_u64()).is_some_and(|at| pair(value, at));
+    match usage["source"].as_str() {
+        Some("claude-native-usage") => valid(usage),
+        Some("antigravity-native-usage") => usage["groups"].as_array()
+            .is_some_and(|groups| !groups.is_empty() && groups.iter().all(valid)),
+        _ => false,
+    }
+}
 
 pub(crate) fn binding(backend: &str, config: &impl Serialize) -> String {
     crate::hash(&json!([backend, config]).to_string())
@@ -200,76 +228,56 @@ struct Entry {
     scope: String,
     usage: Value,
     durable: bool,
+    write_pending: bool,
+    read_failed_at: Option<Instant>,
 }
 pub(crate) struct Snapshots {
     root: PathBuf,
     slots: Mutex<HashMap<String, Entry>>,
+    errors: Mutex<HashMap<String, String>>,
 }
 impl Snapshots {
     pub(crate) fn new(root: &Path) -> Self {
         Self {
             root: root.into(),
             slots: Mutex::new(HashMap::new()),
+            errors: Mutex::new(HashMap::new()),
         }
     }
-    fn path(&self, id: &str) -> PathBuf {
-        self.root
-            .join(format!("quota-snapshot-v1-{}.json", crate::hash(id)))
-    }
-    fn disk(&self, id: &str, scope: &str) -> Option<Value> {
-        let path = self.path(id);
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.len() > LIMIT {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > LIMIT {
-            return None;
-        }
-        let v: Value = serde_json::from_slice(&bytes).ok()?;
-        if v["version"] != 1 || v["binding"] != id || v["scope"] != scope {
-            return None;
-        }
+    fn disk(&self, id: &str, scope: &str) -> anyhow::Result<Option<Value>> {
+        let Some(v) = crate::storage::Database::open(&self.root)?.record(crate::storage::Domain::Quota, id)?
+            else { return Ok(None) };
+        if v["binding"] != id || v["scope"] != scope { return Ok(None); }
+        validate_storage(&v)?;
         let mut usage = v["usage"].clone();
-        let valid = |g: &Value| {
-            g["observedAtMs"]
-                .as_u64()
-                .is_some_and(|at| at <= crate::now_ms() + 30_000 && pair(g, at))
-        };
-        match usage["source"].as_str()? {
-            "claude-native-usage" if valid(&usage) => {
-                usage["historical"] = json!(true);
-            }
-            "antigravity-native-usage" => {
-                let groups = usage.get_mut("groups")?.as_array_mut()?;
-                groups.retain(valid);
-                if groups.is_empty() {
-                    return None;
-                }
-                for g in groups {
-                    g["historical"] = json!(true);
-                }
-            }
-            _ => return None,
+        if usage.is_null() { return Ok(None); }
+        usage["historical"] = json!(true);
+        if let Some(groups) = usage.get_mut("groups").and_then(Value::as_array_mut) {
+            for group in groups { group["historical"] = json!(true); }
         }
-        Some(usage)
+        Ok(Some(usage))
     }
-    fn save(&self, id: &str, e: &Entry) {
-        let record = json!({"version":1,"binding":id,"scope":if e.durable{&e.scope}else{""},"usage":if e.durable{&e.usage}else{&Value::Null}});
-        let ok = serde_json::to_vec(&record).is_ok_and(|b| {
-            b.len() as u64 <= LIMIT && crate::settings::atomic_write(&self.path(id), &b).is_ok()
-        });
-        if !ok {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "quota.snapshot_write_failed",
-                json!({}),
-            );
-        }
+    pub(crate) fn error(&self, id: &str) -> Value {
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).get(id)
+            .map(|message| crate::cache::failure("storage_failed", message.clone())).unwrap_or(Value::Null)
+    }
+    fn save(&self, id: &str, e: &mut Entry) {
+        // 用户要求完整额度跨升级保留：这是业务观测记录，不进入普通缓存的容量/72 小时淘汰。
+        // 已有明确的新观测或清除意图后，不再用重读的旧磁盘值覆盖它。
+        e.read_failed_at = None;
+        let record = json!({"binding":id,"scope":e.scope,"usage":e.usage});
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(serde_json::to_vec(&record)?.len() as u64 <= LIMIT, "完整额度记录超过 256 KiB");
+            crate::storage::Database::open(&self.root)?.set_record(crate::storage::Domain::Quota, id,
+                (e.durable && e.usage.is_object()).then_some(record))
+        })();
+        e.write_pending = result.is_err();
+        let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = result {
+            errors.insert(id.into(), format!("完整额度记录保存失败：{error:#}"));
+            let _ = crate::diagnostic_log::append_diagnostic_log("quota.snapshot_write_failed",
+                json!({"error":format!("{error:#}")}));
+        } else { errors.remove(id); }
     }
     // 只由实例已核对的身份选择磁盘记录；无可核对账号时不跨进程恢复，也不从网页接收缓存路径或账号。
     pub(crate) fn bind(&self, id: &str, scope: &str, durable: bool) -> Value {
@@ -277,17 +285,30 @@ impl Snapshots {
         if let Some(e) = slots.get(id)
             && e.scope == scope
             && e.durable == durable
+            && e.read_failed_at.is_none_or(|at| at.elapsed() < crate::cache::QUOTA_REFRESH)
         {
             return e.usage.clone();
         }
-        let on_disk = durable.then(|| self.disk(id, scope)).flatten();
-        let e = Entry {
+        // 读取失败的空值不是已确认的空记录；复用 60 秒退避后重读，不新增 CLI 查询或改变原采集时间。
+        let loaded = if durable { self.disk(id, scope) } else { Ok(None) };
+        let read_failed = loaded.is_err();
+        let on_disk = loaded.unwrap_or_else(|error| {
+            self.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(),
+                format!("完整额度记录读取失败，原记录未覆盖：{error:#}"));
+            None
+        });
+        if !read_failed {
+            self.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        }
+        let mut e = Entry {
             scope: scope.into(),
             usage: on_disk.unwrap_or(Value::Null),
             durable,
+            write_pending: false,
+            read_failed_at: read_failed.then(Instant::now),
         };
-        if durable && e.usage.is_null() && self.path(id).exists() {
-            self.save(id, &e);
+        if durable && e.usage.is_null() && !read_failed {
+            self.save(id, &mut e);
         }
         let result = e.usage.clone();
         slots.insert(id.into(), e);
@@ -313,7 +334,7 @@ impl Snapshots {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = slots.get_mut(id).filter(|e| e.scope == scope) {
             e.usage = Value::Null;
-            if e.durable || self.path(id).exists() {
+            if e.durable {
                 self.save(id, e);
             }
         }
@@ -327,9 +348,12 @@ impl Snapshots {
         let next = merge(&e.usage, new, details);
         if next != e.usage {
             e.usage = next;
-            if e.durable {
-                self.save(id, e);
-            }
+            e.write_pending = e.durable;
+        }
+        // 用户要求保留完整观测：磁盘恢复后，相同结果也要补存；补存不得改变采集时间或跨账号重试。
+        // 读取失败不设 write_pending，不能把“读不到”的空值作为待写数据删除原记录。
+        if e.write_pending {
+            self.save(id, e);
         }
         e.usage.clone()
     }
@@ -343,6 +367,51 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_failed_quota_write_can_retry_identical_data_without_changing_collection_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Snapshots::new(directory.path());
+        store.bind("instance", "account", true);
+        let record = json!({"source":"claude-native-usage","observedAtMs":crate::now_ms(),
+            "fiveHour":{"usedPercentage":10,"resetsAt":null},
+            "sevenDay":{"usedPercentage":20,"resetsAt":null}});
+        let blocked = crate::storage::block_writes_for_tests(directory.path());
+        let first = store.publish("instance", "account", &record, false);
+        assert_eq!(store.error("instance")["kind"], "storage_failed");
+        drop(blocked);
+        assert_eq!(store.publish("instance", "account", &record, false), first);
+        assert!(store.error("instance").is_null(), "内容相同也必须补存上次失败的记录");
+        let restored = Snapshots::new(directory.path()).bind("instance", "account", true);
+        assert_eq!(restored["observedAtMs"], record["observedAtMs"]);
+        assert_eq!(restored["fiveHour"], record["fiveHour"]);
+    }
+
+    #[test]
+    fn boundary_quota_read_failure_never_turns_into_a_pending_empty_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = crate::storage::Database::open(directory.path()).unwrap();
+        let broken = json!({"binding":"instance","scope":"account","usage":{
+            "source":"claude-native-usage","observedAtMs":crate::now_ms(),
+            "fiveHour":{"usedPercentage":10,"resetsAt":null}}});
+        database.set_record(crate::storage::Domain::Quota, "instance", Some(broken.clone())).unwrap();
+        let store = Snapshots::new(directory.path());
+        assert!(store.bind("instance", "account", true).is_null());
+        assert!(store.publish("instance", "account", &broken["usage"], false).is_null());
+        assert_eq!(store.error("instance")["kind"], "storage_failed");
+        assert_eq!(database.record(crate::storage::Domain::Quota, "instance").unwrap(), Some(broken.clone()));
+        let mut restored = broken;
+        restored["usage"]["sevenDay"] = json!({"usedPercentage":20,"resetsAt":null});
+        database.set_record(crate::storage::Domain::Quota, "instance", Some(restored.clone())).unwrap();
+        assert!(store.bind("instance", "account", true).is_null(), "失败后不能因轮询立即重读");
+        store.slots.lock().unwrap().get_mut("instance").unwrap().read_failed_at =
+            Some(Instant::now() - crate::cache::QUOTA_REFRESH - std::time::Duration::from_secs(1));
+        let loaded = store.bind("instance", "account", true);
+        assert_eq!(loaded["observedAtMs"], restored["usage"]["observedAtMs"]);
+        assert_eq!(loaded["sevenDay"], restored["usage"]["sevenDay"]);
+        assert_eq!(loaded["historical"], true);
+        assert!(store.error("instance").is_null());
+    }
 
     #[test]
     fn quota_snapshot_survives_restart_without_mixing_periods_accounts_or_timestamps() {

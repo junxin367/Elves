@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 // - 距上次读取超过 60 秒（与网页 claudeUsageRefreshMs 一致）即重新经原生 CLI 读取：已有保留结果时先返回并在后台刷新，
 //   响应带 refreshing 让网页提前复查；没有可显示结果时等待本次读取。失败同样按 60 秒退避，不反复启动 CLI。
 // 本地统计详情同样 60 秒刷新、72 小时保留。网页 features/composer/claude-usage.js 的刷新周期与显示上限须同步核对。
-const USAGE_REFRESH: Duration = Duration::from_secs(60);
-const USAGE_RETENTION_MS: u64 = 72 * 60 * 60 * 1000;
+const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
+const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,6 +92,9 @@ impl Claude {
                 }
             }
         }
+        let storage_error = self.quota_snapshots.error(&crate::quota_snapshot::binding("claude", &config));
+        let failure = if response["queryError"].is_null() { &storage_error } else { &response["queryError"] };
+        response["cacheStatus"] = crate::cache::usage_status(&response["usage"], failure, response["refreshing"] == true);
         Ok(response)
     }
 
@@ -150,6 +153,8 @@ impl Claude {
         let binding = crate::quota_snapshot::binding("claude", config);
         let mut scope = None;
         let mut unavailable = false;
+        let mut query_error = Value::Null;
+        crate::cache::load(crate::cache::Kind::ClaudeQuota);
         let usage = match native_usage(config, |account| {
             scope = Some(self.bind_quota_account(config, account, early));
         })
@@ -157,6 +162,7 @@ impl Claude {
         {
             Ok((value, account_email)) => {
                 unavailable = value["rate_limits_available"] == false;
+                if unavailable { query_error = crate::cache::failure("unsupported", "所属 Claude CLI 未提供当前授权的额度信息"); }
                 let mut usage =
                     normalize_usage_with_account(&value, now_ms(), account_email.as_deref());
                 if usage.is_object()
@@ -169,8 +175,15 @@ impl Claude {
                 usage
             }
             // 旧 CLI、不适用的认证或读取失败均保持未知；不回退到凭据读取、HTTP 或第三方服务。
-            Err(_) => Value::Null,
+            Err(failure) => {
+                crate::cache::failed(crate::cache::Kind::ClaudeQuota);
+                query_error = crate::cache::failure("query_failed", format!("{failure:#}"));
+                Value::Null
+            },
         };
+        if query_error.is_null() && !crate::quota_snapshot::complete(&usage) {
+            query_error = crate::cache::failure("incomplete", "所属 Claude CLI 没有返回同次完整的 5h / 7d 额度，已保留上次记录");
+        }
         let mut cache = self.subscription_usage_cache.lock().await;
         let scope = scope.or_else(|| {
             cache
@@ -192,7 +205,7 @@ impl Claude {
         } else {
             Value::Null
         };
-        let response = json!({"ok":true,"backend":"claude","instanceId":instance,"accountScope":scope,"usage":usage,"invalidate":unavailable});
+        let response = json!({"ok":true,"backend":"claude","instanceId":instance,"accountScope":scope,"usage":usage,"invalidate":unavailable,"queryError":query_error});
         let retained = Some(response.clone());
         cache.insert(
             instance,
@@ -332,7 +345,7 @@ fn cached_usage(
             response["refreshing"] = json!(true);
             (Some(response), true)
         }
-        Some(response) => (Some(response.clone()), false),
+        Some(response) => { crate::cache::hit(crate::cache::Kind::ClaudeQuota); (Some(response.clone()), false) },
         // 只读设备只看保留结果，不能因此启动可能加载用户配置的 CLI；刷新周期内的失败按退避返回未知。
         None if !allow_probe || recent => (
             Some(
@@ -852,9 +865,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let claude = Claude::new(directory.path()).unwrap();
         let config = WslConfig::default();
-        let response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
+        let mut response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
             "usage":{"source":"claude-native-usage","observedAtMs":now_ms(),
                 "fiveHour":{"usedPercentage":24,"resetsAt":null},"sevenDay":{"usedPercentage":0,"resetsAt":null}}});
+        response["cacheStatus"] = json!({"state":"fresh","observedAtMs":response["usage"]["observedAtMs"],"refreshing":false,"error":null});
         claude.subscription_usage_cache.lock().await.insert(
             config.instance_id(),
             CachedUsage {
@@ -984,9 +998,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let claude = Claude::new(directory.path()).unwrap();
         let config = WslConfig::default();
-        let response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
+        let mut response = json!({"ok":true,"backend":"claude","instanceId":config.instance_id(),
             "usage":{"source":"claude-native-usage","observedAtMs":now_ms(),
                 "fiveHour":{"usedPercentage":24,"resetsAt":now_ms()+9000000}}});
+        response["cacheStatus"] = json!({"state":"fresh","observedAtMs":response["usage"]["observedAtMs"],"refreshing":false,"error":null});
         claude.subscription_usage_cache.lock().await.insert(
             config.instance_id(),
             CachedUsage {

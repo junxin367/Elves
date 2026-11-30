@@ -69,21 +69,28 @@ pub(super) struct Selection {
     pub revision: u64,
 }
 
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let selections: BTreeMap<String, Selection> = serde_json::from_value(value.clone())?;
+    for (thread, selection) in selections {
+        anyhow::ensure!(!thread.is_empty() && !selection.instance_id.is_empty(), "会话权限记录缺少身份");
+        let backend = if selection.instance_id.starts_with("claude") { "claude" }
+            else if selection.instance_id.starts_with("antigravity") { "antigravity" } else { "codex" };
+        validate_mode(backend, &json!(selection.mode))?;
+    }
+    Ok(())
+}
+
 pub(super) struct SessionPermissions {
-    path: PathBuf,
+    storage: crate::storage::Database,
     selections: Mutex<BTreeMap<String, Selection>>,
 }
 
 impl SessionPermissions {
     pub fn open(directory: &Path) -> anyhow::Result<Self> {
-        let path = directory.join("remote-session-permissions.json");
-        let selections = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error.into()),
-        };
+        let storage = crate::storage::Database::open(directory)?;
+        let selections = storage.load(crate::storage::Domain::Permissions)?;
         Ok(Self {
-            path,
+            storage,
             selections: Mutex::new(selections),
         })
     }
@@ -114,9 +121,8 @@ impl SessionPermissions {
                 revision,
             },
         );
-        let bytes = serde_json::to_vec(&next)?;
         let permit = authorization.prepare_dispatch().await?;
-        permit.commit(|| crate::settings::atomic_write(&self.path, &bytes))?;
+        permit.commit(|| self.storage.write(crate::storage::Domain::Permissions, &next))?;
         *selections = next;
         Ok(revision)
     }

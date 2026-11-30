@@ -2758,7 +2758,7 @@ function usageBarPercent(trigger, windowName) {
 }
 
 function claudeUsageHarness() {
-  const requests = [], timers = new Map(), nodes = [], visibility = [];
+  const requests = [], timers = new Map(), nodes = [], visibility = [], notices = [];
   let tick = Date.parse("2026-11-12T08:00:00Z"), timerId = 0;
   const makeElement = (tag, className = "", textContent = "") => ({
     tag, className, textContent, dataset: {}, style: {}, attributes: {}, children: [], hidden: false, isConnected: true,
@@ -2788,6 +2788,7 @@ function claudeUsageHarness() {
     $: selector => selector === "#claude-usage" ? trigger : null, element: makeElement,
     icon: name => makeElement("span", `ui-icon ${name}`),
     closePopup() {}, closeComposerMenus() {},
+    notice: (message, error, owner) => notices.push({ message, error, owner }),
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     api(path, payload, id, signal, options) {
@@ -2802,8 +2803,26 @@ function claudeUsageHarness() {
   const usage = (percent = 24) => ({ source: "claude-native-usage", observedAtMs: tick, subscriptionType: "max",
     fiveHour: { usedPercentage: percent, resetsAt: new Date(tick + 2 * 3600000 + 18 * 60000).toISOString() },
     sevenDay: { usedPercentage: 52, resetsAt: (tick + 3 * 86400000 + 6 * 3600000) / 1000 } });
-  return { context, trigger, timers, requests, nodes, visibility, usage, advance: milliseconds => { tick += milliseconds; } };
+  return { context, trigger, timers, requests, nodes, visibility, notices, usage, advance: milliseconds => { tick += milliseconds; } };
 }
+
+test("额度缓存失败说明保留原记录、去重通知，恢复与换实例后不复用旧错误", () => {
+  const h = claudeUsageHarness(), state = { value: h.usage(), key: "claude:wsl:a" };
+  h.context.claudeUsageState = state;
+  const result = { cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" } } };
+  h.context.receiveUsageStatus(state, result);
+  h.context.receiveUsageStatus(state, result);
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.notices[0].owner(), true);
+  assert.equal(state.value.fiveHour.usedPercentage, 24);
+  assert.equal(state.value.observedAtMs, h.usage().observedAtMs);
+  h.context.receiveUsageStatus(state, { cacheStatus: { error: null } });
+  assert.equal(state.failure, null);
+  h.context.receiveUsageStatus(state, result);
+  assert.equal(h.notices.length, 2);
+  h.context.claudeUsageState = { key: "claude:wsl:b" };
+  assert.equal(h.notices[0].owner(), false);
+});
 
 test("Claude 额度区分缺失、真实 0%、非法和过期窗口，秒数与 ISO 重置时间一致", () => {
   const { context, usage, advance } = claudeUsageHarness();

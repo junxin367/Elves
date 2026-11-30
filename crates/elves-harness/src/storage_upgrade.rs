@@ -1,0 +1,1513 @@
+//! 仅由安装程序调用的 Harness 格式升级。业务启动不得调用本模块来兼容旧数据。
+//! 程序替换与数据库切换不是同一事务，因此先落盘恢复清单，未提交时禁止新程序接受业务写入。
+use anyhow::{Context, ensure};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use crate::storage::{self, Domain};
+
+const MAX_JSON: u64 = 64 * 1024 * 1024;
+const DONE: &str = storage::COMPLETION_MARKER;
+
+// 迁移不能像普通 Value 解析那样静默接受重复键，否则重复会话/请求身份会在校验前丢失。
+struct CheckedValue;
+impl<'de> Deserialize<'de> for CheckedValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CheckedValue;
+            fn expecting(&self, output: &mut std::fmt::Formatter) -> std::fmt::Result {
+                output.write_str("字段唯一的 JSON 数据")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(CheckedValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                while sequence.next_element::<CheckedValue>()?.is_some() {}
+                Ok(CheckedValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = HashSet::new();
+                while let Some((key, _)) = map.next_entry::<String, CheckedValue>()? {
+                    if !keys.insert(key) {
+                        return Err(serde::de::Error::custom(
+                            "数据包含重复字段或记录身份，未自动选择覆盖值",
+                        ));
+                    }
+                }
+                Ok(CheckedValue)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub already_current: bool,
+    pub backup_directory: PathBuf,
+    pub imported_records: BTreeMap<String, usize>,
+    pub invalidated_caches: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Operation {
+    root: String,
+    relative: String,
+    before: Option<String>,
+    after: Option<String>,
+    backup: String,
+    staged: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Pending {
+    version: u32,
+    id: String,
+    phase: String,
+    state_directory: PathBuf,
+    install_directory: Option<PathBuf>,
+    operations: Vec<Operation>,
+}
+
+fn safe_relative(value: &str) -> anyhow::Result<&Path> {
+    let path = Path::new(value);
+    ensure!(
+        !value.is_empty() && path.components().all(|p| matches!(p, Component::Normal(_))),
+        "迁移清单包含越界路径"
+    );
+    Ok(path)
+}
+
+fn regular(path: &Path) -> anyhow::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && !storage::is_link(&meta),
+                "迁移来源不是普通文件：{}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn digest(path: &Path) -> anyhow::Result<Option<String>> {
+    if !regular(path)? {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = file.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&buffer[..len]);
+    }
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
+fn json_file(path: &Path) -> anyhow::Result<Option<Value>> {
+    if !regular(path)? {
+        return Ok(None);
+    }
+    ensure!(
+        path.metadata()?.len() <= MAX_JSON,
+        "迁移文件超过 64 MiB：{}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_JSON + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_JSON,
+        "迁移文件读取期间超过大小限制"
+    );
+    serde_json::from_slice::<CheckedValue>(&bytes)
+        .with_context(|| format!("旧业务记录损坏：{}", path.display()))?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn sync_parent(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    File::open(path.parent().context("迁移目标缺少父目录")?)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
+    ensure!(regular(source)?, "安装暂存文件缺失");
+    let parent = target.parent().context("安装目标缺少父目录")?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".elves-upgrade-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut from = File::open(source)?;
+        let mut to = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        std::io::copy(&mut from, &mut to)?;
+        to.flush()?;
+        to.sync_all()?;
+        drop(to);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+            };
+            use windows::core::PCWSTR;
+            let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(from.as_ptr()),
+                    PCWSTR(to.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }?;
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(&temp, target)?;
+        sync_parent(target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn lock(directory: &Path, name: &str) -> anyhow::Result<File> {
+    let path = directory.join(name);
+    regular(&path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock_exclusive()
+        .with_context(|| format!("Harness 尚有使用者，不能开始安装迁移：{name}"))?;
+    Ok(file)
+}
+
+impl Pending {
+    fn backup_dir(&self) -> anyhow::Result<PathBuf> {
+        ensure!(uuid::Uuid::parse_str(&self.id).is_ok(), "升级批次身份无效");
+        let path = self
+            .state_directory
+            .join("migrations")
+            .join(format!("harness-storage-{}", self.id));
+        match path.symlink_metadata() {
+            Ok(metadata) => ensure!(
+                metadata.is_dir() && !storage::is_link(&metadata),
+                "升级备份路径不是普通目录"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("无法核对升级备份目录"),
+        }
+        Ok(path)
+    }
+
+    fn target(&self, operation: &Operation) -> anyhow::Result<PathBuf> {
+        let root = match operation.root.as_str() {
+            "state" => &self.state_directory,
+            "install" => self
+                .install_directory
+                .as_ref()
+                .context("升级清单缺少安装目录")?,
+            _ => anyhow::bail!("升级清单目标域无效"),
+        };
+        let relative = safe_relative(&operation.relative)?;
+        let allowed = if operation.root == "install" {
+            matches!(
+                operation.relative.as_str(),
+                "elves.exe" | "elves-manager.exe"
+            )
+        } else {
+            let first = relative
+                .components()
+                .next()
+                .unwrap()
+                .as_os_str()
+                .to_string_lossy();
+            matches!(
+                first.as_ref(),
+                "harness.db"
+                    | storage::FORMAT_MARKER
+                    | "claude-session-turns"
+                    | "antigravity-session-turns"
+                    | "remote-harness-task-records.json"
+                    | "remote-access-receipts.journal"
+                    | "remote-claude-sessions.json.pre-sharding"
+                    | "claude-public-model-prices.json"
+            ) || first.starts_with("quota-snapshot-v1-") && first.ends_with(".json")
+                || Domain::ALL
+                    .iter()
+                    .any(|d| d.legacy_file() == Some(first.as_ref()))
+        };
+        ensure!(allowed, "迁移目标不在 Harness 数据范围");
+        let target = root.join(relative);
+        let mut parent = target.parent();
+        while let Some(path) = parent.filter(|p| *p != root) {
+            match path.symlink_metadata() {
+                Ok(meta) => ensure!(
+                    meta.is_dir() && !storage::is_link(&meta),
+                    "迁移目录存在符号链接或非目录"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("无法核对迁移目标目录"),
+            }
+            parent = path.parent();
+        }
+        Ok(target)
+    }
+
+    fn add(
+        &mut self,
+        root: &str,
+        relative: &str,
+        replacement: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            !self
+                .operations
+                .iter()
+                .any(|o| o.root == root && o.relative == relative),
+            "迁移目标重复：{relative}"
+        );
+        let index = self.operations.len();
+        let mut operation = Operation {
+            root: root.into(),
+            relative: relative.into(),
+            before: None,
+            after: None,
+            backup: format!("before-{index}"),
+            staged: format!("after-{index}"),
+        };
+        let target = self.target(&operation)?;
+        operation.before = digest(&target)?;
+        let backup_dir = self.backup_dir()?;
+        if operation.before.is_some() {
+            replace_file(&target, &backup_dir.join(&operation.backup))?;
+            ensure!(
+                digest(&backup_dir.join(&operation.backup))? == operation.before,
+                "迁移备份校验失败"
+            );
+        }
+        if let Some(replacement) = replacement {
+            replace_file(replacement, &backup_dir.join(&operation.staged))?;
+            operation.after = digest(&backup_dir.join(&operation.staged))?;
+        }
+        self.operations.push(operation);
+        Ok(())
+    }
+
+    fn capture(&mut self, relative: &str) -> anyhow::Result<Option<PathBuf>> {
+        safe_relative(relative)?;
+        let backup_dir = self.backup_dir()?;
+        if let Some(operation) = self
+            .operations
+            .iter()
+            .find(|op| op.root == "state" && op.relative == relative)
+        {
+            return Ok(operation
+                .before
+                .as_ref()
+                .map(|_| backup_dir.join(&operation.backup)));
+        }
+        // 缺失也登记指纹：转换期间新出现的同名业务文件不能被静默跳过。
+        self.add("state", relative, None)?;
+        let operation = self.operations.last().unwrap();
+        Ok(operation
+            .before
+            .as_ref()
+            .map(|_| backup_dir.join(&operation.backup)))
+    }
+
+    fn json_source(&mut self, relative: &str) -> anyhow::Result<Option<Value>> {
+        let Some(backup) = self.capture(relative)? else {
+            return Ok(None);
+        };
+        // 转换只读固定备份；最终核对的是备份时的源指纹，不能漏掉读完后、备份前的改动。
+        json_file(&backup).with_context(|| format!("旧记录 {relative} 无法转换"))
+    }
+
+    fn stage_json(&mut self, relative: &str, value: &Value) -> anyhow::Result<()> {
+        let index = if let Some(index) = self
+            .operations
+            .iter()
+            .position(|op| op.root == "state" && op.relative == relative)
+        {
+            ensure!(
+                self.operations[index].after.is_none(),
+                "迁移目标重复：{relative}"
+            );
+            index
+        } else {
+            self.add("state", relative, None)?;
+            self.operations.len() - 1
+        };
+        let staged = self.backup_dir()?.join(&self.operations[index].staged);
+        crate::settings::atomic_write(&staged, &serde_json::to_vec(value)?)?;
+        self.operations[index].after = digest(&staged)?;
+        Ok(())
+    }
+
+    fn activation_order(&self) -> Vec<&Operation> {
+        let mut operations: Vec<_> = self.operations.iter().collect();
+        operations.sort_by_key(|operation| {
+            if operation.root == "install" {
+                0
+            } else if operation.after.is_none() {
+                3
+            } else if operation.relative == storage::FILE {
+                2
+            } else {
+                1
+            }
+        });
+        operations
+    }
+
+    fn manifest(&self) -> Value {
+        json!({
+            "version": self.version,
+            "id": self.id,
+            "stateDirectory": self.state_directory,
+            "installDirectory": self.install_directory,
+            "operations": self.operations,
+        })
+    }
+
+    fn verify_manifest(&self) -> anyhow::Result<()> {
+        let existing = json_file(&self.backup_dir()?.join("manifest.json"))?
+            .context("升级备份清单缺失，未自动恢复或解除保护")?;
+        ensure!(
+            existing == self.manifest(),
+            "升级恢复记录与固定备份清单不一致，未改动数据"
+        );
+        Ok(())
+    }
+
+    fn persist(&self) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_JSON,
+            "升级恢复清单超过读取上限，未开始启用新版"
+        );
+        // 用户要求安装阶段完成迁移：成功后仍保留原路径与前后指纹，备份不能只剩无法识别的编号文件。
+        // 此清单固定描述同一批次；实时阶段只以根目录 pending 为准，不能从备份清单发起自动降级。
+        let manifest = self.manifest();
+        let path = self.backup_dir()?.join("manifest.json");
+        if let Some(existing) = json_file(&path)? {
+            ensure!(existing == manifest, "升级备份清单已被修改，未覆盖原记录");
+        } else {
+            crate::settings::atomic_write(&path, &serde_json::to_vec(&manifest)?)?;
+        }
+        crate::settings::atomic_write(&self.state_directory.join(storage::UPGRADE_PENDING), &bytes)
+    }
+
+    fn verify_sources(&self) -> anyhow::Result<()> {
+        for operation in &self.operations {
+            ensure!(
+                digest(&self.target(operation)?)? == operation.before,
+                "迁移期间来源已变化，未启用新版：{}",
+                operation.relative
+            );
+        }
+        Ok(())
+    }
+
+    fn apply(&self) -> anyhow::Result<()> {
+        self.verify_sources()?;
+        let backup = self.backup_dir()?;
+        // 用户要求失败保留完整旧组合：先装入能识别 pending 的程序，数据启用后才归档旧源文件。
+        for operation in self.activation_order() {
+            let target = self.target(operation)?;
+            if let Some(expected) = &operation.after {
+                let staged = backup.join(safe_relative(&operation.staged)?);
+                ensure!(
+                    digest(&staged)?.as_ref() == Some(expected),
+                    "迁移暂存文件校验失败"
+                );
+                replace_file(&staged, &target)?;
+            } else if operation.before.is_some() {
+                std::fs::remove_file(&target)?;
+                sync_parent(&target)?;
+            }
+            ensure!(digest(&target)? == operation.after, "迁移目标校验失败");
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> anyhow::Result<()> {
+        // 仅恢复未提交批次：新版被 pending 标记阻止启动，不能覆盖已经接受新业务写入的数据。
+        ensure!(self.phase != "committed", "已经启用的新版不允许自动降级");
+        let backup = self.backup_dir()?;
+        // 恢复前先核对全部目标和所需原件，避免发现后面的损坏时已经还原了前面的文件。
+        for operation in &self.operations {
+            let current = digest(&self.target(operation)?)?;
+            ensure!(
+                current == operation.before || current == operation.after,
+                "恢复目标被其他程序修改，请保留现场：{}",
+                operation.relative
+            );
+            if current != operation.before
+                && let Some(expected) = &operation.before
+            {
+                ensure!(
+                    digest(&backup.join(safe_relative(&operation.backup)?))?.as_ref()
+                        == Some(expected),
+                    "旧版备份校验失败，未开始恢复"
+                );
+            }
+        }
+        // 先恢复旧数据，最后恢复旧程序；旧程序不认识新 pending 标记，不能提前恢复并让它读到半套数据。
+        for operation in self.activation_order().into_iter().rev() {
+            let target = self.target(operation)?;
+            let current = digest(&target)?;
+            if current == operation.before {
+                continue;
+            }
+            ensure!(
+                current == operation.after,
+                "恢复目标被其他程序修改，请保留现场：{}",
+                operation.relative
+            );
+            if let Some(expected) = &operation.before {
+                let source = backup.join(safe_relative(&operation.backup)?);
+                ensure!(
+                    digest(&source)?.as_ref() == Some(expected),
+                    "旧版备份校验失败"
+                );
+                replace_file(&source, &target)?;
+            } else if current.is_some() {
+                std::fs::remove_file(&target)?;
+                sync_parent(&target)?;
+            }
+            ensure!(
+                digest(&target)? == operation.before,
+                "旧版恢复校验失败，未解除升级保护"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn recover(state: &Path, install: Option<&Path>) -> anyhow::Result<()> {
+    let marker = state.join(storage::UPGRADE_PENDING);
+    let Some(value) = json_file(&marker)? else {
+        return Ok(());
+    };
+    let pending: Pending = serde_json::from_value(value)?;
+    ensure!(
+        pending.version == 1
+            && pending.state_directory == state
+            && pending.install_directory.as_deref() == install,
+        "未完成升级的用户或安装目录不匹配"
+    );
+    ensure!(
+        matches!(pending.phase.as_str(), "prepared" | "committed"),
+        "无法识别升级阶段，未自动恢复或覆盖数据"
+    );
+    // 用户要求未知/损坏状态保留现场：不能仅凭一份可解析的 pending 就恢复或开放业务。
+    pending.verify_manifest()?;
+    if pending.phase != "committed" {
+        pending.rollback()?;
+    } else {
+        for operation in &pending.operations {
+            ensure!(
+                digest(&pending.target(operation)?)? == operation.after,
+                "已提交升级的目标发生变化，未解除保护：{}",
+                operation.relative
+            );
+        }
+    }
+    std::fs::remove_file(&marker)?;
+    sync_parent(&marker)?;
+    Ok(())
+}
+
+fn read_receipts(pending: &mut Pending) -> anyhow::Result<Option<Value>> {
+    let snapshot = pending.json_source("remote-access-receipts.json")?;
+    let journal = pending.capture("remote-access-receipts.journal")?;
+    if snapshot.is_none() && journal.is_none() {
+        return Ok(None);
+    }
+    let mut records = snapshot.unwrap_or_else(|| json!({}));
+    let map = records.as_object_mut().context("旧回执主存档必须是对象")?;
+    if let Some(journal) = journal {
+        ensure!(
+            journal.metadata()?.len() <= MAX_JSON,
+            "回执日志超过迁移大小限制"
+        );
+        let bytes = std::fs::read(&journal)?;
+        let parts: Vec<_> = bytes.split(|b| *b == b'\n').collect();
+        for (index, line) in parts.iter().enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let entry: Value = match serde_json::from_slice::<CheckedValue>(line) {
+                Ok(_) => serde_json::from_slice(line)?,
+                // 只忽略没有换行终止、且解析器明确判断为未写完的末行；非法 JSON 或未知版本不吞掉。
+                Err(e) if index + 1 == parts.len() && !bytes.ends_with(b"\n") && e.is_eof() => {
+                    break;
+                }
+                Err(e) => return Err(e).context("旧回执日志损坏，未开始迁移"),
+            };
+            ensure!(entry["v"] == 1, "不支持的回执日志版本");
+            let key = entry["key"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .context("回执日志缺少请求身份")?;
+            if entry["receipt"].is_null() {
+                map.remove(key);
+            } else {
+                map.insert(key.into(), entry["receipt"].clone());
+            }
+        }
+    }
+    for (key, value) in map.iter() {
+        let receipt: crate::Receipt = serde_json::from_value(value.clone())?;
+        ensure!(
+            *key == format!("{}:{}", receipt.device_id, receipt.request_id),
+            "回执身份与主键不一致"
+        );
+        ensure!(
+            matches!(
+                receipt.state.as_str(),
+                "pending" | "unknown" | "completed" | "failed"
+            ),
+            "不支持的回执状态，未改写原记录"
+        );
+    }
+    Ok(Some(records))
+}
+
+fn migrate_claude(pending: &mut Pending, value: &mut Value) -> anyhow::Result<()> {
+    crate::claude::validate_storage(value)?;
+    for (id, conversation) in value["conversations"]
+        .as_object_mut()
+        .context("Claude 会话目录损坏")?
+    {
+        let canonical = id.strip_prefix("claude-").is_some_and(|native| {
+            uuid::Uuid::parse_str(native).is_ok_and(|uuid| uuid.hyphenated().to_string() == native)
+        });
+        let object = conversation
+            .as_object_mut()
+            .context("Claude 会话记录损坏")?;
+        object.remove("nativeJobId");
+        // 与当前正文适配器一致：只有规范 ID 才作为侧文件名，其他已支持身份保留内联正文，不重命名或丢弃。
+        if canonical && object.get("shared") == Some(&Value::Bool(true)) {
+            let relative = format!("claude-session-turns/{id}.json");
+            let inline = object.get("turns").cloned().unwrap_or_else(|| json!([]));
+            let mut turns = if inline.as_array().is_some_and(|v| !v.is_empty()) {
+                inline
+            } else {
+                pending.json_source(&relative)?.unwrap_or_else(|| json!([]))
+            };
+            for turn in turns.as_array_mut().context("Claude 正文不是轮次数组")? {
+                if let Some(items) = turn["items"].as_array_mut() {
+                    items.retain(|item| {
+                        item["_nativePreview"] != true
+                            && !item["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("native-live-"))
+                    });
+                }
+            }
+            object.insert(
+                "lastTurnStatus".into(),
+                turns
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .map_or(Value::Null, |turn| turn["status"].clone()),
+            );
+            if object["lastTurnStatus"].is_null() {
+                object.insert("lastTurnStatus".into(), json!(""));
+            }
+            object.insert("turns".into(), json!([]));
+            pending.stage_json(&relative, &turns)?;
+        }
+    }
+    crate::claude::validate_storage(value)
+}
+
+fn upgrade_prices(mut value: Value) -> Option<Value> {
+    if value["source"] != crate::public_prices::SOURCE {
+        return None;
+    }
+    // 只转换已知的无标记旧表。不能把未来格式套上当前版本号后继续计价；原件仍由迁移备份保留。
+    if value
+        .get("format")
+        .is_some_and(|format| format.as_u64() != Some(crate::public_prices::FORMAT))
+    {
+        return None;
+    }
+    let models = crate::public_prices::normalize(&value["models"])?;
+    if value["format"] != crate::public_prices::FORMAT {
+        // 已知旧表可能缺计价字段，安装时转成当前格式并要求下次采集；不伪造新的采集时间。
+        value["needsRefresh"] = json!(true);
+    }
+    value["format"] = json!(crate::public_prices::FORMAT);
+    value["models"] = models;
+    Some(value)
+}
+
+fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()> {
+    let state = pending.state_directory.clone();
+    ensure!(
+        !storage::missing_database(&state)?,
+        "Harness 主库缺失但仍有格式标记或恢复记录，未覆盖数据"
+    );
+    storage::check_format_marker(&state)?;
+    if regular(&state.join(storage::FILE))? {
+        let connection = storage::open_connection(&state.join(storage::FILE), false)?;
+        let check: String = connection.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "现有 Harness 数据库完整性校验失败");
+        for domain in Domain::ALL {
+            storage::read_document(&connection, domain)?;
+        }
+        pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
+        report.already_current = true;
+        return Ok(());
+    }
+    let staged_db = pending.backup_dir()?.join("database.new");
+    let mut connection = storage::open_connection(&staged_db, true)?;
+    for domain in Domain::ALL {
+        let Some(file) = domain.legacy_file() else {
+            continue;
+        };
+        let value = if domain == Domain::Receipts {
+            read_receipts(pending)?
+        } else {
+            pending.json_source(file)?
+        };
+        let Some(mut value) = value else { continue };
+        if domain == Domain::Codex {
+            let object = value.as_object_mut().context("Codex 主存档不是对象")?;
+            object.remove("taskRecords");
+            crate::codex::validate_storage(&value)?;
+        } else if domain == Domain::Claude {
+            migrate_claude(pending, &mut value)?;
+        } else if domain == Domain::Antigravity {
+            crate::antigravity::validate_storage(&value)?;
+        } else if domain == Domain::SharedSettings {
+            crate::shared_settings::validate_storage(&value)?;
+        } else if domain == Domain::InstancePreferences {
+            crate::instance_settings::validate_storage(&value)?;
+        } else if domain == Domain::Permissions {
+            crate::permissions::validate_storage(&value)?;
+        } else if domain == Domain::Naming {
+            crate::conversation_naming::validate_storage(&value)?;
+        } else if domain == Domain::Priority {
+            let _: Vec<String> =
+                serde_json::from_value(value.clone()).context("优先事项名单损坏，未启用新版")?;
+        } else if matches!(
+            domain,
+            Domain::ClaudeDeletions | Domain::AntigravityDeletions
+        ) {
+            let records: BTreeMap<String, crate::session_deletion::Record> =
+                serde_json::from_value(value.clone())?;
+            ensure!(
+                records.iter().all(|(id, record)| id == &record.thread_id
+                    && !record.instance_id.is_empty()
+                    && !record.native_ids.is_empty()
+                    && record
+                        .native_ids
+                        .iter()
+                        .all(|native| uuid::Uuid::parse_str(native).is_ok())
+                    && record.thread_ids.contains(id)
+                    && record.payload_hash.len() == 64
+                    && matches!(record.state.as_str(), "pending" | "deleted" | "cleaned")),
+                "删除保护记录无效，未启用新版"
+            );
+        }
+        storage::replace_document(&mut connection, domain, &value, None)?;
+        ensure!(
+            storage::read_document(&connection, domain)? == Some(value.clone()),
+            "迁移回读校验失败：{file}"
+        );
+        report.imported_records.insert(
+            domain.name().into(),
+            storage::record_count(&connection, domain)?,
+        );
+    }
+    for entry in std::fs::read_dir(&state)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("quota-snapshot-v1-") || !name.ends_with(".json") {
+            continue;
+        }
+        let mut record = pending.json_source(&name)?.context("完整额度来源消失")?;
+        ensure!(record["version"] == 1, "不支持的完整额度快照版本");
+        let binding = record["binding"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("额度快照缺少实例绑定")?
+            .to_owned();
+        ensure!(
+            name == format!("quota-snapshot-v1-{}.json", crate::hash(&binding)),
+            "额度快照文件与实例绑定不符"
+        );
+        crate::quota_snapshot::validate_storage(&record)?;
+        record.as_object_mut().unwrap().remove("version");
+        let mut values =
+            storage::read_document(&connection, Domain::Quota)?.unwrap_or_else(|| json!({}));
+        values.as_object_mut().unwrap().insert(binding, record);
+        storage::replace_document(&mut connection, Domain::Quota, &values, None)?;
+        *report.imported_records.entry("quota".into()).or_default() += 1;
+    }
+    for name in [
+        "remote-access-receipts.journal",
+        "remote-harness-task-records.json",
+        "remote-claude-sessions.json.pre-sharding",
+    ] {
+        pending.capture(name)?;
+    }
+    let prices = state.join("claude-public-model-prices.json");
+    if regular(&prices)? {
+        let backup = pending
+            .capture("claude-public-model-prices.json")?
+            .context("公开价格缓存来源消失")?;
+        match json_file(&backup).ok().flatten().and_then(upgrade_prices) {
+            Some(prices) => pending.stage_json("claude-public-model-prices.json", &prices)?,
+            None => {
+                report.invalidated_caches += 1;
+            }
+        }
+    }
+    let check: String = connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    ensure!(check == "ok", "迁移数据库完整性校验失败");
+    connection.close().map_err(|(_, e)| e)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&staged_db)?
+        .sync_all()?;
+    pending.add("state", storage::FILE, Some(&staged_db))?;
+    pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
+    Ok(())
+}
+
+fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> {
+    ensure!(
+        state.is_absolute(),
+        "安装迁移必须指定实际用户的绝对数据目录"
+    );
+    std::fs::create_dir_all(state)?;
+    let state = state.canonicalize()?;
+    let install = package
+        .map(|(install, _)| {
+            ensure!(install.is_absolute(), "安装目录必须是绝对路径");
+            std::fs::create_dir_all(install)?;
+            Ok::<_, anyhow::Error>(install.canonicalize()?)
+        })
+        .transpose()?;
+    std::fs::create_dir_all(state.join("migrations"))?;
+    let migrations = state.join("migrations").symlink_metadata()?;
+    ensure!(
+        migrations.is_dir() && !storage::is_link(&migrations),
+        "迁移备份目录不能是符号链接"
+    );
+    // 同时阻止当前库使用者与尚未支持新存储锁的旧 Harness 服务重新启动。
+    let _service = lock(&state, "harness-service.lock")?;
+    let _storage = lock(&state, storage::USE_LOCK)?;
+    recover(&state, install.as_deref())?;
+    let mut pending = Pending {
+        version: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        phase: "prepared".into(),
+        state_directory: state.clone(),
+        install_directory: install,
+        operations: Vec::new(),
+    };
+    let backup_directory = pending.backup_dir()?;
+    std::fs::create_dir(&backup_directory)?;
+    let mut report = Report {
+        backup_directory,
+        ..Report::default()
+    };
+    prepare_data(&mut pending, &mut report)?;
+    if let Some((_, staged)) = package {
+        for name in ["elves.exe", "elves-manager.exe"] {
+            ensure!(regular(&staged.join(name))?, "安装包缺少 {name}");
+            pending.add("install", name, Some(&staged.join(name)))?;
+        }
+    }
+    // 先验证备份和原数据未改变，再写启动阻断标记。直到 committed，任何失败都恢复旧组合。
+    pending.verify_sources()?;
+    pending.persist()?;
+    if let Err(failure) = pending.apply() {
+        match pending.rollback() {
+            Ok(()) => {
+                let marker = state.join(storage::UPGRADE_PENDING);
+                std::fs::remove_file(&marker)?;
+                sync_parent(&marker)?;
+                return Err(failure).context("安装迁移失败，已保留旧程序和旧数据");
+            }
+            Err(recovery) => anyhow::bail!(
+                "安装迁移失败：{failure:#}；恢复未完成：{recovery:#}。请保留备份并重新运行安装程序"
+            ),
+        }
+    }
+    pending.phase = "committed".into();
+    pending.persist()?;
+    crate::settings::atomic_write(&state.join(DONE), &serde_json::to_vec(&report)?)?;
+    let marker = state.join(storage::UPGRADE_PENDING);
+    std::fs::remove_file(&marker)?;
+    sync_parent(&marker)?;
+    Ok(report)
+}
+
+/// 安装器必须在旧客户端退出后调用；迁移、程序替换和数据启用由同一份可恢复清单管理。
+pub fn install(
+    state: &Path,
+    install_directory: &Path,
+    package_directory: &Path,
+) -> anyhow::Result<Report> {
+    run(state, Some((install_directory, package_directory)))
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_fixture(state: &Path) -> anyhow::Result<Report> {
+    run(state, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_recovery_rejects_a_pending_plan_that_disagrees_with_its_manifest() {
+        for damage in ["pending", "missing-manifest", "changed-manifest"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("remote-shared-settings.json");
+            std::fs::write(&path, b"old").unwrap();
+            let mut pending = pending(directory.path());
+            pending
+                .stage_json("remote-shared-settings.json", &json!({"new":true}))
+                .unwrap();
+            pending.persist().unwrap();
+            pending.apply().unwrap();
+            let active = std::fs::read(&path).unwrap();
+            if damage == "pending" {
+                let mut damaged = serde_json::to_value(&pending).unwrap();
+                damaged["operations"] = json!([]);
+                std::fs::write(
+                    directory.path().join(storage::UPGRADE_PENDING),
+                    damaged.to_string(),
+                )
+                .unwrap();
+            } else {
+                let manifest = pending.backup_dir().unwrap().join("manifest.json");
+                if damage == "missing-manifest" {
+                    std::fs::remove_file(manifest).unwrap();
+                } else {
+                    std::fs::write(manifest, b"{}").unwrap();
+                }
+            }
+            assert!(recover(&pending.state_directory, None).is_err(), "{damage}");
+            assert!(directory.path().join(storage::UPGRADE_PENDING).exists());
+            assert_eq!(std::fs::read(&path).unwrap(), active);
+        }
+    }
+
+    #[test]
+    fn boundary_committed_recovery_does_not_unlock_modified_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("remote-shared-settings.json");
+        std::fs::write(&path, b"old").unwrap();
+        let mut pending = pending(directory.path());
+        pending
+            .stage_json("remote-shared-settings.json", &json!({"new":true}))
+            .unwrap();
+        pending.persist().unwrap();
+        pending.apply().unwrap();
+        pending.phase = "committed".into();
+        pending.persist().unwrap();
+        let active = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"changed-after-commit").unwrap();
+        assert!(recover(&pending.state_directory, None).is_err());
+        assert!(directory.path().join(storage::UPGRADE_PENDING).exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"changed-after-commit");
+        std::fs::write(&path, active).unwrap();
+        recover(&pending.state_directory, None).unwrap();
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn boundary_rollback_preflights_every_target_before_restoring_any_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("remote-shared-settings.json");
+        let second = directory.path().join("remote-instance-preferences.json");
+        std::fs::write(&first, b"first-before").unwrap();
+        std::fs::write(&second, b"second-before").unwrap();
+        let mut pending = pending(directory.path());
+        pending
+            .stage_json("remote-shared-settings.json", &json!({"first":"after"}))
+            .unwrap();
+        pending
+            .stage_json(
+                "remote-instance-preferences.json",
+                &json!({"second":"after"}),
+            )
+            .unwrap();
+        pending.persist().unwrap();
+        pending.apply().unwrap();
+        let second_after = std::fs::read(&second).unwrap();
+        std::fs::write(&first, b"changed-externally").unwrap();
+        assert!(pending.rollback().is_err());
+        assert_eq!(std::fs::read(&first).unwrap(), b"changed-externally");
+        assert_eq!(
+            std::fs::read(second).unwrap(),
+            second_after,
+            "不能先恢复一个文件再发现其他文件已被改动"
+        );
+    }
+
+    #[test]
+    fn boundary_existing_database_is_checked_beyond_sqlite_page_integrity() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = storage::Database::open(directory.path()).unwrap();
+        database
+            .write(Domain::Codex, &json!({"threadPins":["keep"]}))
+            .unwrap();
+        drop(database);
+        let connection = rusqlite::Connection::open(directory.path().join(storage::FILE)).unwrap();
+        connection
+            .execute("DELETE FROM document_shapes WHERE domain='codex'", [])
+            .unwrap();
+        drop(connection);
+        let original = std::fs::read(directory.path().join(storage::FILE)).unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert_eq!(
+            std::fs::read(directory.path().join(storage::FILE)).unwrap(),
+            original
+        );
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn boundary_future_price_cache_is_invalidated_and_its_original_is_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let price = json!({"format":999,"source":crate::public_prices::SOURCE,
+            "fetchedAtMs":123,"models":{"sample":{"input_cost_per_token":0.00001}}});
+        let filename = "claude-public-model-prices.json";
+        std::fs::write(directory.path().join(filename), price.to_string()).unwrap();
+        let report = migrate_fixture(directory.path()).unwrap();
+        assert_eq!(report.invalidated_caches, 1);
+        assert!(!directory.path().join(filename).exists());
+        let manifest = json_file(&report.backup_directory.join("manifest.json"))
+            .unwrap()
+            .unwrap();
+        let operation = manifest["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["relative"] == filename)
+            .unwrap();
+        assert_eq!(
+            json_file(
+                &report
+                    .backup_directory
+                    .join(operation["backup"].as_str().unwrap())
+            )
+            .unwrap(),
+            Some(price)
+        );
+    }
+
+    fn receipt(state: &str) -> Value {
+        serde_json::to_value(crate::Receipt {
+            device_id: "device".into(),
+            request_id: "request".into(),
+            payload_hash: "a".repeat(64),
+            created_at_ms: 123,
+            state: state.into(),
+            result: Some(json!({"messageId":"native-message"})),
+            compacted: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn installer_replays_receipts_without_changing_identity_or_discarding_unknown_results() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("remote-access-receipts.json"),
+            json!({"device:request":receipt("pending")}).to_string(),
+        )
+        .unwrap();
+        let journal = format!(
+            "{}\n{{\"v\":1,\"key\":\"unfinished\"",
+            json!({
+            "v":1,"key":"device:request","receipt":receipt("unknown")})
+        );
+        std::fs::write(
+            directory.path().join("remote-access-receipts.journal"),
+            journal,
+        )
+        .unwrap();
+        migrate_fixture(directory.path()).unwrap();
+        let value = storage::read_only(directory.path(), Domain::Receipts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(value["device:request"], receipt("unknown"));
+        assert!(
+            !directory
+                .path()
+                .join("remote-access-receipts.json")
+                .exists()
+        );
+        assert!(
+            !directory
+                .path()
+                .join("remote-access-receipts.journal")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn invalid_completed_journal_lines_and_future_versions_stop_before_activation() {
+        for text in ["{\"v\":2,\"key\":\"d:r\"}\n", "{broken}\n", "{broken\n{}\n"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("remote-access-receipts.journal");
+            std::fs::write(&path, text).unwrap();
+            assert!(migrate_fixture(directory.path()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert!(!directory.path().join(storage::FILE).exists());
+            assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+        }
+    }
+
+    #[test]
+    fn old_quota_pairs_keep_collection_time_scope_and_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let at = crate::now_ms() - 10 * 86_400_000;
+        let usage = json!({"source":"claude-native-usage","observedAtMs":at,
+            "fiveHour":{"usedPercentage":12,"resetsAt":at+18_000_000},
+            "sevenDay":{"usedPercentage":38,"resetsAt":at+604_800_000}});
+        let record =
+            json!({"version":1,"binding":"instance-binding","scope":"account-scope","usage":usage});
+        let file = format!("quota-snapshot-v1-{}.json", crate::hash("instance-binding"));
+        std::fs::write(directory.path().join(&file), record.to_string()).unwrap();
+        migrate_fixture(directory.path()).unwrap();
+        let database = storage::Database::open(directory.path()).unwrap();
+        let restored = database
+            .record(Domain::Quota, "instance-binding")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored["usage"], usage);
+        assert_eq!(restored["scope"], "account-scope");
+        assert!(!directory.path().join(file).exists());
+    }
+
+    #[test]
+    fn migration_requires_exclusive_access_and_never_reimports_over_new_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = storage::Database::open(directory.path()).unwrap();
+        database
+            .write(Domain::Codex, &json!({"threadPins":["new"]}))
+            .unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        drop(database);
+        assert!(migrate_fixture(directory.path()).unwrap().already_current);
+        assert_eq!(
+            storage::read_only(directory.path(), Domain::Codex)
+                .unwrap()
+                .unwrap()["threadPins"],
+            json!(["new"])
+        );
+    }
+
+    #[test]
+    fn completed_upgrade_preserves_backup_mapping_and_blocks_missing_database_recreation() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = br#"{"threadPins":["keep"]}"#;
+        let filename = "remote-harness-state.json";
+        std::fs::write(directory.path().join(filename), original).unwrap();
+        let report = migrate_fixture(directory.path()).unwrap();
+        let manifest = json_file(&report.backup_directory.join("manifest.json"))
+            .unwrap()
+            .unwrap();
+        assert!(manifest.get("phase").is_none());
+        let operation = manifest["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["relative"] == filename)
+            .unwrap();
+        let backup = report
+            .backup_directory
+            .join(operation["backup"].as_str().unwrap());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            digest(&backup).unwrap().unwrap(),
+            operation["before"].as_str().unwrap()
+        );
+        assert!(directory.path().join(storage::FORMAT_MARKER).is_file());
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+
+        std::fs::remove_file(directory.path().join(storage::FILE)).unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert!(!directory.path().join(storage::FILE).exists());
+        // 即使格式标记意外丢失，成功升级报告仍证明此处已有数据，不能重新导入空状态。
+        std::fs::remove_file(directory.path().join(storage::FORMAT_MARKER)).unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert!(!directory.path().join(storage::FILE).exists());
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+    }
+
+    #[test]
+    fn existing_database_marker_is_verified_and_registered_by_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(storage::Database::open(directory.path()).unwrap());
+        std::fs::remove_file(directory.path().join(storage::FORMAT_MARKER)).unwrap();
+        assert!(migrate_fixture(directory.path()).unwrap().already_current);
+        assert_eq!(
+            json_file(&directory.path().join(storage::FORMAT_MARKER)).unwrap(),
+            Some(storage::format_marker())
+        );
+        std::fs::write(
+            directory.path().join(storage::FORMAT_MARKER),
+            br#"{"format":999}"#,
+        )
+        .unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert_eq!(
+            std::fs::read(directory.path().join(storage::FORMAT_MARKER)).unwrap(),
+            br#"{"format":999}"#
+        );
+    }
+
+    fn pending(directory: &Path) -> Pending {
+        let value = Pending {
+            version: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            phase: "prepared".into(),
+            state_directory: directory.canonicalize().unwrap(),
+            install_directory: None,
+            operations: Vec::new(),
+        };
+        std::fs::create_dir_all(value.backup_dir().unwrap()).unwrap();
+        value
+    }
+
+    #[test]
+    fn conversion_uses_the_backup_and_detects_source_changes_or_new_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("remote-harness-state.json");
+        std::fs::write(&source, br#"{"threadPins":["old"]}"#).unwrap();
+        let mut pending = pending(directory.path());
+        let snapshot = pending
+            .json_source("remote-harness-state.json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot["threadPins"], json!(["old"]));
+        std::fs::write(&source, br#"{"threadPins":["changed"]}"#).unwrap();
+        assert!(pending.verify_sources().is_err());
+        assert_eq!(
+            pending
+                .json_source("remote-harness-state.json")
+                .unwrap()
+                .unwrap(),
+            snapshot
+        );
+
+        std::fs::write(&source, br#"{"threadPins":["old"]}"#).unwrap();
+        assert!(
+            pending
+                .json_source("remote-instance-preferences.json")
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            directory.path().join("remote-instance-preferences.json"),
+            b"{}",
+        )
+        .unwrap();
+        assert!(pending.verify_sources().is_err());
+    }
+
+    #[test]
+    fn a_program_replacement_failure_does_not_retire_legacy_data_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let installed = directory.path().join("installed");
+        std::fs::create_dir(&installed).unwrap();
+        let source = directory.path().join("remote-harness-state.json");
+        std::fs::write(&source, b"old-data").unwrap();
+        std::fs::write(installed.join("elves.exe"), b"old-program").unwrap();
+        let package = directory.path().join("new-program");
+        std::fs::write(&package, b"new-program").unwrap();
+        let mut pending = pending(directory.path());
+        pending.install_directory = Some(installed.clone());
+        pending.capture("remote-harness-state.json").unwrap();
+        pending.add("install", "elves.exe", Some(&package)).unwrap();
+        let program = pending.operations.last().unwrap();
+        std::fs::write(
+            pending.backup_dir().unwrap().join(&program.staged),
+            b"damaged",
+        )
+        .unwrap();
+        pending.persist().unwrap();
+        assert!(pending.apply().is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"old-data");
+        assert_eq!(
+            std::fs::read(installed.join("elves.exe")).unwrap(),
+            b"old-program"
+        );
+        pending.rollback().unwrap();
+    }
+
+    #[test]
+    fn duplicate_record_keys_are_rejected_without_losing_the_original() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("remote-harness-state.json");
+        let bytes = br#"{"localProjects":{"same":{"path":"one"},"same":{"path":"two"}}}"#;
+        std::fs::write(&source, bytes).unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        assert!(!directory.path().join(storage::FILE).exists());
+    }
+
+    #[test]
+    fn malformed_priority_records_are_not_activated_as_an_unreadable_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("harness-recent-priority.json");
+        let bytes = br#"["valid-id",{"id":"unexpected-object"}]"#;
+        std::fs::write(&source, bytes).unwrap();
+        assert!(migrate_fixture(directory.path()).is_err());
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        assert!(!directory.path().join(storage::FILE).exists());
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn interrupted_activation_blocks_runtime_and_restores_the_old_combination() {
+        let directory = tempfile::tempdir().unwrap();
+        let installed = directory.path().join("installed");
+        std::fs::create_dir(&installed).unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(installed.join(name), b"old-program").unwrap();
+        }
+        let package = directory.path().join("new-program");
+        std::fs::write(&package, b"new-program").unwrap();
+        let path = directory.path().join("remote-harness-state.json");
+        let original = br#"{"threadPins":["keep"]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut pending = pending(directory.path());
+        pending.install_directory = Some(installed.clone());
+        prepare_data(&mut pending, &mut Report::default()).unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            pending.add("install", name, Some(&package)).unwrap();
+        }
+        pending.persist().unwrap();
+        pending.apply().unwrap();
+        assert!(!path.exists());
+        assert!(directory.path().join(storage::FILE).is_file());
+        assert_eq!(
+            std::fs::read(installed.join("elves.exe")).unwrap(),
+            b"new-program"
+        );
+        assert!(storage::Database::open(directory.path()).is_err());
+        recover(
+            &pending.state_directory,
+            pending.install_directory.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        for name in ["elves.exe", "elves-manager.exe"] {
+            assert_eq!(std::fs::read(installed.join(name)).unwrap(), b"old-program");
+        }
+        assert!(!directory.path().join(storage::FILE).exists());
+        assert!(!directory.path().join(storage::FORMAT_MARKER).exists());
+        assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn installation_activates_programs_and_data_and_keeps_backups_after_reinstall() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let installed = directory.path().join("installed");
+        let package = directory.path().join("package");
+        for path in [&state, &installed, &package] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(
+            state.join("remote-harness-state.json"),
+            br#"{"threadPins":["old"]}"#,
+        )
+        .unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(installed.join(name), format!("old-{name}")).unwrap();
+            std::fs::write(package.join(name), format!("new-{name}")).unwrap();
+        }
+        let report = install(&state, &installed, &package).unwrap();
+        let manifest = json_file(&report.backup_directory.join("manifest.json"))
+            .unwrap()
+            .unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            assert_eq!(
+                std::fs::read(installed.join(name)).unwrap(),
+                format!("new-{name}").as_bytes()
+            );
+            let operation = manifest["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|operation| operation["root"] == "install" && operation["relative"] == name)
+                .unwrap();
+            assert_eq!(
+                std::fs::read(
+                    report
+                        .backup_directory
+                        .join(operation["backup"].as_str().unwrap())
+                )
+                .unwrap(),
+                format!("old-{name}").as_bytes()
+            );
+        }
+        let database = storage::Database::open(&state).unwrap();
+        assert_eq!(
+            database.read(Domain::Codex).unwrap().unwrap()["threadPins"],
+            json!(["old"])
+        );
+        database
+            .write(Domain::Codex, &json!({"threadPins":["new-write"]}))
+            .unwrap();
+        drop(database);
+        assert!(
+            install(&state, &installed, &package)
+                .unwrap()
+                .already_current
+        );
+        assert_eq!(
+            storage::read_only(&state, Domain::Codex).unwrap().unwrap()["threadPins"],
+            json!(["new-write"])
+        );
+        assert!(report.backup_directory.join("manifest.json").is_file());
+        assert!(state.join(DONE).is_file());
+        assert!(!state.join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn partial_activation_rolls_back_but_external_changes_are_not_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("remote-shared-settings.json");
+        let second = directory.path().join("remote-instance-preferences.json");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        let mut pending = pending(directory.path());
+        pending
+            .stage_json("remote-shared-settings.json", &json!({"new":1}))
+            .unwrap();
+        pending
+            .stage_json("remote-instance-preferences.json", &json!({"new":2}))
+            .unwrap();
+        std::fs::write(
+            pending
+                .backup_dir()
+                .unwrap()
+                .join(&pending.operations[1].staged),
+            b"damaged",
+        )
+        .unwrap();
+        pending.persist().unwrap();
+        assert!(pending.apply().is_err());
+        pending.rollback().unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        std::fs::write(&first, b"external").unwrap();
+        assert!(pending.rollback().is_err());
+        assert_eq!(std::fs::read(first).unwrap(), b"external");
+    }
+
+    #[test]
+    fn invalid_business_data_never_replaces_installed_programs() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let installed = directory.path().join("installed");
+        let package = directory.path().join("package");
+        for path in [&state, &installed, &package] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(state.join("remote-harness-state.json"), b"{broken").unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(installed.join(name), b"old").unwrap();
+            std::fs::write(package.join(name), b"new").unwrap();
+        }
+        assert!(install(&state, &installed, &package).is_err());
+        assert_eq!(std::fs::read(installed.join("elves.exe")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(installed.join("elves-manager.exe")).unwrap(),
+            b"old"
+        );
+        assert!(!state.join(storage::FILE).exists());
+    }
+
+    #[test]
+    fn migration_paths_cannot_escape_user_data_or_change_proxy_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let pending = pending(directory.path());
+        for name in [
+            "../outside",
+            "C:/outside",
+            "settings.json",
+            "remote-access-key.json",
+        ] {
+            let operation = Operation {
+                root: "state".into(),
+                relative: name.into(),
+                before: None,
+                after: None,
+                backup: "b".into(),
+                staged: "a".into(),
+            };
+            assert!(pending.target(&operation).is_err(), "{name}");
+        }
+    }
+}

@@ -17,7 +17,7 @@ impl CodexHarness {
         }
         // 用户要求只有明确转后台的原生任务才进入列表和历史。当前公开协议只有运行终端身份，
         // 普通同步命令也会短暂出现，不能按 processId、执行时间或轮次结束推定后台身份。
-        // 旧 task_records 缺少这项证据，保留存档原样但不展示；读取也不再查询终端或补写记录。
+        // 旧 taskRecords 已由安装程序归档，业务不读取或展示；读取也不再查询终端或补写记录。
         let mut result = json!({
             "ok":true,"threadId":thread,"supported":false,"reason":UNAVAILABLE
         });
@@ -49,9 +49,14 @@ impl CodexHarness {
         thread: &str,
         records: Vec<Value>,
     ) -> anyhow::Result<()> {
-        self.store.lock().await.commit(|data| {
-            data.task_records.insert(thread.to_owned(), records);
-            Ok(())
-        })
+        let directory = self.store.lock().await.directory.clone();
+        let path = directory.join("migrations/test-background-records.json");
+        let mut archive: Value = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(error.into()),
+        };
+        archive[thread] = json!(records);
+        crate::settings::atomic_write(&path, &serde_json::to_vec(&archive)?)
     }
 }

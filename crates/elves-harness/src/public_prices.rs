@@ -21,14 +21,14 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde_json::{Map, Value};
 
-const SOURCE: &str =
+pub(crate) const SOURCE: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-/// 沿用原文件名：升级后直接复用已有缓存，回退旧版本时旧代码也能读取（它只认 source、fetchedAtMs、models）。
+/// 当前格式仍沿用此缓存文件名；旧格式只由安装迁移转换。
 const FILE: &str = "claude-public-model-prices.json";
-/// 当前精简格式。没有该标记的文件来自旧版本，可能缺推理单价和地域倍率，只作兜底并立即尝试刷新。
-const FORMAT: u64 = 2;
-const TTL_MS: u64 = 24 * 60 * 60 * 1000;
-const RETRY: Duration = Duration::from_secs(5 * 60);
+/// 当前精简格式；正常读取不解析旧格式。
+pub(crate) const FORMAT: u64 = 2;
+const TTL_MS: u64 = crate::cache::PRICE_MAX_AGE_MS;
+const RETRY: Duration = crate::cache::PRICE_RETRY;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// 文件时间允许比本机时钟超前的误差（与原实现相同）；超出时按已过期处理。
 const CLOCK_SKEW_MS: u64 = 30_000;
@@ -145,6 +145,7 @@ where
     {
         let state = lock_state(&entry);
         if !state.due(crate::now_ms()) {
+            crate::cache::hit(crate::cache::Kind::PublicPrices);
             return state.models.clone();
         }
     }
@@ -163,14 +164,17 @@ where
         let mut state = lock_state(&entry);
         // 等锁期间其他调用可能已下载成功或刚失败，复查后再决定是否联网。
         if !state.due(crate::now_ms()) {
+            crate::cache::hit(crate::cache::Kind::PublicPrices);
             return state.models.clone();
         }
         state.attempted = Some(Instant::now());
     }
+    crate::cache::load(crate::cache::Kind::PublicPrices);
     let Ok(models) = fetch()
         .await
         .and_then(|raw| normalize(&raw).context("公开模型价格表不含可用价格"))
     else {
+        crate::cache::failed(crate::cache::Kind::PublicPrices);
         return lock_state(&entry).models.clone();
     };
     let fetched_at = crate::now_ms();
@@ -191,28 +195,27 @@ where
     models
 }
 
-/// 读取磁盘缓存：返回（视为下载时间的毫秒值，精简后的表）。旧格式或时间超前过多的文件下载时间记为 0，
-/// 表照常可用，但会立即尝试刷新。
+/// 读取当前格式缓存；时间超前过多时按过期处理，不改变真实采集时间。
 async fn read_cache(path: &Path, now: u64) -> Option<(u64, Value)> {
     let metadata = tokio::fs::metadata(path).await.ok()?;
     if metadata.len() > MAX_BYTES as u64 {
         return None;
     }
     let value: Value = serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()?;
-    if value["source"] != SOURCE {
+    if value["source"] != SOURCE || value["format"] != FORMAT {
         return None;
     }
-    // 旧版本写过完整原表，也写过缺字段的精简表；读入时统一按当前规则精简。
+    // 当前缓存仅保留计价所需字段。
     let models = normalize(&value["models"])?;
     let fetched_at = value["fetchedAtMs"]
         .as_u64()
-        .filter(|at| value["format"] == FORMAT && *at <= now + CLOCK_SKEW_MS)
+        .filter(|at| value["needsRefresh"] != true && *at <= now + CLOCK_SKEW_MS)
         .unwrap_or(0);
     Some((fetched_at, models))
 }
 
 /// 只保留数值价格规则，丢弃说明、能力等其他字段；负数、非有限数和过长的名称一律丢弃。
-fn normalize(value: &Value) -> Option<Value> {
+pub(crate) fn normalize(value: &Value) -> Option<Value> {
     let mut models = Map::new();
     for (name, row) in value.as_object()? {
         if name.len() > 256
@@ -401,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_or_expired_cache_is_a_fallback_until_a_refresh_succeeds() {
+    async fn installed_or_expired_cache_is_a_fallback_until_a_refresh_succeeds() {
         let directory = tempfile::tempdir().unwrap();
         // 旧版本写的精简表：没有 format 标记，缺推理单价。
         let legacy = json!({"sample-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000005}});
@@ -409,6 +412,8 @@ mod tests {
             directory.path(),
             json!({"source":SOURCE,"fetchedAtMs":crate::now_ms(),"models":legacy}),
         );
+        crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
+        assert_eq!(saved(directory.path())["format"], FORMAT);
         let offline = || async { anyhow::Result::<Value>::Err(anyhow::anyhow!("offline")) };
         let kept = refresh(directory.path(), offline).await;
         assert_eq!(*kept, legacy, "下载失败时沿用旧表，不能删除可用价格");

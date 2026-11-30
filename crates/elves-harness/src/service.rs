@@ -174,11 +174,10 @@ fn not_running_status(endpoint_state: &str) -> Value {
 }
 
 fn claude_execution_active(directory: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(directory.join("remote-claude-sessions.json")) else {
-        return false;
-    };
-    let Ok(saved) = serde_json::from_slice::<Value>(&bytes) else {
-        return true;
+    let saved = match crate::storage::read_only(directory, crate::storage::Domain::Claude) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
     saved["conversations"]
         .as_object()
@@ -188,16 +187,8 @@ fn claude_execution_active(directory: &Path) -> bool {
         .any(|conversation| {
             let native = &conversation["nativeStatus"];
             let tempo = native["tempo"].as_str().unwrap_or_default();
-            // 共享会话的正文已移到侧文件，主存档只保留 `lastTurnStatus`；旧存档仍内联正文，按旧方式读取。
-            let last_status = conversation["lastTurnStatus"]
-                .as_str()
-                .filter(|status| !status.is_empty())
-                .or_else(|| {
-                    conversation["turns"]
-                        .as_array()
-                        .and_then(|turns| turns.last())
-                        .and_then(|turn| turn["status"].as_str())
-                });
+            // 当前存储只使用侧文件元数据；旧内联正文由安装阶段处理。
+            let last_status = conversation["lastTurnStatus"].as_str();
             // 与 Claude 会话的 active() 规则一致：只把当前原生活动或明确等待交互视为执行中，
             // 不能用历史 turn 的 unknown/pending 反推仍在执行，否则旧会话会永久阻塞安装。
             if tempo == "active" || native["sessionStatus"] == "waiting" {
@@ -884,9 +875,7 @@ mod tests {
     #[test]
     fn claude_execution_active_uses_current_native_state_not_stale_history() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("remote-claude-sessions.json");
-        std::fs::write(
-            &path,
+        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "idle": {
@@ -908,8 +897,7 @@ mod tests {
         .unwrap();
         assert!(!claude_execution_active(directory.path()));
 
-        std::fs::write(
-            &path,
+        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "running": {
@@ -929,8 +917,7 @@ mod tests {
         for (last_turn_status, expected) in
             [("inProgress", true), ("completed", false), ("", false)]
         {
-            std::fs::write(
-                &path,
+            crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
                 serde_json::json!({
                     "conversations": {
                         "blocked": {
@@ -952,8 +939,7 @@ mod tests {
             );
         }
 
-        std::fs::write(
-            &path,
+        crate::storage::test_write(directory.path(), crate::storage::Domain::Claude,
             serde_json::json!({
                 "conversations": {
                     "waiting": {
@@ -1119,22 +1105,24 @@ mod tests {
     #[tokio::test]
     async fn controlled_shutdown_exits_service_without_changing_saved_settings() {
         let directory = test_directory();
-        let remote_port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // 隔离测试必须同时避开本机入口和远程入口，不能占用用户正在运行的 Elves 45223。
+        let remote_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let desktop_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let remote_port = remote_listener.local_addr().unwrap().port();
         let mut settings = crate::settings::BackendSettings::default();
         settings.remote_access.enabled = true;
         settings.remote_access.port = remote_port;
+        settings.harness.desktop_port = desktop_listener.local_addr().unwrap().port();
         let settings_path = directory.path().join("settings.json");
         crate::settings::SettingsStore::new(settings_path.clone())
             .save(&settings)
             .unwrap();
         let before = std::fs::read(&settings_path).unwrap();
+        let stderr_path = directory.path().join("worker-stderr.log");
+        drop((remote_listener, desktop_listener));
         let mut child = test_command("runtime_worker", directory.path())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
             .spawn()
             .unwrap();
         #[cfg(windows)]
@@ -1144,7 +1132,8 @@ mod tests {
                 if let Some(endpoint) = active_endpoint(directory.path()).await.unwrap() {
                     return endpoint;
                 }
-                assert!(child.try_wait().unwrap().is_none());
+                assert!(child.try_wait().unwrap().is_none(), "隔离服务启动失败：{}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default());
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -1204,14 +1193,13 @@ mod tests {
     #[tokio::test]
     async fn owned_service_job_stops_service_and_releases_ports() {
         let directory = test_directory();
-        let remote_port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let remote_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let desktop_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let remote_port = remote_listener.local_addr().unwrap().port();
         let mut settings = crate::settings::BackendSettings::default();
         settings.remote_access.enabled = true;
         settings.remote_access.port = remote_port;
+        settings.harness.desktop_port = desktop_listener.local_addr().unwrap().port();
         crate::settings::SettingsStore::new(directory.path().join("settings.json"))
             .save(&settings)
             .unwrap();
@@ -1231,9 +1219,11 @@ mod tests {
             helper.local_addr().unwrap().port(),
         ];
 
+        let stderr_path = directory.path().join("worker-stderr.log");
+        drop((remote_listener, desktop_listener));
         let mut child = test_command("runtime_worker", directory.path())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
             .spawn()
             .unwrap();
         let job = remote_service_job(&child).unwrap();
@@ -1244,7 +1234,7 @@ mod tests {
                 }
                 assert!(
                     child.try_wait().unwrap().is_none(),
-                    "service exited before startup"
+                    "隔离服务启动失败：{}", std::fs::read_to_string(&stderr_path).unwrap_or_default()
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

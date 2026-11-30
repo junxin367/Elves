@@ -174,10 +174,6 @@ struct Conversation {
     // 最后一轮的状态；共享会话的正文移到侧文件后，独立服务判断“是否仍有执行中会话”只能读主存档里的这个字段。
     #[serde(default)]
     last_turn_status: String,
-    // 旧版 Elves 的 daemon 后台任务 ID：新版本不读取、不写入也不清除，只让存档原样往返，
-    // 这样回滚到旧版时它仍能找到自己的后台任务；仍在运行的旧任务按“已在另一个应用中打开”处理。
-    #[serde(default)]
-    native_job_id: String,
     #[serde(default)]
     native_status: Value,
     // 用户要求重连与首次读取仍显示原生最后请求用量；旧存档缺字段时保持未知，不填固定容量。
@@ -587,6 +583,7 @@ struct DiscoveryState {
 }
 
 pub(super) struct Claude {
+    _storage: crate::storage::Database,
     directory: PathBuf,
     pub(crate) deletions: crate::session_deletion::Store,
     discovery: Mutex<HashMap<String, Arc<Mutex<DiscoveryState>>>>,
@@ -652,18 +649,23 @@ fn lazy_flush_delay(last_cost_ms: u64) -> Duration {
     Duration::from_millis(last_cost_ms.saturating_mul(8)).clamp(LAZY_FLUSH_MIN, LAZY_FLUSH_MAX)
 }
 
+// 安装迁移只校验数据，不启动 CLI 或恢复任务。
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let saved: Saved = serde_json::from_value(value.clone())?;
+    for (id, conversation) in saved.conversations.iter() {
+        anyhow::ensure!(id == &conversation.id
+            && conversation.backend == "claude" && Claude::owns_id(id),
+            "Claude 会话类型或身份无效，未改写记录");
+    }
+    Ok(())
+}
+
 impl Claude {
     pub fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        let path = directory.join("remote-claude-sessions.json");
-        let mut saved: Saved = match std::fs::read(path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).context("Claude 会话记录损坏，未覆盖原文件")?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
-            Err(e) => return Err(e.into()),
-        };
-        // 共享会话的正文在侧文件里；旧布局（正文内联在主存档）读完归一化后一次性迁移。
-        let legacy_layout = saved.conversations.load_turns(directory);
+        let storage = crate::storage::Database::open(directory)?;
+        let mut saved: Saved = storage.load(crate::storage::Domain::Claude)?;
+        // 用户要求旧内联正文仅由安装程序迁移；业务只读取当前正文侧文件。
+        saved.conversations.load_turns(directory)?;
         // 服务重启后不自动重发、续跑或批准；原生历史仍由 Claude 的 --resume 读取。
         // 归一化每次加载都会重复且幂等，不记入改动，避免启动后第一次落盘就重写全部正文。
         for conversation in saved.conversations.values_mut_untracked() {
@@ -677,19 +679,6 @@ impl Claude {
                     .as_str()
                     .unwrap_or_default(),
             );
-            if conversation.shared {
-                // 兼容旧版曾被其他状态写入带入的临时记录，升级后只从原生日志恢复正文。
-                for turn in conversation.turns.untracked() {
-                    if let Some(items) = turn["items"].as_array_mut() {
-                        items.retain(|item| {
-                            item["_nativePreview"] != true
-                                && !item["id"]
-                                    .as_str()
-                                    .is_some_and(|id| id.starts_with("native-live-"))
-                        });
-                    }
-                }
-            }
             if !conversation.shared
                 && let Some(turn) = conversation.turns.untracked().last_mut()
                 && turn["status"] == "inProgress"
@@ -698,16 +687,10 @@ impl Claude {
                 turn["error"] = json!({"message":"服务曾重启，请核对历史后继续；未自动重发消息"});
             }
         }
-        if legacy_layout && let Err(failure) = store::migrate_legacy_layout(directory, &mut saved) {
-            // 迁移失败不阻止启动：内存状态完整，下一次落盘会重试迁移。
-            diagnose_event(
-                "claude.store.migrate-failed",
-                json!({"error":failure.to_string()}),
-            );
-        }
         let deletions = crate::session_deletion::Store::new(directory, "claude")?;
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
+            _storage: storage,
             writer: store::Writer::default(),
             flush_scheduled: AtomicBool::new(false),
             flush_cost_ms: AtomicU64::new(0),
@@ -1360,7 +1343,6 @@ impl Claude {
             turns: Turns::default(),
             last_turn_status: String::new(),
             shared: true,
-            native_job_id: String::new(),
             native_status: Value::Null,
             token_usage: Value::Null,
             native_control: Value::Null,
@@ -1583,8 +1565,7 @@ impl Claude {
                 turns: Turns::default(),
                 last_turn_status: String::new(),
                 shared: true,
-                native_job_id: String::new(),
-                native_status: row["nativeStatus"].clone(),
+                    native_status: row["nativeStatus"].clone(),
                 token_usage: Value::Null,
                 native_control: Value::Null,
                 native_clients: BTreeMap::new(),
@@ -2596,7 +2577,6 @@ impl Claude {
             turns: Turns::default(),
             last_turn_status: String::new(),
             shared: false,
-            native_job_id: String::new(),
             native_status: Value::Null,
             token_usage: Value::Null,
             native_control: Value::Null,
@@ -2862,7 +2842,6 @@ impl Claude {
             last_turn_status: String::new(),
             // 用户要求继续共用原版 CLI 会话；待发送消息先由远程服务保存，实际投递时才进入原生会话。
             shared: true,
-            native_job_id: String::new(),
             native_status: Value::Null,
             token_usage: Value::Null,
             native_control: Value::Null,
@@ -5954,7 +5933,6 @@ mod tests {
             deleted: false,
             resumed: true,
             shared: false,
-            native_job_id: String::new(),
             native_status: Value::Null,
             token_usage: Value::Null,
             native_control: Value::Null,
@@ -6692,12 +6670,8 @@ mod tests {
     #[tokio::test]
     async fn native_discovery_from_empty_saved_state_reuses_projects_ids_and_deleted_tombstones() {
         let (directory, service, _) = fixture();
-        assert!(
-            !directory
-                .path()
-                .join("remote-claude-sessions.json")
-                .exists()
-        );
+        assert!(crate::storage::read_only(directory.path(), crate::storage::Domain::Claude)
+            .unwrap().is_none());
         let config = WslConfig::default();
         let native = "38515c78-cbe6-4961-b5b0-6ee76e81876c";
         let cli = "00000000-0000-4000-8000-000000000001";
@@ -7818,7 +7792,7 @@ mod tests {
             .await
             .unwrap();
         let stored: Value = serde_json::from_slice(
-            &std::fs::read(directory.path().join("remote-claude-sessions.json")).unwrap(),
+            &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
         )
         .unwrap();
         // 共享会话的正文在侧文件里，主存档只留空数组。
@@ -7846,11 +7820,9 @@ mod tests {
             .unwrap()
             .push(json!({"id":"native-live-native-user",
                 "type":"agentMessage","text":"legacy terminal fragment"}));
-        std::fs::write(
-            directory.path().join("remote-claude-sessions.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("remote-claude-sessions.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
         let reopened = Claude::new(directory.path())
             .unwrap()
             .conversation(&c.id)
@@ -9487,7 +9459,6 @@ mod tests {
     async fn shared_queue_is_sendable_while_running_and_preserves_native_identity_on_restart() {
         let (directory, service, mut c) = fixture();
         c.shared = true;
-        c.native_job_id = c.native_id[..8].into();
         c.native_status = json!({"tempo":"active"});
         c.queued_messages = vec![json!({"id":"next","text":"继续工作"})];
         let view = c.view();
@@ -9592,9 +9563,7 @@ mod tests {
             .await
             .unwrap();
         // 让主存档写入必然失败（临时文件名每次唯一，不能再靠占住固定临时路径）。
-        let blocker = crate::settings::block_atomic_writes_for_tests(
-            &directory.path().join("remote-claude-sessions.json"),
-        );
+        let blocker = crate::storage::block_writes_for_tests(directory.path());
         let failure = service
             .change(|saved| {
                 let c = saved.conversations.get_mut(&a.id).unwrap();
@@ -9793,23 +9762,20 @@ mod tests {
             "createdAt":1000,"updatedAt":2000,"model":"test-model","effort":"low",
             "nativeStatus":{"tempo":"idle"}}),
         ];
-        let main = directory.path().join("remote-claude-sessions.json");
+        let before = crate::storage::test_changes(directory.path());
 
         service
             .register_native_sessions(&config, &rows, &sidebar)
             .await
             .unwrap();
-        assert!(
-            main.exists(),
-            "新发现的会话要立即落盘：网页 ID 随机生成，崩溃后重新发现会换 ID"
-        );
-        std::fs::remove_file(&main).unwrap();
+        let initial = crate::storage::test_changes(directory.path());
+        assert!(initial > before, "新会话立即持久保存");
         service
             .register_native_sessions(&config, &rows, &sidebar)
             .await
             .unwrap();
         service.flush().await.unwrap();
-        assert!(!main.exists(), "没有变化的发现不能重写存档");
+        assert_eq!(crate::storage::test_changes(directory.path()), initial, "没有变化不更新数据库记录");
 
         let mut changed = rows.clone();
         changed[0]["nativeStatus"] = json!({"tempo":"active"});
@@ -9817,9 +9783,9 @@ mod tests {
             .register_native_sessions(&config, &changed, &sidebar)
             .await
             .unwrap();
-        assert!(!main.exists(), "已有会话的状态更新只合并落盘，不立即写");
+        assert_eq!(crate::storage::test_changes(directory.path()), initial, "状态更新先合并，不立即写");
         service.flush().await.unwrap();
-        assert!(main.exists());
+        assert!(crate::storage::test_changes(directory.path()) > initial);
     }
 
     #[tokio::test]

@@ -1,6 +1,39 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 用户要求旧格式仅在安装阶段迁移；此入口不启动窗口、代理、CLI 或任何会话任务。
+    if std::env::args().any(|arg| arg == "--install-harness-upgrade") {
+        let result = (|| -> anyhow::Result<_> {
+            let arguments: Vec<_> = std::env::args_os().collect();
+            let parameter = |name: &str| -> anyhow::Result<std::path::PathBuf> {
+                let matches: Vec<_> = arguments.iter().enumerate().filter(|(_, arg)| *arg == name).collect();
+                anyhow::ensure!(matches.len() == 1, "安装参数 {name} 缺失或重复");
+                let value = arguments.get(matches[0].0 + 1).ok_or_else(|| anyhow::anyhow!("安装参数 {name} 缺少目录"))?;
+                let path = std::path::PathBuf::from(value);
+                anyhow::ensure!(path.is_absolute(), "安装参数 {name} 必须是绝对目录");
+                Ok(path)
+            };
+            elves_harness::storage_upgrade::install(
+                &elves_core::paths::default_app_state_dir(),
+                &parameter("--install-dir")?,
+                &parameter("--package-dir")?,
+            )
+        })();
+        match result {
+            Ok(report) => {
+                installer_output("Harness 数据校验和程序升级已完成。");
+                installer_output(&format!("升级备份：{}", report.backup_directory.display()));
+                for (kind, count) in report.imported_records {
+                    installer_output(&format!("已核对 {kind}：{count} 条记录"));
+                }
+            }
+            Err(error) => {
+                installer_output(&format!("Harness 升级未完成：{error:#}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // 用户要求在安装包阶段识别旧版目录并单向同步配置与数据到新版 `~/.elves` 目录，
     // 完整保留旧版 CodexElves 程序和目录；由 NSIS 调用此专用模式并按系统代码页输出安装日志。
     if std::env::args().any(|arg| arg == "--migrate-legacy-data") {

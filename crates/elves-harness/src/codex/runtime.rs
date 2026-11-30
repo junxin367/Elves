@@ -11,7 +11,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::execution;
-use super::read_cache::ReadCache;
+use crate::cache::ReadCache;
 use crate::codex_service::{ServiceDispatchGuard, ServiceTransport, spawn_service};
 use crate::service_transport::{WriteFrame, guarded_write};
 
@@ -324,14 +324,7 @@ impl Runtime {
                 method
             }
         });
-        let max_age = match method {
-            "project/list" => Duration::from_secs(30),
-            "model/list" | "config/read" | "account/read" | "configRequirements/read" => {
-                Duration::from_secs(30)
-            }
-            "skills/list" => Duration::from_secs(5),
-            _ => Duration::from_millis(200),
-        };
+        let max_age = crate::cache::native_read_ttl(method);
         let key = serde_json::to_string(&json!([connection.generation, method, params]))?;
         self.reads
             .read(scope, key, max_age, connection.read(method, params.clone()))

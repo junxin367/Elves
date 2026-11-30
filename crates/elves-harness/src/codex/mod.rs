@@ -16,7 +16,6 @@ mod persistent_sides;
 mod projection;
 mod projects;
 mod queue_gate;
-mod read_cache;
 mod reads;
 mod runtime;
 mod settings;
@@ -28,6 +27,11 @@ mod subagents;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let _: store::Data = serde_json::from_value(value.clone())?;
+    Ok(())
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -133,7 +137,7 @@ impl CodexHarness {
         json!({
             "sent":data.sent.len(),
             // 旧后台任务记录已移到单独存档，内存只保留有记录的会话 ID（见 store.rs）。
-            "taskRecordThreads":store.task_record_thread_count(),
+            "storageFormat":crate::storage::FORMAT,
             "compactionDetailThreads":data.compaction_details.len(),
             "compactionDetails":data.compaction_details.values().map(Vec::len).sum::<usize>(),
             "queuedMessages":data.queues.values().map(Vec::len).sum::<usize>(),
@@ -2564,8 +2568,7 @@ input.on('line', line => {
             .await
             .unwrap();
         let side_id = side["threadId"].as_str().unwrap().to_owned();
-        crate::settings::atomic_write(
-            &directory.path().join("remote-shared-settings.json"),
+        crate::storage::test_write(directory.path(), crate::storage::Domain::SharedSettings,
             &serde_json::to_vec(&json!({
                 "revision":1,
                 "values":{"conversationNaming":{
@@ -2618,10 +2621,9 @@ input.on('line', line => {
             .await
             .unwrap();
 
-        let naming_path = directory.path().join("remote-conversation-naming.json");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if let Ok(bytes) = std::fs::read(&naming_path)
+                if let Ok(bytes) = crate::storage::test_read(directory.path(), crate::storage::Domain::Naming)
                     && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
                     && value["records"][&side_id]["side"] == true
                 {
@@ -2632,7 +2634,7 @@ input.on('line', line => {
         })
         .await
         .unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(naming_path).unwrap()).unwrap();
+        let saved: Value = serde_json::from_slice(&crate::storage::test_read(directory.path(), crate::storage::Domain::Naming).unwrap()).unwrap();
         assert_eq!(saved["records"][&side_id]["side"], true);
         controller.harness.enabled.store(false, Ordering::Release);
         controller.harness.release().await;

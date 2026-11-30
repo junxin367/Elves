@@ -44,7 +44,7 @@ impl CodexHarness {
     }
 
     pub(super) async fn persistent_sides_enabled(&self) -> anyhow::Result<bool> {
-        let directory = self.store.lock().await.path.parent().unwrap().to_owned();
+        let directory = self.store.lock().await.directory.clone();
         Ok(crate::instance_settings::persistent_sides_enabled(
             &directory,
             "codex:local",

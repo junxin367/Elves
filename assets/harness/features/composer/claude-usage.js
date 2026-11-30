@@ -6,6 +6,7 @@
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
+import { notice } from "../../ui/notice.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { connected, creating, pageLeaving, selectedId, session, sidebar, thread } from "../../core/state.js";
 import { api } from "../api.js";
@@ -75,10 +76,21 @@ function claudeUsageRefreshDelay(state) {
   return state?.refreshing ? claudeUsageFollowUpMs : claudeUsageRefreshMs;
 }
 const claudeUsageCache = new Map();
+function receiveUsageStatus(state, result) {
+  // 用户要求缓存读取失败说明实际原因，同时保留完整旧记录；同一实例相同失败不随轮询重复提示。
+  const failure = result?.cacheStatus?.error;
+  state.failure = typeof failure?.message === "string" && failure.message
+    ? { kind: failure.kind, message: failure.message } : null;
+  const key = state.failure ? `${state.failure.kind || ""}:${state.failure.message}` : "";
+  if (key && key !== state.failureNoticeKey) {
+    notice(`额度信息异常：${state.failure.message}`, true, () => claudeUsageState === state);
+  }
+  state.failureNoticeKey = key;
+}
 function rememberClaudeUsage(state = claudeUsageState) {
   const owner = privateInputScope(session);
   // AGY 账号资料独立于额度；查询失败或尚无窗口数据时仍可复用，同一结果重新渲染不延期。
-  const usable = entry => claudeUsageAllWindows(entry.value).length || !!entry.profile?.accountEmail
+  const usable = entry => !!entry.failure?.message || claudeUsageAllWindows(entry.value).length || !!entry.profile?.accountEmail
     && Number.isFinite(entry.profileCheckedAt) && Date.now() - entry.profileCheckedAt < claudeUsageMaxAgeMs;
   for (const [key, cached] of claudeUsageCache) {
     if (cached.owner !== owner || !usable(cached)) claudeUsageCache.delete(key);
@@ -89,7 +101,8 @@ function rememberClaudeUsage(state = claudeUsageState) {
     // 用户要求打开时先显示缓存；仅在内存中按授权和实例保存最近有效数据，切会话/前后台不丢失。
     claudeUsageCache.set(state.key, { owner, value: state.value, checkedAt: state.checkedAt,
       accountScope: state.accountScope, profile: state.profile, profileCheckedAt: state.profileCheckedAt,
-      refreshing: state.refreshing === true, details: state.details, detailsRead: state.detailsRead });
+      refreshing: state.refreshing === true, details: state.details, detailsRead: state.detailsRead,
+      failure: state.failure, failureNoticeKey: state.failureNoticeKey });
     // 网页内存最多保留 16 个实例；淘汰网页副本不删除 Harness 的完整磁盘记录。
     while (claudeUsageCache.size > 16) claudeUsageCache.delete(claudeUsageCache.keys().next().value);
   }
@@ -314,6 +327,7 @@ function loadClaudeUsageDetails() {
       if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId)
         throw new Error("额度详情响应无效");
       if (result.accountScope !== state.accountScope || result.invalidate === true) return;
+      receiveUsageStatus(state, result);
       rememberClaudeUsageDetails(state, result.usage, claudeUsageAllWindows(state.value));
     })
     .catch(error => {
@@ -436,6 +450,9 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     badge.setAttribute("aria-label", `订阅等级：${subscription.label}`); title.append(badge);
   }
   const content = [title];
+  if (claudeUsageState.failure?.message) {
+    content.push(element("div", "muted", `额度信息异常：${claudeUsageState.failure.message}`));
+  }
   if (windows[0]?.historical) content.push(element("div", "claude-usage-reset",
     `上次记录 · ${new Date(windows[0].observedAt).toLocaleString("zh-CN", { hour12: false })}`));
   if (groups.length > 1 && activeGroup) {
@@ -571,6 +588,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
     claudeUsageState = { key: context.key, owner: context.owner, backend: context.backend, value: cached?.value || null,
       enteredGroups: new Set(),
       accountScope: cached?.accountScope, profile: cached?.profile, profileCheckedAt: cached?.profileCheckedAt,
+      failure: cached?.failure, failureNoticeKey: cached?.failureNoticeKey,
       checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true, pending: false, controller: null, timer: null, tip: null,
       details: cached?.details || null, detailsRead: cached?.detailsRead || null, detailsPending: false, detailsController: null };
   }
@@ -607,6 +625,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
           if (state.tip) { state.tip.selectedGroup = ""; state.tip.accountVisible = false; }
         }
         state.accountScope = result.accountScope;
+        receiveUsageStatus(state, result);
         if (manualOnly) {
           const profile = result.profile || value;
           state.profile = { accountEmail: claudeUsageAccount(profile),
@@ -670,6 +689,9 @@ export function syncClaudeUsage({ manual = false } = {}) {
         if (claudeUsageState !== state || state.controller !== controller) return;
         // 请求失败或响应无效时不按刷新在途提前复查，回到 60 秒退避。
         state.refreshing = false;
+        if (error.name !== "AbortError") receiveUsageStatus(state, {
+          cacheStatus: { error: { kind: "request_failed", message: error.message || "额度请求失败" } }
+        });
         if ([401, 403].includes(error.code)) {
           state.value = null; state.details = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
         } else if (state.value) {

@@ -1430,7 +1430,6 @@ mod tests {
         let (directory, service, mut c) = super::super::tests::fixture();
         let (auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
         c.shared = true;
-        c.native_job_id = c.native_id[..8].into();
         c.native_status = json!({"tempo":"active","state":"working"});
         service
             .change(|saved| {

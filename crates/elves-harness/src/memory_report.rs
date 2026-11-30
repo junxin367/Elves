@@ -16,14 +16,7 @@ pub(crate) const FIRST_REPORT_DELAY: Duration = Duration::from_secs(60);
 pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// 观测的状态文件（相对状态目录），只取大小。目录按其中文件大小合计。
-const STATE_FILES: &[&str] = &[
-    "remote-access-receipts.json",
-    "remote-access-receipts.journal",
-    "remote-claude-sessions.json",
-    "remote-harness-state.json",
-    "remote-harness-task-records.json",
-    "remote-antigravity-sessions.json",
-];
+const STATE_FILES: &[&str] = &["harness.db", "harness.db-journal", "claude-public-model-prices.json"];
 const STATE_DIRECTORIES: &[&str] = &["claude-session-turns", "antigravity-session-turns"];
 
 /// 当前进程的内存计数（字节）；取不到时为 null，诊断照常写出其余字段。
@@ -141,15 +134,15 @@ mod tests {
     #[test]
     fn state_file_sizes_only_list_existing_files_and_sum_directories() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("remote-access-receipts.json"), b"{}").unwrap();
+        std::fs::write(directory.path().join("harness.db"), b"{}").unwrap();
         let turns = directory.path().join("claude-session-turns");
         std::fs::create_dir(&turns).unwrap();
         std::fs::write(turns.join("a.json"), b"[1]").unwrap();
         std::fs::write(turns.join("b.json"), b"[1,2]").unwrap();
         let sizes = state_file_sizes(directory.path());
-        assert_eq!(sizes["remote-access-receipts.json"], json!(2));
+        assert_eq!(sizes["harness.db"], json!(2));
         assert_eq!(sizes["claude-session-turns"], json!({"files":2,"bytes":8}));
-        assert!(sizes.get("remote-harness-state.json").is_none());
+        assert!(sizes.get("harness.db-journal").is_none());
         assert!(sizes.get("antigravity-session-turns").is_none());
     }
 }

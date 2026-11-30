@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -28,7 +28,8 @@ pub(crate) struct Record {
 }
 
 pub(crate) struct Store {
-    path: PathBuf,
+    storage: crate::storage::Database,
+    domain: crate::storage::Domain,
     records: Mutex<BTreeMap<String, Record>>,
     // 删除串行锁必须先于任何会话锁，避免祖先、后代同时删除造成互相等待。
     pub serial: AsyncMutex<()>,
@@ -36,13 +37,13 @@ pub(crate) struct Store {
 
 impl Store {
     pub fn new(directory: &Path, backend: &str) -> anyhow::Result<Self> {
-        let path = directory.join(format!("{backend}-permanent-deletions.json"));
-        let records = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, Record>>(&bytes)
-                .context("删除保护记录损坏，禁止继续会话写入")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e.into()),
+        let domain = match backend {
+            "claude" => crate::storage::Domain::ClaudeDeletions,
+            "antigravity" => crate::storage::Domain::AntigravityDeletions,
+            _ => anyhow::bail!("未知的删除保护类型"),
         };
+        let storage = crate::storage::Database::open(directory)?;
+        let records: BTreeMap<String, Record> = storage.load(domain)?;
         anyhow::ensure!(
             records.iter().all(|(id, r)| id == &r.thread_id
                 && !r.thread_id.is_empty()
@@ -58,7 +59,8 @@ impl Store {
             "删除保护记录状态无效，禁止继续会话写入"
         );
         Ok(Self {
-            path,
+            storage,
+            domain,
             records: Mutex::new(records),
             serial: AsyncMutex::new(()),
         })
@@ -105,7 +107,7 @@ impl Store {
         let mut records = self.records.lock().unwrap();
         let mut next = records.clone();
         next.insert(record.thread_id.clone(), record);
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec(&next)?)?;
+        self.storage.write(self.domain, &next)?;
         *records = next;
         Ok(())
     }
@@ -114,7 +116,7 @@ impl Store {
         let mut records = self.records.lock().unwrap();
         let mut next = records.clone();
         next.remove(id);
-        crate::settings::atomic_write(&self.path, &serde_json::to_vec(&next)?)?;
+        self.storage.write(self.domain, &next)?;
         *records = next;
         Ok(())
     }
@@ -239,24 +241,4 @@ pub(crate) fn checked(value: Value) -> anyhow::Result<Value> {
         return Err(unknown(message));
     }
     Err(super::ApiError::new(409, message).into())
-}
-
-/// 清理早期 Elves 正文迁移备份中的同一记录，不能让保留备份重新提供已删除历史。
-pub(crate) fn legacy_cache(directory: &Path, ids: &[String]) -> anyhow::Result<()> {
-    let path = directory.join("remote-claude-sessions.json.pre-sharding");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut value: Value = serde_json::from_slice(&bytes)?;
-    let rows = value["conversations"]
-        .as_object_mut()
-        .context("旧会话缓存格式无效")?;
-    let before = rows.len();
-    rows.retain(|id, _| !ids.contains(id));
-    if before != rows.len() {
-        crate::settings::atomic_write(&path, &serde_json::to_vec(&value)?)?;
-    }
-    Ok(())
 }

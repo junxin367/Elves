@@ -29,7 +29,6 @@ use self::projection::MappedPermission;
 use self::queue::AntigravityQueue;
 use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
 
-const SESSIONS_FILE: &str = "remote-antigravity-sessions.json";
 const TURNS_DIR: &str = "antigravity-session-turns";
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
@@ -365,6 +364,8 @@ struct CachedUsage {
 }
 
 pub(crate) struct Antigravity {
+    storage: crate::storage::Database,
+    storage_failed: AtomicBool,
     #[allow(dead_code)]
     weak: Weak<Self>,
     directory: PathBuf,
@@ -389,20 +390,23 @@ pub(crate) struct Antigravity {
     prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<(), ApiError>>>>,
 }
 
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let saved: SavedStore = serde_json::from_value(value.clone())?;
+    for (id, conversation) in saved.conversations {
+        anyhow::ensure!(id == conversation.id && Antigravity::owns_id(&id)
+            && !id.contains(['/', '\\']), "Antigravity 会话身份无效");
+    }
+    Ok(())
+}
+
 impl Antigravity {
     pub(crate) fn owns_id(id: &str) -> bool {
         id.starts_with("antigravity-") && id.len() > "antigravity-".len()
     }
 
     pub(crate) fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        let path = directory.join(SESSIONS_FILE);
-        let mut saved: SavedStore = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).context("Antigravity 会话存档损坏，未覆盖原文件")?
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SavedStore::default(),
-            Err(err) => return Err(err.into()),
-        };
+        let storage = crate::storage::Database::open(directory)?;
+        let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
         for conversation in saved.conversations.values_mut() {
             if conversation.turns.is_empty() {
@@ -438,6 +442,8 @@ impl Antigravity {
         Ok(Arc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             directory: directory.to_owned(),
+            storage,
+            storage_failed: AtomicBool::new(false),
             deletions,
             saved: Mutex::new(saved),
             runtimes: Mutex::new(HashMap::new()),
@@ -517,20 +523,39 @@ impl Antigravity {
             .clone()
     }
 
-    async fn persist_locked(&self, saved: &SavedStore, touched_turn_id: Option<&str>) -> anyhow::Result<()> {
-        if let Some(id) = touched_turn_id
-            && let Some(c) = saved.conversations.get(id)
-        {
-            let turns_dir = self.directory.join(TURNS_DIR);
-            std::fs::create_dir_all(&turns_dir)?;
-            let turn_path = turns_dir.join(format!("{id}.json"));
-            let bytes = serde_json::to_vec(&c.turns)?;
-            crate::settings::atomic_write(&turn_path, &bytes)?;
+    async fn persist_locked(&self, saved: &mut SavedStore, touched_turn_id: Option<&str>) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.storage_failed.load(Ordering::Acquire),
+            "Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves");
+        let result = async {
+            let body = touched_turn_id.and_then(|id| saved.conversations.get(id).map(|c| (id,c)))
+                .map(|(id,c)| Ok::<_,anyhow::Error>((self.directory.join(TURNS_DIR).join(format!("{id}.json")),serde_json::to_vec(&c.turns)?)))
+                .transpose()?;
+            let metadata = serde_json::to_value(&*saved)?;
+            let database = self.storage.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                if let Some((path, bytes)) = body { crate::settings::atomic_write(&path, &bytes)?; }
+                database.write(crate::storage::Domain::Antigravity, &metadata)
+            }).await.context("Antigravity 存储任务异常")?
+        }.await;
+        if let Err(failure) = &result {
+            // 用户要求写入一致性：失败后业务字段恢复为已提交版本，不复制大段正文；真实运行状态仍来自原生进程。
+            // 未能确认落盘后暂停新派发，直到重新启动核对，不能由后来的状态事件把失败的队列偷偷写回。
+            self.storage_failed.store(true, Ordering::Release);
+            if let Ok(mut committed) = self.storage.load::<SavedStore>(crate::storage::Domain::Antigravity) {
+                for (id, old) in &mut committed.conversations {
+                    if let Some(current) = saved.conversations.get_mut(id) {
+                        old.turns = std::mem::take(&mut current.turns);
+                        old.active_turn_id = current.active_turn_id.clone();
+                        old.compaction = current.compaction.clone();
+                        old.observed_checkpoint_step = current.observed_checkpoint_step;
+                    }
+                }
+                *saved = committed;
+            }
+            let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.storage_failed",
+                json!({"error":format!("{failure:#}"),"dispatchPaused":true}));
         }
-        // 正文仍由上方的原子侧文件保存。保存压缩配置或队列时，不克隆全部会话历史再清空。
-        let bytes = serde_json::to_vec(saved)?;
-        crate::settings::atomic_write(&self.directory.join(SESSIONS_FILE), &bytes)?;
-        Ok(())
+        result
     }
 
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
@@ -812,7 +837,7 @@ impl Antigravity {
             changed = true;
         }
         if changed {
-            let _ = self.persist_locked(&saved, None).await;
+            let _ = self.persist_locked(&mut saved, None).await;
         }
         drop(saved);
         self.discoveries
@@ -1514,7 +1539,7 @@ impl Antigravity {
                     &conv.model,
                 );
             }
-            let _ = self.persist_locked(&saved, Some(id)).await;
+            let _ = self.persist_locked(&mut saved, Some(id)).await;
         }
     }
 
@@ -1679,7 +1704,7 @@ impl Antigravity {
                 conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
                 updated_any = true;
             }
-            let _ = self.persist_locked(&saved, Some(id)).await;
+            let _ = self.persist_locked(&mut saved, Some(id)).await;
         }
         Ok(updated_any)
     }
@@ -2291,7 +2316,7 @@ impl Antigravity {
         current.permission_mode = c.permission_mode.clone();
         current.permission_revision = c.permission_revision;
         current.compaction_model_restore = c.compaction_model_restore.clone();
-        self.persist_locked(&saved, None).await
+        self.persist_locked(&mut saved, None).await
     }
 
     /// 经官方 ACP `/compact` 执行 Antigravity 手动上下文压缩：
@@ -2341,7 +2366,7 @@ impl Antigravity {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(thread_id) {
                         conv.compaction_model_restore = Some(restore.clone());
-                        self.persist_locked(&saved, None).await?;
+                        self.persist_locked(&mut saved, None).await?;
                     }
                 }
                 if let Err(failure) = runtime
@@ -2352,7 +2377,7 @@ impl Antigravity {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(thread_id) {
                         conv.compaction_model_restore = None;
-                        let _ = self.persist_locked(&saved, None).await;
+                        let _ = self.persist_locked(&mut saved, None).await;
                     }
                     // 压缩准备被原生拒绝时同样返回实例原文，不在错误前后追加说明。
                     return Err(failure);
@@ -2402,7 +2427,7 @@ impl Antigravity {
             conv.compaction = compaction_state.clone();
             conv.updated_at = now;
             conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
-            self.persist_locked(&saved, Some(thread_id)).await?;
+            self.persist_locked(&mut saved, Some(thread_id)).await?;
         }
         self.publish(json!({
             "method": "turn/started",
@@ -2600,7 +2625,7 @@ impl Antigravity {
             } else {
                 Value::Null
             };
-            let _ = self.persist_locked(&saved, Some(thread_id)).await;
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             (item_snapshot, displayed, usage_ev)
         };
 
@@ -2779,7 +2804,7 @@ impl Antigravity {
         {
             let mut saved = self.saved.lock().await;
             saved.conversations.insert(id.clone(), c.clone());
-            if let Err(err) = self.persist_locked(&saved, Some(&id)).await {
+            if let Err(err) = self.persist_locked(&mut saved, Some(&id)).await {
                 saved.conversations.remove(&id);
                 drop(saved);
                 runtime.client.close().await;
@@ -2900,7 +2925,7 @@ impl Antigravity {
             c.active_turn_id = Some(turn_id.clone());
             c.updated_at = now;
             c.edit_history_head = format!("agy-head-{}", c.turns.len());
-            self.persist_locked(&saved, Some(thread_id)).await?;
+            self.persist_locked(&mut saved, Some(thread_id)).await?;
             self.prompt_confirmations.lock().await.insert(turn_id.clone(), confirmation);
         }
         turn.as_object_mut().unwrap().remove("_pendingUserItem");
@@ -3005,7 +3030,7 @@ impl Antigravity {
             if let Some(client_id) = item["clientId"].as_str() {
                 c.remote_queue.confirm_sent(client_id);
             }
-            let _ = self.persist_locked(&saved, Some(thread_id)).await;
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             item
         };
         self.publish(json!({"method":"item/updated",
@@ -3043,7 +3068,7 @@ impl Antigravity {
             let remaining = turn["_pendingPrompts"].as_u64().unwrap_or(1).saturating_sub(1);
             turn["_pendingPrompts"] = json!(remaining);
             if remaining > 0 {
-                let _ = self.persist_locked(&saved, Some(thread_id)).await;
+                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
                 return;
             }
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
@@ -3149,7 +3174,7 @@ impl Antigravity {
             let goal_ev = (!c.goal.is_null()).then(|| c.goal.clone());
             let turn_snapshot = turn.clone();
             let displayed = c.displayed_turn(&turn_snapshot);
-            let _ = self.persist_locked(&saved, Some(thread_id)).await;
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             (displayed, usage_ev, goal_ev)
         };
 
@@ -3199,7 +3224,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     conv.remote_queue.mark_sending(&msg.id)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
                 let mut response = self.start_compaction(id, &msg.payload).await?;
@@ -3207,7 +3232,7 @@ impl Antigravity {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
                         conv.remote_queue.confirm_sent(&msg.id);
-                        self.persist_locked(&saved, None).await?;
+                        self.persist_locked(&mut saved, None).await?;
                     }
                 }
                 response["messageId"] = json!(msg.id);
@@ -3242,7 +3267,7 @@ impl Antigravity {
                     Some((turn["id"].as_str().unwrap().to_owned(), index))
                 } else { None };
                 c.remote_queue.mark_sending(&msg.id)?;
-                self.persist_locked(&saved, Some(id)).await?;
+                self.persist_locked(&mut saved, Some(id)).await?;
                 active
             };
             self.queue_changed(id).await;
@@ -3271,7 +3296,7 @@ impl Antigravity {
                             && let Some(items) = turn["items"].as_array_mut() {
                             items.insert(position.min(items.len()), item.clone());
                         }
-                        let _ = self.persist_locked(&saved, Some(id)).await;
+                        let _ = self.persist_locked(&mut saved, Some(id)).await;
                     }
                     self.publish(json!({"method":"item/updated",
                         "params":{"threadId":id,"turnId":turn_id,"item":item}}));
@@ -3288,7 +3313,7 @@ impl Antigravity {
                 let mut saved = self.saved.lock().await;
                 if let Some(c) = saved.conversations.get_mut(id) {
                     c.remote_queue.confirm_sent(&msg.id);
-                    if let Err(err) = self.persist_locked(&saved, None).await {
+                    if let Err(err) = self.persist_locked(&mut saved, None).await {
                         let mut failure = ApiError::new(503, format!("消息已投递，但回执保存失败：{err}"));
                         failure.outcome_unknown = true;
                         return Err(failure.into());
@@ -3309,7 +3334,7 @@ impl Antigravity {
             let mut saved = self.saved.lock().await;
             if let Some(c) = saved.conversations.get_mut(id) {
                 c.remote_queue.delivery_failed(&msg.id, unknown, &failure.to_string());
-                let _ = self.persist_locked(&saved, None).await;
+                let _ = self.persist_locked(&mut saved, None).await;
             }
         }
         self.queue_changed(id).await;
@@ -3317,6 +3342,7 @@ impl Antigravity {
     }
 
     async fn drain_queues_and_goals(self: &Arc<Self>) {
+        if self.storage_failed.load(Ordering::Acquire) { return; }
         let candidates: Vec<String> = {
             let saved = self.saved.lock().await;
             saved
@@ -3333,6 +3359,7 @@ impl Antigravity {
                 .collect()
         };
         for id in candidates {
+            if self.storage_failed.load(Ordering::Acquire) { return; }
             let lock = self.lock(&id).await;
             let Ok(guard) = lock.try_lock_owned() else {
                 continue;
@@ -3363,7 +3390,7 @@ impl Antigravity {
                             changed = true;
                         }
                         if changed {
-                            let _ = self.persist_locked(&saved, None).await;
+                            let _ = self.persist_locked(&mut saved, None).await;
                         }
                         changed
                     } else {
@@ -3412,8 +3439,9 @@ impl Antigravity {
                     (NextDispatch::None, false)
                 };
                 let conv = c.clone();
-                if dirty {
-                    let _ = self.persist_locked(&saved, None).await;
+                if dirty && self.persist_locked(&mut saved, None).await.is_err() {
+                    // 目标迭代保存失败时本次不进入原生准备；后续候选也受 storage_failed 保护。
+                    continue;
                 }
                 (conv, next)
             };
@@ -3438,7 +3466,7 @@ impl Antigravity {
                             if let Some(c) = saved.conversations.get_mut(&id) {
                                 c.goal["status"] = json!("paused");
                                 c.goal["updatedAt"] = json!(now_ms());
-                                let _ = self.persist_locked(&saved, None).await;
+                                let _ = self.persist_locked(&mut saved, None).await;
                             }
                     }
                 }
@@ -3453,6 +3481,9 @@ impl Antigravity {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        if self.storage_failed.load(Ordering::Acquire) && action != "stop" {
+            return Err(error(503, "Antigravity 业务数据保存失败，已暂停新操作；请检查磁盘后退出并重新启动 Elves"));
+        }
         let _lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
         let id = payload["threadId"]
@@ -3504,7 +3535,7 @@ impl Antigravity {
                             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                         conv.remote_queue.paused = false;
                         let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
-                        self.persist_locked(&saved, None).await?;
+                        self.persist_locked(&mut saved, None).await?;
                         msg
                     };
                     self.queue_changed(id).await;
@@ -3530,7 +3561,7 @@ impl Antigravity {
                         conv.permission_mode = c.permission_mode.clone();
                         conv.permission_revision = c.permission_revision;
                         conv.remote_queue.paused = false;
-                        self.persist_locked(&saved, None).await?;
+                        self.persist_locked(&mut saved, None).await?;
                     }
                 }
                 self.dispatch_turn(id, &runtime, payload).await
@@ -3550,7 +3581,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     conv.remote_queue.remove(message_id)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
                 self.queue(id).await
@@ -3570,7 +3601,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     conv.remote_queue.reorder(&ids)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
                 self.queue(id).await
@@ -3585,7 +3616,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.begin_edit(message_id, edit_id, payload)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     res
                 };
                 self.queue_changed(id).await;
@@ -3600,7 +3631,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.commit_edit(edit_id, payload)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     res
                 };
                 self.queue_changed(id).await;
@@ -3615,7 +3646,7 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.cancel_edit(edit_id, payload)?;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     res
                 };
                 self.queue_changed(id).await;
@@ -3633,7 +3664,7 @@ impl Antigravity {
                         return Err(error(409, "编辑尚未结束，不能清除取回草稿"));
                     }
                     let res = conv.remote_queue.dismiss_edit(edit_id);
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     res
                 };
                 self.queue_changed(id).await;
@@ -3681,7 +3712,7 @@ impl Antigravity {
                     conv.effort = c.effort.clone();
                     conv.permission_mode = c.permission_mode.clone();
                     conv.permission_revision = c.permission_revision;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                 }
                 let mut goal_payload = payload.clone();
                 goal_payload["prompt"] = json!(format_goal_initial_prompt(&objective));
@@ -3730,7 +3761,7 @@ impl Antigravity {
                         conv.goal["updatedAt"] = json!(now_ms());
                     }
                     let next = conv.goal.clone();
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     next
                 };
                 self.publish(json!({
@@ -3816,7 +3847,7 @@ impl Antigravity {
                     conv.permission_revision = c.permission_revision;
                     conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
                     conv.updated_at = now_ms();
-                    if let Err(err) = self.persist_locked(&saved, Some(id)).await {
+                    if let Err(err) = self.persist_locked(&mut saved, Some(id)).await {
                         if let Some(original) = original { saved.conversations.insert(id.into(), original); }
                         return Err(err);
                     }
@@ -3876,7 +3907,7 @@ impl Antigravity {
                     conv.permission_mode = Some(mode.to_owned());
                     conv.permission_revision += 1;
                     let rev = conv.permission_revision;
-                    self.persist_locked(&saved, None).await?;
+                    self.persist_locked(&mut saved, None).await?;
                     rev
                 };
                 // 必须同时返回并广播 instanceId 与 appliesTo，以通过前端 changeComposerPermissions 回执核对。
@@ -3901,20 +3932,29 @@ impl Antigravity {
                 }))
             }
             "stop" => {
+                let mut storage_error = None;
                 let turn_id = {
                     let mut saved = self.saved.lock().await;
-                    if let Some(conv) = saved.conversations.get_mut(id) {
-                        // 用户要求停止失败不能假成功；先暂停后续派发，不能在原生取消前声称任务已停止。
+                    let pause = |conv: &mut Conversation| {
                         conv.remote_queue.pause("收到停止请求，队列已暂停");
                         if conv.goal["status"] == "active" {
                             conv.goal["status"] = json!("paused");
                             conv.goal["updatedAt"] = json!(now_ms());
                         }
+                    };
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        // 用户要求停止失败不能假成功；先暂停后续派发，不能在原生取消前声称任务已停止。
+                        pause(conv);
                         let turn_id = conv.active_turn_id.clone().or_else(|| {
                             conv.turns.last().filter(|turn| turn["status"] == "inProgress")
                                 .and_then(|turn| turn["id"].as_str()).map(str::to_owned)
                         });
-                        self.persist_locked(&saved, Some(id)).await?;
+                        if let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
+                            // 存储故障已全局阻止自动派发，仍允许请求原生停止；不把未保存的暂停状态报告为成功。
+                            // persist_locked 可能恢复旧元数据，须重新保留本进程的暂停意图。
+                            storage_error = Some(format!("{failure:#}"));
+                            if let Some(conv) = saved.conversations.get_mut(id) { pause(conv); }
+                        }
                         turn_id
                     } else {
                         None
@@ -3923,6 +3963,9 @@ impl Antigravity {
                 self.queue_changed(id).await;
                 let has_requests = self.requests.lock().await.get(id).is_some_and(|r| !r.is_empty());
                 if turn_id.is_none() && !has_requests {
+                    if let Some(failure) = storage_error {
+                        return Err(error(503, format!("Antigravity 队列暂停状态保存失败：{failure}")));
+                    }
                     return Ok(json!({"ok":true,"threadId":id,"stopped":true}));
                 }
                 let runtime = self.runtimes.lock().await.get(id).cloned()
@@ -3946,16 +3989,20 @@ impl Antigravity {
                         })
                     {
                         turn["_stopRequested"] = json!(true);
-                        self.persist_locked(&saved, Some(id)).await.map_err(|failure| {
-                            let mut error = ApiError::new(
-                                503, format!("Antigravity 停止请求已发送，但状态保存失败：{failure}"),
-                            );
-                            error.outcome_unknown = true;
-                            error
-                        })?;
+                        if storage_error.is_none()
+                            && let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
+                            storage_error = Some(format!("{failure:#}"));
+                        }
                     }
                 }
                 self.cancel_pending_permissions(id, &runtime).await?;
+                if let Some(failure) = storage_error {
+                    let mut error = ApiError::new(
+                        503, format!("Antigravity 停止请求已发送，但状态保存失败：{failure}"),
+                    );
+                    error.outcome_unknown = true;
+                    return Err(error.into());
+                }
                 // 此回执只确认取消通知已写入；执行状态及工具终态仍由原生 prompt 最终结果收尾。
                 Ok(json!({ "ok": true, "threadId": id, "stopRequested": true }))
             }
@@ -4014,7 +4061,7 @@ impl Antigravity {
                             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                         conv.remote_queue.paused = false;
                         let msg = conv.remote_queue.enqueue_compact(payload.clone(), now_ms());
-                        self.persist_locked(&saved, None).await?;
+                        self.persist_locked(&mut saved, None).await?;
                         msg
                     };
                     self.queue_changed(id).await;
@@ -4063,7 +4110,7 @@ impl Antigravity {
                 }
                 _ => unreachable!(),
             }
-            self.persist_locked(&saved, None).await?;
+            self.persist_locked(&mut saved, None).await?;
         }
         {
             if let Some(title) = renamed_title {
@@ -4180,11 +4227,10 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
 
 /// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。
 pub(crate) fn saved_execution_active(directory: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(directory.join(SESSIONS_FILE)) else {
-        return false;
-    };
-    let Ok(saved) = serde_json::from_slice::<Value>(&bytes) else {
-        return true;
+    let saved = match crate::storage::read_only(directory, crate::storage::Domain::Antigravity) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
     saved["conversations"]
         .as_object()
@@ -4500,8 +4546,8 @@ mod tests {
         })).unwrap();
         ag.saved.lock().await.conversations.insert(c.id.clone(), c);
         {
-            let saved = ag.saved.lock().await;
-            ag.persist_locked(&saved, Some("antigravity-audit")).await.unwrap();
+            let mut saved = ag.saved.lock().await;
+            ag.persist_locked(&mut saved, Some("antigravity-audit")).await.unwrap();
         }
         ag.runtimes.lock().await.insert("antigravity-audit".into(), rt.clone());
         ag.spawn_runtime_pumps("antigravity-audit".into(), rt.clone(), channels);
@@ -4510,6 +4556,34 @@ mod tests {
 
     const AUDIT_REJECT: &str = r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,error:{code:-32602,message:"rejected for regression"}}));"#;
     const AUDIT_ACCEPT: &str = r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#;
+
+    #[tokio::test]
+    async fn failed_business_commit_restores_queue_and_pauses_further_dispatch() {
+        let (directory, service, auth, runtime) = audit_fixture(AUDIT_ACCEPT, true, false).await;
+        let before = service.conversation("antigravity-audit").await.unwrap().remote_queue.messages.len();
+        let blocked = crate::storage::block_writes_for_tests(directory.path());
+        let result = service.command("send",
+            &json!({"threadId":"antigravity-audit","prompt":"不能保存的队列","clientUserMessageId":"not-committed"}), &auth).await;
+        assert!(result.is_err());
+        assert!(service.storage_failed.load(Ordering::Acquire));
+        assert_eq!(service.conversation("antigravity-audit").await.unwrap().remote_queue.messages.len(), before);
+        drop(blocked);
+        assert!(service.command("send",
+            &json!({"threadId":"antigravity-audit","prompt":"不得自动重试"}), &auth).await.is_err());
+        let persisted = crate::storage::read_only(directory.path(), crate::storage::Domain::Antigravity).unwrap().unwrap();
+        assert!(!persisted.to_string().contains("not-committed"));
+        let failure = service.command("stop",
+            &json!({"threadId":"antigravity-audit"}), &auth).await.unwrap_err();
+        let api = failure.downcast_ref::<ApiError>().unwrap();
+        assert!(api.message.contains("停止请求已发送，但状态保存失败"));
+        assert!(api.outcome_unknown);
+        let current = service.conversation("antigravity-audit").await.unwrap();
+        assert!(current.active(), "没有原生终态时不能伪造已经停止");
+        assert!(current.stop_requested(), "存储保护不能阻止向原生发送取消");
+        assert!(current.remote_queue.paused);
+        assert_eq!(crate::storage::read_only(directory.path(), crate::storage::Domain::Antigravity).unwrap().unwrap(), persisted);
+        runtime.client.close().await;
+    }
 
     #[test]
     fn agy_native_error_preserves_text_and_only_explicit_details() {

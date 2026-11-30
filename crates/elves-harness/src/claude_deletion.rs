@@ -162,7 +162,7 @@ impl Claude {
             })
             .await
             .is_ok();
-        let backup = permanent::legacy_cache(&self.directory, &ids).is_ok();
+        // 安装备份不参与业务读取或历史恢复；当前会话只清理业务库和正文投影。
         for id in &ids {
             self.processes.lock().await.remove(id);
             self.requests.lock().await.remove(id);
@@ -170,7 +170,7 @@ impl Claude {
             self.metadata.lock().await.remove(id);
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
         }
-        let mut partial = !saved || !backup;
+        let mut partial = !saved;
         if !partial {
             record.state = "cleaned".into();
             partial = self.deletions.save(record.clone()).is_err();

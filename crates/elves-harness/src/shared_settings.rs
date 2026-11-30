@@ -15,12 +15,26 @@ use super::{ApiError, HarnessAuthorization, HarnessController, WebState, permiss
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document {
     revision: u64,
     #[serde(default = "empty_object")]
     values: Value,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        // 空库和缺字段的反序列化采用同一个有效默认值，不能把共享设置初始化为 null。
+        Self { revision: 0, values: empty_object() }
+    }
+}
+
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let document: Document = serde_json::from_value(value.clone())?;
+    anyhow::ensure!(document.revision <= MAX_REVISION, "共享设置修订号无效");
+    effective(&document.values)?;
+    Ok(())
 }
 
 fn empty_object() -> Value {
@@ -231,7 +245,7 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
 }
 
 pub(super) struct SharedSettings {
-    path: PathBuf,
+    directory: PathBuf,
     serial: Mutex<()>,
     epoch: String,
     instance_revision: AtomicU64,
@@ -240,7 +254,7 @@ pub(super) struct SharedSettings {
 impl SharedSettings {
     pub fn new(directory: &std::path::Path) -> Self {
         Self {
-            path: directory.join("remote-shared-settings.json"),
+            directory: directory.into(),
             serial: Mutex::new(()),
             epoch: uuid::Uuid::new_v4().to_string(),
             instance_revision: AtomicU64::new(0),
@@ -248,16 +262,12 @@ impl SharedSettings {
     }
 
     fn read(&self) -> Result<(Document, String), ApiError> {
-        let (text, file_revision) = permissions::read_file(&self.path)?;
-        let document = if text.is_empty() {
-            Document {
-                revision: 0,
-                values: json!({}),
-            }
-        } else {
-            serde_json::from_str(&text)
-                .map_err(|_| ApiError::new(422, "共享设置文件格式无效，未覆盖原文件"))?
-        };
+        let database = crate::storage::Database::open(&self.directory).map_err(super::authorization_error)?;
+        let value = database.read(crate::storage::Domain::SharedSettings).map_err(super::authorization_error)?;
+        let file_revision = crate::storage::revision(value.as_ref()).map_err(super::authorization_error)?;
+        let document: Document = value.map(serde_json::from_value).transpose()
+            .map_err(|_| ApiError::new(422, "共享设置格式无效，未覆盖数据库"))?
+            .unwrap_or_default();
         if document.revision > MAX_REVISION {
             return Err(ApiError::new(422, "共享设置版本超出客户端可精确表示的范围"));
         }
@@ -417,7 +427,8 @@ impl SharedSettings {
                 .await
                 .map_err(super::authorization_error)?;
             permit
-                .commit(|| permissions::save_file(&self.path, &output, &file_revision))
+                .commit(|| crate::storage::Database::open(&self.directory)?.write_checked(
+                    crate::storage::Domain::SharedSettings, serde_json::to_value(&document)?, Some(file_revision)))
                 .map_err(super::authorization_error)?;
             authorization
                 .controller

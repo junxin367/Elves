@@ -490,7 +490,6 @@ fn receipt_confirms_deletion(receipt: &Receipt, id: &str) -> bool {
 
 impl Data {
     fn forget_deleted_thread(&mut self, id: &str) {
-        self.task_records.remove(id);
         self.compaction_details.remove(id);
         self.generation_timings.remove(id);
         self.compaction_model_restores.remove(id);
