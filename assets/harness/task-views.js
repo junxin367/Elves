@@ -137,8 +137,10 @@ function mountTaskDetail(section,note,onStop,owned) {
 }
 
 export function mountTaskLauncher(host, context, choose) {
-  const section=element("div","task-launcher"), grid=element("div","task-launcher-grid");
-  section.append(element("h2","","打开"),grid);host.append(section);
+  // 用户要求新标签页入口卡片设置最小/最大尺寸，整体水平居中、卡片内容左对齐，上下按 4/6 线居中展示；
+  // 外层 .task-launcher 承担 4/6 纵向网格与水平居中，内层 .task-launcher-content 约束卡片区最大宽度并与标题左缘对齐。
+  const section=element("div","task-launcher"), content=element("div","task-launcher-content"), grid=element("div","task-launcher-grid");
+  content.append(element("h2","","打开"),grid);section.append(content);host.append(section);
   const actions=[["changes","查看变更","fileChange"],["files","浏览文件","folder"],["side","创建侧边会话","chat"],["records","任务记录","recent"],["terminal","终端","terminal"]];
   const buttons=actions.map(([id,name,symbol])=>{
     const b=button("",name,()=>{if(!b.disabled)choose(id);},"task-launcher-action");

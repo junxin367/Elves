@@ -109,8 +109,22 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
     observe() {}
     disconnect() { this.disconnected = true; }
   }
+  let currentPopup = null;
+  const popupHistory = [];
+  const openPopup = (popupTrigger, options = {}) => {
+    currentPopup = { trigger: popupTrigger, options, menuOptions: popupTrigger.menuOptions };
+    popupHistory.push(currentPopup);
+  };
+  const closePopup = (restoreFocus = false) => {
+    if (!currentPopup) return;
+    const prev = currentPopup;
+    currentPopup = null;
+    if (restoreFocus && prev.trigger?.isConnected && !prev.trigger?.disabled) prev.trigger.focus?.();
+  };
   const context = vm.createContext({
     node, control, document, URL, URLSearchParams, icon: () => node("span","ui-icon"), applyWorkspaceFileIcon,
+    openPopup, closePopup,
+    get activePopup() { return currentPopup; },
     normalizeSessionStatus, sessionStatusPresentation,
     window: { matchMedia: () => media, location: { href: "http://127.0.0.1:45222/" },
       addEventListener: (name, callback) => { if (name === "message") messageListeners.add(callback); },
@@ -138,6 +152,7 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
   const selected = () => visibleTabs().find(tab => tab.children[0].getAttribute("aria-selected") === "true");
   return { api, state, workspace, sidebar, conversation, trigger, dock, separator, views,
     tablist, header, toolbar, toggle, empty, renderers, document, media, disk, observers, selected, visibleTabs, visibleViews, messageListeners,
+    popup: () => currentPopup, popupHistory, closePopup,
     message: event => { for (const callback of [...messageListeners]) callback(event); } };
 }
 
@@ -1105,7 +1120,7 @@ test("手机、Android 和侧边页面本身不嵌套会话标签，非法目标
   h.api.dispose();
 });
 
-test("PC 标签开关位于会话菜单右侧，展开移到右侧栏同一窗口边缘，空面板不发读取", () => {
+test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新标签页且不发读取，隐藏复开不重复新建", () => {
   const h = harness();
   assert.equal(h.header.children[1], h.toggle);
   assert.equal(h.toggle.getAttribute("aria-expanded"), "false");
@@ -1113,14 +1128,36 @@ test("PC 标签开关位于会话菜单右侧，展开移到右侧栏同一窗�
   assert.equal(h.dock.hidden, false);
   assert.equal(h.toolbar.children.at(-1), h.toggle);
   assert.equal(h.toggle.getAttribute("aria-label"), "隐藏标签页");
-  assert.equal(h.empty.hidden, false);
-  assert.equal(h.renderers.length, 0);
+  assert.equal(h.empty.hidden, true, "展开空面板默认直接进入新标签页，不显示“暂无打开的标签页”");
+  assert.equal(h.visibleTabs().length, 1);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "新标签页");
+  assert.equal(h.renderers.length, 1);
+  assert.equal(h.renderers[0].kind, "launcher");
   assert.equal(h.toolbar.children.filter(child=>child.getAttribute("aria-label")==="新建标签页").length,1);
   assert.equal(h.toolbar.children.some(child =>
     child.classList.contains("workspace-reader-add") || child.classList.contains("workspace-reader-close")), false);
+  // 隐藏再重新展开复用既有新标签页，不重复新建
   h.toggle.emit("click");
   assert.equal(h.header.children[1], h.toggle);
   assert.equal(h.toggle.getAttribute("aria-label"), "打开标签页");
+  assert.equal(h.dock.hidden, true);
+  h.toggle.emit("click");
+  assert.equal(h.dock.hidden, false);
+  assert.equal(h.visibleTabs().length, 1);
+  assert.equal(h.renderers.length, 1);
+  // 关闭唯一新标签页后收起面板；再次点击“打开标签页”重新打开新标签页，且选中入口后原位替换
+  h.selected().children[1].emit("click");
+  assert.equal(h.dock.hidden, true);
+  assert.equal(h.visibleTabs().length, 0);
+  h.toggle.emit("click");
+  assert.equal(h.dock.hidden, false);
+  assert.equal(h.visibleTabs().length, 1);
+  const launcher = h.renderers.at(-1);
+  assert.equal(launcher.kind, "launcher");
+  launcher.choose("files");
+  assert.equal(h.visibleTabs().length, 1);
+  assert.equal(launcher.disposed, true);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "打开文件");
   h.api.dispose();
   assert.equal(h.toggle.isConnected, false);
 });
@@ -1598,4 +1635,161 @@ test("嵌入侧边的隐藏、离开及关闭状态不再转交文件，普通�
     assert.equal(mobile.renderers.length, 1); assert.deepEqual(mobile.renderers[0].calls, [["file", "src/app.js", 7]]);
     mobile.api.dispose();
   }
+});
+
+test("新标签页功能入口包在居中内容区中，样式限制卡片最小/最大尺寸并按 4/6 线居中", async () => {
+  const h = taskHarness({ detail: false });
+  const chosen = [];
+  const host = h.host;
+  host.replaceChildren();
+  const context = vm.createContext({
+    element: (tag, className = "", text = "") => {
+      const node = { tag, className, text, children: [], attributes: new Map(), disabled: false, title: "",
+        append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } },
+        remove() { if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this); },
+        setAttribute(k, v) { this.attributes.set(k, String(v)); },
+        get textContent() { return this.text + this.children.map(c => c.textContent).join(""); },
+        set textContent(v) { this.text = String(v); this.children = []; } };
+      return node;
+    },
+    icon: name => ({ tag: "svg", className: `icon-${name}`, text: "", children: [], get textContent() { return ""; } }),
+    button: (text, label, action, className) => ({ tag: "button", className, text, label, action, disabled: false,
+      children: [], attributes: new Map(), append(...items) { this.children.push(...items); },
+      get textContent() { return this.text + this.children.map(c => c.textContent).join(""); } }),
+    formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
+  });
+  vm.runInContext(taskViewSource.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+  const launcher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true }), id => chosen.push(id));
+  launcher.open();
+  const section = host.children[0];
+  assert.equal(section.className, "task-launcher");
+  assert.equal(section.children.length, 1);
+  const content = section.children[0];
+  assert.equal(content.className, "task-launcher-content");
+  assert.equal(content.children[0].tag, "h2");
+  assert.equal(content.children[0].textContent, "打开");
+  const grid = content.children[1];
+  assert.equal(grid.className, "task-launcher-grid");
+  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "任务记录", "终端"]);
+  assert.equal(grid.children.at(-1).disabled, true);
+  grid.children[0].action();
+  assert.deepEqual(chosen, ["changes"]);
+  launcher.dispose();
+  assert.equal(host.children.length, 0);
+
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.task-launcher\{[^}]*--task-launcher-card-min-w:120px;[^}]*--task-launcher-card-max-w:168px;[^}]*--task-launcher-card-min-h:68px;[^}]*--task-launcher-card-max-h:108px;/);
+  assert.match(css, /\.task-launcher\{[^}]*grid-template-rows:minmax\(20px,4fr\) auto minmax\(20px,6fr\);justify-items:center;/);
+  assert.match(css, /\.task-launcher-content\{grid-row:2;width:100%;max-width:calc\(var\(--task-launcher-card-max-w\) \* 2 \+ var\(--task-launcher-gap\)\);min-width:0\}/);
+  assert.match(css, /@container \(min-width:384px\)\{\.task-launcher-content\{max-width:calc\(var\(--task-launcher-card-max-w\) \* 3 \+ var\(--task-launcher-gap\) \* 2\)\}\.task-launcher-grid\{grid-template-columns:repeat\(3,minmax\(var\(--task-launcher-card-min-w\),var\(--task-launcher-card-max-w\)\)\)\}\s*\}/);
+  assert.match(css, /\.task-launcher-action\{[^}]*max-width:var\(--task-launcher-card-max-w\);min-height:var\(--task-launcher-card-min-h\);max-height:var\(--task-launcher-card-max-h\);[^}]*align-items:flex-start;[^}]*text-align:left;/);
+});
+
+test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、右侧和全部标签页", async () => {
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\.workspace-reader-tab:hover\{[^}]*background:/, "标签页本身不再渲染 hover 底色高亮");
+  assert.match(css, /:where\(button:not\(:disabled\):not\([^)]*\.workspace-reader-tab-select,\.workspace-reader-tab-close[^)]*\)\):hover\{background:var\(--hover\)\}/);
+  assert.match(css, /\.workspace-reader-tab:hover>\.workspace-reader-tab-close\{visibility:visible\}/);
+
+  const h = harness();
+  // 在另一个会话中也放一个标签，确认批量关闭只影响当前会话
+  h.state.threadId = "thread-other";
+  h.api.openFile("other.md");
+  h.state.threadId = "thread-a";
+  h.api.updateContext();
+
+  const closed = [];
+  h.api.openFile("a.md");
+  h.api.openFile("b.md");
+  h.api.openFile("c.md");
+  h.api.openFile("d.md");
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["a.md", "b.md", "c.md", "d.md"]);
+  assert.equal(h.selected(), h.visibleTabs()[3], "默认选中最后一个打开的 d.md");
+
+  // 1. 在首标签 a.md 右键：不切换当前选中标签，关闭左侧禁用、关闭右侧和全部可用，不覆盖 role=tab 的 aria-controls
+  const tabA = h.visibleTabs()[0];
+  const ariaControlsBefore = tabA.children[0].getAttribute("aria-controls");
+  const ctxEvent = tabA.emit("contextmenu", { clientX: 120, clientY: 28 });
+  assert.equal(ctxEvent.prevented, true);
+  assert.equal(h.selected(), h.visibleTabs()[3], "右键未选中标签不得切换当前标签");
+  assert.equal(tabA.children[0].getAttribute("aria-controls"), ariaControlsBefore);
+  assert.ok(h.popup());
+  assert.deepEqual({ ...h.popup().options.position }, { x: 120, y: 28 });
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.label, o.disabled]), [
+    ["closeLeft", "关闭左侧标签页", true],
+    ["closeRight", "关闭右侧标签页", false],
+    ["closeAll", "关闭全部标签页", false],
+  ]);
+
+  // Esc 关闭标签菜单时仅收起菜单并恢复焦点到标签按钮，不隐藏面板
+  const escEvent = h.dock.emit("keydown", { key: "Escape" });
+  assert.equal(escEvent.prevented, true);
+  assert.equal(h.popup(), null);
+  assert.equal(h.dock.hidden, false);
+  assert.equal(h.document.activeElement, tabA.children[0]);
+
+  // 2. 在 c.md（index 2）右键执行“关闭左侧标签页”，当前选中 d.md 保持不动
+  h.visibleTabs()[2].emit("contextmenu", { clientX: 300, clientY: 28 });
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => o.disabled), [false, false, false]);
+  const closeLeft = h.popup().menuOptions.find(o => o.value === "closeLeft");
+  h.closePopup(true);
+  closeLeft.action();
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["c.md", "d.md"]);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "d.md", "关闭左侧未命中当前标签时保持原选中标签");
+  assert.equal(h.renderers[1].disposed, true);
+  assert.equal(h.renderers[2].disposed, true);
+
+  // 3. 再追加 e.md，选中 e.md；在 c.md（index 0）右键执行“关闭右侧标签页”，选中态切回 c.md
+  h.api.openFile("e.md");
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "e.md");
+  h.visibleTabs()[0].emit("contextmenu", { clientX: 110, clientY: 28 });
+  const closeRight = h.popup().menuOptions.find(o => o.value === "closeRight");
+  h.closePopup(true);
+  closeRight.action();
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["c.md"]);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "c.md", "关闭右侧包含原选中标签时切回触发菜单的标签");
+
+  // 4. 仅剩单标签 c.md 时，键盘 ContextMenu 打开菜单，左右关闭均禁用，关闭全部可用
+  h.tablist.emit("keydown", { key: "ContextMenu", target: h.visibleTabs()[0].children[0] });
+  assert.ok(h.popup());
+  assert.equal(h.popup().options.position, null);
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.disabled]), [
+    ["closeLeft", true],
+    ["closeRight", true],
+    ["closeAll", false],
+  ]);
+
+  // 5. 切会话后自动收起原标签菜单，且迟到的旧菜单回调不得关闭当前会话标签
+  const staleCloseAll = h.popup().menuOptions.find(o => o.value === "closeAll").action;
+  h.state.threadId = "thread-other";
+  h.api.updateContext();
+  assert.equal(h.popup(), null, "切换会话必须关闭原标签右键菜单");
+  staleCloseAll();
+  assert.equal(h.visibleTabs().length, 1, "旧会话的菜单动作不能关闭新会话标签");
+  assert.equal(h.visibleTabs()[0].children[0].children.at(-1).textContent, "other.md");
+
+  // 6. 切回 thread-a 并追加 side-creation，执行“关闭全部标签页”释放全部标签、触发 onClose 并收起面板
+  h.state.threadId = "thread-a";
+  h.api.updateContext();
+  h.api.openSideCreation({ requestId: "req-close-all", onClose: () => closed.push("req-close-all") });
+  assert.equal(h.visibleTabs().length, 2);
+  h.visibleTabs()[1].emit("contextmenu", { clientX: 220, clientY: 28 });
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.disabled]), [
+    ["closeLeft", false],
+    ["closeRight", true],
+    ["closeAll", false],
+  ]);
+  const closeAll = h.popup().menuOptions.find(o => o.value === "closeAll");
+  h.closePopup(true);
+  closeAll.action();
+  assert.equal(h.visibleTabs().length, 0);
+  assert.equal(h.dock.hidden, true, "关闭全部标签后收起面板并恢复聊天宽度");
+  assert.equal(h.document.activeElement, h.trigger);
+  assert.deepEqual(closed, ["req-close-all"]);
+
+  // 确认另一个会话的标签未受影响
+  h.state.threadId = "thread-other";
+  h.api.updateContext();
+  assert.equal(h.visibleTabs().length, 1);
+  h.api.dispose();
 });

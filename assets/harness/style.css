@@ -300,7 +300,7 @@ button,select{cursor:pointer}
 button{appearance:none;-webkit-appearance:none;border:1px solid var(--line);border-radius:8px;background:transparent;padding:8px 12px;touch-action:manipulation}
 /* 图标按钮保持透明，触屏不继承鼠标悬停底色。 */
 @media(hover:hover) and (pointer:fine){
-  :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button)):hover{background:var(--hover)}
+  :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close)):hover{background:var(--hover)}
 }
 button:disabled{opacity:.45;cursor:not-allowed}
 /* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */
@@ -1706,8 +1706,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace-reader-tabs::-webkit-scrollbar{display:none}
 /* 用户要求标签按可用空间收缩，100px 为最小宽度、220px 沿用原上限；全部缩到下限后才横向溢出滚动。 */
 .workspace-reader-tab{display:flex;align-items:center;flex:0 1 auto;min-width:100px;max-width:220px;margin-bottom:3px;border:1px solid transparent;border-radius:8px 8px 4px 4px;color:var(--muted)}
+/* 用户要求去除标签页 hover 高亮效果，仅保留选中态边框底色与悬停显示关闭按钮；通用按钮 hover 规则也已排除 .workspace-reader-tab-select / .workspace-reader-tab-close。 */
 .workspace-reader-tab.selected{border-color:var(--line);background:var(--bg);color:var(--text)}
-.workspace-reader-tab:hover{background:var(--hover)}
 .workspace-reader-tab-select{display:flex;align-items:center;gap:6px;flex:1;min-width:0;max-width:185px;height:32px;padding:5px 5px 5px 9px;border:0;border-radius:7px;color:inherit;font-size:var(--control-font-size-sm);text-align:left}
 .workspace-reader-tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace-reader-tab-icon{display:inline-flex;flex-shrink:0;width:14px;height:14px;color:var(--muted)}
@@ -1731,22 +1731,30 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求关闭按钮仅在对应标签悬停时显示；保留原 24px 占位，避免悬停时标题宽度跳动。键盘仍可用 Delete 关闭。 */
 .workspace-reader-tab-close{margin-right:3px;width:24px;height:24px;font-size:16px;visibility:hidden}
 .workspace-reader-tab:hover>.workspace-reader-tab-close{visibility:visible}
+@media(hover:hover) and (pointer:fine){.workspace-reader-tab-close:hover{color:var(--text)}}
 .workspace-reader-tab-select:focus-visible,.workspace-reader-tab-close:focus-visible,.workspace-reader-toggle:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
 .workspace-reader-views{position:relative;flex:1;min-width:0;min-height:0;overflow:hidden}
 .workspace-reader-empty{display:grid;place-content:center;flex:1;min-width:0;padding:24px;color:var(--muted);font-size:.85714rem;text-align:center;line-height:1.6}
 .workspace-reader-toolbar .workspace-reader-tabs{flex:0 1 auto}
 .workspace-reader-toolbar .workspace-reader-toggle{margin-inline-start:auto}
 .workspace-reader-new{flex:none;width:32px;height:32px;padding:0;color:var(--text-secondary);font-size:1.3rem}
-/* 新标签入口随面板宽度分栏；终端待接入，不能将打开标签或查看输出当作创建终端。 */
-.task-launcher,.task-view{container-type:inline-size;min-width:0;max-height:100%;overflow:auto;padding:18px 20px}
-.task-launcher h2{font-size:var(--menu-font-size);color:var(--text-secondary);font-weight:500;margin:0 0 8px}
-/* 按新标签页内容区而非窗口宽度分栏：3 个 110px 入口加 2 个 8px 间距共 346px，
-   容器查询已扣除左右内边距。更宽仍为三列，拖至面板下限时保持两列。 */
-.task-launcher-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-@container (min-width:346px){.task-launcher-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
-.task-launcher-action{min-width:0;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:9px;min-height:62px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--code);text-align:start;font-size:var(--menu-font-size);overflow-wrap:anywhere}
-.task-launcher-action-head{display:flex;align-items:center;justify-content:space-between;width:100%;color:var(--text-secondary)}
-.task-launcher-action-head .ui-icon{width:16px;height:16px}.task-launcher-action-head small{font-size:var(--menu-description-font-size)}
+.task-view{container-type:inline-size;min-width:0;max-height:100%;overflow:auto;padding:18px 20px}
+/* 用户要求新标签页功能入口卡片设置最小和最大尺寸（宽 120～168px、高 68～108px，间距 12px），避免宽面板无意义拉伸；
+   整体水平居中，标题与卡片内容左对齐；上下按 4/6 线居中（minmax(20px,4fr) auto minmax(20px,6fr)），矮面板安全滚动不裁切顶部。
+   面板最小宽 320px（扣除左右 40px 内边距后 280px）：两列最大 348px（2×168+12），内容区达到 384px（3×120+2×12）起排三列且最大 528px（3×168+2×12）。 */
+.task-launcher{--task-launcher-card-min-w:120px;--task-launcher-card-max-w:168px;--task-launcher-card-min-h:68px;--task-launcher-card-max-h:108px;--task-launcher-gap:12px;container-type:inline-size;display:grid;grid-template-rows:minmax(20px,4fr) auto minmax(20px,6fr);justify-items:center;width:100%;height:100%;min-width:0;min-height:0;overflow:auto;padding:0 20px}
+.task-launcher-content{grid-row:2;width:100%;max-width:calc(var(--task-launcher-card-max-w) * 2 + var(--task-launcher-gap));min-width:0}
+.task-launcher h2{font-size:var(--menu-font-size);color:var(--text-secondary);font-weight:500;margin:0 0 12px;text-align:left}
+.task-launcher-grid{display:grid;grid-template-columns:repeat(2,minmax(var(--task-launcher-card-min-w),var(--task-launcher-card-max-w)));gap:var(--task-launcher-gap)}
+@container (max-width:251px){.task-launcher-content{max-width:var(--task-launcher-card-max-w)}.task-launcher-grid{grid-template-columns:minmax(min(var(--task-launcher-card-min-w),100%),var(--task-launcher-card-max-w))}}
+@container (min-width:384px){.task-launcher-content{max-width:calc(var(--task-launcher-card-max-w) * 3 + var(--task-launcher-gap) * 2)}.task-launcher-grid{grid-template-columns:repeat(3,minmax(var(--task-launcher-card-min-w),var(--task-launcher-card-max-w)))}
+}
+.task-launcher-action{width:100%;min-width:0;max-width:var(--task-launcher-card-max-w);min-height:var(--task-launcher-card-min-h);max-height:var(--task-launcher-card-max-h);display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--code);text-align:left;font-size:var(--menu-font-size);overflow-wrap:anywhere;transition:background-color 150ms ease-out,border-color 150ms ease-out}
+.task-launcher-action:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
+@media(hover:hover) and (pointer:fine){.task-launcher-action:hover:not(:disabled){background:var(--hover);border-color:color-mix(in srgb,var(--text) 16%,var(--line))}}
+@media(prefers-reduced-motion:reduce){.task-launcher-action{transition:none}}
+.task-launcher-action-head{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;color:var(--text-secondary)}
+.task-launcher-action-head .ui-icon{width:16px;height:16px;flex:none}.task-launcher-action-head small{font-size:var(--menu-description-font-size)}
 .task-launcher-action:disabled{background:transparent;color:var(--text-secondary);opacity:.75}
 .task-view-heading,.task-record-title,.task-facts{display:flex;align-items:center;gap:8px}
 .task-view-heading{justify-content:space-between}.task-view-heading h2{font-size:1.1rem;margin:0;overflow-wrap:anywhere;min-width:0}

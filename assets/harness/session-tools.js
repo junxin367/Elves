@@ -4,6 +4,7 @@ import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
 import { icon } from "./ui/icons.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
+import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
 
@@ -154,7 +155,15 @@ export function mountSessionTools(options) {
   add.append(icon("plus"));
   const toggle = control("", "打开标签页", () => {
     if (disposed || !desktop()) return;
-    updateContext(); beforeOpen?.();
+    updateContext();
+    if (!currentContext.expanded && !currentContext.tabs.size) {
+      // 用户要求打开空标签面板时默认展示“新建标签”功能入口，不再显示“暂无打开的标签页”空占位；
+      // 复用既有 launcher 标签页，选择入口时自动原位替换，不触发读取、终端或会话创建。
+      openTab({ kind: "launcher", nonce: ++sequence });
+      toggle.focus({ preventScroll: true });
+      return;
+    }
+    beforeOpen?.();
     currentContext.expanded = !currentContext.expanded; syncLayout();
     toggle.focus({ preventScroll: true });
     if (currentContext.expanded) currentContext.tabs.get(currentContext.active)?.renderer.focusComposer?.();
@@ -228,8 +237,14 @@ export function mountSessionTools(options) {
     if (visible) { mobile?.hide(); resize(); tablist.scrollLeft = currentContext.scrollLeft; }
     else finishDrag(false);
   }
+  function closeTabMenuIfOwned(target = null) {
+    const popupTrigger = activePopup?.trigger;
+    if (!popupTrigger || popupTrigger.workspaceReaderTabMenu !== owner) return;
+    if (!target || popupTrigger === target) closePopup();
+  }
   function hidePanel() {
     // 用户要求隐藏后恢复原页面：只收起容器，保留标签 DOM、iframe、滚动和草稿，不调用 dispose 或重载。
+    closeTabMenuIfOwned();
     if (currentContext) currentContext.expanded = false;
     syncLayout();
     toggle.focus({ preventScroll: true });
@@ -261,6 +276,7 @@ export function mountSessionTools(options) {
   function closeTab(key, focus = true, context = currentContext) {
     const tabs = context?.tabs, record = tabs?.get(key);
     if (!record) return;
+    closeTabMenuIfOwned();
     const order = [...tabs.keys()], index = order.indexOf(key);
     record.renderer.dispose(); record.tab.remove(); record.view.remove(); tabs.delete(key);
     if (!tabs.size) context.expanded = false;
@@ -272,7 +288,40 @@ export function mountSessionTools(options) {
     if (!tabs.size && focus && context === currentContext) trigger?.focus({ preventScroll: true });
     record.item.onClose?.();
   }
+  function closeTabs(keys, { context = currentContext, fallbackRecord = null, focus = true } = {}) {
+    const tabs = context?.tabs;
+    if (!tabs || !keys.length) return;
+    const targets = [];
+    for (const key of keys) {
+      const record = tabs.get(key);
+      if (record) targets.push(record);
+    }
+    if (!targets.length) return;
+    closeTabMenuIfOwned();
+    const activeClosed = targets.some(record => record.key === context.active);
+    for (const record of targets) {
+      record.renderer.dispose();
+      record.tab.remove();
+      record.view.remove();
+      tabs.delete(record.key);
+    }
+    if (!tabs.size) {
+      context.active = null;
+      context.expanded = false;
+      syncLayout();
+      if (focus && context === currentContext) trigger?.focus({ preventScroll: true });
+    } else if (activeClosed) {
+      context.active = null;
+      const next = fallbackRecord && tabs.get(fallbackRecord.key) === fallbackRecord
+        ? fallbackRecord : tabs.values().next().value;
+      selectTab(next, focus, context);
+    } else {
+      syncLayout();
+    }
+    for (const record of targets) record.item.onClose?.();
+  }
   function clearContexts() {
+    closeTabMenuIfOwned();
     finishDrag(false);
     for (const context of contexts.values())
       for (const key of [...context.tabs.keys()]) closeTab(key, false, context);
@@ -289,6 +338,7 @@ export function mountSessionTools(options) {
     }
     const next = identity(value);
     if (next !== contextKey || !currentContext) {
+      closeTabMenuIfOwned();
       mobileTasks?.dispose();mobileTasks=null;
       finishDrag(false);
       contextKey = next;
@@ -413,6 +463,62 @@ export function mountSessionTools(options) {
       if (event.button !== 1 || !ownsTab()) return;
       event.preventDefault(); event.stopPropagation(); closeTab(key);
     });
+    // 用户要求标签页支持右键菜单（关闭左侧、关闭右侧、关闭全部标签页）；复用公共 ui/popup.js，
+    // 触发器挂在 tab 容器而非 role="tab" 按钮以免覆盖 aria-controls，关闭菜单时焦点仍回到标签按钮。
+    tab.focus = options => { if (button.isConnected && !tab.hidden) button.focus(options); };
+    function openTabContextMenu(position = null) {
+      if (!ownsTab() || !desktop()) return;
+      const order = [...context.tabs.keys()], index = order.indexOf(key);
+      if (index < 0) return;
+      tab.workspaceReaderTabMenu = owner;
+      tab.popupClassName = "workspace-reader-tab-popup";
+      tab.popupWidth = 172;
+      tab.popupAutoWidth = true;
+      tab.setAttribute("aria-label", `${labelNode.textContent || label}标签页操作`);
+      tab.menuOptions = [
+        {
+          value: "closeLeft",
+          label: "关闭左侧标签页",
+          icon: "closeLeft",
+          disabled: index <= 0,
+          action: () => {
+            if (!ownsTab()) return;
+            const currentOrder = [...context.tabs.keys()], currentIndex = currentOrder.indexOf(key);
+            if (currentIndex > 0) closeTabs(currentOrder.slice(0, currentIndex), { context, fallbackRecord: record });
+          }
+        },
+        {
+          value: "closeRight",
+          label: "关闭右侧标签页",
+          icon: "closeRight",
+          disabled: index >= order.length - 1,
+          action: () => {
+            if (!ownsTab()) return;
+            const currentOrder = [...context.tabs.keys()], currentIndex = currentOrder.indexOf(key);
+            if (currentIndex >= 0 && currentIndex < currentOrder.length - 1)
+              closeTabs(currentOrder.slice(currentIndex + 1), { context, fallbackRecord: record });
+          }
+        },
+        {
+          value: "closeAll",
+          label: "关闭全部标签页",
+          icon: "closeCircle",
+          separatorBefore: true,
+          disabled: order.length === 0,
+          action: () => {
+            if (!ownsTab()) return;
+            closeTabs([...context.tabs.keys()], { context });
+          }
+        }
+      ];
+      openPopup(tab, { position });
+    }
+    tab.addEventListener("contextmenu", event => {
+      if (!ownsTab() || !desktop()) return;
+      event.preventDefault(); event.stopPropagation();
+      const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+      openTabContextMenu(position);
+    });
     const embedded = { id, onClose: () => { if (ownsTab()) closeTab(key); },
       onOpenFile: (path, line) => { if (ownsTab()) openTab({ kind: "file", path, line, sourceThreadId: item.sourceThreadId }); },
       onOpenChange: (file, list) => { if (ownsTab()) openTab({ kind: "change", file, list }); } };
@@ -461,7 +567,7 @@ export function mountSessionTools(options) {
       : item.kind === "changes" || item.kind === "change"
       ? mountSessionToolPages({ ...rendererOptions, cache: item.kind === "changes" ? options.cache : null })
       : mountSessionFiles(rendererOptions);
-    const record = { key, item, tab, button, view, renderer,
+    const record = { key, item, tab, button, view, renderer, openContextMenu: openTabContextMenu,
       updateState(value, source = "related") {
         if (item.kind === "side" && retainsTab())
           updateThreadState({ ...value, displayStatus: sessionStatusPresentation(value) }, source);
@@ -615,9 +721,16 @@ export function mountSessionTools(options) {
       ArrowRight: (index + 1) % records.length, Home: 0, End: records.length - 1 }[event.key];
     if (next != null) { event.preventDefault(); selectTab(records[next], true); }
     else if (event.key === "Delete") { event.preventDefault(); closeTab(records[index].key); }
+    else if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") {
+      event.preventDefault(); records[index].openContextMenu?.(null);
+    }
   });
   dock.addEventListener("keydown", event => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+    if (activePopup?.trigger?.workspaceReaderTabMenu === owner) {
+      event.preventDefault(); event.stopPropagation(); closePopup(true);
+      return;
+    }
     // 用户取消会话标签的 Esc 收起；标签栏聚焦时也保持原页面，并阻止冒泡误操作主会话。
     if (["side", "subagent"].includes(currentContext?.tabs.get(currentContext.active)?.item.kind)) {
       event.stopPropagation();
