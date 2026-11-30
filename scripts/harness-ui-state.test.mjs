@@ -15544,7 +15544,7 @@ test("审批面板变化立即同步侧边未读和主侧栏，原卡片复用�
   const calls = [], root = { children: [] };
   const context = nodeVm.createContext({
     syncPendingFeedbackTimer() {}, syncWorkspaceSidePanelState: () => calls.push("side"),
-    renderSidebar: () => calls.push("sidebar"), $: () => root,
+    renderSidebar: () => calls.push("sidebar"), renderQueueArea: () => calls.push("queue"), $: () => root,
     session: { device: { id: "device" } }, thread: { id: "main", requests: [] },
     connected: true, threadReadOnly: () => false, approvalsAllowed: () => true,
     blockingRequestState: () => ({ epoch: "epoch", sourceVersion: 1 }),
@@ -15556,6 +15556,13 @@ test("审批面板变化立即同步侧边未读和主侧栏，原卡片复用�
   assert.deepEqual(calls, ["side", "sidebar"]);
   context.renderApprovals();
   assert.deepEqual(calls, ["side", "sidebar", "side"]);
+  context.thread.backend = "antigravity";
+  context.thread.requests = [{ id: "form", method: "item/tool/requestUserInput", params: { nativeForm: true } }];
+  context.renderApprovals();
+  assert.deepEqual(calls.slice(-3), ["side", "queue", "sidebar"]);
+  context.thread.requests = [];
+  context.renderApprovals();
+  assert.deepEqual(calls.slice(-3), ["side", "queue", "sidebar"]);
 });
 
 test("侧边标签执行状态沿用原生状态并去重，排队占位和等待用户不显示执行中", () => {
@@ -17526,6 +17533,138 @@ test("Antigravity 原生选项提问只显示选项，提交 optionId 并保留�
   assert.deepEqual(JSON.parse(JSON.stringify(answers[0])), {
     action: "answer", value: { response: { answers: { interaction_1: { answers: ["branch_dev"] } } } },
   });
+});
+
+function elicitationFormHarness(questions) {
+  const nodes = [], answers = [], notices = [], draft = new Map();
+  const element = (tag, className = "", textContent = "") => {
+    const node = { tag, className, textContent, children: [], attributes: {}, disabled: false,
+      append(...items) { this.children.push(...items); },
+      setAttribute(key, value) { this.attributes[key] = value; } };
+    nodes.push(node); return node;
+  };
+  const context = rawVm.createContext({
+    element, button: (text, label, action, className) => Object.assign(element("button", className, text), { action, title: label }),
+    notice: text => notices.push(text), blockingApprovalDraft: () => draft,
+    requestThreadId: "antigravity-form", request: { params: { nativeForm: true, questions } },
+    reply: (action, value) => answers.push({ action, value }),
+  });
+  rawVm.runInContext(remoteSource.moduleText("features/elicitation-form.js"), context);
+  const render = () => {
+    context.card = element("section"); context.actions = element("div");
+    const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {',
+      '    } else if (request.method === "item/tool/requestUserInput") {');
+    rawVm.runInContext(`{${source.slice(source.indexOf("{") + 1)}}`, context);
+    return { card: context.card, actions: context.actions };
+  };
+  return { context, nodes, answers, notices, draft, render };
+}
+
+test("AGY 表单按原始字段分题发送单选、多选和自由回答，重复渲染保留草稿", () => {
+  const h = elicitationFormHarness([
+    { id: "field-a", question: "分支", kind: "singleSelect", options: [{ value: "a", label: "主分支" }, { value: "b", label: "开发分支" }] },
+    { id: "field-b", question: "验证", kind: "multiSelect", options: [{ value: "1", label: "编译,检查" }, { value: "2", label: "测试" }] },
+    { id: "custom", question: "其他说明", kind: "string" },
+    { id: "optional", question: "可留空", kind: "string" },
+  ]);
+  let { card, actions } = h.render();
+  assert.equal(h.draft.size, 0, "没有原生默认值时不得自动选择第一项");
+  card.children[0].children[1].children[1].action();
+  card.children[1].children[1].children[0].action();
+  card.children[1].children[1].children[1].action();
+  const free = card.children[2].children[1];
+  free.value = "保留历史配置"; free.oninput();
+  ({ card, actions } = h.render());
+  assert.equal(card.children[0].children[1].children[1].attributes["aria-pressed"], "true");
+  assert.equal(card.children[1].children[1].children[0].attributes["aria-pressed"], "true");
+  assert.equal(card.children[2].children[1].value, "保留历史配置");
+  actions.children[0].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0])), { action: "answer", value: {
+    response: { action: "accept", content: { "field-a": "b", "field-b": ["1", "2"], custom: "保留历史配置" } },
+  } });
+  actions.children[1].action(); actions.children[2].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers.slice(1))), [
+    { action: "answer", value: { response: { action: "decline" } } },
+    { action: "answer", value: { response: { action: "cancel" } } },
+  ]);
+});
+
+test("AGY 表单保留 false 和零默认值，校验必填和数字范围，省略空的可选答案", () => {
+  const h = elicitationFormHarness([
+    { id: "enabled", question: "启用", kind: "boolean", required: true, default: false,
+      options: [{ value: "true", label: "是" }, { value: "false", label: "否" }] },
+    { id: "count", question: "数量", kind: "integer", minimum: 0, maximum: 3, required: true, default: 0 },
+    { id: "text", question: "描述", kind: "string", required: true, minLength: 2, maxLength: 4 },
+    { id: "unused", question: "说明", kind: "string" },
+  ]);
+  const { card, actions } = h.render();
+  assert.equal(h.draft.get("enabled"), false); assert.equal(h.draft.get("count"), 0);
+  actions.children[0].action();
+  assert.equal(h.answers.length, 0); assert.match(h.notices[0], /描述/);
+  const text = card.children[2].children[1];
+  text.value = "中文"; text.oninput();
+  const count = card.children[1].children[1];
+  for (const invalid of ["1.5", "4", "Infinity", "0x1", "1e99", "invalid"]) {
+    count.value = invalid; count.oninput(); actions.children[0].action();
+    assert.equal(h.answers.length, 0, invalid);
+  }
+  count.value = "0"; count.oninput(); actions.children[0].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { enabled: false, count: 0, text: "中文" });
+  card.children[0].children[1].children[1].action();
+  h.render().actions.children[0].action();
+  assert.equal(h.answers.length, 1, "取消显式默认值后不能通过重绘自动恢复选择");
+});
+
+test("AGY 表单拒绝重复和未知多选值，保留原生特殊字段名", () => {
+  const h = elicitationFormHarness([
+    { id: "many", question: "多选", kind: "multiSelect", required: true, minItems: 1, maxItems: 2,
+      options: [{ value: "1", label: "一" }, { value: "2", label: "二" }] },
+    { id: "__proto__", question: "原生字段", kind: "string" },
+  ]);
+  const { actions } = h.render();
+  for (const invalid of [[], ["1", "1"], ["unknown"], "1, 2"]) {
+    h.draft.set("many", invalid); actions.children[0].action(); assert.equal(h.answers.length, 0);
+  }
+  h.draft.set("many", ["1", "2"]); h.draft.set("__proto__", "原样回答");
+  actions.children[0].action();
+  const content = JSON.parse(JSON.stringify(h.answers[0].value.response.content));
+  assert.deepEqual(content.many, ["1", "2"]);
+  assert.equal(Object.hasOwn(content, "__proto__"), true); assert.equal(content.__proto__, "原样回答");
+});
+
+test("AGY 表单按 schema 接受空字符串选项和无最小长度的显式必填文本", () => {
+  const h = elicitationFormHarness([
+    { id: "choice", question: "空值选项", kind: "singleSelect", required: true, options: [{ value: "", label: "不设置" }] },
+    { id: "text", question: "允许空文本", kind: "string", required: true, default: "" },
+  ]);
+  const { card, actions } = h.render();
+  actions.children[0].action(); assert.equal(h.answers.length, 0);
+  card.children[0].children[1].children[0].action();
+  actions.children[0].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { choice: "", text: "" });
+});
+
+test("AGY 表单等待期间禁用引导并再次校验入口，保留队列编辑删除和排序", async () => {
+  const messages = [{ id: "waiting", clientUserMessageId: "waiting", createdAt: 1,
+    text: "下一步", remoteQueueSource: "remote", submission: { status: "queued" } },
+    { id: "later", clientUserMessageId: "later", createdAt: 2,
+      text: "后续步骤", remoteQueueSource: "remote", submission: { status: "queued" } }];
+  const { context, notices } = queueDeliveryHarness(messages);
+  context.thread.backend = "antigravity"; context.thread.status = { type: "active" };
+  context.thread.requests = [{ method: "item/tool/requestUserInput", params: { nativeForm: true } }];
+  const row = context.renderQueuedMessages(messages).children[0];
+  const steer = row.children.find(node => node.className === "queued-steer-button");
+  assert.equal(steer.disabled, true); assert.match(steer.title, /先回答或取消/);
+  const menu = row.children.find(node => node.className === "queued-menu-button");
+  assert.equal(menu.menuOptions.find(option => option.icon === "edit").disabled, false);
+  assert.equal(menu.menuOptions.some(option => option.value === "remove"), true);
+  assert.equal(context.queueReorderAvailable(), true);
+  rawVm.runInContext(sourceSection("async function steerQueuedMessage("), context);
+  await context.steerQueuedMessage("main", "waiting");
+  assert.match(notices[0], /先回答或取消/);
+  context.thread.requests = [];
+  assert.equal(context.renderQueuedMessages(messages).children[0].children
+    .find(node => node.className === "queued-steer-button").disabled, false);
 });
 
 test("Claude 已接收但未启动时显示等待提示，执行与完成后自然接替，不改变真实执行状态", () => {

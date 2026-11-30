@@ -4,8 +4,9 @@ import { confirmAction } from "../ui/dialog.js";
 import { $, button, element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { connected, session, thread } from "../core/state.js";
-import { renderSidebar } from "../core/actions.js";
+import { renderQueueArea, renderSidebar } from "../core/actions.js";
 import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
+import { renderElicitationForm } from "./elicitation-form.js";
 import {
   approvalDrafts, approvalReplies, approvalReplyKey, approvalResizeObserver, approvalSignature,
   blockingApprovalDraft, blockingApprovalIdentity, blockingRequestState,
@@ -107,6 +108,8 @@ export function renderApprovals() {
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
   if (signature === approvalSignature) return;
   setApprovalSignature(signature);
+  // AGY 表单出现和消失时立即更新引导按钮，不能等下一条队列或正文事件才禁用/恢复。
+  if (thread?.backend === "antigravity") renderQueueArea();
   renderSidebar();
   approvalResizeObserver?.disconnect(); setApprovalResizeObserver(null);
   const previousCards = new Map([...root.children].filter(card => card.remoteRequestSignature)
@@ -234,6 +237,9 @@ export function renderApprovals() {
         }, decision === "accept" ? "primary" : ""));
       }
       if (!actions.children.length) card.append(element("small", "muted", "当前服务暂不支持此请求的审批方式。"));
+    } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {
+      // AGY 原生表单通过原 RPC 分题答复，不能复用旧 optionsOnly 的单字符串或普通消息发送。
+      renderElicitationForm(card, actions, request, blockingApprovalDraft(requestThreadId, request), reply);
     } else if (request.method === "item/tool/requestUserInput") {
       const fields = [], draft = blockingApprovalDraft(requestThreadId, request);
       for (const question of request.params?.questions || []) {

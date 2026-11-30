@@ -3,6 +3,7 @@
 
 pub(crate) mod acp;
 mod checkpoints;
+mod elicitation;
 mod input_receipt;
 pub(crate) mod local_store;
 pub(crate) mod projection;
@@ -345,9 +346,51 @@ struct ActiveRuntime {
 }
 
 #[derive(Clone)]
-struct PendingPermission {
+struct PendingRequest {
     rpc_id: Value,
-    mapped: MappedPermission,
+    runtime: Arc<ActiveRuntime>,
+    turn_id: Option<String>,
+    response_gate: Arc<Mutex<()>>,
+    kind: PendingRequestKind,
+}
+
+#[derive(Clone)]
+enum PendingRequestKind {
+    Permission(MappedPermission),
+    Form(elicitation::Form),
+}
+
+impl PendingRequest {
+    fn view(&self) -> &Value {
+        match &self.kind {
+            PendingRequestKind::Permission(mapped) => &mapped.elves_request,
+            PendingRequestKind::Form(form) => &form.request,
+        }
+    }
+
+    fn is_form(&self) -> bool { matches!(&self.kind, PendingRequestKind::Form(_)) }
+
+    fn cancelled_response(&self) -> Value {
+        if self.is_form() { json!({"action":"cancel"}) }
+        else { json!({"outcome":{"outcome":"cancelled"}}) }
+    }
+
+    fn reply(&self, action: &str, payload: &Value) -> anyhow::Result<Value> {
+        match &self.kind {
+            PendingRequestKind::Form(form) => {
+                if action != "answer" { return Err(error(400, "问题表单只能提交回答、拒绝或取消")); }
+                Ok(form.reply(payload)?)
+            }
+            PendingRequestKind::Permission(mapped) => {
+                let reply = projection::build_permission_response(mapped, action, payload);
+                if mapped.is_user_input && action == "answer"
+                    && reply["outcome"]["outcome"] == "cancelled" && payload["response"]["skip"] != true {
+                    return Err(error(400, "请选择 Antigravity 提供的一个选项"));
+                }
+                Ok(reply)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -375,7 +418,7 @@ pub(crate) struct Antigravity {
     saved: Mutex<SavedStore>,
     runtimes: Mutex<HashMap<String, Arc<ActiveRuntime>>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    requests: Mutex<HashMap<String, BTreeMap<String, PendingPermission>>>,
+    requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
     catalogs: Mutex<HashMap<String, CachedCatalog>>,
     discoveries: Mutex<HashMap<String, Instant>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
@@ -871,7 +914,7 @@ impl Antigravity {
             .filter(|(_, map)| !map.is_empty())
             // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
             .map(|(id, map)| (id.clone(), map.values()
-                .map(|pending| json!({"method":pending.mapped.elves_request["method"]})).collect()))
+                .map(|pending| json!({"method":pending.view()["method"]})).collect()))
             .collect();
         let live: HashSet<_> = self.runtimes.lock().await.iter()
             .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
@@ -1735,7 +1778,7 @@ impl Antigravity {
         let requests = self.requests.lock().await;
         let req_list: Vec<Value> = requests
             .get(id)
-            .map(|map| map.values().map(|p| p.mapped.elves_request.clone()).collect())
+            .map(|map| map.values().map(|p| p.view().clone()).collect())
             .unwrap_or_default();
         let has_waiting = !req_list.is_empty();
         let mut thread = c.view(has_waiting, &self.epoch);
@@ -2007,6 +2050,9 @@ impl Antigravity {
                     .handle_incoming_request(&tid_reqs, &runtime, req)
                     .await;
             }
+            if let Some(service) = weak_reqs.upgrade() {
+                service.expire_runtime_requests(&tid_reqs, &runtime).await;
+            }
         });
     }
 
@@ -2132,7 +2178,17 @@ impl Antigravity {
         runtime: &Arc<ActiveRuntime>,
         req: AcpIncomingRequest,
     ) {
-        if req.method != "session/request_permission" {
+        if req.method == "$/cancel_request" {
+            let pending = self.requests.lock().await.get(thread_id).and_then(|requests|
+                requests.iter().find(|(_, pending)| pending.rpc_id == req.id
+                    && Arc::ptr_eq(&pending.runtime, runtime))
+                    .map(|(id, pending)| (id.clone(), pending.clone())));
+            if let Some((id, pending)) = pending {
+                let _ = self.cancel_pending_request(thread_id, &id, &pending).await;
+            }
+            return;
+        }
+        if !matches!(req.method.as_str(), "session/request_permission" | "elicitation/create") {
             let _ = runtime
                 .client
                 .respond_error(
@@ -2143,9 +2199,28 @@ impl Antigravity {
                 .await;
             return;
         }
-        self.confirm_active_turn_message(thread_id).await;
         let request_id = format!("agy-req-{}", uuid::Uuid::new_v4());
-        let mapped = projection::map_permission_request(thread_id, &request_id, &req.params);
+        let kind = if req.method == "elicitation/create" {
+            match elicitation::Form::parse(thread_id, &request_id, &runtime.native_session_id, &req.params) {
+                Ok(form) => PendingRequestKind::Form(form),
+                Err(failure) => {
+                    let _ = runtime.client.respond_error(req.id, -32602, &failure.message).await;
+                    return;
+                }
+            }
+        } else {
+            PendingRequestKind::Permission(projection::map_permission_request(thread_id, &request_id, &req.params))
+        };
+        // 同一原生连接重放同一 RPC 时复用已有表单，不能清空草稿或重复答复。
+        if self.requests.lock().await.get(thread_id).is_some_and(|requests|
+            requests.values().any(|pending| pending.rpc_id == req.id && Arc::ptr_eq(&pending.runtime, runtime))) {
+            return;
+        }
+        let turn_id = self.conversation(thread_id).await.ok().and_then(|c|
+            c.active_turn_id.or_else(|| c.turns.last().and_then(|turn| turn["id"].as_str()).map(str::to_owned)));
+        if let Some(turn_id) = &turn_id {
+            self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id)).await;
+        }
         self.requests
             .lock()
             .await
@@ -2153,19 +2228,25 @@ impl Antigravity {
             .or_default()
             .insert(
                 request_id,
-                PendingPermission {
+                PendingRequest {
                     rpc_id: req.id,
-                    mapped,
+                    runtime: runtime.clone(),
+                    turn_id: turn_id.clone(),
+                    response_gate: Arc::new(Mutex::new(())),
+                    kind,
                 },
             );
         // 用户要求停止以原生结果为准；取消通知之后迟到的审批也须答复取消，不能让原生轮次继续等用户。
-        if self.conversation(thread_id).await.is_ok_and(|c| c.stop_requested()) {
+        let should_cancel = |c: &Conversation| c.turns.iter().any(|turn|
+            turn_id.as_deref().is_some_and(|id| turn["id"] == id)
+                && (turn["_stopRequested"] == true || matches!(turn["status"].as_str(), Some("interrupted" | "failed"))));
+        if self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c)) {
             let lock = self.lock(thread_id).await;
             let _guard = lock.lock().await;
             let current = self.runtimes.lock().await.get(thread_id).cloned();
             if current.is_some_and(|rt| Arc::ptr_eq(&rt, runtime))
-                && self.conversation(thread_id).await.is_ok_and(|c| c.stop_requested())
-                && let Err(failure) = self.cancel_pending_permissions(thread_id, runtime).await
+                && self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c))
+                && let Err(failure) = self.cancel_turn_requests(thread_id, runtime, turn_id.as_deref()).await
             {
                 // 写入失败保留审批和执行状态；现有等待提示仍可操作，不伪造取消完成。
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -2177,33 +2258,73 @@ impl Antigravity {
         self.requests_changed(thread_id).await;
     }
 
+    async fn has_pending_form(&self, thread_id: &str) -> bool {
+        if self.requests.lock().await.get(thread_id).is_some_and(|requests| requests.values().any(PendingRequest::is_form)) {
+            return true;
+        }
+        // 原生请求可能已收帧、业务登记仍在等待落盘；此时同样禁止派发普通消息。
+        let runtime = self.runtimes.lock().await.get(thread_id).cloned();
+        if let Some(runtime) = runtime {
+            runtime.client.is_live() && runtime.client.has_pending_elicitation().await
+        } else { false }
+    }
+
+    async fn pending_request_exists(&self, thread_id: &str, id: &str, pending: &PendingRequest) -> bool {
+        self.requests.lock().await.get(thread_id).and_then(|requests| requests.get(id))
+            .is_some_and(|current| current.rpc_id == pending.rpc_id && Arc::ptr_eq(&current.runtime, &pending.runtime))
+    }
+
+    async fn cancel_pending_request(&self, thread_id: &str, id: &str, pending: &PendingRequest) -> anyhow::Result<()> {
+        let _response = pending.response_gate.lock().await;
+        if !self.pending_request_exists(thread_id, id, pending).await { return Ok(()); }
+        pending.runtime.client.respond_result(pending.rpc_id.clone(), pending.cancelled_response()).await?;
+        if let Some(requests) = self.requests.lock().await.get_mut(thread_id) { requests.remove(id); }
+        self.publish(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":id}}));
+        self.requests_changed(thread_id).await;
+        Ok(())
+    }
+
+    async fn expire_runtime_requests(&self, thread_id: &str, runtime: &Arc<ActiveRuntime>) {
+        // 断开的旧连接只撤销自己的表单，不能删除重连后新建的问题，也不能把旧答复交给新进程。
+        let changed = {
+            let mut requests = self.requests.lock().await;
+            if let Some(requests) = requests.get_mut(thread_id) {
+                let before = requests.len();
+                requests.retain(|_, pending| !Arc::ptr_eq(&pending.runtime, runtime));
+                before != requests.len()
+            } else { false }
+        };
+        if changed { self.requests_changed(thread_id).await; }
+    }
+
     async fn cancel_pending_permissions(
         &self,
         thread_id: &str,
-        runtime: &ActiveRuntime,
+        runtime: &Arc<ActiveRuntime>,
     ) -> anyhow::Result<()> {
         // 调用方持有会话操作锁，与用户答复、停止及迟到审批串行，避免同一 RPC 被重复答复。
         let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
         for (request_id, request) in pending {
-            runtime.client.respond_result(
-                request.rpc_id,
-                json!({"outcome":{"outcome":"cancelled"}}),
-            ).await.map_err(|failure| {
+            if !Arc::ptr_eq(&request.runtime, runtime) { continue; }
+            self.cancel_pending_request(thread_id, &request_id, &request).await.map_err(|failure| {
                 let mut error = ApiError::new(
                     503, format!("Antigravity 取消审批失败，停止结果待确认：{failure}"),
                 );
                 error.outcome_unknown = true;
                 error
             })?;
-            if let Some(requests) = self.requests.lock().await.get_mut(thread_id) {
-                requests.remove(&request_id);
-            }
-            self.publish(json!({
-                "method":"serverRequest/resolved",
-                "params":{"threadId":thread_id,"requestId":request_id}
-            }));
         }
         self.requests_changed(thread_id).await;
+        Ok(())
+    }
+
+    async fn cancel_turn_requests(&self, thread_id: &str, runtime: &Arc<ActiveRuntime>, turn_id: Option<&str>) -> anyhow::Result<()> {
+        let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
+        for (id, request) in pending {
+            if Arc::ptr_eq(&request.runtime, runtime) && request.turn_id.as_deref() == turn_id {
+                self.cancel_pending_request(thread_id, &id, &request).await?;
+            }
+        }
         Ok(())
     }
 
@@ -2214,7 +2335,7 @@ impl Antigravity {
             .lock()
             .await
             .get(thread_id)
-            .map(|map| map.values().map(|p| p.mapped.elves_request.clone()).collect())
+            .map(|map| map.values().map(|p| p.view().clone()).collect())
             .unwrap_or_default();
         self.publish(json!({
             "method": "remote/requestsChanged",
@@ -2861,6 +2982,9 @@ impl Antigravity {
         runtime: &Arc<ActiveRuntime>,
         payload: &Value,
     ) -> anyhow::Result<Value> {
+        if self.has_pending_form(thread_id).await {
+            return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+        }
         let blocks = projection::build_prompt_blocks(payload, runtime.supports_image)?;
         let now = now_ms();
         let client_msg_id = payload["clientUserMessageId"]
@@ -3095,11 +3219,28 @@ impl Antigravity {
             }
         };
         let now = now_ms();
-        // 清理此轮残留的未回答审批请求。
-        let removed_requests = self.requests.lock().await.remove(thread_id);
-        if let Some(removed) = removed_requests
-            && !removed.is_empty()
-        {
+        let ended = result.is_err() || result.as_ref().is_ok_and(|value|
+            matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")));
+        if ended {
+            let pending = self.requests.lock().await.get(thread_id).cloned().unwrap_or_default();
+            for (id, request) in pending.into_iter().filter(|(_, request)|
+                request.is_form() && request.turn_id.as_deref() == Some(turn_id)) {
+                let _ = self.cancel_pending_request(thread_id, &id, &request).await;
+            }
+        }
+        // 用户要求问答不会随轮次结束消失：表单仅在原生答复写入、明确取消或所属连接失效后移除。
+        let removed_requests = {
+            let mut all = self.requests.lock().await;
+            if let Some(requests) = all.get_mut(thread_id) {
+                let before = requests.len();
+                // 旧轮次迟到的结束结果不能清除下一轮的审批或问答。
+                requests.retain(|_, request| request.is_form() || request.turn_id.as_deref() != Some(turn_id));
+                let removed = before != requests.len();
+                if requests.is_empty() { all.remove(thread_id); }
+                removed
+            } else { false }
+        };
+        if removed_requests {
             self.requests_changed(thread_id).await;
         }
         let (final_turn, token_usage_event, goal_event) = {
@@ -3221,7 +3362,11 @@ impl Antigravity {
         allow_steering: bool,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> anyhow::Result<Value> {
+        if self.has_pending_form(id).await {
+            return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+        }
         let mut steering_dispatched = false;
+        let mut waiting_for_form = false;
         let result = async {
             let lifecycle = self.lifecycle_gate.read().await;
             anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
@@ -3260,6 +3405,10 @@ impl Antigravity {
             let blocks = projection::build_prompt_blocks(&msg.payload, runtime.supports_image)?;
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
+            if self.has_pending_form(id).await {
+                waiting_for_form = true;
+                return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            }
             let proof = if c.active() && allow_steering && runtime.supports_steering {
                 self.steering_receipt(&c, &runtime, &blocks, &msg.id).await
             } else { None };
@@ -3322,7 +3471,7 @@ impl Antigravity {
             }
             Ok(response)
         }.await;
-        if let Err(failure) = &result && !steering_dispatched {
+        if let Err(failure) = &result && !steering_dispatched && !waiting_for_form {
             let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
             let mut saved = self.saved.lock().await;
             if let Some(c) = saved.conversations.get_mut(id) {
@@ -4024,6 +4173,10 @@ impl Antigravity {
                     .and_then(|map| map.get(req_id))
                     .cloned()
                     .ok_or_else(|| error(404, "该审批或提问请求已处理或已过期"))?;
+                let _response = pending.response_gate.lock().await;
+                if !self.pending_request_exists(id, req_id, &pending).await {
+                    return Err(error(404, "该审批或提问请求已处理或已过期"));
+                }
                 let rt = self
                     .runtimes
                     .lock()
@@ -4031,15 +4184,17 @@ impl Antigravity {
                     .get(id)
                     .cloned()
                     .ok_or_else(|| error(409, "Antigravity ACP 会话连接已断开"))?;
-                let reply =
-                    projection::build_permission_response(&pending.mapped, action, payload);
-                if pending.mapped.is_user_input && action == "answer"
-                    && reply["outcome"]["outcome"] == "cancelled"
-                    && payload["response"]["skip"] != true {
-                    return Err(error(400, "请选择 Antigravity 提供的一个选项"));
+                if !Arc::ptr_eq(&rt, &pending.runtime) || rt.native_session_id != c.native_id || !rt.client.is_live() {
+                    return Err(error(409, "问题所属的原生连接已变化，请重新核对"));
                 }
+                let reply = pending.reply(action, payload)?;
                 // 连接/写入失败保留原请求；只有原生管道接收答复后才移除，避免提问凭空消失。
-                rt.client.respond_result(pending.rpc_id, reply).await?;
+                rt.client.respond_result(pending.rpc_id.clone(), reply).await.map_err(|failure| {
+                    let mut error = ApiError::new(503, format!("Antigravity 答复未确认：{failure}"));
+                    error.outcome_unknown = failure.downcast_ref::<crate::service_transport::DispatchFailure>()
+                        .is_some_and(|dispatch| dispatch.dispatched);
+                    anyhow::Error::from(error)
+                })?;
                 if let Some(requests) = self.requests.lock().await.get_mut(id) {
                     requests.remove(req_id);
                 }
@@ -4654,6 +4809,231 @@ mod tests {
     const AUDIT_REJECT: &str = r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,error:{code:-32602,message:"rejected for regression"}}));"#;
     const AUDIT_ACCEPT: &str = r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#;
 
+    const ELICITATION_AUDIT: &str = r#"
+        if(!q.method){(globalThis.replies??=[]).push(q);return;}
+        if(q.method==="initialize")globalThis.capabilities=q.params.clientCapabilities;
+        if(q.method==="session/prompt")globalThis.prompts=(globalThis.prompts??0)+1;
+        if(q.method==="fixture/emit")for(const frame of q.params.frames)console.log(JSON.stringify(frame));
+        console.log(JSON.stringify({id:q.id,result:q.method==="fixture/state"
+            ?{replies:globalThis.replies??[],prompts:globalThis.prompts??0,capabilities:globalThis.capabilities}:{}}));
+    "#;
+
+    fn elicitation_frame(id: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"elicitation/create",
+            "params":{"sessionId":"audit","mode":"form","message":"请分别作答",
+                "requestedSchema":{"type":"object","properties":{
+                    "branch":{"type":"string","oneOf":[{"const":"a","title":"主分支"},{"const":"b","title":"开发分支"}]},
+                    "checks":{"type":"array","items":{"anyOf":[{"const":"1","title":"编译"},{"const":"2","title":"测试"}]}},
+                    "other":{"type":"string","title":"其他说明"}}}}})
+    }
+
+    async fn emit_elicitation(runtime: &Arc<ActiveRuntime>, frames: Vec<Value>) {
+        runtime.client.request_with_timeout("fixture/emit", json!({"frames":frames}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+    }
+
+    async fn wait_elicitations(ag: &Antigravity, count: usize) {
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                if ag.requests.lock().await.get("antigravity-audit").map_or(0, |map| map.len()) == count { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+    }
+
+    async fn elicitation_state(runtime: &ActiveRuntime) -> Value {
+        runtime.client.request_with_timeout("fixture/state", json!({}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_roundtrip_uses_original_rpc_and_typed_answers() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        rt.client.initialize().await.unwrap();
+        emit_elicitation(&rt, vec![elicitation_frame(json!("native-question"))]).await;
+        wait_elicitations(&ag, 1).await;
+        let request = ag.requests.lock().await["antigravity-audit"].values().next().unwrap().view().clone();
+        assert_eq!(request["method"], "item/tool/requestUserInput");
+        assert_eq!(request["params"]["nativeForm"], true);
+        emit_elicitation(&rt, vec![elicitation_frame(json!("native-question"))]).await;
+        let payload = json!({"threadId":"antigravity-audit","requestId":request["id"],
+            "response":{"action":"accept","content":{"branch":"开发分支","checks":"1, 2"}}});
+        assert!(ag.command("answer", &payload, &auth).await.is_err());
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
+        let payload = json!({"threadId":"antigravity-audit","requestId":request["id"],
+            "response":{"action":"accept","content":{"branch":"b","checks":["1","2"],"other":"保留配置"}}});
+        ag.command("answer", &payload, &auth).await.unwrap();
+        assert!(ag.command("answer", &payload, &auth).await.is_err());
+        let state = elicitation_state(&rt).await;
+        rt.client.close().await;
+        assert_eq!(state["capabilities"]["elicitation"], json!({"form":{}}));
+        assert_eq!(state["replies"].as_array().unwrap().len(), 1);
+        assert_eq!(state["replies"][0]["id"], "native-question");
+        assert_eq!(state["replies"][0]["result"], payload["response"]);
+        assert_eq!(state["prompts"], 0);
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_blocks_transport_before_business_registration() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        let saved = ag.saved.lock().await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!(7))]).await;
+        assert!(ag.has_pending_form("antigravity-audit").await);
+        let failure = rt.client.session_prompt("audit", vec![]).await.unwrap_err();
+        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
+        assert_eq!(elicitation_state(&rt).await["prompts"], 0);
+        drop(saved);
+        wait_elicitations(&ag, 1).await;
+        emit_elicitation(&rt, vec![json!({"method":"$/cancel_request","params":{"requestId":7}})]).await;
+        wait_elicitations(&ag, 0).await;
+        rt.client.session_prompt("audit", vec![]).await.unwrap();
+        let state = elicitation_state(&rt).await;
+        rt.client.close().await;
+        assert_eq!(state["replies"][0], json!({"jsonrpc":"2.0","id":7,"result":{"action":"cancel"}}));
+        assert_eq!(state["prompts"], 1);
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_ordered_cancel_and_invalid_schema_release_waiting_gate() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        let mut invalid = elicitation_frame(json!("foreign"));
+        invalid["params"]["sessionId"] = json!("foreign-session");
+        emit_elicitation(&rt, vec![elicitation_frame(json!("immediate")),
+            json!({"method":"$/cancel_request","params":{"requestId":"immediate"}}), invalid]).await;
+        let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let state = elicitation_state(&rt).await;
+                if state["replies"].as_array().unwrap().len() == 2 { break state; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(state["replies"][0]["result"]["action"], "cancel");
+        assert_eq!(state["replies"][1]["error"]["code"], -32602);
+        wait_elicitations(&ag, 0).await;
+        rt.client.session_prompt("audit", vec![]).await.unwrap();
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_queue_waits_without_consuming_messages() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("waiting"))]).await;
+        wait_elicitations(&ag, 1).await;
+        let sent = ag.command("send", &json!({"threadId":"antigravity-audit",
+            "clientUserMessageId":"queued-form","prompt":"下一步"}), &auth).await.unwrap();
+        assert_eq!(sent["queued"], true);
+        let before = ag.conversation("antigravity-audit").await.unwrap().remote_queue;
+        let failure = ag.command("steerQueued", &json!({"threadId":"antigravity-audit","messageId":"queued-form"}), &auth).await.unwrap_err();
+        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
+        let after = ag.conversation("antigravity-audit").await.unwrap().remote_queue;
+        assert_eq!(serde_json::to_value(before).unwrap(), serde_json::to_value(after).unwrap());
+        assert_eq!(elicitation_state(&rt).await["prompts"], 0);
+        ag.command("stop", &json!({"threadId":"antigravity-audit"}), &auth).await.unwrap();
+        wait_elicitations(&ag, 0).await;
+        assert_eq!(elicitation_state(&rt).await["replies"][0]["result"]["action"], "cancel");
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_turn_completion_keeps_forms_and_isolates_new_turn() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("first"))]).await;
+        wait_elicitations(&ag, 1).await;
+        ag.finish_turn("antigravity-audit", "turn-1", Ok(json!({"stopReason":"end_turn"}))).await;
+        assert!(ag.has_pending_form("antigravity-audit").await);
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.turns.push(json!({"id":"turn-2","status":"inProgress","items":[]}));
+            c.active_turn_id = Some("turn-2".into());
+        }
+        emit_elicitation(&rt, vec![elicitation_frame(json!("second"))]).await;
+        wait_elicitations(&ag, 2).await;
+        ag.finish_turn("antigravity-audit", "turn-1", Err(anyhow::anyhow!("late failure"))).await;
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].values().next().unwrap().rpc_id, "second");
+        ag.finish_turn("antigravity-audit", "turn-2", Ok(json!({"stopReason":"cancelled"}))).await;
+        wait_elicitations(&ag, 0).await;
+        let state = elicitation_state(&rt).await;
+        rt.client.close().await;
+        assert_eq!(state["replies"].as_array().unwrap().len(), 2);
+        assert!(state["replies"].as_array().unwrap().iter().all(|reply| reply["result"]["action"] == "cancel"));
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_disconnect_expires_only_the_owning_runtime() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("old"))]).await;
+        wait_elicitations(&ag, 1).await;
+        let old = ag.requests.lock().await["antigravity-audit"].keys().next().unwrap().clone();
+        let replacement = Arc::new(ActiveRuntime { client: rt.client.clone(), native_session_id: "audit".into(),
+            receipt_source: None, initialize_result: Value::Null, supports_image: false,
+            supports_steering: true, dangerously_skip_permissions: false });
+        ag.runtimes.lock().await.insert("antigravity-audit".into(), replacement.clone());
+        assert!(ag.command("answer", &json!({"threadId":"antigravity-audit","requestId":old,
+            "response":{"action":"cancel"}}), &auth).await.is_err());
+        let next = elicitation_frame(json!("new"));
+        ag.handle_incoming_request("antigravity-audit", &replacement, AcpIncomingRequest {
+            id: next["id"].clone(), method: "elicitation/create".into(), params: next["params"].clone(),
+        }).await;
+        ag.expire_runtime_requests("antigravity-audit", &rt).await;
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].values().next().unwrap().rpc_id, "new");
+        ag.expire_runtime_requests("antigravity-audit", &replacement).await;
+        rt.client.close().await;
+        wait_elicitations(&ag, 0).await;
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_closed_connection_does_not_keep_queue_blocked() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("disconnected"))]).await;
+        wait_elicitations(&ag, 1).await;
+        rt.client.close().await;
+        wait_elicitations(&ag, 0).await;
+        assert!(!ag.has_pending_form("antigravity-audit").await);
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_after_cancelled_turn_is_cancelled_without_reopening_question() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        ag.command("stop", &json!({"threadId":"antigravity-audit"}), &auth).await.unwrap();
+        ag.finish_turn("antigravity-audit", "turn-1", Ok(json!({"stopReason":"cancelled"}))).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("late"))]).await;
+        let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let state = elicitation_state(&rt).await;
+                if state["replies"].as_array().unwrap().len() == 1 { break state; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(state["replies"][0]["result"]["action"], "cancel");
+        wait_elicitations(&ag, 0).await;
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_write_failure_preserves_request_and_does_not_confirm_answer() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!("pending"))]).await;
+        wait_elicitations(&ag, 1).await;
+        let unavailable = Arc::new(ActiveRuntime { client: AcpClient::test_closed_writer(), native_session_id: "audit".into(),
+            receipt_source: None, initialize_result: Value::Null, supports_image: false,
+            supports_steering: true, dangerously_skip_permissions: false });
+        ag.runtimes.lock().await.insert("antigravity-audit".into(), unavailable.clone());
+        let id = {
+            let mut requests = ag.requests.lock().await;
+            let (id, request) = requests.get_mut("antigravity-audit").unwrap().iter_mut().next().unwrap();
+            request.runtime = unavailable;
+            id.clone()
+        };
+        let failure = ag.command("answer", &json!({"threadId":"antigravity-audit","requestId":id,
+            "response":{"action":"accept","content":{"branch":"b"}}}), &auth).await.unwrap_err();
+        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 503);
+        assert!(!failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
+        assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
+        assert_eq!(elicitation_state(&rt).await["replies"], json!([]));
+        rt.client.close().await;
+    }
+
     #[tokio::test]
     async fn failed_business_commit_restores_queue_and_pauses_further_dispatch() {
         let (directory, service, auth, runtime) = audit_fixture(AUDIT_ACCEPT, true, false).await;
@@ -5264,7 +5644,7 @@ mod tests {
             params:json!({"toolCall":{"toolCallId":"pending","title":"确认"},
                 "options":[{"optionId":"allow","kind":"allow_once","name":"允许"}]}),
         }).await;
-        let unavailable = ActiveRuntime {
+        let unavailable = Arc::new(ActiveRuntime {
             client: AcpClient::test_closed_writer(),
             native_session_id: "audit".into(),
             receipt_source: None,
@@ -5272,7 +5652,11 @@ mod tests {
             supports_image: false,
             supports_steering: true,
             dangerously_skip_permissions: false,
-        };
+        });
+        // 写入失败必须属于原问题的连接；不能借另一个 runtime 取消它。
+        for pending in ag.requests.lock().await.get_mut("antigravity-audit").unwrap().values_mut() {
+            pending.runtime = unavailable.clone();
+        }
         let lock = ag.lock("antigravity-audit").await;
         let _guard = lock.lock().await;
         let failure = ag.cancel_pending_permissions("antigravity-audit", &unavailable).await.unwrap_err();

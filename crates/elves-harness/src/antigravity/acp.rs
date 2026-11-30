@@ -3,7 +3,7 @@
 //! 严格遵循 AGENTS.md 约定：所有与 Antigravity 的交互、状态读取、会话管理及能力探测
 //! 均只通过官方 `agy acp` 提供的标准 ACP 协议进行，不绕过 CLI 读写内部状态文件或提取凭据。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -97,6 +97,8 @@ pub(crate) struct AcpClient {
     login_email: Arc<Mutex<Option<String>>>,
     child: Mutex<Option<Child>>,
     pub(crate) initialize_result: Mutex<Value>,
+    // 在收帧入口登记表单，防止业务处理/落盘尚未完成时，普通 prompt 抢先成为问题答案。
+    elicitations: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(crate) struct AcpChannels {
@@ -184,6 +186,8 @@ impl AcpClient {
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let elicitations = Arc::new(Mutex::new(HashSet::new()));
+        let read_elicitations = elicitations.clone();
 
         let stderr_sink = stderr_tail.clone();
         let login_email=Arc::new(Mutex::new(None));
@@ -246,8 +250,21 @@ impl AcpClient {
                 };
                 let has_method = frame.get("method").and_then(Value::as_str).is_some();
                 let has_id = frame.get("id").is_some_and(|id| !id.is_null());
-                if has_method && has_id {
+                if frame["method"] == "$/cancel_request" {
+                    if let Some(id) = frame["params"].get("requestId").filter(|id| !id.is_null()) {
+                        // 取消与请求走同一有序通道，不能先处理取消、再迟到登记已失效的表单。
+                        let _ = request_tx.send(AcpIncomingRequest {
+                            id: id.clone(), method: "$/cancel_request".into(),
+                            params: frame["params"].clone(),
+                        });
+                    }
+                } else if has_method && has_id {
                     let method = frame["method"].as_str().unwrap_or_default().to_owned();
+                    if method == "elicitation/create"
+                        && !read_elicitations.lock().await.insert(frame["id"].to_string()) {
+                        // 重放可能排在业务答复之后才被消费，收帧处就去重，避免已答问题再次登记。
+                        continue;
+                    }
                     let _ = request_tx.send(AcpIncomingRequest {
                         id: frame["id"].clone(),
                         method,
@@ -293,6 +310,7 @@ impl AcpClient {
                 login_email,
                 child: Mutex::new(Some(child)),
                 initialize_result: Mutex::new(Value::Null),
+                elicitations,
             }),
             AcpChannels {
                 updates: update_rx,
@@ -303,6 +321,10 @@ impl AcpClient {
 
     pub(crate) fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn has_pending_elicitation(&self) -> bool {
+        !self.elicitations.lock().await.is_empty()
     }
 
     pub(super) async fn login_email(&self)->Option<String>{self.login_email.lock().await.clone()}
@@ -322,6 +344,7 @@ impl AcpClient {
             login_email: Arc::new(Mutex::new(None)),
             child: Mutex::new(None),
             initialize_result: Mutex::new(Value::Null),
+            elicitations: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -369,6 +392,10 @@ impl AcpClient {
     async fn request_observing_write(
         &self, method: &str, params: Value, timeout: Option<Duration>, written: Option<oneshot::Sender<()>>,
     ) -> anyhow::Result<Value> {
+        let prompt_gate = if method == "session/prompt" { Some(self.elicitations.lock().await) } else { None };
+        if prompt_gate.as_ref().is_some_and(|pending| !pending.is_empty()) {
+            return Err(ApiError::new(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单").into());
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -382,6 +409,7 @@ impl AcpClient {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
+        drop(prompt_gate);
         // 仅允许开始核对本次写入后的转录；写入本身不是接收回执。
         if let Some(written) = written { let _ = written.send(()); }
         let reply = match timeout {
@@ -421,12 +449,15 @@ impl AcpClient {
     }
 
     pub(crate) async fn respond_result(&self, id: Value, result: Value) -> anyhow::Result<()> {
+        let mut elicitations = self.elicitations.lock().await;
         self.write_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": result,
         }))
-        .await
+        .await?;
+        elicitations.remove(&id.to_string());
+        Ok(())
     }
 
     pub(crate) async fn respond_error(
@@ -435,12 +466,15 @@ impl AcpClient {
         code: i64,
         message: &str,
     ) -> anyhow::Result<()> {
+        let mut elicitations = self.elicitations.lock().await;
         self.write_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": code, "message": message },
         }))
-        .await
+        .await?;
+        elicitations.remove(&id.to_string());
+        Ok(())
     }
 
     pub(crate) async fn initialize(&self) -> anyhow::Result<Value> {
@@ -452,6 +486,8 @@ impl AcpClient {
                     "clientCapabilities": {
                         "fs": { "readTextFile": false, "writeTextFile": false },
                         "terminal": false,
+                        // 用户要求 AGY 原生问答显示表单；只声明已实现的 form，不声明 URL 授权流程。
+                        "elicitation": { "form": {} },
                         "_meta": { "antigravity": { "tier": true } }
                     },
                     "clientInfo": {

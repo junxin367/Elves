@@ -358,9 +358,11 @@ function renderQueuedMessages(messages, previous = null) {
       element("span", "", accepted ? "已发送" : steering ? compact ? "执行中" : "引导中" : awaitingReceipt ? "待确认" : retryable ? "重试" : compact ? active ? "等待执行" : "执行" : "引导"));
     // 异常恢复沿用原有手动重试入口；显示服务端暂停原因，不能因重新打开页面自动恢复或重发。
     if (retryable) steer.title = message.pausedReason;
+    const waitingForForm = thread?.id === threadId && thread.requests?.some(request => request.params?.nativeForm === true);
+    if (waitingForForm) steer.title = "请先回答或取消当前问题表单";
     // 用户要求压缩期间仅限制引导；编辑、删除及排序继续按各自的队列状态判断。
     // 排队压缩不能引导或打断正在执行的轮次；空闲后的手动重试仍使用同一个队列项。
-    steer.disabled = accepted || awaitingReceipt || unavailable || compactionLocked(threadId) || message.canSendNow === false
+    steer.disabled = accepted || awaitingReceipt || unavailable || waitingForForm || compactionLocked(threadId) || message.canSendNow === false
       || compact && active;
     const menu = button("", "排队消息操作", () => togglePopup(menu), "queued-menu-button");
     menu.id = `queued-menu-${messageId}`;
@@ -483,6 +485,10 @@ async function removeQueuedMessage(threadId, messageId) {
 async function steerQueuedMessage(threadId, messageId) {
   if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending
       || compactionLocked(threadId)) return;
+  // 用户要求普通消息不能被原生当成问答答案；表单等待期间仍可编辑、删除和排序队列。
+  if (thread?.id === threadId && thread.requests?.some(request => request.params?.nativeForm === true)) {
+    notice("请先回答或取消当前问题表单", true); return;
+  }
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const owner = captureReceiptOwner({ threadId });
   const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
