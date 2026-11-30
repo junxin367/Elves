@@ -67,9 +67,9 @@ export function forkCommandAvailable(query = slashQuery()) {
 export function slashMenuEntries(query = slashQuery()) {
   if (!query) return [];
   const entries = [];
-  // Claude 与 Antigravity 沿用原生斜杠调用语义，命令位于消息开头；Codex 保留原有内联 Skill 和目标组合。
-  const nativeSkillPosition = !selectedGoal && !($("#prompt")?.value || "").slice(0, query.start || 0).trim();
-  if (!isClaude() && !isAntigravity() || nativeSkillPosition) entries.push(...skillChoices.filter(skill => !selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))
+  // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill：不再按“必须位于消息开头”过滤 Claude 与 Antigravity 的 Skill，
+  // 三端在任意触发 / 菜单的位置均可检索并插入 Skill（同步核对 selected-skills.js 的 selectSkill）。
+  entries.push(...skillChoices.filter(skill => !selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))
     && [skill.name, skill.displayName, skill.description].some(value => String(value).toLowerCase().includes(query.query)))
     .map(skill => ({ type: "skill", enabled: true, skill })));
   if (compactCommandMatches(query.query)

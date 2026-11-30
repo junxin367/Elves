@@ -99,7 +99,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 
 `ui/popup.js` 管理弹层生命周期、宿主、键盘与焦点、主列表及子列表，保留 `selectOptions`、`menuOptions` 和专用定位回调。标题、帮助同时存在且设置 `popupHelpAfterTitle` 时，共用单行 `.popup-header`；其他帮助与说明位置按原配置排列。搜索框显隐与弹层宽度分开处理：未指定 `popupWidth` 时，声明 `auto` / `on` 的菜单沿用搜索菜单宽度，避免自动显隐导致宽度跳动；开启 `popupAutoWidth` 时按 `popupWidth` 为下限随内容扩展，并支持可选 `popupMaxWidth` 上限（设置与任务中的模型菜单通过 `configureModelMenuWidth` 统一为 `250px～350px`，与输入区模型菜单共用同一常量）。`ui/select.js` 负责选项、值和有效用户变更的单次 `change`；`ui/position.js` 提供通用水平定位。列表重绘按稳定标识恢复有效焦点，并保留选项区阅读位置。
 
-模型菜单继续由 `features/composer/composer-menus.js` 管理搜索条件、模型和思考深度的选择、两组滚动及选择后返回编辑器；Slash 由 `features/composer/skills.js` 管理过滤、键盘活动项、原生命令和 Skill 插入。Slash 的 Skill 列表与底部命令分组分别保留滚动位置，空间不足时命令分组可滚动，不能截断最后的选项。
+模型菜单继续由 `features/composer/composer-menus.js` 管理搜索条件、模型和思考深度的选择、两组滚动及选择后返回编辑器；Slash 由 `features/composer/skills.js` 管理过滤、键盘活动项、原生命令和 Skill 插入。Slash 的 Skill 描述限制单行省略，底部命令分组不收缩、不出独立滚动条并完整露出，高度收缩与滚动由上方 Skill 列表承担（极端低视口由外层菜单兜底滚动）；各实例在已有文字或文件内容后触发 `/` 均显示匹配 Skill 并在光标处原位插入。
 
 业务模块提供真实数据、可用状态及回调，并校验会话、实例、授权和异步请求归属。公共内容组件不导入业务模块，不提交会话请求，也不替代原有失效检查。维护时运行下方[检查清单](#检查清单)，并在实际页面核对主规范中的字号、状态、焦点、滚动及定位要求；浏览器视口模拟不等同于 Windows 或 Android 实机验收。
 

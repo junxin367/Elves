@@ -20012,7 +20012,7 @@ function claudeSlashMenuHarness() {
   return { context, prompt, menu, project, optimize, calls, writes, skill, response };
 }
 
-test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索、键盘和原生命令插入", () => {
+test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索、键盘和原生命令插入", async () => {
   const h = claudeSlashMenuHarness(), c = h.context;
   c.skillChoices = [h.skill("review"), h.skill("plugin:check")];
   c.renderSkillMenu();
@@ -20029,8 +20029,18 @@ test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索
   assert.equal(h.prompt.value, "/review ");
   assert.equal(c.selectedSkills.length, 0, "Claude 不发送 Codex 的 Skill 路径");
   assert.equal(h.menu.hidden, true);
+  // 用户要求在已有文字或文件内容后面输入 / 时同样显示并可原位插入 Skill（Claude 与 Antigravity 共用规则）。
   h.prompt.value = "解释 /"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
-  assert.ok(c.slashMenuEntries().every(entry => entry.type !== "skill"), "原生 Skill 仅在消息开头调用");
+  assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["skill", "skill", "compact", "goal", "promptOptimize"],
+    "已有内容后输入 / 必须同样展示可用 Skill");
+  c.selectSkill(h.skill("review"));
+  assert.equal(h.prompt.value, "解释 /review ", "选中 Skill 应原位替换 / 查询并保留前文");
+  h.prompt.value = "文件路径 README.md /plug"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
+  assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.skill?.name), ["plugin:check"]);
+  c.selectSkill(h.skill("plugin:check"));
+  assert.equal(h.prompt.value, "文件路径 README.md /plugin:check ");
+  h.prompt.value = "解释 /"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
+  c.skillChoices = [];
   c.modelDefaults.nativeCapabilities = { compact: false, goal: false };
   assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["promptOptimize"],
     "原生压缩和目标能力不影响独立提示词优化");
@@ -20038,6 +20048,11 @@ test("Claude 斜杠菜单复用 Skill 列表与压缩目标底栏，支持搜索
   h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1; c.skillChoices = [];
   c.renderSkillMenu("Skill 暂不可用");
   assert.equal(h.menu.children[1].children.length, 3, "Skill 读取失败不能隐藏压缩、目标和提示词优化");
+  // 校验 / 菜单样式：底部功能区不压缩、不出独立滚动条，Skill 描述最多单行省略，空 Skill 区不留顶部分隔线。
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.skill-menu-footer\{[^}]*flex:0 0 auto;overflow:visible/);
+  assert.match(css, /\.skill-options \.skill-option \.menu-description\{[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap/);
+  assert.match(css, /\.skill-options:empty\+\.skill-menu-footer\{[^}]*border-top:0/);
 });
 
 test("Slash 后台重绘分别保留 Skill 和底部命令的滚动位置", () => {

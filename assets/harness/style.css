@@ -636,11 +636,17 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .model-options{border-bottom:1px solid var(--menu-divider,var(--line));padding-bottom:var(--menu-padding);flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 .effort-options{flex-shrink:0;min-height:0;padding-top:var(--menu-padding);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 .model-option-label>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.skill-menu{display:flex;flex-direction:column;overflow:hidden}
+/* 用户要求 / 菜单底部功能按钮必须全部完整露出、不被遮挡且不出滚动条：
+ * 底部命令区使用 flex:0 0 auto 与 overflow:visible 不参与收缩，所有高度收缩与滚动由上方 Skill 列表承担；
+ * 仅在极矮视口连底部功能区都装不下时，由外层 .skill-menu 兜底纵向滚动而不裁剪。 */
+.skill-menu{display:flex;flex-direction:column;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 .skill-options{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-/* 用户要求大字号及低视口不能截断选项；底部命令分组空间不足时独立滚动，编辑器仍持有焦点。 */
-.skill-menu-footer{flex:0 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-top:1px solid var(--menu-divider,var(--line));margin-top:var(--menu-padding);padding-top:var(--menu-padding)}
+.skill-options:empty{display:none}
+.skill-menu-footer{flex:0 0 auto;overflow:visible;border-top:1px solid var(--menu-divider,var(--line));margin-top:var(--menu-padding);padding-top:var(--menu-padding)}
+.skill-options:empty+.skill-menu-footer{border-top:0;margin-top:0;padding-top:0}
 .skill-option .menu-item-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户要求 / 菜单中的 Skill 描述最多显示 1 行，超出部分省略号截断（完整描述仍保留在原生 title）。 */
+.skill-options .skill-option .menu-description{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 用户要求未选中的 / 命令图标与命令标题保持正文前景色；仅说明文字使用 muted，彩色提示词优化图标继续由 Emoji 自己着色。 */
 .slash-command-option .slash-command-icon{color:var(--text)}
 .appearance-heading{display:flex;align-items:center;justify-content:space-between;min-height:32px;gap:12px}

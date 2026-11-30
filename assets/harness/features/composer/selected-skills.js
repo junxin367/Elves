@@ -11,7 +11,6 @@ import {
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { selectedSkills, slashQuery } from "./skill-catalog.js";
-import { selectedGoal } from "../goal/state.js";
 import { isAntigravity, isClaude } from "../session/capabilities.js";
 
 export function renderSelectedSkills() {
@@ -28,10 +27,10 @@ export function selectSkill(skill) {
   if (isClaude() || isAntigravity()) {
     const prompt = $("#prompt"), command = skill?.command;
     const expectedBackend = isAntigravity() ? "antigravity" : "claude";
-    if (!query || selectedGoal || (prompt.value || "").slice(0, query.start).trim()
-        || skill.backend !== expectedBackend || typeof command !== "string"
+    // 用户要求在已有文字或文件内容后面输入 / 时同样可选中并插入 Skill；
+    // Claude 与 Antigravity 仍在光标处原位插入原生 /command 文本，不构造 Codex 的 $标记、文件路径或额外系统提示。
+    if (!query || skill.backend !== expectedBackend || typeof command !== "string"
         || !/^[\p{L}\p{N}_.:-]{1,256}$/u.test(command)) return;
-    // Claude 与 Antigravity 均使用原生 /command 参数文本，不构造 Codex 的 $标记、文件路径或额外系统提示。
     prompt.setRangeText(`/${command} `, query.start, query.end, "end");
     rememberDraft(); closeComposerMenus(); updateComposer(); prompt.focus();
     return;
