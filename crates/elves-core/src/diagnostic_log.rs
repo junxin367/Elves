@@ -27,21 +27,38 @@ struct DiagnosticRecord {
     detail: Value,
 }
 
-/// 是否是 Cargo 编译出的测试可执行文件：位于 `target/<配置>/deps/`，文件名形如 `<名称>-<16 位十六进制哈希>`。
+/// 是否是 Cargo 编译出的测试可执行文件：文件名形如 `<名称>-<16 位十六进制哈希>`，并位于以下两种产物布局之一：
+/// - 旧布局 `target/<配置>/deps/<名称>-<哈希>`（本机 Rust 1.95 仍是这种）；
+/// - 新布局 `target/<配置>/build/<包名>/<哈希>/out/<名称>-<哈希>`，哈希目录与文件名中的哈希相同。2026-11-29 main 推送的
+///   测试工作流用最新稳定版 Rust 1.100.1，测试程序就在这里；只认旧布局时守卫失效，测试会重新写用户真实日志。
 /// 只看路径形态，不依赖环境变量（Cargo 运行 `cargo run` 时也会设置同样的变量，无法区分）。
 fn is_cargo_test_executable(path: &std::path::Path) -> bool {
-    let hashed = path
+    let Some(hash) = path
         .file_stem()
         .and_then(|name| name.to_str())
         .and_then(|name| name.rsplit_once('-'))
-        .is_some_and(|(_, hash)| {
-            hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
-    hashed
-        && path
-            .parent()
-            .and_then(|directory| directory.file_name())
-            .is_some_and(|name| name == "deps")
+        .map(|(_, hash)| hash)
+        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let mut directories = path.ancestors().skip(1).map(|directory| {
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    });
+    match directories.next() {
+        Some("deps") => true,
+        Some("out") => {
+            directories.next() == Some(hash)
+                && directories
+                    .next()
+                    .is_some_and(|package| !package.is_empty())
+                && directories.next() == Some("build")
+        }
+        _ => false,
+    }
 }
 
 /// 用户要求日志只反映真实运行：单元测试里伪造的发送失败、占用释放、宿主不可用等事件曾大量写进用户真实的
@@ -376,6 +393,35 @@ mod tests {
             (
                 build(&["release", "deps"], "protocol_proxy-0123456789abcdef"),
                 true,
+            ),
+            // 新版 Cargo 产物布局：build/<包名>/<哈希>/out/，哈希目录须与文件名哈希一致。
+            (
+                build(
+                    &["debug", "build", "elves-core", "245b699619d6b9ff", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                true,
+            ),
+            (
+                build(
+                    &["debug", "build", "elves-core", "0123456789abcdef", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            (
+                build(
+                    &["debug", "elves-core", "245b699619d6b9ff", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            (
+                build(
+                    &["debug", "build", "elves-core", "245b699619d6b9ff", "out"],
+                    "helper-tool.exe",
+                ),
+                false,
             ),
             // 正式程序、没有哈希、哈希位数或字符不对、不在 deps 目录下的同名文件都必须照常写日志。
             (build(&["release"], "elves.exe"), false),
