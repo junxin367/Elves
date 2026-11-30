@@ -2778,18 +2778,53 @@ function usageBarPercent(trigger, windowName) {
   return percent.textContent;
 }
 
-function claudeUsageHarness() {
-  const requests = [], timers = new Map(), nodes = [], visibility = [], notices = [];
+function claudeUsageHarness({ animate = false, reducedMotion = false } = {}) {
+  const requests = [], timers = new Map(), nodes = [], visibility = [], notices = [], animations = [];
   let tick = Date.parse("2026-11-12T08:00:00Z"), timerId = 0;
-  const makeElement = (tag, className = "", textContent = "") => ({
-    tag, className, textContent, dataset: {}, style: {}, attributes: {}, children: [], hidden: false, isConnected: true,
-    append(...values) { this.children.push(...values); },
-    replaceChildren(...values) { this.children = values; },
-    setAttribute(name, value) { this.attributes[name] = value; },
-    removeAttribute(name) { delete this.attributes[name]; },
-    hasAttribute(name) { return Object.hasOwn(this.attributes, name); },
-    remove() { this.isConnected = false; },
-  });
+  const makeElement = (tag, className = "", text = "") => {
+    let ownText = String(text);
+    const classes = new Set(String(className).split(/\s+/).filter(Boolean));
+    const item = {
+      tag, className, dataset: {}, style: {}, attributes: {}, children: [], hidden: false, isConnected: true, parentNode: null,
+      get textContent() { return ownText + this.children.map(child => child.textContent).join(""); },
+      set textContent(value) { ownText = String(value); this.children = []; },
+      append(...values) {
+        for (const value of values) {
+          if (!value) continue;
+          if (value.parentNode) value.parentNode.children = value.parentNode.children.filter(c => c !== value);
+          value.parentNode = this;
+          this.children.push(value);
+        }
+      },
+      replaceChildren(...values) {
+        for (const old of this.children) old.parentNode = null;
+        this.children = [];
+        this.append(...values);
+      },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      removeAttribute(name) { delete this.attributes[name]; },
+      hasAttribute(name) { return Object.hasOwn(this.attributes, name); },
+      remove() {
+        this.isConnected = false;
+        if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        this.parentNode = null;
+      },
+      classList: {
+        add: value => classes.add(value),
+        remove: value => classes.delete(value),
+        contains: value => classes.has(value),
+      },
+    };
+    if (animate) item.animate = (frames, options) => {
+      let finish, fail;
+      const finished = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      const animation = { target: item, frames, options, finished, cancelled: false, finish,
+        cancel() { this.cancelled = true; fail(new Error("动画取消")); } };
+      animations.push(animation);
+      return animation;
+    };
+    return item;
+  };
   const trigger = makeElement("button");
   let triggerHidden = trigger.hidden;
   Object.defineProperty(trigger, "hidden", { get: () => triggerHidden,
@@ -2799,6 +2834,7 @@ function claudeUsageHarness() {
     thread: { id: "claude-session" }, session: { device: { id: "device-a", createdAtMs: 1 },
       capabilities: { claudeSubscriptionUsage: true } },
     instance: "claude:wsl:a", backend: "claude", enabled: true, pageLeaving: false, sidebar: null, displays: new Map(),
+    reducedMotion, matchMedia: () => ({ matches: context.reducedMotion }),
     document: { hidden: false, activeElement: null, documentElement: { dataset: { inputModality: "pointer" } },
       body: { append: node => nodes.push(node) } },
     Date: class extends Date { static now() { return tick; } }, AbortController,
@@ -2824,7 +2860,7 @@ function claudeUsageHarness() {
   const usage = (percent = 24) => ({ source: "claude-native-usage", observedAtMs: tick, subscriptionType: "max",
     fiveHour: { usedPercentage: percent, resetsAt: new Date(tick + 2 * 3600000 + 18 * 60000).toISOString() },
     sevenDay: { usedPercentage: 52, resetsAt: (tick + 3 * 86400000 + 6 * 3600000) / 1000 } });
-  return { context, trigger, timers, requests, nodes, visibility, notices, usage, advance: milliseconds => { tick += milliseconds; } };
+  return { context, trigger, timers, requests, nodes, visibility, notices, animations, usage, advance: milliseconds => { tick += milliseconds; } };
 }
 
 test("额度缓存失败说明保留原记录、去重通知，恢复与换实例后不复用旧错误", () => {
@@ -3476,6 +3512,158 @@ test("Claude 额度迟到的较旧详情不回退新数字，部分缓存不阻�
   delayed.sevenDay.metrics.observedAtMs = earlier;
   h.requests[1].resolve({ ok: true, backend: "claude", instanceId: h.context.instance, usage: delayed }); await flush();
   assert.equal(h.context.claudeUsageState.details.value.fiveHour.usedTokens, 700000);
+});
+
+test("额度弹层重置时间常驻右对齐，预测严格只有空态和完整两态，重置后先沿用上一周期预估", async () => {
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.claude-usage-metrics\{[^}]*display:flex[^}]*justify-content:space-between/,
+    "底部行使用 flex 两端布局，避免单元素时被网格放到第一列");
+  assert.match(css, /\.claude-usage-reset\{[^}]*margin:0 0 0 auto/,
+    "重置时间始终通过自动左边距固定在右侧，无预测数据时也不左移");
+
+  const h = claudeUsageHarness(), c = h.context, flush = () => new Promise(resolve => setImmediate(resolve));
+  c.mountClaudeUsage(); c.syncClaudeUsage();
+  // 1) 首次 0% 且本地扫描返回 0/0：无历史预估时保持纯空态，不出现仅已消耗无预测的中间态。
+  const zeroInitial = h.usage(0);
+  const zeroEnd5 = Date.parse(zeroInitial.fiveHour.resetsAt);
+  const zeroEnd7 = zeroInitial.sevenDay.resetsAt * 1000;
+  zeroInitial.fiveHour.metrics = { source: "claude-wsl-local-journal", observedAtMs: c.Date.now(),
+    windowStartMs: zeroEnd5 - 18000000, windowEndMs: zeroEnd5, usedCostUsd: 0, usedTokens: 0 };
+  zeroInitial.sevenDay.metrics = { source: "claude-wsl-local-journal", observedAtMs: c.Date.now(),
+    windowStartMs: zeroEnd7 - 604800000, windowEndMs: zeroEnd7, usedCostUsd: 0, usedTokens: 0 };
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: zeroInitial });
+  await flush();
+  h.trigger.onclick();
+  assert.equal(h.nodes[0].children[1].children[2].children.length, 1,
+    "无历史预估且当前 0% 时不渲染半截已消耗，只保留右侧重置时间");
+  assert.equal(h.nodes[0].children[1].children[2].children[0].className, "claude-usage-reset");
+
+  // 2) 首次产生真实正消耗与比例：进入完整有数据态（已消耗 + 预估总额度成对展示）。
+  h.advance(61000); c.syncClaudeUsage();
+  const cycle1 = claudeUsageWithMetrics(h, h.usage(24), 684200);
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: cycle1 });
+  await flush();
+  const section5h = h.nodes[0].children[1];
+  const stats = section5h.children[2].children[0];
+  assert.equal(stats.children.length, 2);
+  assert.equal(stats.children[0].children[1].textContent, "$12.84");
+  assert.equal(stats.children[0].children[3].textContent, "684.2k");
+  assert.equal(stats.children[1].children[1].textContent, "$53.50");
+  assert.equal(stats.children[1].children[3].textContent, "2.9M");
+
+  // 3) 窗口重置时间刷新到新周期（0%、尚无新周期本地明细）：不清空为空态，先按 $0.00/0 + 上一周期预估总额度展示。
+  h.advance(3 * 3600000); c.syncClaudeUsage();
+  const cycle2 = h.usage(0);
+  const cycle2Req = h.requests.at(-1);
+  cycle2Req.resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: cycle2 });
+  await flush();
+  assert.equal(c.claudeUsageState.details, null, "新窗口的实耗明细保持独立清空");
+  assert.equal(section5h.children[2].children.length, 2, "重置后保留完整统计与右侧重置时间");
+  assert.equal(stats.children[0].children[1].textContent, "$0.00");
+  assert.equal(stats.children[0].children[3].textContent, "0");
+  assert.equal(stats.children[1].children[1].textContent, "$53.50");
+  assert.equal(stats.children[1].children[3].textContent, "2.9M");
+  assert.match(stats.children[1].title, /沿用上一周期预估/);
+
+  // 4) 新周期本地扫描返回 0 消耗，不得覆盖上一周期预估。
+  const cycle2End = Date.parse(cycle2.fiveHour.resetsAt);
+  const cycle2Zero = { ...cycle2, fiveHour: { ...cycle2.fiveHour, metrics: {
+    source: "claude-wsl-local-journal", observedAtMs: c.Date.now(),
+    windowStartMs: cycle2End - 18000000, windowEndMs: cycle2End, usedCostUsd: 0, usedTokens: 0
+  } } };
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: cycle2Zero });
+  await flush();
+  assert.equal(stats.children[1].children[1].textContent, "$53.50");
+  assert.equal(stats.children[1].children[3].textContent, "2.9M");
+
+  // 5) 新周期出现有效比例与真实消耗后，自动重新计算并更新为新周期预估。
+  h.advance(61000); c.syncClaudeUsage();
+  const cycle2Active = claudeUsageWithMetrics(h, { ...cycle2, observedAtMs: c.Date.now(),
+    fiveHour: { usedPercentage: 10, resetsAt: cycle2.fiveHour.resetsAt } }, 310000);
+  cycle2Active.fiveHour.metrics.usedCostUsd = 5.8;
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: cycle2Active });
+  await flush();
+  assert.equal(stats.children[0].children[1].textContent, "$5.80");
+  assert.equal(stats.children[0].children[3].textContent, "310k");
+  assert.equal(stats.children[1].children[1].textContent, "$58.00");
+  assert.equal(stats.children[1].children[3].textContent, "3.1M");
+
+  // 6) 订阅等级变化（max -> pro）时清除旧等级预估，不能把 Max 额度沿用到 Pro。
+  h.advance(61000); c.syncClaudeUsage();
+  const downgraded = { ...h.usage(0), subscriptionType: "pro" };
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-1", usage: downgraded });
+  await flush();
+  assert.equal(c.claudeUsageState.lastForecasts, null);
+  assert.equal(h.nodes[0].children[1].children[2].children.length, 1, "换等级且新周期无数据时回到空态");
+});
+
+test("额度预测数值更新时原地复用编辑器底部滚动动效，关闭与减少动态效果正确处理", async () => {
+  const h = claudeUsageHarness({ animate: true }), c = h.context;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  c.mountClaudeUsage(); c.syncClaudeUsage();
+  const initial = claudeUsageWithMetrics(h, h.usage(24), 684200);
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-roll", usage: initial });
+  await flush();
+  h.trigger.onclick();
+  assert.equal(h.animations.length, 0, "首次打开展示缓存数字不触发滚动动画");
+  const section5h = h.nodes[0].children[1];
+  const consumedCostNode = section5h.children[2].children[0].children[0].children[1];
+  const forecastCostNode = section5h.children[2].children[0].children[1].children[1];
+  const forecastTokenNode = section5h.children[2].children[0].children[1].children[3];
+  assert.equal(forecastCostNode.textContent, "$53.50");
+  assert.equal(forecastTokenNode.textContent, "2.9M");
+
+  // 同周期数值增加：原地更新节点并向上逐位滚动。
+  h.advance(61000); c.syncClaudeUsage();
+  const grew = claudeUsageWithMetrics(h, { ...initial, observedAtMs: c.Date.now(),
+    fiveHour: { ...initial.fiveHour, usedPercentage: 30 } }, 930000);
+  grew.fiveHour.metrics.usedCostUsd = 17.4;
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-roll", usage: grew });
+  await flush();
+  assert.equal(h.nodes[0].children[1], section5h, "常规数值刷新必须原地复用 section 节点，不卸载重建");
+  assert.equal(section5h.children[2].children[0].children[0].children[1], consumedCostNode);
+  assert.equal(section5h.children[2].children[0].children[1].children[1], forecastCostNode);
+  assert.equal(section5h.children[2].children[0].children[1].children[3], forecastTokenNode);
+  assert.equal(consumedCostNode.textContent, "$17.40");
+  assert.equal(forecastCostNode.textContent, "$58.00");
+  assert.equal(forecastTokenNode.textContent, "3.1M");
+  const upTracks = h.animations.filter(a => a.target.className === "composer-metric-track");
+  assert.ok(upTracks.length > 0, "金额和 Token 同单位增长应触发逐位滚动轨道动画");
+  assert.ok(upTracks.every(a => a.frames[0].transform === "translateY(0em)"), "增大时向上滚动");
+
+  // 预测数值下降：触发反向向下滚动。
+  const beforeDown = h.animations.length;
+  h.advance(61000); c.syncClaudeUsage();
+  const shrank = claudeUsageWithMetrics(h, { ...initial, observedAtMs: c.Date.now(),
+    fiveHour: { ...initial.fiveHour, usedPercentage: 35 } }, 980000);
+  shrank.fiveHour.metrics.usedCostUsd = 18.2;
+  h.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: c.instance, accountScope: "acc-roll", usage: shrank });
+  await flush();
+  assert.equal(forecastCostNode.textContent, "$52.00");
+  assert.equal(forecastTokenNode.textContent, "2.8M");
+  const downTracks = h.animations.slice(beforeDown).filter(a => a.target.className === "composer-metric-track");
+  assert.ok(downTracks.some(a => a.frames[1].transform === "translateY(0em)" && a.frames[0].transform !== "translateY(0em)"),
+    "预测下降时应向下反向滚动");
+
+  // 关闭弹层时取消并释放全部进行中的滚动动画。
+  h.trigger.onclick();
+  assert.ok(h.animations.every(a => a.cancelled), "关闭弹层应释放所有未完成的数字动画");
+
+  // 减少动态效果时直接更新文本，不启动动画。
+  const reduced = claudeUsageHarness({ animate: true, reducedMotion: true });
+  reduced.context.mountClaudeUsage(); reduced.context.syncClaudeUsage();
+  const rInit = claudeUsageWithMetrics(reduced, reduced.usage(24), 684200);
+  reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.context.instance, usage: rInit });
+  await flush();
+  reduced.trigger.onclick();
+  reduced.advance(61000); reduced.context.syncClaudeUsage();
+  const rNext = claudeUsageWithMetrics(reduced, { ...rInit, observedAtMs: reduced.context.Date.now(),
+    fiveHour: { ...rInit.fiveHour, usedPercentage: 30 } }, 900000);
+  rNext.fiveHour.metrics.usedCostUsd = 18;
+  reduced.requests.at(-1).resolve({ ok: true, backend: "claude", instanceId: reduced.context.instance, usage: rNext });
+  await flush();
+  assert.equal(reduced.animations.length, 0);
+  assert.equal(reduced.nodes[0].children[1].children[2].children[0].children[1].children[1].textContent, "$60.00");
 });
 
 test("上下文容量缺失时显示真实最后请求用量，不伪造百分比", () => {

@@ -13,7 +13,7 @@ import {
   formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount
 } from "../../format.js";
 import { api } from "../api.js";
-import { fitComposerMetrics } from "./metrics.js";
+import { composerMetricNumber, fitComposerMetrics } from "./metrics.js";
 import { modelDefaults, selectedModel } from "./options-state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -99,6 +99,7 @@ function rememberClaudeUsage(state = claudeUsageState) {
     claudeUsageCache.set(state.key, { owner, value: state.value, checkedAt: state.checkedAt,
       accountScope: state.accountScope, profile: state.profile, profileCheckedAt: state.profileCheckedAt,
       refreshing: state.refreshing === true, details: state.details, detailsRead: state.detailsRead,
+      lastForecasts: state.lastForecasts || null,
       failure: state.failure, failureNoticeKey: state.failureNoticeKey });
     // 网页内存最多保留 16 个实例；淘汰网页副本不删除 Harness 的完整磁盘记录。
     while (claudeUsageCache.size > 16) claudeUsageCache.delete(claudeUsageCache.keys().next().value);
@@ -210,6 +211,14 @@ function claudeUsageResetTitle(value, resetAt) {
 function claudeUsageNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 }
+function claudeUsagePositiveNumber(value) {
+  return claudeUsageNumber(value) && value > 0;
+}
+function claudeUsageSubscriptionChanged(previous, next) {
+  const prev = claudeUsageSubscription(previous).type?.toLowerCase() || "";
+  const curr = claudeUsageSubscription(next).type?.toLowerCase() || "";
+  return !!prev && !!curr && prev !== curr;
+}
 function claudeUsageCompact(value, money = false) {
   // Token 数量统一复用 formatTokenCount（k / M / B，至多 1 位小数去尾零）；金额仍保持两位小数。
   if (!money) return formatTokenCount(value);
@@ -280,6 +289,164 @@ function rememberClaudeUsageDetails(state, usage, windows) {
     ? { signature: claudeUsageSignature(windows), value } : null;
   return received;
 }
+// 用户要求窗口重置时间刷新后沿用上一周期的预估总额度先行展示，不必清空成空白或中间态；
+// 仅按实例、账号和窗口分组记录正数预估总额度，0 消耗或 0% 比例不覆盖已有预估。
+function rememberClaudeUsageForecasts(state, usage, windows) {
+  const now = Date.now();
+  const groups = claudeUsageGroups(usage);
+  const next = { ...(state.lastForecasts || {}) };
+  for (const window of windows) {
+    const detailKey = window.detailKey || window.key;
+    const groupData = window.groupId ? groups.find(item => item.id === window.groupId) : null;
+    const bucket = (groupData || usage)?.[window.key];
+    const incomingForecast = bucket?.lastForecast;
+    const incomingMetrics = bucket?.metrics;
+    const currentMetrics = state.details?.value?.[detailKey];
+    const previous = next[detailKey];
+    const expectedSource = window.groupId || usage?.source === "antigravity-native-usage"
+      ? "antigravity-local-journal" : "claude-wsl-local-journal";
+    const entry = {
+      source: expectedSource,
+      costUsd: claudeUsagePositiveNumber(previous?.costUsd) ? previous.costUsd : null,
+      costObservedAtMs: claudeUsagePositiveNumber(previous?.costUsd) && claudeUsageNumber(previous?.costObservedAtMs)
+        ? previous.costObservedAtMs : null,
+      tokens: claudeUsagePositiveNumber(previous?.tokens) ? previous.tokens : null,
+      tokensObservedAtMs: claudeUsagePositiveNumber(previous?.tokens) && claudeUsageNumber(previous?.tokensObservedAtMs)
+        ? previous.tokensObservedAtMs : null,
+      observedAtMs: 0,
+    };
+    const absorb = (field, timeKey, value, at) => {
+      if (!claudeUsagePositiveNumber(value) || !claudeUsageNumber(at) || at <= 0 || at > now + 30000) return;
+      if (!claudeUsagePositiveNumber(entry[field]) || at > (entry[timeKey] || 0)) {
+        entry[field] = value;
+        entry[timeKey] = at;
+      }
+    };
+    if (incomingForecast?.source === expectedSource) {
+      absorb("costUsd", "costObservedAtMs", incomingForecast.costUsd,
+        incomingForecast.costObservedAtMs ?? incomingForecast.observedAtMs);
+      absorb("tokens", "tokensObservedAtMs", incomingForecast.tokens,
+        incomingForecast.tokensObservedAtMs ?? incomingForecast.observedAtMs);
+    }
+    for (const sourceMetrics of [incomingMetrics, currentMetrics]) {
+      if (sourceMetrics?.source !== expectedSource || !claudeUsageMetricsMatch(sourceMetrics, window, now)) continue;
+      const costPct = window.usedPercentage > 0 ? sourceMetrics.costUsedPercentage ?? window.usedPercentage : 0;
+      const tokensPct = window.usedPercentage > 0 ? sourceMetrics.tokensUsedPercentage ?? window.usedPercentage : 0;
+      if (claudeUsagePositiveNumber(sourceMetrics.usedCostUsd)) {
+        absorb("costUsd", "costObservedAtMs",
+          claudeUsageEstimatedTotal(sourceMetrics.usedCostUsd, costPct),
+          sourceMetrics.costObservedAtMs ?? sourceMetrics.observedAtMs);
+      }
+      if (claudeUsagePositiveNumber(sourceMetrics.usedTokens)) {
+        absorb("tokens", "tokensObservedAtMs",
+          claudeUsageEstimatedTotal(sourceMetrics.usedTokens, tokensPct),
+          sourceMetrics.tokensObservedAtMs ?? sourceMetrics.observedAtMs);
+      }
+    }
+    entry.observedAtMs = Math.max(entry.costObservedAtMs || 0, entry.tokensObservedAtMs || 0);
+    if (entry.observedAtMs) next[detailKey] = entry;
+  }
+  state.lastForecasts = Object.keys(next).length ? next : null;
+}
+// 用户要求额度预测只有“空”和“有数据”两种 UI 效果，不存在仅显示已消耗或仅显示预测的中间态；
+// 窗口重置时间刷新后先沿用上一周期预估总额度，并与当前周期实耗（未拉取明细前按 0 消耗显示）成对呈现。
+function claudeUsageWindowStats(window, now = Date.now()) {
+  const metrics = claudeUsageMetrics(window, now);
+  const detailKey = window.detailKey || window.key;
+  const fallback = claudeUsageState?.lastForecasts?.[detailKey] ?? null;
+  const costPct = window.usedPercentage > 0 ? metrics?.costUsedPercentage ?? window.usedPercentage : 0;
+  const tokensPct = window.usedPercentage > 0 ? metrics?.tokensUsedPercentage ?? window.usedPercentage : 0;
+  const currentForecastCost = claudeUsagePositiveNumber(metrics?.usedCostUsd)
+    ? claudeUsageEstimatedTotal(metrics.usedCostUsd, costPct) : null;
+  const currentForecastTokens = claudeUsagePositiveNumber(metrics?.usedTokens)
+    ? claudeUsageEstimatedTotal(metrics.usedTokens, tokensPct) : null;
+  const hasCurrentForecast = claudeUsagePositiveNumber(currentForecastCost)
+    || claudeUsagePositiveNumber(currentForecastTokens);
+  const forecast = hasCurrentForecast
+    ? {
+        cost: claudeUsagePositiveNumber(currentForecastCost) ? currentForecastCost : null,
+        tokens: claudeUsagePositiveNumber(currentForecastTokens) ? currentForecastTokens : null,
+        carriedOver: false,
+      }
+    : (claudeUsagePositiveNumber(fallback?.costUsd) || claudeUsagePositiveNumber(fallback?.tokens))
+      ? {
+          cost: claudeUsagePositiveNumber(fallback.costUsd) ? fallback.costUsd : null,
+          tokens: claudeUsagePositiveNumber(fallback.tokens) ? fallback.tokens : null,
+          carriedOver: true,
+        }
+      : null;
+  if (!forecast) return null;
+  const hasCurrentConsumed = claudeUsageNumber(metrics?.usedCostUsd) || claudeUsageNumber(metrics?.usedTokens);
+  const consumed = hasCurrentConsumed
+    ? {
+        cost: claudeUsageNumber(metrics.usedCostUsd) ? metrics.usedCostUsd : null,
+        tokens: claudeUsageNumber(metrics.usedTokens) ? metrics.usedTokens : null,
+        pending: false,
+      }
+    : {
+        cost: forecast.cost != null ? 0 : null,
+        tokens: forecast.tokens != null ? 0 : null,
+        pending: true,
+      };
+  return { consumed, forecast };
+}
+function disposeClaudeUsageNumbers(tip, keep = null) {
+  if (!tip?.metricNumbers) return;
+  for (const [key, record] of tip.metricNumbers) {
+    if (keep?.has(key)) continue;
+    record.dispose?.();
+    tip.metricNumbers.delete(key);
+  }
+}
+function claudeUsageRollingNumber(tip, key, value, format) {
+  // 用户要求额度预测变化时复用编辑器底部数字滚动效果；测试未装配滚动组件时退回普通文本节点。
+  if (typeof composerMetricNumber === "function") return composerMetricNumber(tip, key, value, format);
+  return element("span", "", format(value));
+}
+function syncClaudeUsageMetricItem(tip, view, slot, data, estimated, localLabel, usedKeys) {
+  const prefix = `${view.detailKey}:${slot}`;
+  const hasCost = claudeUsageNumber(data.cost);
+  const hasTokens = claudeUsageNumber(data.tokens);
+  const costText = hasCost ? claudeUsageCompact(data.cost, true) : null;
+  const tokenText = hasTokens ? claudeUsageCompact(data.tokens) : null;
+  const parts = [costText, tokenText].filter(x => x != null);
+  let item = view[slot];
+  if (!item) {
+    item = element("span", `claude-usage-metric ${estimated ? "claude-usage-forecast" : "claude-usage-consumed"}`);
+    view[slot] = item;
+    view[`${slot}Icon`] = icon(estimated ? "usageForecast" : "usageConsumed");
+    view[`${slot}Slash`] = element("span", "claude-usage-slash", "/");
+  }
+  const desired = [view[`${slot}Icon`]];
+  if (hasCost && hasTokens) {
+    const costKey = `${prefix}:cost`, tokensKey = `${prefix}:tokens`;
+    usedKeys.add(costKey); usedKeys.add(tokensKey);
+    desired.push(
+      claudeUsageRollingNumber(tip, costKey, data.cost, value => claudeUsageCompact(value, true)),
+      view[`${slot}Slash`],
+      claudeUsageRollingNumber(tip, tokensKey, data.tokens, value => claudeUsageCompact(value))
+    );
+  } else if (hasCost) {
+    const costKey = `${prefix}:cost`;
+    usedKeys.add(costKey);
+    desired.push(claudeUsageRollingNumber(tip, costKey, data.cost, value => claudeUsageCompact(value, true)));
+  } else if (hasTokens) {
+    const tokensKey = `${prefix}:tokens`;
+    usedKeys.add(tokensKey);
+    desired.push(claudeUsageRollingNumber(tip, tokensKey, data.tokens, value => `${claudeUsageCompact(value)} Token`));
+  }
+  // 数值原地滚动时避免无谓 replaceChildren 导致动画轨道卸载闪断。
+  if (item.children.length !== desired.length || desired.some((child, index) => item.children[index] !== child)) {
+    item.replaceChildren(...desired);
+  }
+  const exactTokens = hasTokens ? `；精确 ${formatExactTokenCount(data.tokens)} Token` : "";
+  const label = estimated
+    ? (data.carriedOver ? "预估总额度（沿用上一周期预估，新周期产生有效消耗后自动更新）" : "预估总额度（已消耗 ÷ 原生已用比例）")
+    : (data.pending ? "本窗口已消耗（本地统计同步中）" : "本窗口已消耗");
+  item.title = `${label}；${localLabel}；金额按公开模型价格估算${exactTokens}`;
+  item.setAttribute("aria-label", `${estimated ? "预估总额度" : "已消耗"} ${parts.join(" / ")}${hasTokens ? ` Token（精确 ${formatExactTokenCount(data.tokens)} Token）` : ""}`);
+  return item;
+}
 function loadClaudeUsageDetails() {
   const state = claudeUsageState, context = claudeUsageContext();
   if (state?.backend === "antigravity") return; // AGY 在同一次打开请求中返回本地明细；Claude 仍按需分开读取。
@@ -301,12 +468,14 @@ function loadClaudeUsageDetails() {
         throw new Error("额度详情响应无效");
       if (result.accountScope !== state.accountScope || result.invalidate === true) return;
       receiveUsageStatus(state, result);
-      rememberClaudeUsageDetails(state, result.usage, claudeUsageAllWindows(state.value));
+      const currentWindows = claudeUsageAllWindows(state.value);
+      rememberClaudeUsageDetails(state, result.usage, currentWindows);
+      rememberClaudeUsageForecasts(state, result.usage, currentWindows);
     })
     .catch(error => {
       if (claudeUsageState !== state || state.tip !== tip || state.detailsController !== controller) return;
       if ([401, 403].includes(error.code)) {
-        state.value = null; state.details = null; claudeUsageCache.delete(state.key);
+        state.value = null; state.details = null; state.lastForecasts = null; claudeUsageCache.delete(state.key);
       }
     })
     .finally(() => {
@@ -328,6 +497,7 @@ export function closeClaudeUsageTip() {
   claudeUsageState.tip = null;
   claudeUsageState.detailsController?.abort();
   claudeUsageState.detailsController = null; claudeUsageState.detailsPending = false;
+  disposeClaudeUsageNumbers(tip);
   tip.trigger.setAttribute("aria-expanded", "false");
   tip.trigger.removeAttribute("aria-describedby");
   if (tip.node.hasAttribute("popover") && tip.node.matches(":popover-open")) tip.node.hidePopover();
@@ -384,6 +554,63 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
   if (!windows.length) { closeClaudeUsageTip(); return; }
   const subscription = claudeUsageSubscription(value);
   const account = claudeUsageAccount(value);
+  const activeGroupId = activeGroup?.id || "";
+  // 切换模型分组时释放上一分组的数字动画状态，防止不同分组的数值之间发生误滚动。
+  if (tip.renderedGroup != null && tip.renderedGroup !== activeGroupId) {
+    disposeClaudeUsageNumbers(tip);
+    tip.views = null;
+  }
+  tip.renderedGroup = activeGroupId;
+  const failureMessage = claudeUsageState.failure?.message || "";
+  const layoutKey = JSON.stringify([account, subscription.label, subscription.type || "", failureMessage,
+    groups.map(group => [group.id, group.label || group.name || group.id, group.description || ""]),
+    activeGroupId, windows.map(window => window.detailKey || window.key)]);
+  const localLabel = isAntigravityUsage ? "仅此实例本地原生转录日志" : "仅此 WSL 本地原生日志";
+  const usedKeys = new Set();
+  const updateSection = (view, window) => {
+    const remainingText = `剩余 ${window.remaining}%`;
+    if (view.remaining.textContent !== remainingText) view.remaining.textContent = remainingText;
+    view.fill.style.width = `${window.remaining}%`;
+    const windowStats = claudeUsageWindowStats(window);
+    if (windowStats) {
+      syncClaudeUsageMetricItem(tip, view, "consumed", windowStats.consumed, false, localLabel, usedKeys);
+      syncClaudeUsageMetricItem(tip, view, "forecast", windowStats.forecast, true, localLabel, usedKeys);
+      const desiredStats = [view.consumed, view.forecast];
+      if (view.stats.children.length !== desiredStats.length || desiredStats.some((child, index) => view.stats.children[index] !== child)) {
+        view.stats.replaceChildren(...desiredStats);
+      }
+      const desiredNumbers = [view.stats, view.reset];
+      if (view.numbers.children.length !== desiredNumbers.length || desiredNumbers.some((child, index) => view.numbers.children[index] !== child)) {
+        view.numbers.replaceChildren(...desiredNumbers);
+      }
+    } else if (view.numbers.children.length !== 1 || view.numbers.children[0] !== view.reset) {
+      view.numbers.replaceChildren(view.reset);
+    }
+    const unstarted = isAntigravityUsage && window.resetAt == null && window.usedPercentage === 0;
+    const resetText = unstarted ? "未开始" : claudeUsageResetText(window.resetAt);
+    if (view.reset.textContent !== resetText) view.reset.textContent = resetText;
+    const resetTitle = claudeUsageResetTitle(value, window.resetAt);
+    if (resetTitle) {
+      view.reset.title = resetTitle;
+      view.reset.setAttribute("aria-label", `重置时间：${resetTitle}`);
+    } else if (unstarted) {
+      view.reset.title = "当前分组尚未消耗额度，滚动计时窗口将在首次使用后启动";
+      view.reset.setAttribute("aria-label", "重置时间：尚未开始计时");
+    } else if (window.resetAt != null) {
+      // 未能核对目标 WSL 时区时不能退回浏览器本地时间，避免显示看似精确但来源错误的时间。
+      view.reset.title = "目标 WSL 时区未知";
+      view.reset.setAttribute("aria-label", "重置时间：目标 WSL 时区未知");
+    } else {
+      view.reset.title = "";
+      view.reset.removeAttribute("aria-label");
+    }
+  };
+  if (tip.renderedLayout === layoutKey && tip.views && windows.every(window => tip.views.has(window.detailKey || window.key))) {
+    for (const window of windows) updateSection(tip.views.get(window.detailKey || window.key), window);
+    disposeClaudeUsageNumbers(tip, usedKeys);
+    fitClaudeUsageTip();
+    return;
+  }
   const title = element("div", "claude-usage-title");
   // 用户要求邮箱默认脱敏；同次弹层刷新保留眼睛状态，账号变化或重新打开时恢复脱敏。
   if (tip.account !== account) { tip.account = account; tip.accountVisible = false; }
@@ -423,8 +650,8 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     badge.setAttribute("aria-label", `订阅等级：${subscription.label}`); title.append(badge);
   }
   const content = [title];
-  if (claudeUsageState.failure?.message) {
-    content.push(element("div", "muted", `额度信息异常：${claudeUsageState.failure.message}`));
+  if (failureMessage) {
+    content.push(element("div", "muted", `额度信息异常：${failureMessage}`));
   }
   // 用户要求额度底栏与详情弹窗均不展示“上次记录”文案及对应历史时间行；历史状态仅保留在内部状态与读屏标签中。
   if (groups.length > 1 && activeGroup) {
@@ -447,50 +674,28 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     }
     content.push(tabs);
   }
-  const localLabel = isAntigravityUsage ? "仅此实例本地原生转录日志" : "仅此 WSL 本地原生日志";
+  const views = new Map();
   for (const window of windows) {
+    const detailKey = window.detailKey || window.key;
     const section = element("section", "claude-usage-section");
     const row = element("div", "claude-usage-detail-row");
-    row.append(element("span", "", `${window.label}额度`),
-      element("span", "claude-usage-remaining", `剩余 ${window.remaining}%`));
+    const remaining = element("span", "claude-usage-remaining", `剩余 ${window.remaining}%`);
+    row.append(element("span", "", `${window.label}额度`), remaining);
     const track = element("div", "claude-usage-track"), fill = element("div", "claude-usage-fill");
     track.setAttribute("aria-hidden", "true"); fill.style.width = `${window.remaining}%`; track.append(fill);
-    const metrics = claudeUsageMetrics(window), numbers = element("div", "claude-usage-metrics");
+    const numbers = element("div", "claude-usage-metrics");
     const stats = element("div", "claude-usage-stats");
-    for (const estimated of [false, true]) {
-      const cost = estimated ? claudeUsageEstimatedTotal(metrics?.usedCostUsd, window.usedPercentage > 0 ? metrics?.costUsedPercentage ?? window.usedPercentage : 0) : metrics?.usedCostUsd;
-      const tokens = estimated ? claudeUsageEstimatedTotal(metrics?.usedTokens, window.usedPercentage > 0 ? metrics?.tokensUsedPercentage ?? window.usedPercentage : 0) : metrics?.usedTokens;
-      // 0 是真实数据；缺失字段连同分隔符隐藏，无可计算值时不创建预测行。
-      const parts = [claudeUsageNumber(cost) ? claudeUsageCompact(cost, true) : null,
-        claudeUsageNumber(tokens) ? claudeUsageCompact(tokens) : null].filter(x => x != null);
-      if (!parts.length) continue;
-      const item = element("span", `claude-usage-metric ${estimated ? "claude-usage-forecast" : "claude-usage-consumed"}`);
-      const exactTokens = claudeUsageNumber(tokens) ? `；精确 ${formatExactTokenCount(tokens)} Token` : "";
-      item.title = `${estimated ? "预估总额度（已消耗 ÷ 原生已用比例）" : "本窗口已消耗"}；${localLabel}；金额按公开模型价格估算${exactTokens}`;
-      item.setAttribute("aria-label", `${estimated ? "预估总额度" : "已消耗"} ${parts.join(" / ")}${claudeUsageNumber(tokens) ? ` Token（精确 ${formatExactTokenCount(tokens)} Token）` : ""}`);
-      item.append(icon(estimated ? "usageForecast" : "usageConsumed"), element("span", "",
-        parts.length === 1 && claudeUsageNumber(tokens) ? `${parts[0]} Token` : parts[0]));
-      if (parts.length === 2) item.append(element("span", "claude-usage-slash", "/"), element("span", "", parts[1]));
-      stats.append(item);
-    }
-    const unstarted = isAntigravityUsage && window.resetAt == null && window.usedPercentage === 0;
-    const reset = element("span", "claude-usage-reset", unstarted ? "未开始" : claudeUsageResetText(window.resetAt));
-    const resetTitle = claudeUsageResetTitle(value, window.resetAt);
-    if (resetTitle) {
-      reset.title = resetTitle;
-      reset.setAttribute("aria-label", `重置时间：${resetTitle}`);
-    } else if (unstarted) {
-      reset.title = "当前分组尚未消耗额度，滚动计时窗口将在首次使用后启动";
-      reset.setAttribute("aria-label", "重置时间：尚未开始计时");
-    } else if (window.resetAt != null) {
-      // 未能核对目标 WSL 时区时不能退回浏览器本地时间，避免显示看似精确但来源错误的时间。
-      reset.title = "目标 WSL 时区未知";
-      reset.setAttribute("aria-label", "重置时间：目标 WSL 时区未知");
-    }
-    if (stats.children.length) numbers.append(stats);
-    numbers.append(reset); section.append(row, track, numbers); content.push(section);
+    const reset = element("span", "claude-usage-reset", "");
+    const view = { detailKey, section, remaining, fill, numbers, stats, reset, consumed: null, forecast: null };
+    updateSection(view, window);
+    section.append(row, track, numbers);
+    views.set(detailKey, view);
+    content.push(section);
   }
+  tip.views = views;
+  tip.renderedLayout = layoutKey;
   tip.node.replaceChildren(...content);
+  disposeClaudeUsageNumbers(tip, usedKeys);
   fitClaudeUsageTip();
 }
 function renderClaudeUsage() {
@@ -561,7 +766,8 @@ export function syncClaudeUsage({ manual = false } = {}) {
       accountScope: cached?.accountScope, profile: cached?.profile, profileCheckedAt: cached?.profileCheckedAt,
       failure: cached?.failure, failureNoticeKey: cached?.failureNoticeKey,
       checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true, pending: false, controller: null, timer: null, tip: null,
-      details: cached?.details || null, detailsRead: cached?.detailsRead || null, detailsPending: false, detailsController: null };
+      details: cached?.details || null, detailsRead: cached?.detailsRead || null, lastForecasts: cached?.lastForecasts || null,
+      detailsPending: false, detailsController: null };
   }
   const state = claudeUsageState;
   if (!context.canRead) pauseClaudeUsage(state);
@@ -586,11 +792,14 @@ export function syncClaudeUsage({ manual = false } = {}) {
         state.refreshing = result.refreshing === true;
         const value = result.usage, windows = claudeUsageAllWindows(value);
         const nextEmail = claudeUsageAccount(result.profile || value), previousEmail = claudeUsageAccount(state.profile || state.value);
+        const tierChanged = claudeUsageSubscriptionChanged(state.profile || state.value, result.profile || value);
         if (result.invalidate === true || (Object.hasOwn(result, "accountScope") && state.accountScope !== result.accountScope)
             || (previousEmail && nextEmail && nextEmail !== previousEmail)) {
-          state.value = null; state.details = null; state.detailsRead = null; state.profile = null;
+          state.value = null; state.details = null; state.detailsRead = null; state.lastForecasts = null; state.profile = null;
           state.detailsController?.abort(); state.detailsController = null; state.detailsPending = false;
           if (state.tip) { state.tip.selectedGroup = ""; state.tip.accountVisible = false; }
+        } else if (tierChanged) {
+          state.lastForecasts = null;
         }
         state.accountScope = result.accountScope;
         receiveUsageStatus(state, result);
@@ -640,8 +849,10 @@ export function syncClaudeUsage({ manual = false } = {}) {
           ...(normalizedGroups.length ? { groups: normalizedGroups } : {}),
           ...Object.fromEntries(primaryWindows.map(window => [window.key,
             { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }])) } : null;
-        const resettableWindows = claudeUsageAllWindows(state.value).filter(window => window.resetAt != null);
+        const allWindows = claudeUsageAllWindows(state.value);
+        const resettableWindows = allWindows.filter(window => window.resetAt != null);
         const received = rememberClaudeUsageDetails(state, value, resettableWindows);
+        rememberClaudeUsageForecasts(state, value, allWindows);
         if (received && resettableWindows.length && resettableWindows.every(window =>
             claudeUsageMetricsMatch(state.details?.value?.[window.detailKey || window.key], window))) {
           const observed = Math.min(Date.now(), ...Object.values(state.details.value).filter(Boolean).map(metrics => metrics.observedAtMs));
@@ -657,7 +868,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
           cacheStatus: { error: { kind: "request_failed", message: error.message || "额度请求失败" } }
         });
         if ([401, 403].includes(error.code)) {
-          state.value = null; state.details = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
+          state.value = null; state.details = null; state.lastForecasts = null; state.profile = null; state.accountScope = null; claudeUsageCache.delete(state.key);
         } else if (state.value) {
           state.value = { ...state.value, historical: true,
             ...(state.value.groups ? { groups: state.value.groups.map(g => ({ ...g, historical: true })) } : {}) };
@@ -687,7 +898,8 @@ function showClaudeUsageTip() {
   const node = element("div", "ui-popup claude-usage-tooltip");
   node.id = "claude-usage-tooltip"; node.setAttribute("role", "tooltip");
   if (typeof node.showPopover === "function") node.setAttribute("popover", "manual");
-  state.tip = { trigger, node, account: "", accountVisible: false, selectedGroup: "" };
+  state.tip = { trigger, node, account: "", accountVisible: false, selectedGroup: "",
+    renderedGroup: null, renderedLayout: "", views: null, metricNumbers: new Map() };
   trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-describedby", node.id);
   document.body.append(node);
   // 用户要求缓存优先：先构造完整额度与已缓存数字，再展示弹层，刷新在后台进行。

@@ -87,7 +87,8 @@ export function composerMetricsCacheCountdown(value, now = Date.now()) {
     // 分钟展示只在下一次分钟变化时重绘，秒展示按秒更新；不能通过增加统计请求来驱动倒计时。
     nextUpdateMs: Math.max(1, minutes ? remaining - amount * 60_000 + 1 : remaining - (seconds - 1) * 1000) };
 }
-function composerMetricNumber(state, key, value, format = String) {
+// 复用逐位滚动数字组件：供输入区底栏统计与额度预测弹层共用；支持纯数字、$ 金额前缀、k/M/B/T 单位及 " Token" 后缀。
+export function composerMetricNumber(state, key, value, format = String) {
   state.metricNumbers ||= new Map();
   let record = state.metricNumbers.get(key);
   const text = format(value);
@@ -107,11 +108,12 @@ function composerMetricNumber(state, key, value, format = String) {
       || matchMedia("(prefers-reduced-motion: reduce)").matches) return record.node;
   const direction = value > previous ? 1 : -1, animations = [];
   let overlay = null;
-  const before = /^(\d+)(?:\.(\d+))?([kMB]?)$/u.exec(previousText), after = /^(\d+)(?:\.(\d+))?([kMB]?)$/u.exec(text);
-  if (before && after && before[3] === after[3]) {
-    const decimals = Math.max(before[2]?.length || 0, after[2]?.length || 0);
-    const start = Math.round(Number(`${before[1]}.${before[2] || "0"}`) * 10 ** decimals);
-    const end = Math.round(Number(`${after[1]}.${after[2] || "0"}`) * 10 ** decimals);
+  const before = /^(\$?)(\d+)(?:\.(\d+))?([kMBT]?)( Token)?$/u.exec(previousText);
+  const after = /^(\$?)(\d+)(?:\.(\d+))?([kMBT]?)( Token)?$/u.exec(text);
+  if (before && after && before[1] === after[1] && before[4] === after[4] && (before[5] || "") === (after[5] || "")) {
+    const decimals = Math.max(before[3]?.length || 0, after[3]?.length || 0);
+    const start = Math.round(Number(`${before[2]}.${before[3] || "0"}`) * 10 ** decimals);
+    const end = Math.round(Number(`${after[2]}.${after[3] || "0"}`) * 10 ** decimals);
     const jobs = [];
     overlay = element("span", "composer-metric-rolling");
     overlay.setAttribute("aria-hidden", "true");
@@ -136,16 +138,18 @@ function composerMetricNumber(state, key, value, format = String) {
       }
       overlay.append(cell);
     };
-    for (let index = 0; index < after[1].length; ++index) {
-      const position = after[1].length - index - 1;
-      character(after[1][index], before[1].at(-position - 1) || "", 10 ** (position + decimals));
+    for (const prefix of after[1]) character(prefix, prefix, 1);
+    for (let index = 0; index < after[2].length; ++index) {
+      const position = after[2].length - index - 1;
+      character(after[2][index], before[2].at(-position - 1) || "", 10 ** (position + decimals));
     }
-    if (after[2]) {
+    if (after[3]) {
       character(".", ".", 1);
-      for (let index = 0; index < after[2].length; ++index)
-        character(after[2][index], before[2]?.[index] || "0", 10 ** (decimals - index - 1));
+      for (let index = 0; index < after[3].length; ++index)
+        character(after[3][index], before[3]?.[index] || "0", 10 ** (decimals - index - 1));
     }
-    for (const unit of after[3]) character(unit, unit, 1);
+    for (const unit of after[4]) character(unit, unit, 1);
+    for (const tail of after[5] || "") character(tail, tail, 1);
     if (jobs.length) {
       record.node.append(overlay); record.node.classList.add("composer-metric-animating");
       // 最低位先动，高位最多错开 5 × 24ms；总时长限制为 320–700ms，低于既有 2 秒统计刷新间隔。
@@ -163,7 +167,7 @@ function composerMetricNumber(state, key, value, format = String) {
     } else overlay = null;
   }
   if (!animations.length) {
-    // k/M/B 单位或显示精度变化时整体过渡，不能把旧单位下的数字套在新单位上滚动。
+    // k/M/B/T 单位或显示精度变化时整体过渡，不能把旧单位下的数字套在新单位上滚动。
     animations.push(record.node.animate([
       { transform: `translateY(${direction > 0 ? ".4" : "-.4"}em)`, opacity: .4 },
       { transform: "translateY(0)", opacity: 1 }

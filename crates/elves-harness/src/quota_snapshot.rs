@@ -74,6 +74,90 @@ pub(crate) fn historical(record: &Value, now: u64) -> bool {
             .iter()
             .any(|k| reset(&record[*k]["resetsAt"]).is_some_and(|t| t <= now as i64))
 }
+fn expected_metrics_source(backend: &str) -> &'static str {
+    if backend == "antigravity-native-usage" {
+        "antigravity-local-journal"
+    } else {
+        "claude-wsl-local-journal"
+    }
+}
+fn subscription_tier_changed(old: &Value, new: &Value) -> bool {
+    let clean = |v: &Value| {
+        v["subscriptionType"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    matches!((clean(old), clean(new)), (Some(a), Some(b)) if a != b)
+}
+fn positive_forecast(used: f64, pct: f64) -> Option<f64> {
+    if !(used.is_finite() && used > 0.0 && pct.is_finite() && pct > 0.0 && pct <= 100.0) {
+        return None;
+    }
+    let total = used / (pct / 100.0);
+    (total.is_finite() && total > 0.0 && total <= 9_007_199_254_740_991.0).then_some(total)
+}
+fn merge_forecast_field(out: &mut Value, field: &str, time: &str, value: Option<f64>, at: u64) {
+    let Some(v) = value.filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0) else {
+        return;
+    };
+    if at > 0
+        && at <= crate::now_ms() + 30_000
+        && (at > out[time].as_u64().unwrap_or(0) || out[field].is_null())
+    {
+        out[field] = json!(v);
+        out[time] = json!(at);
+        out["observedAtMs"] = json!(at.max(out["observedAtMs"].as_u64().unwrap_or(0)));
+    }
+}
+// 用户要求窗口重置时间刷新后沿用上一周期的预估总额度先行展示，不必清空成空白或中间态；
+// 仅保留同一实例、同一账号且同订阅等级的正数预估，0 消耗或 0% 比例不覆盖已有预估。
+fn absorb_last_forecast(target: &mut Value, source: &Value, key: &str, backend: &str) {
+    let expected = expected_metrics_source(backend);
+    let mut out = target[key]["lastForecast"].clone();
+    if !out.is_object() || out["source"] != expected {
+        out = json!({"source": expected});
+    }
+    let carried = &source[key]["lastForecast"];
+    if carried.is_object() && carried["source"] == expected {
+        for (field, time) in [
+            ("costUsd", "costObservedAtMs"),
+            ("tokens", "tokensObservedAtMs"),
+        ] {
+            let at = carried[time]
+                .as_u64()
+                .or_else(|| carried["observedAtMs"].as_u64())
+                .unwrap_or(0);
+            merge_forecast_field(&mut out, field, time, carried[field].as_f64(), at);
+        }
+    }
+    let m = &source[key]["metrics"];
+    if m.is_object() && m["source"] == expected {
+        let fallback_pct = source[key]["usedPercentage"].as_f64();
+        for (src_field, dst_field, time, basis) in [
+            ("usedCostUsd", "costUsd", "costObservedAtMs", "costUsedPercentage"),
+            ("usedTokens", "tokens", "tokensObservedAtMs", "tokensUsedPercentage"),
+        ] {
+            let at = m[time]
+                .as_u64()
+                .or_else(|| m["observedAtMs"].as_u64())
+                .unwrap_or(0);
+            let value = m[src_field]
+                .as_f64()
+                .zip(m[basis].as_f64().or(fallback_pct))
+                .and_then(|(used, pct)| positive_forecast(used, pct));
+            merge_forecast_field(&mut out, dst_field, time, value, at);
+        }
+    }
+    if out["observedAtMs"].is_u64() {
+        target[key]["lastForecast"] = out;
+    }
+}
+fn update_last_forecast_from_self(target: &mut Value, key: &str, backend: &str) {
+    let snapshot = target.clone();
+    absorb_last_forecast(target, &snapshot, key, backend);
+}
 fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str) {
     let (a, b) = (&target[key], &source[key]);
     let Some(end) = reset(&a["resetsAt"]) else {
@@ -83,11 +167,7 @@ fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str) {
         return;
     }
     let m = &b["metrics"];
-    let expected = if backend == "antigravity-native-usage" {
-        "antigravity-local-journal"
-    } else {
-        "claude-wsl-local-journal"
-    };
+    let expected = expected_metrics_source(backend);
     let start = end
         - if key == "fiveHour" {
             18_000_000
@@ -127,7 +207,14 @@ fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str) {
         target[key]["metrics"] = out;
     }
 }
-fn merge_group(old: &Value, new: &Value, at: u64, source: &str, details: bool) -> Value {
+fn merge_group(
+    old: &Value,
+    new: &Value,
+    at: u64,
+    source: &str,
+    details: bool,
+    carry_forecast: bool,
+) -> Value {
     let mut result = if details {
         old.clone()
     } else if pair(new, at) && at >= old["observedAtMs"].as_u64().unwrap_or(0) {
@@ -137,8 +224,12 @@ fn merge_group(old: &Value, new: &Value, at: u64, source: &str, details: bool) -
         for key in WINDOWS {
             if let Some(obj) = v[key].as_object_mut() {
                 obj.remove("metrics");
+                obj.remove("lastForecast");
             }
             merge_metrics(&mut v, old, key, source);
+            if carry_forecast {
+                absorb_last_forecast(&mut v, old, key, source);
+            }
         }
         v
     } else if old.is_object() {
@@ -151,6 +242,8 @@ fn merge_group(old: &Value, new: &Value, at: u64, source: &str, details: bool) -
     if result.is_object() {
         for key in WINDOWS {
             merge_metrics(&mut result, new, key, source);
+            absorb_last_forecast(&mut result, new, key, source);
+            update_last_forecast_from_self(&mut result, key, source);
         }
     }
     result
@@ -165,8 +258,9 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
         .as_u64()
         .filter(|v| *v <= crate::now_ms() + 30_000)
         .unwrap_or(0);
+    let carry_forecast = details || !subscription_tier_changed(old, new);
     if source == "claude-native-usage" {
-        return merge_group(old, new, at, source, details);
+        return merge_group(old, new, at, source, details, carry_forecast);
     }
     if source != "antigravity-native-usage" {
         return Value::Null;
@@ -194,7 +288,7 @@ fn merge(old: &Value, new: &Value, details: bool) -> Value {
                 .iter()
                 .find(|g| g["id"] == *id)
                 .unwrap_or(&Value::Null);
-            let v = merge_group(o, n, at, source, details);
+            let v = merge_group(o, n, at, source, details, carry_forecast);
             v.is_object().then_some(v)
         })
         .collect();
@@ -512,5 +606,106 @@ mod tests {
         assert_eq!(later["groups"][1]["observedAtMs"], now);
         assert_eq!(later["groups"][1]["historical"], false);
         assert_eq!(later["groups"][1]["fiveHour"]["usedPercentage"], 25);
+    }
+
+    #[test]
+    fn quota_snapshot_carries_last_forecast_across_reset_restart_and_clears_on_tier_or_account_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "wsl-forecast";
+        let scope_a = "user-a";
+        let scope_b = "user-b";
+        let now = crate::now_ms();
+        let end1 = now + 18_000_000;
+        let week1 = now + 604_800_000;
+        let store = Snapshots::new(dir.path());
+        assert!(store.bind(id, scope_a, true).is_null());
+
+        let mut cycle1 = json!({
+            "source": "claude-native-usage",
+            "subscriptionType": "pro",
+            "observedAtMs": now - 60_000,
+            "fiveHour": {"usedPercentage": 25.0, "resetsAt": end1},
+            "sevenDay": {"usedPercentage": 10.0, "resetsAt": week1}
+        });
+        store.publish(id, scope_a, &cycle1, false);
+        cycle1["fiveHour"]["metrics"] = json!({
+            "source": "claude-wsl-local-journal",
+            "observedAtMs": now - 50_000,
+            "windowStartMs": end1 - 18_000_000,
+            "windowEndMs": end1,
+            "usedCostUsd": 5.0,
+            "usedTokens": 1_000_000
+        });
+        let with_metrics = store.publish(id, scope_a, &cycle1, true);
+        assert_eq!(with_metrics["fiveHour"]["lastForecast"]["costUsd"], 20.0);
+        assert_eq!(with_metrics["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+
+        // 窗口重置时间刷新到下一周期：当前窗口 metrics 清空，但上一周期的 lastForecast 保留。
+        let end2 = end1 + 18_000_000;
+        let cycle2 = json!({
+            "source": "claude-native-usage",
+            "subscriptionType": "pro",
+            "observedAtMs": now - 10_000,
+            "fiveHour": {"usedPercentage": 0.0, "resetsAt": end2},
+            "sevenDay": {"usedPercentage": 10.0, "resetsAt": week1}
+        });
+        let reset_snapshot = store.publish(id, scope_a, &cycle2, false);
+        assert!(reset_snapshot["fiveHour"]["metrics"].is_null());
+        assert_eq!(reset_snapshot["fiveHour"]["lastForecast"]["costUsd"], 20.0);
+        assert_eq!(reset_snapshot["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+
+        // 新周期 0 消耗扫描不能覆盖或清空上一周期的预估总额度。
+        let mut cycle2_zero = cycle2.clone();
+        cycle2_zero["fiveHour"]["metrics"] = json!({
+            "source": "claude-wsl-local-journal",
+            "observedAtMs": now - 5_000,
+            "windowStartMs": end2 - 18_000_000,
+            "windowEndMs": end2,
+            "usedCostUsd": 0.0,
+            "usedTokens": 0
+        });
+        let after_zero = store.publish(id, scope_a, &cycle2_zero, true);
+        assert_eq!(after_zero["fiveHour"]["metrics"]["usedTokens"], 0);
+        assert_eq!(after_zero["fiveHour"]["lastForecast"]["costUsd"], 20.0);
+        assert_eq!(after_zero["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+
+        // 重启后从 SQLite 恢复仍保留上一周期预估。
+        drop(store);
+        let store = Snapshots::new(dir.path());
+        let restored = store.bind(id, scope_a, true);
+        assert_eq!(restored["fiveHour"]["lastForecast"]["costUsd"], 20.0);
+        assert_eq!(restored["fiveHour"]["lastForecast"]["tokens"], 4_000_000.0);
+
+        // 新周期出现真实正消耗比例后更新为最新预估。
+        let mut cycle2_active = json!({
+            "source": "claude-native-usage",
+            "subscriptionType": "pro",
+            "observedAtMs": now - 2_000,
+            "fiveHour": {"usedPercentage": 10.0, "resetsAt": end2},
+            "sevenDay": {"usedPercentage": 10.0, "resetsAt": week1}
+        });
+        cycle2_active["fiveHour"]["metrics"] = json!({
+            "source": "claude-wsl-local-journal",
+            "observedAtMs": now - 1_000,
+            "windowStartMs": end2 - 18_000_000,
+            "windowEndMs": end2,
+            "usedCostUsd": 2.5,
+            "usedTokens": 500_000
+        });
+        let updated = store.publish(id, scope_a, &cycle2_active, false);
+        assert_eq!(updated["fiveHour"]["lastForecast"]["costUsd"], 25.0);
+        assert_eq!(updated["fiveHour"]["lastForecast"]["tokens"], 5_000_000.0);
+
+        // 订阅等级变化时不沿用旧等级预估；换号时完全隔离。
+        let upgraded = json!({
+            "source": "claude-native-usage",
+            "subscriptionType": "max",
+            "observedAtMs": now,
+            "fiveHour": {"usedPercentage": 0.0, "resetsAt": end2 + 18_000_000},
+            "sevenDay": {"usedPercentage": 0.0, "resetsAt": week1}
+        });
+        let after_tier = store.publish(id, scope_a, &upgraded, false);
+        assert!(after_tier["fiveHour"]["lastForecast"].is_null());
+        assert!(store.bind(id, scope_b, true).is_null());
     }
 }

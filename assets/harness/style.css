@@ -447,7 +447,7 @@ html{scrollbar-color:var(--muted) transparent}
 .composer-metric-number{position:relative;display:inline-flex;line-height:1em;font-variant-numeric:tabular-nums}
 .composer-metric-animating>.composer-metric-value{color:transparent}
 .composer-metric-rolling{position:absolute;inset:0;display:inline-flex;align-items:center;pointer-events:none}
-.composer-metric-character{display:inline-block;height:1em;line-height:1em}
+.composer-metric-character{display:inline-block;height:1em;line-height:1em;white-space:pre}
 .composer-metric-character::before{content:attr(data-character)}
 .composer-metric-character[data-character=""]::before{content:none}
 .composer-metric-digit{width:1ch;overflow:hidden}
@@ -487,9 +487,9 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .claude-usage-track{height:3px;margin-top:6px;overflow:hidden;border-radius:2px;background:color-mix(in srgb,var(--text) 18%,transparent)}
 .claude-usage-fill{height:100%;background:color-mix(in srgb,var(--text) 70%,transparent)}
 /* 用户要求弹层固定 320px，数字、预测及右侧重置时间保持一行，手机不缩字号；
- * 不再按内容撑宽，窄屏边界由 fitClaudeUsageTip 限制。 */
-.claude-usage-metrics{display:grid;grid-template-columns:max-content max-content;justify-content:space-between;align-items:center;column-gap:12px;margin-top:8px;font-size:11px;font-variant-numeric:tabular-nums;color:color-mix(in srgb,var(--text) 75%,var(--muted));white-space:nowrap}
-.claude-usage-stats{display:flex;align-items:center;gap:10px}
+ * 重置时间通过 margin-left:auto 固定在右侧，即使左侧额度预测为空也保持靠右，不再按内容撑宽。 */
+.claude-usage-metrics{display:flex;align-items:center;justify-content:space-between;column-gap:12px;margin-top:8px;font-size:11px;font-variant-numeric:tabular-nums;color:color-mix(in srgb,var(--text) 75%,var(--muted));white-space:nowrap}
+.claude-usage-stats{display:flex;align-items:center;gap:10px;min-width:0}
 .claude-usage-metric{display:inline-flex;align-items:center;gap:4px}
 /* 用户要求“使用额度”和“预测额度”的文字恢复 11px，对应图标调整为 12px。 */
 .claude-usage-metric>.ui-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 12px;width:12px;height:12px;padding:0;border-radius:4px}
@@ -498,7 +498,7 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .claude-usage-forecast>.ui-icon{color:#ae86e8;background:color-mix(in srgb,#ae86e8 16%,transparent)}
 .claude-usage-metric>.ui-icon svg{width:12px;height:12px;stroke-width:1.8}
 .claude-usage-slash,.claude-usage-reset{color:var(--muted)}
-.claude-usage-reset{margin:0;font-size:11px;text-align:right}
+.claude-usage-reset{margin:0 0 0 auto;flex:0 0 auto;font-size:11px;text-align:right}
 /* 用户要求问答弹层贴近输入栏并叠在排队信息上方；8px 间隔与 fitApprovalArea 同步，权限审批保留原避让抬升。 */
 .composer-anchor>.approval-area{position:absolute;left:0;right:0;bottom:calc(100% + 8px + var(--approval-lift,0px));z-index:10;max-height:min(35dvh,var(--approval-available-height,35dvh));padding:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-radius:12px;background:var(--side);box-shadow:0 8px 28px #0002}
 .composer-anchor>.approval-area:empty{display:none}
