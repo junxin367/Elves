@@ -24658,6 +24658,64 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-trigger\{--ui-datetime-pad-x:5px\}\}/);
 });
 
+test("Antigravity 实例开放本地转录只读子智能体：仅在后台声明 subagents 能力时启用菜单与正文卡片，侧边保持禁用", () => {
+  const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
+  const childId = "antigravity-agent-027a2c7f-9939-46e3-a555-607bfd5db7c7__945a55fc-4560-4180-8d04-304de672710a";
+  const context = {
+    creating: false,
+    selectedId: parentId,
+    session: { capabilities: { serviceSubagents: true, serviceSideThreads: true, antigravitySessions: true } },
+    thread: { id: parentId, backend: "antigravity", capabilities: { subagents: false, sideThreads: false } },
+    relatedThreadViews: new Map(),
+    relatedSessionView: null,
+  };
+  vm.createContext(context);
+  vm.runInContext(sourceSection("function claudeThreadId(", "function threadReadOnlyMessage("), context);
+
+  // 1. 合法 AGY 子智能体 ID 满足 antigravityThreadId 与 validRelatedThreadId 路由规则
+  assert.equal(context.antigravityThreadId(parentId), true);
+  assert.equal(context.antigravityThreadId(childId), true);
+  assert.equal(context.validRelatedThreadId(childId), true);
+  assert.equal(context.conversationBackend({ id: childId }), "antigravity");
+
+  // 2. 未声明 subagents 能力的旧 AGY 后台保持禁用（不借用 Codex 的 serviceSubagents）
+  assert.equal(context.subagentsEnabled(), false);
+  assert.equal(context.sideThreadsEnabled(), false);
+
+  // 3. 新后台明确声明 capabilities.subagents === true 时开放只读子智能体，侧边仍禁用
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: true, sideThreads: false } };
+  assert.equal(context.subagentsEnabled(), true);
+  assert.equal(context.sideThreadsEnabled(), false);
+
+  // 4. 打开 AGY 子智能体详情时保持只读且仍识别为 antigravity 后端
+  context.selectedId = childId;
+  context.thread = { id: childId, backend: "antigravity", viewKind: "subagent", readOnly: true,
+    capabilities: { subagents: true, sideThreads: false } };
+  assert.equal(context.isAntigravity(), true);
+  assert.equal(context.threadReadOnly(childId), true);
+  assert.equal(context.subagentsEnabled(), true);
+  assert.equal(context.sideThreadsEnabled(), false);
+
+  // 5. 刷新或从新建页/其他会话回退到 AGY/Claude 子代理时，不因 thread 尚未加载或 Codex serviceSubagents=false 而误弹回主会话
+  vm.runInContext(sourceSection("function canSelectRelatedView(", "async function selectThread("), context);
+  const agyView = { kind: "subagent", threadId: childId, parentThreadId: parentId };
+  const claudeParent = "claude-00000000-0000-4000-8000-000000000001";
+  const claudeChild = "claude-agent-00000000-0000-4000-8000-000000000001-agent_fixture";
+  const claudeView = { kind: "subagent", threadId: claudeChild, parentThreadId: claudeParent };
+  context.session = { capabilities: { serviceSubagents: false, serviceSideThreads: false,
+    antigravitySessions: true, claudeSessions: true } };
+  context.thread = null;
+  context.selectedId = null;
+  assert.equal(context.canSelectRelatedView(agyView, childId), true, "冷刷新 AGY 子代理不应借 Codex 能力误拒");
+  assert.equal(context.canSelectRelatedView(claudeView, claudeChild), true, "冷刷新 Claude 子代理不应借 Codex 能力误拒");
+  assert.equal(context.canSelectRelatedView({ kind: "side", threadId: childId, parentThreadId: parentId }, childId), false);
+  // 已加载旧后台主会话且明确声明 subagents: false 时仍立即拦截
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: false } };
+  assert.equal(context.canSelectRelatedView(agyView, childId), false);
+  // 切换至 Codex 子代理仍严格遵循 serviceSubagents
+  assert.equal(context.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"), false);
+});
+
 test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、左侧无标题快捷栏、复用公共 Select、日历列内同行底栏与 Esc 撤销回焦", async () => {
   const [buttonSource, selectSource, datetimeSource] = await Promise.all([
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),

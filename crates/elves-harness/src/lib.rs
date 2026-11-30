@@ -1617,7 +1617,7 @@ impl HarnessController {
                 .as_str()
                 .filter(|id| notification_thread_id(&json!(id)).is_some())
                 .ok_or_else(|| ApiError::new(400, "会话 ID 无效"))?;
-            if claude::Claude::is_subagent_id(id) {
+            if claude::Claude::is_subagent_id(id) || antigravity::Antigravity::is_subagent_id(id) {
                 return Err(ApiError::new(403, "子智能体仅支持只读查看").into());
             }
             let is_claude = claude::Claude::owns_id(id);
@@ -2115,6 +2115,30 @@ impl HarnessController {
                 return Err(ApiError::new(409, "该 Codex 实例的执行接入尚未支持").into());
             }
         }
+        // Antigravity 子代理只允许只读动作：在附件落盘与路径映射之前拦截写请求，避免产生临时文件或返回 409。
+        if antigravity_thread
+            && let Some(id) = thread_id
+            && antigravity::Antigravity::is_subagent_id(id)
+            && !matches!(
+                action,
+                "thread"
+                    | "history"
+                    | "workspaceContext"
+                    | "models"
+                    | "skills"
+                    | "queue"
+                    | "relatedThreads"
+                    | "sessionMetrics"
+                    | "claudeUsage"
+                    | "antigravityUsage"
+            )
+        {
+            return Err(ApiError::new(
+                403,
+                "Antigravity 子代理仅支持只读查看，请返回主会话操作",
+            )
+            .into());
+        }
         if desktop_images::has_refs(&payload) {
             let _stage = send_timing::stage("attachmentsStageMs");
             // 已解析所属会话及实例后才接收本机图片，不能把引用送到 WSL 或从远程指定本机文件。
@@ -2342,6 +2366,25 @@ impl HarnessController {
             send_timing::set_backend("antigravity");
             send_timing::set_thread_id(id);
             let _backend_stage = send_timing::stage("backendTotalMs");
+            // Antigravity 子代理只复用只读查看页；任何发送、停止、审批、删除或设置写入都不能改投其主会话。
+            if antigravity::Antigravity::is_subagent_id(id)
+                && !matches!(
+                    action,
+                    "thread"
+                        | "history"
+                        | "workspaceContext"
+                        | "models"
+                        | "skills"
+                        | "queue"
+                        | "relatedThreads"
+                )
+            {
+                return Err(ApiError::new(
+                    403,
+                    "Antigravity 子代理仅支持只读查看，请返回主会话操作",
+                )
+                .into());
+            }
             return execution::Scope::new(
                 self.harness.audit.clone(),
                 action,
@@ -2946,6 +2989,7 @@ impl HarnessController {
         if source == "antigravity"
             && let Some(id) = event["params"]["threadId"].as_str()
             && antigravity::Antigravity::owns_id(id)
+            && !antigravity::Antigravity::is_subagent_id(id)
         {
             let priority = &self.harness.recent_priority;
             match event["method"].as_str() {
@@ -8103,6 +8147,46 @@ mod tests {
                 .call_backend(
                     action,
                     json!({"threadId":child,"text":"不能发送","model":"test-model"}),
+                    &authorization,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                failure.downcast_ref::<ApiError>().unwrap().code,
+                403,
+                "{action}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_subagent_write_actions_are_rejected_before_any_engine_dispatch() {
+        let (_directory, authorization) = service_dispatch_fixture().await;
+        let child = "antigravity-agent-00000000-0000-4000-8000-000000000001__00000000-0000-4000-8000-000000000002";
+        for action in [
+            "send",
+            "sendText",
+            "editQueued",
+            "stop",
+            "setModel",
+            "setReasoningEffort",
+            "setPermissions",
+            "respond",
+            "rename",
+            "delete",
+        ] {
+            let failure = authorization
+                .controller
+                .call_backend(
+                    action,
+                    json!({
+                        "threadId": child,
+                        "text": "不能发送",
+                        "prompt": "不能发送",
+                        "model": "test-model",
+                        "permissionMode": "auto",
+                        "files": [{ "name": "a.txt", "dataBase64": "aGVsbG8=" }]
+                    }),
                     &authorization,
                 )
                 .await

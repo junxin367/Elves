@@ -11,6 +11,7 @@ pub(crate) mod queue;
 mod quota_identity;
 mod quota_tui;
 mod steering;
+pub(crate) mod subagents;
 mod task_notices;
 mod transcript_metrics;
 pub(crate) mod usage;
@@ -219,6 +220,7 @@ impl Conversation {
                 }
             }
         }
+        subagents::decorate_turn(&self.id, &mut value);
         value
     }
 
@@ -266,7 +268,7 @@ impl Conversation {
         );
         let capabilities = json!({
             "sideThreads": false,
-            "subagents": false,
+            "subagents": true,
             "goalComposer": true,
             "goalPause": true,
             "goalResume": true,
@@ -459,7 +461,12 @@ pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
 
 impl Antigravity {
     pub(crate) fn owns_id(id: &str) -> bool {
-        id.starts_with("antigravity-") && id.len() > "antigravity-".len()
+        subagents::parse_id(id).is_some()
+            || (id.starts_with("antigravity-") && id.len() > "antigravity-".len())
+    }
+
+    pub(crate) fn is_subagent_id(id: &str) -> bool {
+        subagents::parse_id(id).is_some()
     }
 
     pub(crate) fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
@@ -709,7 +716,12 @@ impl Antigravity {
     }
 
     pub(crate) async fn instance_id(&self, thread_id: &str) -> anyhow::Result<String> {
-        Ok(self.conversation(thread_id).await?.config.instance_id())
+        let parent = subagents::parse_id(thread_id).map(|(p, _)| p);
+        Ok(self
+            .conversation(parent.as_deref().unwrap_or(thread_id))
+            .await?
+            .config
+            .instance_id())
     }
 
     pub(crate) async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
@@ -1235,6 +1247,9 @@ impl Antigravity {
         _include_available: bool,
         force: bool,
     ) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return self.subagent_models(id).await;
+        }
         let c = self.conversation(id).await?;
         self.models_in(c.config, &c.cwd, force).await
     }
@@ -1286,6 +1301,9 @@ impl Antigravity {
         id: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return Ok(json!({ "ok": true, "backend": "antigravity", "data": [], "errors": [] }));
+        }
         let c = self.conversation(id).await?;
         self.skills_in(c.config, &c.cwd, force).await
     }
@@ -1440,11 +1458,15 @@ impl Antigravity {
         id: &str,
         allow_probe: bool,
     ) -> anyhow::Result<Value> {
-        let c = self.conversation(id).await?;
+        let parent = subagents::parse_id(id).map(|(parent, _)| parent);
+        let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
         self.account_usage(c.config, allow_probe).await
     }
 
     pub(crate) async fn session_metrics(&self, id: &str) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return Ok(Value::Null);
+        }
         let c = self.conversation(id).await?;
         let root = self.resolve_gemini_root(&c.config).await;
         self.session_metrics_from_root(c, root).await
@@ -1517,10 +1539,11 @@ impl Antigravity {
     }
 
     pub(crate) async fn workspace(&self, id: &str) -> anyhow::Result<Value> {
-        let c = self.conversation(id).await?;
+        let parent = subagents::parse_id(id).map(|(p, _)| p);
+        let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
         Ok(json!({
             "ok": true,
-            "threadId": c.id,
+            "threadId": id,
             "hostId": "local",
             "backend": "antigravity",
             "instanceId": c.config.instance_id(),
@@ -1533,16 +1556,13 @@ impl Antigravity {
     }
 
     pub(crate) async fn related_threads(&self, id: &str) -> anyhow::Result<Value> {
-        self.conversation(id).await?;
-        Ok(json!({
-            "ok": true,
-            "threadId": id,
-            "sideThreads": [],
-            "subagents": [],
-        }))
+        self.related_threads_impl(id, None).await
     }
 
     pub(crate) async fn queue(&self, id: &str) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return Ok(AntigravityQueue::default().snapshot(id, &self.epoch));
+        }
         let c = self.conversation(id).await?;
         Ok(c.remote_queue.snapshot(id, &self.epoch))
     }
@@ -1657,8 +1677,8 @@ impl Antigravity {
         let Some((_path, mtime_ms, file_len)) = found else {
             return;
         };
-        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对检查点（v3 补算自动压缩耗时）。
-        const TRANSCRIPT_PROJECTION_VERSION: u8 = 3;
+        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对检查点（v3 补算自动压缩耗时，v4 投影子智能体关联）。
+        const TRANSCRIPT_PROJECTION_VERSION: u8 = 4;
         let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION || !c.history_loaded
             || c.turns.is_empty()
             || mtime_ms != c.local_transcript_mtime_ms
@@ -1880,6 +1900,9 @@ impl Antigravity {
         id: &str,
         _authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<Value> {
+        if Self::is_subagent_id(id) {
+            return self.subagent_detail_impl(id, None).await;
+        }
         self.sync_local_transcript_if_available(id).await;
         let c = self.conversation(id).await?;
         // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
@@ -1954,6 +1977,9 @@ impl Antigravity {
         let id = payload["threadId"]
             .as_str()
             .context("缺少 Antigravity 会话 ID")?;
+        if Self::is_subagent_id(id) {
+            return self.subagent_history_impl(payload, None).await;
+        }
         self.sync_local_transcript_if_available(id).await;
         let c = self.conversation(id).await?;
         if c.discovered && !c.history_loaded && !self.is_externally_occupied(&c).await {
@@ -1969,11 +1995,17 @@ impl Antigravity {
             _ => return Err(error(400, "Antigravity 历史游标无效")),
         };
         let start = end.saturating_sub(10);
-        let turns: Vec<Value> = c.turns[start..end]
+        let mut turns: Vec<Value> = c.turns[start..end]
             .iter()
             .rev()
             .map(|turn| c.displayed_turn(turn))
             .collect();
+        // 仅当本页包含子智能体卡片时，按子转录实时核对终态，避免未发回信的子智能体卡片长期停留“开始工作”。
+        if subagents::turns_have_subagent_cards(&turns)
+            && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
+        {
+            subagents::reconcile_turn_subagent_cards(&mut turns, &discovery.resolved);
+        }
         Ok(json!({
             "ok": true,
             "threadId": id,
@@ -1989,6 +2021,7 @@ impl Antigravity {
 
     /// 为自动命名服务提供 Antigravity 会话的当前标题与首条/近期对话文本，不启动 ACP 进程。
     pub(crate) async fn naming_context(&self, id: &str, initial: bool) -> anyhow::Result<Value> {
+        anyhow::ensure!(!Self::is_subagent_id(id), "子智能体会话不参与自动命名");
         let c = self.conversation(id).await?;
         let first = super::conversation_naming::first_user_message(&c.turns);
         let fallback = first
@@ -2309,16 +2342,32 @@ impl Antigravity {
             }
             for item in effect.changed_items {
                 let mut clean = item;
+                let subagent_native = clean
+                    .get("_agySubagentNativeId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 if let Some(obj) = clean.as_object_mut() {
                     obj.remove("_acpKind");
                     obj.remove("_acpTitle");
                     obj.remove("_acpRawInput");
                     obj.remove("_acpRawOutput");
                     obj.remove("_acpDiffFromContent");
+                    obj.remove("_agySubagentNativeId");
+                }
+                if let Some(child) = subagent_native
+                    && let Some(tid) = subagents::child_id(thread_id, &child)
+                {
+                    clean["agentThreadId"] = json!(tid);
                 }
                 events.push(json!({
                     "method": "item/updated",
                     "params": { "threadId": thread_id, "turnId": turn_id, "item": clean }
+                }));
+            }
+            if effect.related_threads_changed {
+                events.push(json!({
+                    "method": "remote/relatedThreadsChanged",
+                    "params": { "threadId": thread_id }
                 }));
             }
             if let Some(plan) = effect.plan_changed {

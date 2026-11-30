@@ -381,6 +381,7 @@ pub(crate) struct UpdateEffect {
     pub mode_updated: Option<String>,
     pub available_commands: Option<Vec<Value>>,
     pub first_token_at_ms: Option<u64>,
+    pub related_threads_changed: bool,
 }
 
 /// 将单条 ACP `session/update` 通知投影到当前 Elves `turn` 中。
@@ -483,11 +484,27 @@ pub(crate) fn apply_session_update(
             let item_id = format!("agy-tool-{tool_call_id}");
             let existing_idx = items.iter().position(|item| item["id"] == item_id);
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
+            let prev_subagent_id = existing
+                .as_ref()
+                .and_then(|item| item["_agySubagentNativeId"].as_str())
+                .map(str::to_owned);
             let projected = project_tool_call(&item_id, existing.as_ref(), update, now_ms);
             if let Some(idx) = existing_idx {
                 items[idx] = projected.clone();
             } else {
                 items.push(projected.clone());
+            }
+            if projected["type"] == "collabAgentToolCall"
+                && projected["_agySubagentNativeId"].is_string()
+                && projected["_agySubagentNativeId"].as_str() != prev_subagent_id.as_deref()
+            {
+                effect.related_threads_changed = true;
+            }
+            if projected["type"] == "dynamicToolCall"
+                && matches!(projected["tool"].as_str(), Some("manage_subagents" | "send_message"))
+                && projected["status"] == "completed"
+            {
+                effect.related_threads_changed = true;
             }
             // agy acp 通过 `update_steps` 工具调用更新步骤清单而不单独发 `sessionUpdate: "plan"`；
             // 从未失败的 `update_steps` 同步更新 `turn["plan"]`，保持任务清单实时可见且与历史恢复一致。
@@ -576,6 +593,13 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
     };
     if let Some(items) = turn["items"].as_array_mut() {
         for item in items.iter_mut() {
+            // 已拿到原生子智能体 ID 的 collabAgentToolCall 生命周期独立于父轮结束/中断，
+            // 不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；尚未建成的调用仍照常收尾。
+            if item["type"] == "collabAgentToolCall"
+                && (item["_agySubagentNativeId"].is_string() || item["agentThreadId"].is_string())
+            {
+                continue;
+            }
             if item["status"] == "inProgress" || item["status"] == "pending" {
                 item["status"] = json!(terminal);
                 if item["completedAtMs"].is_null() {
@@ -990,6 +1014,67 @@ fn project_tool_call(
             .unwrap_or("")
             .to_owned()
     };
+    if tool_name == "invoke_subagent"
+        || existing.is_some_and(|item| item["type"] == "collabAgentToolCall")
+    {
+        let display_name = existing
+            .and_then(|item| item["displayName"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "子智能体")
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::subagents::display_name_from_args(&arguments));
+        let child_native = super::subagents::extract_created_subagent_id(&result_text)
+            .or_else(|| {
+                raw_output
+                    .as_str()
+                    .and_then(super::subagents::extract_created_subagent_id)
+            })
+            .or_else(|| {
+                raw_output["conversationId"]
+                    .as_str()
+                    .filter(|s| super::subagents::valid_segment(s))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                existing
+                    .and_then(|item| item["_agySubagentNativeId"].as_str())
+                    .map(str::to_owned)
+            });
+        // `invoke_subagent` 返回 `conversationId` 仅表示子智能体已受理并启动，绝不代表它已执行完毕。
+        let display_status = if status == "failed" {
+            "failed"
+        } else if status == "interrupted" {
+            "interrupted"
+        } else {
+            "active"
+        };
+        let mut item = json!({
+            "id": item_id,
+            "type": "collabAgentToolCall",
+            "source": "antigravity",
+            "tool": "spawn_agent",
+            "displayName": display_name,
+            "displayStatus": display_status,
+            "arguments": arguments,
+            "status": if display_status == "active" { "inProgress" } else { status },
+            "startedAtMs": started_at,
+            "_acpKind": kind,
+            "_acpTitle": title,
+            "_acpRawInput": raw_input,
+            "_acpRawOutput": raw_output,
+        });
+        if let Some(child) = child_native {
+            item["_agySubagentNativeId"] = json!(child);
+        }
+        if !result_text.is_empty() {
+            item["result"] = json!({ "text": result_text });
+        }
+        if let Some(at) = completed_at {
+            item["completedAtMs"] = json!(at);
+        }
+        return item;
+    }
+
     let mut item = json!({
         "id": item_id,
         "type": "dynamicToolCall",

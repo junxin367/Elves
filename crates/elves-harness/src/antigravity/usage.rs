@@ -63,7 +63,8 @@ impl Antigravity {
         manual_refresh: bool,
         bootstrap_group: Option<&str>,
     ) -> anyhow::Result<Value> {
-        let c = self.conversation(id).await?;
+        let parent = super::subagents::parse_id(id).map(|(parent, _)| parent);
+        let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
         self.subscription_usage_for(
             c.config,
             allow_probe,

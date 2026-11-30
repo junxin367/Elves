@@ -113,6 +113,8 @@ WSL 配置通过所属用户的原生文件操作原子更新，保留原文件�
 
 生命周期按原生 `ephemeral` 属性区分：明确为临时的子智能体读取原生内存历史；非临时子智能体可走普通历史分页。不能把所有子智能体统一当作临时，也不能为了打开已失效的临时子智能体另建会话。
 
+Antigravity 子智能体同样复用上述只读列表、正文入口和右侧标签面板（实现见 [`antigravity/subagents.rs`](../../../crates/elves-harness/src/antigravity/subagents.rs)）：身份绑定到所属主会话与实例（`antigravity-agent-<parent>__<child>`），识别仅依据父会话原生 `invoke_subagent` 创建回执或子转录 Step 0 的 `sender=<父会话ID>` 归属信封，不扫描普通文本里的任意 UUID。查看详情与分页历史只读本地已落盘转录，将父会话派发/追问的 `<SYSTEM_MESSAGE>` 投影为只读用户轮次；全部写操作入口返回 `403`。
+
 ## 侧边会话
 
 ### 服务关系与创建

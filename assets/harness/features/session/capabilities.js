@@ -9,7 +9,7 @@ export function claudeThreadId(id) {
   return typeof id === "string" && /^claude-(?:[0-9a-f-]{36}|agent-[0-9a-f-]{36}-[A-Za-z0-9_-]{1,64})$/i.test(id);
 }
 export function antigravityThreadId(id) {
-  // Antigravity 会话 ID 以 antigravity- 为固定前缀，严格走官方 ACP 后端路由。
+  // Antigravity 主会话（antigravity-<id>）与只读子智能体（antigravity-agent-<parent>__<child>）均走官方 ACP/本地只读后端路由。
   return typeof id === "string" && /^antigravity-[A-Za-z0-9_-]{1,100}$/i.test(id);
 }
 export function activeBackend() {
@@ -69,9 +69,8 @@ export function normalizeRelatedView(value, id = value?.threadId) {
       ...(value.owner === relatedNavigationOwner ? { owner: value.owner } : {}) } : null;
 }
 export function subagentsEnabled() {
-  // Claude 仅在当前后台明确声明读取能力时复用子代理列表/只读详情；Antigravity ACP 不提供独立子代理会话列表。
-  if (isClaude()) return thread?.capabilities?.subagents === true;
-  if (isAntigravity()) return false;
+  // 用户选择开放 Antigravity 本地转录只读子智能体：与 Claude 一致，仅在当前后台明确声明读取能力时复用子代理列表与只读详情。
+  if (isClaude() || isAntigravity()) return thread?.capabilities?.subagents === true;
   // 子智能体与侧边会话使用独立能力字段，兼容旧后台并分别约束只读与写入入口。
   return session?.capabilities?.serviceSubagents === true;
 }

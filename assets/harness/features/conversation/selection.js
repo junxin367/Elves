@@ -66,8 +66,8 @@ import {
   setPendingSteer, syncEditableMessageMetadata
 } from "../queue/state.js";
 import {
-  backendAvailable, isActiveThread, normalizeRelatedView, privateInputScope, sideThreadsEnabled,
-  subagentsEnabled, validRelatedThreadId
+  antigravityThreadId, backendAvailable, claudeThreadId, isActiveThread, normalizeRelatedView,
+  privateInputScope, validRelatedThreadId
 } from "../session/capabilities.js";
 import { recoveryErrorSilenceDepth, stream } from "../session/connection-state.js";
 import { setConnection } from "../session/connection.js";
@@ -127,6 +127,24 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   rememberReadingPosition();
   if (focus) $("#prompt").focus();
 }
+export function canSelectRelatedView(view, id) {
+  if (!view) return true;
+  const isClaudeTarget = claudeThreadId(id);
+  const isAgyTarget = antigravityThreadId(id);
+  if (view.kind === "side") {
+    return !isClaudeTarget && !isAgyTarget && session?.capabilities?.serviceSideThreads === true;
+  }
+  if (isClaudeTarget || isAgyTarget) {
+    // 刷新或从新建页/其他会话回退到 Claude/AGY 子代理时，当前 thread 可能尚未加载或属于旧会话；
+    // 已加载目标子代理或其主会话时按其 capabilities.subagents 判定，否则按会话级后端能力放行并交由 /api/read/thread 核验。
+    if (thread && (thread.id === id || thread.id === view.parentThreadId || thread.id === view.openedFromThreadId))
+      return thread.capabilities?.subagents === true;
+    return isClaudeTarget
+      ? session?.capabilities?.claudeSessions === true
+      : session?.capabilities?.antigravitySessions === true;
+  }
+  return session?.capabilities?.serviceSubagents === true;
+}
 export async function selectThread(id, { closeSidebar = true, force = false, relatedView = undefined, replaceHistory = false,
   initialThread = null, preparedView = false, onViewReady = null, focusSideInput = false } = {}) {
   if (!validRelatedThreadId(id) || !session) return;
@@ -135,8 +153,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
   const nextRelatedView = relatedView === undefined ? relatedViewForThread(id) : normalizeRelatedView(relatedView, id);
   const focusRelatedInput = focusSideInput && nextRelatedView?.kind === "side";
-  if (nextRelatedView
-      && (nextRelatedView.kind === "side" ? !sideThreadsEnabled() : !subagentsEnabled())) {
+  if (nextRelatedView && !canSelectRelatedView(nextRelatedView, id)) {
     const parent = nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId;
     if (validRelatedThreadId(parent) && parent !== id)
       return selectThread(parent, { closeSidebar, force, relatedView: null, replaceHistory: true });

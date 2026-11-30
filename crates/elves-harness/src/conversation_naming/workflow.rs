@@ -151,7 +151,9 @@ impl ConversationNaming {
             };
             let outcome = async {
                 let settings = service.settings(&controller).await?;
-                if crate::claude::Claude::is_subagent_id(&id) {
+                if crate::claude::Claude::is_subagent_id(&id)
+                    || crate::antigravity::Antigravity::is_subagent_id(&id)
+                {
                     return anyhow::Ok(());
                 }
                 let side = controller.harness.any_side(&id).await;
@@ -589,7 +591,8 @@ impl ConversationNaming {
         let settings = self.settings(controller).await?;
         anyhow::ensure!(settings.enabled, "请先开启自动命名并选择命名模型");
         anyhow::ensure!(
-            !crate::claude::Claude::is_subagent_id(id),
+            !crate::claude::Claude::is_subagent_id(id)
+                && !crate::antigravity::Antigravity::is_subagent_id(id),
             "子智能体会话不参与自动命名"
         );
         authorization.check().await?;

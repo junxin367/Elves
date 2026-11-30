@@ -267,6 +267,34 @@ print(json.dumps(states))
     output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TranscriptProbe {
+    Found(PathBuf, u64, u64),
+    NotFound,
+    TooLarge,
+}
+
+#[derive(Debug)]
+pub(crate) enum SubagentTranscriptRead {
+    Ok(LocalTranscript),
+    NotFound,
+    TooLarge,
+    IoError,
+}
+
+/// 探测某原生会话 ID 对应的本地 JSONL 转录文件状态，区分不存在与超过 32 MiB 上限。
+pub(crate) fn probe_local_transcript_file(gemini_root: &Path, native_id: &str) -> TranscriptProbe {
+    if let Some((path, mtime_ms, len)) =
+        find_transcript_file(gemini_root, native_id, Some(MAX_TRANSCRIPT_BYTES))
+    {
+        return TranscriptProbe::Found(path, mtime_ms, len);
+    }
+    if find_transcript_file(gemini_root, native_id, None).is_some() {
+        return TranscriptProbe::TooLarge;
+    }
+    TranscriptProbe::NotFound
+}
+
 /// 查找某原生会话 ID 对应的本地 JSONL 转录文件（优先完整版 `transcript_full.jsonl`，超限时回退紧凑版）。
 pub(crate) fn find_local_transcript_file(gemini_root: &Path, native_id: &str) -> Option<(PathBuf, u64, u64)> {
     find_transcript_file(gemini_root, native_id, Some(MAX_TRANSCRIPT_BYTES))
@@ -329,8 +357,51 @@ pub(crate) fn read_local_transcript(gemini_root: &Path, native_id: &str) -> Opti
     Some(parsed)
 }
 
+/// 直接读取本地 Antigravity 子智能体 JSONL 转录并保留精确失败原因（不存在 / 超限 / IO 错误）。
+pub(crate) fn read_subagent_local_transcript_checked(
+    gemini_root: &Path,
+    child_native_id: &str,
+    parent_native_id: &str,
+) -> SubagentTranscriptRead {
+    let (path, mtime_ms, file_len) = match probe_local_transcript_file(gemini_root, child_native_id) {
+        TranscriptProbe::Found(path, mtime_ms, file_len) => (path, mtime_ms, file_len),
+        TranscriptProbe::NotFound => return SubagentTranscriptRead::NotFound,
+        TranscriptProbe::TooLarge => return SubagentTranscriptRead::TooLarge,
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return SubagentTranscriptRead::IoError,
+    };
+    let mut parsed = parse_transcript_jsonl_internal(&text, child_native_id, Some(parent_native_id));
+    parsed.mtime_ms = mtime_ms;
+    parsed.file_len = file_len;
+    SubagentTranscriptRead::Ok(parsed)
+}
+
+/// 直接读取本地 Antigravity 子智能体 JSONL 转录：除常规步骤外，将父会话发来的原生 `<SYSTEM_MESSAGE>`
+/// 派发指令与后续消息投影为只读用户轮次，便于在子智能体详情页完整回看任务上下文。
+#[cfg(test)]
+pub(crate) fn read_subagent_local_transcript(
+    gemini_root: &Path,
+    child_native_id: &str,
+    parent_native_id: &str,
+) -> Option<LocalTranscript> {
+    match read_subagent_local_transcript_checked(gemini_root, child_native_id, parent_native_id) {
+        SubagentTranscriptRead::Ok(parsed) => Some(parsed),
+        _ => None,
+    }
+}
+
 /// 解析 Antigravity `transcript.jsonl` / `transcript_full.jsonl` 内容为 Elves 轮次。
 pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTranscript {
+    parse_transcript_jsonl_internal(text, native_id, None)
+}
+
+fn parse_transcript_jsonl_internal(
+    text: &str,
+    native_id: &str,
+    subagent_parent_native_id: Option<&str>,
+) -> LocalTranscript {
     let mut turns: Vec<Value> = Vec::new();
     let mut last_model = String::new();
     let mut last_effort = String::new();
@@ -340,6 +411,7 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
     let mut cumulative_output = 0u64;
     let mut cumulative_thought = 0u64;
     let mut notices = super::task_notices::TaskNotices::default();
+    let mut subagent_observer = super::subagents::SubagentObserver::default();
     let mut origin = super::checkpoints::Origin::default();
     let mut checkpoints: Vec<super::checkpoints::Checkpoint> = Vec::new();
 
@@ -350,6 +422,7 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
         }
         let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
             notices.interrupt();
+            subagent_observer.interrupt();
             origin.invalidate_input();
             continue;
         };
@@ -381,6 +454,33 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
 
         notices.observe(native_id, &entry, &mut turns);
         match entry_type {
+            "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
+                // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
+                let allow_truncated = super::subagents::entry_content_truncated(&entry);
+                if let Some((env_ts, sender, body)) = super::subagents::parse_system_message_envelope(
+                    entry["content"].as_str().unwrap_or(""),
+                    allow_truncated,
+                )
+                    && Some(sender.as_str()) == subagent_parent_native_id
+                    && !body.trim().is_empty()
+                {
+                    let effective_ts = if ts_ms > 0 { ts_ms } else { env_ts };
+                    turns.push(json!({
+                        "id": format!("agy-local-turn-{step_index}"),
+                        "status": "completed",
+                        "createdAt": effective_ts,
+                        "completedAt": effective_ts,
+                        "turnStartedAtMs": effective_ts,
+                        "turnCompletedAtMs": effective_ts,
+                        "_nativeRequestTimestamps": true,
+                        "items": [{
+                            "type": "userMessage",
+                            "id": format!("agy-local-user-{step_index}"),
+                            "content": [{ "type": "text", "text": body }],
+                        }],
+                    }));
+                }
+            }
             "USER_INPUT" => {
                 let raw_content = entry["content"].as_str().unwrap_or("");
                 let user_text = extract_user_request_text(raw_content);
@@ -686,6 +786,8 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
             }
             _ => {}
         }
+        // 在当前步骤的轮次项落位后再观察子智能体生命周期，使 invoke_subagent 能在 GENERIC 回执或回信到达时就地升级。
+        subagent_observer.observe(native_id, &entry, ts_ms, &mut turns);
     }
 
     LocalTranscript {
@@ -827,7 +929,19 @@ fn project_local_tool_call(
                 "status": "completed",
             }))
         }
-        // Antigravity 内置工具（如 read_file、grep_search、find_by_name、list_dir、invoke_subagent 等）
+        "invoke_subagent" => {
+            let display_name = super::subagents::display_name_from_args(&args);
+            Some(json!({
+                "id": id,
+                "type": "collabAgentToolCall",
+                "source": "antigravity",
+                "tool": "spawn_agent",
+                "displayName": display_name,
+                "arguments": args,
+                "status": "completed",
+            }))
+        }
+        // Antigravity 内置工具（如 read_file、grep_search、find_by_name、list_dir 等）
         // 统一投影为 `source: "antigravity"` 的 `dynamicToolCall`，避免在活动折叠行误报为“已使用 antigravity 集成”。
         _ => {
             let mut normalized_args = args;
