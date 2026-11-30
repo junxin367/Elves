@@ -910,6 +910,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private String diagnosticStatus(BrowserSession.DiagnosticEvent event) {
         if (event.failure) return event.statusCode > 0 ? String.valueOf(event.statusCode) : "失败";
         if (event.statusCode > 0) return String.valueOf(event.statusCode);
+        // 页面结束不能证明请求成功；缺少真实状态时显示中性的“未确认”，与会话采集规则一致。
+        if ("未确认".equals(event.status)) return "未确认";
         return event.response ? "完成" : "请求";
     }
 
@@ -917,7 +919,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         if (event.failure) return textColor
             ? darkTheme() ? Color.rgb(255, 125, 130) : Color.rgb(216, 55, 65)
             : darkTheme() ? Color.argb(55, 216, 55, 65) : Color.rgb(255, 210, 214);
-        if (event.statusCode >= 300 && event.statusCode < 400)
+        if ("未确认".equals(event.status) || event.statusCode >= 300 && event.statusCode < 400)
             return textColor ? muted : darkTheme() ? Color.argb(60, 113, 113, 113) : Color.rgb(235, 237, 241);
         if (event.response) return textColor
             ? darkTheme() ? Color.rgb(80, 210, 140) : Color.rgb(35, 160, 91)

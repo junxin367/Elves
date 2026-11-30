@@ -530,13 +530,18 @@ final class BrowserSession {
     private final MutableContextWrapper context;
     private final AutoCloseable observer;
     private final BrowserProxy proxy;
+    private final WorkspaceDocumentClient workspaceDocuments;
+    private record WorkspaceDocumentApproval(String url) { }
+    private volatile WorkspaceDocumentApproval approvedWorkspaceDocument;
+    private volatile String workspaceUserAgent = "";
     private final BrowserCredentialStore credentialStore;
     private boolean credentialRecordingEnabled, credentialMessageSupported;
     private String credentialError = "";
     private String credentialPageOrigin = "", credentialPreviousPageOrigin = "";
     private long credentialPageGeneration, credentialPreviousPageGeneration;
     private Listener listener;
-    private boolean closed, attached, routeReady;
+    private volatile boolean closed, attached;
+    private boolean routeReady;
     private long proxyGeneration;
     private long pageGeneration;
     private String networkPageOrigin = "";
@@ -546,6 +551,7 @@ final class BrowserSession {
     private String localFileOrigin = "";
     private boolean mainFrameStarted;
     private boolean mainFrameFinished;
+    private boolean mainFrameFailed;
     private String mobileUserAgent = "";
     private String androidUserAgent = "";
     private String desktopUserAgent = "";
@@ -566,7 +572,7 @@ final class BrowserSession {
     private final Runnable diagnosticRefresh = () -> {
         if (!closed && listener != null) listener.changed();
     };
-    boolean home = true;
+    volatile boolean home = true;
     String url = "", error = "";
     int progress = 100;
 
@@ -723,6 +729,7 @@ final class BrowserSession {
             } catch (Exception expired) { MAIN.post(() -> invalidate("设备授权已失效，请返回会话重新连接")); return null; }
         }, () -> MAIN.post(() -> invalidate("设备授权已失效，请返回会话重新连接")));
         proxy.setActive(false);
+        workspaceDocuments = new WorkspaceDocumentClient(proxy.host(), proxy.port(), proxy.password());
         initializationStage.accept("webview");
         view = new WebView(context);
         view.setOnScrollChangeListener((webView, scrollX, scrollY, oldScrollX, oldScrollY) -> {
@@ -825,6 +832,9 @@ final class BrowserSession {
                     return true;
                 }
                 if (request.isForMainFrame()) {
+                    WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
+                    if (approved != null && !WorkspaceDocumentClient.matches(identity.origin(),
+                        approved.url(), target.toString(), request.getMethod(), true)) approveWorkspaceDocument("");
                     // 用户要求首次打开内网站点即可显示登录页；HTTP 重定向可能先于首个 onPageStarted，
                     // 仅让已允许的主框架跳转更新待加载地址，保留对子框架、非法地址和旧页面回调的隔离。
                     pendingNavigationUrl = target.toString();
@@ -838,14 +848,20 @@ final class BrowserSession {
                 // No page can impersonate the dedicated proxy's authentication host.
                 Uri resource = request.getUrl();
                 boolean network = "http".equalsIgnoreCase(resource.getScheme()) || "https".equalsIgnoreCase(resource.getScheme());
+                DiagnosticEvent event = null;
                 if (network) {
-                    recordNetworkRequest(request.getMethod(), resource.toString(),
+                    event = recordNetworkRequest(request.getMethod(), resource.toString(),
                         request.isForMainFrame(), request.isRedirect() ? "redirect" : "",
                         sanitizedHeaders(request.getRequestHeaders()));
                 }
                 if (network && !allowed(resource)) return new WebResourceResponse("text/plain", "UTF-8",
                     403, "Forbidden", java.util.Map.of(),
                     new java.io.ByteArrayInputStream(new byte[0]));
+                WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
+                if (approved != null && WorkspaceDocumentClient.matches(identity.origin(), approved.url(), resource.toString(),
+                    request.getMethod(), request.isForMainFrame())) {
+                    return readWorkspaceDocument(request, approved, event);
+                }
                 return null;
             }
             @Override public void onPageStarted(WebView webView, String address, Bitmap favicon) {
@@ -860,6 +876,7 @@ final class BrowserSession {
                 }
                 mainFrameStarted = true;
                 mainFrameFinished = false;
+                mainFrameFailed = false;
                 pendingNavigationUrl = address;
                 ++pageGeneration;
                 credentialPreviousPageOrigin = credentialPageOrigin;
@@ -878,7 +895,7 @@ final class BrowserSession {
                 webView.evaluateJavascript(
                     "window.__codexElvesNetworkPageGeneration=" + pageGeneration + ";", null);
                 installNetworkCollector(webView);
-                recordNetworkRequest("GET", address, true, "", "");
+                // 原生拦截器已登记真实请求；页面开始回调不能再创建同 URL 的第二条请求。
                 recordDiagnosticEvent("page-start", "GET", address, "", "", true, "");
                 diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                     "phase", "start", "generation", pageGeneration));
@@ -886,7 +903,7 @@ final class BrowserSession {
                 url = address; error = ""; progress = 0; pageTitle = ""; changed();
             }
             @Override public void onPageFinished(WebView webView, String address) {
-                if (home || !mainFrameStarted) return;
+                if (home || !mainFrameStarted || !sameDocument(address, pendingNavigationUrl)) return;
                 mainFrameStarted = true;
                 pendingNavigationUrl = address;
                 if (BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
@@ -894,12 +911,18 @@ final class BrowserSession {
                     MAIN.postDelayed(desktopRootScrollPolicyRefresh, 120L);
                 }
                 webView.setVisibility(View.VISIBLE);
-                completeNetworkRequest("GET", address, 200, "200", "document", 0L, true);
+                // 失败后 WebView 仍会调用 onPageFinished，不能据此新增 200、写入成功历史或自动重载。
+                if (mainFrameFailed) {
+                    mainFrameFinished = true; progress = 100; changed(); return;
+                }
+                completeNetworkRequest("GET", address, 0, "未确认", "document", 0L, false);
                 collectPerformanceSnapshot(webView);
                 installCredentialCollector(webView);
                 installNetworkCollector(webView);
+                long finishedGeneration = pageGeneration;
                 MAIN.postDelayed(() -> {
-                    if (!closed && mainFrameFinished) {
+                    if (!closed && !home && !mainFrameFailed && mainFrameFinished
+                        && finishedGeneration == pageGeneration) {
                         collectPerformanceSnapshot(view);
                         finalizeNetworkEvents();
                     }
@@ -946,6 +969,7 @@ final class BrowserSession {
                 recordDiagnosticEvent("failure", request.getMethod(), target, "", detail,
                     mainFrame, "");
                 if (mainFrame) {
+                    mainFrameFailed = true;
                     webView.setVisibility(View.VISIBLE);
                     diagnostic("native.browser.error", DiagnosticsPolicy.urlFields(
                         target, "phase", "failure",
@@ -969,6 +993,7 @@ final class BrowserSession {
                     Integer.toString(statusCode), response.getReasonPhrase(), mainFrame,
                     sanitizedHeaders(response.getResponseHeaders()));
                 if (mainFrame) {
+                    mainFrameFailed = true;
                     diagnostic("native.browser.http", DiagnosticsPolicy.urlFields(
                         target, "phase", "response",
                         "status", statusCode,
@@ -1014,8 +1039,63 @@ final class BrowserSession {
         initializationStage.accept("authority");
         AutoCloseable registration;
         try { registration = BrowserAuthority.observe(authority, () -> MAIN.post(() -> invalidate("浏览器授权已失效"))); }
-        catch (Exception unavailable) { proxy.close(); view.destroy(); throw unavailable; }
+        catch (Exception unavailable) { workspaceDocuments.close(); proxy.close(); view.destroy(); throw unavailable; }
         observer = registration;
+    }
+
+    private WebResourceResponse readWorkspaceDocument(WebResourceRequest request,
+        WorkspaceDocumentApproval approved, DiagnosticEvent event) {
+        String target = request.getUrl().toString();
+        try {
+            BrowserAuthority.Snapshot current = BrowserAuthority.read(authority);
+            if (!identity.owner().equals(current.owner())) throw new SecurityException("设备授权已变化");
+            // 只有原生已批准的同一文件主文档 GET 使用会话授权；网页刷新也走此入口，
+            // 不接收页面提供的 Cookie/Origin，不给子资源、其他 API 或其他站点补授权。
+            WorkspaceDocumentClient.Document document = workspaceDocuments.load(current.origin(), approved.url(),
+                target, current.cookie(), workspaceUserAgent, () -> {
+                    // 同 URL 再次刷新也产生新的批准对象，旧读取不能借用新一轮导航的授权。
+                    if (closed || !attached || home || approved != approvedWorkspaceDocument) return false;
+                    try { return identity.owner().equals(BrowserAuthority.read(authority).owner()); }
+                    catch (Exception expired) { return false; }
+                });
+            diagnostic("native.browser.document", DiagnosticsPolicy.fields(
+                "phase", "response", "status", document.status(), "bytes", document.bytes().length));
+            finishWorkspaceDocumentRequest(event, document.status(), document.bytes().length, document.reason());
+            return new WebResourceResponse(document.mime(), document.encoding(), document.status(),
+                document.reason(), document.headers(), new java.io.ByteArrayInputStream(document.bytes()));
+        } catch (Exception failure) {
+            diagnostic("native.browser.document", DiagnosticsPolicy.fields(
+                "phase", "failure", "errorType", DiagnosticsPolicy.errorType(failure), "reason", "failed"));
+            int status = failure instanceof SecurityException ? 401 : 502;
+            finishWorkspaceDocumentRequest(event, status, 0L, "工作区文件读取失败");
+            String message = status == 401 ? "设备授权已变化，请返回会话后重新打开文件。"
+                : "工作区文件读取失败，请返回会话重新打开；若仍失败，请导出诊断日志。";
+            return new WebResourceResponse("text/plain", "UTF-8", status, "Workspace document unavailable",
+                java.util.Map.of("Cache-Control", "no-store", "X-Content-Type-Options", "nosniff"),
+                new java.io.ByteArrayInputStream(message.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+    }
+
+    private void approveWorkspaceDocument(String target) {
+        approvedWorkspaceDocument = WorkspaceDocumentClient.isWorkspaceDocument(identity.origin(), target)
+            ? new WorkspaceDocumentApproval(target) : null;
+        workspaceDocuments.cancel();
+    }
+
+    private void finishWorkspaceDocumentRequest(DiagnosticEvent event, int status, long bytes, String detail) {
+        if (event == null) return;
+        synchronized (diagnosticEvents) {
+            // 原生读取绑定具体请求，旧刷新被取消后的迟到结果不能覆盖同 URL 的新请求。
+            event.statusCode = status;
+            event.status = String.valueOf(status);
+            event.detail = detail;
+            event.sizeBytes = bytes;
+            event.failure = status >= 400;
+            event.response = !event.failure;
+            event.durationMs = Math.max(0L, System.currentTimeMillis() - event.timeMs);
+            removePendingNetworkEventLocked(event);
+        }
+        scheduleDiagnosticRefresh();
     }
 
     private static boolean allowed(Uri target) {
@@ -1073,6 +1153,7 @@ final class BrowserSession {
     void detach(Listener owner) {
         if (listener != owner && context.getBaseContext() != owner) return;
         listener = null; attached = false; ++proxyGeneration;
+        workspaceDocuments.cancel();
         flushCookies();
         view.onPause(); view.pauseTimers();
         proxy.setActive(false);
@@ -1290,6 +1371,7 @@ final class BrowserSession {
         }
         diagnostic("native.browser.navigation", DiagnosticsPolicy.urlFields(target,
             "phase", "request", "routeName", "computer"));
+        approveWorkspaceDocument(target);
         if (home) view.clearHistory();
         boolean sameDocumentLoad = sameDocument(view.getUrl(), target);
         view.stopLoading();
@@ -1307,6 +1389,7 @@ final class BrowserSession {
             progress = 0;
         }
         pendingNavigationUrl = target;
+        mainFrameFailed = false;
         home = false; error = ""; url = target; proxy.setActive(true); ++pageGeneration;
         networkPageOrigin = webOrigin(target);
         view.evaluateJavascript(
@@ -1314,6 +1397,7 @@ final class BrowserSession {
         view.onResume(); view.resumeTimers(); view.loadUrl(target); changed();
     }
     void showHome() {
+        approveWorkspaceDocument("");
         home = true;
         error = "";
         url = "";
@@ -1337,6 +1421,7 @@ final class BrowserSession {
             int previousIndex = history.getCurrentIndex() - 1;
             pendingNavigationUrl = previousIndex >= 0
                 ? history.getItemAtIndex(previousIndex).getUrl() : "";
+            approveWorkspaceDocument(pendingNavigationUrl);
             view.goBack();
             return true;
         }
@@ -1348,8 +1433,10 @@ final class BrowserSession {
             error = "";
             String currentUrl = view.getUrl();
             pendingNavigationUrl = currentUrl == null || currentUrl.isEmpty() ? url : currentUrl;
+            approveWorkspaceDocument(pendingNavigationUrl);
             mainFrameStarted = false;
             mainFrameFinished = false;
+            mainFrameFailed = false;
             pageTitle = "";
             progress = 0;
             view.setVisibility(View.INVISIBLE);
@@ -1428,12 +1515,13 @@ final class BrowserSession {
         return next == null || next.isEmpty() ? current : next;
     }
 
-    private void recordNetworkRequest(String method, String url, boolean mainFrame,
+    private DiagnosticEvent recordNetworkRequest(String method, String url, boolean mainFrame,
         String detail, String headers) {
         String safeUrl = redactDiagnosticUrl(url);
         String key = networkKey(method, safeUrl);
+        DiagnosticEvent event;
         synchronized (diagnosticEvents) {
-            DiagnosticEvent event = pendingNativeStartLocked(key);
+            event = pendingNativeStartLocked(key);
             if (event == null) event = createNetworkEventLocked(method, safeUrl, mainFrame,
                 inferResourceType(Uri.parse(url), mainFrame), "", 0L);
             event.nativeObserved = true;
@@ -1444,6 +1532,7 @@ final class BrowserSession {
             trimDiagnosticEventsLocked();
         }
         scheduleDiagnosticRefresh();
+        return event;
     }
 
     private void finishNetworkRequest(String method, String url, int statusCode, String status,
@@ -1478,11 +1567,12 @@ final class BrowserSession {
             if (event == null) event = latestNetworkEvents.get(key);
             if (event == null) event = createNetworkEventLocked(method, safeUrl, true,
                 resourceType == null ? "document" : resourceType, "", 0L);
-            event.status = status == null ? "" : status;
-            event.statusCode = statusCode;
+            if (event.failure) return;
+            if (statusCode > 0) event.statusCode = statusCode;
+            event.status = event.statusCode > 0 ? String.valueOf(event.statusCode) : status == null ? "" : status;
             event.resourceType = mergeResourceType(event.resourceType, resourceType);
-            event.sizeBytes = Math.max(0L, sizeBytes);
-            event.response = response;
+            event.sizeBytes = Math.max(event.sizeBytes, Math.max(0L, sizeBytes));
+            event.response = event.response || response;
             event.durationMs = Math.max(event.durationMs, System.currentTimeMillis() - event.timeMs);
             removePendingNetworkEventLocked(event);
             trimDiagnosticEventsLocked();
@@ -1496,10 +1586,15 @@ final class BrowserSession {
             + "var r=performance.getEntriesByType('resource').map(function(e){return{"
             + "name:e.name,initiatorType:e.initiatorType,duration:e.duration,"
             + "transferSize:e.transferSize||0,encodedBodySize:e.encodedBodySize||0,"
+            + "responseStatus:e.responseStatus||0,"
             + "startTime:e.startTime};});return JSON.stringify({navigation:n?{name:location.href,"
-            + "duration:n.duration,transferSize:n.transferSize||0}:null,resources:r});}"
+            + "duration:n.duration,transferSize:n.transferSize||0,responseStatus:n.responseStatus||0}:null,resources:r});}"
             + "catch(e){return JSON.stringify({resources:[]});}})()";
-        webView.evaluateJavascript(script, this::applyPerformanceSnapshot);
+        long generation = pageGeneration;
+        webView.evaluateJavascript(script, encoded -> {
+            if (!closed && !home && !mainFrameFailed && generation == pageGeneration)
+                applyPerformanceSnapshot(encoded);
+        });
     }
 
     private void applyPerformanceSnapshot(String encoded) {
@@ -1512,7 +1607,7 @@ final class BrowserSession {
             if (navigation != null) {
                 updatePerformanceEvent(navigation.optString("name", url), "document",
                     navigation.optDouble("duration", 0d),
-                    navigation.optLong("transferSize", 0L));
+                    navigation.optLong("transferSize", 0L), navigation.optInt("responseStatus", 0));
             }
             JSONArray resources = root.optJSONArray("resources");
             if (resources == null) return;
@@ -1528,7 +1623,7 @@ final class BrowserSession {
                 updatePerformanceEvent(target, resource.optString("initiatorType", ""),
                     resource.optDouble("duration", 0d),
                     Math.max(resource.optLong("transferSize", 0L),
-                        resource.optLong("encodedBodySize", 0L)));
+                        resource.optLong("encodedBodySize", 0L)), resource.optInt("responseStatus", 0));
             }
         } catch (JSONException ignored) {
             // Performance entries are an optional enhancement and must not affect loading.
@@ -1538,7 +1633,7 @@ final class BrowserSession {
     }
 
     private void updatePerformanceEvent(String url, String resourceType, double duration,
-        long sizeBytes) {
+        long sizeBytes, int responseStatus) {
         String safeUrl = redactDiagnosticUrl(url);
         synchronized (diagnosticEvents) {
             DiagnosticEvent event = latestNetworkEvents.get(networkKey("GET", safeUrl));
@@ -1554,11 +1649,13 @@ final class BrowserSession {
                 normalizeResourceType(resourceType, event.resourceType));
             event.durationMs = Math.max(event.durationMs, Math.round(Math.max(0d, duration)));
             event.sizeBytes = Math.max(event.sizeBytes, Math.max(0L, sizeBytes));
-            if (!event.failure && event.statusCode == 0) {
-                event.statusCode = 200;
-                event.status = "200";
+            if (!event.failure && event.statusCode == 0 && responseStatus >= 200 && responseStatus <= 599) {
+                event.statusCode = responseStatus;
+                event.status = String.valueOf(responseStatus);
+                event.failure = responseStatus >= 400;
             }
-            event.response = true;
+            if (!event.failure && event.statusCode == 0) event.status = "未确认";
+            event.response = !event.failure && event.statusCode > 0;
             removePendingNetworkEventLocked(event);
         }
         scheduleDiagnosticRefresh();
@@ -1571,9 +1668,8 @@ final class BrowserSession {
                 if (!"request".equals(event.phase) || event.failure || event.response
                     || "resource-cancelled".equals(event.status) || !event.requestId.isEmpty()
                     || scriptResourceType(event.resourceType)) continue;
-                event.statusCode = 200;
-                event.status = "200";
-                event.response = true;
+                // 页面结束和耗时记录都不能推断 HTTP 200；缺少实际状态时明确保留未确认。
+                event.status = "未确认";
                 event.durationMs = Math.max(1L, now - event.timeMs);
                 removePendingNetworkEventLocked(event);
             }
@@ -1689,6 +1785,7 @@ final class BrowserSession {
             : BrowserPreferences.UA_IPHONE.equals(userAgentMode)
             ? iphoneUserAgent : androidUserAgent;
         settings.setUserAgentString(userAgent);
+        workspaceUserAgent = userAgent;
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setLayoutAlgorithm(desktop
@@ -2050,6 +2147,8 @@ final class BrowserSession {
     private void destroy() {
         if (closed) return;
         closed = true; attached = false; listener = null; ++proxyGeneration;
+        approvedWorkspaceDocument = null;
+        workspaceDocuments.close();
         flushCookies();
         MAIN.removeCallbacks(diagnosticRefresh);
         proxy.close();
