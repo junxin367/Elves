@@ -1,6 +1,6 @@
 // 5h/7d 额度与消耗预测提示：
 // - Claude 实例经所属 WSL Claude CLI 读取 5h/7d 剩余额度、账号、订阅与重置时间，展开时统计该 WSL 本地日志消耗与预估总额度；
-// - Antigravity 实例经目标环境官方 `agy -p "/usage" --output-format json` 读取 `Gemini Models` 与 `Claude and GPT models` 分组额度，
+// - Antigravity 实例经目标环境后台官方 TUI 的 /usage 与 statusLine JSON 自动读取 Gemini 与 Claude/GPT 分组额度，
 //   结合所属实例的 AGY 账号和订阅等级缓存及本地转录统计展示底部 `5h xx% 7d xx%` 及 320px 弹层。
 
 import { $, element } from "../../ui/dom.js";
@@ -64,14 +64,8 @@ function claudeUsageResolveGroup(value, preferred = "") {
 // 用户要求打开 Claude 会话时底部额度先显示缓存、数据又要及时刷新：每 60 秒读取一次，电脑端距上次读取超过 60 秒即经 CLI 重新读取；
 // 完整额度记录长期保留，不推迟原生查询；72 小时用于资料有效期及陈旧标记，不清空最后一对窗口。
 const claudeUsageRefreshMs = 60000, claudeUsageFollowUpMs = 5000, claudeUsageMaxAgeMs = 72 * 60 * 60 * 1000;
-// 用户要求（临时处理）：官方 `agy -p "/usage"` 频繁调用容易触发风控，Antigravity 额度不再自动轮询，
-// 进入新实例或分组且没有完整缓存时主动查询一次；其余仅手动打开刷新，等待时不显示底部占位。
-// AGY 的一次打开只发一份带本地明细的请求，由服务端复用同账号 60 秒缓存，不排 5 秒复查。
-// Claude 实例不受此开关影响，仍按 60 秒周期刷新。
-const antigravityUsageManualOnly = true;
-function claudeUsageManualOnly(backend) {
-  return backend === "antigravity" && antigravityUsageManualOnly;
-}
+// 用户要求取消 AGY 手动查询限制：当前可见实例每 60 秒自动刷新，服务端复用同一后台 TUI；
+// 点击仍可核对账号并按需读取本地明细，页面隐藏或实例切换时停止旧页面请求，不影响 Claude 的刷新方式。
 function claudeUsageRefreshDelay(state) {
   return state?.refreshing ? claudeUsageFollowUpMs : claudeUsageRefreshMs;
 }
@@ -568,8 +562,7 @@ function scheduleClaudeUsageUpdate() {
       [metrics?.observedAtMs, metrics?.costObservedAtMs, metrics?.tokensObservedAtMs]) : [])]
     .filter(claudeUsageNumber).map(at => at + claudeUsageMaxAgeMs).filter(at => at > now);
   // 刷新和 72 小时数据失效分别计时；失败退避不能延长真实数据寿命，窗口到期也不能继续显示旧额度。
-  const autoRefresh = !claudeUsageManualOnly(state.backend);
-  const deadlines = [...(context.canRead && !state.pending && autoRefresh ? [state.checkedAt + claudeUsageRefreshDelay(state)] : []), ...expiry,
+  const deadlines = [...(context.canRead && !state.pending ? [state.checkedAt + claudeUsageRefreshDelay(state)] : []), ...expiry,
     ...windows.filter(window => window.resetAt > now).map(window => window.resetAt)];
   if (!deadlines.length) { state.timer = null; return; }
   state.timer = setTimeout(() => {
@@ -586,7 +579,6 @@ export function syncClaudeUsage({ manual = false } = {}) {
     resetClaudeUsage({ hideTrigger: false });
     const cached = claudeUsageCache.get(context.key);
     claudeUsageState = { key: context.key, owner: context.owner, backend: context.backend, value: cached?.value || null,
-      enteredGroups: new Set(),
       accountScope: cached?.accountScope, profile: cached?.profile, profileCheckedAt: cached?.profileCheckedAt,
       failure: cached?.failure, failureNoticeKey: cached?.failureNoticeKey,
       checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true, pending: false, controller: null, timer: null, tip: null,
@@ -597,18 +589,15 @@ export function syncClaudeUsage({ manual = false } = {}) {
   renderClaudeUsage();
   if (!context.canRead) { scheduleClaudeUsageUpdate(); return; }
   // 即使浏览器还记得一分钟内的值，也要在点击时核对账号；后台在锁内决定是否需要运行 /usage。
-  const manualOnly = claudeUsageManualOnly(context.backend);
-  const group = manualOnly ? claudeUsageCurrentModelGroup() : "";
-  const bootstrap = manualOnly && !state.enteredGroups.has(group);
-  const mayRead = manualOnly ? manual || bootstrap : Date.now() - state.checkedAt >= claudeUsageRefreshDelay(state);
+  const antigravity = context.backend === "antigravity";
+  const mayRead = antigravity && manual || Date.now() - state.checkedAt >= claudeUsageRefreshDelay(state);
   if (mayRead && !state.pending) {
-    if (manualOnly) state.enteredGroups.add(group);
     state.pending = true;
     const controller = new AbortController();
     state.controller = controller;
     // 用户要求额度按账号所属实例显示；授权或实例切换后丢弃迟到响应，后台页不轮询。
-    void api("/api/read/claudeUsage", manualOnly ? { ...context.payload,
-      ...(manual ? { manualRefresh: true, includeLocal: true } : { bootstrapGroup: group }) } : context.payload,
+    void api("/api/read/claudeUsage", antigravity ? { ...context.payload,
+      ...(manual || state.tip ? { includeLocal: true } : {}) } : context.payload,
       undefined, controller.signal, { resourcePriority: "background" })
       .then(result => {
         if (claudeUsageState !== state || state.controller !== controller || controller.signal.aborted) return;
@@ -626,14 +615,11 @@ export function syncClaudeUsage({ manual = false } = {}) {
         }
         state.accountScope = result.accountScope;
         receiveUsageStatus(state, result);
-        if (manualOnly) {
+        if (antigravity) {
           const profile = result.profile || value;
           state.profile = { accountEmail: claudeUsageAccount(profile),
             subscriptionType: claudeUsageSubscription(profile).type };
           state.profileCheckedAt = Date.now();
-          if (result.bootstrapChanged === true && state.retryScope !== result.accountScope) {
-            state.retryScope = result.accountScope; state.enteredGroups.delete(group);
-          }
         }
         // 新响应不完整只能保留同一账号上一次完整记录，绝不拼接两次响应的 5h 与 7d。
         if (!windows.length && state.value) {
@@ -641,14 +627,13 @@ export function syncClaudeUsage({ manual = false } = {}) {
             ...(state.value.groups ? { groups: state.value.groups.map(g => ({ ...g, historical: true })) } : {}) };
           return;
         }
-        if (!manualOnly && state.value && value?.observedAtMs < state.value.observedAtMs) return;
+        if (!antigravity && state.value && value?.observedAtMs < state.value.observedAtMs) return;
         const account = claudeUsageAccount(value);
         const timeZone = claudeUsageTimeZone(value);
         const rawGroups = claudeUsageGroups(value);
         const normalizedGroups = rawGroups.map(group => {
           const gWindows = claudeUsageWindows(value, Date.now(), group.id);
           if (!gWindows.length) return null;
-          state.enteredGroups.add(group.id);
           return {
             id: group.id,
             observedAtMs: gWindows[0].observedAt, historical: gWindows[0].historical,
@@ -659,7 +644,7 @@ export function syncClaudeUsage({ manual = false } = {}) {
               { usedPercentage: window.usedPercentage, resetsAt: window.resetAt }]))
           };
         }).filter(Boolean);
-        if (manualOnly) {
+        if (antigravity) {
           for (const old of claudeUsageGroups(state.value)) {
             const i = normalizedGroups.findIndex(g => g.id === old.id);
             if (i < 0) normalizedGroups.push({ ...old, historical: true });
@@ -704,15 +689,13 @@ export function syncClaudeUsage({ manual = false } = {}) {
         state.checkedAt = Date.now(); state.pending = false; state.controller = null;
         rememberClaudeUsage(state);
         renderClaudeUsage(); loadClaudeUsageDetails(); scheduleClaudeUsageUpdate();
-        if (manualOnly && !state.enteredGroups.has(claudeUsageCurrentModelGroup()))
-          syncClaudeUsage();
       });
   }
   loadClaudeUsageDetails();
   scheduleClaudeUsageUpdate();
 }
 function showClaudeUsageTip() {
-  // 用户点击额度按钮是 Antigravity 额度的唯一手动刷新入口。
+  // 点击补充账号核对和本地消耗明细；AGY 的正常额度刷新已由可见页面自动触发。
   syncClaudeUsage({ manual: true });
   const state = claudeUsageState, trigger = $("#claude-usage");
   if (!trigger?.isConnected || trigger.hidden || !state) return;

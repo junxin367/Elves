@@ -27,6 +27,7 @@ if-addrs.workspace = true
 image.workspace = true
 notify = "8.2"
 pdf-extract = "0.12"
+portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest.workspace = true
 ring = "0.17"
@@ -45,6 +46,9 @@ toml.workspace = true
 toml_edit.workspace = true
 uuid.workspace = true
 zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

@@ -8,6 +8,7 @@ pub(crate) mod local_store;
 pub(crate) mod projection;
 pub(crate) mod queue;
 mod quota_identity;
+mod quota_tui;
 mod task_notices;
 mod transcript_metrics;
 pub(crate) mod usage;
@@ -378,6 +379,7 @@ pub(crate) struct Antigravity {
     discoveries: Mutex<HashMap<String, Instant>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
     quota_usage_cache: Mutex<HashMap<String, usage::CachedQuotaUsage>>,
+    quota_tui: quota_tui::Pool,
     quota_identities: Mutex<HashMap<String, quota_identity::Identity>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
     local_quota_cache: Mutex<HashMap<String, usage::CachedLocalQuotaMetrics>>,
@@ -453,6 +455,7 @@ impl Antigravity {
             discoveries: Mutex::new(HashMap::new()),
             usage_cache: Mutex::new(HashMap::new()),
             quota_usage_cache: Mutex::new(HashMap::new()),
+            quota_tui: quota_tui::Pool::default(),
             quota_identities: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
             local_quota_cache: Mutex::new(HashMap::new()),
@@ -498,6 +501,7 @@ impl Antigravity {
 
     pub(crate) async fn release(self: &Arc<Self>) {
         self.accepting.store(false, Ordering::Release);
+        self.quota_tui.close().await;
         let _gate = self.lifecycle_gate.write().await;
         let active: Vec<Arc<ActiveRuntime>> =
             self.runtimes.lock().await.drain().map(|(_, v)| v).collect();

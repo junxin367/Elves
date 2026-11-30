@@ -21183,7 +21183,7 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
   assert.match(iconsSource, /\["codex", "claude", "antigravity"\]\.includes\(name\)/);
 });
 
-test("Antigravity 首次主动读取、缓存按需刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
+test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
   const source = await readFile(new URL("../assets/harness/features/composer/claude-usage.js", import.meta.url), "utf8");
   const requests = [], nodes = [];
   const makeNode = (tag, className = "", text = "") => ({
@@ -21238,11 +21238,11 @@ test("Antigravity 首次主动读取、缓存按需刷新，5h/7d 分组一起�
   assert.equal(trigger.children.length, 0);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].payload.backend, "antigravity");
-  assert.equal(requests[0].payload.bootstrapGroup, "gemini");
+  assert.equal(requests[0].payload.bootstrapGroup, undefined);
   assert.equal(requests[0].payload.manualRefresh, undefined);
   assert.equal(requests[0].payload.includeLocal, undefined,"首次查询不扫描预测");
   context.sync();
-  assert.equal(requests.length, 1, "手动读取进行中不重复发起查询");
+  assert.equal(requests.length, 1, "自动读取进行中不重复发起查询");
   assert.equal(nodes.length,0);
   const fiveHourReset = "2026-11-26T17:00:00Z";
   const sevenDayReset = "2026-12-03T07:00:00Z";
@@ -21294,7 +21294,7 @@ test("Antigravity 首次主动读取、缓存按需刷新，5h/7d 分组一起�
   assert.equal(nodes.filter(node => node.isConnected).length, 1);
   assert.equal(requests.length, 2, "第二次打开只发一个请求，由服务端检查账号并复用额度");
   assert.equal(requests[1].payload.includeLocal, true);
-  assert.equal(requests[1].payload.manualRefresh, true);
+  assert.equal(requests[1].payload.manualRefresh, undefined, "正常请求不再受手动刷新标记控制");
   requests[1].resolve({
     ok: true,
     backend: "antigravity",
@@ -21370,8 +21370,10 @@ test("Antigravity 首次主动读取、缓存按需刷新，5h/7d 分组一起�
   trigger.onclick();
   tick += 60001;
   context.sync();
-  assert.equal(requests.length, 2, "超过缓存读取间隔也不能在未点击时自动查询");
+  assert.equal(requests.length, 3, "超过 60 秒后无需点击就自动查询");
+  assert.equal(requests[2].payload.includeLocal, undefined, "弹窗关闭时自动查询不扫描本地转录");
   trigger.onclick();
+  assert.equal(requests.length, 3, "自动查询进行中点击不会重复请求");
   requests[2].resolve({ ok:true, backend:"antigravity", instanceId:"antigravity:local",
     accountScope:"second-login", profile:{accountEmail:"new.user@example.com",subscriptionType:null}, usage:null });
   await new Promise(resolve => setImmediate(resolve));
@@ -21380,6 +21382,18 @@ test("Antigravity 首次主动读取、缓存按需刷新，5h/7d 分组一起�
   assert.equal(requests.length,3,"空额度响应和保持弹窗打开不会发起第二次读取");
   assert.equal(rawVm.runInContext("claudeUsageCache.get(claudeUsageState.key)?.profile?.accountEmail",context),
     "new.user@example.com","账号资料独立于额度窗口缓存");
+  context.document.hidden = true;
+  tick += 60001;
+  context.sync();
+  assert.equal(requests.length, 3, "后台页面不继续查询");
+  context.document.hidden = false;
+  context.sync();
+  assert.equal(requests.length, 4, "恢复前台后自动补查，不需要点击");
+  requests[3].reject(new Error("TUI 额度查询超时"));
+  context.notice = () => {};
+  await new Promise(resolve => setImmediate(resolve));
+  context.sync();
+  assert.equal(requests.length, 4, "查询失败后遵守 60 秒退避");
 
   // 额外核对：斜杠技能缓存隔离、权限目录缓存无死循环与内置工具展示语义
   const skillCatalogSource = await readFile(new URL("../assets/harness/features/composer/skill-catalog.js", import.meta.url), "utf8");

@@ -2221,7 +2221,7 @@ impl HarnessController {
                     .subscription_usage(config, allow_probe, include_local)
                     .await
             } else if antigravity_thread {
-                // 首次进入且缺少对应分组的完整记录时可主动查询；其余仅手动刷新。是否命中缓存由服务端判定。
+                // 用户要求 AGY 自动查询：所属实例后台 TUI 负责采集，服务端按账号合并 60 秒内的请求。
                 self.antigravity
                     .session_subscription_usage_for(
                         thread_id.unwrap(),
@@ -4757,7 +4757,7 @@ async fn session(
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
     response["capabilities"]["workspaceChangesLive"] = json!(true);
-    // 用户要求 Antigravity 参考 Claude 实例在右下角开放 5h/7d 额度监控与消耗预测，数据经官方 `agy -p "/usage" --output-format json` 获取。
+    // 用户要求 Antigravity 右下角 5h/7d 自动监控，数据经所属实例后台官方 TUI 的 /usage 与 statusLine 获取。
     response["capabilities"]["antigravityUsage"] = json!(true);
     response["capabilities"]["desktopCodexImageInput"] =
         json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID && native_write_available);

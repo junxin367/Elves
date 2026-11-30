@@ -27,7 +27,7 @@ const STDERR_TAIL_LIMIT: usize = 8192;
 const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
 
-/// Antigravity 运行环境配置：支持 Windows 本机（distribution 为空）与 WSL 发行版实例。
+/// Antigravity 运行环境配置：支持本机（Windows/Linux/macOS，distribution 为空）与 WSL 发行版实例。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct EnvConfig {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-// 用户要求多端共享并保留各采集器的差异；这里统一预算与刷新规则，不把 AGY 改成自动轮询。
+// 用户要求多端共享 60 秒刷新与失败退避；AGY 自动读取复用所属实例的后台 TUI。
 pub(crate) const QUOTA_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const QUOTA_PROFILE_MAX_AGE_MS: u64 = 72 * 60 * 60 * 1000;
 pub(crate) const PRICE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
