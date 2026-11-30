@@ -161,12 +161,27 @@ function claudeUsageMaskAccount(account) {
   // 用户指定默认脱敏：@ 前仅保留前 3 个字符并固定追加 3 个 *，域名保持完整。
   return at < 0 ? account : `${[...account.slice(0, at)].slice(0, 3).join("")}***${account.slice(at)}`;
 }
-function claudeUsageResetText(resetAt, now = Date.now()) {
-  // 用户要求 5h/7d 重置倒计时沿用紧凑英文单位（xd xh / xh xm / xm），实现统一收敛在 format.js。
-  return formatQuotaResetCompact(resetAt, now);
+function claudeUsageWindowFullCompact(window) {
+  return window?.short || (window?.key === "sevenDay" ? "7d" : window?.key === "fiveHour" ? "5h" : "");
 }
-function claudeUsageResetCountdownText(resetAt, now = Date.now()) {
-  return formatQuotaResetDetailed(resetAt, now);
+function claudeUsageWindowFullDetailed(window) {
+  return window?.key === "sevenDay" ? "7天" : window?.key === "fiveHour" ? "5小时"
+    : typeof window?.label === "string" ? window.label.replace(/\s+/g, "") : "";
+}
+function claudeUsageWindowStaticFull(window, now = Date.now()) {
+  if (!window) return false;
+  // 用户要求去掉“未开始”和“已到重置时间”文案，且 hover 不做多余解释、直接显示数据：
+  // 满额未开始（Claude 与 AGY 统一：resetAt == null 且 usedPercentage === 0）及已到重置时间（resetAt <= now）后，
+  // 行内与 hover 均直接保持完整窗口时长不变（如 5h / 7d、5小时 / 7天）。
+  if (window.resetAt == null) return window.usedPercentage === 0;
+  return window.resetAt <= now;
+}
+function claudeUsageResetText(resetAt, now = Date.now(), fullWindow = "") {
+  // 用户要求 5h/7d 重置倒计时沿用紧凑英文单位（xd xh / xh xm / xm），实现统一收敛在 format.js。
+  return formatQuotaResetCompact(resetAt, now, { fullWindow });
+}
+function claudeUsageResetCountdownText(resetAt, now = Date.now(), fullWindow = "") {
+  return formatQuotaResetDetailed(resetAt, now, { fullWindow });
 }
 function claudeUsageTimeZone(value) {
   const timeZone = typeof value?.timeZone === "string" ? value.timeZone.trim() : "";
@@ -186,8 +201,8 @@ function claudeUsageEnvironmentTimeZone() {
     return "";
   }
 }
-function claudeUsageResetTitle(value, resetAt) {
-  if (resetAt == null) return "";
+function claudeUsageResetTitle(value, resetAt, now = Date.now()) {
+  if (resetAt == null || resetAt <= now) return "";
   const wslTimeZone = claudeUsageTimeZone(value);
   const environmentTimeZone = claudeUsageEnvironmentTimeZone();
   if (!wslTimeZone && !(value?.source === "antigravity-native-usage" && value?.hostLocal === true && environmentTimeZone)) return "";
@@ -197,13 +212,13 @@ function claudeUsageResetTitle(value, resetAt) {
       includeSeconds: false, timeZone, includeTimeZoneName: true
     });
     if (!wslTimeZone) {
-      return `${claudeUsageResetCountdownText(resetAt)}\n${format(environmentTimeZone)}（${environmentTimeZone}）`;
+      return `${claudeUsageResetCountdownText(resetAt, now)}\n${format(environmentTimeZone)}（${environmentTimeZone}）`;
     }
-    const wslFormatted = format(wslTimeZone);
-    const environment = environmentTimeZone
-      ? `\n${format(environmentTimeZone)}（${environmentTimeZone}）` : "";
-    // 用户要求 hover 在两个绝对时间上方补充精确到小时和分钟的重置倒计时。
-    return `${claudeUsageResetCountdownText(resetAt)}\n${wslFormatted}（${wslTimeZone}）${environment}`;
+    const wslLine = `${format(wslTimeZone)}（${wslTimeZone}）`;
+    const environmentLine = environmentTimeZone ? `${format(environmentTimeZone)}（${environmentTimeZone}）` : "";
+    const environment = environmentLine && environmentLine !== wslLine ? `\n${environmentLine}` : "";
+    // 用户要求 hover 在绝对时间上方补充精确到小时和分钟的重置倒计时；WSL 与本机同区时去重，避免重复显示两行相同时间。
+    return `${claudeUsageResetCountdownText(resetAt, now)}\n${wslLine}${environment}`;
   } catch {
     return "";
   }
@@ -586,16 +601,18 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     } else if (view.numbers.children.length !== 1 || view.numbers.children[0] !== view.reset) {
       view.numbers.replaceChildren(view.reset);
     }
-    const unstarted = isAntigravityUsage && window.resetAt == null && window.usedPercentage === 0;
-    const resetText = unstarted ? "未开始" : claudeUsageResetText(window.resetAt);
+    const now = Date.now();
+    // 用户要求去掉“未开始”和“已到重置时间”文案，且 hover 不做多余解释、直接显示数据：
+    // 满额未开始（Claude 与 AGY 统一）或已到重置时间后，行内与 hover 均固定保持完整窗口时长（5h / 7d、5小时 / 7天），不附说明或过期时间。
+    const staticFull = claudeUsageWindowStaticFull(window, now);
+    const fullCompact = claudeUsageWindowFullCompact(window);
+    const fullDetailed = claudeUsageWindowFullDetailed(window);
+    const resetText = staticFull ? fullCompact : claudeUsageResetText(window.resetAt, now, fullCompact);
     if (view.reset.textContent !== resetText) view.reset.textContent = resetText;
-    const resetTitle = claudeUsageResetTitle(value, window.resetAt);
+    const resetTitle = staticFull ? fullDetailed : claudeUsageResetTitle(value, window.resetAt, now);
     if (resetTitle) {
       view.reset.title = resetTitle;
       view.reset.setAttribute("aria-label", `重置时间：${resetTitle}`);
-    } else if (unstarted) {
-      view.reset.title = "当前分组尚未消耗额度，滚动计时窗口将在首次使用后启动";
-      view.reset.setAttribute("aria-label", "重置时间：尚未开始计时");
     } else if (window.resetAt != null) {
       // 未能核对目标 WSL 时区时不能退回浏览器本地时间，避免显示看似精确但来源错误的时间。
       view.reset.title = "目标 WSL 时区未知";

@@ -3097,6 +3097,70 @@ test("Claude 额度弹层同时显示目标 WSL 与 Harness 当前环境时区",
   await new Promise(resolve => setImmediate(resolve));
   invalidHarness.trigger.onclick();
   assert.equal(invalidHarness.nodes[0].children[1].children[2].children.at(-1).title, "目标 WSL 时区未知");
+
+  // WSL 与当前本机环境同区时，hover 自动去重，只显示一行绝对时间
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (localTz && (localTz === "UTC" || localTz.includes("/"))) {
+    const sameTzHarness = claudeUsageHarness(), sameTz = sameTzHarness.usage();
+    sameTz.timeZone = localTz;
+    sameTzHarness.context.mountClaudeUsage(); sameTzHarness.context.syncClaudeUsage();
+    sameTzHarness.requests[0].resolve({
+      ok: true, backend: "claude", instanceId: sameTzHarness.context.instance, usage: sameTz
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    sameTzHarness.trigger.onclick();
+    const lines = sameTzHarness.nodes[0].children[1].children[2].children.at(-1).title.split("\n");
+    assert.equal(lines.length, 2, "同区时 hover 不应重复显示两行相同绝对时间");
+    assert.match(lines[1], new RegExp(localTz.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  }
+
+  // Claude 满额未开始（0% 且 resetsAt 为 null）与已到重置时间（resetAt <= now）：
+  // 去掉“未开始”和“已到重置时间”，行内固定显示 5h / 7d，hover 直接显示 5小时 / 7天，不附解释或过期时间
+  const unstartedHarness = claudeUsageHarness(), unstarted = unstartedHarness.usage(0);
+  unstarted.fiveHour.resetsAt = null;
+  unstarted.sevenDay = { usedPercentage: 0, resetsAt: null };
+  unstartedHarness.context.mountClaudeUsage(); unstartedHarness.context.syncClaudeUsage();
+  unstartedHarness.requests[0].resolve({
+    ok: true, backend: "claude", instanceId: unstartedHarness.context.instance, usage: unstarted
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  unstartedHarness.trigger.onclick();
+  const unstarted5h = unstartedHarness.nodes[0].children[1].children[2].children.at(-1);
+  const unstarted7d = unstartedHarness.nodes[0].children[2].children[2].children.at(-1);
+  assert.equal(unstarted5h.textContent, "5h");
+  assert.equal(unstarted5h.title, "5小时");
+  assert.equal(unstarted5h.attributes["aria-label"], "重置时间：5小时");
+  assert.equal(unstarted7d.textContent, "7d");
+  assert.equal(unstarted7d.title, "7天");
+  assert.equal(unstarted7d.attributes["aria-label"], "重置时间：7天");
+
+  // 窗口到期重置后同样回显完整窗口时长（5h / 7d，hover 为 5小时 / 7天），不展示“已到重置时间”或过期时间
+  h.advance(3 * 3600000);
+  h.context.renderClaudeUsage();
+  const expired5h = h.nodes[0].children[1].children[2].children.at(-1);
+  assert.equal(expired5h.textContent, "5h");
+  assert.equal(expired5h.title, "5小时");
+  assert.equal(expired5h.attributes["aria-label"], "重置时间：5小时");
+  h.advance(4 * 86400000);
+  h.context.renderClaudeUsage();
+  const expired7d = h.nodes[0].children[2].children[2].children.at(-1);
+  assert.equal(expired7d.textContent, "7d");
+  assert.equal(expired7d.title, "7天");
+  assert.equal(expired7d.attributes["aria-label"], "重置时间：7天");
+
+  // 异常场景（已消耗但上游缺失 resetsAt）：兜底“时间未知”，hover 留空
+  const missingHarness = claudeUsageHarness(), missing = missingHarness.usage(30);
+  missing.fiveHour.resetsAt = null;
+  missingHarness.context.mountClaudeUsage(); missingHarness.context.syncClaudeUsage();
+  missingHarness.requests[0].resolve({
+    ok: true, backend: "claude", instanceId: missingHarness.context.instance, usage: missing
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  missingHarness.trigger.onclick();
+  const missing5h = missingHarness.nodes[0].children[1].children[2].children.at(-1);
+  assert.equal(missing5h.textContent, "时间未知");
+  assert.equal(missing5h.title, "");
+  assert.equal(missing5h.attributes["aria-label"], undefined);
 });
 
 test("Claude 本地详情独立加载，不替换原生百分比，并按窗口校验金额和预估总额度", async () => {
@@ -22370,9 +22434,16 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   assert.equal(firstSectionStats.children[1].children[1].textContent, "$20.00");
   assert.equal(firstSectionStats.children[1].children[3].textContent, "10M");
 
-  // 点击弹层分组切换到 Claude · GPT：未开始计时窗口显示“未开始”
+  // 点击弹层分组切换到 Claude · GPT：满额未开始计时窗口固定显示完整时长（5h / 7d，hover 为 5小时 / 7天），不显示“未开始”或多余解释
   tabs.children[1].onclick();
-  assert.equal(tipNode.children[2].children[2].children.at(-1).textContent, "未开始");
+  const thirdParty5h = tipNode.children[2].children[2].children.at(-1);
+  const thirdParty7d = tipNode.children[3].children[2].children.at(-1);
+  assert.equal(thirdParty5h.textContent, "5h");
+  assert.equal(thirdParty5h.title, "5小时");
+  assert.equal(thirdParty5h.attributes["aria-label"], "重置时间：5小时");
+  assert.equal(thirdParty7d.textContent, "7d");
+  assert.equal(thirdParty7d.title, "7天");
+  assert.equal(thirdParty7d.attributes["aria-label"], "重置时间：7天");
   trigger.onclick();
   tick += 60001;
   context.sync();
@@ -23903,7 +23974,11 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(msgOtherDay.text, "星期四00:05");
   assert.equal(msgOtherDay.title, "2026-03-05 00:05:09");
   assert.equal(formatQuotaResetCompact(1000 + 25 * 60000, 1000), "25m");
+  assert.equal(formatQuotaResetCompact(1000, 1000, { fullWindow: "5h" }), "5h");
+  assert.equal(formatQuotaResetCompact(500, 1000), "");
   assert.equal(formatQuotaResetDetailed(1000 + 138 * 60000, 1000), "2小时18分钟");
+  assert.equal(formatQuotaResetDetailed(1000, 1000, { fullWindow: "5小时" }), "5小时");
+  assert.equal(formatQuotaResetDetailed(500, 1000), "");
 
   // 5. 活动摘要与目标卡片均使用统一格式（活动显式采用中文并保持 1秒 下限、目标显示简写并在 title 保留精确值）
   const activityCtx = vm.createContext({ pageLeaving: false, session: null, currentThreadDisplay: () => null });

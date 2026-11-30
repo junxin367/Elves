@@ -92,9 +92,10 @@ export function formatDurationMs(milliseconds, { precision = "auto", minSeconds 
 }
 
 // 额度窗口重置倒计时：保留产品规范对 5h/7d 弹层行内（xd xh / xh xm / xm）及 hover 详情（中文精确到分钟）的专用约定。
-export function formatQuotaResetCompact(resetAtMs, now = Date.now()) {
+// 用户要求去掉“未开始”和“已到重置时间”文案：窗口已到重置时间后保持完整窗口时长不变（由调用方传入 fullWindow，如 5h / 7d、5小时 / 7天）。
+export function formatQuotaResetCompact(resetAtMs, now = Date.now(), { fullWindow = "" } = {}) {
   if (resetAtMs == null) return "时间未知";
-  if (resetAtMs <= now) return "已到重置时间";
+  if (resetAtMs <= now) return fullWindow || "";
   const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAtMs - now) / 60000));
   if (totalMinutes >= 1440) {
     const days = Math.floor(totalMinutes / 1440);
@@ -109,9 +110,9 @@ export function formatQuotaResetCompact(resetAtMs, now = Date.now()) {
   return `${totalMinutes}m`;
 }
 
-export function formatQuotaResetDetailed(resetAtMs, now = Date.now()) {
+export function formatQuotaResetDetailed(resetAtMs, now = Date.now(), { fullWindow = "" } = {}) {
   if (resetAtMs == null) return "时间未知";
-  if (resetAtMs <= now) return "已到重置时间";
+  if (resetAtMs <= now) return fullWindow || "";
   const totalMinutes = Math.max(1, Math.ceil(Math.max(0, resetAtMs - now) / 60000));
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
