@@ -755,91 +755,7 @@ impl Antigravity {
                 continue;
             };
             if self.deletions.deleted(&config.instance_id(), native_id) { continue; }
-            let id = format!("antigravity-{native_id}");
-            let raw_cwd = entry["cwd"].as_str().unwrap_or("");
-            let normalized_cwd = projection::normalize_acp_cwd(raw_cwd, !config.is_local());
-            let display_cwd = if !config.is_local() && normalized_cwd.starts_with('/') {
-                super::preferences::wsl_path(&config.distribution, &normalized_cwd)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| normalized_cwd.clone())
-            } else {
-                normalized_cwd.clone()
-            };
-            let title = entry["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Antigravity 会话")
-                .to_owned();
-            let updated_at = entry["updatedAt"]
-                .as_str()
-                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                .unwrap_or_else(now_ms);
-            let project_id = Self::resolve_project_id_for_cwd(sidebar, &display_cwd);
-
-            if let Some(existing) = saved.conversations.get_mut(&id) {
-                if existing.deleted {
-                    continue;
-                }
-                if existing.project_id.is_null() && !project_id.is_null() {
-                    existing.project_id = project_id;
-                    changed = true;
-                }
-                if existing.discovered && updated_at > existing.updated_at {
-                    existing.updated_at = updated_at;
-                    changed = true;
-                }
-                continue;
-            }
-            let linux_cwd = if config.is_local() {
-                String::new()
-            } else {
-                normalized_cwd
-            };
-            saved.conversations.insert(
-                id.clone(),
-                Conversation {
-                    backend: antigravity_backend(),
-                    id,
-                    native_id: native_id.to_owned(),
-                    project_id,
-                    cwd: display_cwd,
-                    linux_cwd,
-                    config: config.clone(),
-                    title,
-                    model: String::new(),
-                    effort: String::new(),
-                    permission_mode: Some("default".into()),
-                    permission_revision: 0,
-                    available_modes: vec![
-                        "default".into(),
-                        "accept-edits".into(),
-                        "auto".into(),
-                        "bypassPermissions".into(),
-                    ],
-                    created_at: updated_at,
-                    updated_at,
-                    pinned: false,
-                    unread: false,
-                    deleted: false,
-                    discovered: true,
-                    history_loaded: false,
-                    local_transcript_mtime_ms: 0,
-                    local_transcript_len: 0,
-                    local_projection_version: 0,
-                    observed_checkpoint_step: None,
-                    edit_history_head: "agy-head-0".into(),
-                    token_usage: Value::Null,
-                    goal: Value::Null,
-                    remote_queue: AntigravityQueue::default(),
-                    active_turn_id: None,
-                    compaction: json!({ "state": "idle" }),
-                    compaction_model_restore: None,
-                    turns: Vec::new(),
-                },
-            );
-            changed = true;
+            changed |= Self::merge_discovered_session(&mut saved, config, &entry, sidebar);
         }
         if changed {
             let _ = self.persist_locked(&mut saved, None).await;
@@ -850,6 +766,96 @@ impl Antigravity {
             .await
             .insert(inst_id, Instant::now());
         Ok(())
+    }
+
+    fn merge_discovered_session(
+        saved: &mut SavedStore,
+        config: &EnvConfig,
+        entry: &Value,
+        sidebar: &Value,
+    ) -> bool {
+        let Some(native_id) = entry["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let instance_id = config.instance_id();
+        // 用户要求历史编辑后仍只有原 Elves 会话：内部 ID 保持不变，发现时须按同一实例的原生 ID 复用。
+        // 已移出的记录仍阻止重复导入；其他实例中恰好同名的原生 ID 不能接替本实例的会话。
+        let id = saved.conversations.values()
+            .filter(|c| c.native_id == native_id && c.config.instance_id() == instance_id)
+            .min_by_key(|c| c.deleted)
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| format!("antigravity-{native_id}"));
+        let raw_cwd = entry["cwd"].as_str().unwrap_or("");
+        let normalized_cwd = projection::normalize_acp_cwd(raw_cwd, !config.is_local());
+        let display_cwd = if !config.is_local() && normalized_cwd.starts_with('/') {
+            super::preferences::wsl_path(&config.distribution, &normalized_cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| normalized_cwd.clone())
+        } else {
+            normalized_cwd.clone()
+        };
+        let updated_at = entry["updatedAt"]
+            .as_str()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .unwrap_or_else(now_ms);
+        let project_id = Self::resolve_project_id_for_cwd(sidebar, &display_cwd);
+
+        if let Some(existing) = saved.conversations.get_mut(&id) {
+            // 旧原生 ID 对应的内部 ID 可能已被编辑后的会话继续使用，旧条目不能再更新它的元数据。
+            if existing.deleted || existing.native_id != native_id
+                || existing.config.instance_id() != instance_id {
+                return false;
+            }
+            let mut changed = false;
+            if existing.project_id.is_null() && !project_id.is_null() {
+                existing.project_id = project_id;
+                changed = true;
+            }
+            if existing.discovered && updated_at > existing.updated_at {
+                existing.updated_at = updated_at;
+                changed = true;
+            }
+            return changed;
+        }
+        let title = entry["title"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .unwrap_or("Antigravity 会话").to_owned();
+        let linux_cwd = if config.is_local() { String::new() } else { normalized_cwd };
+        saved.conversations.insert(id.clone(), Conversation {
+            backend: antigravity_backend(),
+            id,
+            native_id: native_id.to_owned(),
+            project_id,
+            cwd: display_cwd,
+            linux_cwd,
+            config: config.clone(),
+            title,
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: Some("default".into()),
+            permission_revision: 0,
+            available_modes: vec!["default".into(), "accept-edits".into(), "auto".into(), "bypassPermissions".into()],
+            created_at: updated_at,
+            updated_at,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered: true,
+            history_loaded: false,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: 0,
+            observed_checkpoint_step: None,
+            edit_history_head: "agy-head-0".into(),
+            token_usage: Value::Null,
+            goal: Value::Null,
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            compaction: json!({ "state": "idle" }),
+            compaction_model_restore: None,
+            turns: Vec::new(),
+        });
+        true
     }
 
     pub(crate) async fn merge_sidebar_instances(
@@ -3809,6 +3815,9 @@ impl Antigravity {
                 }
                 // 新运行时、历史追加和附件都准备成功后才替换原会话；失败不得留下指向空历史的新连接。
                 projection::build_prompt_blocks(payload, true)?;
+                // 与历史发现共用实例锁，覆盖原生新建到身份保存之间的窗口，避免新 ID 被抢先导入第二次。
+                let discovery_gate = self.lock(&format!("discover:{}", c.config.instance_id())).await;
+                let discovery_guard = discovery_gate.lock().await;
                 let (new_runtime, _, channels) = self
                     .start_runtime(&c, true, replay_prompt.as_deref())
                     .await?;
@@ -3844,6 +3853,7 @@ impl Antigravity {
                     new_runtime.client.close().await;
                     return Err(err);
                 }
+                drop(discovery_guard);
                 let old_runtime = self.runtimes.lock().await.insert(id.into(), new_runtime.clone());
                 if let Some(old_rt) = old_runtime {
                     let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
@@ -4229,6 +4239,98 @@ pub(crate) fn saved_execution_active(directory: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovery_entry(native_id: &str, updated_at: &str) -> Value {
+        json!({"sessionId": native_id, "cwd": "/work/project",
+            "title": "原生标题", "updatedAt": updated_at})
+    }
+
+    fn edited_discovery_store(config: &EnvConfig) -> SavedStore {
+        let mut saved = SavedStore::default();
+        assert!(Antigravity::merge_discovered_session(&mut saved, config,
+            &discovery_entry("before-edit", "2026-11-30T01:00:00Z"), &json!({})));
+        let c = saved.conversations.get_mut("antigravity-before-edit").unwrap();
+        c.native_id = "after-edit".into();
+        c.title = "保留用户标题".into();
+        c.pinned = true;
+        c.permission_mode = Some("bypassPermissions".into());
+        c.active_turn_id = Some("managed-turn".into());
+        c.turns = vec![json!({"id":"managed-turn","status":"inProgress",
+            "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})];
+        saved
+    }
+
+    #[test]
+    fn agy_discovery_reuses_edited_identity_without_reimporting_or_resetting_state() {
+        let config = EnvConfig::default();
+        let mut saved = edited_discovery_store(&config);
+        let turns = saved.conversations["antigravity-before-edit"].turns.clone();
+        let entry = discovery_entry("after-edit", "2026-11-30T02:00:00Z");
+        assert!(Antigravity::merge_discovered_session(&mut saved, &config, &entry, &json!({})));
+        assert_eq!(saved.conversations.len(), 1, "原生 ID 更换后仍只有原 Elves 会话");
+        let c = &saved.conversations["antigravity-before-edit"];
+        assert_eq!(c.native_id, "after-edit");
+        assert_eq!(c.title, "保留用户标题");
+        assert!(c.pinned);
+        assert_eq!(c.permission_mode.as_deref(), Some("bypassPermissions"));
+        assert_eq!(c.active_turn_id.as_deref(), Some("managed-turn"));
+        assert_eq!(c.turns, turns);
+        assert!(!Antigravity::merge_discovered_session(&mut saved, &config, &entry, &json!({})));
+        let mut restored: SavedStore = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(!Antigravity::merge_discovered_session(&mut restored, &config, &entry, &json!({})));
+        assert_eq!(restored.conversations.len(), 1, "重读持久化身份后仍不能重复导入");
+    }
+
+    #[test]
+    fn agy_discovery_old_native_entry_cannot_update_rebound_record() {
+        let config = EnvConfig::default();
+        let mut saved = edited_discovery_store(&config);
+        let before = serde_json::to_value(&saved).unwrap();
+        assert!(!Antigravity::merge_discovered_session(&mut saved, &config,
+            &discovery_entry("before-edit", "2026-11-30T03:00:00Z"), &json!({})));
+        assert_eq!(serde_json::to_value(&saved).unwrap(), before);
+    }
+
+    #[test]
+    fn agy_discovery_native_identity_is_scoped_to_instance_not_executable() {
+        let config = EnvConfig::default();
+        let mut saved = edited_discovery_store(&config);
+        let entry = discovery_entry("after-edit", "2026-11-30T02:00:00Z");
+        let moved_cli = EnvConfig { executable: "another-agy-executable".into(), ..config.clone() };
+        assert!(Antigravity::merge_discovered_session(&mut saved, &moved_cli, &entry, &json!({})));
+        assert_eq!(saved.conversations.len(), 1, "同一实例升级 CLI 不改变会话身份");
+        let wsl = EnvConfig {
+            distribution: "isolated-wsl".into(), user: "tester".into(), executable: "/bin/agy".into(),
+        };
+        assert!(Antigravity::merge_discovered_session(&mut saved, &wsl, &entry, &json!({})));
+        assert_eq!(saved.conversations.len(), 2, "其他实例的同名原生 ID 不得合并进本机");
+        assert_eq!(saved.conversations["antigravity-before-edit"].config, config);
+        assert_eq!(saved.conversations["antigravity-after-edit"].config, wsl);
+        let before = serde_json::to_value(&saved).unwrap();
+        assert!(!Antigravity::merge_discovered_session(&mut saved, &wsl,
+            &discovery_entry("before-edit", "2026-11-30T03:00:00Z"), &json!({})));
+        assert_eq!(serde_json::to_value(&saved).unwrap(), before, "内部 ID 冲突时不能更新其他实例");
+    }
+
+    #[test]
+    fn agy_discovery_does_not_revive_removed_alias_or_override_live_binding() {
+        let config = EnvConfig::default();
+        let mut saved = edited_discovery_store(&config);
+        let entry = discovery_entry("after-edit", "2026-11-30T02:00:00Z");
+        saved.conversations.get_mut("antigravity-before-edit").unwrap().deleted = true;
+        let before = serde_json::to_value(&saved).unwrap();
+        assert!(!Antigravity::merge_discovered_session(&mut saved, &config, &entry, &json!({})));
+        assert_eq!(serde_json::to_value(&saved).unwrap(), before);
+        let mut removed = saved.conversations["antigravity-before-edit"].clone();
+        removed.id = "antigravity-after-edit".into();
+        saved.conversations.insert(removed.id.clone(), removed);
+        saved.conversations.get_mut("antigravity-before-edit").unwrap().deleted = false;
+        assert!(Antigravity::merge_discovered_session(&mut saved, &config, &entry, &json!({})));
+        assert_eq!(saved.conversations.len(), 2);
+        assert!(saved.conversations["antigravity-after-edit"].deleted);
+        assert!(!saved.conversations["antigravity-before-edit"].deleted);
+        assert_eq!(saved.conversations["antigravity-before-edit"].title, "保留用户标题");
+    }
 
     #[test]
     fn agy_metrics_delayed_transcript_does_not_fill_the_next_turn() {
