@@ -1,7 +1,7 @@
 //! 单客户端安装后的本地协议代理生命周期，不启动 launcher、管理器或 Codex App。
 use std::fs::{self, OpenOptions};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -183,17 +183,12 @@ pub async fn ensure_service_process_for_settings(
     {
         return Ok(EnsureServiceResult::AlreadyRunning);
     }
-    let mut command = Command::new(executable);
+    let mut command = crate::process::hidden_command(executable);
     command
         .arg(PROXY_SERVICE_ARG)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-    }
     let child = command
         .spawn()
         .with_context(|| format!("启动独立本地代理服务失败：{}", executable.display()))?;

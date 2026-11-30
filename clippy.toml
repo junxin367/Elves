@@ -1,0 +1,9 @@
+# 用户要求将命令行与子进程调用统一封装为工具，避免其他模块单独调用裸接口绕过无窗口启动规范。
+# 仅 crates/elves-core/src/process.rs 中的受控入口允许通过 #[allow(clippy::disallowed_methods)] 调用底层接口；
+# 同步受 crates/elves-core/tests/command_policy.rs 静态策略单测门禁约束。
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "必须通过 elves_core::process::hidden_command（或经白名单审计的 visible_interactive_command）构造子进程" },
+  { path = "tokio::process::Command::new", reason = "必须通过 elves_core::process::hidden_tokio_command 构造异步子进程" },
+  { path = "std::os::windows::process::CommandExt::creation_flags", reason = "禁止在业务或测试代码中直接写 creation_flags，必须通过 elves_core::process 的统一封装" },
+  { path = "tokio::process::Command::creation_flags", reason = "禁止在业务或测试代码中直接写 creation_flags，必须通过 elves_core::process 的统一封装" },
+]

@@ -253,9 +253,9 @@ static CLAUDE_MODE_REFRESHING: OnceLock<Mutex<std::collections::BTreeSet<String>
 /// 只运行 --help，不初始化模型、MCP 或用户会话；按实际实例版本识别 manual / default 等名称。
 async fn probe_claude_modes(config: &super::claude::WslConfig) -> Vec<String> {
     let mut command = if config.distribution.is_empty() {
-        tokio::process::Command::new(&config.executable)
+        crate::process::hidden_tokio_command(&config.executable)
     } else {
-        let mut command = tokio::process::Command::new("wsl.exe");
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args([
             "--distribution",
             &config.distribution,
@@ -441,7 +441,7 @@ pub(super) async fn save_settings_file(
     };
     // 用户要求保存原生配置时保留 Linux 权限；不能用 Windows Permissions 经 UNC 重建文件。
     // 只向所属发行版/用户发送一个允许的设置值，文件内容和凭据留在原实例内。
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command
         .args([
             "--distribution",
@@ -458,8 +458,6 @@ pub(super) async fn save_settings_file(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     let mut child = command
         .spawn()
         .map_err(|_| ApiError::new(503, "无法启动所选 WSL 实例的配置写入程序"))?;

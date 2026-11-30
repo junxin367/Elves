@@ -242,7 +242,7 @@ for pid in os.listdir("/proc"):
         continue
 print(json.dumps(states))
 "#;
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command
         .args([
             "--distribution",
@@ -259,8 +259,6 @@ print(json.dumps(states))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     let Ok(Ok(output)) =
         tokio::time::timeout(std::time::Duration::from_secs(4), command.output()).await
     else {

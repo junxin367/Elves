@@ -479,15 +479,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  }else output({id:q.id,result});
 });
 "#).unwrap();
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .arg(script)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         let service =
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap();
         (directory, service)

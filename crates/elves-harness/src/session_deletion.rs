@@ -199,7 +199,7 @@ pub(crate) async fn wsl(distribution: &str, user: &str, payload: Value) -> anyho
             && !user.contains('\0'),
         "删除目标 WSL 身份无效"
     );
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
         distribution,
@@ -217,8 +217,6 @@ pub(crate) async fn wsl(distribution: &str, user: &str, payload: Value) -> anyho
         "-c",
         include_str!("session_deletion/native_delete.py"),
     ]);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

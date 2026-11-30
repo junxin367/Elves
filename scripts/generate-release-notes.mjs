@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { execFileHiddenSync } from "./hidden-process.mjs";
 
 const tag = process.argv[2] || process.env.TAG || process.env.RELEASE_TAG || "";
 const repo = process.argv[3] || process.env.REPO || process.env.GITHUB_REPOSITORY || "";
@@ -177,5 +177,5 @@ function dedupeNotes(items) {
 
 function git(args) {
   // 发布说明的后台 Git 读取不应弹出控制台，仍按原逻辑返回输出或抛出执行错误。
-  return execFileSync("git", args, { encoding: "utf8", windowsHide: true });
+  return execFileHiddenSync("git", args, { encoding: "utf8" });
 }

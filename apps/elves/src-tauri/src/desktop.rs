@@ -1396,16 +1396,14 @@ fn manager_executable_beside(client: &std::path::Path) -> anyhow::Result<PathBuf
 /// 是否已经打开由管理器自身判断（再次启动只唤回原窗口后退出），客户端不跟踪它的进程，
 /// 客户端退出也不关闭管理器。
 fn launch_manager() -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let manager = manager_executable_beside(&std::env::current_exe()?)?;
-    // 管理器是图形程序，不会弹终端；仍按项目约定带无控制台标志启动。
-    let child = Command::new(&manager)
+    // 管理器是图形程序，不会弹终端；仍按项目约定经统一无窗口命令工具启动。
+    let child = elves_core::process::hidden_command(&manager)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(elves_core::windows_create_hidden_process())
         .spawn()
         .with_context(|| format!("启动失败：{}", manager.display()))?;
     // 点击托盘菜单时客户端持有前台权限，转给新进程后，管理器窗口（含已打开的那个）才能弹到最前。

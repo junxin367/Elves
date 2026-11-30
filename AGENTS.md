@@ -11,7 +11,7 @@
 ## 后台命令默认无窗口启动（强制）
 
 - 本项目代码、脚本及 Agent 执行非交互命令时，必须默认以无窗口方式启动，不得额外弹出、闪现或激活终端、控制台窗口。此规则覆盖 CLI 探测、版本/模型/额度查询、会话执行、后台服务，以及重试和兜底路径。
-- Windows 下的 Rust 子进程须在 `spawn`、`output` 或 `status` 前复用项目的 `windows_create_hidden_process()` 隐藏进程配置；PowerShell 使用 `Start-Process` 时须指定 `-WindowStyle Hidden`。其他启动方式必须采用等效配置，优先复用统一命令构造入口。
+- Windows 下的 Rust 子进程必须统一通过 `elves_core::process` 工具模块构造（默认使用 `hidden_command` / `hidden_tokio_command`，持久化脱离作业服务使用 `set_hidden_tokio_breakaway`，仅用户主动触发的可见应用/终端白名单入口允许使用 `visible_interactive_command` / `configure_visible_console`），禁止在其他模块直接调用 `Command::new` 或手写 `.creation_flags(...)`（由根目录 `clippy.toml` 与 `crates/elves-core/tests/command_policy.rs` 双层门禁校验）。Node 脚本统一复用 `scripts/hidden-process.mjs`；PowerShell 使用 `Start-Process` 时须指定 `-WindowStyle Hidden`。
 - 隐藏要求覆盖直接启动的程序、`cmd.exe`、PowerShell、`wsl.exe` 等包装进程及其后续子进程；不能只隐藏外层窗口而让实际 CLI 弹窗。
 - 不得将重定向标准输入输出、静默参数、最小化窗口或启动后再隐藏，视为满足无窗口启动要求。隐藏必须在进程创建时配置，命令失败仍通过现有日志和界面报告，不得吞错。
 - 仅当用户明确要求显示终端，或主动触发“打开终端”“在终端登录”等需要亲自操作的可见交互入口时，才允许创建可见命令行窗口；普通页面点击触发的后台查询不属于例外。

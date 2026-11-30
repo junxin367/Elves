@@ -309,17 +309,15 @@ fn command_with_args<const N: usize>(
             )
             .collect::<Vec<_>>()
             .join(" ");
-        let mut command = Command::new("sh");
+        let mut command = crate::process::hidden_tokio_command("sh");
         command.args(["-lc", &command_line]);
         return command;
     }
 
     // Rust invokes .cmd/.bat through cmd.exe with the required quoting. Building
     // a cmd /c string with ordinary args escapes its quotes as literal backslashes.
-    let mut command = Command::new(&candidate.path);
+    let mut command = crate::process::hidden_tokio_command(&candidate.path);
     command.args(args);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     command
 }
 
@@ -351,14 +349,13 @@ async fn discover_candidates() -> Vec<Candidate> {
             add(path, false);
         }
     }
-    let mut discovery_command = Command::new(if cfg!(windows) { "where.exe" } else { "sh" });
+    let mut discovery_command =
+        crate::process::hidden_tokio_command(if cfg!(windows) { "where.exe" } else { "sh" });
     discovery_command.args(if cfg!(windows) {
         vec!["codex".to_string()]
     } else {
         vec!["-lc".to_string(), "command -v codex".to_string()]
     });
-    #[cfg(windows)]
-    discovery_command.creation_flags(crate::windows_create_hidden_process());
     if let Ok(output) = discovery_command.output().await {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let path = PathBuf::from(line.trim());

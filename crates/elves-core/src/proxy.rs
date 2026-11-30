@@ -85,7 +85,7 @@ fn platform_system_proxy() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn platform_system_proxy() -> Option<String> {
-    let output = std::process::Command::new("scutil")
+    let output = crate::process::hidden_command("scutil")
         .arg("--proxy")
         .output()
         .ok()?;

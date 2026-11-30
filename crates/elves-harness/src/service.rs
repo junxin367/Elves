@@ -1,8 +1,6 @@
 use std::fs::{File, OpenOptions};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -404,14 +402,12 @@ pub async fn ensure_running() -> anyhow::Result<()> {
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("elves.exe"))
         });
         anyhow::ensure!(program.is_file(), "未找到 Elves 程序，无法启动Harness 后台");
-        let mut command = Command::new(program);
+        let mut command = crate::process::hidden_command(program);
         command
             .arg("--harness-service")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         Some(command.spawn().context("无法启动独立Harness 后台")?)
     } else {
         None
@@ -1170,8 +1166,8 @@ mod tests {
         }
     }
 
-    fn test_command(name: &str, directory: &Path) -> Command {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+    fn test_command(name: &str, directory: &Path) -> std::process::Command {
+        let mut command = crate::process::hidden_command(std::env::current_exe().unwrap());
         command
             .args([
                 "--exact",
@@ -1184,8 +1180,6 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         command
     }
 

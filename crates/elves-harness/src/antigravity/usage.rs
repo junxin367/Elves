@@ -425,7 +425,7 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     config.validate()?;
     // 用户要求模型等非交互查询全程无闪窗；额度 TUI 的无窗口入口独立维护于 quota_tui.rs。
     if config.is_local() {
-        let mut cmd = Command::from(elves_core::process::hidden_command(&config.executable));
+        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
         if let Some(base) = directories::BaseDirs::new() {
             let home = base.home_dir();
             if home.is_dir() {
@@ -435,7 +435,7 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
         Ok(cmd)
     } else {
         anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-        let mut cmd = Command::from(elves_core::process::hidden_command("wsl.exe"));
+        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -973,7 +973,7 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
         return None;
     }
     // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置。
-    let mut command = Command::from(elves_core::process::hidden_command("wsl.exe"));
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
         &config.distribution,

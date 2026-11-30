@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
 import { dirname, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
 import { findUndeclaredNames, loadTypeScript } from "./harness-undeclared-names.mjs";
+import { spawnHiddenSync } from "./hidden-process.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const assetRoot = resolve(root, "assets/harness");
@@ -104,7 +104,7 @@ for (const file of jsFiles.sort()) {
 // 用户要求缩短编译：在同一个 Node 子进程内完成全部模块的语法解析和链接，避免逐文件启动进程。
 // 具名导入须在目标模块中存在：用 V8 只链接、不执行全部模块，缺失或冲突的导出会在链接阶段报错。
 // 浏览器遇到这类错误会整页无法加载，而截取源码的 vm 测试无法发现，因此作为静态门禁。
-const linkCheck = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", `
+const linkCheck = spawnHiddenSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", `
   import vm from "node:vm";
   const sources = JSON.parse(await new Promise(resolve => {
     let data = "";
@@ -130,8 +130,7 @@ const linkCheck = spawnSync(process.execPath, ["--experimental-vm-modules", "--n
   }
   if (failures.length) { console.log(failures.join("\\n")); process.exitCode = 1; }
 `], {
-  // 构建检查可能由无控制台的客户端启动，子 Node 进程也必须无窗口运行。
-  windowsHide: true,
+  // 构建检查可能由无控制台的客户端启动；由 spawnHiddenSync 统一强制无窗口运行。
   // 源码通过 stdin 传递，使用父进程已读取的同一份内容，避免重复 IO 及 Windows 命令行长度限制。
   input: JSON.stringify([...sources].map(([file, source]) => [pathToFileURL(resolve(assetRoot, file)).href, source])),
   encoding: "utf8",

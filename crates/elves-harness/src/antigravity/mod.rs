@@ -5095,7 +5095,7 @@ mod tests {
     ) -> (tempfile::TempDir, Arc<Antigravity>, HarnessAuthorization, Arc<ActiveRuntime>) {
         let (dir, auth) = crate::tests::service_dispatch_fixture().await;
         let ag = Antigravity::new(dir.path()).unwrap();
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .args(["-e", &format!(
                 "require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);if(q.id===undefined)return;if(q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}{reply}}});"
@@ -5104,8 +5104,6 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
         client.request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10))).await.unwrap();
         let rt = Arc::new(ActiveRuntime {
@@ -5873,7 +5871,7 @@ mod tests {
         let spawn_hold = |cancel_replies: bool| async move {
             let (dir, auth) = crate::tests::service_dispatch_fixture().await;
             let ag = Antigravity::new(dir.path()).unwrap();
-            let mut command = tokio::process::Command::new("node");
+            let mut command = crate::process::hidden_tokio_command("node");
             let on_cancel = if cancel_replies {
                 "if(q.method==='session/cancel'&&globalThis.promptId!==undefined){console.log(JSON.stringify({id:globalThis.promptId,result:{stopReason:'cancelled'}}));return;}"
             } else { "" };
@@ -5885,8 +5883,6 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
-            #[cfg(windows)]
-            command.creation_flags(crate::windows_create_hidden_process());
             let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
             client.request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10))).await.unwrap();
             let rt = Arc::new(ActiveRuntime {

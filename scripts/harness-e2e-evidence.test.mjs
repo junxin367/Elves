@@ -7,9 +7,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, sep } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
+import { execFileHidden } from "./hidden-process.mjs";
 import {
   createEvidenceReference, verifyEvidenceReference, jsonPointer, screenshotFileType,
   listRemoteAccessSourceInputs, sourceFingerprint, verifyNativeEvidence,
@@ -23,7 +22,6 @@ import { findQuestionAnswerTurn, findQueueSteeringTurn, createRemoteAccessE2ECon
   REMOTE_ACCESS_E2E_CASES, REMOTE_ACCESS_E2E_CONTRACTS,
   REMOTE_ACCESS_E2E_REQUIRED_DRIVER_STEPS } from "./harness-e2e.mjs";
 
-const executeFile = promisify(execFile);
 const origin = "https://remote.example.test";
 const runId = "evidence_run_123";
 const scriptVersion = "test-runner-2";
@@ -1126,10 +1124,10 @@ test("浏览器工具环境没有全局 process 或 Buffer 时仍能保存和核
       bufferGlobal: typeof globalThis.Buffer
     }));
   `;
-  const { stdout } = await executeFile(process.execPath, [
+  const { stdout } = await execFileHidden(process.execPath, [
     "--input-type=module", "-e", script,
     new URL("./harness-e2e-evidence.mjs", import.meta.url).href, path,
-  ], { windowsHide: true });
+  ]);
   const result = JSON.parse(stdout);
   assert.match(result.sha256, /^[a-f0-9]{64}$/);
   assert.equal(result.bytes, (await readFile(path)).length);
@@ -1139,7 +1137,7 @@ test("浏览器工具环境没有全局 process 或 Buffer 时仍能保存和核
 
 async function sourceRepository(t) {
   const root = await sandbox(t);
-  await executeFile("git", ["init", "-q", root], { windowsHide: true });
+  await execFileHidden("git", ["init", "-q", root]);
   const files = {
     ".gitignore": "temp/\n**/build/\n**/local.properties\n**/*.jks\n**/ignored-module.js\n",
     "Cargo.toml": "[workspace]\nmembers=[]\n",
@@ -1396,7 +1394,7 @@ test("源码输入丢失时拒绝生成看似有效的指纹", async t => {
 
 test("已跟踪但在工作区删除的输入不计入指纹，必需输入被删除仍拒绝", async t => {
   const { root } = await sourceRepository(t);
-  await executeFile("git", ["-C", root, "add", "-A"], { windowsHide: true });
+  await execFileHidden("git", ["-C", root, "add", "-A"]);
   await rm(join(root, "assets/harness/markdown.js"));
   const inputs = await listRemoteAccessSourceInputs({ root });
   assert.ok(!inputs.includes("assets/harness/markdown.js"));

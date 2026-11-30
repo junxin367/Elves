@@ -14,6 +14,7 @@ pub use elves_core::model_catalog;
 pub use elves_core::paths;
 pub use input_files::stage_desktop_files;
 pub use elves_core::ports;
+pub use elves_core::process;
 pub use elves_core::prompt_optimize;
 pub use elves_core::protocol_proxy;
 pub use elves_core::proxy_log;
@@ -7714,10 +7715,9 @@ mod tests {
     async fn permanent_deletion_native_agy_end_to_end() {
         async fn connect(executable: &FsPath, root: &FsPath, project: &FsPath, product: &str)
             -> (Arc<antigravity::acp::AcpClient>, antigravity::acp::AcpChannels) {
-            let mut cmd = tokio::process::Command::new(executable);
+            let mut cmd = crate::process::hidden_tokio_command(executable);
             cmd.args(["acp","--disable-telemetry","--include-default-customizations=false","--gemini-dir"])
                 .arg(root).args(["--app-data-dir",product]).current_dir(project)
-                .creation_flags(crate::windows_create_hidden_process())
                 .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped()).kill_on_drop(true);
             let pair = antigravity::acp::AcpClient::spawn_command(cmd).await.unwrap();
@@ -8855,13 +8855,8 @@ mod tests {
             )
             .unwrap();
         }
-        let mut git = std::process::Command::new("git");
+        let mut git = crate::process::hidden_command("git");
         git.args(["init", "--quiet"]).current_dir(directory.path());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            git.creation_flags(crate::windows_create_hidden_process());
-        }
         assert!(git.status().unwrap().success());
         let controller = HarnessController::new(directory.path().to_owned()).unwrap();
         controller.publish_access_policy(&RemoteAccessSettings {
@@ -9181,15 +9176,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  output({id:q.id,result});
 });
 "#).unwrap();
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .arg(&script)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         let mut process =
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap();
         process.codex_home = Some(directory.path().join("codex-home"));
@@ -14303,11 +14296,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         recovered.running.store(true, Ordering::SeqCst);
         recovered.auth.lock().await.devices.push(authorization.device.clone());
         let recovered_auth = recovered.authorization(authorization.device.clone(), Some("recovered"));
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command.arg(directory.path().join("engine.cjs")).stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         recovered.harness.install_test_process(crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap()).await;
         let related = recovered.call_authorized("relatedThreads", json!({"threadId":parent}), &recovered_auth).await.unwrap();
         assert_eq!(related["sideThreads"][0]["id"], id, "关闭开关和重启不能隐藏已有持久侧边");
@@ -15585,7 +15576,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             "model=\"gpt-6-astra\"\nmodel_provider=\"side-test\"\napproval_policy=\"never\"\nsandbox_mode=\"read-only\"\n[model_providers.side-test]\nname=\"Isolated side test\"\nbase_url=\"http://127.0.0.1:{port}/v1\"\nwire_api=\"responses\"\nrequires_openai_auth=false\nsupports_websockets=false\n"
         )).unwrap();
         eprintln!("原生侧边验收：启动独立 app-server");
-        let mut command = tokio::process::Command::new(executable);
+        let mut command = crate::process::hidden_tokio_command(executable);
         command
             .args(["app-server"])
             .env("CODEX_HOME", &home)
@@ -15594,8 +15585,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         controller
             .harness
             .install_test_process(
@@ -19367,7 +19356,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert!(root.starts_with("/home/elves-test/workspaces/temp/codex-elves-recap-"));
         assert!(!root.split('/').any(|part| part == ".."));
         let inspect = || {
-            let output = std::process::Command::new("wsl.exe")
+            let output = crate::process::hidden_command("wsl.exe")
                 .args([
                     "-d", "codex-elves-claude-test", "-u", "elves-test", "--", "python3", "-c",
                     "import json,sys;from pathlib import Path;p=Path(sys.argv[1]);s=p.stat();print(json.dumps({'mode':s.st_mode&0o777,'uid':s.st_uid,'gid':s.st_gid}))",

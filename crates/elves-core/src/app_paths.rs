@@ -1,7 +1,5 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::process::Command;
 
 const CODEX_PACKAGE_IDENTITIES: &[&str] = &["OpenAI.Codex", "OpenAI.CodexBeta"];
 const WINDOWS_DESKTOP_EXECUTABLE_NAMES: &[&str] = &["ChatGPT.exe", "Codex.exe", "codex.exe"];
@@ -50,9 +48,7 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn find_latest_codex_app_dir_from_appx_package() -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-
-    let output = Command::new("powershell")
+    let output = crate::process::hidden_command("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -60,7 +56,6 @@ fn find_latest_codex_app_dir_from_appx_package() -> Option<PathBuf> {
             "-Command",
             "Get-AppxPackage -Name OpenAI.Codex* | Where-Object { @('OpenAI.Codex','OpenAI.CodexBeta') -contains $_.Name } | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation",
         ])
-        .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
         .output()
         .ok()?;
     if !output.status.success() {

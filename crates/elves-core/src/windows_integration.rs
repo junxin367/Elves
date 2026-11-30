@@ -581,7 +581,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     #[test]
     fn hidden_background_processes_keep_descendants_hidden_and_preserve_stdio() {
@@ -605,7 +605,7 @@ mod tests {
 
         let executable = std::env::current_exe().unwrap();
         let mut command = if stage == "relay" {
-            Command::new(executable)
+            crate::process::inherit_console_command_for_test(executable)
         } else {
             crate::process::hidden_command(executable)
         };
@@ -638,6 +638,65 @@ mod tests {
         assert_eq!(output.status.code(), Some(23));
         assert!(String::from_utf8_lossy(&output.stdout).contains("hidden-stdout:hidden-stdin"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("hidden-stderr"));
+    }
+
+    #[tokio::test]
+    async fn hidden_tokio_command_and_breakaway_keep_child_without_console() {
+        use tokio::io::AsyncWriteExt;
+
+        const STAGE: &str = "CODEX_ELVES_HIDDEN_TOKIO_TEST_STAGE";
+        const TEST: &str =
+            "windows_integration::tests::hidden_tokio_command_and_breakaway_keep_child_without_console";
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> HWND;
+        }
+
+        if std::env::var(STAGE).as_deref() == Ok("leaf") {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            assert!(unsafe { GetConsoleWindow() }.is_invalid());
+            println!("hidden-tokio-stdout:{input}");
+            eprintln!("hidden-tokio-stderr");
+            std::process::exit(29);
+        }
+
+        let executable = std::env::current_exe().unwrap();
+        for breakaway in [false, true] {
+            let mut command = crate::process::hidden_tokio_command(&executable);
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .env(STAGE, "leaf")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if breakaway {
+                crate::process::set_hidden_tokio_breakaway(&mut command, true);
+            }
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(error) if breakaway && error.raw_os_error() == Some(5) => {
+                    crate::process::set_hidden_tokio_breakaway(&mut command, false);
+                    command.spawn().unwrap()
+                }
+                Err(error) => panic!("spawn hidden tokio child failed: {error}"),
+            };
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"async-stdin")
+                .await
+                .unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert_eq!(output.status.code(), Some(29));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("hidden-tokio-stdout:async-stdin")
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("hidden-tokio-stderr"));
+        }
     }
 
     #[test]

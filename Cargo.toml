@@ -17,6 +17,10 @@ license = "MIT"
 # 用户要求 GitHub 仓库迁移至 Elves，crate 和产品产物仍沿用 Elves 命名。
 repository = "https://github.com/junxin367/Elves"
 
+[workspace.lints.clippy]
+# 用户要求统一封装命令调用工具，配合 clippy.toml 禁止在受控封装之外直接调用 Command::new 与 creation_flags。
+disallowed_methods = "deny"
+
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1"

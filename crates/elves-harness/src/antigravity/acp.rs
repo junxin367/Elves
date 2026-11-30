@@ -121,7 +121,7 @@ impl AcpClient {
         config.validate()?;
         let verified_data_dir = app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
         let mut command = if config.is_local() {
-            let mut cmd = Command::new(&config.executable);
+            let mut cmd = crate::process::hidden_tokio_command(&config.executable);
             cmd.arg("acp");
             if dangerously_skip_permissions {
                 cmd.arg("--dangerously-skip-permissions");
@@ -138,7 +138,7 @@ impl AcpClient {
             cmd
         } else {
             anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-            let mut cmd = Command::new("wsl.exe");
+            let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
             cmd.args([
                 "--distribution",
                 &config.distribution,
@@ -163,8 +163,6 @@ impl AcpClient {
             }
             cmd
         };
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

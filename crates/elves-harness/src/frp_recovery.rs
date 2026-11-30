@@ -46,7 +46,6 @@ pub(super) async fn release_local_mapping(
     use anyhow::Context;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::process::Command;
 
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -70,13 +69,12 @@ $rows = @(Get-CimInstance Win32_Process -Filter "Name = 'frpc.exe'" | ForEach-Ob
 })
 ConvertTo-Json -InputObject $rows -Compress
 "#;
-    let mut command = Command::new("powershell.exe");
+    let mut command = crate::process::hidden_tokio_command("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+        .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
         .context("核对本机旧 FRP 映射超时")??;

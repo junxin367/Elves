@@ -33,3 +33,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [target.'cfg(windows)'.build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[lints]
+workspace = true

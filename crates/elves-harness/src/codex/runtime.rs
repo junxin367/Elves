@@ -766,15 +766,13 @@ input.on('line', line => {
     async fn runtime_with_home(transport: ServiceTransport, codex_home: Option<PathBuf>) -> Runtime {
         let (events, _receiver) = mpsc::channel(8);
         let runtime = Runtime::new(events, Arc::new(execution::Audit::default()));
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .args(["-e", TEST_ENGINE_SCRIPT])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         let mut process = RunningService::for_test_with_transport(
             command.spawn().expect("启动隔离测试引擎失败"),
             transport,

@@ -20,7 +20,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
 use super::{ApiError, HarnessAuthorization, WebState};
 
@@ -486,7 +485,8 @@ fn launch_system_browser(target: &reqwest::Url) -> Result<(), ApiError> {
     }
     let browser = OsString::from_wide(&executable[..length as usize - 1]);
     // 原文件使用 file:// 地址作为单独参数传入；不走 cmd、内置浏览器、HTTP 文件代理或临时副本。
-    std::process::Command::new(browser)
+    // 用户主动在系统默认浏览器打开文件，显式走可见交互命令入口。
+    crate::process::visible_interactive_command(browser)
         .arg(target.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2287,7 +2287,7 @@ async fn git_process_with_config_sources(
     config: &[String],
     read_config_sources: bool,
 ) -> Result<GitOutput, ApiError> {
-    let mut command = Command::new("git");
+    let mut command = crate::process::hidden_tokio_command("git");
     command
         .arg("--no-pager")
         .arg("--literal-pathspecs")
@@ -2331,8 +2331,6 @@ async fn git_process_with_config_sources(
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         );
     }
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
     let mut child = command
         .spawn()
         .map_err(|_| ApiError::new(503, "无法启动 Git，请在电脑端安装 Git 并确认 PATH 可用"))?;
@@ -5425,7 +5423,7 @@ mod tests {
         for (stage, oid) in entries {
             input.push_str(&format!("100644 {oid} {stage}\t{path}\0"));
         }
-        let mut command = Command::new("git");
+        let mut command = crate::process::hidden_tokio_command("git");
         command
             .args(["-c", "core.fsmonitor=false", "-c"])
             .arg(if cfg!(windows) {
@@ -5450,8 +5448,6 @@ mod tests {
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         );
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
         let mut child = command.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(input.as_bytes()).await.unwrap();
@@ -5508,7 +5504,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_global_ignores_match_git_in_an_isolated_home() {
         let fixture = fixture_dir();
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        let mut child = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
         child
             .args([
                 "--exact",
@@ -5524,8 +5520,6 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        child.creation_flags(0x08000000);
         let output = tokio::time::timeout(Duration::from_secs(60), child.output())
             .await
             .unwrap()

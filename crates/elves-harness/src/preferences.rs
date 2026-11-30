@@ -149,8 +149,7 @@ pub(super) async fn output(mut command: Command) -> Result<Vec<u8>, ApiError> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
+    crate::process::apply_hidden_tokio_flags(&mut command);
     let output = tokio::time::timeout(DETECTION_TIMEOUT, command.output())
         .await
         .map_err(|_| ApiError::new(504, "环境检测超时"))?
@@ -227,7 +226,7 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
         codex_home: String::new(),
         claude_home: String::new(),
     };
-    let mut command = Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args(["--distribution", &environment.distribution]);
     if selected && let Some(user) = configured["user"].as_str().filter(|user| !user.is_empty()) {
         command.args(["--user", user]);
@@ -311,7 +310,7 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
             .unwrap_or_else(
                 || json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
             );
-        let mut command = Command::new("wsl.exe");
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args(["--list", "--quiet"]);
         if let Ok(bytes) = output(command).await {
             let probes = wsl_names(&bytes)

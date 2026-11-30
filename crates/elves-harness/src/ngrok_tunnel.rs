@@ -280,7 +280,7 @@ async fn ensure_program(directory: &Path) -> anyhow::Result<PathBuf> {
 }
 
 fn ngrok_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
+    let mut command = crate::process::hidden_tokio_command(program);
     // Managed tunnels connect directly. Inherited proxy settings can trigger ERR_NGROK_9009.
     // Restrict removal to this child so the manager and downloads retain their proxy settings.
     for key in [
@@ -309,8 +309,6 @@ async fn start(directory: &Path, target: &str) -> anyhow::Result<Running> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     let mut child = command.spawn().context("无法启动 ngrok")?;
     #[cfg(windows)]
     let job = super::zrok_tunnel::child_job(&child, "ngrok")?;
@@ -377,7 +375,7 @@ mod tests {
             command
         } else {
             // Seed a separate parent process without changing the test runner's environment.
-            let mut command = Command::new(&executable);
+            let mut command = crate::process::hidden_tokio_command(&executable);
             command
                 .envs(PROXY_KEYS.map(|key| (key, PROXY)))
                 .env(STAGE, "parent")
@@ -393,8 +391,6 @@ mod tests {
             ])
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         let output = tokio::time::timeout(Duration::from_secs(15), command.output())
             .await
             .expect("environment test child timed out")

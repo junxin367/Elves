@@ -330,7 +330,7 @@ mod tests {
         let where_path = PathBuf::from(&system_root)
             .join("System32")
             .join("where.exe");
-        let mut command = Command::new(where_path.clone());
+        let mut command = crate::process::hidden_tokio_command(where_path.clone());
         command.arg("rg.exe");
         command.env_clear();
         command.env("SystemRoot", system_root.clone());
@@ -347,7 +347,7 @@ mod tests {
             ("rg.exe", info.rg_path.clone().unwrap()),
             ("node_repl.exe", info.node_repl_path.clone().unwrap()),
         ] {
-            let mut probe = Command::new(
+            let mut probe = crate::process::hidden_tokio_command(
                 PathBuf::from(
                     env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows")),
                 )

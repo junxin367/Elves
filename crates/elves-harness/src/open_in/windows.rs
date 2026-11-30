@@ -441,7 +441,9 @@ fn command(
         file.and_then(Path::parent).unwrap_or(root)
     };
     let directory_path = display_path(directory);
-    let mut command = Command::new(terminal.unwrap_or(&application.executable));
+    // 用户主动点击“打开方式”启动可见应用/终端，显式通过受控可见交互命令入口构造。
+    let mut command =
+        crate::process::visible_interactive_command(terminal.unwrap_or(&application.executable));
     if terminal.is_some() {
         // 用户要求终端在当前会话目录可见打开；显式指定 PowerShell/WSL，不能误用 Windows Terminal 的默认配置。
         command.args([

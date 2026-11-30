@@ -2126,15 +2126,13 @@ input.on('line', line => {
     async fn release_test_harness(statuses: Value) -> (tempfile::TempDir, Arc<CodexHarness>) {
         let directory = tempfile::tempdir().unwrap();
         let service = CodexHarness::new(directory.path()).unwrap();
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .args(["-e", RELEASE_TEST_ENGINE, &statuses.to_string()])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         service
             .install_test_process(
                 crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),

@@ -295,12 +295,12 @@ pub(super) async fn antigravity(
         input
     );
     let mut command = if config.is_local() {
-        let mut cmd = tokio::process::Command::new(&config.executable);
+        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
         cmd.current_dir(std::env::temp_dir());
         cmd
     } else {
         anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-        let mut cmd = tokio::process::Command::new("wsl.exe");
+        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -325,8 +325,6 @@ pub(super) async fn antigravity(
         "--model",
         &settings.model,
     ]);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     let permit = authorization.prepare_dispatch().await?;
     let mut child = permit.commit(|| {
         Ok(command
@@ -447,15 +445,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
  out({id:q.id,error:{message:'unexpected request'}});
 });
 "#;
-        let mut command = tokio::process::Command::new("node");
+        let mut command = crate::process::hidden_tokio_command("node");
         command
             .args(["-e", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         let service =
             crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap();
         let settings = Settings {

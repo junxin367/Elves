@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
@@ -189,9 +189,10 @@ fn probe_codex_cli_version_with_timeout(
             .to_str()
             .map(|extension| extension.to_ascii_lowercase())
     });
+    // 用户要求重启 Codex 时不闪出终端；版本探测的 exe、cmd 和 PowerShell 入口统一走无窗口命令工具。
     let mut command = match (cfg!(windows), extension.as_deref()) {
         (true, Some("ps1")) => {
-            let mut command = Command::new("powershell.exe");
+            let mut command = crate::process::hidden_command("powershell.exe");
             command.args([
                 "-NoLogo",
                 "-NoProfile",
@@ -205,17 +206,11 @@ fn probe_codex_cli_version_with_timeout(
         }
         _ => {
             // 命令脚本交给 Rust 处理 Windows 引号，避免手工包一层 cmd 导致版本探测失败。
-            let mut command = Command::new(executable);
+            let mut command = crate::process::hidden_command(executable);
             command.arg("--version");
             command
         }
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // 用户要求重启 Codex 时不闪出终端；版本探测的 exe、cmd 和 PowerShell 入口都必须静默启动。
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -576,16 +571,11 @@ fn compile_wrapper(source_path: &Path, wrapper_path: &Path) -> anyhow::Result<()
     let csc =
         find_csc().ok_or_else(|| anyhow::anyhow!("未找到 csc.exe，无法编译 Elves wrapper"))?;
     let output_arg = format!("/out:{}", wrapper_path.display());
-    let mut command = Command::new(&csc);
+    let mut command = crate::process::hidden_command(&csc);
     command
         .args(["/nologo", "/target:exe"])
         .arg(output_arg)
         .arg(source_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-    }
     let status = command
         .status()
         .with_context(|| format!("failed to run {}", csc.display()))?;

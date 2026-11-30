@@ -29,8 +29,8 @@ fn open_frp_directory(state_dir: &std::path::Path) -> anyhow::Result<Value> {
     std::fs::create_dir_all(&directory)?;
     #[cfg(windows)]
     {
-        // 只打开服务端固定的 frp 目录，不接受前端传入任意路径。
-        std::process::Command::new("explorer.exe")
+        // 只打开服务端固定的 frp 目录，不接受前端传入任意路径；属于用户主动触发的可见资源管理器入口。
+        crate::process::visible_interactive_command("explorer.exe")
             .arg(&directory)
             .spawn()
             .context("无法在服务端打开 frp 程序目录")?;

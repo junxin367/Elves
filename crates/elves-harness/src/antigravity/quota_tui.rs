@@ -337,8 +337,7 @@ impl Terminal {
     }
 
     fn wsl_file_command(&self, script: &str, path: &str) -> Option<Vec<u8>> {
-        let mut command =
-            tokio::process::Command::from(elves_core::process::hidden_command("wsl.exe"));
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args([
             "--distribution",
             &self.config.distribution,

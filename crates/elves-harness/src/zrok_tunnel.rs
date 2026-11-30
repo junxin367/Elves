@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tar::Archive;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::mpsc;
 
 use super::now_ms;
@@ -690,7 +690,7 @@ impl ZrokTunnelService {
         verify_program_sha256(program)?;
         release_reclaimable_share(program, fixed_name).await?;
         let name_selection = format!("public:{fixed_name}");
-        let mut command = Command::new(program);
+        let mut command = crate::process::hidden_tokio_command(program);
         command
             .args([
                 "share",
@@ -706,8 +706,6 @@ impl ZrokTunnelService {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         let mut child = command.spawn().context("无法启动 zrok 公网服务")?;
         #[cfg(windows)]
         let job = child_job(&child, "zrok")?;
@@ -1424,15 +1422,13 @@ async fn run_command(
     args: &[&str],
     timeout: Duration,
 ) -> anyhow::Result<CommandOutput> {
-    let mut command = Command::new(program);
+    let mut command = crate::process::hidden_tokio_command(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .context("zrok 命令执行超时")?
@@ -2333,7 +2329,7 @@ mod tests {
 
     #[cfg(windows)]
     async fn test_child() -> Child {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
         command
             .args([
                 "--exact",
@@ -2345,8 +2341,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+            .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2681,7 +2676,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn owned_zrok_job_terminates_child_when_closed() {
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
         command
             .args([
                 "--exact",
@@ -2693,8 +2688,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+            .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
         let job = child_job(&child, "zrok").unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();

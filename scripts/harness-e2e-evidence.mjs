@@ -5,13 +5,12 @@
 import { readFile, stat } from "node:fs/promises";
 import { resolve, relative, dirname, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify, isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Buffer } from "node:buffer";
+import { execFileHidden } from "./hidden-process.mjs";
 
 export const REMOTE_ACCESS_EVIDENCE_VERSION = "1.3.9";
-const executeFile = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const hashPattern = /^[a-fA-F0-9]{64}$/;
 const sources = new Set(["rpc", "service", "native-log", "android-device"]);
@@ -31,7 +30,7 @@ const inputRoots = [
   "apps/elves-android",
   "scripts/harness-e2e.mjs", "scripts/harness-e2e-evidence.mjs",
   ":(glob)scripts/harness-e2e*.mjs",
-  "scripts/check-harness-assets.mjs", "scripts/build-android.ps1",
+  "scripts/check-harness-assets.mjs", "scripts/hidden-process.mjs", "scripts/build-android.ps1",
   "scripts/android-build-common.ps1", "scripts/sync-android-build.ps1",
   "scripts/publish-android-release.ps1", ".github/workflows/android-apk.yml",
 ];
@@ -737,9 +736,9 @@ function sourceInputAllowed(path) {
 
 /** 使用 Git 的 ignore 规则，包括尚未提交但未被忽略的新模块。 */
 export async function listRemoteAccessSourceInputs({ root = repositoryRoot } = {}) {
-  const list = async (...flags) => (await executeFile("git", [
+  const list = async (...flags) => (await execFileHidden("git", [
     "-C", resolve(root), "ls-files", "-z", ...flags, "--", ...inputRoots,
-  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true })).stdout
+  ], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })).stdout
     .split("\0").filter(Boolean).map(path => path.replaceAll("\\", "/"));
   // 工作区已删除但尚未提交删除的跟踪文件（如模块合并后移除的旧文件）不再属于当前源码，
   // 不能因索引中仍有记录而读取失败；必需输入被删除时仍由下方核对拒绝生成指纹。

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawnHiddenSync } from "./hidden-process.mjs";
 
 const repositoryRoot = resolve(process.argv[2] || resolve(import.meta.dirname, ".."));
 const mode = process.argv[3] || "--source-only";
@@ -59,9 +59,8 @@ function probeTool(toolId, path, spec, label) {
   const expected = toolId === "node_repl"
     ? "node_repl MCP stdio server"
     : spec.version;
-  const probe = spawnSync(path, args, {
+  const probe = spawnHiddenSync(path, args, {
     encoding: "utf8",
-    windowsHide: true,
   });
   const output = `${probe.stdout || ""}\n${probe.stderr || ""}`;
   if (probe.error || probe.status !== 0 || !output.includes(expected)) {

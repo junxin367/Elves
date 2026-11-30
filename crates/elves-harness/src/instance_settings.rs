@@ -606,11 +606,11 @@ async fn antigravity_version(
         return Ok(ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION);
     }
     let command = if config.is_local() {
-        let mut cmd = tokio::process::Command::new(&config.executable);
+        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
         cmd.arg("--version");
         cmd
     } else {
-        let mut cmd = tokio::process::Command::new("wsl.exe");
+        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -1364,7 +1364,7 @@ async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiErr
         .validate()
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     // 用户要求能力查询只走所属 WSL CLI，并固定在该用户 Home 的登录环境，不加载项目上下文。
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
         &config.distribution,
@@ -1399,7 +1399,7 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
         .iter()
         .map(|key| ((*key).to_owned(), json!("__codex_elves_type_probe__")))
         .collect::<serde_json::Map<_, _>>();
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
         &config.distribution,
@@ -1972,7 +1972,7 @@ async fn claude_mcp(
         return Ok(json!({"data":[],"message":
             "只读访问不会启动 Claude MCP 健康检查，请在该实例的原生 CLI 中查看。"}));
     }
-    let mut command = tokio::process::Command::new("wsl.exe");
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
         &config.distribution,
@@ -1988,8 +1988,6 @@ async fn claude_mcp(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_create_hidden_process());
     // CLI 会检测已批准的 MCP；派发前再次检查写保护，不能在授权变成只读后启动本机工具进程。
     let probe = state
         .controller

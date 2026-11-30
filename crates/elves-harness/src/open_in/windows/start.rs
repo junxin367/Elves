@@ -107,12 +107,10 @@ pub(super) fn launch(command: &mut Command) -> io::Result<Option<u32>> {
             .iter()
             .any(|name| program.ends_with(name))
         {
-            use std::os::windows::process::CommandExt;
             use std::process::Stdio;
-            use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
             // GUI 后台没有可继承的交互控制台；直接启动终端的降级路径必须创建可见控制台并保留交互输入输出。
+            crate::process::configure_visible_console(command);
             command
-                .creation_flags(CREATE_NEW_CONSOLE.0)
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());

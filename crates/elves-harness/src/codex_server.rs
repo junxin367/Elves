@@ -255,11 +255,7 @@ async fn start_once(
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .kill_on_drop(false);
-    #[cfg(windows)]
-    command.creation_flags(
-        crate::windows_integration::CREATE_NO_WINDOW
-            | crate::windows_integration::CREATE_BREAKAWAY_FROM_JOB,
-    );
+    crate::process::set_hidden_tokio_breakaway(&mut command, true);
     let mut child = match command.spawn() {
         Ok(child) => child,
         #[cfg(windows)]
@@ -269,7 +265,7 @@ async fn start_once(
                 "remote_access.codex_server.breakaway_denied",
                 json!({"error":error.to_string()}),
             );
-            command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+            crate::process::set_hidden_tokio_breakaway(&mut command, false);
             command.spawn().context("启动 Elves 私有 Codex 服务失败")?
         }
         Err(error) => return Err(error).context("启动 Elves 私有 Codex 服务失败"),
@@ -375,13 +371,11 @@ pub(crate) fn alive(server: &PrivateServer) -> bool {
 
 /// 用服务自己记录的 CLI 连接它；只在没有当前 Codex 候选可用的场合（例如退出时核对）使用。
 fn proxy_command_for(server: &PrivateServer) -> Command {
-    let mut command = Command::new(&server.cli_path);
+    let mut command = crate::process::hidden_tokio_command(&server.cli_path);
     command
         .args(["app-server", "proxy", "--sock"])
         .arg(&server.socket)
         .env("CODEX_HOME", &server.codex_home);
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     command
 }
 

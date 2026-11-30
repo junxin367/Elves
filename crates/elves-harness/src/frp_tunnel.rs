@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use super::{HarnessController, RemoteAccessSettings};
 
@@ -454,7 +454,7 @@ async fn start_once(
         &running.config_path,
         client_config(&running.saved, &running.id, port)?.as_bytes(),
     )?;
-    let mut command = Command::new(program);
+    let mut command = crate::process::hidden_tokio_command(program);
     command
         .arg("-c")
         .arg(&running.config_path)
@@ -474,8 +474,6 @@ async fn start_once(
     ] {
         command.env_remove(key);
     }
-    #[cfg(windows)]
-    command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     let child = command.spawn().context("无法启动 FRP 客户端")?;
     running.child = Some(child);
     #[cfg(windows)]

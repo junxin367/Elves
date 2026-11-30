@@ -930,15 +930,13 @@ impl Claude {
     pub(super) fn wsl(config: &WslConfig) -> anyhow::Result<Command> {
         anyhow::ensure!(cfg!(windows), "当前 Claude 接入需要 Windows WSL2");
         config.validate()?;
-        let mut command = Command::new("wsl.exe");
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args([
             "--distribution",
             &config.distribution,
             "--user",
             &config.user,
         ]);
-        #[cfg(windows)]
-        command.creation_flags(crate::windows_create_hidden_process());
         command.kill_on_drop(true);
         Ok(command)
     }
@@ -5935,7 +5933,7 @@ mod tests {
 
     #[test]
     fn wsl_claude_commands_load_login_environment_before_exec() {
-        let mut command = Command::new("wsl.exe");
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
         Claude::wsl_login_exec(&mut command, "/fixture/bin/claude");
         let args: Vec<_> = command
             .as_std()
