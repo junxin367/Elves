@@ -198,6 +198,16 @@ Harness 工作区中的普通矩形操作按钮统一通过 `assets/harness/ui/b
 - **状态与焦点**：键盘聚焦统一使用 `1px` 内描边（`outline: 1px solid var(--focus-ring); outline-offset: -1px`），外框尺寸不跳动；禁用态透明化为 `0.45` 并在组件层拦截点击；启用 `supportLoading` 且通过 `setButtonLoading(node, true)` 进入加载态时，隐藏原文字并居中显示加载环，保持按钮原宽度不变。
 - **专用按钮豁免**：以下非普通矩形或承载独立尺寸/交互契约的按钮保留原有专用样式，不强行套用 `.ui-button`：`#send` 28px 圆形发送/停止按钮、左侧主导航 36px 图标按钮、`.icon-button`（32×32 纯图标按钮）、输入框内显隐/清除按钮、`.context-info` 进度环、`.claude-usage` 额度胶囊、Open in 拆分按钮、`.select-trigger`、菜单项与菜单内按钮、颜色块/主题预览卡片、侧栏会话/项目折叠行按钮、文件预览 30px 信息栏内 25px 切换/翻页按钮与 `.instance-api-entry-btn`（28px 接入行按钮）。组件接口见[公共组件](../frontend/workspace-architecture-and-components.md#通用-ui-组件)。
 
+### 公共 DateTime
+
+Harness 工作区中的日期时间表单字段（定时发送弹窗、定时任务编辑器「首次执行」）统一通过 `assets/harness/ui/datetime.js`（`.ui-datetime-trigger` / `.ui-datetime-popover`）创建，不再直接使用浏览器原生 `<input type="datetime-local">`，遵循根 [DESIGN.md](../../../DESIGN.md#42-按钮与输入组件)：
+
+- **触发方式与直接编辑**：支持 `triggerMode: "icon"`（默认）与 `triggerMode: "trigger"` 两种触发方式。`icon` 模式下左侧文本区域支持直接键入修改显示的时间（点击输入区仅聚焦编辑不弹浮层，输入合法时间实时同步并支持 `Enter`/失焦格式化，浮层打开时联动刷新日历与时分下拉；仅点击右侧日历图标按钮或按 `Alt+ArrowDown` 展开浮层）；`trigger` 模式下点击整个触发器任意位置均可展开浮层。触发器顶部的字段标题使用非交互容器展示（不以 `<label>` 转发点击），点击顶部标题不触发或聚焦日期时间组件，通过 `aria-label` 保留无障碍名称。
+- **触发器尺寸与状态**：提供 `sm`（`32px`）、`md`（`36px`，默认，与同行 Input / Select / Button 严格等高）、`lg`（`40px`）三档高度，最小宽 `60px`；左右内边距默认 `10px`、紧凑模式与 `760px` 及以下窄屏为 `5px`；左对齐等宽数字（`tabular-nums`），右侧使用 `1em` 主题线性 `calendar` 图标；键盘聚焦、输入聚焦（`:focus-within`）、弹层展开与错误聚焦统一在外框显示单圈 `1px` 内描边（不叠加双层红框、外框尺寸不跳动）。
+- **浮层布局与公共 Select 复用**：支持 `datetime`（默认）与 `date` 两种模式；桌面端在日历左侧提供 `118px` 快捷选择纵列（不展示标题，无预设时自动隐藏，`<= 760px` 窄屏折叠到日历上方）；右侧单月日历区宽 `326px`、日期格 `38×28px`（宽大于高、非正方形）、列距 `6px` 大于行距 `3px`；`datetime` 模式在日历列底部提供单行底栏（严格限定在日历列内，不侵入左侧快捷区），左对齐「时间」及小时/分钟两个公共 `ui/select.js` 下拉组件（`80×32px`，禁用原生 `<select>`），右侧固定 `32px`「确定」主按钮，浮层内不堆砌冗长格式/时区/范围文案（范围限制通过超范围日期与时分禁用态及外层业务提示表达）。
+- **顶层与键盘交互**：浮层通过 `popover="manual"` 兼容 `<dialog>` 顶层渲染，小时/分钟子下拉复用 `ui/popup.js` 位于其上方；支持方向键/`PageUp`/`PageDown`/`Home`/`End` 切换日期；`Esc` 与原生返回键按层关闭（子 Select 打开时仅关闭子下拉并回焦，否则撤销本次未确认修改、关闭浮层并恢复触发器焦点）。
+- **豁免说明**：编辑框内的行内定时标签 `.inline-scheduled` 属于富文本 token，保留原有行内样式，点击仍唤起定时发送弹窗。组件接口见[公共组件](../frontend/workspace-architecture-and-components.md#通用-ui-组件)。
+
 ### 悬停气泡与弹窗延迟
 
 工作区及代理管理器中，由鼠标 hover 触发的所有气泡、Tooltip、信息浮层与悬停弹窗统一遵循根 [DESIGN.md](../../../DESIGN.md#43-图标提示与分页) 第 57 条：**至少在稳定悬停 `300ms` 后再显示**，禁止零延迟或低于 `300ms` 立即弹出。

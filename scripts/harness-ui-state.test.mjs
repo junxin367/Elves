@@ -7286,7 +7286,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     /\.thread-link\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.message-editor-actions>button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.thread-rename-field input\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-send-input\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.ui-datetime-trigger\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-send-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.goal-edit-input\{[^}]*font-size:var\(--control-font-size-md\)/,
   ]) assert.match(css, pattern);
@@ -24644,7 +24644,7 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(shellJs, /<button id="send" class="send-button"/);
 });
 
-test("侧栏搜索框与定时发送时间输入框遵循 DESIGN.md 普通单行 Input 规范：36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {
+test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.sidebar-search-control\{[^}]*min-width:60px;height:36px;min-height:36px\}/);
   assert.match(css, /\.sidebar-search-control>\.search\{[^}]*min-width:60px;height:36px;min-height:36px;padding:0 36px 0 10px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
@@ -24652,8 +24652,342 @@ test("侧栏搜索框与定时发送时间输入框遵循 DESIGN.md 普通单行
   assert.match(css, /\.sidebar-search-clear\{[^}]*right:5px;width:28px;height:28px;/);
   assert.match(css, /@media\(max-width:760px\)\{\.sidebar-search-control>\.search\{padding:0 32px 0 5px\}\.sidebar-search-clear\{right:1px;width:26px;height:26px\}\}/);
   assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
-  assert.match(css, /\.scheduled-send-input\{[^}]*min-width:60px;height:36px;min-height:36px;padding:0 10px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
-  assert.match(css, /\.scheduled-send-input:focus\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.scheduled-send-input\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
-  assert.match(css, /@media\(max-width:760px\)\{\.scheduled-send-input\{padding:0 5px\}\}/);
+  assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:10px;[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
+  assert.match(css, /\.ui-datetime-trigger:focus-visible,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.ui-datetime-trigger\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
+  assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-trigger\{--ui-datetime-pad-x:5px\}\}/);
+});
+
+test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、左侧无标题快捷栏、复用公共 Select、日历列内同行底栏与 Esc 撤销回焦", async () => {
+  const [buttonSource, selectSource, datetimeSource] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
+  ]);
+  const stripModule = source => source
+    .replace(/^import\s[^;]*?from\s*["'][^"']+["'];?[ \t]*$/gms, "")
+    .replace(/^export (?=(?:async )?function[\s*]|const |let |var |class )/gm, "");
+
+  const docListeners = new Map();
+  const bodyChildren = [];
+  let activeElement = null;
+
+  function makeNode(tag, className = "", text = undefined) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: text ?? "",
+      dataset: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      focusCount: 0,
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+      hasAttribute(name) { return attrs.has(name); },
+      removeAttribute(name) { attrs.delete(name); },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          item.parentNode = node;
+          node.children.push(item);
+        }
+      },
+      insertBefore(item, ref) {
+        if (!item) return;
+        item.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, item);
+        else node.children.unshift(item);
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.append(...items);
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const list = node.parentNode.children;
+        const idx = list.indexOf(node);
+        if (idx >= 0) list.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) {
+        if (target === node) return true;
+        return node.children.some(child => child.contains?.(target));
+      },
+      closest() { return null; },
+      getBoundingClientRect() { return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 }; },
+      querySelector(selector) {
+        const all = collectAll(node);
+        if (selector.includes("is-selected")) {
+          return all.find(n => n.className.split(" ").includes("is-selected") && !n.disabled)
+            || all.find(n => n.tagName === "BUTTON" && !n.disabled) || null;
+        }
+        return null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) || []) fn(ev);
+        if (ev.type === "change" && typeof node.onchange === "function") node.onchange(ev);
+        return true;
+      },
+      focus() { node.focusCount += 1; activeElement = node; },
+      click() {
+        if (typeof node.onclick === "function") node.onclick({ target: node });
+        for (const fn of listeners.get("click") || []) fn({ target: node });
+      },
+    };
+    return node;
+  }
+
+  function collectAll(root) {
+    const out = [root];
+    for (const child of root.children || []) out.push(...collectAll(child));
+    return out;
+  }
+
+  const fakeBody = makeNode("body");
+  fakeBody.children = bodyChildren;
+  const fakeDocument = {
+    body: fakeBody,
+    createElement: tag => makeNode(tag),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+
+  let openedSelectPopup = null;
+  const context = rawVm.createContext({
+    Date, Math, Number, String, Array, Object, Set, WeakMap, RegExp, Event,
+    document: fakeDocument,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    element: (tag, className = "", text = undefined) => makeNode(tag, className, text),
+    button: (label, ariaLabel, onClick, className = "") => {
+      const node = makeNode("button", className, label);
+      node.type = "button";
+      if (ariaLabel) node.setAttribute("aria-label", ariaLabel);
+      node.onclick = onClick;
+      return node;
+    },
+    icon: name => makeNode("span", `ui-icon ${name}`),
+    activePopup: null,
+    closePopup() { openedSelectPopup = null; context.activePopup = null; },
+    togglePopup(trigger) { openedSelectPopup = trigger; context.activePopup = { trigger, node: makeNode("div", "ui-popup") }; },
+    openPopup(trigger) { openedSelectPopup = trigger; context.activePopup = { trigger, node: makeNode("div", "ui-popup") }; },
+    registerSelectCommitter() {},
+    renderPopup() {},
+    menuHorizontalLeft: box => box.left,
+  });
+
+  const api = rawVm.runInContext(`(() => {\n${[
+    stripModule(buttonSource),
+    stripModule(selectSource),
+    stripModule(datetimeSource),
+  ].join("\n")}\nreturn { DATETIME_HEIGHTS, DATETIME_SIZES, DATETIME_MODES, DATETIME_TRIGGER_MODES, createDateTimePicker, setDateTimeValue, setDateTimeBounds, setDateTimeInvalid, openDateTimePicker, closeDateTimePicker, commitSelectValue, get activeDateTimePicker() { return activeDateTimePicker; } };\n})()`, context);
+
+  assert.deepEqual({ ...api.DATETIME_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
+  assert.deepEqual([...api.DATETIME_SIZES], ["sm", "md", "lg"]);
+  assert.deepEqual([...api.DATETIME_MODES], ["datetime", "date"]);
+  assert.deepEqual([...api.DATETIME_TRIGGER_MODES], ["icon", "trigger"]);
+
+  const changes = [];
+  const baseMs = new Date(2026, 11, 1, 9, 30, 0, 0).getTime();
+  const minMs = new Date(2026, 11, 1, 9, 0, 0, 0).getTime();
+  const maxMs = new Date(2026, 11, 2, 9, 0, 0, 0).getTime();
+  // 默认模式为 icon 触发方式：仅点击右侧图标触发，左侧文本支持直接修改
+  const picker = api.createDateTimePicker({
+    id: "test-dt",
+    label: "发送时间",
+    mode: "datetime",
+    size: "md",
+    value: baseMs,
+    min: minMs,
+    max: maxMs,
+    presets: [
+      { label: "今天 10:00", resolve: () => new Date(2026, 11, 1, 10, 0, 0, 0).getTime() },
+      { label: "超范围预设", resolve: () => new Date(2026, 11, 5, 10, 0, 0, 0).getTime() },
+    ],
+    onChange: (val, ms) => changes.push({ val, ms }),
+  });
+
+  assert.equal(picker.tagName, "DIV");
+  assert.equal(picker.triggerMode, "icon");
+  assert.ok(picker.className.includes("ui-datetime-trigger"));
+  assert.ok(picker.className.includes("ui-datetime-trigger--md"));
+  assert.ok(picker.className.includes("ui-datetime-trigger--mode-icon"));
+  assert.equal(picker.value, "2026-12-01T09:30");
+  assert.equal(picker.min, "2026-12-01T09:00");
+  assert.equal(picker.max, "2026-12-02T09:00");
+  assert.equal(picker.inputElement.tagName, "INPUT");
+  assert.equal(picker.inputElement.value, "2026-12-01 09:30");
+  assert.equal(picker.iconButton.tagName, "BUTTON");
+  assert.ok(picker.iconButton.children[0].className.includes("ui-datetime-icon"));
+
+  // icon 模式下点击输入区域或容器本身不打开浮层，直接修改文本即可更新值并规范格式化
+  picker.click();
+  picker.inputElement.click();
+  assert.equal(api.activeDateTimePicker, null, "icon 模式下点击输入区不得弹出日历浮层");
+
+  picker.inputElement.value = "2026/12/1 9:5";
+  picker.inputElement.dispatchEvent(new Event("input"));
+  assert.equal(picker.value, "2026-12-01T09:05");
+  assert.equal(changes.at(-1).val, "2026-12-01T09:05");
+  picker.inputElement.dispatchEvent(new Event("blur"));
+  assert.equal(picker.inputElement.value, "2026-12-01 09:05", "失焦后自动规范化为 YYYY-MM-DD HH:mm");
+
+  // 非法日期文本清空结构化值但保留用户输入原文，避免无提示清空
+  picker.inputElement.value = "2026-02-30 10:00";
+  picker.inputElement.dispatchEvent(new Event("input"));
+  assert.equal(picker.value, "");
+  assert.equal(picker.inputElement.value, "2026-02-30 10:00");
+
+  // 程序同步不触发 change，错误态同步到外框与内部输入框，禁用同步到输入框与图标按钮
+  const changeCountBeforeSync = changes.length;
+  api.setDateTimeValue(picker, new Date(2026, 11, 1, 9, 45, 0, 0).getTime());
+  assert.equal(picker.value, "2026-12-01T09:45");
+  assert.equal(picker.inputElement.value, "2026-12-01 09:45");
+  assert.equal(changes.length, changeCountBeforeSync);
+  api.setDateTimeInvalid(picker, true);
+  assert.equal(picker.getAttribute("aria-invalid"), "true");
+  assert.equal(picker.inputElement.getAttribute("aria-invalid"), "true");
+  api.setDateTimeInvalid(picker, false);
+  assert.equal(picker.getAttribute("aria-invalid"), null);
+  assert.equal(picker.inputElement.getAttribute("aria-invalid"), null);
+  picker.disabled = true;
+  assert.equal(picker.inputElement.disabled, true);
+  assert.equal(picker.iconButton.disabled, true);
+  assert.equal(picker.dataset.disabled, "true");
+  picker.iconButton.click();
+  assert.equal(api.activeDateTimePicker, null, "禁用时点击图标不打开浮层");
+  picker.disabled = false;
+
+  // 仅点击右侧日历图标才打开浮层：验证左侧无标题快捷栏、无原生 <select>、无冗长描述文案、日历列内底栏同行布局
+  picker.iconButton.click();
+  const popover = api.activeDateTimePicker?.node;
+  assert.ok(popover);
+  assert.equal(picker.getAttribute("aria-expanded"), "true");
+  assert.equal(picker.iconButton.getAttribute("aria-expanded"), "true");
+  const allNodes = collectAll(popover);
+  assert.equal(allNodes.some(n => n.tagName === "SELECT"), false, "时间选择不得使用原生 <select>");
+  assert.equal(allNodes.some(n => /快捷选择|可选范围|UTC\+/.test(n.textContent)), false, "不显示快捷选择标题及冗长格式/时区/范围描述");
+
+  const body = popover.children[0];
+  assert.equal(body.className, "ui-datetime-body");
+  assert.equal(body.children[0].className, "ui-datetime-presets", "快捷栏位于日历左侧");
+  assert.equal(body.children[1].className, "ui-datetime-content", "右侧为日历与底栏列");
+  assert.equal(popover.children.length, 1, "底栏不跨越到快捷栏下方");
+
+  const presetBtns = body.children[0].children;
+  assert.equal(presetBtns.length, 2);
+  assert.equal(presetBtns[0].disabled, false);
+  assert.equal(presetBtns[1].disabled, true, "超出范围的快捷项应禁用");
+
+  const contentChildren = body.children[1].children;
+  assert.equal(contentChildren[0].className, "ui-datetime-calendar");
+  assert.equal(contentChildren[1].className, "ui-datetime-footer", "时间与确定底栏严格位于日历列内");
+
+  const { hourSelect, minSelect, confirmBtn } = api.activeDateTimePicker;
+  assert.ok(hourSelect.className.includes("select-trigger"), "小时复用公共 ui/select.js");
+  assert.ok(minSelect.className.includes("select-trigger"), "分钟复用公共 ui/select.js");
+  assert.equal(hourSelect.popupWidth, 96);
+  assert.equal(minSelect.popupWidth, 96);
+  assert.ok(confirmBtn.className.includes("ui-button--primary") && confirmBtn.className.includes("ui-button--sm"));
+  assert.equal(confirmBtn.textContent, "确定");
+
+  // 点击快捷项立即更新值；随后通过公共 Select 提交小时与分钟，输入框同步显示
+  presetBtns[0].click();
+  assert.equal(picker.value, "2026-12-01T10:00");
+  assert.equal(picker.inputElement.value, "2026-12-01 10:00");
+  assert.equal(changes.at(-1).val, "2026-12-01T10:00");
+
+  api.commitSelectValue(hourSelect, "14");
+  assert.equal(picker.value, "2026-12-01T14:00");
+  api.commitSelectValue(minSelect, "25");
+  assert.equal(picker.value, "2026-12-01T14:25");
+  assert.equal(picker.inputElement.value, "2026-12-01 14:25");
+
+  // Esc 撤销本次未确认修改并恢复图标按钮焦点
+  const iconFocusBefore = picker.iconButton.focusCount;
+  const escEvent = { key: "Escape", defaultPrevented: false, isComposing: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+  for (const fn of [...(docListeners.get("keydown") || [])]) fn(escEvent);
+  assert.equal(api.activeDateTimePicker, null);
+  assert.equal(picker.value, "2026-12-01T09:45", "Esc 应撤销回打开前的值");
+  assert.equal(picker.inputElement.value, "2026-12-01 09:45");
+  assert.equal(picker.iconButton.focusCount, iconFocusBefore + 1, "Esc 关闭后应恢复图标触发器焦点");
+
+  // 再次打开修改并点击确定：保留新值且恢复焦点
+  picker.iconButton.click();
+  api.commitSelectValue(api.activeDateTimePicker.hourSelect, "11");
+  api.activeDateTimePicker.confirmBtn.click();
+  assert.equal(api.activeDateTimePicker, null);
+  assert.equal(picker.value, "2026-12-01T11:45");
+
+  // 显式 triggerMode: "trigger"（点击整块触发器打开浮层）与仅日期模式
+  const datePicker = api.createDateTimePicker({ label: "日期", mode: "date", triggerMode: "trigger", size: "sm", compact: true, value: "2026-12-01" });
+  assert.equal(datePicker.tagName, "BUTTON");
+  assert.equal(datePicker.triggerMode, "trigger");
+  assert.equal(datePicker.inputElement, null);
+  assert.equal(datePicker.iconButton, null);
+  assert.ok(datePicker.className.includes("ui-datetime-trigger--sm"));
+  assert.ok(datePicker.className.includes("ui-datetime-trigger--compact"));
+  assert.ok(datePicker.className.includes("ui-datetime-trigger--mode-trigger"));
+  datePicker.click();
+  const datePop = api.activeDateTimePicker?.node;
+  assert.ok(datePop, "trigger 模式下点击整块触发器即打开浮层");
+  const dateBody = datePop.children[0];
+  assert.equal(dateBody.children.length, 1, "无预设时自动隐藏左侧快捷栏");
+  assert.equal(dateBody.children[0].children.length, 1, "date 模式不渲染底部时间确认栏");
+  const day15 = collectAll(datePop).find(n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"));
+  day15.click();
+  assert.equal(datePicker.value, "2026-12-15");
+  assert.equal(api.activeDateTimePicker, null);
+});
+
+test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定时任务统一接入 ui/datetime.js、无原生 datetime-local、满足第 55 条比例与分层关闭", async () => {
+  const [css, scheduledMessageJs, scheduledTasksJs, globalInputJs, datetimeJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/scheduled-message.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/global-input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(scheduledMessageJs, /from\s+["']\.\.\/\.\.\/ui\/datetime\.js["']/);
+  assert.match(scheduledTasksJs, /from\s+["']\.\.\/ui\/datetime\.js["']/);
+  assert.doesNotMatch(scheduledMessageJs, /type\s*=\s*["']datetime-local["']/);
+  assert.doesNotMatch(scheduledTasksJs, /type\s*=\s*["']datetime-local["']/);
+  assert.match(scheduledMessageJs, /element\("div",\s*"scheduled-send-field"\)/, "定时发送时间字段标题不使用 <label> 转发点击触发");
+  assert.match(scheduledTasksJs, /field\("首次执行",\s*runAtInput,\s*"",\s*\{\s*interactiveLabel:\s*false\s*\}\)/, "定时任务首次执行标题不使用 <label> 转发点击触发");
+  assert.doesNotMatch(datetimeJs, /createNode\(["']select["']|element\(["']select["']|createElement\(["']select["']/);
+
+  // global-input 分层关闭：Escape 与原生返回先关 activePopup 子下拉，再撤销关闭 activeDateTimePicker
+  assert.match(globalInputJs, /if \(activePopup\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); closePopup\(true\); return; \}\r?\n\s*if \(activeDateTimePicker\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); closeDateTimePicker\(\{ restoreFocus: true, revert: true \}\); return; \}/);
+  assert.match(globalInputJs, /isDateTimeOwnedPopup\(activePopup\)/);
+
+  // CSS 几何契约：宽大于高日期格（38×28px）、列距 6px > 行距 3px、左快捷栏 118px、右日历列 326px、时间双 Select 80×32px、双触发模式与顶层 popover 显隐
+  assert.match(css, /\.ui-datetime-trigger--mode-icon\{gap:0;padding:0;cursor:text\}/);
+  assert.match(css, /\.ui-datetime-trigger>\.ui-datetime-input\{flex:1 1 auto;min-width:0;width:100%;height:100%;padding:0 0 0 var\(--ui-datetime-pad-x\);border:0;/);
+  assert.match(css, /\.ui-datetime-trigger>\.ui-datetime-icon-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;height:100%;padding:0 var\(--ui-datetime-pad-x\) 0 8px;/);
+  assert.match(css, /\.ui-datetime-popover\{[^}]*--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;[^}]*position:fixed;inset:auto;margin:0;/);
+  assert.match(css, /\.ui-datetime-popover\[popover\]:not\(:popover-open\)\{display:none\}/);
+  assert.match(css, /\.ui-datetime-presets\{width:118px;/);
+  assert.match(css, /\.ui-datetime-content\{width:326px;/);
+  assert.match(css, /\.ui-datetime-time-select\{width:80px;height:32px;min-height:32px;/);
+  assert.match(css, /\.ui-datetime-footer\{display:flex;align-items:center;justify-content:space-between;/);
+  assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-body\{flex-direction:column\}/);
 });

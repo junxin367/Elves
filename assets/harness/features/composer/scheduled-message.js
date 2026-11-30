@@ -1,6 +1,9 @@
 // 定时发送：时间选择与当前会话的独立定时消息列表。
 
 import { createButton } from "../../ui/button.js";
+import {
+  closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue
+} from "../../ui/datetime.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
@@ -9,7 +12,6 @@ import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../..
 import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
-import { formatDateTimeLocalInput } from "../../format.js";
 import { api, receiptResultState } from "../api.js";
 import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
   snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
@@ -53,9 +55,6 @@ function editBlock(message) {
 export function scheduledMessagesSupported() {
   return session?.capabilities?.scheduledMessages === true;
 }
-function localInputValue(value) {
-  return formatDateTimeLocalInput(value);
-}
 function inputValueMs(value) {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? timestamp : 0;
@@ -65,6 +64,22 @@ function minScheduledAt() {
 }
 function maxScheduledAt() {
   return Date.now() + 24 * 60 * 60 * 1000;
+}
+function scheduledMessagePresets() {
+  return [
+    { label: "+15 分钟", resolve: () => Math.ceil((Date.now() + 15 * 60_000) / 60_000) * 60_000 },
+    { label: "+1 小时", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 },
+    { label: "+3 小时", resolve: () => Math.ceil((Date.now() + 180 * 60_000) / 60_000) * 60_000 },
+    {
+      label: "明天 09:00",
+      resolve: () => {
+        const next = new Date();
+        next.setDate(next.getDate() + 1);
+        next.setHours(9, 0, 0, 0);
+        return next.getTime();
+      }
+    }
+  ];
 }
 
 function ensureDialog() {
@@ -79,33 +94,44 @@ function ensureDialog() {
   close.append(icon("close"));
   heading.append(title, close);
   const body = element("div", "scheduled-send-body");
-  const label = element("label", "scheduled-send-field");
-  label.append(element("span", "scheduled-send-label", "发送时间"));
-  const input = element("input", "scheduled-send-input");
-  input.type = "datetime-local";
-  input.setAttribute("aria-label", "发送时间");
-  // 用户要求去掉右侧原生箭头；由整个时间字段打开选择器，仍保留原生键盘输入和时间校验。
-  input.onclick = () => {
-    if (input.disabled || input.readOnly || typeof input.showPicker !== "function") return;
-    try { input.showPicker(); }
-    catch { input.focus({ preventScroll: true }); } // 不支持当前调用环境时仍可直接输入时间。
-  };
-  label.append(input);
-  const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
+  // 用户要求触发器顶部的标题不触发日期时间组件（不通过 <label> 转发点击或聚焦）；无障碍名称由 trigger 的 aria-label 提供。
+  const field = element("div", "scheduled-send-field");
+  field.append(element("span", "scheduled-send-label", "发送时间"));
   const error = element("p", "scheduled-send-error");
   error.setAttribute("role", "status");
   error.setAttribute("aria-live", "polite");
+  // 用户要求替换原生 datetime-local 为统一公共日期时间组件 ui/datetime.js（左侧无标题快捷栏 + 右侧日历 + 底部双自定义 Select 与确定同行）。
+  const input = createDateTimePicker({
+    id: "scheduled-send-input",
+    label: "发送时间",
+    mode: "datetime",
+    size: "md",
+    className: "scheduled-send-input",
+    presets: scheduledMessagePresets(),
+    onChange: () => {
+      error.textContent = "";
+      setDateTimeInvalid(input, false);
+    },
+  });
+  field.append(input);
+  const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
   const actions = element("div", "scheduled-send-actions");
   const cancel = createButton({ label: "取消", accessibleLabel: "取消定时发送设置", variant: "text", onClick: () => void closeScheduledDialog() });
   const confirm = createButton({
     label: "确定", accessibleLabel: "确认定时发送时间", variant: "primary",
     onClick: () => {
-      if (dialogScope !== scheduledScope() || !connected || threadReadOnly()) return dialog.close();
+      if (dialogScope !== scheduledScope() || !connected || threadReadOnly()) {
+        closeDateTimePicker();
+        return dialog.close();
+      }
       const value = inputValueMs(input.value);
       if (!value || value <= Date.now() || value > maxScheduledAt()) {
         error.textContent = "请选择未来 24 小时内的时间";
+        setDateTimeInvalid(input, true);
         return;
       }
+      setDateTimeInvalid(input, false);
+      closeDateTimePicker();
       setSelectedScheduledAt(value);
       // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
       renderSelectedSkills();
@@ -121,7 +147,7 @@ function ensureDialog() {
     },
   });
   actions.append(cancel, confirm);
-  body.append(label, hint, error);
+  body.append(field, hint, error);
   dialog.append(heading, body, actions);
   dialog.scheduleFields = { title, input, error, close, cancel, confirm };
   dialog.oncancel = event => { event.preventDefault(); void closeScheduledDialog(); };
@@ -130,9 +156,11 @@ function ensureDialog() {
     event.preventDefault(); void closeScheduledDialog();
   });
   dialog.addEventListener("close", () => {
+    closeDateTimePicker();
     const sameScope = dialogScope === scheduledScope();
     const restore = dialogRestorePrompt ? dialogPromptSelection : null;
     dialogScope = null; error.textContent = "";
+    setDateTimeInvalid(input, false);
     dialogPromptSelection = null; dialogRestorePrompt = false;
     document.body.classList?.toggle("modal-open", !!document.querySelector?.("dialog[open]"));
     if (!sameScope) return;
@@ -163,6 +191,7 @@ export function openScheduledMessagePicker() {
   const prompt = $("#prompt"), selection = prompt ? promptSelection(prompt) : null;
   closeComposerMenus();
   closePopup();
+  closeDateTimePicker();
   const dialog = ensureDialog();
   dialogScope = scheduledScope(); dialogTrigger = document.activeElement;
   dialogPromptSelection = prompt ? { prompt, selection } : null; dialogRestorePrompt = false;
@@ -170,10 +199,10 @@ export function openScheduledMessagePicker() {
   title.textContent = "定时发送"; confirm.textContent = "确定";
   confirm.setAttribute("aria-label", "确认定时发送时间");
   input.disabled = confirm.disabled = close.disabled = cancel.disabled = false; error.textContent = "";
+  setDateTimeInvalid(input, false);
   const min = minScheduledAt(), max = maxScheduledAt();
-  input.min = localInputValue(min);
-  input.max = localInputValue(max);
-  input.value = localInputValue(selectedScheduledAt && selectedScheduledAt >= min ? selectedScheduledAt : min);
+  setDateTimeBounds(input, { min, max });
+  setDateTimeValue(input, selectedScheduledAt && selectedScheduledAt >= min ? selectedScheduledAt : min);
   document.body.classList?.add("modal-open");
   dialog.showModal();
   queueMicrotask(() => input.focus({ preventScroll: true }));
@@ -203,7 +232,7 @@ export async function openScheduledMessageEditor(message) {
   }
 }
 
-function closeScheduledDialog() { scheduledDialog?.close(); }
+function closeScheduledDialog() { closeDateTimePicker(); scheduledDialog?.close(); }
 
 function validScheduledWithdrawal(payload, result) {
   return result?.ok === true && result.threadId === payload.threadId && result.messageId === payload.messageId

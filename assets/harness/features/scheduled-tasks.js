@@ -2,6 +2,7 @@
 // 任务实际执行由 Harness 服务端按保存的 instanceId/model 派发，不借用当前会话的模型选择。
 
 import { createButton } from "../ui/button.js";
+import { closeDateTimePicker, createDateTimePicker, setDateTimeValue } from "../ui/datetime.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { confirmAction } from "../ui/dialog.js";
@@ -53,8 +54,41 @@ function fromLocalInput(value) {
   return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
-function field(label, control, className = "") {
-  const wrapper = element("label", `scheduled-field ${className}`.trim());
+function scheduledTaskPresets() {
+  return [
+    { label: "1 小时后", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 },
+    {
+      label: "今天 18:00",
+      resolve: () => {
+        const next = new Date();
+        next.setHours(18, 0, 0, 0);
+        return next.getTime();
+      }
+    },
+    {
+      label: "明天 09:00",
+      resolve: () => {
+        const next = new Date();
+        next.setDate(next.getDate() + 1);
+        next.setHours(9, 0, 0, 0);
+        return next.getTime();
+      }
+    },
+    {
+      label: "下周一 09:00",
+      resolve: () => {
+        const next = new Date();
+        const delta = (8 - next.getDay()) % 7 || 7;
+        next.setDate(next.getDate() + delta);
+        next.setHours(9, 0, 0, 0);
+        return next.getTime();
+      }
+    }
+  ];
+}
+
+function field(label, control, className = "", { interactiveLabel = true } = {}) {
+  const wrapper = element(interactiveLabel ? "label" : "div", `scheduled-field ${className}`.trim());
   wrapper.append(element("span", "scheduled-field-label", label), control);
   return wrapper;
 }
@@ -159,9 +193,15 @@ export function mountScheduledTasksPage(root) {
     { value: "cron", label: "自定义 Cron" }
   ], "once", "scheduled-select", selected => [element("span", "select-label", selected?.label || "一次性")]);
 
-  const runAtInput = element("input", "scheduled-input");
-  runAtInput.type = "datetime-local";
-  runAtInput.setAttribute("aria-label", "首次执行时间");
+  // 首次执行时间统一接入公共 ui/datetime.js，与同网格 Select/Input 共用 36px 高度与主题浮层。
+  const runAtInput = createDateTimePicker({
+    id: "scheduled-run-at",
+    label: "首次执行时间",
+    mode: "datetime",
+    size: "md",
+    className: "scheduled-datetime-trigger",
+    presets: scheduledTaskPresets(),
+  });
 
   const cronInput = element("input", "scheduled-input");
   cronInput.type = "text";
@@ -169,7 +209,8 @@ export function mountScheduledTasksPage(root) {
   cronInput.setAttribute("aria-label", "Cron 表达式");
   cronInput.hidden = true;
 
-  const timeField = field("首次执行", runAtInput);
+  // 用户要求日期时间触发器顶部标题不触发组件，改用非交互 div 容器包裹。
+  const timeField = field("首次执行", runAtInput, "", { interactiveLabel: false });
   const cronField = field("Cron 表达式", cronInput);
   cronField.hidden = true;
 
@@ -271,6 +312,7 @@ export function mountScheduledTasksPage(root) {
   modelSelect.onchange = () => syncEfforts(modelSelect.value);
   scheduleMode.onchange = () => {
     const custom = scheduleMode.value === "cron";
+    if (custom) closeDateTimePicker();
     runAtInput.hidden = custom;
     timeField.hidden = custom;
     cronField.hidden = !custom;
@@ -289,7 +331,7 @@ export function mountScheduledTasksPage(root) {
       : schedule.kind === "cron" ? "cron"
         : interval === 10080 ? "weekly" : interval === 1440 ? "daily" : "once";
     setSelectValue(scheduleMode, mode);
-    runAtInput.value = toLocalInput(schedule.startAtMs || task?.nextRunAtMs);
+    setDateTimeValue(runAtInput, toLocalInput(schedule.startAtMs || task?.nextRunAtMs));
     cronInput.value = schedule.cron || "";
     scheduleMode.dispatchEvent(new Event("change"));
     editor.hidden = false;
@@ -310,6 +352,7 @@ export function mountScheduledTasksPage(root) {
   }
 
   function closeEditorPanel() {
+    closeDateTimePicker();
     editor.hidden = true;
     add.disabled = false;
     editingId = "";
@@ -459,6 +502,7 @@ export function mountScheduledTasksPage(root) {
 
   return () => {
     disposed = true;
+    closeDateTimePicker();
     window.removeEventListener("codex-elves-scheduled-tasks-changed", refreshOnEvent);
     root.replaceChildren();
   };

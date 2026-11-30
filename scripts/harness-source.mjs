@@ -125,9 +125,22 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     // 统一普通按钮组件复用真实 ui/button.js；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
     const buttonParts = ["BUTTON_HEIGHTS", "BUTTON_MIN_WIDTHS", "BUTTON_SIZES", "BUTTON_VARIANTS",
       "createButton", "applyButton", "setButtonLabel", "setButtonLoading"];
-    if (buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+    const datetimeParts = ["DATETIME_HEIGHTS", "DATETIME_SIZES", "DATETIME_MODES", "DATETIME_TRIGGER_MODES", "activeDateTimePicker",
+      "createDateTimePicker", "setDateTimeValue", "setDateTimeBounds", "setDateTimeInvalid", "setDateTimePresets",
+      "openDateTimePicker", "closeDateTimePicker", "fitDateTimePicker", "isDateTimeOwnedPopup"];
+    const needsDatetime = datetimeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
+    if (needsDatetime || buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/button.js")}\nreturn { ${buttonParts.join(", ")} };\n})()`, context);
       for (const name of buttonParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    // 统一日期时间组件复用真实 ui/datetime.js；显式注入的用例桩优先，activeDateTimePicker 以实时 getter 暴露。
+    if (needsDatetime) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/datetime.js")}\nreturn { get activeDateTimePicker() { return activeDateTimePicker; }, ${datetimeParts.filter(n => n !== "activeDateTimePicker").join(", ")} };\n})()`, context);
+      for (const name of datetimeParts) {
+        if (Object.hasOwn(context, name)) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(implementations, name);
+        if (descriptor) Object.defineProperty(context, name, { ...descriptor, configurable: true, enumerable: true });
+      }
     }
     // 会话切换与侧边聚焦片段共用真实的一次性末尾定位；请求状态在同一 VM 内共享，不用空桩掩盖异步焦点问题。
     const promptFocus = ["focusPromptEnd", "requestPromptEndFocus", "syncRequestedPromptEndFocus"];

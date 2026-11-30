@@ -1,5 +1,6 @@
 // 页面级输入路由：点击/焦点切换时收起弹层与提示、Esc 与原生返回键的分层处理。
 
+import { activeDateTimePicker, closeDateTimePicker, isDateTimeOwnedPopup } from "../ui/datetime.js";
 import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup } from "../ui/popup.js";
@@ -27,13 +28,19 @@ import { workspaceSidePanel } from "./session/side-panel.js";
 export function installGlobalInputHandlers() {
   document.addEventListener("pointerdown", event => {
     document.documentElement.dataset.inputModality = "pointer";
+    const ownedDateTimePopup = isDateTimeOwnedPopup(activePopup) && activePopup.node.contains(event.target);
     if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
+    if (activeDateTimePicker && !activeDateTimePicker.node.contains(event.target)
+        && !activeDateTimePicker.trigger.contains(event.target) && !ownedDateTimePopup) closeDateTimePicker();
     if (contextUsageTip && !event.target.closest("#context-info,#context-usage-tooltip")) closeContextUsageTip();
     if (claudeUsageState?.tip && !event.target.closest("#claude-usage,#claude-usage-tooltip")) closeClaudeUsageTip();
     if (!event.target.closest("#model-button,#model-settings,#skill-menu,#prompt,#context-info,#context-usage-tooltip")) closeComposerMenus();
   });
   document.addEventListener("focusin", event => {
+    const ownedDateTimePopup = isDateTimeOwnedPopup(activePopup) && activePopup.node.contains(event.target);
     if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
+    if (activeDateTimePicker && !activeDateTimePicker.node.contains(event.target)
+        && !activeDateTimePicker.trigger.contains(event.target) && !ownedDateTimePopup) closeDateTimePicker();
     if (contextUsageTip && !event.target.closest("#context-info,#context-usage-tooltip")) closeContextUsageTip();
     if (claudeUsageState?.tip && !event.target.closest("#claude-usage,#claude-usage-tooltip")) closeClaudeUsageTip();
     if (!event.target.closest("#model-button,#model-settings")) closeModelMenu();
@@ -52,6 +59,7 @@ export function installGlobalInputHandlers() {
       if (contextUsageTip) { event.preventDefault(); closeContextUsageTip(); return; }
       if (claudeUsageState?.tip) { event.preventDefault(); closeClaudeUsageTip(); return; }
       if (activePopup) { event.preventDefault(); event.stopPropagation(); closePopup(true); return; }
+      if (activeDateTimePicker) { event.preventDefault(); event.stopPropagation(); closeDateTimePicker({ restoreFocus: true, revert: true }); return; }
       const modelOpen = $("#model-settings") && !$("#model-settings").hidden;
       const skillOpen = $("#skill-menu") && !$("#skill-menu").hidden;
       closeComposerMenus();
@@ -96,6 +104,7 @@ export function installBackNavigationHandlers() {
     const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
     if (preview) { event.preventDefault(); preview.close(); return; }
     if (activePopup) { event.preventDefault(); closePopup(true); return; }
+    if (activeDateTimePicker) { event.preventDefault(); closeDateTimePicker({ restoreFocus: true, revert: true }); return; }
     if (sideCreationView && !document.querySelector("dialog[open]")) {
       event.preventDefault(); requestSideCreationBack(); return;
     }

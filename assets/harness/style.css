@@ -384,6 +384,78 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button--accent:disabled,.ui-button--accent:disabled:hover,.ui-button--accent:disabled:active{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-accent)}
 .ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 @media(max-width:760px){.ui-button{--ui-button-pad-x:5px}}
+/* 用户要求 Harness 日期时间选择统一收口到公共组件 ui/datetime.js（.ui-datetime-trigger / .ui-datetime-popover）：
+ * 触发器支持两种触发方式并默认采用 icon 触发方式（triggerMode="icon"：左侧文本直接编辑、仅点右侧日历图标触发；triggerMode="trigger"：点击整块触发）；
+ * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距 10px（紧凑/≤760px 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
+ * 浮层采用用户确认的方案 C：左侧无标题快捷栏（118px），右侧单月日历（326×273px，日期格 38×28px 宽大于高，列距 6px > 行距 3px）+ 日历列内底部同行「时间双公共 Select（左对齐）+ 确定按钮（固定右侧）」（均 32px 等高），不展示冗长格式/时区/范围文案。 */
+.ui-datetime-trigger{--ui-datetime-height:36px;--ui-datetime-pad-x:10px;position:relative;display:inline-flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:60px;max-width:100%;height:var(--ui-datetime-height);min-height:var(--ui-datetime-height);padding:0 var(--ui-datetime-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:400;line-height:1.2;font-variant-numeric:tabular-nums;text-align:left;white-space:nowrap;cursor:pointer;touch-action:manipulation}
+.ui-datetime-trigger--sm{--ui-datetime-height:32px;font-size:var(--control-font-size-sm)}
+.ui-datetime-trigger--md{--ui-datetime-height:36px;font-size:var(--control-font-size-md)}
+.ui-datetime-trigger--lg{--ui-datetime-height:40px;font-size:var(--control-font-size-lg)}
+.ui-datetime-trigger--compact{--ui-datetime-pad-x:5px}
+.ui-datetime-trigger--mode-icon{gap:0;padding:0;cursor:text}
+.ui-datetime-value{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;line-height:1.2}
+.ui-datetime-trigger[data-empty=true]>.ui-datetime-value{color:var(--muted)}
+.ui-datetime-trigger>.ui-datetime-icon,.ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1em;width:1em;height:1em;color:var(--muted)}
+.ui-datetime-trigger>.ui-datetime-input{flex:1 1 auto;min-width:0;width:100%;height:100%;padding:0 0 0 var(--ui-datetime-pad-x);border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;font-weight:inherit;line-height:1.2;font-variant-numeric:tabular-nums;outline:none}
+.ui-datetime-trigger>.ui-datetime-input::placeholder{color:var(--muted)}
+.ui-datetime-trigger>.ui-datetime-input:focus{outline:none;box-shadow:none}
+.ui-datetime-trigger>.ui-datetime-input:disabled{cursor:not-allowed}
+.ui-datetime-trigger>.ui-datetime-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;height:100%;padding:0 var(--ui-datetime-pad-x) 0 8px;border:0;border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;background:transparent;color:var(--muted);font-family:inherit;font-size:inherit;line-height:1;cursor:pointer;touch-action:manipulation}
+.ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{color:inherit}
+.ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled){background:var(--hover);color:var(--text)}
+.ui-datetime-trigger>.ui-datetime-icon-btn[aria-expanded=true]{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
+:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
+.ui-datetime-trigger>.ui-datetime-icon-btn:disabled{opacity:1;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.ui-datetime-trigger--mode-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger--mode-trigger:hover:not(:disabled)>.ui-datetime-icon{color:var(--text)}.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger>.ui-datetime-icon-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
+.ui-datetime-trigger--mode-trigger:active:not(:disabled){background:var(--hover)}
+.ui-datetime-trigger:focus-visible,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.ui-datetime-trigger--mode-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
+.ui-datetime-trigger--mode-trigger[aria-expanded=true]>.ui-datetime-icon{color:var(--text)}
+.ui-datetime-trigger[aria-invalid=true]{border-color:var(--danger)}
+.ui-datetime-trigger[aria-invalid=true]:focus-visible,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true][aria-expanded=true]{outline-color:var(--danger);border-color:transparent}
+.ui-datetime-trigger:disabled,.ui-datetime-trigger[data-disabled=true]{opacity:.45;cursor:not-allowed}
+@media(max-width:760px){.ui-datetime-trigger{--ui-datetime-pad-x:5px}}
+.ui-datetime-popover{--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;width:max-content;max-width:calc(100vw - 16px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 8px 28px #0002);z-index:var(--layer-menu);overflow:hidden;font-variant-numeric:tabular-nums;animation:popup-appear var(--duration-popup) ease-out}
+.ui-datetime-popover[popover]:not(:popover-open){display:none}
+.ui-datetime-body{display:flex;align-items:stretch}
+.ui-datetime-presets{width:118px;padding:12px 8px;border-right:1px solid var(--line);background:color-mix(in srgb,var(--side) 60%,var(--bg));display:flex;flex-direction:column;gap:3px;flex-shrink:0}
+.ui-datetime-preset{display:flex;align-items:center;width:100%;min-height:32px;padding:5px 8px;border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-size:var(--control-font-size-md);line-height:1.3;text-align:left;white-space:nowrap;cursor:pointer}
+@media(hover:hover) and (pointer:fine){.ui-datetime-preset:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
+.ui-datetime-preset:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.ui-datetime-preset:disabled{opacity:.35;cursor:not-allowed}
+.ui-datetime-content{width:326px;display:flex;flex-direction:column}
+.ui-datetime-calendar{width:326px;padding:12px;display:flex;flex-direction:column}
+.ui-datetime-cal-head{display:flex;align-items:center;justify-content:space-between;gap:6px;height:30px;margin-bottom:8px}
+.ui-datetime-month-label{font-size:var(--control-font-size-md);font-weight:600;color:var(--text)}
+.ui-datetime-nav-btn{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.ui-datetime-nav-btn>.ui-icon{width:14px;height:14px}
+@media(hover:hover) and (pointer:fine){.ui-datetime-nav-btn:hover:not(:disabled){background:var(--control-hover,var(--hover));color:var(--text)}}
+.ui-datetime-nav-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.ui-datetime-weekdays{display:grid;grid-template-columns:repeat(7,var(--dt-cell-w));column-gap:var(--dt-col-gap);margin-bottom:6px}
+.ui-datetime-weekdays span{height:20px;display:grid;place-items:center;font-size:.78571rem;font-weight:500;color:var(--muted)}
+.ui-datetime-days{display:grid;grid-template-columns:repeat(7,var(--dt-cell-w));column-gap:var(--dt-col-gap);row-gap:var(--dt-row-gap)}
+.ui-datetime-day{display:inline-flex;align-items:center;justify-content:center;width:var(--dt-cell-w);height:var(--dt-cell-h);padding:0;border:0;border-radius:6px;background:transparent;color:var(--text);font-size:var(--control-font-size-sm);line-height:1;cursor:pointer}
+.ui-datetime-day.is-outside{color:var(--muted);opacity:.55}
+@media(hover:hover) and (pointer:fine){.ui-datetime-day:hover:not(:disabled,.is-selected){background:var(--control-hover,var(--hover))}}
+.ui-datetime-day:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.ui-datetime-day.is-today:not(.is-selected){box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--focus-ring) 65%,transparent);font-weight:600}
+.ui-datetime-day.is-selected{background:var(--surface-button-bg,var(--button-bg));color:var(--surface-button-text,var(--button-text));font-weight:600;opacity:1}
+@media(hover:hover) and (pointer:fine){.ui-datetime-day.is-selected:hover{background:var(--surface-button-hover,var(--button-hover))}}
+.ui-datetime-day:disabled{opacity:.28;cursor:not-allowed}
+.ui-datetime-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--side) 45%,var(--bg))}
+.ui-datetime-time-group{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.ui-datetime-time-label{display:inline-flex;align-items:center;gap:4px;font-size:var(--control-font-size-sm);font-weight:500;color:var(--muted);white-space:nowrap}
+.ui-datetime-time-label>.ui-icon{width:14px;height:14px}
+.ui-datetime-time-selects{display:inline-flex;align-items:center;gap:4px}
+.ui-datetime-time-select{width:80px;height:32px;min-height:32px;padding:0 10px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums}
+@media(hover:hover) and (pointer:fine){.ui-datetime-time-select:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+.ui-datetime-time-select:focus-visible,.ui-datetime-time-select[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover))}
+.ui-datetime-colon{font-size:var(--control-font-size-md);font-weight:600;color:var(--muted);user-select:none}
+.ui-datetime-confirm{flex-shrink:0}
+.ui-datetime-select-popup{font-variant-numeric:tabular-nums}
+@media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px;padding:0 8px}}
+@media(prefers-reduced-motion:reduce){.ui-datetime-popover{animation:none}}
 :is(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove):active:not(:disabled){opacity:.65}
 .error-text{color:var(--danger);white-space:pre-wrap}
 html{scrollbar-color:var(--muted) transparent}
@@ -1489,15 +1561,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .scheduled-send-attachments{margin:0 0 12px;color:var(--muted);font-size:.85714rem}
 .scheduled-send-field{display:flex;flex-direction:column;gap:7px}
 .scheduled-send-label{font-size:.85714rem;color:var(--muted)}
-/* 用户要求定时发送时间字段不显示右侧箭头，并按 DESIGN.md 普通单行 Input 规范统一为 36px 高度、10px/5px 左右内边距、1px 内描边焦点与完整状态；点击字段打开选择器的行为在 scheduled-message.js 中保留。 */
-.scheduled-send-input{appearance:none;-webkit-appearance:none;width:100%;min-width:60px;height:36px;min-height:36px;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;cursor:pointer}
-@media(hover:hover) and (pointer:fine){.scheduled-send-input:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
-.scheduled-send-input:disabled{opacity:.45;cursor:not-allowed}
-:is(:root,:root[data-input-modality=pointer]) .scheduled-send-input:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-.scheduled-send-input[aria-invalid=true]{border-color:var(--danger)}
-:is(:root,:root[data-input-modality=pointer]) .scheduled-send-input[aria-invalid=true]:focus{outline-color:var(--danger);border-color:transparent}
-.scheduled-send-input::-webkit-calendar-picker-indicator,.scheduled-send-input::-webkit-inner-spin-button{display:none}
-@media(max-width:760px){.scheduled-send-input{padding:0 5px}}
+/* 定时发送时间字段已统一接入 ui/datetime.js（.ui-datetime-trigger）；36px 高度、10px/5px 边距、1px 内描边与错误态由公共组件样式提供。 */
 .scheduled-send-hint,.scheduled-send-error{min-height:1.5em;margin:10px 0 0;font-size:.78571rem;color:var(--muted)}
 .scheduled-send-error{color:var(--danger)}
 .scheduled-send-actions{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}
