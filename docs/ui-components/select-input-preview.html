@@ -1,0 +1,1464 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-palette="elver" data-viewport="desktop" data-guides="off">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Elves Harness Select &amp; Input 组件效果总览</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --side: #f7f7f7;
+      --composer-bg: #ffffff;
+      --composer-hover: #f2f2f2;
+      --control-bg: #ffffff;
+      --control-hover: #f2f2f2;
+      --hover: #efefef;
+      --line: #e4e4e7;
+      --text: #3b3b3b;
+      --muted: #6f6f76;
+      --primary-bg: #171717;
+      --primary-text: #ffffff;
+      --primary-hover: #2f2f2f;
+      --primary-active: #0d0d0d;
+      --button-bg: #16a34a;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #16a34a 92%, #ffffff);
+      --button-active: color-mix(in srgb, #16a34a 88%, #ffffff);
+      --button-outline: transparent;
+      --focus-ring: #16a34a;
+      --danger: #d92d20;
+      --radius-control: 8px;
+      --radius-popup: 12px;
+      --font-size: 14px;
+      --control-font-size-lg: 14px;
+      --control-font-size-md: 13px;
+      --control-font-size-sm: 12px;
+      --menu-font-size: 13px;
+      --menu-description-font-size: 11px;
+      --menu-search-font-size: 12px;
+      --menu-padding: 4px;
+      --menu-item-height: 32px;
+      --menu-item-padding-block: 5px;
+      --menu-item-padding-inline: 10px;
+      --menu-item-gap: 8px;
+      --menu-label-gap: 4px;
+      --menu-item-described-height: calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2);
+      --popup-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+      --badge-ok-bg: #dcfce7;
+      --badge-ok-fg: #166534;
+      --badge-note-bg: #fef3c7;
+      --badge-note-fg: #92400e;
+      --guide-color: #ec4899;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #1e1e1e;
+      --side: #252526;
+      --composer-bg: #2a2a2d;
+      --composer-hover: #353539;
+      --control-bg: #2a2a2d;
+      --control-hover: #39393d;
+      --hover: #323234;
+      --line: #3a3a3d;
+      --text: #d4d4d8;
+      --muted: #9898a0;
+      --primary-bg: #ededed;
+      --primary-text: #171717;
+      --primary-hover: #d8d8d8;
+      --primary-active: #c4c4c4;
+      --danger: #ff7a72;
+      --popup-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.28);
+      --badge-ok-bg: rgba(34, 197, 94, 0.18);
+      --badge-ok-fg: #4ade80;
+      --badge-note-bg: rgba(245, 158, 11, 0.18);
+      --badge-note-fg: #fbbf24;
+      --guide-color: #f472b6;
+      color-scheme: dark;
+    }
+
+    html[data-palette="neutral"] {
+      --button-bg: var(--primary-bg);
+      --button-text: var(--primary-text);
+      --button-hover: var(--primary-hover);
+      --button-active: var(--primary-active);
+      --focus-ring: var(--text);
+    }
+
+    html[data-palette="blue"] {
+      --button-bg: #2563eb;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #2563eb 92%, #ffffff);
+      --button-active: color-mix(in srgb, #2563eb 88%, #ffffff);
+      --focus-ring: #2563eb;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+      background: var(--bg);
+      color: var(--text);
+      transition: background-color 200ms ease, color 200ms ease;
+    }
+
+    /* ==================== Topbar ==================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 16px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--bg) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-title { display: flex; align-items: center; gap: 10px; }
+    .topbar-title h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .pill-ok {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--badge-ok-bg);
+      color: var(--badge-ok-fg);
+      white-space: nowrap;
+    }
+    .pill-note {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--badge-note-bg);
+      color: var(--badge-note-fg);
+      white-space: nowrap;
+    }
+    .toolbar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--side);
+    }
+    .seg-group button {
+      height: 28px;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .seg-group button.active {
+      background: var(--bg);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-pill input { accent-color: var(--button-bg); }
+
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 24px 100px;
+      display: flex;
+      flex-direction: column;
+      gap: 30px;
+    }
+
+    .section { display: flex; flex-direction: column; gap: 14px; }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 16px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 8px;
+    }
+    .section-head h2 { margin: 0; font-size: 17px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; }
+    .section-head p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+    .box {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--side);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .sub-row { display: flex; flex-direction: column; gap: 8px; }
+    .sub-title { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+    .tier-item { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+    .tier-label { font-size: 11px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    .state-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 960px) { .state-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .state-grid { grid-template-columns: 1fr; } }
+    .state-cell {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .state-cell-title { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+    .err-msg { font-size: 11.5px; color: var(--danger); line-height: 1.4; }
+    .hint-msg { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+    html[data-viewport="mobile"] .two-col { grid-template-columns: 1fr; }
+    @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--bg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h3 { margin: 0; font-size: 14px; font-weight: 600; }
+    .field-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+    }
+    .field-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .field-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .field-copy strong { font-size: 13px; font-weight: 500; }
+    .field-copy span { font-size: 11.5px; color: var(--muted); }
+
+    /* ==================== Shared Icons ==================== */
+    /* 遵循 DESIGN.md 第 12.1 条：图标尺寸仅按图形规格设置（默认 16px，随字号控件 1em），不承担间距或居中布局职责。 */
+    .ui-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+    .ui-icon svg { width: 100%; height: 100%; display: block; }
+    .ui-icon[data-backend="claude"] { color: #d97757; }
+    .ui-icon[data-backend="antigravity"] { color: #3186ff; }
+    .ui-icon[data-backend="codex"] { color: var(--text); }
+    html[data-theme="dark"] .ui-icon[data-backend="codex"] { color: #ffffff; }
+
+    /* ==================== Harness Select Component (.select-trigger + .ui-popup + .ui-menu) ==================== */
+    .select-trigger {
+      --sel-height: 36px;
+      --sel-pad-x: 10px;
+      --sel-gap: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sel-gap);
+      width: 120px;
+      min-width: 60px;
+      max-width: 100%;
+      height: var(--sel-height);
+      min-height: var(--sel-height);
+      padding: 0 var(--sel-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      font-weight: 400;
+      line-height: 1.2;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .select-trigger--sm { --sel-height: 32px; font-size: var(--control-font-size-sm); }
+    .select-trigger--md { --sel-height: 36px; font-size: var(--control-font-size-md); }
+    .select-trigger--lg { --sel-height: 40px; font-size: var(--control-font-size-lg); }
+    .select-trigger--compact { --sel-pad-x: 5px; --sel-gap: 4px; }
+    .select-trigger .select-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .select-trigger > .ui-icon[data-backend] { flex: 0 0 1em; width: 1em; height: 1em; }
+    .select-trigger > .select-chevron { width: 12px; height: 12px; color: var(--muted); transition: transform 150ms ease, color 150ms ease; }
+    @media (hover: hover) and (pointer: fine) {
+      .select-trigger:hover:not(:disabled),
+      .select-trigger.is-hover:not(:disabled) { background: var(--composer-hover); }
+      .select-trigger:hover:not(:disabled) > .select-chevron,
+      .select-trigger.is-hover:not(:disabled) > .select-chevron { color: var(--text); }
+    }
+    .select-trigger:active:not(:disabled) { background: var(--hover); }
+    .select-trigger:focus-visible,
+    .select-trigger.is-focus,
+    .select-trigger[aria-expanded="true"] {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+      background: var(--composer-hover);
+    }
+    .select-trigger[aria-expanded="true"] > .select-chevron { transform: rotate(180deg); color: var(--text); }
+    .select-trigger[aria-invalid="true"] { border-color: var(--danger); }
+    .select-trigger[aria-invalid="true"]:is(:focus-visible, .is-focus, [aria-expanded="true"]) {
+      outline-color: var(--danger);
+      border-color: transparent;
+    }
+    .select-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
+    html[data-viewport="mobile"] .select-trigger { --sel-pad-x: 5px; --sel-gap: 4px; }
+
+    /* Harness Unified Menu Surface (.ui-popup.ui-menu) */
+    .ui-popup {
+      position: fixed;
+      z-index: 240;
+      display: flex;
+      flex-direction: column;
+      min-width: 120px;
+      max-width: calc(100vw - 16px);
+      max-height: 360px;
+      padding: var(--menu-padding);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-popup);
+      background: var(--control-bg);
+      color: var(--text);
+      box-shadow: var(--popup-shadow);
+      overflow: hidden;
+      animation: pop-in 150ms ease-out;
+    }
+    .ui-popup.is-static { position: relative; z-index: 1; animation: none; }
+    @keyframes pop-in {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .menu-search {
+      width: calc(100% - 8px);
+      flex-shrink: 0;
+      margin: var(--menu-padding);
+      padding: var(--menu-item-padding-block) 8px;
+      min-height: 32px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--menu-search-font-size);
+      outline: none;
+    }
+    .menu-search::placeholder { color: var(--muted); }
+    .menu-search:focus {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+    /* 与真实 Harness style.css 一致：列表采用常规块流/网格流内部滚动，菜单项 flex-shrink:0 防止被容器压扁，
+     * 同一菜单分组含下方描述项时，无描述项描述位留空但统一采用 --menu-item-described-height 不缩小高度。 */
+    .popup-list {
+      display: block;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      min-height: 0;
+    }
+    .model-options,
+    .effort-options {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: max-content;
+      align-content: start;
+      gap: 0;
+      min-width: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+    }
+    .model-options {
+      flex: 1 1 auto;
+      min-height: 0;
+      padding-bottom: var(--menu-padding);
+      border-bottom: 1px solid var(--line);
+    }
+    .effort-options {
+      flex-shrink: 0;
+      min-height: 0;
+      padding-top: var(--menu-padding);
+    }
+    .menu-item {
+      display: flex;
+      align-items: center;
+      gap: var(--menu-item-gap);
+      flex-shrink: 0;
+      width: 100%;
+      min-width: 0;
+      min-height: var(--menu-item-height);
+      padding: var(--menu-item-padding-block) var(--menu-item-padding-inline);
+      border: 0;
+      border-radius: var(--radius-control);
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--menu-font-size);
+      line-height: 1.4;
+      text-align: left;
+      cursor: pointer;
+    }
+    :is(.popup-list, .model-options, .effort-options):has(> .menu-item > .menu-item-label:not(.menu-item-label-inline) > .menu-description) > .menu-item {
+      min-height: var(--menu-item-described-height);
+    }
+    .menu-item:hover:not(:disabled) { background: var(--control-hover); }
+    .menu-item:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+    .menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+    .menu-item-icon { width: 1em; height: 1em; flex: 0 0 1em; }
+    .menu-item-label { display: flex; flex-direction: column; gap: var(--menu-label-gap); flex: 1; min-width: 0; }
+    .menu-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .menu-description { font-size: var(--menu-description-font-size); color: var(--muted); line-height: 1.5; }
+    .menu-check { width: 1em; height: 1em; flex: 0 0 1em; display: inline-flex; align-items: center; justify-content: center; font-size: 1em; }
+    .menu-separator { height: 1px; margin: var(--menu-padding) 0; background: var(--line); flex-shrink: 0; }
+    .menu-empty { margin: 0; padding: var(--menu-item-padding-block) var(--menu-item-padding-inline); font-size: 12px; color: var(--muted); }
+
+    /* ==================== Harness Ordinary Input (.ui-input / .ui-input-box) ==================== */
+    .ui-input {
+      --in-height: 36px;
+      --in-pad-x: 10px;
+      width: 100px;
+      min-width: 60px;
+      max-width: 100%;
+      height: var(--in-height);
+      min-height: var(--in-height);
+      padding: 0 var(--in-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      line-height: 1.4;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .ui-input--sm { --in-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-input--md { --in-height: 36px; font-size: var(--control-font-size-md); }
+    .ui-input--lg { --in-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-input--compact { --in-pad-x: 5px; }
+    .ui-input--full { width: 100%; }
+    .ui-input::placeholder { color: var(--muted); }
+    @media (hover: hover) and (pointer: fine) {
+      .ui-input:hover:not(:disabled, :focus),
+      .ui-input.is-hover:not(:disabled, :focus) { background: var(--composer-hover); }
+    }
+    .ui-input:focus,
+    .ui-input.is-focus {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+      transition-property: background-color, opacity;
+    }
+    .ui-input[aria-invalid="true"] { border-color: var(--danger); }
+    .ui-input[aria-invalid="true"]:is(:focus, .is-focus) {
+      outline-color: var(--danger);
+      border-color: transparent;
+    }
+    .ui-input:disabled { opacity: 0.45; cursor: not-allowed; }
+    .ui-input[readonly] { background: color-mix(in srgb, var(--side) 75%, var(--bg)); color: var(--muted); }
+    html[data-viewport="mobile"] .ui-input { --in-pad-x: 5px; }
+
+    /* Input with prefix / suffix action (search clear, password eye, unit suffix) */
+    .ui-input-wrap {
+      --in-height: 36px;
+      --in-pad-x: 10px;
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      width: 100%;
+      min-width: 60px;
+      height: var(--in-height);
+      min-height: var(--in-height);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-size: var(--control-font-size-md);
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .ui-input-wrap:hover:not([data-disabled="true"], :focus-within) { background: var(--composer-hover); }
+    .ui-input-wrap:focus-within {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+    .ui-input-wrap[aria-invalid="true"] { border-color: var(--danger); }
+    .ui-input-wrap[aria-invalid="true"]:focus-within { outline-color: var(--danger); border-color: transparent; }
+    .ui-input-wrap > input {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      height: 100%;
+      padding: 0 var(--in-pad-x);
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font-family: inherit;
+      font-size: inherit;
+      line-height: 1.4;
+      outline: none;
+    }
+    .ui-input-wrap > input::placeholder { color: var(--muted); }
+    .ui-input-prefix {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding-left: var(--in-pad-x);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .ui-input-prefix + input { padding-left: 6px; }
+    .ui-input-wrap:has(> .ui-input-action:not([hidden])) > input { padding-right: 0; }
+    .ui-input-suffix-text {
+      padding-right: var(--in-pad-x);
+      color: var(--muted);
+      font-size: 12px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    /* 后置图标到右内边框的 10px/5px 距离、图文间距与居中均由独立交互容器布局承担，与图标图形尺寸完全解耦；热区宽不低于 32px。 */
+    .ui-input-action {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      min-width: 32px;
+      height: 100%;
+      padding: 0 var(--in-pad-x) 0 8px;
+      border: 0;
+      border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .ui-input-action:hover { background: color-mix(in srgb, var(--text) 7%, transparent); color: var(--text); }
+    .ui-input-action:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+    .ui-input-action[hidden] { display: none; }
+    html[data-viewport="mobile"] .ui-input-wrap { --in-pad-x: 5px; }
+
+    .ui-textarea {
+      width: 100%;
+      min-height: 88px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      line-height: 1.55;
+      resize: vertical;
+    }
+    .ui-textarea:focus {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+
+    /* Shared Button & DateTime (for Section 4 four-component height parity!) */
+    .ui-button {
+      --ui-button-height: 36px;
+      --ui-button-pad-x: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-width: calc(var(--ui-button-height) * 1.5);
+      height: var(--ui-button-height);
+      min-height: var(--ui-button-height);
+      padding: 0 var(--ui-button-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--control-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      font-weight: 500;
+      line-height: 1.2;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .ui-button--sm { --ui-button-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-button--md { --ui-button-height: 36px; font-size: var(--control-font-size-md); }
+    .ui-button--lg { --ui-button-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-button--compact { --ui-button-pad-x: 5px; }
+    .ui-button--primary { background: var(--button-bg); color: var(--button-text); border-color: transparent; }
+    .ui-button--primary:hover { background: var(--button-hover); }
+    .ui-button--secondary:hover { background: var(--control-hover); }
+
+    .ui-datetime-demo {
+      --dt-height: 36px;
+      --dt-pad-x: 10px;
+      display: inline-flex;
+      align-items: center;
+      width: 190px;
+      height: var(--dt-height);
+      min-height: var(--dt-height);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      font-size: var(--control-font-size-md);
+      font-variant-numeric: tabular-nums;
+    }
+    .ui-datetime-demo--sm { --dt-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-datetime-demo--lg { --dt-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-datetime-demo--compact { --dt-pad-x: 5px; }
+    .ui-datetime-demo:focus-within { outline: 1px solid var(--focus-ring); outline-offset: -1px; border-color: transparent; }
+    .ui-datetime-demo > input {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      height: 100%;
+      padding: 0 0 0 var(--dt-pad-x);
+      border: 0;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: inherit;
+      font-variant-numeric: tabular-nums;
+      outline: none;
+    }
+    .ui-datetime-demo > button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      padding: 0 var(--dt-pad-x) 0 8px;
+      border: 0;
+      border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: inherit;
+      cursor: pointer;
+    }
+    .ui-datetime-demo > button > .ui-icon { flex: 0 0 1em; width: 1em; height: 1em; }
+    .ui-datetime-demo > button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 7%, transparent); }
+
+    /* Geometry guides */
+    html[data-guides="on"] .select-trigger,
+    html[data-guides="on"] .ui-input,
+    html[data-guides="on"] .ui-input-wrap,
+    html[data-guides="on"] .ui-datetime-demo,
+    html[data-guides="on"] .ui-button,
+    html[data-guides="on"] .ui-popup.is-static .menu-item {
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--guide-color) 60%, transparent);
+    }
+    .guide-note {
+      display: none;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--guide-color);
+    }
+    html[data-guides="on"] .guide-note { display: inline-block; }
+
+    .anatomy-flex { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+    .anatomy-col { display: flex; flex-direction: column; gap: 6px; }
+    .anatomy-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Elves Harness Select &amp; Input 组件效果总览</h1>
+      <span class="pill-ok">Select（ui/select.js）</span>
+      <span class="pill-ok">带单位数字框已落地（ui/input.js）</span>
+    </div>
+    <div class="toolbar-controls">
+      <div class="seg-group" role="group" aria-label="明暗主题">
+        <button type="button" data-theme-btn="light" class="active">浅色 Light</button>
+        <button type="button" data-theme-btn="dark">深色 Dark</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="主题色">
+        <button type="button" data-palette-btn="elver" class="active">默认绿</button>
+        <button type="button" data-palette-btn="neutral">中性黑/白</button>
+        <button type="button" data-palette-btn="blue">主题蓝</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视口模拟">
+        <button type="button" data-vp-btn="desktop" class="active">桌面宽屏</button>
+        <button type="button" data-vp-btn="mobile">窄屏 ≤760px</button>
+      </div>
+      <label class="toggle-pill">
+        <input type="checkbox" id="toggle-guides">
+        <span>显示几何标注</span>
+      </label>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. Select 组件：尺寸档位、省略与全状态 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>1. Select 组件（ui/select.js + ui/popup.js + ui/menu-parts.js）</h2>
+        <p>所有 Select 触发器均可点击展开真实主题菜单，支持方向键 / Home / End / Esc 与即时搜索</p>
+      </div>
+      <div class="box">
+        <div class="sub-row">
+          <div class="sub-title">A. 标准宽度档位（DESIGN.md：80 / 100 / 120 默认 / 160 / 200 / 240px；超长自动单行省略不跳宽）</div>
+          <div class="strip" id="select-widths"></div>
+          <span class="guide-note">标准档位按最长项实际外框选最小合适档，切换选项不跳宽；默认左右内边距 10px（窄屏/紧凑 5px）</span>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">B. 三档高度与紧凑内边距（32 / 36 默认 / 40px + 5px 紧凑）+ 品牌图标 / 自动搜索（≥9 项）</div>
+          <div class="strip" id="select-variants"></div>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">C. Select 触发器全状态矩阵（Default / Hover / Expanded / Focus / Error / Error+Focus / Disabled / Long Ellipsis）</div>
+          <div class="state-grid" id="select-states"></div>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">D. 下拉浮层（.ui-popup.ui-menu）典型形态静态展开直览</div>
+          <div class="anatomy-flex" id="select-menus-static"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Input 组件：尺寸档位、常见形态与全状态 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>2. Input 输入框（DESIGN.md 普通单行 Input 规范）</h2>
+        <p>所有输入框均可直接键入体验；对比单行宽度档位、搜索清除、密钥显隐、单位数字与多行文本</p>
+      </div>
+      <div class="box">
+        <div class="sub-row">
+          <div class="sub-title">A. 标准宽度档位（DESIGN.md：80 / 100 默认 / 120 / 160 / 200 / 240px，高 36px，内边距 10px/5px）</div>
+          <div class="strip" id="input-widths"></div>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">B. 三档高度与紧凑内边距（32 / 36 默认 / 40px + 5px 紧凑）</div>
+          <div class="strip" id="input-heights"></div>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">C. Input 全状态矩阵（Default / Placeholder / Hover / Focus / Error / Error+Focus / Readonly / Disabled）</div>
+          <div class="state-grid" id="input-states"></div>
+        </div>
+
+        <div class="sub-row">
+          <div class="sub-title">D. Harness 典型组合输入形态（侧栏搜索框 / API Key 显隐框 / 百分比数字框 / 多行提示词框）</div>
+          <div class="two-col">
+            <div class="card">
+              <h3>带图标与操作的单行输入</h3>
+              <div class="sub-row">
+                <span class="sub-title">侧栏搜索框（输入文字自动显示右侧清除按钮，高 36px）</span>
+                <div class="ui-input-wrap" id="demo-search-wrap">
+                  <span class="ui-input-prefix" id="demo-search-icon"></span>
+                  <input type="text" id="demo-search-input" placeholder="搜索会话名称或项目" value="Codex">
+                  <button type="button" class="ui-input-action" id="demo-search-clear" aria-label="清空搜索"></button>
+                </div>
+              </div>
+              <div class="sub-row">
+                <span class="sub-title">密钥 / 密码输入（右侧小眼睛切换明密文，高 36px）</span>
+                <div class="ui-input-wrap">
+                  <input type="password" id="demo-secret-input" placeholder="sk-..." value="sk-live-elves-20261201">
+                  <button type="button" class="ui-input-action" id="demo-secret-toggle" aria-label="显示或隐藏密钥"></button>
+                </div>
+              </div>
+              <div class="sub-row">
+                <span class="sub-title">带单位后缀数字框（如自动压缩阈值 50～98%）</span>
+                <div class="ui-input-wrap" style="width: 140px;">
+                  <input type="text" inputmode="numeric" value="85" aria-label="自动压缩阈值">
+                  <span class="ui-input-suffix-text">%</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>多行文本与设置表单行对照</h3>
+              <div class="sub-row">
+                <span class="sub-title">多行 Textarea（遵循第 50.1 条，支持纵向拉伸）</span>
+                <textarea class="ui-textarea" placeholder="输入每次执行时发送给模型的提示">每天 09:00 汇总昨日主分支提交与测试结果，列出待跟进风险项。</textarea>
+              </div>
+              <div class="field-row">
+                <div class="field-copy">
+                  <strong>默认会话实例</strong>
+                  <span>新建会话时优先选用的后端实例</span>
+                </div>
+                <div id="demo-setting-select"></div>
+              </div>
+              <div class="field-row">
+                <div class="field-copy">
+                  <strong>FRP 服务端口</strong>
+                  <span>固定 80px 宽度，单圈 1px 内描边焦点</span>
+                </div>
+                <input type="text" class="ui-input" style="width: 80px;" value="7000" aria-label="FRP 服务端口">
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 四件套同行等高总览 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>3. 四大基础控件同行等高总览（Input + Select + DateTime + Button）</h2>
+        <p>直观核对 DESIGN.md 第 39.4 条：同档位下四类控件实际外框高度像素级齐平（32 / 36 / 40px）</p>
+      </div>
+      <div class="box" id="four-family-parity"></div>
+    </section>
+  </main>
+
+  <script>
+    const ICONS = {
+      chevron: '<path d="m6 9 6 6 6-6"/>',
+      search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+      close: '<path d="m6 6 12 12M18 6 6 18"/>',
+      eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+      eyeOff: '<path d="m3 3 18 18M10.6 5.1A12 12 0 0 1 12 5c6.5 0 10 7 10 7a20 20 0 0 1-3.1 4.2M6.1 6.1A22 22 0 0 0 2 12s3.5 7 10 7a12 12 0 0 0 5.9-1.9M10 10a3 3 0 0 0 4 4"/>',
+      calendar: '<rect x="3" y="4.5" width="18" height="16.5" rx="2.5"/><path d="M8 2.5v4M16 2.5v4M3 9.5h18"/>',
+      codex: '<path d="M304.246 295.411V249.828C304.246 245.989 305.687 243.109 309.044 241.191L400.692 188.412C413.167 181.215 428.042 177.858 443.394 177.858C500.971 177.858 537.44 222.482 537.44 269.982C537.44 273.34 537.44 277.179 536.959 281.018L441.954 225.358C436.197 222 430.437 222 424.68 225.358L304.246 295.411ZM518.245 472.945V364.024C518.245 357.304 515.364 352.507 509.608 349.149L389.174 279.096L428.519 256.543C431.877 254.626 434.757 254.626 438.115 256.543L529.762 309.323C556.154 324.679 573.905 357.304 573.905 388.971C573.905 425.436 552.315 459.024 518.245 472.941V472.945ZM275.937 376.982L236.592 353.952C233.235 352.034 231.794 349.154 231.794 345.315V239.756C231.794 188.416 271.139 149.548 324.4 149.548C344.555 149.548 363.264 156.268 379.102 168.262L284.578 222.964C278.822 226.321 275.942 231.119 275.942 237.838V376.986L275.937 376.982ZM360.626 425.922L304.246 394.255V327.083L360.626 295.416L417.002 327.083V394.255L360.626 425.922ZM396.852 571.789C376.698 571.789 357.989 565.07 342.151 553.075L436.674 498.374C442.431 495.017 445.311 490.219 445.311 483.499V344.352L485.138 367.382C488.495 369.299 489.936 372.179 489.936 376.018V481.577C489.936 532.917 450.109 571.785 396.852 571.785V571.789ZM283.134 464.79L191.486 412.01C165.094 396.654 147.343 364.029 147.343 332.362C147.343 295.416 169.415 262.309 203.48 248.393V357.791C203.48 364.51 206.361 369.308 212.117 372.665L332.074 442.237L292.729 464.79C289.372 466.707 286.491 466.707 283.134 464.79ZM277.859 543.48C223.639 543.48 183.813 502.695 183.813 452.314C183.813 448.475 184.294 444.636 184.771 440.797L279.295 495.498C285.051 498.856 290.812 498.856 296.568 495.498L417.002 425.927V471.509C417.002 475.349 415.562 478.229 412.204 480.146L320.557 532.926C308.081 540.122 293.206 543.48 277.854 543.48H277.859ZM396.852 600.576C454.911 600.576 503.37 559.313 514.41 504.612C568.149 490.696 602.696 440.315 602.696 388.976C602.696 355.387 588.303 322.762 562.392 299.25C564.791 289.173 566.231 279.096 566.231 269.024C566.231 200.411 510.571 149.067 446.274 149.067C433.322 149.067 420.846 150.984 408.37 155.305C386.775 134.192 357.026 120.758 324.4 120.758C266.342 120.758 217.883 162.02 206.843 216.721C153.104 230.637 118.557 281.018 118.557 332.357C118.557 365.946 132.95 398.571 158.861 422.083C156.462 432.16 155.022 442.237 155.022 452.309C155.022 520.922 210.682 572.266 274.978 572.266C287.931 572.266 300.407 570.349 312.883 566.028C334.473 587.141 364.222 600.576 396.852 600.576Z" fill="currentColor" stroke="none"/>',
+      claude: '<path d="m12 2 .7 6.2 4.8-4-2.8 5.6 6.3-.3-5.5 3.1 5.1 3.7-6.2-1.1 2 6-4.2-4.7-1.5 6.1-.7-6.2-4.8 4 2.8-5.6-6.3.3 5.5-3.1-5.1-3.7 6.2 1.1-2-6 4.2 4.7Z"/>',
+      antigravity: '<path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="currentColor" stroke="none"/>',
+    };
+
+    function createIcon(name, className = "ui-icon") {
+      const span = document.createElement("span");
+      span.className = className;
+      if (["codex", "claude", "antigravity"].includes(name)) span.dataset.backend = name;
+      span.setAttribute("aria-hidden", "true");
+      const vb = name === "codex" ? "118.557 120.758 484.139 479.818" : "0 0 24 24";
+      span.innerHTML = `<svg viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ""}</svg>`;
+      return span;
+    }
+
+    /* ==================== Interactive Harness Select (mirrors ui/select.js + ui/popup.js) ==================== */
+    let activeSelect = null;
+
+    function closeSelect(restoreFocus = false) {
+      if (!activeSelect) return;
+      const cur = activeSelect;
+      activeSelect = null;
+      cur.trigger.setAttribute("aria-expanded", "false");
+      cur.menu.remove();
+      document.removeEventListener("pointerdown", cur.onOutside, true);
+      document.removeEventListener("keydown", cur.onKeyDown, true);
+      window.removeEventListener("resize", cur.reposition);
+      window.removeEventListener("scroll", cur.reposition, true);
+      if (restoreFocus && cur.trigger.isConnected && !cur.trigger.disabled) cur.trigger.focus({ preventScroll: true });
+    }
+
+    function buildMenuElement({ options, value, searchMode = "off", searchPlaceholder = "搜索选项", minWidth = 180, maxWidth = 350, isStatic = false, onPick = () => {} }) {
+      const menu = document.createElement("div");
+      menu.className = `ui-popup ui-menu ${isStatic ? "is-static" : ""}`;
+      menu.style.minWidth = `${minWidth}px`;
+      menu.style.maxWidth = `${maxWidth}px`;
+
+      const enabledCount = options.filter((o) => !o.disabled).length;
+      const showSearch = searchMode === "on" || (searchMode === "auto" && enabledCount > 8);
+      let query = "";
+      let searchInput = null;
+      if (showSearch) {
+        searchInput = document.createElement("input");
+        searchInput.type = "search";
+        searchInput.className = "menu-search";
+        searchInput.placeholder = searchPlaceholder;
+        searchInput.setAttribute("aria-label", searchPlaceholder);
+        menu.append(searchInput);
+      }
+
+      const list = document.createElement("div");
+      list.className = "popup-list";
+      list.setAttribute("role", "listbox");
+      menu.append(list);
+
+      let currentVal = value;
+      function renderList() {
+        list.replaceChildren();
+        const q = query.trim().toLowerCase();
+        const filtered = options.filter((o) => !q || `${o.label} ${o.description || ""}`.toLowerCase().includes(q));
+        if (!filtered.length) {
+          const empty = document.createElement("p");
+          empty.className = "menu-empty";
+          empty.textContent = "没有匹配的选项，请修改搜索条件";
+          list.append(empty);
+          return;
+        }
+        for (const opt of filtered) {
+          if (opt.separatorBefore) {
+            const sep = document.createElement("div");
+            sep.className = "menu-separator";
+            list.append(sep);
+          }
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "menu-item";
+          btn.setAttribute("role", "option");
+          btn.setAttribute("aria-selected", String(opt.value === currentVal));
+          btn.disabled = Boolean(opt.disabled);
+
+          if (opt.icon) btn.append(createIcon(opt.icon, "ui-icon menu-item-icon"));
+
+          const labels = document.createElement("span");
+          labels.className = "menu-item-label";
+          const nameEl = document.createElement("span");
+          nameEl.className = "menu-item-name";
+          nameEl.textContent = opt.label;
+          labels.append(nameEl);
+          if (opt.description) {
+            const desc = document.createElement("small");
+            desc.className = "menu-description";
+            desc.textContent = opt.description;
+            labels.append(desc);
+          }
+          btn.append(labels);
+
+          const chk = document.createElement("span");
+          chk.className = "menu-check";
+          chk.setAttribute("aria-hidden", "true");
+          chk.textContent = opt.value === currentVal ? "✓" : "";
+          btn.append(chk);
+
+          btn.addEventListener("click", () => {
+            if (btn.disabled) return;
+            currentVal = opt.value;
+            onPick(opt);
+            if (isStatic) renderList();
+          });
+          list.append(btn);
+        }
+      }
+
+      if (searchInput) {
+        searchInput.addEventListener("input", () => {
+          query = searchInput.value;
+          renderList();
+        });
+      }
+      renderList();
+      return { menu, searchInput, list };
+    }
+
+    function createSelectDemo({
+      label = "选择项",
+      options,
+      value,
+      width = "120px",
+      size = "md",
+      compact = false,
+      searchMode = "off",
+      searchPlaceholder = "搜索选项",
+      menuMinWidth = 180,
+      disabled = false,
+      invalid = false,
+      extraClass = "",
+      interactive = true,
+      expanded = false,
+    }) {
+      let currentValue = value;
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = [
+        "select-trigger",
+        `select-trigger--${size}`,
+        compact ? "select-trigger--compact" : "",
+        extraClass,
+      ].filter(Boolean).join(" ");
+      if (width) trigger.style.width = width;
+      trigger.setAttribute("aria-label", label);
+      trigger.setAttribute("aria-haspopup", "listbox");
+      trigger.setAttribute("aria-expanded", expanded ? "true" : "false");
+      if (invalid) trigger.setAttribute("aria-invalid", "true");
+      trigger.disabled = Boolean(disabled);
+
+      function renderTrigger() {
+        const selected = options.find((o) => o.value === currentValue) || options[0];
+        trigger.replaceChildren();
+        if (selected?.icon) trigger.append(createIcon(selected.icon, "ui-icon"));
+        const textEl = document.createElement("span");
+        textEl.className = "select-label";
+        textEl.textContent = selected ? selected.label : "";
+        trigger.append(textEl, createIcon("chevron", "ui-icon select-chevron"));
+      }
+      renderTrigger();
+
+      if (interactive) {
+        trigger.addEventListener("click", () => {
+          if (trigger.disabled) return;
+          if (activeSelect?.trigger === trigger) { closeSelect(true); return; }
+          closeSelect(false);
+
+          const { menu, searchInput, list } = buildMenuElement({
+            options,
+            value: currentValue,
+            searchMode,
+            searchPlaceholder,
+            minWidth: Math.max(menuMinWidth, trigger.offsetWidth),
+            onPick: (opt) => {
+              currentValue = opt.value;
+              renderTrigger();
+              closeSelect(true);
+            },
+          });
+
+          document.body.append(menu);
+          trigger.setAttribute("aria-expanded", "true");
+
+          const reposition = () => {
+            const rect = trigger.getBoundingClientRect();
+            const mw = menu.offsetWidth;
+            const mh = menu.offsetHeight;
+            const pad = 8;
+            let left = rect.left;
+            if (left + mw > window.innerWidth - pad) left = Math.max(pad, rect.right - mw);
+            let top = rect.bottom + 4;
+            if (top + mh > window.innerHeight - pad && rect.top - mh - 4 >= pad) top = rect.top - mh - 4;
+            menu.style.left = `${Math.round(left)}px`;
+            menu.style.top = `${Math.round(top)}px`;
+          };
+          reposition();
+          if (searchInput) searchInput.focus({ preventScroll: true });
+
+          const onOutside = (e) => {
+            if (menu.contains(e.target) || trigger.contains(e.target)) return;
+            closeSelect(false);
+          };
+          const onKeyDown = (e) => {
+            if (e.key === "Escape") { e.preventDefault(); closeSelect(true); return; }
+            const items = [...list.querySelectorAll("button:not(:disabled)")];
+            if (!items.length) return;
+            const idx = items.indexOf(document.activeElement);
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const next = items[(idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+              next?.focus({ preventScroll: true });
+              next?.scrollIntoView({ block: "nearest" });
+            }
+          };
+          document.addEventListener("pointerdown", onOutside, true);
+          document.addEventListener("keydown", onKeyDown, true);
+          window.addEventListener("resize", reposition);
+          window.addEventListener("scroll", reposition, true);
+          activeSelect = { trigger, menu, onOutside, onKeyDown, reposition };
+        });
+      }
+      return trigger;
+    }
+
+    /* ==================== Hydrate Demo Data ==================== */
+    const cadenceOpts = [
+      { value: "once", label: "一次性" },
+      { value: "daily", label: "每天" },
+      { value: "weekly", label: "每周" },
+      { value: "cron", label: "自定义 Cron" },
+    ];
+    const instanceOpts = [
+      { value: "codex:local", label: "Codex 本机", icon: "codex", description: "原生 Codex CLI" },
+      { value: "claude:wsl", label: "Claude (Ubuntu WSL)", icon: "claude", description: "原生 Claude CLI" },
+      { value: "antigravity:local", label: "Antigravity 本机", icon: "antigravity", description: "" },
+      { value: "claude:disabled", label: "Claude 备用（未就绪）", icon: "claude", disabled: true, description: "未检测到登录态" },
+    ];
+    // 真实设置/任务模型目录常存在部分项有描述、部分项无描述：无描述项留空但统一高度不缩矮。
+    const modelOpts = [
+      { value: "gpt-5.4", label: "gpt-5.4", description: "默认主力推理模型" },
+      { value: "gpt-5.4-mini", label: "gpt-5.4-mini", description: "" },
+      { value: "claude-opus-4-6", label: "claude-opus-4-6", description: "深度架构与复杂推理" },
+      { value: "claude-sonnet-4-6", label: "claude-sonnet-4-6", description: "" },
+      { value: "claude-haiku-4-5", label: "claude-haiku-4-5", description: "轻量高并发任务" },
+      { value: "gemini-3.1-pro", label: "gemini-3.1-pro", description: "百万上下文多模态" },
+      { value: "gemini-3.1-flash", label: "gemini-3.1-flash", description: "" },
+      { value: "o3", label: "o3", description: "高强度数学与规划" },
+      { value: "o4-mini", label: "o4-mini", description: "" },
+      { value: "custom-very-long-model", label: "claude-sonnet-4-6-20261130-extended-thinking-preview", description: "验证超长单行省略效果" },
+    ];
+    // 真实输入区模型菜单（#model-settings）：模型列表（单行 32px）+ 1px 分隔线 + 思考深度（单行 32px）
+    const composerModelOpts = [
+      { value: "gpt-5.4", label: "gpt-5.4" },
+      { value: "gpt-5.4-mini", label: "gpt-5.4-mini" },
+      { value: "claude-opus-4-6", label: "claude-opus-4-6" },
+      { value: "claude-sonnet-4-6", label: "claude-sonnet-4-6" },
+      { value: "claude-haiku-4-5", label: "claude-haiku-4-5" },
+      { value: "gemini-3.1-pro", label: "gemini-3.1-pro" },
+      { value: "gemini-3.1-flash", label: "gemini-3.1-flash" },
+      { value: "o3", label: "o3" },
+      { value: "o4-mini", label: "o4-mini" },
+    ];
+    const composerEffortOpts = [
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "Xhigh" },
+    ];
+
+    function buildComposerModelMenuDemo() {
+      const menu = document.createElement("div");
+      menu.className = "ui-popup ui-menu is-static";
+      menu.style.minWidth = "260px";
+      menu.style.maxWidth = "320px";
+
+      const searchInput = document.createElement("input");
+      searchInput.type = "search";
+      searchInput.className = "menu-search";
+      searchInput.placeholder = "搜索模型";
+      searchInput.setAttribute("aria-label", "搜索模型");
+      menu.append(searchInput);
+
+      const modelGroup = document.createElement("div");
+      modelGroup.className = "menu-group model-options";
+      modelGroup.setAttribute("role", "group");
+      modelGroup.setAttribute("aria-label", "模型");
+
+      const effortGroup = document.createElement("div");
+      effortGroup.className = "menu-group effort-options";
+      effortGroup.setAttribute("role", "group");
+      effortGroup.setAttribute("aria-label", "思考深度");
+
+      menu.append(modelGroup, effortGroup);
+
+      let query = "";
+      let selectedModel = "gpt-5.4";
+      let selectedEffort = "xhigh";
+
+      function makeChoice(opt, isSelected, onClick) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "menu-item";
+        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("aria-checked", String(isSelected));
+        const labels = document.createElement("span");
+        labels.className = "menu-item-label";
+        const nameEl = document.createElement("span");
+        nameEl.className = "menu-item-name";
+        nameEl.textContent = opt.label;
+        labels.append(nameEl);
+        const chk = document.createElement("span");
+        chk.className = "menu-check";
+        chk.setAttribute("aria-hidden", "true");
+        chk.textContent = isSelected ? "✓" : "";
+        btn.append(labels, chk);
+        btn.addEventListener("click", onClick);
+        return btn;
+      }
+
+      function render() {
+        modelGroup.replaceChildren();
+        const q = query.trim().toLowerCase();
+        const filtered = composerModelOpts.filter((o) => !q || o.label.toLowerCase().includes(q));
+        if (!filtered.length) {
+          const empty = document.createElement("p");
+          empty.className = "menu-empty";
+          empty.textContent = "没有匹配的模型，请修改搜索条件";
+          modelGroup.append(empty);
+        } else {
+          for (const opt of filtered) {
+            modelGroup.append(makeChoice(opt, opt.value === selectedModel, () => {
+              selectedModel = opt.value;
+              render();
+            }));
+          }
+        }
+        effortGroup.replaceChildren();
+        for (const opt of composerEffortOpts) {
+          effortGroup.append(makeChoice(opt, opt.value === selectedEffort, () => {
+            selectedEffort = opt.value;
+            render();
+          }));
+        }
+      }
+
+      searchInput.addEventListener("input", () => {
+        query = searchInput.value;
+        render();
+      });
+      render();
+      return menu;
+    }
+
+    // 1A: Select Width Tiers
+    const selectWidths = document.getElementById("select-widths");
+    for (const [w, tag, opts, val] of [
+      ["80px", "80px", [{ value: "09", label: "09 时" }, { value: "10", label: "10 时" }, { value: "23", label: "23 时" }], "09"],
+      ["100px", "100px", [{ value: "low", label: "Low" }, { value: "medium", label: "Medium" }, { value: "xhigh", label: "Xhigh" }], "xhigh"],
+      ["120px", "120px (默认)", cadenceOpts, "daily"],
+      ["160px", "160px", [{ value: "a", label: "浅色主题（默认）" }, { value: "b", label: "深色主题" }, { value: "c", label: "跟随系统" }], "a"],
+      ["200px", "200px", instanceOpts, "codex:local"],
+      ["240px", "240px (上限省略)", modelOpts, "custom-very-long-model"],
+    ]) {
+      const wrap = document.createElement("div");
+      wrap.className = "tier-item";
+      const lbl = document.createElement("span");
+      lbl.className = "tier-label";
+      lbl.textContent = tag;
+      wrap.append(lbl, createSelectDemo({ label: tag, width: w, options: opts, value: val, searchMode: opts.length > 8 ? "auto" : "off", menuMinWidth: opts.length > 8 ? 250 : 140 }));
+      selectWidths.append(wrap);
+    }
+
+    // 1B: Select Heights & Features
+    const selectVariants = document.getElementById("select-variants");
+    for (const [tag, cfg] of [
+      ["sm (32px)", { size: "sm", width: "120px", options: cadenceOpts, value: "once" }],
+      ["md (36px 默认)", { size: "md", width: "120px", options: cadenceOpts, value: "daily" }],
+      ["lg (40px)", { size: "lg", width: "120px", options: cadenceOpts, value: "weekly" }],
+      ["sm + compact (5px)", { size: "sm", compact: true, width: "100px", options: cadenceOpts, value: "daily" }],
+      ["带品牌图标 (200px)", { size: "md", width: "200px", options: instanceOpts, value: "claude:wsl", menuMinWidth: 240 }],
+      ["≥9 项自动搜索模型 (240px)", { size: "md", width: "240px", options: modelOpts, value: "gpt-5.4", searchMode: "auto", searchPlaceholder: "搜索模型", menuMinWidth: 250 }],
+    ]) {
+      const wrap = document.createElement("div");
+      wrap.className = "tier-item";
+      const lbl = document.createElement("span");
+      lbl.className = "tier-label";
+      lbl.textContent = tag;
+      wrap.append(lbl, createSelectDemo({ label: tag, ...cfg }));
+      selectVariants.append(wrap);
+    }
+
+    // 1C: Select States
+    const selectStates = document.getElementById("select-states");
+    for (const item of [
+      { title: "Default", cfg: { width: "100%", options: cadenceOpts, value: "daily" } },
+      { title: "Hover", cfg: { width: "100%", options: cadenceOpts, value: "daily", extraClass: "is-hover" } },
+      { title: "Expanded（已展开）", cfg: { width: "100%", options: cadenceOpts, value: "daily", expanded: true, interactive: false } },
+      { title: "Focus（1px 内描边）", cfg: { width: "100%", options: cadenceOpts, value: "daily", extraClass: "is-focus" } },
+      { title: "Error（失焦红框）", cfg: { width: "100%", options: cadenceOpts, value: "daily", invalid: true }, err: "请先选择有效的会话实例" },
+      { title: "Error + Focus（单圈红内描边）", cfg: { width: "100%", options: cadenceOpts, value: "daily", invalid: true, extraClass: "is-focus" }, err: "规则 42.1：不叠双层红框" },
+      { title: "Disabled（禁用态）", cfg: { width: "100%", options: cadenceOpts, value: "daily", disabled: true } },
+      { title: "超长省略（不撑宽）", cfg: { width: "100%", options: modelOpts, value: "custom-very-long-model", searchMode: "auto", menuMinWidth: 250 } },
+    ]) {
+      const cell = document.createElement("div");
+      cell.className = "state-cell";
+      cell.append(Object.assign(document.createElement("div"), { className: "state-cell-title", textContent: item.title }));
+      cell.append(createSelectDemo({ label: item.title, ...item.cfg }));
+      if (item.err) cell.append(Object.assign(document.createElement("span"), { className: "err-msg", textContent: item.err }));
+      selectStates.append(cell);
+    }
+
+    // 1D: Static Select Menus
+    const staticMenus = document.getElementById("select-menus-static");
+    for (const [caption, cfg] of [
+      ["普通单选菜单（无描述项留空 · 同组等高不缩矮 · 尾部 ✓）", { options: instanceOpts, value: "claude:wsl", searchMode: "off", minWidth: 240, maxWidth: 280 }],
+      ["设置/任务模型 Select（≥9 项自动搜索 · 有/无描述同高对齐）", { options: modelOpts, value: "gpt-5.4", searchMode: "auto", searchPlaceholder: "搜索模型", minWidth: 260, maxWidth: 320 }],
+    ]) {
+      const col = document.createElement("div");
+      col.className = "anatomy-col";
+      col.append(Object.assign(document.createElement("span"), { className: "anatomy-label", textContent: caption }));
+      col.append(buildMenuElement({ ...cfg, isStatic: true }).menu);
+      staticMenus.append(col);
+    }
+    {
+      const col = document.createElement("div");
+      col.className = "anatomy-col";
+      col.append(Object.assign(document.createElement("span"), { className: "anatomy-label", textContent: "输入区模型与思考深度菜单（#model-settings 实际双分区 · 32px 单行）" }));
+      col.append(buildComposerModelMenuDemo());
+      staticMenus.append(col);
+    }
+
+    // 2A: Input Width Tiers
+    const inputWidths = document.getElementById("input-widths");
+    for (const [w, tag, val] of [
+      ["80px", "80px", "7000"],
+      ["100px", "100px (默认)", "45221"],
+      ["120px", "120px", "0 9 * * 1-5"],
+      ["160px", "160px", "127.0.0.1"],
+      ["200px", "200px", "每日早报汇总"],
+      ["240px", "240px", "https://api.example.com/v1"],
+    ]) {
+      const wrap = document.createElement("div");
+      wrap.className = "tier-item";
+      wrap.append(Object.assign(document.createElement("span"), { className: "tier-label", textContent: tag }));
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "ui-input";
+      inp.style.width = w;
+      inp.value = val;
+      inp.setAttribute("aria-label", tag);
+      wrap.append(inp);
+      inputWidths.append(wrap);
+    }
+
+    // 2B: Input Heights
+    const inputHeights = document.getElementById("input-heights");
+    for (const [tag, cls, val] of [
+      ["sm (32px)", "ui-input ui-input--sm", "紧凑输入框"],
+      ["md (36px 默认)", "ui-input ui-input--md", "标准输入框"],
+      ["lg (40px)", "ui-input ui-input--lg", "大号输入框"],
+      ["sm + compact (5px)", "ui-input ui-input--sm ui-input--compact", "5px 边距"],
+    ]) {
+      const wrap = document.createElement("div");
+      wrap.className = "tier-item";
+      wrap.append(Object.assign(document.createElement("span"), { className: "tier-label", textContent: tag }));
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = cls;
+      inp.style.width = "160px";
+      inp.value = val;
+      inp.setAttribute("aria-label", tag);
+      wrap.append(inp);
+      inputHeights.append(wrap);
+    }
+
+    // 2C: Input States
+    const inputStates = document.getElementById("input-states");
+    for (const s of [
+      { title: "Default（已填值）", val: "每日检查 CI" },
+      { title: "Placeholder（占位提示）", val: "", ph: "例如：0 9 * * 1-5" },
+      { title: "Hover（悬停态）", val: "127.0.0.1", cls: "is-hover" },
+      { title: "Focus（1px 内描边）", val: "45221", cls: "is-focus" },
+      { title: "Error（失焦红框）", val: "99999", invalid: true, err: "端口需在 1～65535 之间" },
+      { title: "Error + Focus（单圈红内描边）", val: "99999", invalid: true, cls: "is-focus", err: "规则 42.1：不叠双层红框" },
+      { title: "Readonly（只读）", val: "http://127.0.0.1:45223", readonly: true },
+      { title: "Disabled（禁用态）", val: "不可修改字段", disabled: true },
+    ]) {
+      const cell = document.createElement("div");
+      cell.className = "state-cell";
+      cell.append(Object.assign(document.createElement("div"), { className: "state-cell-title", textContent: s.title }));
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = `ui-input ui-input--full ${s.cls || ""}`.trim();
+      inp.value = s.val;
+      if (s.ph) inp.placeholder = s.ph;
+      if (s.invalid) inp.setAttribute("aria-invalid", "true");
+      if (s.readonly) inp.readOnly = true;
+      if (s.disabled) inp.disabled = true;
+      inp.setAttribute("aria-label", s.title);
+      cell.append(inp);
+      if (s.err) cell.append(Object.assign(document.createElement("span"), { className: "err-msg", textContent: s.err }));
+      inputStates.append(cell);
+    }
+
+    // 2D: Interactive search & password & setting select
+    document.getElementById("demo-search-icon").append(createIcon("search", "ui-icon"));
+    const searchInput = document.getElementById("demo-search-input");
+    const searchClear = document.getElementById("demo-search-clear");
+    searchClear.append(createIcon("close", "ui-icon"));
+    const syncClear = () => { searchClear.hidden = !searchInput.value; };
+    syncClear();
+    searchInput.addEventListener("input", syncClear);
+    searchClear.addEventListener("click", () => { searchInput.value = ""; syncClear(); searchInput.focus(); });
+
+    const secretInput = document.getElementById("demo-secret-input");
+    const secretToggle = document.getElementById("demo-secret-toggle");
+    const syncEye = () => {
+      const shown = secretInput.type === "text";
+      secretToggle.replaceChildren(createIcon(shown ? "eyeOff" : "eye", "ui-icon"));
+    };
+    syncEye();
+    secretToggle.addEventListener("click", () => {
+      secretInput.type = secretInput.type === "password" ? "text" : "password";
+      syncEye();
+    });
+
+    document.getElementById("demo-setting-select").append(
+      createSelectDemo({ label: "默认会话实例", width: "200px", options: instanceOpts, value: "codex:local", menuMinWidth: 240 })
+    );
+
+    // 3: Four-component parity (Input + Select + DateTime + Button)
+    const parityBox = document.getElementById("four-family-parity");
+    for (const [label, size, compact] of [
+      ["sm (32px)", "sm", false],
+      ["md (36px 默认)", "md", false],
+      ["lg (40px)", "lg", false],
+      ["sm + compact (5px 边距)", "sm", true],
+    ]) {
+      const row = document.createElement("div");
+      row.className = "strip";
+      const tag = document.createElement("span");
+      tag.style.cssText = "width:155px;font-size:12px;color:var(--muted);flex-shrink:0;";
+      tag.textContent = label;
+
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = `ui-input ui-input--${size} ${compact ? "ui-input--compact" : ""}`;
+      inp.style.width = "160px";
+      inp.value = "每日早报汇总";
+      inp.setAttribute("aria-label", `${label} Input`);
+
+      const sel = createSelectDemo({ label: `${label} Select`, size, compact, width: "120px", options: cadenceOpts, value: "daily" });
+
+      const dt = document.createElement("div");
+      dt.className = `ui-datetime-demo ${size !== "md" ? "ui-datetime-demo--" + size : ""} ${compact ? "ui-datetime-demo--compact" : ""}`;
+      const dtIn = document.createElement("input");
+      dtIn.type = "text";
+      dtIn.value = "2026-12-01 09:30";
+      dtIn.setAttribute("aria-label", `${label} DateTime`);
+      const dtBtn = document.createElement("button");
+      dtBtn.type = "button";
+      dtBtn.setAttribute("aria-label", "打开日期选择器");
+      dtBtn.append(createIcon("calendar", "ui-icon"));
+      dt.append(dtIn, dtBtn);
+
+      const btnSec = document.createElement("button");
+      btnSec.type = "button";
+      btnSec.className = `ui-button ui-button--secondary ui-button--${size} ${compact ? "ui-button--compact" : ""}`;
+      btnSec.textContent = "重置";
+
+      const btnPri = document.createElement("button");
+      btnPri.type = "button";
+      btnPri.className = `ui-button ui-button--primary ui-button--${size} ${compact ? "ui-button--compact" : ""}`;
+      btnPri.textContent = "确定";
+
+      row.append(tag, inp, sel, dt, btnSec, btnPri);
+      parityBox.append(row);
+    }
+
+    // Topbar controls
+    document.querySelectorAll("[data-theme-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.documentElement.dataset.theme = btn.dataset.themeBtn;
+        document.querySelectorAll("[data-theme-btn]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-palette-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.documentElement.dataset.palette = btn.dataset.paletteBtn;
+        document.querySelectorAll("[data-palette-btn]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-vp-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeSelect(false);
+        document.documentElement.dataset.viewport = btn.dataset.vpBtn;
+        document.querySelectorAll("[data-vp-btn]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.getElementById("toggle-guides").addEventListener("change", (e) => {
+      document.documentElement.dataset.guides = e.target.checked ? "on" : "off";
+    });
+  </script>
+</body>
+</html>

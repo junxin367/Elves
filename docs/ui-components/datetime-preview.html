@@ -1,0 +1,2223 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-palette="elver" data-viewport="desktop" data-guides="off">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Elves Harness 统一日期时间组件（ui/datetime.js）定稿效果对比</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --side: #f7f7f7;
+      --card: #f9fafb;
+      --composer-bg: #ffffff;
+      --composer-hover: #f2f2f2;
+      --control-bg: #ffffff;
+      --control-hover: #f2f2f2;
+      --hover: #efefef;
+      --line: #e4e4e7;
+      --text: #3b3b3b;
+      --muted: #6f6f76;
+      --primary-bg: #171717;
+      --primary-text: #ffffff;
+      --primary-hover: #2f2f2f;
+      --primary-active: #0d0d0d;
+      --button-bg: #16a34a;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #16a34a 92%, #ffffff);
+      --button-active: color-mix(in srgb, #16a34a 88%, #ffffff);
+      --button-outline: transparent;
+      --accent-solid: #16a34a;
+      --accent-solid-hover: color-mix(in srgb, #16a34a 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #16a34a 88%, #ffffff);
+      --on-accent: #ffffff;
+      --danger: #d92d20;
+      --on-danger: #ffffff;
+      --focus-ring: #16a34a;
+      --radius-control: 8px;
+      --radius-popup: 12px;
+      --font-size: 14px;
+      --control-font-size-lg: 14px;
+      --control-font-size-md: 13px;
+      --control-font-size-sm: 12px;
+      --menu-font-size: 13px;
+      --popup-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+      --surface-badge-before-bg: #fef3c7;
+      --surface-badge-before-fg: #92400e;
+      --surface-badge-after-bg: #dcfce7;
+      --surface-badge-after-fg: #166534;
+      --guide-color: #ec4899;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #1e1e1e;
+      --side: #252526;
+      --card: #242426;
+      --composer-bg: #2a2a2d;
+      --composer-hover: #353539;
+      --control-bg: #2a2a2d;
+      --control-hover: #39393d;
+      --hover: #323234;
+      --line: #3a3a3d;
+      --text: #d4d4d8;
+      --muted: #9898a0;
+      --primary-bg: #ededed;
+      --primary-text: #171717;
+      --primary-hover: #d8d8d8;
+      --primary-active: #c4c4c4;
+      --danger: #ff7a72;
+      --on-danger: #1e1e1e;
+      --popup-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 2px 10px rgba(0, 0, 0, 0.28);
+      --surface-badge-before-bg: rgba(245, 158, 11, 0.18);
+      --surface-badge-before-fg: #fbbf24;
+      --surface-badge-after-bg: rgba(34, 197, 94, 0.18);
+      --surface-badge-after-fg: #4ade80;
+      --guide-color: #f472b6;
+      color-scheme: dark;
+    }
+
+    html[data-palette="neutral"] {
+      --button-bg: var(--primary-bg);
+      --button-text: var(--primary-text);
+      --button-hover: var(--primary-hover);
+      --button-active: var(--primary-active);
+      --accent-solid: #0f766e;
+      --accent-solid-hover: color-mix(in srgb, #0f766e 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #0f766e 88%, #ffffff);
+      --focus-ring: var(--text);
+    }
+
+    html[data-palette="blue"] {
+      --button-bg: #2563eb;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #2563eb 92%, #ffffff);
+      --button-active: color-mix(in srgb, #2563eb 88%, #ffffff);
+      --accent-solid: #2563eb;
+      --accent-solid-hover: color-mix(in srgb, #2563eb 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #2563eb 88%, #ffffff);
+      --focus-ring: #2563eb;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+      background: var(--bg);
+      color: var(--text);
+      transition: background-color 200ms ease, color 200ms ease;
+    }
+
+    /* ==================== Topbar ==================== */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 16px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--bg) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .topbar-title h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .topbar-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-badge-after-bg);
+      color: var(--surface-badge-after-fg);
+      white-space: nowrap;
+    }
+    .toolbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+    }
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--side);
+    }
+    .seg-group button {
+      height: 28px;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .seg-group button.active {
+      background: var(--bg);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-pill input { accent-color: var(--button-bg); }
+
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 24px 96px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 16px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 8px;
+    }
+    .section-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+    .section-head p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+    .spec-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 980px) { .spec-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 600px) { .spec-grid { grid-template-columns: 1fr; } }
+    .spec-card {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--side);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .spec-card h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+    .spec-card ul {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .spec-card code, .doc-table code {
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--text) 7%, transparent);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+    html[data-viewport="mobile"] .compare-grid { grid-template-columns: 1fr; }
+    @media (max-width: 960px) { .compare-grid { grid-template-columns: 1fr; } }
+
+    .panel-card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--side);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+    }
+    .panel-card-head strong { font-size: 13.5px; font-weight: 600; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-before { background: var(--surface-badge-before-bg); color: var(--surface-badge-before-fg); }
+    .badge-after { background: var(--surface-badge-after-bg); color: var(--surface-badge-after-fg); }
+    .panel-card-body {
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .panel-note {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .panel-note strong { color: var(--text); }
+
+    /* ==================== Harness Shared Icons, Buttons & Custom Select ==================== */
+    .ui-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .ui-icon svg { width: 100%; height: 100%; display: block; }
+
+    .ui-button {
+      --ui-button-height: 36px;
+      --ui-button-pad-x: 10px;
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      width: max-content;
+      min-width: calc(var(--ui-button-height) * 1.5);
+      max-width: 100%;
+      height: var(--ui-button-height);
+      min-height: var(--ui-button-height);
+      padding: 0 var(--ui-button-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--control-bg, var(--bg));
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      font-weight: 500;
+      line-height: 1.2;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .ui-button--sm { --ui-button-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-button--md { --ui-button-height: 36px; font-size: var(--control-font-size-md); }
+    .ui-button--lg { --ui-button-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-button--compact { --ui-button-pad-x: 5px; }
+    .ui-button--primary {
+      background: var(--button-bg);
+      color: var(--button-text);
+      border-color: var(--button-outline);
+    }
+    .ui-button--primary:hover:not(:disabled) { background: var(--button-hover); }
+    .ui-button--primary:active:not(:disabled) { background: var(--button-active); }
+    .ui-button--text { border-color: transparent; background: transparent; color: var(--text); }
+    .ui-button--text:hover:not(:disabled) { background: var(--control-hover); }
+    .ui-button--secondary:hover:not(:disabled) { background: var(--control-hover); }
+    .ui-button:focus-visible {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+    .ui-button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Authentic Harness Select Component (.select-trigger + .ui-popup) */
+    .select-trigger {
+      --sel-height: 36px;
+      --sel-pad-x: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      height: var(--sel-height);
+      min-height: var(--sel-height);
+      min-width: 60px;
+      padding: 0 var(--sel-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg, var(--bg));
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      font-weight: 400;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .select-trigger--sm { --sel-height: 32px; font-size: var(--control-font-size-sm); }
+    .select-trigger--md { --sel-height: 36px; font-size: var(--control-font-size-md); }
+    .select-trigger--lg { --sel-height: 40px; font-size: var(--control-font-size-lg); }
+    .select-trigger--compact { --sel-pad-x: 5px; }
+    .select-trigger .select-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .select-trigger > .ui-icon {
+      width: 12px;
+      height: 12px;
+      color: var(--muted);
+      transition: transform 150ms ease, color 150ms ease;
+    }
+    .select-trigger:hover:not(:disabled) { background: var(--composer-hover); }
+    .select-trigger:hover:not(:disabled) > .ui-icon { color: var(--text); }
+    .select-trigger:focus-visible,
+    .select-trigger[aria-expanded="true"] {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+      background: var(--composer-hover);
+    }
+    .select-trigger[aria-expanded="true"] > .ui-icon {
+      transform: rotate(180deg);
+      color: var(--text);
+    }
+    .select-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Authentic Harness Unified Menu Surface (.ui-popup) */
+    .ui-popup {
+      position: fixed;
+      z-index: 260;
+      display: flex;
+      flex-direction: column;
+      min-width: 96px;
+      max-height: 224px;
+      padding: 4px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-popup);
+      background: var(--control-bg);
+      color: var(--text);
+      box-shadow: var(--popup-shadow);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      font-variant-numeric: tabular-nums;
+      animation: dt-pop-in 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .ui-popup.is-static-menu {
+      position: relative;
+      z-index: 2;
+      animation: none;
+    }
+    .popup-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      min-height: 32px;
+      padding: 5px 10px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--menu-font-size);
+      line-height: 1.4;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .popup-option:hover:not(:disabled) { background: var(--control-hover); }
+    .popup-option:focus-visible {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+    }
+    .popup-option:disabled { opacity: 0.35; cursor: not-allowed; }
+    .popup-option-check {
+      width: 14px;
+      height: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--text);
+    }
+
+    .mock-input {
+      width: 100%;
+      height: 36px;
+      min-height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      line-height: 1.4;
+    }
+    .mock-input:focus {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+
+    /* ==================== BEFORE: Legacy Native DateTime Inputs ==================== */
+    .legacy-scheduled-send-input {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 100%;
+      min-width: 60px;
+      height: 36px;
+      min-height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    .legacy-scheduled-send-input::-webkit-calendar-picker-indicator,
+    .legacy-scheduled-send-input::-webkit-inner-spin-button { display: none; }
+    .legacy-scheduled-send-input:hover:not(:disabled, :focus) { background: var(--composer-hover); }
+    .legacy-scheduled-send-input:focus {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+    .legacy-scheduled-task-input {
+      width: 100%;
+      height: 36px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg);
+      color: var(--text);
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      line-height: 1.4;
+    }
+
+    /* ==================== AFTER: Unified .ui-datetime Component (Plan C + Left Presets + Custom Select) ==================== */
+    /* 1. Trigger */
+    .ui-datetime-trigger {
+      --ui-datetime-height: 36px;
+      --ui-datetime-pad-x: 10px;
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      min-width: 60px;
+      max-width: 100%;
+      height: var(--ui-datetime-height);
+      min-height: var(--ui-datetime-height);
+      padding: 0 var(--ui-datetime-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--composer-bg, var(--bg));
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--control-font-size-md);
+      font-weight: 400;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+    }
+    .ui-datetime-trigger--sm { --ui-datetime-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-datetime-trigger--md { --ui-datetime-height: 36px; font-size: var(--control-font-size-md); }
+    .ui-datetime-trigger--lg { --ui-datetime-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-datetime-trigger--compact { --ui-datetime-pad-x: 5px; }
+    .ui-datetime-trigger--w160 { width: 160px; }
+    .ui-datetime-trigger--w200 { width: 200px; }
+    .ui-datetime-value {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      line-height: 1.2;
+    }
+    .ui-datetime-trigger[data-empty="true"] .ui-datetime-value { color: var(--muted); }
+    .ui-datetime-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 1em;
+      width: 1em;
+      height: 1em;
+      color: var(--muted);
+      transition: color 160ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .ui-datetime-trigger:hover:not(:disabled),
+      .ui-datetime-trigger.is-hover:not(:disabled) { background: var(--composer-hover, var(--hover)); }
+      .ui-datetime-trigger:hover:not(:disabled) .ui-datetime-icon,
+      .ui-datetime-trigger.is-hover:not(:disabled) .ui-datetime-icon { color: var(--text); }
+    }
+    .ui-datetime-trigger:active:not(:disabled) { background: var(--hover); }
+    .ui-datetime-trigger:focus-visible,
+    .ui-datetime-trigger.is-focus,
+    .ui-datetime-trigger[aria-expanded="true"] {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+      transition-property: background-color, opacity;
+    }
+    .ui-datetime-trigger[aria-expanded="true"] { background: var(--composer-hover, var(--hover)); }
+    .ui-datetime-trigger[aria-expanded="true"] .ui-datetime-icon { color: var(--text); }
+    .ui-datetime-trigger[aria-invalid="true"] { border-color: var(--danger); }
+    .ui-datetime-trigger[aria-invalid="true"]:is(:focus-visible, .is-focus, [aria-expanded="true"]) {
+      outline-color: var(--danger);
+      border-color: transparent;
+    }
+    .ui-datetime-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
+    html[data-viewport="mobile"] .ui-datetime-trigger { --ui-datetime-pad-x: 5px; }
+    @media (max-width: 760px) { .ui-datetime-trigger { --ui-datetime-pad-x: 5px; } }
+
+    /* 2. Popover (Left Presets Sidebar + Right Calendar & Bottom Custom-Select Time Bar) */
+    .ui-datetime-popover {
+      --dt-cell-w: 38px;
+      --dt-cell-h: 28px;
+      --dt-col-gap: 6px;
+      --dt-row-gap: 3px;
+      display: flex;
+      flex-direction: column;
+      width: max-content;
+      max-width: calc(100vw - 16px);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-popup);
+      background: var(--control-bg, var(--bg));
+      color: var(--text);
+      box-shadow: var(--popup-shadow);
+      overflow: hidden;
+      font-variant-numeric: tabular-nums;
+      animation: dt-pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .ui-datetime-popover.is-floating { position: fixed; z-index: 220; }
+    .ui-datetime-popover.is-static { position: relative; animation: none; }
+    @keyframes dt-pop-in {
+      from { opacity: 0; transform: translateY(4px) scale(0.99); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @media (prefers-reduced-motion: reduce) { .ui-datetime-popover { animation: none; } }
+
+    .ui-datetime-body {
+      display: flex;
+      align-items: stretch;
+    }
+
+    /* Left Presets Sidebar (118px wide, no heading, spans full height beside calendar + time row) */
+    .ui-datetime-presets {
+      width: 118px;
+      padding: 12px 8px;
+      border-right: 1px solid var(--line);
+      background: color-mix(in srgb, var(--side) 60%, var(--bg));
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+    .ui-datetime-preset {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      min-height: 32px;
+      padding: 5px 8px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 400;
+      line-height: 1.3;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+    .ui-datetime-preset:hover:not(:disabled) { background: var(--control-hover); }
+    .ui-datetime-preset:focus-visible {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+    }
+    .ui-datetime-preset:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    /* Right Column: Calendar + Bottom Dual Custom Select Time Row */
+    .ui-datetime-content {
+      width: 326px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ui-datetime-calendar {
+      width: 326px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+    }
+    .ui-datetime-cal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      height: 30px;
+      margin-bottom: 8px;
+    }
+    .ui-datetime-month-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .ui-datetime-nav-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .ui-datetime-nav-btn:hover:not(:disabled) { background: var(--control-hover); color: var(--text); }
+    .ui-datetime-nav-btn:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+    .ui-datetime-weekdays {
+      display: grid;
+      grid-template-columns: repeat(7, var(--dt-cell-w));
+      column-gap: var(--dt-col-gap);
+      margin-bottom: 6px;
+    }
+    .ui-datetime-weekdays span {
+      height: 20px;
+      display: grid;
+      place-items: center;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .ui-datetime-days {
+      display: grid;
+      grid-template-columns: repeat(7, var(--dt-cell-w));
+      column-gap: var(--dt-col-gap);
+      row-gap: var(--dt-row-gap);
+    }
+    .ui-datetime-day {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: var(--dt-cell-w);
+      height: var(--dt-cell-h);
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      line-height: 1;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+    .ui-datetime-day.is-outside { color: var(--muted); opacity: 0.55; }
+    .ui-datetime-day:hover:not(:disabled, .is-selected) { background: var(--control-hover); }
+    .ui-datetime-day:focus-visible { outline: 1px solid var(--focus-ring); outline-offset: -1px; }
+    .ui-datetime-day.is-today:not(.is-selected) {
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--focus-ring) 65%, transparent);
+      font-weight: 600;
+    }
+    .ui-datetime-day.is-selected {
+      background: var(--button-bg);
+      color: var(--button-text);
+      font-weight: 600;
+      opacity: 1;
+    }
+    .ui-datetime-day.is-selected:hover { background: var(--button-hover); }
+    .ui-datetime-day:disabled { opacity: 0.28; cursor: not-allowed; }
+
+    /* Combined Bottom Action Bar inside right calendar column (326px wide): Time left-aligned + Confirm fixed right */
+    .ui-datetime-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-top: 1px solid var(--line);
+      background: color-mix(in srgb, var(--side) 45%, var(--bg));
+    }
+    .ui-datetime-time-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .ui-datetime-time-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .ui-datetime-time-selects {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .ui-datetime-time-select {
+      width: 80px;
+    }
+    .ui-datetime-colon {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      user-select: none;
+    }
+    .ui-datetime-confirm {
+      flex-shrink: 0;
+    }
+
+    /* Mobile narrow layout: left presets fold cleanly to top strip */
+    html[data-viewport="mobile"] .ui-datetime-body {
+      flex-direction: column;
+    }
+    html[data-viewport="mobile"] .ui-datetime-presets {
+      width: 100%;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
+    html[data-viewport="mobile"] .ui-datetime-preset {
+      width: auto;
+      min-height: 26px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--bg);
+      font-size: 11.5px;
+    }
+    html[data-viewport="mobile"] .ui-datetime-content,
+    html[data-viewport="mobile"] .ui-datetime-calendar {
+      width: min(326px, calc(100vw - 32px));
+    }
+
+    /* ==================== Geometry Guide Overlays ==================== */
+    .guide-tag {
+      display: none;
+      margin-top: 4px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--guide-color);
+    }
+    html[data-guides="on"] .guide-tag { display: inline-block; }
+    html[data-guides="on"] .ui-datetime-trigger {
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--guide-color) 55%, transparent);
+    }
+    html[data-guides="on"] .ui-datetime-presets,
+    html[data-guides="on"] .ui-datetime-calendar,
+    html[data-guides="on"] .ui-datetime-footer {
+      outline: 1px dashed var(--guide-color);
+      outline-offset: -1px;
+    }
+    html[data-guides="on"] .ui-datetime-day {
+      outline: 1px dotted color-mix(in srgb, var(--guide-color) 55%, transparent);
+    }
+
+    /* ==================== Mock Harness Dialogs & Forms ==================== */
+    .mock-dialog {
+      width: 100%;
+      max-width: 420px;
+      margin: 0 auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-popup);
+      background: var(--bg);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+    }
+    .mock-dialog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    .mock-dialog-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+    .mock-close {
+      display: inline-grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .mock-close:hover { background: var(--hover); color: var(--text); }
+    .mock-dialog-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .field-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .field-label { font-size: 12px; color: var(--muted); }
+    .field-hint { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
+    .field-error { margin: 0; min-height: 18px; font-size: 11.5px; color: var(--danger); }
+    .mock-dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 12px 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    .mock-editor {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mock-editor-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+    .mock-editor-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    html[data-viewport="mobile"] .mock-editor-grid { grid-template-columns: 1fr; }
+    .mock-editor-wide { grid-column: 1 / -1; }
+    .mock-editor-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 4px;
+    }
+
+    .matrix-box {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--side);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .matrix-row { display: flex; flex-direction: column; gap: 8px; }
+    .matrix-row-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .parity-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .state-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 960px) { .state-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .state-grid { grid-template-columns: 1fr; } }
+    .state-cell {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .state-cell-title { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+
+    .anatomy-grid { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+    .anatomy-item { display: flex; flex-direction: column; gap: 8px; }
+    .anatomy-caption { font-size: 12px; font-weight: 600; color: var(--muted); }
+
+    .doc-table {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      overflow: hidden;
+      font-size: 12.5px;
+      background: var(--bg);
+    }
+    .doc-table th, .doc-table td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    .doc-table th { background: var(--side); font-weight: 600; color: var(--text); }
+    .doc-table tr:last-child td { border-bottom: 0; }
+    .inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Elves Harness 统一日期时间组件（ui/datetime.js）</h1>
+      <span class="topbar-badge">方案 C 定稿 · 左侧快捷栏 + 自定义 Select 组件</span>
+    </div>
+    <div class="toolbar-controls">
+      <div class="seg-group" role="group" aria-label="明暗主题">
+        <button type="button" data-set-theme="light" class="active">浅色 Light</button>
+        <button type="button" data-set-theme="dark">深色 Dark</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="按钮配色">
+        <button type="button" data-set-palette="elver" class="active">默认绿</button>
+        <button type="button" data-set-palette="neutral">中性黑/白</button>
+        <button type="button" data-set-palette="blue">主题蓝</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视口模拟">
+        <button type="button" data-set-viewport="desktop" class="active">桌面宽屏</button>
+        <button type="button" data-set-viewport="mobile">窄屏 ≤760px</button>
+      </div>
+      <label class="toggle-pill">
+        <input type="checkbox" id="toggle-guides">
+        <span>显示几何标注</span>
+      </label>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. 定稿规范总览 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>1. 定稿方案总览（方案 C + 左侧快捷栏 + 公共 Select 组件）</h2>
+        <p>遵循根 DESIGN.md 第 39.3 / 39.4 / 42.1 / 42.2 / 50 / 55 / 113 条及 Elves 公共组件体系</p>
+      </div>
+      <div class="spec-grid">
+        <div class="spec-card">
+          <h3>左侧快捷选择栏（本次调整）</h3>
+          <ul>
+            <li>桌面端固定在日历左侧（<code>118px</code> 宽），纵向排列 <code>32px</code> 行高菜单项风格快捷项；超范围自动置灰。</li>
+            <li>无预设时自动隐藏左栏；<code>≤760px</code> 窄屏自动折叠到日历上方横向紧凑排列。</li>
+          </ul>
+        </div>
+        <div class="spec-card">
+          <h3>公共 Select 与确认同行（本次调整）</h3>
+          <ul>
+            <li>彻底不用原生 <code>&lt;select&gt;</code>；直接复用公共 <code>ui/select.js</code> + <code>ui/popup.js</code>（<code>80×32px</code> 触发器 + 主题化 <code>.ui-popup</code> 与 <code>✓</code> 勾选）。</li>
+            <li>时间选择（左对齐）与「确定」按钮（固定右侧）合并在底部同一行，全部严格 <code>32px</code> 等高；子下拉与 <code>Esc</code> 逐层收起不误关外层。</li>
+          </ul>
+        </div>
+        <div class="spec-card">
+          <h3>日历与触发器几何合规</h3>
+          <ul>
+            <li>日历区 <code>326×273px</code>（高小于宽），日期格 <code>38×28px</code>（宽大于高），列距 <code>6px</code> &gt; 行距 <code>3px</code>，整体宽仅 <code>446px</code>。</li>
+            <li>触发器三档 <code>32 / 36(默认) / 40px</code>，默认 <code>10px</code>、紧凑/窄屏 <code>5px</code> 边距，右侧 <code>1em</code> 线性日历图标。</li>
+          </ul>
+        </div>
+        <div class="spec-card">
+          <h3>状态、焦点与无障碍</h3>
+          <ul>
+            <li>聚焦、展开、错误聚焦均用 <code>1px</code> 内描边（外框尺寸不跳动，不叠双层红框）。</li>
+            <li>浮层内不堆砌格式/时区/范围说明文字（范围由禁用态与业务字段提示表达）；<code>Esc</code> 逐层关闭（先关子下拉，再撤销并回焦触发器）。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 定稿浮层静态展开直览 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>2. 定稿浮层直览（左侧快捷栏 + 右侧日历 + 底部双自定义 Select · 均可直接点击）</h2>
+        <p>点击下方「小时 / 分钟」下拉触发器即可打开真实 Elves 主题化自定义菜单，键盘方向键与 Esc 均可体验</p>
+      </div>
+      <div class="matrix-box">
+        <div class="anatomy-grid">
+          <div class="anatomy-item">
+            <div class="anatomy-caption">A. 定时发送模式（24h 限制 · 总宽 446px · 可直接点选左侧快捷项、日历及底部双 Select）</div>
+            <div id="static-send-popover"></div>
+            <span class="guide-tag">左栏 118px + 日历 326px = 446px · 日期格 38×28px · 时/分 Select 均为 80×32px 公共组件</span>
+          </div>
+          <div class="anatomy-item">
+            <div class="anatomy-caption">B. 定时任务模式（不限 24h · 跨月自由选择 + 任务快捷预设）</div>
+            <div id="static-task-popover"></div>
+            <span class="guide-tag">同一套 ui/datetime.js，按业务参数切换预设与范围边界</span>
+          </div>
+          <div class="anatomy-item">
+            <div class="anatomy-caption">C. 仅日期模式（无预设时自动隐藏左栏 · 单月 326px）</div>
+            <div id="static-date-popover"></div>
+            <span class="guide-tag">无 presets 时自动收为 326px 单栏 · 点击日期即提交</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 场景一：定时发送弹窗 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>3. 场景一前后对比：定时发送弹窗（scheduled-message.js）</h2>
+        <p>点击改造后「发送时间」触发器，可完整体验左侧快捷项 + 日历 + 自定义 Select 时分联动</p>
+      </div>
+      <div class="compare-grid">
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>改造前（现行原生 &lt;input type="datetime-local"&gt;）</strong>
+            <span class="badge badge-before">Before</span>
+          </div>
+          <div class="panel-card-body">
+            <div class="mock-dialog">
+              <div class="mock-dialog-head">
+                <h3>定时发送</h3>
+                <button type="button" class="mock-close" aria-label="关闭" id="legacy-close-icon"></button>
+              </div>
+              <div class="mock-dialog-body">
+                <label class="field-stack">
+                  <span class="field-label">发送时间</span>
+                  <input type="datetime-local" class="legacy-scheduled-send-input" id="legacy-send-input" aria-label="发送时间">
+                </label>
+                <p class="field-hint">可设置当前时间起未来 24 小时内的时间</p>
+                <p class="field-error"></p>
+              </div>
+              <div class="mock-dialog-actions">
+                <button type="button" class="ui-button ui-button--text ui-button--md">取消</button>
+                <button type="button" class="ui-button ui-button--primary ui-button--md">确定</button>
+              </div>
+            </div>
+            <p class="panel-note">
+              <strong>现行痛点：</strong>
+              触发器隐藏箭头后缺少日期视觉提示；点击打开的是系统原生弹窗，无法跟随主题，不展示 24h 范围与时区，且无快捷选项。
+            </p>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>改造后（ui/datetime.js 统一组件 · 可点击体验）</strong>
+            <span class="badge badge-after">After</span>
+          </div>
+          <div class="panel-card-body">
+            <div class="mock-dialog">
+              <div class="mock-dialog-head">
+                <h3>定时发送</h3>
+                <button type="button" class="mock-close" aria-label="关闭" id="after-close-icon"></button>
+              </div>
+              <div class="mock-dialog-body">
+                <div class="field-stack">
+                  <span class="field-label">发送时间</span>
+                  <div id="after-send-slot"></div>
+                  <span class="guide-tag">36px 高 · 10px/5px 边距 · 1em 线性日历图标</span>
+                </div>
+                <p class="field-hint">可设置当前时间起未来 24 小时内的时间</p>
+                <p class="field-error" id="after-send-error"></p>
+                <div class="inline-actions">
+                  <button type="button" class="ui-button ui-button--secondary ui-button--sm" id="toggle-send-error">模拟范围校验错误态</button>
+                </div>
+              </div>
+              <div class="mock-dialog-actions">
+                <button type="button" class="ui-button ui-button--text ui-button--md">取消</button>
+                <button type="button" class="ui-button ui-button--primary ui-button--md">确定</button>
+              </div>
+            </div>
+            <p class="panel-note">
+              <strong>改造收益：</strong>
+              左侧快捷项一键选中常用时间；右侧日历 + 底部 <code>ui/select.js</code> 自定义时分下拉全程跟随主题；超 24h 的日期与下拉选项自动禁用。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 场景二：定时任务编辑器 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>4. 场景二前后对比：定时任务编辑器（scheduled-tasks.js）</h2>
+        <p>触发器与同行的「执行计划」自定义 Select 严格 36px 等高，展开后内部时分下拉与外层 Select 视觉 100% 同源</p>
+      </div>
+      <div class="compare-grid">
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>改造前（现行 .scheduled-input 原生控件）</strong>
+            <span class="badge badge-before">Before</span>
+          </div>
+          <div class="panel-card-body">
+            <div class="mock-editor">
+              <div class="mock-editor-head"><h3>新建任务</h3></div>
+              <div class="mock-editor-grid">
+                <div class="field-stack mock-editor-wide">
+                  <span class="field-label">任务名称</span>
+                  <input class="mock-input" type="text" value="每日早报整理">
+                </div>
+                <div class="field-stack">
+                  <span class="field-label">执行计划</span>
+                  <button type="button" class="select-trigger select-trigger--md" style="width:100%"><span class="select-label">每天</span><span class="ui-icon" data-icon="chevron"></span></button>
+                </div>
+                <div class="field-stack">
+                  <span class="field-label">首次执行</span>
+                  <input type="datetime-local" class="legacy-scheduled-task-input" id="legacy-task-input">
+                </div>
+              </div>
+              <div class="mock-editor-actions">
+                <button type="button" class="ui-button ui-button--text ui-button--md">取消</button>
+                <button type="button" class="ui-button ui-button--primary ui-button--md">保存任务</button>
+              </div>
+            </div>
+            <p class="panel-note">
+              <strong>现行痛点：</strong>
+              原生日期图标风格与旁边 <code>ui/select.js</code> 割裂，缺乏统一 hover、内描边焦点及主题浮层。
+            </p>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-head">
+            <strong>改造后（ui/datetime.js 统一组件 · 可点击体验）</strong>
+            <span class="badge badge-after">After</span>
+          </div>
+          <div class="panel-card-body">
+            <div class="mock-editor">
+              <div class="mock-editor-head"><h3>新建任务</h3></div>
+              <div class="mock-editor-grid">
+                <div class="field-stack mock-editor-wide">
+                  <span class="field-label">任务名称</span>
+                  <input class="mock-input" type="text" value="每日早报整理">
+                </div>
+                <div class="field-stack">
+                  <span class="field-label">执行计划</span>
+                  <div id="after-task-mode-slot"></div>
+                </div>
+                <div class="field-stack" id="after-task-time-field">
+                  <span class="field-label">首次执行</span>
+                  <div id="after-task-slot"></div>
+                  <span class="guide-tag">与左侧自定义 Select 严格 36px 等高</span>
+                </div>
+                <div class="field-stack" id="after-task-cron-field" hidden>
+                  <span class="field-label">Cron 表达式</span>
+                  <input class="mock-input" type="text" placeholder="例如：0 9 * * 1-5" value="0 9 * * 1-5">
+                </div>
+              </div>
+              <div class="mock-editor-actions">
+                <button type="button" class="ui-button ui-button--text ui-button--md">取消</button>
+                <button type="button" class="ui-button ui-button--primary ui-button--md">保存任务</button>
+              </div>
+            </div>
+            <p class="panel-note">
+              <strong>改造收益：</strong>
+              与「执行计划」共用同一套 Select 视觉语言和 36px 高度；左侧提供任务常用时间快捷项，跨月选日期和改时分一步到位。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 触发器尺寸档位、同行等高与全状态矩阵 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>5. 触发器尺寸档位、同行等高与全状态矩阵</h2>
+        <p>三档高度 32 / 36 / 40px、紧凑 5px 边距及完整状态（均使用自定义 Select 同行对照）</p>
+      </div>
+      <div class="matrix-box">
+        <div class="matrix-row">
+          <div class="matrix-row-label">A. 三档高度与同行 Select / Button 等高对齐</div>
+          <div class="parity-strip" id="parity-sm"></div>
+          <div class="parity-strip" id="parity-md"></div>
+          <div class="parity-strip" id="parity-lg"></div>
+          <div class="parity-strip" id="parity-compact"></div>
+        </div>
+        <div class="matrix-row">
+          <div class="matrix-row-label">B. 触发器全状态矩阵</div>
+          <div class="state-grid" id="state-matrix"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 落地迁移清单 -->
+    <section class="section">
+      <div class="section-head">
+        <h2>6. 落地架构与迁移清单（确认后执行代码改造）</h2>
+        <p>严格复用 ui/select.js、ui/popup.js、ui/button.js、ui/icons.js，保持 ui/ 层无业务反向依赖</p>
+      </div>
+      <table class="doc-table">
+        <thead>
+          <tr>
+            <th style="width: 26%">文件</th>
+            <th style="width: 15%">类型</th>
+            <th>实现要点</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>assets/harness/ui/datetime.js</code></td>
+            <td><span class="badge badge-after">新增公共组件</span></td>
+            <td>内部时间选择直接调用 <code>selectControl</code> / <code>setSelectOptions</code> / <code>setSelectValue</code>（<code>ui/select.js</code>）；弹层采用独立顶层 <code>popover="manual"</code>，外部点击与 <code>Esc</code> 与 <code>ui/popup.js</code> 的 <code>activePopup</code> 协同，不互相误关。</td>
+          </tr>
+          <tr>
+            <td><code>assets/harness/ui/icons.js</code></td>
+            <td><span class="badge badge-after">补充图标</span></td>
+            <td>补充统一 <code>1.6</code> 线宽的 <code>calendar</code>、<code>chevronLeft</code>、<code>chevronRight</code> 矢量图标。</td>
+          </tr>
+          <tr>
+            <td><code>features/composer/scheduled-message.js</code></td>
+            <td><span class="badge badge-after">迁移替换</span></td>
+            <td>替换 <code>.scheduled-send-input</code>，接入 24h 实时边界与左侧快捷预设（<code>+15 分钟 / +1 小时 / +3 小时 / 明天 09:00</code>）。</td>
+          </tr>
+          <tr>
+            <td><code>features/scheduled-tasks.js</code></td>
+            <td><span class="badge badge-after">迁移替换</span></td>
+            <td>替换 <code>runAtInput</code>，接入任务快捷预设（<code>1 小时后 / 今天 18:00 / 明天 09:00 / 下周一 09:00</code>），清理独立原生日期样式。</td>
+          </tr>
+          <tr>
+            <td><code>features/composer/prompt-editor.js</code></td>
+            <td><span class="badge badge-before">明确豁免</span></td>
+            <td>编辑框内行内定时标签 <code>.inline-scheduled</code> 仍为富文本 token，点击唤起定时发送弹窗。</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    const ICONS = {
+      calendar: '<rect x="3" y="4.5" width="18" height="16.5" rx="2.5"/><path d="M8 2.5v4M16 2.5v4M3 9.5h18"/>',
+      clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+      chevron: '<path d="m6 9 6 6 6-6"/>',
+      chevronLeft: '<path d="m15 18-6-6 6-6"/>',
+      chevronRight: '<path d="m9 6 6 6-6 6"/>',
+      check: '<path d="m5 12 4 4L19 6"/>',
+      close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    };
+
+    function createIcon(name, className = "ui-icon", sizePx = null) {
+      const span = document.createElement("span");
+      span.className = className;
+      if (sizePx) span.style.cssText = `width:${sizePx}px;height:${sizePx}px;`;
+      span.setAttribute("aria-hidden", "true");
+      span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ""}</svg>`;
+      return span;
+    }
+
+    function pad2(n) { return String(n).padStart(2, "0"); }
+
+    function formatDisplay(ms, mode = "datetime") {
+      if (!Number.isFinite(ms) || ms <= 0) return "";
+      const d = new Date(ms);
+      const datePart = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      if (mode === "date") return datePart;
+      return `${datePart} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+
+    function formatNativeLocal(ms) {
+      if (!Number.isFinite(ms) || ms <= 0) return "";
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+
+    function timezoneSummary() {
+      const offsetMin = -new Date().getTimezoneOffset();
+      const sign = offsetMin >= 0 ? "+" : "-";
+      const absMin = Math.abs(offsetMin);
+      const hh = Math.floor(absMin / 60);
+      const mm = absMin % 60;
+      const utc = `UTC${sign}${hh}${mm ? ":" + pad2(mm) : ""}`;
+      let tz = "";
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+      return tz ? `${utc} (${tz})` : utc;
+    }
+
+    function clampToBounds(ms, minMs, maxMs) {
+      let next = ms;
+      if (Number.isFinite(minMs) && next < minMs) next = minMs;
+      if (Number.isFinite(maxMs) && next > maxMs) next = maxMs;
+      return next;
+    }
+
+    function isDayAllowed(y, m, d, minMs, maxMs) {
+      const s = new Date(y, m, d, 0, 0, 0, 0).getTime();
+      const e = new Date(y, m, d, 23, 59, 59, 999).getTime();
+      return (!Number.isFinite(minMs) || e >= minMs) && (!Number.isFinite(maxMs) || s <= maxMs);
+    }
+
+    function isHourAllowed(y, m, d, h, minMs, maxMs) {
+      const s = new Date(y, m, d, h, 0, 0, 0).getTime();
+      const e = new Date(y, m, d, h, 59, 59, 999).getTime();
+      return (!Number.isFinite(minMs) || e >= minMs) && (!Number.isFinite(maxMs) || s <= maxMs);
+    }
+
+    function isMinuteAllowed(y, m, d, h, min, minMs, maxMs) {
+      const t = new Date(y, m, d, h, min, 0, 0).getTime();
+      return (!Number.isFinite(minMs) || t >= minMs) && (!Number.isFinite(maxMs) || t <= maxMs);
+    }
+
+    /* ==================== Authentic Custom Select Popup Manager (mirrors ui/select.js + ui/popup.js) ==================== */
+    let activeSelectPopup = null;
+
+    function closeSelectPopup(restoreFocus = false) {
+      if (!activeSelectPopup) return;
+      const cur = activeSelectPopup;
+      activeSelectPopup = null;
+      cur.trigger.setAttribute("aria-expanded", "false");
+      cur.menu.remove();
+      document.removeEventListener("pointerdown", cur.onOutside, true);
+      document.removeEventListener("keydown", cur.onKeyDown, true);
+      window.removeEventListener("resize", cur.reposition);
+      window.removeEventListener("scroll", cur.reposition, true);
+      if (restoreFocus && cur.trigger.isConnected && !cur.trigger.disabled) {
+        cur.trigger.focus({ preventScroll: true });
+      }
+    }
+
+    function createCustomSelect({
+      label,
+      options,
+      value,
+      size = "sm",
+      compact = false,
+      className = "",
+      menuMinWidth = 104,
+      onChange = () => {},
+    }) {
+      let currentValue = String(value ?? "");
+      let currentOptions = options.map((o) => ({ ...o, value: String(o.value) }));
+
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = [
+        "select-trigger",
+        `select-trigger--${size}`,
+        compact ? "select-trigger--compact" : "",
+        className,
+      ].filter(Boolean).join(" ");
+      trigger.setAttribute("aria-label", label);
+      trigger.setAttribute("aria-haspopup", "listbox");
+      trigger.setAttribute("aria-expanded", "false");
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "select-label";
+      const chevronEl = createIcon("chevron");
+      trigger.append(labelEl, chevronEl);
+
+      function syncLabel() {
+        const hit = currentOptions.find((o) => o.value === currentValue) || currentOptions[0];
+        labelEl.textContent = hit ? hit.label : "";
+      }
+      syncLabel();
+
+      function openMenu() {
+        if (trigger.disabled) return;
+        if (activeSelectPopup?.trigger === trigger) {
+          closeSelectPopup(true);
+          return;
+        }
+        closeSelectPopup(false);
+
+        const menu = document.createElement("div");
+        menu.className = "ui-popup";
+        menu.setAttribute("role", "listbox");
+        menu.setAttribute("aria-label", label);
+        menu.style.minWidth = `${Math.max(menuMinWidth, trigger.offsetWidth)}px`;
+
+        let selectedBtn = null;
+        const buttons = [];
+
+        for (const opt of currentOptions) {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "popup-option";
+          item.setAttribute("role", "option");
+          const isSel = opt.value === currentValue;
+          item.setAttribute("aria-selected", isSel ? "true" : "false");
+          item.disabled = Boolean(opt.disabled);
+
+          const txt = document.createElement("span");
+          txt.textContent = opt.label;
+          const chk = document.createElement("span");
+          chk.className = "popup-option-check";
+          if (isSel) {
+            chk.append(createIcon("check", "ui-icon", 13));
+            selectedBtn = item;
+          }
+          item.append(txt, chk);
+          item.addEventListener("click", () => {
+            if (item.disabled) return;
+            const changed = opt.value !== currentValue;
+            currentValue = opt.value;
+            syncLabel();
+            closeSelectPopup(true);
+            if (changed) onChange(currentValue);
+          });
+          buttons.push(item);
+          menu.append(item);
+        }
+
+        document.body.append(menu);
+        trigger.setAttribute("aria-expanded", "true");
+
+        const reposition = () => {
+          const rect = trigger.getBoundingClientRect();
+          const mw = menu.offsetWidth;
+          const mh = menu.offsetHeight;
+          const pad = 8;
+          let left = rect.left;
+          if (left + mw > window.innerWidth - pad) left = Math.max(pad, rect.right - mw);
+          let top = rect.bottom + 4;
+          if (top + mh > window.innerHeight - pad && rect.top - mh - 4 >= pad) {
+            top = rect.top - mh - 4;
+          } else if (top + mh > window.innerHeight - pad) {
+            top = Math.max(pad, window.innerHeight - mh - pad);
+          }
+          menu.style.left = `${Math.round(left)}px`;
+          menu.style.top = `${Math.round(top)}px`;
+        };
+        reposition();
+
+        if (selectedBtn) {
+          menu.scrollTop = Math.max(0, selectedBtn.offsetTop - 88);
+          selectedBtn.focus({ preventScroll: true });
+        } else {
+          buttons.find((b) => !b.disabled)?.focus({ preventScroll: true });
+        }
+
+        const onOutside = (event) => {
+          if (menu.contains(event.target) || trigger.contains(event.target)) return;
+          closeSelectPopup(false);
+        };
+        const onKeyDown = (event) => {
+          const enabled = buttons.filter((b) => !b.disabled);
+          if (!enabled.length) return;
+          const idx = enabled.indexOf(document.activeElement);
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            closeSelectPopup(true);
+          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const delta = event.key === "ArrowDown" ? 1 : -1;
+            const next = enabled[(idx + delta + enabled.length) % enabled.length];
+            next?.focus({ preventScroll: true });
+            next?.scrollIntoView({ block: "nearest" });
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            enabled[0]?.focus({ preventScroll: true });
+            enabled[0]?.scrollIntoView({ block: "nearest" });
+          } else if (event.key === "End") {
+            event.preventDefault();
+            enabled.at(-1)?.focus({ preventScroll: true });
+            enabled.at(-1)?.scrollIntoView({ block: "nearest" });
+          }
+        };
+
+        document.addEventListener("pointerdown", onOutside, true);
+        document.addEventListener("keydown", onKeyDown, true);
+        window.addEventListener("resize", reposition);
+        window.addEventListener("scroll", reposition, true);
+
+        activeSelectPopup = { trigger, menu, onOutside, onKeyDown, reposition };
+      }
+
+      trigger.addEventListener("click", openMenu);
+      trigger.addEventListener("keydown", (event) => {
+        if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+          event.preventDefault();
+          openMenu();
+        }
+      });
+
+      trigger.setOptions = (nextOpts, nextVal = currentValue) => {
+        currentOptions = nextOpts.map((o) => ({ ...o, value: String(o.value) }));
+        currentValue = String(nextVal ?? "");
+        syncLabel();
+      };
+      trigger.setValue = (nextVal) => {
+        currentValue = String(nextVal ?? "");
+        syncLabel();
+      };
+      trigger.getValue = () => currentValue;
+
+      return trigger;
+    }
+
+    /* ==================== Floating DateTime Popover Manager ==================== */
+    let activeFloat = null;
+
+    function closeActivePopover({ restoreFocus = false, revert = false } = {}) {
+      if (!activeFloat) return;
+      const current = activeFloat;
+      if (activeSelectPopup && current.popover.contains(activeSelectPopup.trigger)) {
+        closeSelectPopup(false);
+      }
+      activeFloat = null;
+      if (revert && typeof current.onRevert === "function") current.onRevert();
+      current.trigger.setAttribute("aria-expanded", "false");
+      current.popover.remove();
+      document.removeEventListener("pointerdown", current.onOutside, true);
+      document.removeEventListener("keydown", current.onKeyDown, true);
+      window.removeEventListener("resize", current.reposition);
+      window.removeEventListener("scroll", current.reposition, true);
+      if (restoreFocus && current.trigger.isConnected && !current.trigger.disabled) {
+        current.trigger.focus({ preventScroll: true });
+      }
+    }
+
+    function buildDateTimePanel({
+      mode = "datetime",
+      valueMs = Date.now(),
+      minMs = null,
+      maxMs = null,
+      rangeHint = "",
+      presets = [],
+      isStatic = false,
+      onUpdate = () => {},
+      onDone = () => {},
+    }) {
+      const root = document.createElement("div");
+      root.className = `ui-datetime-popover ${isStatic ? "is-static" : "is-floating"}`;
+      root.setAttribute("role", "dialog");
+      root.setAttribute("aria-label", mode === "date" ? "选择日期" : "选择日期与时间");
+
+      let selectedMs = Number.isFinite(valueMs) && valueMs > 0 ? valueMs : clampToBounds(Date.now(), minMs, maxMs);
+      const initDate = new Date(selectedMs);
+      let viewYear = initDate.getFullYear();
+      let viewMonth = initDate.getMonth();
+
+      function emit(nextMs, closeAfter = false) {
+        selectedMs = clampToBounds(nextMs, minMs, maxMs);
+        const d = new Date(selectedMs);
+        viewYear = d.getFullYear();
+        viewMonth = d.getMonth();
+        onUpdate(selectedMs);
+        render();
+        if (closeAfter) onDone();
+      }
+
+      function render() {
+        if (activeSelectPopup && root.contains(activeSelectPopup.trigger)) {
+          closeSelectPopup(false);
+        }
+        root.replaceChildren();
+        const sel = new Date(selectedMs);
+        const selY = sel.getFullYear();
+        const selM = sel.getMonth();
+        const selD = sel.getDate();
+        const selH = sel.getHours();
+        const selMin = sel.getMinutes();
+        const now = new Date();
+
+        const body = document.createElement("div");
+        body.className = "ui-datetime-body";
+
+        /* 1. Left Presets Sidebar (no heading) */
+        if (presets.length > 0) {
+          const rail = document.createElement("div");
+          rail.className = "ui-datetime-presets";
+
+          for (const preset of presets) {
+            const targetMs = preset.resolve();
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "ui-datetime-preset";
+            btn.textContent = preset.label;
+            const outOfBounds = (Number.isFinite(minMs) && targetMs < minMs) || (Number.isFinite(maxMs) && targetMs > maxMs);
+            btn.disabled = outOfBounds;
+            btn.title = `${preset.label}（${formatDisplay(targetMs, mode)}）`;
+            btn.addEventListener("click", () => emit(targetMs, false));
+            rail.append(btn);
+          }
+          body.append(rail);
+        }
+
+        /* 2. Right Column: Calendar + Bottom Dual Custom Select Time Row */
+        const content = document.createElement("div");
+        content.className = "ui-datetime-content";
+
+        const cal = document.createElement("div");
+        cal.className = "ui-datetime-calendar";
+
+        const head = document.createElement("div");
+        head.className = "ui-datetime-cal-head";
+
+        const prevBtn = document.createElement("button");
+        prevBtn.type = "button";
+        prevBtn.className = "ui-datetime-nav-btn";
+        prevBtn.setAttribute("aria-label", "上个月");
+        prevBtn.append(createIcon("chevronLeft", "ui-icon", 14));
+        prevBtn.addEventListener("click", () => {
+          viewMonth -= 1;
+          if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
+          render();
+        });
+
+        const monthLabel = document.createElement("span");
+        monthLabel.className = "ui-datetime-month-label";
+        monthLabel.textContent = `${viewYear} 年 ${viewMonth + 1} 月`;
+
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "ui-datetime-nav-btn";
+        nextBtn.setAttribute("aria-label", "下个月");
+        nextBtn.append(createIcon("chevronRight", "ui-icon", 14));
+        nextBtn.addEventListener("click", () => {
+          viewMonth += 1;
+          if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
+          render();
+        });
+
+        head.append(prevBtn, monthLabel, nextBtn);
+
+        const weekdays = document.createElement("div");
+        weekdays.className = "ui-datetime-weekdays";
+        for (const w of ["一", "二", "三", "四", "五", "六", "日"]) {
+          const s = document.createElement("span");
+          s.textContent = w;
+          weekdays.append(s);
+        }
+
+        const daysGrid = document.createElement("div");
+        daysGrid.className = "ui-datetime-days";
+        daysGrid.setAttribute("role", "grid");
+
+        const firstOfMonth = new Date(viewYear, viewMonth, 1);
+        const startOffset = (firstOfMonth.getDay() + 6) % 7;
+        const gridStart = new Date(viewYear, viewMonth, 1 - startOffset);
+
+        for (let i = 0; i < 42; i++) {
+          const cellDate = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+          const cy = cellDate.getFullYear();
+          const cm = cellDate.getMonth();
+          const cd = cellDate.getDate();
+          const outside = cm !== viewMonth;
+          const isSelected = cy === selY && cm === selM && cd === selD;
+          const isToday = cy === now.getFullYear() && cm === now.getMonth() && cd === now.getDate();
+          const allowed = isDayAllowed(cy, cm, cd, minMs, maxMs);
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ui-datetime-day";
+          if (outside) btn.classList.add("is-outside");
+          if (isToday) btn.classList.add("is-today");
+          if (isSelected) btn.classList.add("is-selected");
+          btn.disabled = !allowed;
+          btn.textContent = String(cd);
+          btn.setAttribute("aria-label", `${cy}年${cm + 1}月${cd}日`);
+          btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+          btn.addEventListener("click", () => {
+            const candidate = new Date(cy, cm, cd, mode === "date" ? 0 : selH, mode === "date" ? 0 : selMin, 0, 0).getTime();
+            emit(candidate, mode === "date");
+          });
+          daysGrid.append(btn);
+        }
+
+        cal.append(head, weekdays, daysGrid);
+        content.append(cal);
+
+        /* 2. Combined Footer Row inside right column (aligned strictly with calendar width, never invading presets rail) */
+        if (mode === "datetime") {
+          const footer = document.createElement("div");
+          footer.className = "ui-datetime-footer";
+
+          const timeGroup = document.createElement("div");
+          timeGroup.className = "ui-datetime-time-group";
+
+          const timeLabel = document.createElement("span");
+          timeLabel.className = "ui-datetime-time-label";
+          timeLabel.append(createIcon("clock", "ui-icon", 14), document.createTextNode("时间"));
+
+          const selectsWrap = document.createElement("div");
+          selectsWrap.className = "ui-datetime-time-selects";
+
+          const hourOpts = Array.from({ length: 24 }, (_, h) => ({
+            value: String(h),
+            label: `${pad2(h)} 时`,
+            disabled: !isHourAllowed(selY, selM, selD, h, minMs, maxMs),
+          }));
+          const hourSelect = createCustomSelect({
+            label: "选择小时",
+            options: hourOpts,
+            value: String(selH),
+            size: "sm",
+            className: "ui-datetime-time-select",
+            menuMinWidth: 96,
+            onChange: (val) => {
+              const candidate = new Date(selY, selM, selD, Number(val), selMin, 0, 0).getTime();
+              emit(candidate, false);
+            },
+          });
+
+          const colon = document.createElement("span");
+          colon.className = "ui-datetime-colon";
+          colon.textContent = ":";
+
+          const minOpts = Array.from({ length: 60 }, (_, m) => ({
+            value: String(m),
+            label: `${pad2(m)} 分`,
+            disabled: !isMinuteAllowed(selY, selM, selD, selH, m, minMs, maxMs),
+          }));
+          const minSelect = createCustomSelect({
+            label: "选择分钟",
+            options: minOpts,
+            value: String(selMin),
+            size: "sm",
+            className: "ui-datetime-time-select",
+            menuMinWidth: 96,
+            onChange: (val) => {
+              const candidate = new Date(selY, selM, selD, selH, Number(val), 0, 0).getTime();
+              emit(candidate, false);
+            },
+          });
+
+          selectsWrap.append(hourSelect, colon, minSelect);
+          timeGroup.append(timeLabel, selectsWrap);
+
+          const doneBtn = document.createElement("button");
+          doneBtn.type = "button";
+          doneBtn.className = "ui-button ui-button--primary ui-button--sm ui-datetime-confirm";
+          doneBtn.textContent = "确定";
+          doneBtn.addEventListener("click", () => onDone());
+
+          footer.append(timeGroup, doneBtn);
+          content.append(footer);
+        }
+
+        body.append(content);
+        root.append(body);
+      }
+
+      render();
+      return root;
+    }
+
+    function createDateTimeTrigger({
+      id = "",
+      label = "选择日期时间",
+      mode = "datetime",
+      size = "md",
+      compact = false,
+      widthClass = "",
+      valueMs = null,
+      placeholder = "",
+      minMs = null,
+      maxMs = null,
+      rangeHint = "",
+      presets = [],
+      disabled = false,
+      invalid = false,
+      extraClass = "",
+      interactive = true,
+      onChange = null,
+    } = {}) {
+      let currentMs = valueMs;
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = [
+        "ui-datetime-trigger",
+        `ui-datetime-trigger--${size}`,
+        compact ? "ui-datetime-trigger--compact" : "",
+        widthClass,
+        extraClass,
+      ].filter(Boolean).join(" ");
+      if (id) trigger.id = id;
+      trigger.setAttribute("aria-label", label);
+      trigger.setAttribute("aria-haspopup", "dialog");
+      trigger.setAttribute("aria-expanded", "false");
+      if (invalid) trigger.setAttribute("aria-invalid", "true");
+      trigger.disabled = Boolean(disabled);
+
+      const valueEl = document.createElement("span");
+      valueEl.className = "ui-datetime-value";
+      const iconEl = createIcon("calendar", "ui-datetime-icon");
+      trigger.append(valueEl, iconEl);
+
+      function syncDisplay() {
+        const text = formatDisplay(currentMs, mode);
+        if (text) {
+          valueEl.textContent = text;
+          trigger.dataset.empty = "false";
+        } else {
+          valueEl.textContent = placeholder || (mode === "date" ? "YYYY-MM-DD" : "YYYY-MM-DD HH:mm");
+          trigger.dataset.empty = "true";
+        }
+      }
+      syncDisplay();
+
+      trigger.setValueMs = (ms) => { currentMs = ms; syncDisplay(); };
+      trigger.getValueMs = () => currentMs;
+      trigger.setInvalid = (flag) => {
+        if (flag) trigger.setAttribute("aria-invalid", "true");
+        else trigger.removeAttribute("aria-invalid");
+      };
+
+      if (interactive) {
+        trigger.addEventListener("click", () => {
+          if (trigger.disabled) return;
+          if (activeFloat?.trigger === trigger) {
+            closeActivePopover({ restoreFocus: true, revert: false });
+            return;
+          }
+          closeActivePopover({ restoreFocus: false, revert: false });
+          const snapshotMs = currentMs;
+          const popover = buildDateTimePanel({
+            mode,
+            valueMs: currentMs || clampToBounds(Date.now(), minMs, maxMs),
+            minMs,
+            maxMs,
+            rangeHint,
+            presets,
+            isStatic: false,
+            onUpdate: (nextMs) => {
+              currentMs = nextMs;
+              syncDisplay();
+              if (typeof onChange === "function") onChange(nextMs);
+            },
+            onDone: () => closeActivePopover({ restoreFocus: true, revert: false }),
+          });
+
+          document.body.append(popover);
+          trigger.setAttribute("aria-expanded", "true");
+
+          const reposition = () => {
+            const rect = trigger.getBoundingClientRect();
+            const pw = popover.offsetWidth;
+            const ph = popover.offsetHeight;
+            const pad = 8;
+            let left = rect.left;
+            if (left + pw > window.innerWidth - pad) left = Math.max(pad, rect.right - pw);
+            let top = rect.bottom + 4;
+            if (top + ph > window.innerHeight - pad && rect.top - ph - 4 >= pad) {
+              top = rect.top - ph - 4;
+            } else if (top + ph > window.innerHeight - pad) {
+              top = Math.max(pad, window.innerHeight - ph - pad);
+            }
+            popover.style.left = `${Math.round(left)}px`;
+            popover.style.top = `${Math.round(top)}px`;
+          };
+          reposition();
+
+          const onOutside = (event) => {
+            // Clicking inside a child custom Select dropdown MUST NOT close the outer DateTime popover!
+            if (popover.contains(event.target) || trigger.contains(event.target)) return;
+            if (activeSelectPopup?.menu.contains(event.target)) return;
+            closeActivePopover({ restoreFocus: false, revert: false });
+          };
+          const onKeyDown = (event) => {
+            if (event.key === "Escape") {
+              // If child custom Select menu is open, let it handle Esc first!
+              if (activeSelectPopup && popover.contains(activeSelectPopup.trigger)) return;
+              event.preventDefault();
+              closeActivePopover({ restoreFocus: true, revert: true });
+            }
+          };
+          document.addEventListener("pointerdown", onOutside, true);
+          document.addEventListener("keydown", onKeyDown, true);
+          window.addEventListener("resize", reposition);
+          window.addEventListener("scroll", reposition, true);
+
+          activeFloat = {
+            trigger,
+            popover,
+            reposition,
+            onOutside,
+            onKeyDown,
+            onRevert: () => {
+              currentMs = snapshotMs;
+              syncDisplay();
+              if (typeof onChange === "function") onChange(snapshotMs);
+            },
+          };
+        });
+      }
+
+      return trigger;
+    }
+
+    /* ==================== Hydrate Demo Page ==================== */
+    const nowMs = Date.now();
+    const min24h = Math.ceil((nowMs + 60_000) / 60_000) * 60_000;
+    const max24h = nowMs + 24 * 60 * 60 * 1000;
+    const defaultSendMs = Math.ceil((nowMs + 30 * 60_000) / 60_000) * 60_000;
+
+    function tomorrowAt(h, m) {
+      const d = new Date();
+      d.setDate(d.getDate() + 1);
+      d.setHours(h, m, 0, 0);
+      return d.getTime();
+    }
+    function todayAt(h, m) {
+      const d = new Date();
+      d.setHours(h, m, 0, 0);
+      return d.getTime();
+    }
+    function nextMondayAt(h, m) {
+      const d = new Date();
+      const delta = (8 - d.getDay()) % 7 || 7;
+      d.setDate(d.getDate() + delta);
+      d.setHours(h, m, 0, 0);
+      return d.getTime();
+    }
+
+    const sendPresets = [
+      { label: "+15 分钟", resolve: () => Math.ceil((Date.now() + 15 * 60_000) / 60_000) * 60_000 },
+      { label: "+1 小时", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 },
+      { label: "+3 小时", resolve: () => Math.ceil((Date.now() + 180 * 60_000) / 60_000) * 60_000 },
+      { label: "明天 09:00", resolve: () => tomorrowAt(9, 0) },
+    ];
+
+    const taskPresets = [
+      { label: "1 小时后", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 },
+      { label: "今天 18:00", resolve: () => todayAt(18, 0) },
+      { label: "明天 09:00", resolve: () => tomorrowAt(9, 0) },
+      { label: "下周一 09:00", resolve: () => nextMondayAt(9, 0) },
+    ];
+
+    document.getElementById("legacy-close-icon").append(createIcon("close", "ui-icon", 18));
+    document.getElementById("after-close-icon").append(createIcon("close", "ui-icon", 18));
+    document.querySelectorAll("[data-icon]").forEach((el) => {
+      el.replaceWith(createIcon(el.dataset.icon));
+    });
+
+    const legacySend = document.getElementById("legacy-send-input");
+    legacySend.min = formatNativeLocal(min24h);
+    legacySend.max = formatNativeLocal(max24h);
+    legacySend.value = formatNativeLocal(defaultSendMs);
+    legacySend.onclick = () => { if (typeof legacySend.showPicker === "function") try { legacySend.showPicker(); } catch {} };
+
+    const legacyTask = document.getElementById("legacy-task-input");
+    legacyTask.value = formatNativeLocal(tomorrowAt(9, 0));
+
+    // Section 2: Static Anatomy Views
+    document.getElementById("static-send-popover").append(
+      buildDateTimePanel({
+        mode: "datetime",
+        valueMs: defaultSendMs,
+        minMs: min24h,
+        maxMs: max24h,
+        rangeHint: "未来 24 小时内",
+        presets: sendPresets,
+        isStatic: true,
+      })
+    );
+    document.getElementById("static-task-popover").append(
+      buildDateTimePanel({
+        mode: "datetime",
+        valueMs: tomorrowAt(9, 0),
+        rangeHint: "支持跨月任意时间",
+        presets: taskPresets,
+        isStatic: true,
+      })
+    );
+    document.getElementById("static-date-popover").append(
+      buildDateTimePanel({
+        mode: "date",
+        valueMs: tomorrowAt(0, 0),
+        rangeHint: "任意日期",
+        presets: [],
+        isStatic: true,
+      })
+    );
+
+    // Section 3: Scheduled Send After
+    const sendErrorEl = document.getElementById("after-send-error");
+    const afterSendPicker = createDateTimeTrigger({
+      id: "after-send-picker",
+      label: "发送时间",
+      mode: "datetime",
+      size: "md",
+      valueMs: defaultSendMs,
+      minMs: min24h,
+      maxMs: max24h,
+      rangeHint: "未来 24 小时内",
+      presets: sendPresets,
+      onChange: () => {
+        afterSendPicker.setInvalid(false);
+        sendErrorEl.textContent = "";
+      },
+    });
+    document.getElementById("after-send-slot").append(afterSendPicker);
+
+    let sendErrActive = false;
+    document.getElementById("toggle-send-error").addEventListener("click", () => {
+      sendErrActive = !sendErrActive;
+      afterSendPicker.setInvalid(sendErrActive);
+      sendErrorEl.textContent = sendErrActive ? "请选择未来 24 小时内的时间" : "";
+      if (sendErrActive) afterSendPicker.focus({ preventScroll: true });
+    });
+
+    // Section 4: Scheduled Task After (using custom Select for 执行计划 too!)
+    const afterTaskPicker = createDateTimeTrigger({
+      id: "after-task-picker",
+      label: "首次执行时间",
+      mode: "datetime",
+      size: "md",
+      valueMs: tomorrowAt(9, 0),
+      rangeHint: "支持跨月任意时间",
+      presets: taskPresets,
+    });
+    document.getElementById("after-task-slot").append(afterTaskPicker);
+
+    const taskTimeField = document.getElementById("after-task-time-field");
+    const taskCronField = document.getElementById("after-task-cron-field");
+    const taskModeSelect = createCustomSelect({
+      label: "执行计划",
+      size: "md",
+      value: "daily",
+      options: [
+        { value: "once", label: "一次性" },
+        { value: "daily", label: "每天" },
+        { value: "weekly", label: "每周" },
+        { value: "cron", label: "自定义 Cron" },
+      ],
+      menuMinWidth: 160,
+      onChange: (val) => {
+        const isCron = val === "cron";
+        taskTimeField.hidden = isCron;
+        taskCronField.hidden = !isCron;
+      },
+    });
+    taskModeSelect.style.width = "100%";
+    document.getElementById("after-task-mode-slot").append(taskModeSelect);
+
+    // Section 5: Parity & States
+    function mountParityRow(containerId, size, compact, labelText) {
+      const box = document.getElementById(containerId);
+      const tag = document.createElement("span");
+      tag.style.cssText = "width:128px;font-size:12px;color:var(--muted);flex-shrink:0;";
+      tag.textContent = labelText;
+
+      const dt = createDateTimeTrigger({
+        label: labelText,
+        size,
+        compact,
+        widthClass: "ui-datetime-trigger--w200",
+        valueMs: defaultSendMs,
+        rangeHint: "任意日期时间",
+        presets: taskPresets,
+      });
+
+      const dateOnly = createDateTimeTrigger({
+        label: `${labelText} 仅日期`,
+        mode: "date",
+        size,
+        compact,
+        widthClass: "ui-datetime-trigger--w160",
+        valueMs: defaultSendMs,
+        rangeHint: "任意日期",
+      });
+
+      const sel = createCustomSelect({
+        label: "对照 Select",
+        size,
+        compact,
+        value: "daily",
+        options: [
+          { value: "once", label: "一次性" },
+          { value: "daily", label: "每天" },
+          { value: "weekly", label: "每周" },
+        ],
+        menuMinWidth: 120,
+      });
+      sel.style.width = "120px";
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ui-button ui-button--primary ui-button--${size} ${compact ? "ui-button--compact" : ""}`;
+      btn.textContent = "确定";
+
+      box.append(tag, dt, dateOnly, sel, btn);
+    }
+
+    mountParityRow("parity-sm", "sm", false, "sm (32px)");
+    mountParityRow("parity-md", "md", false, "md (36px 默认)");
+    mountParityRow("parity-lg", "lg", false, "lg (40px)");
+    mountParityRow("parity-compact", "sm", true, "sm + compact (5px)");
+
+    const stateMatrix = document.getElementById("state-matrix");
+    const states = [
+      { title: "Default（已选值）", opts: { valueMs: defaultSendMs } },
+      { title: "Empty（格式占位）", opts: { valueMs: null } },
+      { title: "Hover（悬停态）", opts: { valueMs: defaultSendMs, extraClass: "is-hover" } },
+      { title: "Expanded（弹层已展开）", opts: { valueMs: defaultSendMs, interactive: false }, after: (el) => el.setAttribute("aria-expanded", "true") },
+      { title: "Focus（1px 内描边）", opts: { valueMs: defaultSendMs, extraClass: "is-focus" } },
+      { title: "Error（失焦错误红框）", opts: { valueMs: defaultSendMs, invalid: true }, err: "请选择未来 24 小时内的时间" },
+      { title: "Error + Focus（单圈红内描边）", opts: { valueMs: defaultSendMs, invalid: true, extraClass: "is-focus" }, err: "规则 42.1：不叠双层边框" },
+      { title: "Disabled（禁用态）", opts: { valueMs: defaultSendMs, disabled: true } },
+    ];
+    for (const s of states) {
+      const cell = document.createElement("div");
+      cell.className = "state-cell";
+      const t = document.createElement("div");
+      t.className = "state-cell-title";
+      t.textContent = s.title;
+      const trig = createDateTimeTrigger({
+        label: s.title,
+        rangeHint: "任意日期时间",
+        presets: taskPresets,
+        ...s.opts,
+      });
+      if (s.after) s.after(trig);
+      cell.append(t, trig);
+      if (s.err) {
+        const e = document.createElement("span");
+        e.className = "field-error";
+        e.textContent = s.err;
+        cell.append(e);
+      }
+      stateMatrix.append(cell);
+    }
+
+    // Topbar controls
+    document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.documentElement.dataset.theme = btn.dataset.setTheme;
+        document.querySelectorAll("[data-set-theme]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-set-palette]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.documentElement.dataset.palette = btn.dataset.setPalette;
+        document.querySelectorAll("[data-set-palette]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-set-viewport]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeSelectPopup(false);
+        closeActivePopover();
+        document.documentElement.dataset.viewport = btn.dataset.setViewport;
+        document.querySelectorAll("[data-set-viewport]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.getElementById("toggle-guides").addEventListener("change", (e) => {
+      document.documentElement.dataset.guides = e.target.checked ? "on" : "off";
+    });
+  </script>
+</body>
+</html>

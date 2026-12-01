@@ -1,0 +1,1261 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-palette="elver" data-viewport="desktop">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Elves Harness 统一按钮组件（ui/button.js）替换前后效果对比</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --side: #f7f7f7;
+      --card: #f9fafb;
+      --composer-bg: #ffffff;
+      --control-bg: #ffffff;
+      --control-hover: #f2f2f2;
+      --hover: #efefef;
+      --line: #e4e4e7;
+      --text: #3b3b3b;
+      --muted: #6f6f76;
+      --primary-bg: #171717;
+      --primary-text: #ffffff;
+      --primary-hover: #2f2f2f;
+      --primary-active: #0d0d0d;
+      --button-bg: #16a34a;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #16a34a 92%, #ffffff);
+      --button-active: color-mix(in srgb, #16a34a 88%, #ffffff);
+      --button-outline: transparent;
+      --accent-solid: #16a34a;
+      --accent-solid-hover: color-mix(in srgb, #16a34a 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #16a34a 88%, #ffffff);
+      --on-accent: #ffffff;
+      --danger: #d92d20;
+      --on-danger: #ffffff;
+      --focus-ring: #16a34a;
+      --radius-control: 8px;
+      --font-size: 14px;
+      --control-font-size-lg: 14px;
+      --control-font-size-md: 13px;
+      --control-font-size-sm: 12px;
+      --surface-badge-before-bg: #fef3c7;
+      --surface-badge-before-fg: #92400e;
+      --surface-badge-after-bg: #dcfce7;
+      --surface-badge-after-fg: #166534;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #1e1e1e;
+      --side: #252526;
+      --card: #242426;
+      --composer-bg: #2a2a2d;
+      --control-bg: #2a2a2a;
+      --control-hover: #393939;
+      --hover: #323234;
+      --line: #3a3a3d;
+      --text: #cccccc;
+      --muted: #9898a0;
+      --primary-bg: #ededed;
+      --primary-text: #171717;
+      --primary-hover: #d8d8d8;
+      --primary-active: #c4c4c4;
+      --danger: #ff7a72;
+      --on-danger: #1e1e1e;
+      --surface-badge-before-bg: rgba(245, 158, 11, 0.18);
+      --surface-badge-before-fg: #fbbf24;
+      --surface-badge-after-bg: rgba(34, 197, 94, 0.18);
+      --surface-badge-after-fg: #4ade80;
+    }
+
+    html[data-palette="neutral"] {
+      --button-bg: var(--primary-bg);
+      --button-text: var(--primary-text);
+      --button-hover: var(--primary-hover);
+      --button-active: var(--primary-active);
+      --accent-solid: #0f766e;
+      --accent-solid-hover: color-mix(in srgb, #0f766e 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #0f766e 88%, #ffffff);
+      --focus-ring: var(--text);
+    }
+
+    html[data-palette="blue"] {
+      --button-bg: #2563eb;
+      --button-text: #ffffff;
+      --button-hover: color-mix(in srgb, #2563eb 92%, #ffffff);
+      --button-active: color-mix(in srgb, #2563eb 88%, #ffffff);
+      --accent-solid: #2563eb;
+      --accent-solid-hover: color-mix(in srgb, #2563eb 92%, #ffffff);
+      --accent-solid-active: color-mix(in srgb, #2563eb 88%, #ffffff);
+      --focus-ring: #2563eb;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 400 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      transition: background-color 220ms ease, color 220ms ease;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px 16px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--bg) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .topbar-title h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .topbar-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-badge-after-bg);
+      color: var(--surface-badge-after-fg);
+    }
+    .toolbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+    }
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--side);
+    }
+    .seg-group button {
+      height: 28px;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-weight: 500;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .seg-group button.active {
+      background: var(--bg);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-pill input {
+      accent-color: var(--button-bg);
+    }
+
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 24px 24px 72px;
+      display: grid;
+      gap: 28px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--card);
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .kpi-value {
+      margin-top: 4px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+    .kpi-sub {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .section {
+      display: grid;
+      gap: 14px;
+    }
+    .section-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    .section-header p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .panel {
+      padding: 18px;
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      display: grid;
+      gap: 16px;
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 900px) {
+      .compare-grid { grid-template-columns: 1fr; }
+    }
+    .compare-pane {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--bg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .compare-pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--side);
+      border-bottom: 1px solid var(--line);
+      font-size: 12px;
+    }
+    .pane-tag {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .pane-tag.before {
+      background: var(--surface-badge-before-bg);
+      color: var(--surface-badge-before-fg);
+    }
+    .pane-tag.after {
+      background: var(--surface-badge-after-bg);
+      color: var(--surface-badge-after-fg);
+    }
+    .compare-pane-body {
+      padding: 18px 16px;
+      display: grid;
+      gap: 14px;
+      flex: 1;
+    }
+    .pane-notes {
+      margin: 0;
+      padding: 10px 14px;
+      border-top: 1px dashed var(--line);
+      font-size: 12px;
+      color: var(--muted);
+      background: color-mix(in srgb, var(--side) 55%, transparent);
+    }
+    .pane-notes code {
+      font-family: "JetBrains Mono", Consolas, monospace;
+      font-size: 11px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: var(--hover);
+      color: var(--text);
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .row-between {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .demo-card {
+      padding: 14px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: var(--side);
+      display: grid;
+      gap: 12px;
+    }
+    .demo-card-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .demo-card-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .ui-icon {
+      width: 16px;
+      height: 16px;
+      display: inline-block;
+      flex: 0 0 auto;
+    }
+
+    /* ============ BEFORE（替换前的历史零散样式真实还原） ============ */
+    .old-btn {
+      font: inherit;
+      color: var(--text);
+      appearance: none;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: transparent;
+      padding: 8px 12px;
+      line-height: 1.4;
+      font-size: var(--control-font-size-md);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .old-btn:hover:not(:disabled) { background: var(--hover); }
+    .old-btn:disabled { opacity: .45; cursor: not-allowed; }
+    .old-btn.old-remote-primary {
+      min-height: 36px;
+      padding: 8px 14px;
+      background: var(--primary-bg);
+      color: var(--primary-text);
+      border-color: var(--primary-bg);
+      font-weight: 500;
+    }
+    .old-btn.old-remote-secondary {
+      min-height: 36px;
+      padding: 8px 14px;
+      background: var(--bg);
+      color: var(--text);
+      border-color: var(--line);
+    }
+    .old-btn.old-scheduled-primary {
+      height: 36px;
+      padding: 0 14px;
+      gap: 6px;
+      background: var(--primary-bg);
+      color: var(--primary-text);
+      border-color: var(--primary-bg);
+      font-weight: 500;
+    }
+    .old-btn.old-dialog-primary {
+      padding: 8px 12px;
+      background: var(--button-bg);
+      color: var(--button-text);
+      border-color: transparent;
+    }
+    .old-btn.old-text {
+      border: 0;
+      padding: 6px 9px;
+      background: transparent;
+    }
+    .old-btn.old-danger-text {
+      border: 0;
+      padding: 6px 9px;
+      color: var(--danger);
+    }
+    .old-btn.old-editor-cancel {
+      min-width: 44px;
+      min-height: 28px;
+      padding: 3px 7px;
+      border-color: color-mix(in srgb, var(--text) 12%, transparent);
+      background: color-mix(in srgb, var(--text) 8%, transparent);
+    }
+    .old-btn.old-editor-send {
+      min-width: 44px;
+      min-height: 28px;
+      padding: 3px 7px;
+      border-color: transparent;
+      background: var(--text);
+      color: var(--bg);
+    }
+    .old-btn:focus-visible,
+    html[data-force-focus="true"] .old-btn {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    /* ============ AFTER（Harness 真实 .ui-button 样式） ============ */
+    .ui-button {
+      --ui-button-height: 36px;
+      --ui-button-pad-x: 10px;
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      width: max-content;
+      min-width: calc(var(--ui-button-height) * 1.5);
+      max-width: 100%;
+      height: var(--ui-button-height);
+      min-height: var(--ui-button-height);
+      padding: 0 var(--ui-button-pad-x);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-control);
+      background: var(--control-bg, var(--bg));
+      color: var(--text);
+      font-family: inherit;
+      font-weight: 500;
+      font-size: var(--control-font-size-md);
+      line-height: 1.2;
+      white-space: nowrap;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    html[data-viewport="mobile"] .ui-button {
+      --ui-button-pad-x: 5px;
+    }
+    .ui-button--sm { --ui-button-height: 32px; font-size: var(--control-font-size-sm); }
+    .ui-button--md { --ui-button-height: 36px; font-size: var(--control-font-size-md); }
+    .ui-button--lg { --ui-button-height: 40px; font-size: var(--control-font-size-lg); }
+    .ui-button--compact { --ui-button-pad-x: 5px; }
+    .ui-button > .ui-icon,
+    .ui-button-content > .ui-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 1em;
+      width: 1em;
+      height: 1em;
+    }
+    .ui-button-content { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; }
+    .ui-button-label { display: inline-block; min-width: 0; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; }
+    .ui-button-spinner {
+      display: none;
+      position: absolute;
+      width: 1em;
+      height: 1em;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+    }
+    .ui-button[aria-busy="true"] > .ui-button-content { visibility: hidden; }
+    .ui-button[aria-busy="true"] > .ui-button-spinner { display: inline-block; animation: spin .75s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .ui-button--secondary { border-color: var(--line); background: var(--control-bg, var(--bg)); color: var(--text); }
+    .ui-button--secondary:hover:not(:disabled) { background: var(--control-hover, var(--hover)); }
+    .ui-button--secondary:active:not(:disabled) { background: var(--hover); }
+
+    .ui-button--primary { background: var(--button-bg); color: var(--button-text); border-color: var(--button-outline, transparent); }
+    .ui-button--primary:hover:not(:disabled) { background: var(--button-hover); }
+    .ui-button--primary:active:not(:disabled) { background: var(--button-active); }
+
+    .ui-button--text { border-color: transparent; background: transparent; color: var(--text); }
+    .ui-button--text:hover:not(:disabled) { background: var(--control-hover, var(--hover)); }
+    .ui-button--text:active:not(:disabled) { background: var(--hover); }
+    .ui-button--text.danger-text { color: var(--danger); }
+
+    .ui-button--danger { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
+    .ui-button--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 92%, var(--on-danger)); }
+    .ui-button--danger:active:not(:disabled) { background: color-mix(in srgb, var(--danger) 88%, var(--on-danger)); }
+
+    .ui-button--danger-soft {
+      border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+      background: color-mix(in srgb, var(--danger) 12%, transparent);
+      color: var(--danger);
+    }
+    .ui-button--danger-soft:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+    .ui-button--danger-soft:active:not(:disabled) { background: color-mix(in srgb, var(--danger) 26%, transparent); }
+
+    .ui-button--accent { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
+    .ui-button--accent:hover:not(:disabled) { background: var(--accent-solid-hover); }
+    .ui-button--accent:active:not(:disabled) { background: var(--accent-solid-active); }
+
+    .ui-button:disabled { opacity: .45; cursor: not-allowed; }
+    .ui-button:focus-visible,
+    html[data-force-focus="true"] .ui-button {
+      outline: 1px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: transparent;
+    }
+
+    /* 表单同行控件（36px 等高对齐演示，与真实 Harness 设置页 Select 触发器一致） */
+    .demo-input,
+    .demo-select {
+      height: 36px;
+      min-height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--composer-bg);
+      color: var(--text);
+      font-family: inherit;
+      font-weight: 400;
+      font-size: var(--control-font-size-md);
+      line-height: 1.4;
+    }
+    html[data-viewport="mobile"] .demo-input,
+    html[data-viewport="mobile"] .demo-select {
+      padding: 0 5px;
+    }
+    .demo-input { width: 150px; }
+    .demo-select {
+      width: 140px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      text-align: left;
+      cursor: pointer;
+    }
+    html[data-viewport="mobile"] .demo-select { gap: 4px; }
+    .demo-select-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .demo-select-chevron {
+      flex: 0 0 auto;
+      width: 12px;
+      height: 12px;
+      color: var(--muted);
+    }
+
+    /* 专用豁免按钮演示 */
+    .exempt-send {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid var(--primary-bg);
+      background: var(--primary-bg);
+      color: var(--primary-text);
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .exempt-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      border: 0;
+      background: transparent;
+      color: var(--text);
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .exempt-icon:hover { background: var(--hover); }
+    .exempt-entry {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-weight: 500;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .old-task-stop {
+      width: 108px;
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+      background: color-mix(in srgb, var(--danger) 9%, transparent);
+      color: var(--danger);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-family: inherit;
+      font-weight: 500;
+      font-size: 13px;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+    .old-task-stop:focus-visible,
+    html[data-force-focus="true"] .old-task-stop {
+      outline: 2px solid #2563eb;
+      outline-offset: -2px;
+    }
+
+    /* 尺寸标尺模式 */
+    html[data-ruler="true"] .ui-button,
+    html[data-ruler="true"] .old-btn {
+      box-shadow: inset 0 0 0 1px rgba(239, 68, 68, 0.55);
+    }
+    .measure-chip {
+      display: none;
+      margin-left: 4px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font: 500 10px/1.3 "JetBrains Mono", Consolas, monospace;
+      background: rgba(239, 68, 68, 0.14);
+      color: #dc2626;
+    }
+    html[data-theme="dark"] .measure-chip { color: #fca5a5; }
+    html[data-ruler="true"] .measure-chip { display: inline-block; }
+
+    .matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    .matrix-table th,
+    .matrix-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: middle;
+    }
+    .matrix-table th {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .width-readout {
+      font: 500 12px/1.4 "JetBrains Mono", Consolas, monospace;
+      color: var(--muted);
+    }
+    .ownership-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      background: var(--composer-bg);
+    }
+    .ownership-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-left: 12px;
+      border-left: 1px solid var(--line);
+    }
+    .editor-box {
+      padding: 12px 14px;
+      border-radius: 16px;
+      background: var(--hover);
+      display: grid;
+      gap: 10px;
+    }
+    .editor-box p {
+      margin: 0;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Elves Harness 统一按钮组件（ui/button.js）效果对比</h1>
+      <span class="topbar-badge">Before / After 实时对照</span>
+    </div>
+    <div class="toolbar-controls">
+      <div class="seg-group" role="group" aria-label="明暗主题">
+        <button type="button" class="active" data-set-theme="light">浅色</button>
+        <button type="button" data-set-theme="dark">深色</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="按钮配色">
+        <button type="button" class="active" data-set-palette="elver">Elver 绿</button>
+        <button type="button" data-set-palette="neutral">中性色</button>
+        <button type="button" data-set-palette="blue">自定义蓝</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视口内边距">
+        <button type="button" class="active" data-set-viewport="desktop">桌面 10px</button>
+        <button type="button" data-set-viewport="mobile">手机 ≤760px · 5px</button>
+      </div>
+      <label class="toggle-pill">
+        <input type="checkbox" id="toggle-focus">
+        <span>模拟键盘焦点</span>
+      </label>
+      <label class="toggle-pill">
+        <input type="checkbox" id="toggle-ruler">
+        <span>显示实时尺寸</span>
+      </label>
+    </div>
+  </header>
+
+  <main>
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">统一高度档位（DESIGN.md）</div>
+        <div class="kpi-value">32px / 36px / 40px</div>
+        <div class="kpi-sub">默认 <code>md (36px)</code> 与单行 Input / Select 精确等高</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">内容布局与横矩形保护</div>
+        <div class="kpi-value">10px / 5px · 宽 ≥ 1.5×高</div>
+        <div class="kpi-sub">最小宽 <code>48 / 54 / 60px</code>，短字与紧凑模式绝不窄高；图标间距 <code>5px</code></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">焦点与状态防抖</div>
+        <div class="kpi-value">1px 内描边 + Loading 锁宽</div>
+        <div class="kpi-sub">焦点外框零跳动；加载态隐藏文字并居中旋转环</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">迁移范围与豁免</div>
+        <div class="kpi-value">25+ 模块统一收口</div>
+        <div class="kpi-sub">仅重构 Harness 普通按钮；管理器与专用按钮保持原样</div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>一、统一组件矩阵（ui/button.js · .ui-button）</h2>
+        <p>覆盖 6 种语义变体 × 3 档高度 × 紧凑/图标/禁用/Loading 状态，随顶部主题、按钮色与视口实时响应</p>
+      </div>
+      <div class="panel">
+        <div style="overflow-x:auto">
+          <table class="matrix-table">
+            <thead>
+              <tr>
+                <th>变体 / 用途</th>
+                <th>sm（32px）</th>
+                <th>md（36px 默认）</th>
+                <th>lg（40px）</th>
+                <th>图标（5px 间距）</th>
+                <th>紧凑 / 禁用</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>primary</strong><br><span class="kpi-sub">主操作（跟随按钮色 B）</span></td>
+                <td><button class="ui-button ui-button--primary ui-button--sm" type="button">确认</button></td>
+                <td><button class="ui-button ui-button--primary ui-button--md" type="button">保存设置</button></td>
+                <td><button class="ui-button ui-button--primary ui-button--lg" type="button">重新连接</button></td>
+                <td>
+                  <button class="ui-button ui-button--primary ui-button--md" type="button">
+                    <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                    <span class="ui-button-label">新建任务</span>
+                  </button>
+                </td>
+                <td>
+                  <div class="row">
+                    <button class="ui-button ui-button--primary ui-button--sm ui-button--compact" type="button">紧凑</button>
+                    <button class="ui-button ui-button--primary ui-button--md ui-button--compact" type="button">保存设置</button>
+                    <button class="ui-button ui-button--primary ui-button--md" type="button" disabled>禁用</button>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>secondary</strong><br><span class="kpi-sub">次操作描边按钮</span></td>
+                <td><button class="ui-button ui-button--secondary ui-button--sm" type="button">取消</button></td>
+                <td><button class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button></td>
+                <td><button class="ui-button ui-button--secondary ui-button--lg" type="button">退出登录</button></td>
+                <td>
+                  <button class="ui-button ui-button--secondary ui-button--md" type="button">
+                    <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+                    <span class="ui-button-label">测试连接</span>
+                  </button>
+                </td>
+                <td>
+                  <div class="row">
+                    <button class="ui-button ui-button--secondary ui-button--sm ui-button--compact" type="button">取消</button>
+                    <button class="ui-button ui-button--secondary ui-button--md" type="button" disabled>禁用</button>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>text</strong><br><span class="kpi-sub">无框文本 / 危险文本</span></td>
+                <td><button class="ui-button ui-button--text ui-button--sm" type="button">重试</button></td>
+                <td><button class="ui-button ui-button--text ui-button--md" type="button">返回</button></td>
+                <td><button class="ui-button ui-button--text ui-button--lg" type="button">查看全部</button></td>
+                <td>
+                  <button class="ui-button ui-button--text ui-button--md" type="button">
+                    <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+                    <span class="ui-button-label">设置</span>
+                  </button>
+                </td>
+                <td>
+                  <button class="ui-button ui-button--text ui-button--sm danger-text" type="button">关闭其他占用</button>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>danger / danger-soft</strong><br><span class="kpi-sub">破坏性确认与轻量删除</span></td>
+                <td><button class="ui-button ui-button--danger-soft ui-button--sm" type="button">删除记忆</button></td>
+                <td><button class="ui-button ui-button--danger ui-button--md" type="button">删除会话</button></td>
+                <td><button class="ui-button ui-button--danger ui-button--lg" type="button">撤销全部设备</button></td>
+                <td>
+                  <button class="ui-button ui-button--danger-soft ui-button--sm" type="button">
+                    <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+                    <span class="ui-button-label">清除记忆</span>
+                  </button>
+                </td>
+                <td><button class="ui-button ui-button--danger ui-button--md" type="button" disabled>禁用</button></td>
+              </tr>
+              <tr>
+                <td><strong>accent</strong><br><span class="kpi-sub">强调色语义操作</span></td>
+                <td><button class="ui-button ui-button--accent ui-button--sm" type="button">高亮</button></td>
+                <td><button class="ui-button ui-button--accent ui-button--md" type="button">立即升级</button></td>
+                <td><button class="ui-button ui-button--accent ui-button--lg" type="button">开启体验</button></td>
+                <td>
+                  <button class="ui-button ui-button--accent ui-button--md" type="button">
+                    <span class="ui-button-label">继续下一步</span>
+                    <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg>
+                  </button>
+                </td>
+                <td><button class="ui-button ui-button--accent ui-button--md" type="button" disabled>禁用</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>二、真实业务场景：替换前（Before）vs 替换后（After）</h2>
+        <p>可切换顶部“模拟键盘焦点”和“显示实时尺寸”直观核对像素高度、内边距、按钮配色与焦点框跳动差异</p>
+      </div>
+
+      <!-- 场景 1：远程会话与定时任务 -->
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 1 · 远程会话与定时任务操作栏</strong>
+            <span class="pane-tag before">Before · 替换前</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">远程会话 · 通道设置（remote-access.js）</p>
+              <div class="row">
+                <button class="old-btn old-remote-secondary" type="button">测试配置</button>
+                <button class="old-btn old-remote-primary" type="button">应用设置</button>
+                <button class="old-btn old-remote-secondary" type="button">生成随机密钥</button>
+              </div>
+            </div>
+            <div class="demo-card">
+              <p class="demo-card-title">定时任务 · 页头与编辑（scheduled-tasks.js）</p>
+              <div class="row">
+                <button class="old-btn old-scheduled-primary" type="button">
+                  <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                  <span>新建定时任务</span>
+                </button>
+                <button class="old-btn" type="button">取消</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            旧问题：各页独立写死 <code>padding: 8px 14px</code> / <code>0 14px</code>、<code>gap: 6px</code>，且主按钮写死 <code>--primary-bg</code> 未接入自定义按钮颜色 <code>B</code>，焦点使用 <code>outline: 2px; offset: 2px</code> 外扩。
+          </p>
+        </div>
+
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 1 · 远程会话与定时任务操作栏</strong>
+            <span class="pane-tag after">After · 统一组件</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">远程会话 · 通道设置（createButton）</p>
+              <div class="row">
+                <button class="ui-button ui-button--secondary ui-button--md" type="button">测试配置</button>
+                <button class="ui-button ui-button--primary ui-button--md" type="button">应用设置</button>
+                <button class="ui-button ui-button--secondary ui-button--md" type="button">生成随机密钥</button>
+              </div>
+            </div>
+            <div class="demo-card">
+              <p class="demo-card-title">定时任务 · 页头与编辑（createButton）</p>
+              <div class="row">
+                <button class="ui-button ui-button--primary ui-button--md" type="button">
+                  <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                  <span class="ui-button-label">新建定时任务</span>
+                </button>
+                <button class="ui-button ui-button--secondary ui-button--md" type="button">取消</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            替换后：统一 <code>36px</code> 高、<code>10px</code>（窄屏 <code>5px</code>）内边距、<code>5px</code> 图标间距，主操作全部接入 <code>--button-bg</code> 自定义按钮色与 <code>1px</code> 内描边焦点。
+          </p>
+        </div>
+      </div>
+
+      <!-- 场景 2：Loading 锁宽交互演示 -->
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 2 · 实例 API 设置页脚（点击体验 Loading）</strong>
+            <span class="pane-tag before">Before · 文字切换抖动</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">Claude / Codex API 配置页脚</p>
+              <p class="demo-card-desc">点击“保存”模拟 1.4 秒异步保存，观察按钮宽度与左侧“取消”位置变化：</p>
+              <div class="row-between">
+                <span class="width-readout" id="old-save-width">按钮实测宽度：--</span>
+                <div class="row">
+                  <button class="old-btn" type="button">取消</button>
+                  <button class="old-btn old-dialog-primary" id="demo-old-save" type="button">保存</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            旧行为：直接替换 <code>textContent = "保存中…"</code>，文字变长导致按钮突然撑宽，把相邻按钮向左顶偏；未统一防重入拦截。
+          </p>
+        </div>
+
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 2 · 实例 API 设置页脚（点击体验 Loading）</strong>
+            <span class="pane-tag after">After · setButtonLoading 锁宽</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">Claude / Codex API 配置页脚（supportLoading: true）</p>
+              <p class="demo-card-desc">点击“保存”模拟 1.4 秒异步保存，按钮保持原宽度零跳动并显示居中加载环：</p>
+              <div class="row-between">
+                <span class="width-readout" id="new-save-width">按钮实测宽度：--</span>
+                <div class="row">
+                  <button class="ui-button ui-button--secondary ui-button--md" type="button">取消</button>
+                  <button class="ui-button ui-button--primary ui-button--md" id="demo-new-save" type="button" aria-busy="false">
+                    <span class="ui-button-content"><span class="ui-button-label">保存</span></span>
+                    <span class="ui-button-spinner" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            替换后：<code>.ui-button-content</code> 设为 <code>visibility: hidden</code> 保留原始占位宽度，<code>.ui-button-spinner</code> 绝对定位居中旋转，禁用态防重入。
+          </p>
+        </div>
+      </div>
+
+      <!-- 场景 3：表单同行等高 + 弹窗/审批卡片 -->
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 3 · 表单同行、确认弹窗与审批卡片</strong>
+            <span class="pane-tag before">Before · 高度与间距不一</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">设置页表单行（Input 36px + Select 36px + 旧 Button）</p>
+              <div class="row">
+                <input class="demo-input" value="1000000" aria-label="上下文大小">
+                <button class="demo-select" type="button" aria-label="模型"><span class="demo-select-label">GPT 6.1 Sol</span><svg class="demo-select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
+                <button class="old-btn" type="button">重新读取</button>
+                <button class="old-btn old-dialog-primary" type="button">保存</button>
+              </div>
+            </div>
+            <div class="demo-card">
+              <p class="demo-card-title">审批与确认弹窗操作栏（dialog.js / approvals.js）</p>
+              <div class="row">
+                <button class="old-btn old-dialog-primary" type="button">允许本次</button>
+                <button class="old-btn" type="button">始终允许</button>
+                <button class="old-btn" type="button">拒绝</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            旧行为：裸 <code>button { padding: 8px 12px }</code> 依赖字体行高撑出约 35–37px 非整像素高度，弹窗/审批与设置页按钮尺寸不统一。
+          </p>
+        </div>
+
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 3 · 表单同行、确认弹窗与审批卡片</strong>
+            <span class="pane-tag after">After · 36px 严格等高</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <p class="demo-card-title">设置页表单行（全员 36px 外框精确对齐）</p>
+              <div class="row">
+                <input class="demo-input" value="1000000" aria-label="上下文大小">
+                <button class="demo-select" type="button" aria-label="模型"><span class="demo-select-label">GPT 6.1 Sol</span><svg class="demo-select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
+                <button class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button>
+                <button class="ui-button ui-button--primary ui-button--md" type="button">保存</button>
+              </div>
+            </div>
+            <div class="demo-card">
+              <p class="demo-card-title">审批与确认弹窗操作栏（createButton）</p>
+              <div class="row">
+                <button class="ui-button ui-button--primary ui-button--md" type="button">允许本次</button>
+                <button class="ui-button ui-button--secondary ui-button--md" type="button">始终允许</button>
+                <button class="ui-button ui-button--danger ui-button--md" type="button">拒绝</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            替换后：所有表单同行按钮、弹窗与审批动作锁定 <code>height: 36px</code>、<code>padding: 0 10px</code>，与 36px Input/Select 边缘完全齐平。
+          </p>
+        </div>
+      </div>
+
+      <!-- 场景 4：行内轻操作、占用提示栏 & 专用豁免 -->
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 4 · 会话占用栏与消息编辑器</strong>
+            <span class="pane-tag before">Before · 零散文字/28px 行内按钮</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="ownership-banner">
+              <div>
+                <div style="font-weight:600;font-size:14px">已在另一个应用中打开</div>
+                <div style="font-size:12px;color:var(--muted)">请先在那边关闭会话，才能在这里继续。</div>
+              </div>
+              <div class="ownership-actions">
+                <button class="old-btn old-text" type="button">重试</button>
+                <button class="old-btn old-danger-text" type="button">关闭其他占用</button>
+              </div>
+            </div>
+            <div class="editor-box">
+              <p>编辑消息草稿内容……</p>
+              <div class="row" style="justify-content:flex-end">
+                <button class="old-btn old-editor-cancel" type="button">取消</button>
+                <button class="old-btn old-editor-send" type="button">发送</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            旧行为：占用栏文本按钮高度不足 32px（<code>padding: 6px 9px</code>），消息编辑器按钮高度 28px，未归入标准高度档位。
+          </p>
+        </div>
+
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 4 · 会话占用栏与消息编辑器</strong>
+            <span class="pane-tag after">After · sm (32px) 标准收口</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="ownership-banner">
+              <div>
+                <div style="font-weight:600;font-size:14px">已在另一个应用中打开</div>
+                <div style="font-size:12px;color:var(--muted)">请先在那边关闭会话，才能在这里继续。</div>
+              </div>
+              <div class="ownership-actions">
+                <button class="ui-button ui-button--text ui-button--sm" type="button">重试</button>
+                <button class="ui-button ui-button--text ui-button--sm danger-text" type="button">关闭其他占用</button>
+              </div>
+            </div>
+            <div class="editor-box">
+              <p>编辑消息草稿内容……</p>
+              <div class="row" style="justify-content:flex-end">
+                <button class="ui-button ui-button--secondary ui-button--sm ui-button--compact" type="button">取消</button>
+                <button class="ui-button ui-button--primary ui-button--sm ui-button--compact" type="button">发送</button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            替换后：轻量操作统一使用 <code>ui-button--sm (32px)</code>，紧凑场景叠加 <code>ui-button--compact (5px)</code>，保持舒适点击面积与统一内描边焦点。
+          </p>
+        </div>
+      </div>
+
+      <!-- 场景 5：后台任务详情 · 停止任务 -->
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 5 · 后台任务详情（task-views.js）</strong>
+            <span class="pane-tag before">Before · 固定 108×36 / 独立样式</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <div class="row-between">
+                <div>
+                  <div style="font-weight:600;font-size:14px">npm run build</div>
+                  <div style="font-size:12px;color:var(--muted)">执行中 · 1m 32s · 14:32:12 开始</div>
+                </div>
+                <button class="old-task-stop" type="button">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                  <span>停止任务</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            旧行为：固定宽度 <code>108px</code>、圆角 <code>6px</code>、图文间距 <code>6px</code>、固定 <code>14px</code> 图标与独立 <code>2px</code> 焦点框，未走统一组件。
+          </p>
+        </div>
+
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <strong>场景 5 · 后台任务详情（task-views.js）</strong>
+            <span class="pane-tag after">After · ui-button--danger-soft</span>
+          </div>
+          <div class="compare-pane-body">
+            <div class="demo-card">
+              <div class="row-between">
+                <div>
+                  <div style="font-weight:600;font-size:14px">npm run build</div>
+                  <div style="font-size:12px;color:var(--muted)">执行中 · 1m 32s · 14:32:12 开始</div>
+                </div>
+                <button class="ui-button ui-button--danger-soft ui-button--md" type="button">
+                  <svg class="ui-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                  <span class="ui-button-label">停止任务</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="pane-notes">
+            替换后：接入 <code>createButton({ variant: "danger-soft", size: "md" })</code>，自适应宽、<code>8px</code> 圆角、<code>1em</code> 等大图标、<code>5px</code> 间距与 <code>1px</code> 内描边焦点。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2>三、遵循 DESIGN.md 保持原样的专用按钮（豁免清单）</h2>
+        <p>以下非普通矩形或承载专属尺寸契约的按钮按规范保留独立样式，未强行改造</p>
+      </div>
+      <div class="panel">
+        <div class="row" style="gap: 20px">
+          <div class="row">
+            <button class="exempt-send" type="button" aria-label="发送消息">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            </button>
+            <span class="kpi-sub"><code>#send</code> 28px 圆形发送按钮（固定中性色）</span>
+          </div>
+          <div class="row">
+            <button class="exempt-icon" type="button" aria-label="刷新">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            <span class="kpi-sub"><code>.icon-button</code> 32×32 纯图标按钮</span>
+          </div>
+          <div class="row">
+            <button class="exempt-entry" type="button">设置</button>
+            <span class="kpi-sub"><code>.instance-api-entry-btn</code> 28px 接入行入口</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const root = document.documentElement;
+    function bindGroup(attr, datasetKey) {
+      const buttons = [...document.querySelectorAll(`[data-set-${attr}]`)];
+      buttons.forEach(btn => {
+        btn.addEventListener("click", () => {
+          root.dataset[datasetKey] = btn.getAttribute(`data-set-${attr}`);
+          buttons.forEach(other => other.classList.toggle("active", other === btn));
+          refreshMeasures();
+        });
+      });
+    }
+    bindGroup("theme", "theme");
+    bindGroup("palette", "palette");
+    bindGroup("viewport", "viewport");
+
+    document.getElementById("toggle-focus").addEventListener("change", e => {
+      root.dataset.forceFocus = String(e.target.checked);
+    });
+    document.getElementById("toggle-ruler").addEventListener("change", e => {
+      root.dataset.ruler = String(e.target.checked);
+      refreshMeasures();
+    });
+
+    // 动态标注按钮实时像素宽高，便于肉眼验证 32 / 36 / 40px 与锁宽
+    const trackedButtons = [...document.querySelectorAll(".ui-button, .old-btn, .old-task-stop")];
+    const measureChips = new Map();
+    for (const btn of trackedButtons) {
+      if (btn.id === "demo-old-save" || btn.id === "demo-new-save") continue;
+      const chip = document.createElement("span");
+      chip.className = "measure-chip";
+      btn.insertAdjacentElement("afterend", chip);
+      measureChips.set(btn, chip);
+    }
+
+    const oldSave = document.getElementById("demo-old-save");
+    const newSave = document.getElementById("demo-new-save");
+    const oldWidthEl = document.getElementById("old-save-width");
+    const newWidthEl = document.getElementById("new-save-width");
+
+    function updateSaveWidths() {
+      const oldRect = oldSave.getBoundingClientRect();
+      const newRect = newSave.getBoundingClientRect();
+      oldWidthEl.textContent = `实测：${Math.round(oldRect.width)}×${Math.round(oldRect.height)}px`;
+      newWidthEl.textContent = `实测：${Math.round(newRect.width)}×${Math.round(newRect.height)}px`;
+    }
+
+    function refreshMeasures() {
+      requestAnimationFrame(() => {
+        for (const [btn, chip] of measureChips) {
+          const r = btn.getBoundingClientRect();
+          chip.textContent = `${Math.round(r.width)}×${Math.round(r.height)}`;
+        }
+        updateSaveWidths();
+      });
+    }
+
+    oldSave.addEventListener("click", () => {
+      if (oldSave.disabled) return;
+      oldSave.disabled = true;
+      oldSave.textContent = "保存中…";
+      updateSaveWidths();
+      setTimeout(() => {
+        oldSave.disabled = false;
+        oldSave.textContent = "保存";
+        updateSaveWidths();
+      }, 1400);
+    });
+
+    newSave.addEventListener("click", () => {
+      if (newSave.disabled || newSave.getAttribute("aria-busy") === "true") return;
+      newSave.disabled = true;
+      newSave.setAttribute("aria-busy", "true");
+      updateSaveWidths();
+      setTimeout(() => {
+        newSave.disabled = false;
+        newSave.setAttribute("aria-busy", "false");
+        updateSaveWidths();
+      }, 1400);
+    });
+
+    window.addEventListener("resize", refreshMeasures);
+    refreshMeasures();
+  </script>
+</body>
+</html>
