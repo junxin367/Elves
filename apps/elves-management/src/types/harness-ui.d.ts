@@ -74,6 +74,23 @@ declare module "@harness-ui/input.js" {
     inputClassName?: string;
   }
 
+  export interface ApplySearchInputOptions extends ApplyActionInputOptions {
+    clearLabel?: string;
+    clearOnEscape?: boolean;
+    clearClassName?: string;
+    onInput?: ((value: string, event: Event) => void) | null;
+    onClear?: ((input: HTMLInputElement) => void) | null;
+  }
+
+  export interface SearchInputHandle {
+    wrap: HTMLElement;
+    input: HTMLInputElement | null;
+    clearButton: HTMLButtonElement;
+    sync: () => void;
+    clear: (options?: { focus?: boolean }) => void;
+    dispose: () => void;
+  }
+
   export function applyTextInput(
     input: HTMLInputElement | null,
     options?: ApplyTextInputOptions,
@@ -81,6 +98,7 @@ declare module "@harness-ui/input.js" {
   export function createTextInput(
     options?: ApplyTextInputOptions & {
       id?: string;
+      name?: string;
       type?: string;
       ariaLabel?: string;
       ariaDescribedBy?: string;
@@ -88,6 +106,15 @@ declare module "@harness-ui/input.js" {
       placeholder?: string;
       disabled?: boolean;
       readOnly?: boolean;
+      required?: boolean;
+      autocomplete?: string;
+      spellcheck?: boolean | null;
+      minLength?: number | string | null;
+      maxLength?: number | string | null;
+      min?: number | string | null;
+      max?: number | string | null;
+      step?: number | string | null;
+      inputMode?: string;
     },
   ): HTMLInputElement;
   export function applyUnitInput(
@@ -114,6 +141,45 @@ declare module "@harness-ui/input.js" {
     wrap: HTMLElement | null,
     options?: ApplyActionInputOptions,
   ): { wrap: HTMLElement; input: HTMLInputElement | null } | null;
+  export function createActionInput(
+    options?: ApplyActionInputOptions & {
+      input?: HTMLInputElement | null;
+      id?: string;
+      name?: string;
+      type?: string;
+      ariaLabel?: string;
+      ariaDescribedBy?: string;
+      value?: string | number;
+      placeholder?: string;
+      disabled?: boolean;
+      readOnly?: boolean;
+      required?: boolean;
+      autocomplete?: string;
+      spellcheck?: boolean | null;
+      minLength?: number | string | null;
+      maxLength?: number | string | null;
+      inputMode?: string;
+      actions?: HTMLElement | HTMLElement[];
+      actionsClassName?: string;
+    },
+  ): { wrap: HTMLElement; input: HTMLInputElement; actionsWrap: HTMLElement | null };
+  export function applySearchInput(
+    wrap: HTMLElement | null,
+    options?: ApplySearchInputOptions,
+  ): SearchInputHandle | null;
+  export function createSearchInput(
+    options?: ApplySearchInputOptions & {
+      input?: HTMLInputElement | null;
+      id?: string;
+      name?: string;
+      value?: string;
+      placeholder?: string;
+      ariaLabel?: string;
+      ariaDescribedBy?: string;
+      disabled?: boolean;
+      leadingIcon?: boolean;
+    },
+  ): SearchInputHandle;
 }
 
 declare module "@harness-ui/select.js" {

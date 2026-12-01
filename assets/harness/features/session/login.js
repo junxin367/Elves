@@ -6,6 +6,7 @@ import { applyButton, createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon, productLogo } from "../../ui/icons.js";
+import { createActionInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import {
@@ -106,17 +107,26 @@ export function showLogin() {
   const form = element("form", "pair-form");
   form.noValidate = true;
   const label = element("label", "pair-label", "访问密钥"); label.htmlFor = "access-key";
-  const field = element("div", "pair-key-field");
-  const key = element("input");
-  key.id = "access-key"; key.type = "password"; key.placeholder = "粘贴或输入访问密钥"; key.required = true;
-  key.autocomplete = "off"; key.minLength = 8; key.spellcheck = false;
-  key.setAttribute("autocapitalize", "off"); key.setAttribute("autocorrect", "off");
-  key.setAttribute("enterkeyhint", "go"); key.setAttribute("aria-describedby", "pair-key-hint");
   const reveal = button("", "显示密钥", () => {
     const start = key.selectionStart, end = key.selectionEnd;
     setKeyVisible(key.type === "password");
     key.focus({ preventScroll: true }); key.setSelectionRange(start, end);
   }, "pair-key-toggle");
+  const { wrap: field, input: key } = createActionInput({
+    id: "access-key",
+    type: "password",
+    size: "lg",
+    placeholder: "粘贴或输入访问密钥",
+    required: true,
+    autocomplete: "off",
+    minLength: 8,
+    spellcheck: false,
+    ariaDescribedBy: "pair-key-hint",
+    className: "pair-key-field",
+    actions: [reveal],
+  });
+  key.setAttribute("autocapitalize", "off"); key.setAttribute("autocorrect", "off");
+  key.setAttribute("enterkeyhint", "go");
   reveal.setAttribute("aria-controls", key.id);
   function setKeyVisible(visible) {
     key.type = visible ? "text" : "password";
@@ -125,7 +135,6 @@ export function showLogin() {
     reveal.replaceChildren(icon(visible ? "eyeOff" : "eye"));
   }
   setKeyVisible(false);
-  field.append(key, reveal);
   const invalidKeyMessage = "访问密钥错误，请重试。";
   const loginLockedMessage = "访问密钥连续输错超过3次，登录已锁定。请在本机客户端的远程会话页重新生成并保存密钥后再登录。";
   const hint = element("p", "pair-hint"); hint.id = "pair-key-hint"; hint.hidden = true;

@@ -12,7 +12,7 @@ import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { applyUnitInput } from "../../ui/input.js";
+import { applyUnitInput, createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
@@ -234,10 +234,17 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
   plane.setAttribute("aria-description", "左右方向键调整饱和度，上下方向键调整亮度，按住 Shift 加快调整");
   plane.setAttribute("aria-valuemin", "0"); plane.setAttribute("aria-valuemax", "100");
   cursor.setAttribute("aria-hidden", "true"); plane.append(cursor);
-  const hue = element("input", "appearance-color-hue"), hex = element("input", "color-hex");
+  const hue = element("input", "appearance-color-hue");
   hue.type = "range"; hue.min = "0"; hue.max = "360"; hue.step = "1"; hue.setAttribute("aria-label", `${label}色相`);
-  hex.type = "text"; hex.maxLength = 7; hex.spellcheck = false; hex.autocomplete = "off";
-  hex.setAttribute("aria-label", `${label}色值`);
+  const hex = createTextInput({
+    size: "sm",
+    compact: true,
+    maxLength: 7,
+    spellcheck: false,
+    autocomplete: "off",
+    ariaLabel: `${label}色值`,
+    className: "color-hex",
+  });
   const footer = element("div", "appearance-color-footer"), swatch = element("span", "appearance-color-dot");
   const presets = element("div", "appearance-color-presets");
   presets.setAttribute("role", "group"); presets.setAttribute("aria-label", `${label}预设颜色`);
@@ -880,10 +887,16 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     swatch.id = `appearance-${name}-swatch`;
     swatch.setAttribute("aria-haspopup", "dialog"); swatch.setAttribute("aria-expanded", "false");
     swatch.append(element("span", "appearance-color-dot"));
-    const hex = element("input", "color-hex appearance-color-value");
-    hex.id = `appearance-${name}-hex`; hex.type = "text"; hex.maxLength = 7;
-    hex.spellcheck = false; hex.autocomplete = "off";
-    hex.setAttribute("aria-label", name === "button" ? "按钮色值" : `${label}色值`);
+    const hex = createTextInput({
+      id: `appearance-${name}-hex`,
+      size: "md",
+      width: 120,
+      maxLength: 7,
+      spellcheck: false,
+      autocomplete: "off",
+      ariaLabel: name === "button" ? "按钮色值" : `${label}色值`,
+      className: "color-hex appearance-color-value",
+    });
     const copy = element("span", "appearance-field-copy", label);
     const syncValue = bindAppearanceColorValue(hex, () => getColor(name), color => setColor(name, color),
       appearanceInputFeedback(hex, copy, "请输入 # 加六位十六进制字符。"));

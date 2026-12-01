@@ -126,8 +126,8 @@ html.theme-transition{
 .scheduled-field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .scheduled-field-wide{grid-column:1/-1}
 .scheduled-field-label{font-size:.8rem;color:var(--muted)}
-.scheduled-input,.scheduled-textarea{width:100%;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);padding:8px 10px;font-size:var(--control-font-size-md);line-height:1.4}
-.scheduled-input{height:36px}.scheduled-textarea{min-height:132px;resize:vertical}
+.scheduled-textarea{width:100%;min-height:132px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);padding:8px 10px;font-size:var(--control-font-size-md);line-height:1.4;resize:vertical}
+.scheduled-input{width:100%}
 .scheduled-select{width:100%;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
 #scheduled-model{width:calc(240 * var(--ui-narrow-unit,1px));max-width:100%}
 .scheduled-select .select-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -165,11 +165,6 @@ html.theme-transition{
 .remote-secondary-button:hover:not(:disabled){background:var(--hover)}
 .remote-secondary-button:disabled,.remote-action-button:disabled{opacity:.45;cursor:not-allowed}
 .remote-secondary-button .ui-icon,.remote-device-revoke .ui-icon{width:1em;height:1em}
-.remote-input{--remote-input-pad-x:var(--ui-control-pad-x,10px);width:100%;height:36px;min-height:36px;padding:0 var(--remote-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
-.remote-input:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
-.remote-input:disabled{opacity:.6;cursor:not-allowed}
-.remote-input[aria-invalid=true]{border-color:var(--danger)}
-.remote-input[aria-invalid=true]:focus-visible{outline-color:var(--danger);border-color:transparent}
 .remote-access-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;margin-top:14px}
 .remote-access-fields-top{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:10px}
 .remote-access-fields-flush{margin-top:0}
@@ -188,25 +183,8 @@ html.theme-transition{
 .remote-access-input-row{display:flex;align-items:center;gap:10px;min-width:0}
 .remote-access-input-row>.remote-input{flex:1;min-width:0}
 .remote-access-input-row>button{flex-shrink:0}
-/* 遵循 DESIGN.md 第 12.1 / 56.1 条：带后置图标的输入框统一由外层 Flex 边框容器承载 10px/5px 边距与全高独立点击区，
- * 避免绝对定位靠按钮宽与图标宽差值拼边距，内部图标固定 16px 图形规格且热区宽度不低于 32px。 */
-.remote-access-key-input{--remote-input-pad-x:var(--ui-control-pad-x,10px);display:flex;align-items:center;flex:1;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
-@media(hover:hover) and (pointer:fine){.remote-access-key-input:hover:not(:has(>input:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
-:is(:root,:root[data-input-modality=pointer]) .remote-access-key-input:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
-.remote-access-key-input:has(>input[aria-invalid=true]){border-color:var(--danger)}
-:is(:root,:root[data-input-modality=pointer]) .remote-access-key-input:has(>input[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
-.remote-access-key-input:has(>input:disabled){opacity:.6;cursor:not-allowed}
-.remote-access-key-input>input{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--remote-input-pad-x);border:0;border-radius:0;background:transparent;outline:none;box-shadow:none}
-.remote-access-key-input>input:focus,.remote-access-key-input>input:focus-visible{outline:none;box-shadow:none;border-color:transparent}
-.remote-access-key-input>input:disabled{opacity:1}
-.remote-access-key-input input::-ms-reveal{display:none}
-.remote-access-key-actions{display:inline-flex;align-items:stretch;flex:0 0 auto;height:100%}
-.remote-key-action{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;border:0;border-radius:0;color:var(--muted);background:transparent}
-.remote-key-action:last-child{padding-right:var(--remote-input-pad-x);border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0}
-.remote-key-action .ui-icon{width:16px;height:16px}
-.remote-key-action:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-.remote-key-action:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.remote-key-action:disabled{opacity:.4;cursor:not-allowed}
+/* 远程页单行输入与带后置显隐/复制图标输入框统一复用 ui/input.js（.ui-input / .ui-input-action-wrap），此处仅保留行内弹性占位。 */
+.remote-access-key-input{flex:1}
 .remote-public-title-row{display:flex;align-items:center;gap:18px;min-width:0;flex-wrap:wrap}
 .remote-public-title-row>h2{flex-shrink:0}
 .remote-primary-breadcrumbs{display:inline-flex;align-items:center;gap:12px}
@@ -422,6 +400,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 :is(:root,:root[data-input-modality=pointer]) .ui-input[aria-invalid=true]:focus{outline-color:var(--danger);border-color:transparent}
 .ui-input:disabled{opacity:.45;cursor:not-allowed}
 .ui-input-action-wrap{--ui-input-height:36px;--ui-input-pad-x:var(--ui-control-pad-x,10px);display:flex;align-items:center;width:var(--ui-input-responsive-width,var(--ui-input-width,100%));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
+.ui-input-action-wrap[hidden]{display:none}
 .ui-input-action-wrap--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
 .ui-input-action-wrap--md{--ui-input-height:36px;font-size:var(--control-font-size-md)}
 .ui-input-action-wrap--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
@@ -431,15 +410,24 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]){border-color:var(--danger)}
 :is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
 .ui-input-action-wrap:has(>.ui-input-action-field:disabled){opacity:.45;cursor:not-allowed}
+.ui-input-lead-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;padding-left:var(--ui-input-pad-x);color:var(--muted)}
+.ui-input-lead-icon>.ui-icon,.ui-input-lead-icon>svg{width:15px;height:15px;flex:0 0 15px}
 .ui-input-action-wrap>.ui-input-action-field{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--ui-input-pad-x);border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;line-height:1.4;outline:none;box-shadow:none}
+.ui-input-lead-icon+.ui-input-action-field{padding-left:var(--ui-control-gap-tight,6px)}
 .ui-input-action-wrap>.ui-input-action-field[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
 .ui-input-action-wrap>.ui-input-action-field[type=number]::-webkit-inner-spin-button,.ui-input-action-wrap>.ui-input-action-field[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 .ui-input-action-wrap>.ui-input-action-field::placeholder{color:var(--muted)}
 .ui-input-action-wrap>.ui-input-action-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .ui-input-action-wrap>.ui-input-action-field:disabled{opacity:1;cursor:not-allowed}
 .ui-input-action-wrap>.ui-input-action-field::-ms-reveal{display:none}
+/* 搜索输入框扩展（ui/input.js createSearchInput / applySearchInput）：复用 .ui-input-action-wrap 与全高清除按钮，隐藏浏览器原生 search ×，空态保留对称右边距。 */
+.ui-input-search>.ui-input-search-field{padding-right:var(--ui-input-pad-x)}
+.ui-input-search:has(>.ui-input-search-clear:not([hidden]))>.ui-input-search-field{padding-right:0}
+.ui-input-search>.ui-input-search-field::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
+.ui-input-search>.ui-input-search-field::-ms-clear{display:none}
 .ui-input-action-buttons{display:inline-flex;align-items:stretch;flex:0 0 auto;height:100%}
 .ui-input-action-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;border:0;border-radius:0;background:transparent;color:var(--muted);cursor:pointer;touch-action:manipulation}
+.ui-input-action-btn[hidden]{display:none}
 .ui-input-action-btn:last-child{padding-right:var(--ui-input-pad-x);border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0}
 .ui-input-action-btn>.ui-icon,.ui-input-action-btn>svg{width:16px;height:16px;flex:0 0 16px}
 @media(hover:hover) and (pointer:fine){.ui-input-action-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
@@ -558,13 +546,11 @@ html{scrollbar-color:var(--muted) transparent}
 .pair-description{margin:0;color:var(--muted);font-size:.92857rem;line-height:1.65;text-align:left}
 .pair-form{display:grid;gap:0;margin:0}
 .pair-label{margin-bottom:8px;font-size:.85714rem;font-weight:500;line-height:1.5}
-.pair-key-field{position:relative}
-.pair-key-field input{width:100%;height:50px;padding:11px 52px 11px 13px;font-size:var(--control-font-size-lg);line-height:1.5}
-.pair-key-toggle{position:absolute;top:7px;right:7px;display:grid;width:36px;height:36px;place-items:center;padding:0;border:0;border-radius:6px;color:var(--muted)}
-.pair-key-toggle:hover{color:var(--text)}
-.pair-key-toggle .ui-icon{width:20px;height:20px}
-.pair-key-field input[aria-invalid=true]{border-color:var(--danger)}
-.pair-key-field input[aria-invalid=true]:focus{outline-color:var(--danger)}
+/* 登录访问密钥框复用 ui/input.js createActionInput（.ui-input-action-wrap），仅保留登录页大号 50px 外框、13px 边距与 20px 显隐图标。 */
+.pair-key-field{--ui-input-height:50px;--ui-input-pad-x:13px;background:var(--bg);font-size:var(--control-font-size-lg)}
+.pair-key-field>.ui-input-action-field{font-size:var(--control-font-size-lg);line-height:1.5}
+.pair-key-toggle{min-width:44px}
+.pair-key-toggle>.ui-icon{width:20px;height:20px;flex-basis:20px}
 .pair-hint,.pair-status{margin:0;font-size:.78571rem;line-height:1.6}
 .pair-hint{margin-top:7px}
 .pair-submit{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:auto;min-height:46px;margin-top:18px;font-size:var(--control-font-size-lg);font-weight:600}
@@ -930,27 +916,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .sidebar-search-toggle[aria-pressed=true]{color:#3076df}
 .sidebar-action{display:flex;flex-shrink:0;margin-bottom:0}
 .sidebar-action>.new-chat{width:100%;margin-bottom:0}
-/* 用户要求侧栏搜索框按 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范调整并统一使用 36px 高度：
- * - 外层 .sidebar-search-control 承载统一 36px 外框（最小宽 60px）、10px/5px 边距变量（--search-pad-x）与 1px 单圈内描边焦点，与 .new-chat 等高防跳动；
- * - 清除按钮改为全高独立 Flex 交互容器（padding-right: var(--search-pad-x)，热区宽度不低于 32px），不再用绝对定位或缩窄热区拼接右距；
- * - 内部清除图标固定 16px 图形规格且不承担布局职责，桌面/窄屏自动同步切换 10px/5px 边距。 */
-.sidebar-search-control{--search-pad-x:var(--ui-control-pad-x,10px);position:relative;display:flex;align-items:center;width:100%;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
-.sidebar-search-control[hidden]{display:none}
-@media(hover:hover) and (pointer:fine){.sidebar-search-control:hover:not(:has(>.search:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
-.sidebar-search-control:has(>.search:disabled){opacity:.45;cursor:not-allowed}
-:is(:root,:root[data-input-modality=pointer]) .sidebar-search-control:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-.sidebar-search-control>.search{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 var(--search-pad-x);border:0;border-radius:0;background:transparent;color:inherit;line-height:1.4;outline:none;box-shadow:none}
-.sidebar-search-control:has(>.sidebar-search-clear:not([hidden]))>.search{padding-right:0}
-.sidebar-search-control>.search:focus{outline:none;box-shadow:none;border-color:transparent}
-.sidebar-search-control>.search:disabled{opacity:1;cursor:not-allowed}
-/* 会话搜索使用自有清除按钮，避免 Chromium 原生搜索 × 只在焦点状态显示。 */
-.sidebar-search-control>.search::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
-.sidebar-search-control>.search::-ms-clear{display:none}
-.sidebar-search-clear{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--search-pad-x) 0 8px;border:0;border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;color:var(--muted)}
-.sidebar-search-clear[hidden]{display:none}
-.sidebar-search-clear:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-.sidebar-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.sidebar-search-clear .ui-icon{width:16px;height:16px}
+/* 侧栏搜索框统一复用 ui/input.js applySearchInput（.ui-input-action-wrap.ui-input-search），36px 高度与 .new-chat 等高防跳动，仅保留紧凑字号。 */
+.sidebar-search-control{font-size:var(--control-font-size-sm)}
 .new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 /* @harness-shared-ui:start select */
 /* 表单型 Select 外框默认样式（width:100%、固定高度档位、边框、内边距与展开内描边）仅作用于显式声明尺寸档位（--sm/--md/--lg，供代理管理器等标准表单复用）的触发器，
@@ -1230,8 +1197,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求左侧会话菜单使用重命名弹窗；输入框沿用会话编辑框配色，PC 与手机共用现有确认框宽度。 */
 .thread-rename-dialog form{display:grid;gap:18px}
 .thread-rename-field{display:flex;flex-direction:column;gap:8px;font-size:.92857rem}
-.thread-rename-field input{width:100%;background:var(--composer-bg,var(--side));font-size:var(--control-font-size-md)}
-.thread-rename-field input[aria-invalid=true]{border-color:var(--danger)}
+.thread-rename-field .ui-input{background:var(--composer-bg,var(--side))}
 .thread-rename-dialog .thread-rename-error{margin:0;color:var(--danger);font-size:.85714rem}
 .danger-button{background:var(--danger);border-color:var(--danger);color:var(--on-danger,var(--bg))}
 .danger-button:hover{background:var(--danger);opacity:.85}
@@ -1295,9 +1261,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .appearance-color-preset[aria-pressed=true]{outline:2px solid var(--text);outline-offset:1px}
 .appearance-color-presets>.appearance-color-preset:hover:not(:disabled){background:var(--swatch);box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--text) 45%,transparent)}
 .appearance-color-footer{display:flex;align-items:center;gap:10px;min-width:0}
-.appearance-color-footer>.color-hex{min-width:0;flex:1;padding:6px 8px}
-.color-hex{width:100%;font-family:Consolas,monospace;font-size:.85714rem}
-.color-hex[aria-invalid=true]{border-color:var(--danger)}
+.appearance-color-footer>.color-hex{flex:1;width:auto;min-width:0}
+.color-hex{font-family:Consolas,monospace;font-size:.85714rem}
 /* 用户要求模型搜索及设置输入框复用会话输入框表面色；排除滑条、开关和文件选择器，避免破坏各自轨道及选中状态。 */
 .model-search,.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]),.appearance-screen textarea,.appearance-color-picker .color-hex{background:var(--composer-bg,var(--side))}
 .appearance-screen .select-trigger{background:var(--composer-bg,var(--side))}
@@ -2165,7 +2130,8 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-tools-changes>.session-tools-status{flex-shrink:0;margin:8px 14px}
 .session-tools-status.error-text{color:var(--danger)}
 .session-tools-warning{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--side);color:var(--text)}
-.session-tools-file-search{display:block;flex-shrink:0;width:calc(100% - 28px);margin:10px 14px 0;padding:8px 11px;background:var(--side);font-size:var(--control-font-size-sm)}
+.session-tools-file-search-control{flex-shrink:0;width:calc(100% - 28px);margin:10px 14px 0;background:var(--side);font-size:var(--control-font-size-sm)}
+.session-tools-file-search{font-size:var(--control-font-size-sm)}
 /* 多仓库按相对目录分组，仓库内继续保留暂存分区，手机端不横向挤压文件名。 */
 .session-tools-repository+.session-tools-repository{border-top:1px solid var(--line);padding-top:8px;margin-top:4px}
 .session-tools-repository-heading{display:flex;align-items:center;gap:8px;min-width:0;margin:8px 14px;font-size:.85714rem;font-weight:600}
@@ -2637,21 +2603,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-content .appearance-section{margin-bottom:14px}
 .instance-settings-content .appearance-section:not(:first-child){margin-top:26px}
 .instance-settings-content .appearance-notification-switch:indeterminate::after{transform:translateX(6px);opacity:.5}
-/* 用户要求 Skills 与 MCP 搜索框统一为 240px；窄屏按剩余空间收缩，输入有内容时显示清除按钮。
- * 遵循 DESIGN.md 第 12.1 / 56.1 条：外层 Flex 边框容器承载 36px 外框、10px/5px 边距与 1px 内描边，
- * 右侧清除按钮为全高独立交互区（热区宽不低于 32px），图标固定 16px 图形规格不承担布局职责。 */
-.appearance-screen .instance-settings-search-control{display:flex;align-items:center;width:calc(240 * var(--ui-narrow-unit,1px));min-width:var(--settings-control-min-width,60px);max-width:100%;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);margin:0 0 12px auto;border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--settings-control-bg,var(--composer-bg));color:var(--text)}
-@media(hover:hover) and (pointer:fine){.appearance-screen .instance-settings-search-control:hover:not(:has(>.instance-settings-search:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
-:is(:root,:root[data-input-modality=pointer]) .appearance-screen .instance-settings-search-control:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-.appearance-screen .instance-settings-search-control>.instance-settings-search{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 var(--settings-control-padding,10px);border:0;border-radius:0;background:transparent;color:inherit;outline:none;box-shadow:none}
-.appearance-screen .instance-settings-search-control:has(>.instance-settings-search-clear:not([hidden]))>.instance-settings-search{padding-right:0}
-.instance-settings-search-control>.instance-settings-search::-webkit-search-cancel-button{appearance:none;-webkit-appearance:none}
-.instance-settings-search-control>.instance-settings-search::-ms-clear{display:none}
-.instance-settings-search-clear{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--settings-control-padding,10px) 0 8px;border:0;border-radius:0 calc(var(--settings-control-radius,var(--radius-control)) - 1px) calc(var(--settings-control-radius,var(--radius-control)) - 1px) 0;color:var(--muted);cursor:pointer}
-.instance-settings-search-clear[hidden]{display:none}
-.instance-settings-search-clear:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text);cursor:pointer}
-.instance-settings-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.instance-settings-search-clear .ui-icon{width:16px;height:16px}
+/* 用户要求 Skills 与 MCP 搜索框统一为 240px（复用 ui/input.js createSearchInput 连续线性收缩 240px→180px），此处仅保留右对齐定位外边距。 */
+.appearance-screen .instance-settings-search-control{margin:0 0 12px auto}
 .instance-settings-inventory-list{min-width:0}
 .instance-settings-inventory-empty{margin:0;padding:16px;border-top:1px solid var(--line);text-align:center}
 .instance-settings-status:empty{display:none}
@@ -2701,23 +2654,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-auth-btn[aria-pressed=true]{background:var(--composer-bg);color:var(--text);font-weight:500;box-shadow:0 1px 2px #0001}
 .instance-api-auth-btn:disabled{opacity:.45;cursor:not-allowed}
 .instance-api-required{color:var(--danger)}
-.instance-api-input{width:100%;min-width:0;height:36px;padding:0 var(--settings-control-padding,10px);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-md)}
-.instance-api-input:hover:not(:disabled){background:var(--composer-hover)}
 .instance-api-field-error{margin:6px 0 0;color:var(--danger);font-size:var(--control-font-size-sm)}
 .instance-api-field-error[hidden]{display:none}
-/* 遵循 DESIGN.md 第 12.1 / 56.1 条：API Key 显隐框改由外层 Flex 边框容器承载 36px 外框、10px/5px 边距与单圈内描边，
- * 右侧显隐按钮为全高独立交互区（热区宽不低于 32px），图标固定 16px 图形规格不承担布局职责。 */
-.instance-api-secret-wrap{display:flex;align-items:center;width:100%;min-width:0;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--composer-bg);color:var(--text)}
-@media(hover:hover) and (pointer:fine){.instance-api-secret-wrap:hover:not(:has(>.instance-api-input:disabled),:focus-within){background:var(--composer-hover)}}
-:is(:root,:root[data-input-modality=pointer]) .instance-api-secret-wrap:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-.instance-api-secret-wrap:has(>.instance-api-input[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
-:is(:root,:root[data-input-modality=pointer]) .instance-api-secret-wrap:has(>.instance-api-input[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
-.instance-api-secret-wrap:has(>.instance-api-input:disabled){opacity:.45;cursor:not-allowed}
-.instance-api-secret-wrap>.instance-api-input{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--settings-control-padding,10px);border:0;border-radius:0;background:transparent;outline:none;box-shadow:none}
-.instance-api-secret-toggle{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var(--settings-control-padding,10px) 0 8px;border:0;border-radius:0 calc(var(--settings-control-radius,var(--radius-control)) - 1px) calc(var(--settings-control-radius,var(--radius-control)) - 1px) 0;color:var(--muted)}
-.instance-api-secret-toggle:hover:not(:disabled){color:var(--text);background:color-mix(in srgb,var(--text) 7%,transparent)}
-.instance-api-secret-toggle:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.instance-api-secret-toggle .ui-icon{width:16px;height:16px}
+/* 本机 API 设置页单行输入与 API Key 显隐框统一复用 ui/input.js（.ui-input / .ui-input-action-wrap），不再维护私有外框与显隐按钮样式。 */
 .instance-api-model-section{margin-top:28px}
 .instance-api-model-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
 .instance-api-model-heading>h4{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:var(--control-font-size-md);font-weight:500}
@@ -2746,7 +2685,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-model-table col.context{width:116px}
 .instance-api-model-table col.remove{width:40px}
 .instance-api-model-table .instance-api-input{font-size:var(--control-font-size-sm)}
-.instance-api-context-input{text-align:right;font-variant-numeric:tabular-nums}
+/* 用户要求 API 设置模型列表的上下文窗口数字输入框与全站设置页数字输入统一左对齐，保留等宽数字。 */
+.instance-api-context-input{text-align:left;font-variant-numeric:tabular-nums}
 .instance-api-model-table tr[data-drop-target=true] td{box-shadow:0 -2px 0 var(--focus-ring)}
 /* 用户确认 Claude API 设置采用单表合并「模型映射」：前 4 档固定原生角色（Sonnet/Opus/Fable/Haiku），下方可追加自定义行写入原生 modelPicker；所有行控件严格 36px 等高，无横向滚动条，不展示标题下方描述信息；「支持 1M」列收窄至 68px 减少宽度占用，剩余宽度由菜单显示名与实际请求模型均分。 */
 .instance-api-map-table{width:100%;min-width:0;border-collapse:separate;border-spacing:0;table-layout:fixed}
@@ -2887,32 +2827,36 @@ body{font-weight:var(--ui-font-weight,400)}
   border:1px solid var(--line);border-radius:var(--settings-control-radius);
   font-size:var(--control-font-size-md);line-height:1.4;background:var(--settings-control-bg,var(--composer-bg))
 }
-.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input){
+.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input,.ui-input-unit-field,.ui-input-action-field){
   width:var(--settings-input-width,calc(120 * var(--ui-narrow-unit,1px)))
 }
-/* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/单位后缀输入框由外层 Flex 边框容器承载边框与焦点，内部输入保持无边框弹性排版。 */
+/* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/搜索/单位后缀输入框统一由 .ui-input-action-wrap / .ui-input-unit 承载边框与焦点，内部输入保持无边框弹性排版。 */
 .appearance-screen .instance-api-settings-page .instance-api-input{width:100%;min-width:0}
 .appearance-screen .ui-input-unit{--ui-input-height:var(--settings-control-height);--ui-input-width:120px;--ui-input-responsive-width:var(--settings-input-width);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
-@media(hover:hover) and (pointer:fine){.appearance-screen .ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
-:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-.appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
-:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
+.appearance-screen .ui-input-action-wrap{--ui-input-height:var(--settings-control-height);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
+@media(hover:hover) and (pointer:fine){
+  .appearance-screen .ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within),
+  .appearance-screen .ui-input-action-wrap:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}
+}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within,
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+.appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]),
+.appearance-screen .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within,
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
 .appearance-screen .ui-input-unit>.ui-input-unit-field,
-.appearance-screen .instance-settings-search-control>.instance-settings-search,
-.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{
+.appearance-screen .ui-input-action-wrap>.ui-input-action-field{
   flex:1 1 auto;width:100%;min-width:0;height:100%;min-height:0;
   border:0;border-radius:0;background:transparent
 }
 .appearance-screen .ui-input-unit>.ui-input-unit-field{padding:0}
-.appearance-screen .instance-settings-search-control>.instance-settings-search{padding:0 var(--settings-control-padding)}
-.appearance-screen .instance-settings-search-control:has(>.instance-settings-search-clear:not([hidden]))>.instance-settings-search{padding-right:0}
-.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input{padding:0 0 0 var(--settings-control-padding)}
+.appearance-screen .ui-input-action-wrap>.ui-input-action-field{padding:0 0 0 var(--settings-control-padding)}
+.appearance-screen .ui-input-search>.ui-input-search-field{padding:0 var(--settings-control-padding)}
+.appearance-screen .ui-input-search:has(>.ui-input-search-clear:not([hidden]))>.ui-input-search-field{padding-right:0}
 .appearance-screen .ui-input-unit>.ui-input-unit-field:focus,
-.appearance-screen .instance-settings-search-control>.instance-settings-search:focus,
-.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input:focus{outline:none;box-shadow:none;border-color:transparent}
+.appearance-screen .ui-input-action-wrap>.ui-input-action-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .appearance-screen .ui-input-unit>.ui-input-unit-field:disabled,
-.appearance-screen .instance-settings-search-control>.instance-settings-search:disabled,
-.appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input:disabled{opacity:1}
+.appearance-screen .ui-input-action-wrap>.ui-input-action-field:disabled{opacity:1}
 .appearance-screen .select-trigger{
   display:inline-flex;justify-content:space-between;gap:var(--settings-select-gap);
   width:var(--settings-select-width,calc(120 * var(--ui-narrow-unit,1px)));flex-shrink:1
@@ -2945,7 +2889,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-effort){width:var(--settings-effort-width)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-model,#prompt-optimization-effort){max-width:100%}
 /* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact){
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap

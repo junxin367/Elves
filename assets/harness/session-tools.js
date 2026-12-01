@@ -4,6 +4,7 @@ import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
+import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
@@ -1015,13 +1016,19 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   const changesPage = pageBodies.get("changes");
   const changesStatus = node("p", "session-tools-status");
   changesStatus.setAttribute("role", "status");
-  const fileSearch = node("input", "session-tools-file-search");
-  fileSearch.type = "search"; fileSearch.placeholder = "搜索当前变更文件";
-  fileSearch.setAttribute("aria-label", "搜索当前变更文件"); fileSearch.autocomplete = "off";
+  const fileSearchControl = createSearchInput({
+    size: "md",
+    placeholder: "搜索当前变更文件",
+    ariaLabel: "搜索当前变更文件",
+    clearLabel: "清除变更文件搜索",
+    className: "session-tools-file-search-control",
+    inputClassName: "session-tools-file-search",
+  });
+  const fileSearch = fileSearchControl.input;
   fileSearch.addEventListener("input", searchFiles);
   const fileList = node("div", "session-tools-file-list");
   fileList.addEventListener("scroll", saveListScroll, { passive: true });
-  changesPage.append(fileSearch, changesStatus, fileList);
+  changesPage.append(fileSearchControl.wrap, changesStatus, fileList);
 
   function liveActive() {
     return !disposed && authorized && opened && visible && online && !suspended && !document.hidden
@@ -1359,7 +1366,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (project !== p) return;
     if (p.list && !p.rendered) { renderFiles(p, true); return; }
     files = p.list?.files || []; changesLoaded = !!p.list;
-    fileSearch.value = p.ui.query; wrapDiff = p.ui.wrap;
+    fileSearch.value = p.ui.query; fileSearchControl.sync(); wrapDiff = p.ui.wrap;
     wrapButton.setAttribute("aria-pressed", String(wrapDiff));
     detail.classList.toggle("session-tools-diff-wrap", wrapDiff);
     rootLocation.set(p.list?.root || "当前会话工作目录", p.list?.git);
@@ -1445,7 +1452,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     setDetailNotice("");
     if (project) attachList(project);
     else {
-      fileSearch.value = ""; fileList.replaceChildren(); displayedProject = null; changesLoaded = false;
+      fileSearch.value = ""; fileSearchControl.sync(); fileList.replaceChildren(); displayedProject = null; changesLoaded = false;
       rootLocation.set("当前会话工作目录");
       status(changesStatus, unavailableChanges());
     }
@@ -2246,6 +2253,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       panel.remove(); detailPanel.remove();
       fileList.replaceChildren(); detail.replaceChildren(); diffStats.replaceChildren();
       fileSearch.removeEventListener("input", searchFiles);
+      fileSearchControl.dispose();
       fileList.removeEventListener("scroll", saveListScroll);
       projects.clear(); fileTriggers.clear(); files = [];
       project = null; displayedProject = null; detailRecord = null;

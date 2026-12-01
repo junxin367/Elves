@@ -3,6 +3,7 @@
 import { createButton } from "../ui/button.js";
 import { confirmAction } from "../ui/dialog.js";
 import { $, element } from "../ui/dom.js";
+import { createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { connected, session, thread } from "../core/state.js";
 import { renderQueueArea, renderSidebar } from "../core/actions.js";
@@ -265,9 +266,12 @@ export function renderApprovals() {
       const fields = [], draft = blockingApprovalDraft(requestThreadId, request);
       for (const question of request.params?.questions || []) {
         const label = element("label", "question-label", question.question || question.header);
-        const input = element("input"); input.setAttribute("aria-label", question.question || question.header);
-        if (question.isSecret) input.type = "password";
-        input.value = draft.get(question.id) || "";
+        const input = createTextInput({
+          type: question.isSecret ? "password" : "text",
+          ariaLabel: question.question || question.header,
+          value: draft.get(question.id) || "",
+          className: "question-input",
+        });
         input.oninput = () => draft.set(question.id, input.value);
         const choices = element("div", "question-options");
         const selected = new Set((draft.get(question.id) || "").split(", "));

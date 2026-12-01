@@ -1671,7 +1671,7 @@ test("设置 Select 的调试代理只放行固定设置接口，不扩大到任
     assert.equal(context.allowedApi(method, path), false);
 });
 // 旧回归用例只加载待测函数；补齐来自真实页面源码的后端上下文，默认仍使用 Codex。
-const backendHelpers = ((sourceSection("function ava", "function new") + "\n" + sourceSection("function applySe")) + (sourceSection("function rememberPer", "let modelQue") + "\n" + sourceSection("async function loadI"))
+const backendHelpers = ((sourceSection("function ava", "function new") + "\n" + sourceSection("function applySessionCatalog(")) + (sourceSection("function rememberPer", "let modelQue") + "\n" + sourceSection("async function loadI"))
   + (sourceSection("function claudeThrea", "function pri") + "\n" + sourceSection("function claudeC", "function thr") + "\n" + sourceSection("function newChatBack")) + sourceSection("function newDraftKey(", "function snapshotDraft(")
   + sourceSection("function modelContext(", "function syncBackendModels("))
   + (sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue("));
@@ -7470,9 +7470,10 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     /#project-select\.new-chat-project-select\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.new-chat-project>\.new-chat-backend\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.remote-action-button,\.remote-secondary-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.remote-input\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.ui-input\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.ui-input-action-wrap\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-primary-button,\.scheduled-editor-actions \.primary-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-input,\.scheduled-textarea\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.scheduled-textarea\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-select\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-editor-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.confirmation-actions button,\.goal-edit-actions button,\.approval-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
@@ -7480,7 +7481,6 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     /\.new-chat\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.thread-link\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.message-editor-actions>button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.thread-rename-field input\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.ui-datetime-trigger\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-send-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.goal-edit-input\{[^}]*font-size:var\(--control-font-size-md\)/,
@@ -7488,6 +7488,8 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   // 紧凑控件与搜索框：85.71% 取整，与菜单搜索框同档
   for (const pattern of [
     /\.search\{[^}]*font-size:var\(--control-font-size-sm\)/,
+    /\.sidebar-search-control\{[^}]*font-size:var\(--control-font-size-sm\)/,
+    /\.session-tools-file-search-control\{[^}]*font-size:var\(--control-font-size-sm\)/,
     /\.session-tools-file-search\{[^}]*font-size:var\(--control-font-size-sm\)/,
     /#related-session-back\{[^}]*font-size:var\(--control-font-size-sm\)/,
     /\.session-tools-back\{[^}]*font-size:var\(--control-font-size-sm\)/,
@@ -7497,7 +7499,8 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     /\.composer-tooltip\{[^}]*font-size:var\(--control-font-size-sm\)/,
   ]) assert.match(css, pattern);
   // 大号登录控件保留 100%，正文、代码与设置控件高度边界不变
-  assert.match(css, /\.pair-key-field input\{[^}]*font-size:var\(--control-font-size-lg\)/);
+  assert.match(css, /\.pair-key-field\{[^}]*font-size:var\(--control-font-size-lg\)/);
+  assert.match(css, /\.pair-key-field>\.ui-input-action-field\{[^}]*font-size:var\(--control-font-size-lg\)/);
   assert.match(css, /\.pair-submit\{[^}]*font-size:var\(--control-font-size-lg\)/);
   assert.match(css, /\.composer \.prompt-editor\{font-size:var\(--font-size\)/);
   assert.match(css, /\.instruction-content\{[^}]*font-size:var\(--code-font-size,12px\)/);
@@ -18945,7 +18948,12 @@ function elicitationFormHarness(questions) {
     requestThreadId: "antigravity-form", request: { params: { nativeForm: true, questions } },
     reply: (action, value) => answers.push({ action, value }),
   });
-  rawVm.runInContext(remoteSource.moduleText("ui/button.js") + "\n" + remoteSource.moduleText("features/elicitation-form.js"), context);
+  rawVm.runInContext(
+    remoteSource.moduleText("ui/button.js") + "\n"
+    + remoteSource.moduleText("ui/input.js") + "\n"
+    + remoteSource.moduleText("features/elicitation-form.js"),
+    context
+  );
   const render = () => {
     context.card = element("section"); context.actions = element("div");
     const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {',
@@ -24308,8 +24316,9 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
 });
 
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-  const [buttonCode, apiPageCode] = await Promise.all([
+  const [buttonCode, inputCode, apiPageCode] = await Promise.all([
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
   ]);
   const stripModule = code => code
@@ -24474,7 +24483,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     },
   });
 
-  rawVm.runInContext([buttonCode, apiPageCode].map(stripModule).join("\n"), context);
+  rawVm.runInContext([buttonCode, inputCode, apiPageCode].map(stripModule).join("\n"), context);
   const view = context.mountInstanceApiSettings({
     container,
     instanceId: "claude:wsl:test",
@@ -24615,7 +24624,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       return { ok: true, updated: true };
     },
   });
-  rawVm.runInContext([buttonCode, apiPageCode].map(stripModule).join("\n"), errContext);
+  rawVm.runInContext([buttonCode, inputCode, apiPageCode].map(stripModule).join("\n"), errContext);
   const errView = errContext.mountInstanceApiSettings({
     container: errContainer,
     instanceId: "claude:wsl:test",
@@ -24660,9 +24669,13 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.match(styleCss, /\.instance-api-model-table\{width:100%;min-width:0;/);
   assert.doesNotMatch(styleCss, /\.instance-api-map-table col\.(?:alias|request)\{width:/);
   assert.match(styleCss, /\.appearance-screen \.instance-api-settings-page \.instance-api-input\{width:100%;min-width:0\}/);
-  assert.match(styleCss, /\.instance-api-secret-wrap\{display:flex;align-items:center;[^}]*height:var\(--settings-control-height,36px\);/);
-  assert.match(styleCss, /\.instance-api-secret-toggle\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/);
-  assert.match(styleCss, /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]*\.instance-api-auth-btn[^)]*\.instance-api-back-btn[^)]*\.instance-api-drag-handle[^)]*\)/);
+  assert.match(styleCss, /\.instance-api-context-input\{text-align:left;font-variant-numeric:tabular-nums\}/, "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字");
+  assert.doesNotMatch(styleCss, /\.instance-api-context-input\{[^}]*text-align:right/);
+  assert.match(apiPageCode, /createActionInput\(/, "API Key 显隐框应复用 ui/input.js createActionInput");
+  assert.match(apiPageCode, /createTextInput\(/, "API 设置页单行输入框应复用 ui/input.js createTextInput");
+  assert.match(styleCss, /\.ui-input-action-wrap\{--ui-input-height:36px;--ui-input-pad-x:var\(--ui-control-pad-x,10px\);display:flex;align-items:center;/);
+  assert.match(styleCss, /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/);
+  assert.match(styleCss, /:is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\([^)]*\.ui-input-action-btn[^)]*\.instance-api-auth-btn[^)]*\.instance-api-back-btn[^)]*\.instance-api-drag-handle[^)]*\)/);
   assert.match(styleCss, /\.instance-api-btn\.primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
   assert.doesNotMatch(styleCss, /--accent-fg/);
   assert.match(styleCss, /\.instance-api-model-menu\{position:fixed;z-index:var\(--layer-menu\);/);
@@ -25335,11 +25348,17 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
 });
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.sidebar-search-control\{--search-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;height:36px;min-height:36px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
-  assert.match(css, /\.sidebar-search-control:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
-  assert.match(css, /\.sidebar-search-control>\.search\{flex:1 1 auto;[^}]*padding:0 var\(--search-pad-x\);border:0;/);
-  assert.match(css, /\.sidebar-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--search-pad-x\) 0 8px;/);
+  const [css, shellJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(shellJs, /applySearchInput\(searchControl,/);
+  assert.match(css, /\.ui-input-action-wrap\{--ui-input-height:36px;--ui-input-pad-x:var\(--ui-control-pad-x,10px\);display:flex;align-items:center;[^}]*min-width:60px;[^}]*height:var\(--ui-input-height\);min-height:var\(--ui-input-height\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
+  assert.match(css, /\.ui-input-action-wrap:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.ui-input-search>\.ui-input-search-field\{padding-right:var\(--ui-input-pad-x\)\}/);
+  assert.match(css, /\.ui-input-search:has\(>\.ui-input-search-clear:not\(\[hidden\]\)\)>\.ui-input-search-field\{padding-right:0\}/);
+  assert.match(css, /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/);
+  assert.match(css, /\.sidebar-search-control\{font-size:var\(--control-font-size-sm\)\}/);
   assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
   assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
   assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
@@ -25772,16 +25791,23 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:24px;/);
   assert.match(css, /\.instance-api-load-error-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:20px;/);
 
-  // 3. 四类带后置图标普通单行输入框均采用外层 Flex 边框容器 + 全高 ≥32px 独立交互区 + 16px 图标规格
+  // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
+  const [shellCode, instanceSettingsCode, remoteAccessCode] = await Promise.all([
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+  ]);
   for (const selector of [
-    /\.sidebar-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--search-pad-x\) 0 8px;/,
-    /\.instance-settings-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/,
-    /\.instance-api-secret-toggle\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--settings-control-padding,10px\) 0 8px;/,
-    /\.remote-key-action\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;/,
-    /\.remote-key-action \.ui-icon\{width:16px;height:16px\}/,
+    /\.ui-input-action-btn\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;min-height:0;padding:0 8px;/,
+    /\.ui-input-action-btn:last-child\{padding-right:var\(--ui-input-pad-x\);/,
+    /\.ui-input-action-btn>\.ui-icon,\.ui-input-action-btn>svg\{width:16px;height:16px;flex:0 0 16px\}/,
   ]) {
     assert.match(css, selector);
   }
+  assert.match(shellCode, /applySearchInput\(searchControl,/);
+  assert.match(instanceSettingsCode, /createSearchInput\(/);
+  assert.match(apiSettingsJs, /createActionInput\(/);
+  assert.match(remoteAccessCode, /createActionInput\(/);
   assert.doesNotMatch(css, /\.instruction-selector-field \.select-trigger\{[^}]*padding:8px/);
 
   // 4. 公共菜单项统一高度与防压缩契约（DESIGN.md 第 54.1 条）：无描述项在含描述分组内留空但不缩高，且菜单项禁止被弹性容器压扁
@@ -26179,7 +26205,9 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(styleCss, /--settings-instance-width:calc\(200 \* var\(--ui-narrow-unit,1px\)\)/);
   assert.match(styleCss, /--settings-effort-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\)/);
   assert.match(styleCss, /\.appearance-color-control>\.appearance-color-value\{flex:0 1 var\(--settings-input-width,calc\(120 \* var\(--ui-narrow-unit,1px\)\)\);/);
-  assert.match(styleCss, /\.appearance-screen \.instance-settings-search-control\{[^}]*width:calc\(240 \* var\(--ui-narrow-unit,1px\)\);/);
+  const instanceSettingsJs = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
+  assert.match(instanceSettingsJs, /createSearchInput\(\{[\s\S]*?width:\s*240,[\s\S]*?className:\s*"instance-settings-search-control"/, "Skills / MCP 搜索框应通过 createSearchInput 固定桌面 240px 连续线性收缩");
+  assert.match(styleCss, /\.appearance-screen \.instance-settings-search-control\{margin:0 0 12px auto\}/);
   assert.doesNotMatch(styleCss, /\.appearance-screen input\[type=number\]\[placeholder\]\{--settings-input-width:160px\}/);
   assert.match(styleCss, /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*--select-pad-x:var\(--ui-control-pad-x,10px\);gap:var\(--ui-select-gap,8px\);/);
   assert.match(styleCss, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;/);
@@ -26188,6 +26216,195 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   // 9. 回归保护：Open in 顶部按钮与下拉菜单/右侧会话菜单统一前景色 var(--text)，且 10px 箭头补偿线宽（2.24）与 14px 主图标等粗
   assert.match(styleCss, /\.workspace-open-in\{[^}]*color:var\(--text\)\}/, "Open in 顶部按钮应与下拉菜单项统一使用 var(--text)");
   assert.match(styleCss, /\.workspace-open-in-arrow>\.ui-icon svg\{stroke-width:2\.24\}/, "10px Open in 箭头应补偿线宽避免亚像素发暗");
+});
+
+test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchInput）与 Harness 全仓单行输入迁入回归", async () => {
+  const inputModule = await import(new URL("../assets/harness/ui/input.js", import.meta.url));
+  const makeNode = (tag, cls = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const vars = {};
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: cls,
+      textContent: text,
+      type: "",
+      value: "",
+      placeholder: "",
+      autocomplete: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      focused: false,
+      children: [],
+      childNodes: [],
+      dataset: {},
+      style: {
+        vars,
+        setProperty(k, v) { vars[k] = v; },
+        removeProperty(k) { delete vars[k]; },
+      },
+      append(...items) {
+        for (const item of items) {
+          this.children.push(item);
+          this.childNodes.push(item);
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(event) {
+        for (const fn of [...(listeners.get(event.type) || [])]) fn(event);
+        return true;
+      },
+      focus() { this.focused = true; },
+      querySelector(sel) {
+        for (const child of this.children) {
+          if (sel === "input" && child.tagName === "INPUT") return child;
+          if (sel === "button" && child.tagName === "BUTTON") return child;
+          if (sel.startsWith(".") && String(child.className || "").split(/\s+/).includes(sel.slice(1))) return child;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: tag => makeNode(tag),
+  };
+  try {
+    // 1. createActionInput：外层 .ui-input-action-wrap、内部 .ui-input-action-field、动作按钮自动补齐 .ui-input-action-btn
+    const toggleBtn = makeNode("button", "custom-toggle");
+    const copyBtn = makeNode("button", "custom-copy");
+    const actionCreated = inputModule.createActionInput({
+      id: "demo-secret",
+      type: "password",
+      size: "lg",
+      width: 240,
+      className: "secret-wrap",
+      inputClassName: "secret-field",
+      actions: [toggleBtn, copyBtn],
+    });
+    assert.match(actionCreated.wrap.className, /\bui-input-action-wrap\b/);
+    assert.match(actionCreated.wrap.className, /\bui-input-action-wrap--lg\b/);
+    assert.match(actionCreated.wrap.className, /\bsecret-wrap\b/);
+    assert.equal(actionCreated.wrap.style.vars["--ui-input-responsive-width"], "calc(240 * var(--ui-narrow-unit, 1px))");
+    assert.match(actionCreated.input.className, /\bui-input-action-field\b/);
+    assert.match(actionCreated.input.className, /\bsecret-field\b/);
+    assert.match(actionCreated.actionsWrap.className, /\bui-input-action-buttons\b/);
+    assert.match(toggleBtn.className, /\bui-input-action-btn\b/);
+    assert.match(copyBtn.className, /\bui-input-action-btn\b/);
+
+    // 2. createSearchInput：输入显示清除按钮、点击清空并回焦、Esc 清空（尊重 IME 组合态）、sync 与 dispose
+    const events = [];
+    const searchCreated = inputModule.createSearchInput({
+      width: 240,
+      placeholder: "搜索 Skill",
+      clearLabel: "清除 Skill 搜索",
+      onInput: val => events.push(["input", val]),
+      onClear: () => events.push(["clear"]),
+    });
+    assert.match(searchCreated.wrap.className, /\bui-input-action-wrap\b/);
+    assert.match(searchCreated.wrap.className, /\bui-input-search\b/);
+    assert.match(searchCreated.input.className, /\bui-input-search-field\b/);
+    assert.equal(searchCreated.input.type, "search");
+    assert.equal(searchCreated.input.autocomplete, "off");
+    assert.equal(searchCreated.clearButton.hidden, true, "初始空值应隐藏清除按钮");
+    assert.equal(searchCreated.clearButton.getAttribute("aria-label"), "清除 Skill 搜索");
+
+    searchCreated.input.value = "mcp";
+    searchCreated.input.dispatchEvent({ type: "input" });
+    assert.equal(searchCreated.clearButton.hidden, false, "有输入内容时应显示清除按钮");
+    assert.deepEqual(events.at(-1), ["input", "mcp"]);
+
+    // IME 组合态按 Esc 不得误清空
+    searchCreated.input.dispatchEvent({ type: "keydown", key: "Escape", isComposing: true, preventDefault() {}, stopPropagation() {} });
+    assert.equal(searchCreated.input.value, "mcp");
+
+    // 非组合态按 Esc 清空并回焦
+    let prevented = false;
+    searchCreated.input.dispatchEvent({ type: "keydown", key: "Escape", isComposing: false, preventDefault() { prevented = true; }, stopPropagation() {} });
+    assert.equal(prevented, true);
+    assert.equal(searchCreated.input.value, "");
+    assert.equal(searchCreated.clearButton.hidden, true);
+    assert.equal(searchCreated.input.focused, true);
+    assert.deepEqual(events.at(-1), ["clear"]);
+
+    // 外部程序改值后 sync() 同步清除按钮显隐，禁用时隐藏
+    searchCreated.input.value = "skill";
+    searchCreated.sync();
+    assert.equal(searchCreated.clearButton.hidden, false);
+    searchCreated.input.disabled = true;
+    searchCreated.sync();
+    assert.equal(searchCreated.clearButton.hidden, true);
+    searchCreated.input.disabled = false;
+    searchCreated.sync();
+    searchCreated.clearButton.dispatchEvent({ type: "click" });
+    assert.equal(searchCreated.input.value, "");
+    assert.equal(searchCreated.clearButton.hidden, true);
+    searchCreated.dispose();
+
+    // 3. applySearchInput：支持 clearOnEscape: false（保留侧栏 Esc 关闭搜索栏）且未传 onClear 时派发 input 事件
+    const host = makeNode("div", "sidebar-search-control");
+    const rawInput = makeNode("input", "search");
+    const rawClear = makeNode("button", "sidebar-search-clear");
+    host.append(rawInput, rawClear);
+    let dispatchedInput = 0;
+    rawInput.addEventListener("input", () => { dispatchedInput += 1; });
+    const enhanced = inputModule.applySearchInput(host, { clearOnEscape: false });
+    rawInput.value = "abc";
+    enhanced.sync();
+    assert.equal(rawClear.hidden, false);
+    let escPrevented = false;
+    rawInput.dispatchEvent({ type: "keydown", key: "Escape", isComposing: false, preventDefault() { escPrevented = true; }, stopPropagation() {} });
+    assert.equal(escPrevented, false, "clearOnEscape: false 时不得拦截外层 Esc 关闭交互");
+    assert.equal(rawInput.value, "abc");
+    rawClear.dispatchEvent({ type: "click" });
+    assert.equal(rawInput.value, "");
+    assert.equal(dispatchedInput, 1, "未提供 onClear 时清除按钮应派发 input 事件通知调用方");
+    enhanced.dispose();
+  } finally {
+    globalThis.document = prevDocument;
+  }
+
+  // 4. 全仓迁入回归防线：所有业务单行输入与 4 处页面级搜索框均已接入 ui/input.js，冗余私有外框 CSS 已清除
+  const migratedChecks = [
+    ["../assets/harness/features/settings/instance-api-settings.js", /from "\.\.\/\.\.\/ui\/input\.js"/],
+    ["../assets/harness/features/settings/instance-settings.js", /createSearchInput\(/],
+    ["../assets/harness/features/settings/instance-settings.js", /applyTextInput\(/],
+    ["../assets/harness/features/remote-access.js", /from "\.\.\/ui\/input\.js"/],
+    ["../assets/harness/features/scheduled-tasks.js", /from "\.\.\/ui\/input\.js"/],
+    ["../assets/harness/features/appearance/dialog.js", /createTextInput\(/],
+    ["../assets/harness/features/sidebar/actions.js", /createTextInput\(/],
+    ["../assets/harness/features/approvals.js", /createTextInput\(/],
+    ["../assets/harness/features/elicitation-form.js", /createTextInput\(/],
+    ["../assets/harness/features/session/login.js", /createActionInput\(/],
+    ["../assets/harness/features/shell.js", /applySearchInput\(/],
+    ["../assets/harness/session-files.js", /createSearchInput\(/],
+    ["../assets/harness/session-tools.js", /createSearchInput\(/],
+  ];
+  for (const [relPath, pattern] of migratedChecks) {
+    const content = await readFile(new URL(relPath, import.meta.url), "utf8");
+    assert.match(content, pattern, `${relPath} 应已迁入公共 ui/input.js`);
+  }
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-api-secret-wrap\{/, "API Key 密文框私有外框样式应已收口至 .ui-input-action-wrap");
+  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-api-input\{/, "API 设置页普通输入框私有样式应已收口至 .ui-input");
+  assert.doesNotMatch(styleCss, /(?:^|\n)\.remote-input\{/, "远程页输入框私有样式应已收口至 .ui-input");
+  assert.doesNotMatch(styleCss, /(?:^|\n)\.sidebar-search-clear\{/, "侧栏搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
+  assert.doesNotMatch(styleCss, /(?:^|\n)\.instance-settings-search-clear\{/, "设置搜索清除按钮私有样式应已收口至 .ui-input-action-btn");
 });
 
 test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先隐藏再显示或图标闪回默认窗口", async () => {

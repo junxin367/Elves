@@ -123,7 +123,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       for (const name of menuParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     // 统一普通按钮组件复用真实 ui/button.js；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
-    const inputParts = ["INPUT_HEIGHTS", "INPUT_WIDTHS", "INPUT_SIZES", "createUnitInput", "applyUnitInput"];
+    const inputParts = [
+      "INPUT_HEIGHTS", "INPUT_WIDTHS", "INPUT_SIZES",
+      "createTextInput", "applyTextInput",
+      "createActionInput", "applyActionInput",
+      "createSearchInput", "applySearchInput",
+      "createUnitInput", "applyUnitInput"
+    ];
     if (inputParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/input.js")}\nreturn { ${inputParts.join(", ")} };\n})()`, context);
       for (const name of inputParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];

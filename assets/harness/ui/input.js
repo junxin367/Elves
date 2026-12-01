@@ -1,7 +1,8 @@
-// 统一单行输入与带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距、单圈 1px 内描边与第 12.1 / 56.1 条图标容器规范。
+// 统一单行输入、带后置动作输入、搜索输入与带单位后缀数字输入组件：遵循根 DESIGN.md 普通单行 Input 尺寸档位、内边距、单圈 1px 内描边与第 12.1 / 56.1 条图标容器规范。
 // 仅依赖 ui/ 层内部模块，不引用 core/ 或 features/；外层 Flex 容器承载边框、状态与内嵌后缀/后置动作图标，避免在输入框外拼接零散单位文本或用绝对定位拼边距。
 
 import { element } from "./dom.js";
+import { icon } from "./icons.js";
 
 // 高度与宽度档位对应 DESIGN.md 普通单行 Input 规范：
 // 高度 32px / 36px（默认）/ 40px；标准宽度 80 / 100（默认）/ 120 / 160 / 200 / 240px，最小宽 60px；
@@ -194,11 +195,62 @@ export function applyTextInput(input, {
   return input;
 }
 
+const searchDisposers = new WeakMap();
+
+function applyCommonInputAttrs(input, {
+  id = "",
+  name = "",
+  type = "",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  value = undefined,
+  placeholder = "",
+  disabled = false,
+  readOnly = false,
+  required = false,
+  autocomplete = "",
+  spellcheck = null,
+  minLength = null,
+  maxLength = null,
+  min = null,
+  max = null,
+  step = null,
+  inputMode = "",
+} = {}) {
+  if (!input) return;
+  if (type) input.type = type;
+  if (id) input.id = id;
+  if (name) input.name = name;
+  if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
+  if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
+  if (placeholder) input.placeholder = placeholder;
+  if (value != null) input.value = String(value);
+  if (disabled) input.disabled = true;
+  if (readOnly) input.readOnly = true;
+  if (required) input.required = true;
+  if (autocomplete) input.autocomplete = autocomplete;
+  if (typeof spellcheck === "boolean") input.spellcheck = spellcheck;
+  if (minLength != null && minLength !== "") input.minLength = Number(minLength);
+  if (maxLength != null && maxLength !== "") input.maxLength = Number(maxLength);
+  if (min != null && min !== "") input.min = String(min);
+  if (max != null && max !== "") input.max = String(max);
+  if (step != null && step !== "") input.step = String(step);
+  if (inputMode) setUnitAttr(input, "inputmode", inputMode);
+}
+
+function findDirectChild(parent, predicate) {
+  for (const child of parent?.children || []) {
+    if (predicate(child)) return child;
+  }
+  return null;
+}
+
 /**
  * 创建符合 DESIGN.md 的统一普通单行输入框。
  */
 export function createTextInput({
   id = "",
+  name = "",
   type = "text",
   ariaLabel = "",
   ariaDescribedBy = "",
@@ -209,17 +261,38 @@ export function createTextInput({
   compact = false,
   disabled = false,
   readOnly = false,
+  required = false,
+  autocomplete = "",
+  spellcheck = null,
+  minLength = null,
+  maxLength = null,
+  min = null,
+  max = null,
+  step = null,
+  inputMode = "",
   className = "",
 } = {}) {
   const input = createUnitNode("input", "");
-  input.type = type || "text";
-  if (id) input.id = id;
-  if (ariaLabel) setUnitAttr(input, "aria-label", ariaLabel);
-  if (ariaDescribedBy) setUnitAttr(input, "aria-describedby", ariaDescribedBy);
-  if (placeholder) input.placeholder = placeholder;
-  if (value != null && value !== "") input.value = String(value);
-  if (disabled) input.disabled = true;
-  if (readOnly) input.readOnly = true;
+  applyCommonInputAttrs(input, {
+    id,
+    name,
+    type: type || "text",
+    ariaLabel,
+    ariaDescribedBy,
+    value,
+    placeholder,
+    disabled,
+    readOnly,
+    required,
+    autocomplete,
+    spellcheck,
+    minLength,
+    maxLength,
+    min,
+    max,
+    step,
+    inputMode,
+  });
   return applyTextInput(input, { size, width, compact, className });
 }
 
@@ -248,9 +321,252 @@ export function applyActionInput(wrap, {
   applyUnitWidthStyle(wrap, width);
   const input = typeof wrap.querySelector === "function"
     ? wrap.querySelector("input")
-    : (wrap.children || []).find(child => String(child?.tagName || "").toLowerCase() === "input") || null;
+    : findDirectChild(wrap, child => String(child?.tagName || "").toLowerCase() === "input");
   if (input) {
     input.className = joinUnitClasses(input.className || "", ["ui-input-action-field", inputClassName]);
   }
   return { wrap, input };
+}
+
+/**
+ * 创建带后置图标动作按钮的统一单行输入框（如密钥显隐、公网地址复制等），复用 .ui-input-action-wrap。
+ */
+export function createActionInput({
+  input: existingInput = null,
+  id = "",
+  name = "",
+  type = "text",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  value = "",
+  placeholder = "",
+  size = "md",
+  width = null,
+  compact = false,
+  disabled = false,
+  readOnly = false,
+  required = false,
+  autocomplete = "",
+  spellcheck = null,
+  minLength = null,
+  maxLength = null,
+  inputMode = "",
+  actions = [],
+  className = "",
+  inputClassName = "",
+  actionsClassName = "",
+} = {}) {
+  const wrap = createUnitNode("div", "");
+  const input = existingInput || createUnitNode("input", "");
+  if (!existingInput) {
+    applyCommonInputAttrs(input, {
+      id,
+      name,
+      type: type || "text",
+      ariaLabel,
+      ariaDescribedBy,
+      value,
+      placeholder,
+      disabled,
+      readOnly,
+      required,
+      autocomplete,
+      spellcheck,
+      minLength,
+      maxLength,
+      inputMode,
+    });
+  }
+  wrap.append(input);
+  const actionList = (Array.isArray(actions) ? actions : [actions]).filter(Boolean);
+  let actionsWrap = null;
+  if (actionList.length) {
+    actionsWrap = createUnitNode("div", joinUnitClasses("ui-input-action-buttons", [actionsClassName]));
+    for (const actionNode of actionList) {
+      actionNode.className = joinUnitClasses(actionNode.className || "", ["ui-input-action-btn"]);
+      actionsWrap.append(actionNode);
+    }
+    wrap.append(actionsWrap);
+  }
+  applyActionInput(wrap, { size, width, compact, className, inputClassName });
+  return { wrap, input, actionsWrap };
+}
+
+/**
+ * 为已存在的页面搜索框容器增强统一的 .ui-input-action-wrap.ui-input-search 样式、右侧清除按钮显隐与 Esc 清空行为。
+ * 复用 .ui-input-action-wrap 与 .ui-input-action-btn，避免各页面重复手写外框、隐藏原生 search × 与清除热区。
+ */
+export function applySearchInput(wrap, {
+  size = "md",
+  width = null,
+  compact = false,
+  clearLabel = "清除搜索",
+  clearOnEscape = true,
+  className = "",
+  inputClassName = "",
+  clearClassName = "",
+  onInput = null,
+  onClear = null,
+} = {}) {
+  if (!wrap) return null;
+  searchDisposers.get(wrap)?.();
+  const applied = applyActionInput(wrap, {
+    size,
+    width,
+    compact,
+    className: joinUnitClasses("ui-input-search", [className]),
+    inputClassName: joinUnitClasses("ui-input-search-field", [inputClassName]),
+  });
+  const input = applied?.input || null;
+  if (input) {
+    if (!input.type || input.type === "text") input.type = "search";
+    if (!input.autocomplete) input.autocomplete = "off";
+  }
+  let clearButton = typeof wrap.querySelector === "function"
+    ? wrap.querySelector(".ui-input-search-clear") || wrap.querySelector("button")
+    : findDirectChild(wrap, child => String(child?.tagName || "").toLowerCase() === "button");
+  if (!clearButton) {
+    clearButton = createUnitNode("button", "");
+    clearButton.type = "button";
+    wrap.append(clearButton);
+  }
+  clearButton.type = "button";
+  clearButton.className = joinUnitClasses(clearButton.className || "", [
+    "ui-input-action-btn",
+    "ui-input-search-clear",
+    clearClassName,
+  ]);
+  const existingLabel = clearButton.getAttribute?.("aria-label") || "";
+  const resolvedClearLabel = existingLabel || clearLabel;
+  if (resolvedClearLabel) {
+    setUnitAttr(clearButton, "aria-label", resolvedClearLabel);
+    if (!clearButton.title) clearButton.title = resolvedClearLabel;
+  }
+  const hasChildren = (clearButton.children?.length || 0) > 0 || (clearButton.childNodes?.length || 0) > 0;
+  if (!hasChildren) clearButton.append(icon("close"));
+
+  let clearing = false;
+  const sync = () => {
+    const empty = !String(input?.value || "").length;
+    clearButton.hidden = Boolean(input?.disabled) || empty;
+  };
+  const clear = ({ focus = true } = {}) => {
+    if (!input || input.disabled) return;
+    input.value = "";
+    sync();
+    if (typeof onClear === "function") {
+      onClear(input);
+    } else if (typeof input.dispatchEvent === "function" && typeof Event === "function") {
+      clearing = true;
+      try {
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } finally {
+        clearing = false;
+      }
+    }
+    if (focus) input.focus?.({ preventScroll: true });
+  };
+  const handleInput = event => {
+    sync();
+    if (!clearing && typeof onInput === "function") onInput(input?.value ?? "", event);
+  };
+  const handleClearClick = () => clear({ focus: true });
+  const handleKeyDown = event => {
+    if (!clearOnEscape || event?.key !== "Escape" || event?.isComposing) return;
+    if (!String(input?.value || "").length) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    clear({ focus: true });
+  };
+
+  if (input && typeof input.addEventListener === "function") {
+    input.addEventListener("input", handleInput);
+    input.addEventListener("keydown", handleKeyDown);
+  }
+  if (typeof clearButton.addEventListener === "function") {
+    clearButton.addEventListener("click", handleClearClick);
+  } else {
+    clearButton.onclick = handleClearClick;
+  }
+
+  const dispose = () => {
+    if (input && typeof input.removeEventListener === "function") {
+      input.removeEventListener("input", handleInput);
+      input.removeEventListener("keydown", handleKeyDown);
+    }
+    if (typeof clearButton.removeEventListener === "function") {
+      clearButton.removeEventListener("click", handleClearClick);
+    }
+    if (searchDisposers.get(wrap) === dispose) searchDisposers.delete(wrap);
+  };
+  searchDisposers.set(wrap, dispose);
+  sync();
+  return { wrap, input, clearButton, sync, clear, dispose };
+}
+
+/**
+ * 创建符合 DESIGN.md 的统一页面搜索框（复用 .ui-input-action-wrap 与右侧全高清除按钮）。
+ */
+export function createSearchInput({
+  input: existingInput = null,
+  id = "",
+  name = "",
+  value = "",
+  placeholder = "",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  clearLabel = "清除搜索",
+  size = "md",
+  width = null,
+  compact = false,
+  disabled = false,
+  clearOnEscape = true,
+  leadingIcon = false,
+  className = "",
+  inputClassName = "",
+  clearClassName = "",
+  onInput = null,
+  onClear = null,
+} = {}) {
+  const wrap = createUnitNode("div", "");
+  if (leadingIcon) {
+    const lead = createUnitNode("span", "ui-input-lead-icon");
+    setUnitAttr(lead, "aria-hidden", "true");
+    lead.append(icon("search"));
+    wrap.append(lead);
+  }
+  const input = existingInput || createUnitNode("input", "");
+  if (!existingInput) {
+    applyCommonInputAttrs(input, {
+      id,
+      name,
+      type: "search",
+      ariaLabel: ariaLabel || placeholder,
+      ariaDescribedBy,
+      value,
+      placeholder,
+      disabled,
+      autocomplete: "off",
+    });
+  }
+  const clearButton = createUnitNode("button", "");
+  clearButton.type = "button";
+  if (clearLabel) {
+    setUnitAttr(clearButton, "aria-label", clearLabel);
+    clearButton.title = clearLabel;
+  }
+  clearButton.append(icon("close"));
+  wrap.append(input, clearButton);
+  return applySearchInput(wrap, {
+    size,
+    width,
+    compact,
+    clearLabel,
+    clearOnEscape,
+    className,
+    inputClassName,
+    clearClassName,
+    onInput,
+    onClear,
+  });
 }

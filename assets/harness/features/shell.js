@@ -15,6 +15,7 @@ import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
 import { $, button, element } from "../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../ui/icons.js";
+import { applySearchInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { selectControl, setSelectValue } from "../ui/select.js";
@@ -120,7 +121,7 @@ export function shell() {
     <div class="sidebar-backdrop"></div>
     <aside id="session-sidebar" class="sidebar" aria-label="会话侧边栏">
       <div class="sidebar-header"><strong class="sidebar-brand"><img src="/icons/elves-logo.svg" alt="" aria-hidden="true"><span>Elves</span></strong><div class="sidebar-header-actions"><button id="sidebar-type-filter" class="icon-button sidebar-type-filter" type="button" title="筛选会话实例" aria-label="筛选会话实例" aria-haspopup="menu"></button><button id="sidebar-view-toggle" class="icon-button sidebar-view-toggle" type="button" aria-label="切换会话视图" disabled></button><button id="sidebar-search-toggle" class="icon-button sidebar-search-toggle" type="button" title="搜索会话与项目" aria-label="搜索会话与项目" aria-controls="sidebar-search" aria-expanded="false" aria-pressed="false"></button></div></div>
-      <div class="sidebar-action"><button id="new-chat" class="new-chat" type="button">＋ 新建会话</button><div id="sidebar-search-control" class="sidebar-search-control" hidden><input id="sidebar-search" class="search" type="search" placeholder="搜索会话与项目" aria-label="搜索会话与项目" autocomplete="off"><button id="sidebar-search-clear" class="icon-button sidebar-search-clear" type="button" aria-label="清除搜索" title="清除搜索" hidden></button></div></div>
+      <div class="sidebar-action"><button id="new-chat" class="new-chat" type="button">＋ 新建会话</button><div id="sidebar-search-control" class="sidebar-search-control" hidden><input id="sidebar-search" class="search" type="search" placeholder="搜索会话与项目" aria-label="搜索会话与项目" autocomplete="off"><button id="sidebar-search-clear" class="sidebar-search-clear" type="button" aria-label="清除搜索" title="清除搜索" hidden></button></div></div>
       <div id="sidebar-content" class="sidebar-content"></div>
     </aside>
     <main class="conversation">
@@ -387,10 +388,13 @@ export function shell() {
     closeSidebar();
   };
   const searchInput = $("#sidebar-search"), searchControl = $("#sidebar-search-control");
-  const searchClear = $("#sidebar-search-clear"), searchToggle = $("#sidebar-search-toggle");
-  searchClear.append(icon("close"));
-  // 用户要求会话搜索有内容时始终显示右侧清除按钮，不能依赖浏览器只在输入框聚焦时显示原生 ×。
-  const updateSidebarSearchClear = () => { searchClear.hidden = searchInput.value.length === 0; };
+  const searchToggle = $("#sidebar-search-toggle");
+  // 用户要求会话搜索有内容时始终显示右侧清除按钮，统一复用 ui/input.js applySearchInput；Esc 保留关闭侧栏搜索栏的既有交互。
+  const sidebarSearch = applySearchInput(searchControl, {
+    clearOnEscape: false,
+    onInput: value => { setSearch(value.trim().toLowerCase()); renderSidebar(); },
+    onClear: () => { setSearch(""); renderSidebar(); },
+  });
   const typeFilter = $("#sidebar-type-filter");
   typeFilter.popupClassName = "sidebar-type-popup";
   typeFilter.onclick = () => {

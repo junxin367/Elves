@@ -5,6 +5,7 @@ import { createButton } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeValue } from "../ui/datetime.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
+import { createTextInput } from "../ui/input.js";
 import { confirmAction } from "../ui/dialog.js";
 import { notice } from "../ui/notice.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
@@ -151,11 +152,13 @@ export function mountScheduledTasksPage(root) {
   closeEditor.append(icon("close"));
   editorHeading.append(editorTitle, closeEditor);
 
-  const nameInput = element("input", "scheduled-input");
-  nameInput.type = "text";
-  nameInput.maxLength = 160;
-  nameInput.placeholder = "例如：每日检查 CI";
-  nameInput.setAttribute("aria-label", "任务名称");
+  const nameInput = createTextInput({
+    type: "text",
+    maxLength: 160,
+    placeholder: "例如：每日检查 CI",
+    ariaLabel: "任务名称",
+    className: "scheduled-input",
+  });
 
   const promptInput = element("textarea", "scheduled-textarea");
   promptInput.rows = 6;
@@ -203,10 +206,12 @@ export function mountScheduledTasksPage(root) {
     presets: scheduledTaskPresets(),
   });
 
-  const cronInput = element("input", "scheduled-input");
-  cronInput.type = "text";
-  cronInput.placeholder = "例如：0 9 * * 1-5";
-  cronInput.setAttribute("aria-label", "Cron 表达式");
+  const cronInput = createTextInput({
+    type: "text",
+    placeholder: "例如：0 9 * * 1-5",
+    ariaLabel: "Cron 表达式",
+    className: "scheduled-input",
+  });
   cronInput.hidden = true;
 
   // 用户要求日期时间触发器顶部标题不触发组件，改用非交互 div 容器包裹。

@@ -1,6 +1,7 @@
 // AGY 官方 ACP 表单：选项显示名称与原值分开，答案保留每题的字段身份和原生类型。
 import { createButton } from "../ui/button.js";
 import { element } from "../ui/dom.js";
+import { createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 
 export function elicitationContent(questions, draft) {
@@ -78,14 +79,24 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
       field.append(choices);
     } else {
       const numeric = question.kind === "number" || question.kind === "integer";
-      const input = element(numeric ? "input" : "textarea");
-      input.setAttribute("aria-label", title); input.setAttribute("aria-required", String(question.required));
-      input.value = String(draft.get(question.id) ?? "");
-      input.placeholder = question.required ? "填写回答…" : "可留空";
-      if (numeric) {
-        // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
-        input.inputMode = question.kind === "integer" ? "numeric" : "decimal";
-      } else input.rows = 1;
+      const input = numeric
+        ? createTextInput({
+          type: "text",
+          ariaLabel: title,
+          value: String(draft.get(question.id) ?? ""),
+          placeholder: question.required ? "填写回答…" : "可留空",
+          // 用文本保留未完成数字，提交时严格解析；避免 number 控件把无效内容变成空值后静默省略。
+          inputMode: question.kind === "integer" ? "numeric" : "decimal",
+          className: "question-input",
+        })
+        : element("textarea");
+      input.setAttribute("aria-required", String(question.required));
+      if (!numeric) {
+        input.setAttribute("aria-label", title);
+        input.value = String(draft.get(question.id) ?? "");
+        input.placeholder = question.required ? "填写回答…" : "可留空";
+        input.rows = 1;
+      }
       input.oninput = () => draft.set(question.id, input.value);
       field.append(input);
     }

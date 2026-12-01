@@ -7,6 +7,7 @@ import { createButton, setButtonLoading } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
+import { createActionInput, createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { api } from "../api.js";
 
@@ -178,11 +179,13 @@ export function mountInstanceApiSettings({
   const nameField = element("div", "instance-api-field");
   const nameLabel = element("label", "instance-api-field-label", "名称");
   nameLabel.htmlFor = "instance-api-name";
-  const nameInput = element("input", "instance-api-input");
-  nameInput.id = "instance-api-name";
-  nameInput.name = "name";
-  nameInput.maxLength = 100;
-  nameInput.placeholder = "选填，留空时接入方式行显示 API 地址";
+  const nameInput = createTextInput({
+    id: "instance-api-name",
+    name: "name",
+    maxLength: 100,
+    placeholder: "选填，留空时接入方式行显示 API 地址",
+    className: "instance-api-input",
+  });
   const nameError = element("p", "instance-api-field-error");
   nameError.hidden = true;
   nameField.append(nameLabel, nameInput, nameError);
@@ -196,15 +199,17 @@ export function mountInstanceApiSettings({
   urlLabel.htmlFor = "instance-api-url";
   urlLabel.append(document.createTextNode("API 请求地址"), element("span", "instance-api-required", "*"));
   urlLabelRow.append(urlLabel);
-  const urlInput = element("input", "instance-api-input");
-  urlInput.id = "instance-api-url";
-  urlInput.name = "url";
-  urlInput.type = "url";
-  urlInput.required = true;
-  urlInput.spellcheck = false;
-  urlInput.placeholder = isClaude
-    ? "https://gateway.example.com 或 https://api.anthropic.com"
-    : "https://api.example.com/v1 或 http://127.0.0.1:45221/v1";
+  const urlInput = createTextInput({
+    id: "instance-api-url",
+    name: "url",
+    type: "url",
+    required: true,
+    spellcheck: false,
+    placeholder: isClaude
+      ? "https://gateway.example.com 或 https://api.anthropic.com"
+      : "https://api.example.com/v1 或 http://127.0.0.1:45221/v1",
+    className: "instance-api-input",
+  });
   const urlError = element("p", "instance-api-field-error");
   urlError.hidden = true;
   urlField.append(urlLabelRow, urlInput, urlError);
@@ -239,20 +244,22 @@ export function mountInstanceApiSettings({
     keyLabelRow.append(authSeg);
   }
 
-  const secretWrap = element("div", "instance-api-secret-wrap");
-  const keyInput = element("input", "instance-api-input");
-  keyInput.id = "instance-api-key";
-  keyInput.name = "key";
-  keyInput.type = "password";
-  keyInput.required = true;
-  keyInput.autocomplete = "new-password";
-  keyInput.spellcheck = false;
-  keyInput.placeholder = "输入 API Key";
   const keyToggle = button("", "显示 API Key", () => {
     keyVisible = !keyVisible;
     syncKeyVisibility();
-  }, "icon-button instance-api-secret-toggle");
-  secretWrap.append(keyInput, keyToggle);
+  }, "instance-api-secret-toggle");
+  const { wrap: secretWrap, input: keyInput } = createActionInput({
+    id: "instance-api-key",
+    name: "key",
+    type: "password",
+    required: true,
+    autocomplete: "new-password",
+    spellcheck: false,
+    placeholder: "输入 API Key",
+    className: "instance-api-secret-wrap",
+    inputClassName: "instance-api-input",
+    actions: [keyToggle],
+  });
   const keyError = element("p", "instance-api-field-error");
   keyError.hidden = true;
   keyField.append(keyLabelRow, secretWrap, keyError);
@@ -647,31 +654,35 @@ export function mountInstanceApiSettings({
 
       // 2. 菜单显示名
       const aliasTd = document.createElement("td");
-      const aliasInput = element("input", "instance-api-input");
-      aliasInput.type = "text";
+      const aliasInput = createTextInput({
+        type: "text",
+        maxLength: 120,
+        placeholder: "留空显示请求模型",
+        ariaLabel: `${label}菜单显示名`,
+        value: row.alias,
+        className: "instance-api-input",
+      });
       aliasInput.dataset.field = "alias";
-      aliasInput.maxLength = 120;
-      aliasInput.placeholder = "留空显示请求模型";
-      aliasInput.setAttribute("aria-label", `${label}菜单显示名`);
-      aliasInput.value = row.alias;
       aliasInput.oninput = () => { row.alias = aliasInput.value; };
       aliasTd.append(aliasInput);
 
       // 3. 实际请求模型（复用 Codex 同款内联搜索组合框）
       const reqTd = document.createElement("td");
       const comboWrap = element("div", "instance-api-model-combo");
-      const reqInput = element("input", "instance-api-input");
-      reqInput.type = "text";
+      const reqInput = createTextInput({
+        type: "text",
+        maxLength: 200,
+        spellcheck: false,
+        placeholder: "点击选择或输入实际请求模型",
+        ariaLabel: `${label}实际请求模型`,
+        value: row.request,
+        className: "instance-api-input",
+      });
       reqInput.dataset.field = "request";
-      reqInput.maxLength = 200;
-      reqInput.spellcheck = false;
-      reqInput.placeholder = "点击选择或输入实际请求模型";
       reqInput.setAttribute("role", "combobox");
       reqInput.setAttribute("aria-autocomplete", "list");
       reqInput.setAttribute("aria-controls", comboMenu.id);
       reqInput.setAttribute("aria-expanded", "false");
-      reqInput.setAttribute("aria-label", `${label}实际请求模型`);
-      reqInput.value = row.request;
       bindComboInputEvents(reqInput, row, { aliasInput });
       comboWrap.append(reqInput);
       reqTd.append(comboWrap);
@@ -741,27 +752,32 @@ export function mountInstanceApiSettings({
 
       // 菜单显示名
       const aliasTd = document.createElement("td");
-      const aliasInput = element("input", "instance-api-input");
-      aliasInput.type = "text";
+      const aliasInput = createTextInput({
+        type: "text",
+        maxLength: 120,
+        placeholder: "选填，留空显示模型名",
+        ariaLabel: `第 ${index + 1} 行菜单显示名`,
+        value: row.alias,
+        className: "instance-api-input",
+      });
       aliasInput.dataset.field = "alias";
-      aliasInput.maxLength = 120;
-      aliasInput.placeholder = "选填，留空显示模型名";
-      aliasInput.setAttribute("aria-label", `第 ${index + 1} 行菜单显示名`);
-      aliasInput.value = row.alias;
       aliasInput.oninput = () => { row.alias = aliasInput.value; };
       aliasTd.append(aliasInput);
 
-      // 上下文窗口（提前创建引用，供实际请求模型联动自动补填）
+      // 上下文窗口（提前创建引用，供实际请求模型联动自动补填；与全站数字框保持左对齐与等宽数字，样式见 style.css）
       const ctxTd = document.createElement("td");
-      const ctxInput = element("input", "instance-api-input instance-api-context-input");
-      ctxInput.type = "number";
+      const ctxInput = createTextInput({
+        type: "number",
+        inputMode: "numeric",
+        min: "1",
+        max: String(MAX_CONTEXT_WINDOW),
+        step: "1",
+        placeholder: String(DEFAULT_CONTEXT_WINDOW),
+        ariaLabel: `第 ${index + 1} 行上下文窗口`,
+        value: row.context,
+        className: "instance-api-input instance-api-context-input",
+      });
       ctxInput.dataset.field = "context";
-      ctxInput.min = "1";
-      ctxInput.max = String(MAX_CONTEXT_WINDOW);
-      ctxInput.step = "1";
-      ctxInput.placeholder = String(DEFAULT_CONTEXT_WINDOW);
-      ctxInput.setAttribute("aria-label", `第 ${index + 1} 行上下文窗口`);
-      ctxInput.value = row.context;
       ctxInput.oninput = () => {
         row.context = ctxInput.value;
         ctxInput.removeAttribute("aria-invalid");
@@ -772,18 +788,20 @@ export function mountInstanceApiSettings({
       // 实际请求模型（类代理管理器 ModelChoiceInput：原地搜索 + 等宽贴靠下拉 + 自由输入）
       const reqTd = document.createElement("td");
       const comboWrap = element("div", "instance-api-model-combo");
-      const reqInput = element("input", "instance-api-input");
-      reqInput.type = "text";
+      const reqInput = createTextInput({
+        type: "text",
+        maxLength: 200,
+        spellcheck: false,
+        placeholder: "选择或输入模型 ID",
+        ariaLabel: `第 ${index + 1} 行实际请求模型`,
+        value: row.request,
+        className: "instance-api-input",
+      });
       reqInput.dataset.field = "request";
-      reqInput.maxLength = 200;
-      reqInput.spellcheck = false;
-      reqInput.placeholder = "选择或输入模型 ID";
       reqInput.setAttribute("role", "combobox");
       reqInput.setAttribute("aria-autocomplete", "list");
       reqInput.setAttribute("aria-controls", comboMenu.id);
       reqInput.setAttribute("aria-expanded", "false");
-      reqInput.setAttribute("aria-label", `第 ${index + 1} 行实际请求模型`);
-      reqInput.value = row.request;
       bindComboInputEvents(reqInput, row, { contextInput: ctxInput });
       comboWrap.append(reqInput);
       reqTd.append(comboWrap);

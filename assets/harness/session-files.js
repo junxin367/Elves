@@ -2,6 +2,7 @@ import { requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
+import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
@@ -661,16 +662,22 @@ export function mountSessionFiles({
   const listing = createScreen("session-files-list", "文件");
   const content = createScreen("session-files-content", "文件");
   content.screen.classList.add("session-tools-file-screen");
-  const search = node("input", "session-tools-file-search");
-  search.type = "search"; search.placeholder = "搜索项目文件"; search.autocomplete = "off";
-  search.setAttribute("aria-label", search.placeholder);
+  const searchControl = createSearchInput({
+    size: "md",
+    placeholder: "搜索项目文件",
+    ariaLabel: "搜索项目文件",
+    clearLabel: "清除项目文件搜索",
+    className: "session-tools-file-search-control",
+    inputClassName: "session-tools-file-search",
+  });
+  const search = searchControl.input;
   const parentButton = control("上级目录", back);
   const listStatus = node("p", "session-tools-status"); listStatus.setAttribute("role", "status");
   const list = node("div", "session-tools-file-list session-files-list");
   list.setAttribute("role", "tree");
   list.setAttribute("aria-label", "项目文件树");
   const listingBody = node("div", "session-tools-page session-tools-changes");
-  listingBody.append(search, parentButton, listStatus, list); listing.screen.append(listingBody);
+  listingBody.append(searchControl.wrap, parentButton, listStatus, list); listing.screen.append(listingBody);
   const contentControls = node("div", "session-tools-detail-controls");
   const metadata = node("span", "session-files-metadata");
   const richRange = node("div", "session-files-range"); richRange.hidden = true;
@@ -726,7 +733,7 @@ export function mountSessionFiles({
     target = nextTarget; contextKey = nextKey; authorizationKey = nextAuthorization;
     responses.clear(); views.clear(); listResponse = contentResponse = null;
     listing.location.set(""); content.location.set("");
-    expanded = new Set(); pendingDirectories.clear(); searchMatches = null; search.value = "";
+    expanded = new Set(); pendingDirectories.clear(); searchMatches = null; search.value = ""; searchControl.sync();
     currentDirectory = renderedFile = ""; list.replaceChildren(); body.replaceChildren();
     list._treeNodes?.clear(); listDataSignature = "";
   }
@@ -827,7 +834,7 @@ export function mountSessionFiles({
     show(listing.screen); currentDirectory = path;
     parentButton.hidden = true;
     const listView = views.get("list:root") || {};
-    search.value = listView.query || "";
+    search.value = listView.query || ""; searchControl.sync();
     expanded = new Set(Array.isArray(listView.expanded) ? listView.expanded : []);
     searchMatches = null;
     if (search.value.trim()) {
@@ -1284,6 +1291,7 @@ export function mountSessionFiles({
       if (disposed) return;
       diagramThemeObserver?.disconnect();
       controlsScroll.dispose();
+      searchControl.dispose();
       hideAll(true); disposed = true;
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);

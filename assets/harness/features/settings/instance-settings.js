@@ -5,7 +5,7 @@ import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
-import { createUnitInput } from "../../ui/input.js";
+import { applyTextInput, createSearchInput, createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
@@ -472,7 +472,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       const hasMeta = Boolean(option.cliPreview || unit);
       const row = element("label", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
       const input = element("input");
-      input.type = "number"; input.step = "1";
+      input.type = "number"; input.step = "1"; input.setAttribute("inputmode", "numeric");
       input.id = `settings-${name}-${option.id}`; input.setAttribute("aria-label", option.label);
       input.min = String(option.min); input.max = String(option.max);
       input.placeholder = option.defaultLabel || "使用原生默认"; input.value = value == null ? "" : String(value);
@@ -513,6 +513,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         });
         box.append(unitField.wrap);
       } else {
+        applyTextInput(input, { width: 120 });
         box.append(input);
       }
       row.append(fieldCopy(option.label, option.description), box);
@@ -748,23 +749,27 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     const rows = Array.isArray(inventory.data) ? inventory.data : [];
     if (name === "skills" || name === "mcp") {
       // 用户要求参考 Codex App：Skills 和 MCP 列表提供本地搜索，按已读取的目录字段筛选，
-      // 不改变后端目录、实例配置或开关状态；搜索框统一 240px，清空后保留焦点。
+      // 不改变后端目录、实例配置或开关状态；搜索框统一 240px（复用 ui/input.js createSearchInput），清空后保留焦点。
       const label = name === "mcp" ? "MCP 服务" : "Skill";
-      const searchControl = element("div", "instance-settings-search-control");
-      const search = element("input", "instance-settings-search");
-      search.type = "search"; search.placeholder = `搜索${label}`; search.autocomplete = "off";
-      search.setAttribute("aria-label", `搜索${label}`); search.value = inventoryQuery;
-      const clear = button("", `清除${label}搜索`, () => {
-        inventoryQuery = ""; search.value = ""; renderRows();
-        search.focus({ preventScroll: true });
-      }, "icon-button instance-settings-search-clear");
-      clear.append(icon("close")); clear.hidden = search.value.length === 0;
-      searchControl.append(search, clear); content.append(searchControl);
+      let renderRows = () => {};
+      const searchField = createSearchInput({
+        width: 240,
+        value: inventoryQuery,
+        placeholder: `搜索${label}`,
+        ariaLabel: `搜索${label}`,
+        clearLabel: `清除${label}搜索`,
+        className: "instance-settings-search-control",
+        inputClassName: "instance-settings-search",
+        clearClassName: "instance-settings-search-clear",
+        onInput: value => { inventoryQuery = value; renderRows(); },
+        onClear: () => { inventoryQuery = ""; renderRows(); },
+      });
+      content.append(searchField.wrap);
       // 用户要求 Skills 与 MCP 搜索框上下间距统一；两页共用无重复分组标题的列表布局。
       const card = section(content, ["skills", "mcp"].includes(name) ? "" : `所选实例的 ${sections[name]}`);
       const list = element("div", "instance-settings-inventory-list");
       card.append(list);
-      const renderRows = () => {
+      renderRows = () => {
         for (const control of inventoryControls) controls.delete(control);
         inventoryControls.clear(); list.replaceChildren();
         const query = inventoryQuery.trim().toLocaleLowerCase();
@@ -778,8 +783,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         }
         appendInventoryRows(list, filtered);
       };
-      const updateClear = () => { clear.hidden = search.value.length === 0; };
-      search.oninput = () => { inventoryQuery = search.value; updateClear(); renderRows(); };
       renderRows();
       return;
     }

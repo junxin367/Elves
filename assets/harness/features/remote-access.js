@@ -7,6 +7,7 @@ import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
+import { createActionInput, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { formatDateTime, formatTimeOnly } from "../format.js";
 import { api } from "./api.js";
@@ -133,27 +134,27 @@ function createSwitchControl(label, onChange) {
 
 function createSecretInput({ id, label, minLength, maxLength, onInput, onCopy }) {
   let visible = false;
-  const wrap = element("div", "remote-access-key-input");
-  const input = element("input", "remote-input");
-  input.id = id;
-  input.type = "password";
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  if (minLength) input.minLength = minLength;
-  if (maxLength) input.maxLength = maxLength;
-
-  const actions = element("div", "remote-access-key-actions");
   const toggleButton = button("", `显示${label}`, () => {
     visible = !visible;
     sync();
-  }, "icon-button remote-key-action");
+  }, "remote-key-action");
   toggleButton.setAttribute("aria-pressed", "false");
 
-  const copyButton = button("", `复制${label}`, () => void onCopy(input.value), "icon-button remote-key-action");
+  const copyButton = button("", `复制${label}`, () => void onCopy(input.value), "remote-key-action");
   copyButton.append(icon("copy"));
 
-  actions.append(toggleButton, copyButton);
-  wrap.append(input, actions);
+  const { wrap, input } = createActionInput({
+    id,
+    type: "password",
+    autocomplete: "off",
+    spellcheck: false,
+    minLength,
+    maxLength,
+    className: "remote-access-key-input",
+    inputClassName: "remote-input",
+    actionsClassName: "remote-access-key-actions",
+    actions: [toggleButton, copyButton],
+  });
 
   const sync = () => {
     input.type = visible ? "text" : "password";
@@ -313,10 +314,12 @@ export function mountRemoteAccessPage(root) {
   const bindField = element("div", "remote-field");
   const bindLabel = element("label", "", "监听 IP 地址");
   bindLabel.htmlFor = "remote-bind";
-  const bindInput = element("input", "remote-input");
-  bindInput.id = "remote-bind";
-  bindInput.type = "text";
-  bindInput.spellcheck = false;
+  const bindInput = createTextInput({
+    id: "remote-bind",
+    type: "text",
+    spellcheck: false,
+    className: "remote-input",
+  });
   bindInput.addEventListener("input", () => {
     settingsDirty = true;
     settings = { ...settings, bindHost: bindInput.value.trim() };
@@ -326,11 +329,14 @@ export function mountRemoteAccessPage(root) {
   const portField = element("div", "remote-field");
   const portLabel = element("label", "", "独立端口");
   portLabel.htmlFor = "remote-port";
-  const portInput = element("input", "remote-input");
-  portInput.id = "remote-port";
-  portInput.type = "number";
-  portInput.min = "1";
-  portInput.max = "65535";
+  const portInput = createTextInput({
+    id: "remote-port",
+    type: "number",
+    inputMode: "numeric",
+    min: "1",
+    max: "65535",
+    className: "remote-input",
+  });
   portInput.addEventListener("input", () => {
     settingsDirty = true;
     settings = { ...settings, port: Number(portInput.value) };
@@ -347,8 +353,10 @@ export function mountRemoteAccessPage(root) {
     render();
   });
   expiryHeading.append(expiryLabel, expirySwitch.wrap);
-  const expiryInput = element("input", "remote-input");
-  expiryInput.id = "remote-expiry";
+  const expiryInput = createTextInput({
+    id: "remote-expiry",
+    className: "remote-input",
+  });
   expiryInput.addEventListener("input", () => {
     if (settings.deviceSessionHours <= 0) return;
     settingsDirty = true;
@@ -450,25 +458,29 @@ export function mountRemoteAccessPage(root) {
   zrokHeading.append(zrokHeadingLeft, zrokProgressWrap);
 
   const zrokSetupRow = element("div", "remote-access-input-row zrok-setup-row");
-  const zrokInput = element("input", "remote-input");
-  zrokInput.id = "remote-zrok-account";
-  zrokInput.type = "text";
-  zrokInput.spellcheck = false;
-  zrokInput.autocomplete = "off";
+  const zrokInput = createTextInput({
+    id: "remote-zrok-account",
+    type: "text",
+    spellcheck: false,
+    autocomplete: "off",
+    className: "remote-input",
+  });
   zrokInput.addEventListener("input", () => {
     zrokInputDirty = true;
     zrokValue = zrokInput.value;
     render();
   });
 
-  const fixedNameInput = element("input", "remote-input");
-  fixedNameInput.id = "remote-zrok-fixed-name";
-  fixedNameInput.type = "text";
-  fixedNameInput.spellcheck = false;
-  fixedNameInput.autocomplete = "off";
-  fixedNameInput.maxLength = 63;
-  fixedNameInput.setAttribute("aria-label", "固定公网名称");
-  fixedNameInput.placeholder = "固定公网名称";
+  const fixedNameInput = createTextInput({
+    id: "remote-zrok-fixed-name",
+    type: "text",
+    spellcheck: false,
+    autocomplete: "off",
+    maxLength: 63,
+    ariaLabel: "固定公网名称",
+    placeholder: "固定公网名称",
+    className: "remote-input",
+  });
   fixedNameInput.hidden = true;
   fixedNameInput.addEventListener("input", () => {
     fixedNameDirty = true;
@@ -502,15 +514,16 @@ export function mountRemoteAccessPage(root) {
   const zrokUrlLabel = element("label", "", "固定公网地址");
   zrokUrlLabel.htmlFor = "remote-zrok-url";
   const zrokUrlRow = element("div", "remote-access-input-row remote-access-public-row");
-  const zrokUrlBox = element("div", "remote-access-key-input remote-access-public-input");
-  const zrokUrlInput = element("input", "remote-input");
-  zrokUrlInput.id = "remote-zrok-url";
-  zrokUrlInput.readOnly = true;
-  const zrokUrlActions = element("div", "remote-access-key-actions");
-  const zrokUrlCopyButton = button("", "复制固定公网地址", () => void copyValue(zrokUrlInput.value), "icon-button remote-key-action");
+  const zrokUrlCopyButton = button("", "复制固定公网地址", () => void copyValue(zrokUrlInput.value), "remote-key-action");
   zrokUrlCopyButton.append(icon("copy"));
-  zrokUrlActions.append(zrokUrlCopyButton);
-  zrokUrlBox.append(zrokUrlInput, zrokUrlActions);
+  const { wrap: zrokUrlBox, input: zrokUrlInput } = createActionInput({
+    id: "remote-zrok-url",
+    readOnly: true,
+    className: "remote-access-key-input remote-access-public-input",
+    inputClassName: "remote-input",
+    actionsClassName: "remote-access-key-actions",
+    actions: [zrokUrlCopyButton],
+  });
   const zrokTestButton = createButton({
     label: "测试访问", accessibleLabel: "测试公网访问", variant: "secondary",
     className: "remote-secondary-button", onClick: () => void testPublicUrl(),
@@ -544,11 +557,13 @@ export function mountRemoteAccessPage(root) {
   const frpServerField = element("div", "remote-field remote-frp-server");
   const frpServerLabel = element("label", "", "服务器地址");
   frpServerLabel.htmlFor = "remote-frp-server";
-  const frpServerInput = element("input", "remote-input");
-  frpServerInput.id = "remote-frp-server";
-  frpServerInput.type = "text";
-  frpServerInput.spellcheck = false;
-  frpServerInput.placeholder = "商家提供的 server_addr";
+  const frpServerInput = createTextInput({
+    id: "remote-frp-server",
+    type: "text",
+    spellcheck: false,
+    placeholder: "商家提供的 server_addr",
+    className: "remote-input",
+  });
   frpServerInput.addEventListener("input", () => {
     frpConfig = { ...frpConfig, serverAddr: frpServerInput.value, ...(customPublicOrigin ? {} : { publicOrigin: "" }) };
     primaryFeedback = null;
@@ -583,11 +598,14 @@ export function mountRemoteAccessPage(root) {
   const frpServerPortField = element("div", "remote-field remote-frp-port");
   const frpServerPortLabel = element("label", "", "服务端口");
   frpServerPortLabel.htmlFor = "remote-frp-server-port";
-  const frpServerPortInput = element("input", "remote-input");
-  frpServerPortInput.id = "remote-frp-server-port";
-  frpServerPortInput.type = "number";
-  frpServerPortInput.min = "1";
-  frpServerPortInput.max = "65535";
+  const frpServerPortInput = createTextInput({
+    id: "remote-frp-server-port",
+    type: "number",
+    inputMode: "numeric",
+    min: "1",
+    max: "65535",
+    className: "remote-input",
+  });
   frpServerPortInput.addEventListener("input", () => {
     frpConfig = { ...frpConfig, serverPort: Number(frpServerPortInput.value) || 0 };
     primaryFeedback = null;
@@ -598,11 +616,14 @@ export function mountRemoteAccessPage(root) {
   const frpRemotePortField = element("div", "remote-field remote-frp-port");
   const frpRemotePortLabel = element("label", "", "公网映射端口");
   frpRemotePortLabel.htmlFor = "remote-frp-remote-port";
-  const frpRemotePortInput = element("input", "remote-input");
-  frpRemotePortInput.id = "remote-frp-remote-port";
-  frpRemotePortInput.type = "number";
-  frpRemotePortInput.min = "1";
-  frpRemotePortInput.max = "65535";
+  const frpRemotePortInput = createTextInput({
+    id: "remote-frp-remote-port",
+    type: "number",
+    inputMode: "numeric",
+    min: "1",
+    max: "65535",
+    className: "remote-input",
+  });
   frpRemotePortInput.addEventListener("input", () => {
     frpConfig = {
       ...frpConfig,
@@ -617,13 +638,19 @@ export function mountRemoteAccessPage(root) {
   const frpOriginField = element("div", "remote-field remote-access-wide");
   const frpOriginLabel = element("label", "", "固定公网地址");
   frpOriginLabel.htmlFor = "remote-frp-url";
-  const frpOriginBox = element("div", "remote-access-key-input remote-access-public-input");
-  const frpOriginInput = element("input", "remote-input");
-  frpOriginInput.id = "remote-frp-url";
-  frpOriginInput.type = "text";
-  frpOriginInput.spellcheck = false;
-  frpOriginInput.setAttribute("aria-describedby", "remote-frp-url-hint");
-  frpOriginInput.placeholder = "填写服务商提供的 HTTP/HTTPS 根地址；留空时自动生成";
+  const frpOriginCopyButton = button("", "复制固定公网地址", () => void copyPrimaryValue(frpPublicOrigin(frpConfig)), "remote-key-action");
+  frpOriginCopyButton.append(icon("copy"));
+  const { wrap: frpOriginBox, input: frpOriginInput } = createActionInput({
+    id: "remote-frp-url",
+    type: "text",
+    spellcheck: false,
+    ariaDescribedBy: "remote-frp-url-hint",
+    placeholder: "填写服务商提供的 HTTP/HTTPS 根地址；留空时自动生成",
+    className: "remote-access-key-input remote-access-public-input",
+    inputClassName: "remote-input",
+    actionsClassName: "remote-access-key-actions",
+    actions: [frpOriginCopyButton],
+  });
   frpOriginInput.addEventListener("input", () => {
     const value = frpOriginInput.value;
     customPublicOrigin = Boolean(value.trim());
@@ -631,11 +658,6 @@ export function mountRemoteAccessPage(root) {
     primaryFeedback = null;
     render();
   });
-  const frpOriginActions = element("div", "remote-access-key-actions");
-  const frpOriginCopyButton = button("", "复制固定公网地址", () => void copyPrimaryValue(frpPublicOrigin(frpConfig)), "icon-button remote-key-action");
-  frpOriginCopyButton.append(icon("copy"));
-  frpOriginActions.append(frpOriginCopyButton);
-  frpOriginBox.append(frpOriginInput, frpOriginActions);
   const frpOriginHint = element("small", "", "可填写服务商提供的 HTTP/HTTPS 根地址；清空后按服务器地址和公网映射端口自动生成。");
   frpOriginHint.id = "remote-frp-url-hint";
   frpOriginField.append(frpOriginLabel, frpOriginBox, frpOriginHint);

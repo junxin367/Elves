@@ -5,6 +5,7 @@ import { normalizeWorkspacePreview, openWorkspacePreviewWindow } from "../../wor
 import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
@@ -232,10 +233,16 @@ export function renameSidebarThread(item) {
   const form = element("form");
   const heading = element("h2", "", "重命名会话"); heading.id = "thread-rename-title";
   const field = element("label", "thread-rename-field", "会话名称");
-  const input = element("input");
-  input.id = "thread-rename-input"; input.type = "text"; input.value = item.title || "";
-  input.maxLength = 200; input.required = true; input.autocomplete = "off";
-  input.setAttribute("aria-describedby", "thread-rename-error");
+  const input = createTextInput({
+    id: "thread-rename-input",
+    type: "text",
+    value: item.title || "",
+    maxLength: 200,
+    required: true,
+    autocomplete: "off",
+    ariaDescribedBy: "thread-rename-error",
+    className: "thread-rename-input",
+  });
   field.append(input);
   const error = element("p", "thread-rename-error");
   error.id = "thread-rename-error"; error.hidden = true; error.setAttribute("role", "alert");
