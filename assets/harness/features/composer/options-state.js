@@ -50,7 +50,8 @@ export function setModelsLoadedAt(value) { return modelsLoadedAt = value; }
 // 用户要求默认隐藏 Ultra；旧目录缓存不能在设置页尚未读取时继续开放该等级。
 // Claude 隐藏模型标记随完整目录缓存；旧目录重新读取，避免恢复缓存时短暂显示已隐藏的模型。
 // Claude 的实例默认思考深度随目录返回；旧缓存必须重读，不能继续把默认等级当作空值。
-export const modelCatalogCacheVersion = 7;
+// Antigravity 原生 /goal 改为按 ACP available_commands_update 动态探测；旧缓存可能保留硬编码 goal: true，必须重读。
+export const modelCatalogCacheVersion = 8;
 export let modelSettingsVersion = 0;
 export function invalidateModelSettings() {
   modelSettingsVersion++;

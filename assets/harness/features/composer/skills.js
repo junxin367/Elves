@@ -47,7 +47,7 @@ import { goalComposerReason, selectGoalCommand } from "../goal/composer.js";
 import { goalCommandMatches, selectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
-import { claudeCommandSupported } from "../session/action-capabilities.js";
+import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, isAntigravity, isClaude, privateInputScope, queueCapability, temporarySideThread, threadForkAllowed, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { cacheDisplayData, currentThreadDisplay, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -79,7 +79,9 @@ export function slashMenuEntries(query = slashQuery()) {
   // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
   if (threadForkAllowed() && ["fork", "分支到新聊天", "在新聊天中分支"].some(value => value.includes(query.query)))
     entries.push({ type: "fork", enabled: forkCommandAvailable(query) });
-  if (!temporarySideThread() && goalCommandMatches(query.query) && (!isClaude() || claudeCommandSupported("goal")))
+  if (!temporarySideThread() && goalCommandMatches(query.query)
+      && (!isClaude() || claudeCommandSupported("goal"))
+      && (!isAntigravity() || typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal")))
     entries.push({ type: "goal", enabled: !goalComposerReason() });
   // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力。
   if (promptOptimizationCommandMatches(query.query)) {
@@ -206,9 +208,12 @@ function applySkillCatalog(record, scope) {
   const allowedGlobals = new Set(record.globalPaths);
   setSkillChoices(["claude", "antigravity"].includes(record.backend) ? [...record.data]
     : [...globalSkillChoices.filter(skill => allowedGlobals.has(skill.path)), ...record.data]);
-  if (record.backend === "claude" && isClaude() && modelsScope === modelContextKey() && record.nativeCapabilities) {
-    // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能打开菜单底部入口。
+  if ((record.backend === "claude" && isClaude() || record.backend === "antigravity" && isAntigravity())
+      && modelsScope === modelContextKey() && record.nativeCapabilities) {
+    // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能按真实探测结果更新菜单底部入口。
+    const changed = JSON.stringify(modelDefaults.nativeCapabilities) !== JSON.stringify(record.nativeCapabilities);
     setModelDefaults({ ...modelDefaults, nativeCapabilities: record.nativeCapabilities });
+    if (changed) updateComposer();
   }
   setSkillScope(scope); setSkillIndex(0);
   if (previous) {

@@ -159,7 +159,8 @@ impl Antigravity {
         let item_id = format!("{turn_id}-steer-{}", message.id);
         let item = json!({"id":item_id,"clientId":message.id,"type":"userMessage",
             "content":content,"sentAtMs":message.created_at,
-            "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":true}});
+            // 用户确认方案 A（2026-12-01）：Antigravity ACP 暂不支持原生历史回退，消息统一标记不可编辑。
+            "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":false}});
         let inserted = {
             let mut saved = self.saved.lock().await;
             let c = saved

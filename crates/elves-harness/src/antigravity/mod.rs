@@ -35,10 +35,15 @@ use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
 
 const TURNS_DIR: &str = "antigravity-session-turns";
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+// 探测等待 available_commands_update 超时时仅短退避，不将假阴性固化 300s。
+const COMMAND_TIMEOUT_TTL: Duration = Duration::from_secs(15);
 const DISCOVERY_TTL: Duration = Duration::from_secs(60);
 const USAGE_TTL: Duration = Duration::from_secs(60);
-const GOAL_MAX_ITERATIONS: u64 = 20;
-const GOAL_COMPLETE_MARKER: &str = "[GOAL_COMPLETE]";
+// 用户确认方案 A（2026-12-01）：参考 T3 Code / Orca，Antigravity 原生仅支持 `/goal <objective>` 启动单轮目标，
+// 不支持 clear/pause/resume/edit 控制子命令；必须显式拦截以免被 agy 当作新目标词执行。
+const AGY_GOAL_UNSUPPORTED_CONTROL_MSG: &str = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标";
+const AGY_GOAL_UPDATE_UNSUPPORTED_MSG: &str = "Antigravity 原生目标不支持编辑、暂停、恢复或清除；如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标";
+const AGY_GOAL_UNAVAILABLE_MSG: &str = "当前 Antigravity 实例未宣告原生 /goal 能力，无法创建目标";
 
 fn error(code: u16, message: impl Into<String>) -> anyhow::Error {
     ApiError::new(code, message.into()).into()
@@ -113,6 +118,9 @@ struct Conversation {
     token_usage: Value,
     #[serde(default)]
     goal: Value,
+    /// 该会话 ACP `available_commands_update` 实测是否唯一宣告了内置 `/goal` 命令。
+    #[serde(default)]
+    supports_native_goal: Option<bool>,
     #[serde(default)]
     remote_queue: AntigravityQueue,
     #[serde(default)]
@@ -161,6 +169,7 @@ impl Conversation {
         (!updates.is_empty()).then_some(updates)
     }
 
+    #[cfg(test)]
     fn stop_requested(&self) -> bool {
         self.turns.iter().rev().any(|turn| {
             turn["status"] == "inProgress"
@@ -214,10 +223,12 @@ impl Conversation {
                     obj.remove("_acpDiffFromContent");
                 }
                 if item["type"] == "userMessage" {
+                    // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；
+                    // 因此下线 Antigravity 历史消息编辑，统一返回 editable: false，不再使用有损的 session/new 文本重放模拟。
                     item["messageMetadata"] = json!({
                         "turnId": turn["id"],
                         "messageId": item["id"],
-                        "editable": !self.deleted,
+                        "editable": false,
                     });
                 }
             }
@@ -314,6 +325,7 @@ impl Conversation {
         has_waiting_request: bool,
         queue_epoch: &str,
         configured_context_window: Option<u64>,
+        catalog_supports_goal: Option<bool>,
     ) -> Value {
         let instance_id = self.config.instance_id();
         let instance_label = super::instances::label(
@@ -321,15 +333,22 @@ impl Conversation {
             &self.config.distribution,
             &self.config.user,
         );
+        // 用户确认方案 A（2026-12-01）：Antigravity 目标能力须由 ACP available_commands_update 动态探测确认，
+        // 且原生 agy acp 仅支持单轮 `/goal <objective>`，不支持暂停、恢复、编辑或清除，不能在宿主侧伪造。
+        let known_goal_support = self.supports_native_goal.or(catalog_supports_goal);
+        let supports_native_goal = known_goal_support.unwrap_or(false);
         let capabilities = json!({
             "sideThreads": false,
             "subagents": true,
-            "goalComposer": true,
-            "goalPause": true,
-            "goalResume": true,
-            "messageEdit": !self.edit_history_head.is_empty(),
-            "messageEditHistory": true,
-            "messageEditModelSettings": true,
+            "goalComposer": supports_native_goal,
+            "goalPause": false,
+            "goalResume": false,
+            "goalClear": false,
+            "goalEdit": false,
+            // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，下线 Antigravity 历史消息编辑。
+            "messageEdit": false,
+            "messageEditHistory": false,
+            "messageEditModelSettings": false,
             "queue": true,
             "queueSendNow": true,
             "remoteQueue": true,
@@ -347,6 +366,15 @@ impl Conversation {
             json!({ "type": "active" })
         } else {
             json!({ "type": "idle" })
+        };
+        // 单轮运行态目标仅在当前轮次执行中展示；空闲或历史旧脏状态统一投影为 null。
+        let active_goal = if self.active()
+            && !self.goal.is_null()
+            && self.goal["status"] == "active"
+        {
+            self.goal.clone()
+        } else {
+            Value::Null
         };
         let queue = self.remote_queue.snapshot(&self.id, queue_epoch);
         let mut view = json!({
@@ -374,22 +402,25 @@ impl Conversation {
             "ephemeral": false,
             "status": status,
             "editableMessage": null,
-            "editHistoryHead": self.edit_history_head,
-            "messageEditReady": !self.active() && !self.compacting() && !has_waiting_request
-                && self.remote_queue.messages.is_empty()
-                && self.remote_queue.edits.values().all(|edit| edit.state != "editing"),
+            "editHistoryHead": null,
+            "messageEditReady": false,
             "compaction": if self.compaction.is_object() {
                 self.compaction.clone()
             } else {
                 json!({ "state": "idle" })
             },
-            "goal": self.goal,
+            "goal": active_goal,
             "tokenUsage": projection::apply_configured_context_window(
                 &self.token_usage,
                 &self.model,
                 configured_context_window,
             ),
             "capabilities": capabilities,
+            // 显式透传当前会话/工作区作用域的已确认能力（未探测时 goal 为 null），供前端按项目隔离判断，避免同实例其他项目缓存串用。
+            "nativeCapabilities": {
+                "goal": known_goal_support,
+                "compact": true,
+            },
             "queuedMessages": queue["queuedMessages"],
             "queuedEdits": queue["queuedEdits"],
             "queueEpoch": queue["queueEpoch"],
@@ -466,9 +497,28 @@ impl PendingRequest {
 struct CachedCatalog {
     at: Instant,
     models: Value,
-    commands: Vec<Value>,
     tier: Option<Value>,
     agent_info: Value,
+}
+
+/// 按 `(instance_id, cwd_key)` 隔离缓存 ACP `available_commands_update` 结果，
+/// 避免同实例不同工作区因自定义 `goal` 技能冲突互相污染；未收到能力帧时仅短退避。
+#[derive(Clone)]
+struct CachedCommands {
+    at: Instant,
+    commands: Vec<Value>,
+    supports_native_goal: Option<bool>,
+}
+
+impl CachedCommands {
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.supports_native_goal.is_some() {
+            CATALOG_TTL
+        } else {
+            COMMAND_TIMEOUT_TTL
+        };
+        self.at.elapsed() < ttl
+    }
 }
 
 #[derive(Clone)]
@@ -489,6 +539,7 @@ pub(crate) struct Antigravity {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
     catalogs: Mutex<HashMap<String, CachedCatalog>>,
+    command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
     discoveries: Mutex<HashMap<String, Instant>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
     quota_usage_cache: Mutex<HashMap<String, usage::CachedQuotaUsage>>,
@@ -503,6 +554,8 @@ pub(crate) struct Antigravity {
     epoch: String,
     request_revision: AtomicU64,
     prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<&'static str, ApiError>>>>,
+    #[cfg(test)]
+    published_events: std::sync::Mutex<Vec<Value>>,
 }
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -553,10 +606,9 @@ impl Antigravity {
             if conversation.edit_history_head.is_empty() {
                 conversation.edit_history_head = format!("agy-head-{}", conversation.turns.len());
             }
-            if conversation.goal["status"] == "active" {
-                conversation.goal["status"] = json!("paused");
-                conversation.goal["updatedAt"] = json!(now_ms());
-            }
+            // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅在当轮执行期有效；服务重启时已中断该轮，
+            // 直接清空单轮运行态目标，不再恢复或伪造为 paused 状态。
+            conversation.goal = Value::Null;
         }
         let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
         Ok(Arc::new_cyclic(|weak| Self {
@@ -570,6 +622,7 @@ impl Antigravity {
             locks: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(HashMap::new()),
+            command_catalogs: Mutex::new(HashMap::new()),
             discoveries: Mutex::new(HashMap::new()),
             usage_cache: Mutex::new(HashMap::new()),
             quota_usage_cache: Mutex::new(HashMap::new()),
@@ -584,6 +637,8 @@ impl Antigravity {
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
             request_revision: AtomicU64::new(0),
             prompt_confirmations: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            published_events: std::sync::Mutex::new(Vec::new()),
         }))
     }
 
@@ -603,7 +658,7 @@ impl Antigravity {
                 if !service.is_accepting() {
                     break;
                 }
-                service.drain_queues_and_goals().await;
+                service.drain_queues().await;
             }
         });
     }
@@ -631,6 +686,10 @@ impl Antigravity {
     }
 
     fn publish(&self, event: Value) {
+        #[cfg(test)]
+        if let Ok(mut events) = self.published_events.lock() {
+            events.push(event.clone());
+        }
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.publish_backend_event("antigravity", event);
         }
@@ -1056,6 +1115,7 @@ impl Antigravity {
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
+            supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             compaction: json!({ "state": "idle" }),
@@ -1085,6 +1145,14 @@ impl Antigravity {
         let configured_windows =
             super::instance_settings::antigravity_context_window_map(&self.directory)
                 .unwrap_or_default();
+        let command_goal_support: HashMap<(String, String), bool> = self
+            .command_catalogs
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, cmds)| cmds.at.elapsed() < CATALOG_TTL)
+            .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
+            .collect();
         let saved = self.saved.lock().await;
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
         let mut rows: Vec<Value> = saved
@@ -1099,10 +1167,13 @@ impl Antigravity {
                     instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
                         .1.push(c.native_id.clone());
                 }
+                let inst_id = c.config.instance_id();
+                let cmd_key = (inst_id.clone(), Self::command_catalog_cwd_key(&c.config, &c.cwd));
                 let mut view = c.view(
                     waiting.contains_key(&c.id),
                     &self.epoch,
-                    configured_windows.get(&c.config.instance_id()).copied(),
+                    configured_windows.get(&inst_id).copied(),
+                    command_goal_support.get(&cmd_key).copied(),
                 );
                 view["requests"] = json!(waiting.get(&c.id).cloned().unwrap_or_default());
                 view
@@ -1158,28 +1229,48 @@ impl Antigravity {
         }
     }
 
-    /// 通过 ACP 探测实例模型目录、思考深度、权限模式、原生斜杠命令及官方订阅等级（`_meta.antigravity.tier`）。
+    fn command_catalog_cwd_key(config: &EnvConfig, cwd: &str) -> String {
+        if !cwd.trim().is_empty() {
+            return normalize_path_key(cwd);
+        }
+        if config.is_local() {
+            let home = directories::BaseDirs::new()
+                .map(|d| d.home_dir().to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".into());
+            normalize_path_key(&home)
+        } else {
+            "~".into()
+        }
+    }
+
+    /// 通过 ACP 探测实例模型目录、思考深度、权限模式、按工作区 `cwd` 隔离的原生斜杠命令及官方订阅等级（`_meta.antigravity.tier`）。
     async fn probe_catalog(
         self: &Arc<Self>,
         config: &EnvConfig,
         cwd: &str,
         force: bool,
-    ) -> anyhow::Result<CachedCatalog> {
+    ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
         config.validate()?;
         let inst_id = config.instance_id();
+        let cwd_key = Self::command_catalog_cwd_key(config, cwd);
+        let cmd_cache_key = (inst_id.clone(), cwd_key.clone());
         if !force
             && let Some(cached) = self.catalogs.lock().await.get(&inst_id).cloned()
             && cached.at.elapsed() < CATALOG_TTL
+            && let Some(cmds) = self.command_catalogs.lock().await.get(&cmd_cache_key).cloned()
+            && cmds.is_fresh()
         {
-            return Ok(cached);
+            return Ok((cached, cmds));
         }
         let gate = self.lock(&format!("catalog:{inst_id}")).await;
         let _guard = gate.lock().await;
         if !force
             && let Some(cached) = self.catalogs.lock().await.get(&inst_id).cloned()
             && cached.at.elapsed() < CATALOG_TTL
+            && let Some(cmds) = self.command_catalogs.lock().await.get(&cmd_cache_key).cloned()
+            && cmds.is_fresh()
         {
-            return Ok(cached);
+            return Ok((cached, cmds));
         }
 
         let probe_cwd = if !cwd.is_empty() {
@@ -1213,7 +1304,7 @@ impl Antigravity {
             let mut tier = projection::extract_tier(&auth);
             // 直接创建轻量临时 ACP 会话获取完整模型/思考深度/模式目录及 available_commands_update，
             // 绝不对 session/list 中的任意桌面 App 历史会话调用 session/load（跨 app-data-dir 或外部占用会报 404 trajectory not found）。
-            let setup = client.session_new(&effective_cwd, None).await?;
+            let setup = client.session_new(&effective_cwd).await?;
             temp_session_id = setup["sessionId"]
                 .as_str()
                 .filter(|s| local_store::valid_native_id(s))
@@ -1222,7 +1313,9 @@ impl Antigravity {
                 tier = projection::extract_tier(&setup);
             }
             // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
+            // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
             let mut commands = Vec::new();
+            let mut supports_native_goal: Option<bool> = None;
             let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
             while let Ok(Some(frame)) =
                 tokio::time::timeout_at(deadline, channels.updates.recv()).await
@@ -1232,6 +1325,7 @@ impl Antigravity {
                     if update["sessionUpdate"] == "available_commands_update"
                         && let Some(list) = update["availableCommands"].as_array()
                     {
+                        supports_native_goal = Some(projection::has_native_goal_command(list));
                         commands = projection::normalize_available_commands(list);
                         break;
                     }
@@ -1246,13 +1340,20 @@ impl Antigravity {
             {
                 models = fallback;
             }
-            Ok::<_, anyhow::Error>(CachedCatalog {
-                at: Instant::now(),
-                models,
-                commands,
-                tier,
-                agent_info: init["agentInfo"].clone(),
-            })
+            let now = Instant::now();
+            Ok::<_, anyhow::Error>((
+                CachedCatalog {
+                    at: now,
+                    models,
+                    tier,
+                    agent_info: init["agentInfo"].clone(),
+                },
+                CachedCommands {
+                    at: now,
+                    commands,
+                    supports_native_goal,
+                },
+            ))
         }
         .await;
         client.close().await;
@@ -1279,13 +1380,49 @@ impl Antigravity {
         if outcome.as_ref().is_err_and(acp::needs_login) {
             self.update_quota_identity(config,Some((&account.scope,None,None,true))).await;
         }
-        let catalog = outcome?;
+        let (catalog, cmds) = outcome?;
         self.remember_quota_login(config, &account.scope, &client, catalog.tier.as_ref()).await;
         self.catalogs
             .lock()
             .await
             .insert(inst_id, catalog.clone());
-        Ok(catalog)
+        self.command_catalogs
+            .lock()
+            .await
+            .insert(cmd_cache_key, cmds.clone());
+        Ok((catalog, cmds))
+    }
+
+    async fn cached_goal_support(&self, config: &EnvConfig, cwd: &str) -> Option<bool> {
+        let key = (
+            config.instance_id(),
+            Self::command_catalog_cwd_key(config, cwd),
+        );
+        self.command_catalogs
+            .lock()
+            .await
+            .get(&key)
+            .filter(|c| c.at.elapsed() < CATALOG_TTL)
+            .and_then(|c| c.supports_native_goal)
+    }
+
+    /// 判定目标实例在指定工作区 `cwd` 下是否确认支持原生 `/goal`：
+    /// 优先使用当前会话 ACP 上报，其次读 `(instance_id, cwd)` 命令缓存，必要时触发一次探测。
+    async fn native_goal_supported(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        cwd: &str,
+        conv_support: Option<bool>,
+    ) -> bool {
+        if let Some(known) = conv_support {
+            return known;
+        }
+        if let Some(cached) = self.cached_goal_support(config, cwd).await {
+            return cached;
+        }
+        self.probe_catalog(config, cwd, false)
+            .await
+            .is_ok_and(|(_, cmds)| cmds.supports_native_goal == Some(true))
     }
 
     pub(crate) async fn models_in(
@@ -1294,13 +1431,18 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let catalog = self.probe_catalog(&config, cwd, force).await?;
+        let (catalog, cmds) = self.probe_catalog(&config, cwd, force).await?;
         let inst_id = config.instance_id();
-        Ok(super::instance_settings::decorate_antigravity_model_visibility(
+        let mut decorated = super::instance_settings::decorate_antigravity_model_visibility(
             &self.directory,
             &inst_id,
             catalog.models,
-        )?)
+        )?;
+        decorated["nativeCapabilities"] = json!({
+            "goal": cmds.supports_native_goal,
+            "compact": true,
+        });
+        Ok(decorated)
     }
 
     pub(crate) async fn session_models(
@@ -1322,7 +1464,7 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let catalog = self.probe_catalog(&config, cwd, force).await?;
+        let (_, cmds) = self.probe_catalog(&config, cwd, force).await?;
         let inst_id = config.instance_id();
         let gemini_root = self.resolve_gemini_root(&config).await;
         let workspace_path = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
@@ -1337,9 +1479,10 @@ impl Antigravity {
         } else {
             Vec::new()
         };
+        let supports_native_goal = cmds.supports_native_goal;
         let mut seen = std::collections::BTreeSet::new();
         let mut merged = Vec::new();
-        for item in catalog.commands.into_iter().chain(local_skills) {
+        for item in cmds.commands.into_iter().chain(local_skills) {
             if let Some(name) = item["name"].as_str() {
                 let key = name.to_ascii_lowercase();
                 if seen.insert(key) {
@@ -1354,7 +1497,7 @@ impl Antigravity {
             "cwd": cwd,
             "globalPaths": [],
             "data": merged,
-            "nativeCapabilities": { "goal": true, "compact": true },
+            "nativeCapabilities": { "goal": supports_native_goal, "compact": true },
         }))
     }
 
@@ -1430,7 +1573,7 @@ impl Antigravity {
         let probe_result = self.probe_catalog(&config, "", false).await;
         let now = now_ms();
         let response = match probe_result {
-            Ok(catalog) => {
+            Ok((catalog, _)) => {
                 let tier = catalog.tier.clone();
                 let tier_name = tier
                     .as_ref()
@@ -2078,10 +2221,12 @@ impl Antigravity {
             .map(|map| map.values().map(|p| p.view().clone()).collect())
             .unwrap_or_default();
         let has_waiting = !req_list.is_empty();
+        let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
         let mut thread = c.view(
             has_waiting,
             &self.epoch,
             self.configured_context_window(&c.config.instance_id()),
+            catalog_goal_support,
         );
         thread["requests"] = json!(req_list);
         thread["requestsKnown"] = json!(true);
@@ -2259,8 +2404,12 @@ impl Antigravity {
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
-        system_prompt_append: Option<&str>,
-    ) -> anyhow::Result<(Arc<ActiveRuntime>, Value, AcpChannels)> {
+    ) -> anyhow::Result<(
+        Arc<ActiveRuntime>,
+        Value,
+        AcpChannels,
+        Option<(Vec<Value>, bool)>,
+    )> {
         let effective_cwd = c.effective_cwd().to_owned();
         let (gemini_root, app_data_dir, account, dangerously_skip_permissions, auto_compact_override) = {
             let _stage = crate::send_timing::stage("agyResolveEnvMs");
@@ -2304,9 +2453,7 @@ impl Antigravity {
             };
             let setup = if create_new || c.native_id.is_empty() {
                 let _stage = crate::send_timing::stage("agyAcpSessionNewMs");
-                client
-                    .session_new(&effective_cwd, system_prompt_append)
-                    .await?
+                client.session_new(&effective_cwd).await?
             } else {
                 let resume_res = {
                     let _stage = crate::send_timing::stage("agyAcpSessionResumeMs");
@@ -2340,8 +2487,22 @@ impl Antigravity {
                 return Err(err);
             }
         };
-        // load/resume 返回前的历史回放属于恢复过程，不能被下一次发送误认成接收证据。
-        while channels.updates.try_recv().is_ok() {}
+        // load/resume 返回前的历史回放属于恢复过程，不能被下一次发送误认成接收证据；
+        // 但握手期随 session/new/load/resume 到达的 available_commands_update 属于最新能力宣告，必须截留保存。
+        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
+        while let Ok(frame) = channels.updates.try_recv() {
+            if frame["method"] == "session/update" {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "available_commands_update"
+                    && let Some(list) = update["availableCommands"].as_array()
+                {
+                    initial_commands = Some((
+                        projection::normalize_available_commands(list),
+                        projection::has_native_goal_command(list),
+                    ));
+                }
+            }
+        }
 
         let native_session_id = setup["sessionId"]
             .as_str()
@@ -2362,7 +2523,7 @@ impl Antigravity {
             supports_steering,
             dangerously_skip_permissions,
         });
-        Ok((runtime, setup, channels))
+        Ok((runtime, setup, channels, initial_commands))
     }
 
     /// 确保目标会话已有活跃的 `agy acp` 进程，并绑定更新和审批监听任务。
@@ -2370,7 +2531,6 @@ impl Antigravity {
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
-        system_prompt_append: Option<&str>,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
         let _ensure_stage = crate::send_timing::stage("agyEnsureRuntimeMs");
         self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
@@ -2398,13 +2558,16 @@ impl Antigravity {
             let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
             self.ensure_not_externally_occupied(c).await?;
         }
-        let (runtime, setup, channels) = self
-            .start_runtime(c, create_new, system_prompt_append)
+        let (runtime, setup, channels, initial_commands) = self
+            .start_runtime(c, create_new)
             .await?;
         self.runtimes
             .lock()
             .await
             .insert(c.id.clone(), runtime.clone());
+        if let Some((commands, supports_goal)) = initial_commands {
+            self.record_available_commands(&c.id, commands, supports_goal).await;
+        }
         self.spawn_runtime_pumps(c.id.clone(), runtime.clone(), channels);
         Ok((runtime, setup))
     }
@@ -2455,6 +2618,52 @@ impl Antigravity {
         });
     }
 
+    /// 记录 ACP `available_commands_update` 结果到当前会话与 `(instance_id, cwd)` 命令缓存；
+    /// 空命令列表同样覆盖旧缓存，原生 `/goal` 能力变化时通知前端刷新菜单。
+    async fn record_available_commands(
+        &self,
+        thread_id: &str,
+        commands: Vec<Value>,
+        supports_goal: bool,
+    ) {
+        let updated = {
+            let mut saved = self.saved.lock().await;
+            if let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) {
+                let changed = c.supports_native_goal != Some(supports_goal);
+                c.supports_native_goal = Some(supports_goal);
+                let cache_key = (
+                    c.config.instance_id(),
+                    Self::command_catalog_cwd_key(&c.config, &c.cwd),
+                );
+                Some((cache_key, changed))
+            } else {
+                None
+            }
+        };
+        if let Some((cache_key, changed)) = updated {
+            self.command_catalogs.lock().await.insert(
+                cache_key,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands,
+                    supports_native_goal: Some(supports_goal),
+                },
+            );
+            if changed {
+                self.publish(json!({
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "nativeCapabilities": {
+                            "goal": supports_goal,
+                            "compact": true,
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
     async fn handle_session_update(&self, thread_id: &str, update: &Value) {
         if self.deletions.confirmed_thread(thread_id) { return; }
         // ACP 没有独立接收回执；空闲发送只有当前原生执行的输出/工具证据或最终成功才能进入正文。
@@ -2465,8 +2674,16 @@ impl Antigravity {
         }
         let now = now_ms();
         let mut events = Vec::new();
-        let mut commands_to_cache: Option<(String, Vec<Value>)> = None;
         let mut usage_context: Option<(String, String)> = None;
+        if update["sessionUpdate"] == "available_commands_update"
+            && let Some(list) = update["availableCommands"].as_array()
+        {
+            let supports_goal = projection::has_native_goal_command(list);
+            let normalized = projection::normalize_available_commands(list);
+            self.record_available_commands(thread_id, normalized, supports_goal)
+                .await;
+            return;
+        }
         {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else {
@@ -2500,9 +2717,6 @@ impl Antigravity {
             }
             if let Some(mode) = effect.mode_updated {
                 c.permission_mode = Some(mode);
-            }
-            if let Some(cmds) = effect.available_commands {
-                commands_to_cache = Some((c.config.instance_id(), cmds));
             }
             if let Some(usage) = effect.token_usage {
                 let mut merged = projection::merge_token_usage(&c.token_usage, &usage, &c.model);
@@ -2590,12 +2804,6 @@ impl Antigravity {
                     );
                 }
             }
-        }
-        if let Some((inst_id, cmds)) = commands_to_cache
-            && !cmds.is_empty()
-            && let Some(cached) = self.catalogs.lock().await.get_mut(&inst_id)
-        {
-            cached.commands = cmds;
         }
         for event in events {
             self.publish(event);
@@ -2903,7 +3111,7 @@ impl Antigravity {
         }
         self.sync_local_transcript_before_write(thread_id).await;
         c = self.conversation(thread_id).await?;
-        let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
+        let (runtime, _) = self.ensure_runtime(&c, false).await?;
         // 确保原会话模型与残留的恢复状态先就位。
         Self::apply_acp_options(&runtime, &mut c, payload).await?;
         self.save_options(&c).await?;
@@ -3263,6 +3471,27 @@ impl Antigravity {
         } else {
             cwd.to_owned()
         };
+        let typed_goal_input = if goal_mode {
+            Some(extract_antigravity_goal_input(payload)?)
+        } else {
+            match parse_antigravity_goal_prompt(payload) {
+                Some(AgyGoalCommand::UnsupportedControl) => {
+                    return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                }
+                Some(AgyGoalCommand::Set(objective)) => Some((objective, String::new())),
+                None => None,
+            }
+        };
+        let mut confirmed_goal_support = self.cached_goal_support(&config, &resolved_cwd).await;
+        if goal_mode {
+            let supported = self
+                .native_goal_supported(&config, &resolved_cwd, confirmed_goal_support)
+                .await;
+            confirmed_goal_support = Some(supported);
+            if !supported {
+                return Err(error(409, AGY_GOAL_UNAVAILABLE_MSG));
+            }
+        }
         let linux_cwd = {
             let _stage = crate::send_timing::stage("agyLinuxCwdMs");
             Self::linux_cwd(&config, &resolved_cwd).await?
@@ -3328,6 +3557,7 @@ impl Antigravity {
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
+            supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             compaction: json!({ "state": "idle" }),
@@ -3335,10 +3565,50 @@ impl Antigravity {
             turns: Vec::new(),
         };
 
-        let (runtime, setup, channels) = {
+        let (runtime, setup, mut channels, mut initial_commands) = {
             let _stage = crate::send_timing::stage("agyEnsureRuntimeMs");
-            self.start_runtime(&temp_conv, true, None).await?
+            self.start_runtime(&temp_conv, true).await?
         };
+        // 冷启动直接手打 `/goal <objective>` 创建新会话时，若握手期尚未收到 available_commands_update，
+        // 在挂载泵前短暂等待该帧（最多 500ms），避免漏挂首轮只读目标条或额外再起一个探测进程。
+        if initial_commands.is_none()
+            && !goal_mode
+            && typed_goal_input.is_some()
+            && confirmed_goal_support.is_none()
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while let Ok(Some(frame)) =
+                tokio::time::timeout_at(deadline, channels.updates.recv()).await
+            {
+                if frame["method"] == "session/update" {
+                    let update = &frame["params"]["update"];
+                    if update["sessionUpdate"] == "available_commands_update"
+                        && let Some(list) = update["availableCommands"].as_array()
+                    {
+                        initial_commands = Some((
+                            projection::normalize_available_commands(list),
+                            projection::has_native_goal_command(list),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((commands, supports_goal)) = initial_commands {
+            let cache_key = (
+                inst_id.clone(),
+                Self::command_catalog_cwd_key(&config, &resolved_cwd),
+            );
+            self.command_catalogs.lock().await.insert(
+                cache_key,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands,
+                    supports_native_goal: Some(supports_goal),
+                },
+            );
+            confirmed_goal_support = Some(supports_goal);
+        }
         let native_id = runtime.native_session_id.clone();
         let id = format!("antigravity-{native_id}");
         crate::send_timing::set_thread_id(&id);
@@ -3369,25 +3639,26 @@ impl Antigravity {
         crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
 
         let mut dispatch_payload = payload.clone();
-        if goal_mode {
-            let Some(objective) = payload["prompt"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-            else {
-                runtime.client.close().await;
-                return Err(error(400, "目标内容不能为空"));
+        let active_goal = if let Some((objective, goal_prompt)) = typed_goal_input {
+            let use_native_goal = if goal_mode {
+                true
+            } else {
+                confirmed_goal_support.unwrap_or(false)
             };
-            c.goal = json!({
-                "objective": objective,
-                "status": "active",
-                "createdAt": now,
-                "updatedAt": now,
-                "iterations": 1,
-                "source": "antigravity",
-            });
-            dispatch_payload["prompt"] = json!(format_goal_initial_prompt(&objective));
+            if goal_mode {
+                // 用户确认方案 A（2026-12-01）：原生透传 `/goal <objective>` 给 agy acp，不改写提示词或注入完成标记。
+                dispatch_payload["prompt"] = json!(goal_prompt);
+            }
+            if use_native_goal {
+                Some(build_antigravity_turn_goal(&objective, now))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if confirmed_goal_support.is_some() {
+            c.supports_native_goal = confirmed_goal_support;
         }
 
         {
@@ -3413,6 +3684,7 @@ impl Antigravity {
             false,
             &self.epoch,
             self.configured_context_window(&c.config.instance_id()),
+            confirmed_goal_support,
         );
         self.publish(json!({
             "method": "thread/started",
@@ -3423,13 +3695,34 @@ impl Antigravity {
             controller.conversation_naming.remember_owner(&id, &authorization.device.id);
         }
         let mut started = self
-            .dispatch_turn_releasing(&id, &runtime, &dispatch_payload, None, Some(lifecycle))
+            .dispatch_turn_releasing(
+                &id,
+                &runtime,
+                &dispatch_payload,
+                active_goal.clone(),
+                None,
+                Some(lifecycle),
+            )
             .await?;
         started["conversationId"] = json!(id);
         started["threadId"] = json!(id);
         if goal_mode {
-            started["goal"] = c.goal.clone();
+            // 返回前复核实时轮次状态：若首轮极快完成并已被 finish_turn 清空，不得把已结束的旧目标回填给前端复活目标条。
+            let live_goal = {
+                let saved = self.saved.lock().await;
+                saved
+                    .conversations
+                    .get(&id)
+                    .filter(|conv| {
+                        conv.active()
+                            && conv.active_turn_id.as_deref() == started["turnId"].as_str()
+                            && !conv.goal.is_null()
+                    })
+                    .map(|conv| conv.goal.clone())
+            };
+            started["goal"] = live_goal.unwrap_or(Value::Null);
             started["goalSubmission"] = json!({
+                "action": "create",
                 "threadId": id,
                 "phase": "complete",
                 "firstTurnAccepted": true,
@@ -3439,13 +3732,14 @@ impl Antigravity {
         Ok(started)
     }
 
+    #[cfg(test)]
     async fn dispatch_turn(
         self: &Arc<Self>,
         thread_id: &str,
         runtime: &Arc<ActiveRuntime>,
         payload: &Value,
     ) -> anyhow::Result<Value> {
-        self.dispatch_turn_releasing(thread_id, runtime, payload, None, None)
+        self.dispatch_turn_releasing(thread_id, runtime, payload, None, None, None)
             .await
     }
 
@@ -3454,6 +3748,7 @@ impl Antigravity {
         thread_id: &str,
         runtime: &Arc<ActiveRuntime>,
         payload: &Value,
+        turn_goal: Option<Value>,
         guard: Option<tokio::sync::OwnedMutexGuard<()>>,
         lifecycle: Option<tokio::sync::RwLockReadGuard<'_, ()>>,
     ) -> anyhow::Result<Value> {
@@ -3491,7 +3786,8 @@ impl Antigravity {
             "messageMetadata": {
                 "turnId": turn_id,
                 "messageId": format!("{turn_id}-user"),
-                "editable": true,
+                // 用户确认方案 A（2026-12-01）：Antigravity ACP 暂不支持原生历史回退，消息统一标记不可编辑。
+                "editable": false,
             }
         });
         if payload["_namingInput"] == true {
@@ -3543,6 +3839,9 @@ impl Antigravity {
             }
             c.turns.push(turn.clone());
             c.active_turn_id = Some(turn_id.clone());
+            if let Some(goal) = turn_goal.as_ref() {
+                c.goal = goal.clone();
+            }
             c.updated_at = now;
             c.edit_history_head = format!("agy-head-{}", c.turns.len());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
@@ -3561,6 +3860,17 @@ impl Antigravity {
                 "startedAtMs": now,
             }
         }));
+        if let Some(goal) = turn_goal {
+            // 严格在 spawn session/prompt 之前广播 thread/goal/updated，
+            // 确保绝对早于 finish_turn 的 thread/goal/cleared，避免极快结束的轮次复活残留目标条。
+            self.publish(json!({
+                "method": "thread/goal/updated",
+                "params": {
+                    "threadId": thread_id,
+                    "goal": goal,
+                }
+            }));
+        }
 
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
@@ -3835,15 +4145,6 @@ impl Antigravity {
                 }
             }
 
-            let assistant_text: String = turn["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|item| item["type"] == "agentMessage")
-                .filter_map(|item| item["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-
             if c.active_turn_id.as_deref() == Some(turn_id) {
                 c.active_turn_id = None;
             }
@@ -3851,23 +4152,17 @@ impl Antigravity {
             c.unread = true;
             if failed || interrupted {
                 c.remote_queue.pause("上一轮未正常完成，队列已暂停");
-                if c.goal["status"] == "active" {
-                    c.goal["status"] = json!("paused");
-                    c.goal["updatedAt"] = json!(now);
-                }
-            } else if c.goal["status"] == "active" {
-                let iterations = c.goal["iterations"].as_u64().unwrap_or(1);
-                if assistant_text.contains(GOAL_COMPLETE_MARKER) || iterations >= GOAL_MAX_ITERATIONS
-                {
-                    c.goal["status"] = json!("complete");
-                    c.goal["updatedAt"] = json!(now);
-                }
             }
-            let goal_ev = (!c.goal.is_null()).then(|| c.goal.clone());
+            // 用户确认方案 A（2026-12-01）：Antigravity ACP 不上报目标状态，原生 `/goal` 仅覆盖当前这一轮；
+            // 本轮无论完成、失败还是中断，结束时立即清除单轮运行态目标并通知前端移除只读目标条。
+            let goal_cleared = !c.goal.is_null();
+            if goal_cleared {
+                c.goal = Value::Null;
+            }
             let turn_snapshot = turn.clone();
             let displayed = c.displayed_turn(&turn_snapshot);
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
-            (displayed, usage_ev, goal_ev)
+            (displayed, usage_ev, goal_cleared)
         };
 
         if let Some((usage, model, inst_id)) = token_usage_event {
@@ -3881,10 +4176,10 @@ impl Antigravity {
                 "params": { "threadId": thread_id, "tokenUsage": effective }
             }));
         }
-        if let Some(goal) = goal_event {
+        if goal_event {
             self.publish(json!({
-                "method": "remote/sidebarChanged",
-                "params": { "threadId": thread_id, "goal": goal }
+                "method": "thread/goal/cleared",
+                "params": { "threadId": thread_id }
             }));
         }
         self.publish(json!({
@@ -3942,10 +4237,17 @@ impl Antigravity {
                 response["deliveryState"] = json!("accepted");
                 return Ok(response);
             }
+            // 无论空闲派发还是运行中 steerQueued 引导，均在派发前拦截非法 /goal 控制子命令，防止旧队列残留穿透到 agy acp。
+            if matches!(
+                parse_antigravity_goal_prompt(&msg.payload),
+                Some(AgyGoalCommand::UnsupportedControl)
+            ) {
+                return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+            }
             if !c.active() && let Some(mode) = msg.payload["permissionMode"].as_str() {
                 c.permission_mode = Some(mode.to_owned());
             }
-            let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
+            let (runtime, _) = self.ensure_runtime(&c, false).await?;
             let blocks = projection::build_prompt_blocks(&msg.payload, runtime.supports_image)?;
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
@@ -3988,13 +4290,34 @@ impl Antigravity {
                 // 再按最新空闲状态重新应用这条消息的模型和权限，避免中间轮次被后续托管轮次越过。
                 self.sync_local_transcript_before_write(id).await;
                 let mut current = self.conversation(id).await?;
+                let queued_goal = match parse_antigravity_goal_prompt(&msg.payload) {
+                    Some(AgyGoalCommand::UnsupportedControl) => {
+                        return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                    }
+                    Some(AgyGoalCommand::Set(objective))
+                        if self
+                            .native_goal_supported(&current.config, &current.cwd, current.supports_native_goal)
+                            .await =>
+                    {
+                        Some(build_antigravity_turn_goal(&objective, now_ms()))
+                    }
+                    _ => None,
+                };
                 if let Some(mode) = msg.payload["permissionMode"].as_str() {
                     current.permission_mode = Some(mode.to_owned());
                 }
-                let (runtime, _) = self.ensure_runtime(&current, false, None).await?;
+                let (runtime, _) = self.ensure_runtime(&current, false).await?;
                 Self::apply_acp_options(&runtime, &mut current, &msg.payload).await?;
                 self.save_options(&current).await?;
-                self.dispatch_turn_releasing(id, &runtime, &msg.payload, Some(guard), Some(lifecycle)).await?
+                self.dispatch_turn_releasing(
+                    id,
+                    &runtime,
+                    &msg.payload,
+                    queued_goal,
+                    Some(guard),
+                    Some(lifecycle),
+                )
+                .await?
             };
             {
                 let mut saved = self.saved.lock().await;
@@ -4028,7 +4351,9 @@ impl Antigravity {
         result
     }
 
-    async fn drain_queues_and_goals(self: &Arc<Self>) {
+    /// 定期检查空闲 Antigravity 会话的待发送队列并顺序派发。
+    /// 用户确认方案 A（2026-12-01）：目标改走原生 `/goal`，不再由宿主定时器循环续跑。
+    async fn drain_queues(self: &Arc<Self>) {
         if self.storage_failed.load(Ordering::Acquire) { return; }
         let candidates: Vec<String> = {
             let saved = self.saved.lock().await;
@@ -4039,8 +4364,8 @@ impl Antigravity {
                     !c.deleted
                         && !c.active()
                         && !c.compacting()
-                        && ((!c.remote_queue.paused && !c.remote_queue.messages.is_empty())
-                            || c.goal["status"] == "active")
+                        && !c.remote_queue.paused
+                        && !c.remote_queue.messages.is_empty()
                 })
                 .map(|c| c.id.clone())
                 .collect()
@@ -4071,11 +4396,6 @@ impl Antigravity {
                             c.remote_queue.pause("会话已在另一个应用中打开，队列已暂停");
                             changed = true;
                         }
-                        if c.goal["status"] == "active" {
-                            c.goal["status"] = json!("paused");
-                            c.goal["updatedAt"] = json!(now_ms());
-                            changed = true;
-                        }
                         if changed {
                             let _ = self.persist_locked(&mut saved, None).await;
                         }
@@ -4089,11 +4409,6 @@ impl Antigravity {
                 }
                 continue;
             }
-            enum NextDispatch {
-                Queue(queue::QueuedMessage),
-                Goal(String),
-                None,
-            }
             let next = {
                 let mut saved = self.saved.lock().await;
                 let Some(c) = saved
@@ -4103,61 +4418,10 @@ impl Antigravity {
                 else {
                     continue;
                 };
-                let (next, dirty) = if let Some(msg) = c.remote_queue.next_ready() {
-                    (NextDispatch::Queue(msg), false)
-                } else if c.goal["status"] == "active"
-                    && c.remote_queue.messages.is_empty()
-                    && c.remote_queue.edits.values().all(|e| e.state != "editing") {
-                    let objective = c.goal["objective"].as_str().unwrap_or("").to_owned();
-                    let next_iter = c.goal["iterations"].as_u64().unwrap_or(1) + 1;
-                    if objective.is_empty() || next_iter > GOAL_MAX_ITERATIONS {
-                        c.goal["status"] = json!("complete");
-                        c.goal["updatedAt"] = json!(now_ms());
-                        (NextDispatch::None, true)
-                    } else {
-                        c.goal["iterations"] = json!(next_iter);
-                        c.goal["updatedAt"] = json!(now_ms());
-                        (
-                            NextDispatch::Goal(format_goal_continue_prompt(&objective, next_iter)),
-                            true,
-                        )
-                    }
-                } else {
-                    (NextDispatch::None, false)
-                };
-                if dirty && self.persist_locked(&mut saved, None).await.is_err() {
-                    // 目标迭代保存失败时本次不进入原生准备；后续候选也受 storage_failed 保护。
-                    continue;
-                }
-                next
+                c.remote_queue.next_ready()
             };
-            match next {
-                NextDispatch::Queue(msg) => {
-                    let _ = self.deliver_queued(&id, msg, false, guard).await;
-                }
-                NextDispatch::Goal(prompt) => {
-                    let result = async {
-                        self.sync_local_transcript_before_write(&id).await;
-                        let mut c = self.conversation(&id).await?;
-                        let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
-                        Self::apply_acp_options(&runtime, &mut c, &json!({})).await?;
-                        self.save_options(&c).await?;
-                        let payload = json!({
-                            "prompt": prompt,
-                            "clientUserMessageId": uuid::Uuid::new_v4().to_string(),
-                        });
-                        self.dispatch_turn_releasing(&id, &runtime, &payload, Some(guard), None).await
-                    }.await;
-                    if result.is_err() {
-                            let mut saved = self.saved.lock().await;
-                            if let Some(c) = saved.conversations.get_mut(&id) {
-                                c.goal["status"] = json!("paused");
-                                c.goal["updatedAt"] = json!(now_ms());
-                                let _ = self.persist_locked(&mut saved, None).await;
-                            }
-                    }
-                }
-                NextDispatch::None => {}
+            if let Some(msg) = next {
+                let _ = self.deliver_queued(&id, msg, false, guard).await;
             }
         }
     }
@@ -4199,15 +4463,14 @@ impl Antigravity {
         };
         let mut c = self.conversation(id).await?;
         crate::send_timing::set_instance_id(&c.config.instance_id());
-        // 若该会话正被 Antigravity App 或外部 agy CLI 占用，禁止 Harness 发起任何发送/编辑/权限/删除写操作。
+        // 若该会话正被 Antigravity App 或外部 agy CLI 占用，禁止 Harness 发起任何发送/压缩/目标/权限/删除写操作。
+        // updateGoal 已按方案 A 固定返回 409 拒绝，无需先触发外部占用探测。
         if matches!(
             action,
             "send"
                 | "steerQueued"
                 | "compact"
                 | "setGoal"
-                | "updateGoal"
-                | "editMessage"
                 | "setPermissions"
                 | "deleteThread"
         ) {
@@ -4217,6 +4480,13 @@ impl Antigravity {
 
         match action {
             "send" => {
+                // 用户确认方案 A（2026-12-01）：拦截发往 agy 的非法 /goal 控制子命令，避免被当成新目标执行。
+                let parsed_goal = match parse_antigravity_goal_prompt(payload) {
+                    Some(AgyGoalCommand::UnsupportedControl) => {
+                        return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                    }
+                    other => other,
+                };
                 // 仅明确确认当前会话正在执行时允许入队；空闲时直接通过 ACP 发送。
                 if c.active() {
                     crate::send_timing::set_delivery_state("queued");
@@ -4241,6 +4511,16 @@ impl Antigravity {
                 // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
                 self.sync_local_transcript_before_write(id).await;
                 c = self.conversation(id).await?;
+                let active_goal = match parsed_goal {
+                    Some(AgyGoalCommand::Set(objective))
+                        if self
+                            .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
+                            .await =>
+                    {
+                        Some(build_antigravity_turn_goal(&objective, now_ms()))
+                    }
+                    _ => None,
+                };
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -4248,7 +4528,7 @@ impl Antigravity {
                 {
                     c.permission_mode = Some(mode.to_owned());
                 }
-                let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
+                let (runtime, _) = self.ensure_runtime(&c, false).await?;
                 Self::apply_acp_options(&runtime, &mut c, payload).await?;
                 crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
                 {
@@ -4263,8 +4543,15 @@ impl Antigravity {
                         self.persist_locked(&mut saved, None).await?;
                     }
                 }
-                self.dispatch_turn_releasing(id, &runtime, payload, Some(_guard), Some(lifecycle))
-                    .await
+                self.dispatch_turn_releasing(
+                    id,
+                    &runtime,
+                    payload,
+                    active_goal,
+                    Some(_guard),
+                    Some(lifecycle),
+                )
+                .await
             }
             "steerQueued" => {
                 let message_id = payload["messageId"].as_str().context("缺少队列消息标识")?;
@@ -4323,6 +4610,12 @@ impl Antigravity {
                 Ok(result)
             }
             "editQueued" => {
+                if matches!(
+                    parse_antigravity_goal_prompt(payload),
+                    Some(AgyGoalCommand::UnsupportedControl)
+                ) {
+                    return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                }
                 let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
                 let result = {
                     let mut saved = self.saved.lock().await;
@@ -4371,30 +4664,24 @@ impl Antigravity {
                 Ok(result)
             }
             "setGoal" => {
-                if c.active() {
+                if c.active() || c.compacting() {
                     return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
                 }
-                if !c.goal.is_null() && c.goal["status"] != "complete" {
-                    return Err(error(409, "此会话已有未结束的目标"));
+                if !self
+                    .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
+                    .await
+                {
+                    return Err(error(409, AGY_GOAL_UNAVAILABLE_MSG));
                 }
-                let objective = payload["prompt"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| error(400, "目标内容不能为空"))?
-                    .to_owned();
+                let (objective, goal_prompt) = extract_antigravity_goal_input(payload)?;
                 let now = now_ms();
-                let goal = json!({
-                    "objective": objective,
-                    "status": "active",
-                    "createdAt": now,
-                    "updatedAt": now,
-                    "iterations": 1,
-                    "source": "antigravity",
-                });
+                let goal = build_antigravity_turn_goal(&objective, now);
                 // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
                 self.sync_local_transcript_before_write(id).await;
                 c = self.conversation(id).await?;
+                if c.active() || c.compacting() {
+                    return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
+                }
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -4402,7 +4689,7 @@ impl Antigravity {
                 {
                     c.permission_mode = Some(mode.to_owned());
                 }
-                let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
+                let (runtime, _) = self.ensure_runtime(&c, false).await?;
                 Self::apply_acp_options(&runtime, &mut c, payload).await?;
                 {
                     let mut saved = self.saved.lock().await;
@@ -4410,7 +4697,6 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    conv.goal = goal.clone();
                     conv.model = c.model.clone();
                     conv.effort = c.effort.clone();
                     conv.permission_mode = c.permission_mode.clone();
@@ -4418,12 +4704,34 @@ impl Antigravity {
                     self.persist_locked(&mut saved, None).await?;
                 }
                 let mut goal_payload = payload.clone();
-                goal_payload["prompt"] = json!(format_goal_initial_prompt(&objective));
+                // 用户确认方案 A（2026-12-01）：原文透传 `/goal <objective>` 交给 agy 原生目标机制执行。
+                goal_payload["prompt"] = json!(goal_prompt);
                 let mut sent = self
-                    .dispatch_turn_releasing(id, &runtime, &goal_payload, Some(_guard), Some(lifecycle))
+                    .dispatch_turn_releasing(
+                        id,
+                        &runtime,
+                        &goal_payload,
+                        Some(goal),
+                        Some(_guard),
+                        Some(lifecycle),
+                    )
                     .await?;
-                sent["goal"] = goal;
+                // 返回前复核实时轮次状态：若本轮极快完成并已被 finish_turn 清空，不得把旧目标回填复活目标条。
+                let live_goal = {
+                    let saved = self.saved.lock().await;
+                    saved
+                        .conversations
+                        .get(id)
+                        .filter(|conv| {
+                            conv.active()
+                                && conv.active_turn_id.as_deref() == sent["turnId"].as_str()
+                                && !conv.goal.is_null()
+                        })
+                        .map(|conv| conv.goal.clone())
+                };
+                sent["goal"] = live_goal.unwrap_or(Value::Null);
                 sent["goalSubmission"] = json!({
+                    "action": "setGoal",
                     "threadId": id,
                     "phase": "complete",
                     "firstTurnAccepted": true,
@@ -4432,165 +4740,13 @@ impl Antigravity {
                 Ok(sent)
             }
             "updateGoal" => {
-                if c.goal.is_null() {
-                    return Err(error(404, "当前会话没有进行中的目标"));
-                }
-                if c.goal["createdAt"] != payload["expectedCreatedAt"]
-                    || c.goal["objective"] != payload["expectedObjective"]
-                    || c.goal["status"] != payload["expectedStatus"]
-                {
-                    return Err(error(409, "目标已变化，请重新读取"));
-                }
-                let op = payload["operation"].as_str().unwrap_or("edit");
-                let updated = {
-                    let mut saved = self.saved.lock().await;
-                    let conv = saved
-                        .conversations
-                        .get_mut(id)
-                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    if op == "delete" {
-                        conv.goal = Value::Null;
-                    } else {
-                        if let Some(obj) = payload["objective"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            conv.goal["objective"] = json!(obj);
-                        }
-                        if op == "pause" {
-                            conv.goal["status"] = json!("paused");
-                        } else if op == "resume" {
-                            conv.goal["status"] = json!("active");
-                        }
-                        conv.goal["updatedAt"] = json!(now_ms());
-                    }
-                    let next = conv.goal.clone();
-                    self.persist_locked(&mut saved, None).await?;
-                    next
-                };
-                self.publish(json!({
-                    "method": "remote/sidebarChanged",
-                    "params": { "threadId": id }
-                }));
-                Ok(json!({ "ok": true, "threadId": id, "goal": updated }))
+                // 用户确认方案 A（2026-12-01）：官方 agy acp 仅支持 `/goal <objective>`，不提供目标编辑/暂停/恢复/清除接口。
+                Err(error(409, AGY_GOAL_UPDATE_UNSUPPORTED_MSG))
             }
             "editMessage" => {
-                if c.active() {
-                    return Err(error(409, "请等待 Antigravity 结束当前执行后再编辑历史消息"));
-                }
-                // 历史编辑与共享会话规则一致：待发/未知消息、队列编辑及审批存在时，不能替换其所属原生历史。
-                if !c.remote_queue.messages.is_empty()
-                    || c.remote_queue.edits.values().any(|e| e.state == "editing")
-                    || self.requests.lock().await.get(id).is_some_and(|requests| !requests.is_empty()) {
-                    return Err(error(409, "请先处理待发送消息、队列编辑和审批，再编辑历史消息"));
-                }
-                if !c.edit_history_head.is_empty()
-                    && !payload["historyHead"].is_null()
-                    && payload["historyHead"] != c.edit_history_head
-                {
-                    return Err(error(409, "会话历史已变化，请重新打开编辑"));
-                }
-                let turn_idx = c
-                    .turns
-                    .iter()
-                    .position(|turn| {
-                        turn["id"] == payload["turnId"]
-                            && turn["items"].as_array().is_some_and(|items| {
-                                items.iter().any(|item| {
-                                    item["type"] == "userMessage"
-                                        && item["id"] == payload["messageId"]
-                                })
-                            })
-                    })
-                    .ok_or_else(|| error(409, "历史消息已变化，请重新打开编辑"))?;
-                let original = c.turns[turn_idx]["items"].as_array().unwrap().iter()
-                    .find(|item| item["id"] == payload["messageId"]).unwrap();
-                let mut edited_payload = crate::input_files::retain_history_files(&self.directory, original, payload)?;
-                // 编辑仅修改文字；与文件混发的原图也从原消息恢复，不能因新编辑框隐藏传输路径而丢失。
-                edited_payload["images"] = json!(original["content"].as_array().into_iter().flatten()
-                    .filter(|part| part["type"] == "image")
-                    .map(|part| json!({"dataUrl":part["url"]})).collect::<Vec<_>>());
-                let payload = &edited_payload;
-
-                // 因官方 ACP 协议暂不支持原生历史截断与 session/fork，
-                // 这里严格通过 ACP `session/new` 开启新会话，并将截断点之前保留的轮次经 ACP 官方宣告的
-                // `_meta.antigravity.systemPrompt.append` 传入，不触碰内部数据库，也不撤销磁盘文件改动。
-                let mut kept_turns = c.turns[..turn_idx].to_vec();
-                // 引导消息可能处于同一原生轮次；编辑它时仍保留该轮此前已确认的消息与回复。
-                let mut prefix = c.turns[turn_idx].clone();
-                checkpoints::display(&mut prefix);
-                if let Some(items) = prefix["items"].as_array_mut()
-                    && let Some(item_idx) = items.iter().position(|item| item["id"] == payload["messageId"])
-                    && item_idx > 0 {
-                    // 展示标记也按原生位置截断；不能把被编辑消息之后的压缩带入新历史。
-                    items.truncate(item_idx);
-                    kept_turns.push(prefix);
-                }
-                let replay_prompt = projection::build_edit_replay_system_prompt(&kept_turns);
-                // 保留旧原生会话已有的标记，但不能把新会话的同号步骤匹配到继承的历史。
-                for turn in &mut kept_turns { turn["_agyInheritedHistory"] = json!(true); }
-
-                if let Some(mode) = payload["permissionMode"].as_str() {
-                    c.permission_mode = Some(mode.to_owned());
-                }
-                // 新运行时、历史追加和附件都准备成功后才替换原会话；失败不得留下指向空历史的新连接。
-                projection::build_prompt_blocks(payload, true)?;
-                // 与历史发现共用实例锁，覆盖原生新建到身份保存之间的窗口，避免新 ID 被抢先导入第二次。
-                let discovery_gate = self.lock(&format!("discover:{}", c.config.instance_id())).await;
-                let discovery_guard = discovery_gate.lock().await;
-                let (new_runtime, _, channels) = self
-                    .start_runtime(&c, true, replay_prompt.as_deref())
-                    .await?;
-                let prepared = async {
-                    Self::apply_acp_options(&new_runtime, &mut c, payload).await?;
-                    projection::build_prompt_blocks(payload, new_runtime.supports_image)?;
-                    let mut saved = self.saved.lock().await;
-                    let original = saved.conversations.get(id).cloned();
-                    let conv = saved
-                        .conversations
-                        .get_mut(id)
-                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    conv.native_id = new_runtime.native_session_id.clone();
-                    conv.local_transcript_len = 0;
-                    conv.local_transcript_mtime_ms = 0;
-                    conv.local_projection_version = 0;
-                    conv.observed_checkpoint_step = None;
-                    conv.observed_usage_step = None;
-                    conv.turns = kept_turns;
-                    conv.model = c.model.clone();
-                    conv.effort = c.effort.clone();
-                    conv.permission_mode = c.permission_mode.clone();
-                    conv.permission_revision = c.permission_revision;
-                    conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
-                    conv.updated_at = now_ms();
-                    if let Err(err) = self.persist_locked(&mut saved, Some(id)).await {
-                        if let Some(original) = original { saved.conversations.insert(id.into(), original); }
-                        return Err(err);
-                    }
-                    Ok::<_, anyhow::Error>(())
-                }.await;
-                if let Err(err) = prepared {
-                    let _ = new_runtime.client.session_close(&new_runtime.native_session_id).await;
-                    new_runtime.client.close().await;
-                    return Err(err);
-                }
-                drop(discovery_guard);
-                let old_runtime = self.runtimes.lock().await.insert(id.into(), new_runtime.clone());
-                if let Some(old_rt) = old_runtime {
-                    let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
-                    old_rt.client.close().await;
-                }
-                self.spawn_runtime_pumps(id.into(), new_runtime.clone(), channels);
-                self.publish(json!({
-                    "method": "remote/threadReverted",
-                    "params": { "threadId": id }
-                }));
-                let mut sent = self
-                    .dispatch_turn_releasing(id, &new_runtime, payload, Some(_guard), Some(lifecycle))
-                    .await?;
-                sent["edited"] = json!(true);
-                Ok(sent)
+                // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；
+                // 不再使用 session/new + systemPrompt.append 文本重放模拟历史消息编辑。
+                Err(error(409, "Antigravity ACP 暂不支持编辑历史消息"))
             }
             "setPermissions" => {
                 // 用户要求 Antigravity 去除计划模式，增加无限制模式（bypassPermissions）；
@@ -4653,14 +4809,11 @@ impl Antigravity {
             }
             "stop" => {
                 let mut storage_error = None;
+                let mut cleared_idle_goal = false;
                 let turn_id = {
                     let mut saved = self.saved.lock().await;
                     let pause = |conv: &mut Conversation| {
                         conv.remote_queue.pause("收到停止请求，队列已暂停");
-                        if conv.goal["status"] == "active" {
-                            conv.goal["status"] = json!("paused");
-                            conv.goal["updatedAt"] = json!(now_ms());
-                        }
                     };
                     if let Some(conv) = saved.conversations.get_mut(id) {
                         // 用户要求停止失败不能假成功；先暂停后续派发，不能在原生取消前声称任务已停止。
@@ -4669,6 +4822,11 @@ impl Antigravity {
                             conv.turns.last().filter(|turn| turn["status"] == "inProgress")
                                 .and_then(|turn| turn["id"].as_str()).map(str::to_owned)
                         });
+                        // 会话已空闲时清理任何残留的单轮运行态目标；执行中则等待 finish_turn 随原生终态一并清除。
+                        if turn_id.is_none() && !conv.goal.is_null() {
+                            conv.goal = Value::Null;
+                            cleared_idle_goal = true;
+                        }
                         if let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
                             // 存储故障已全局阻止自动派发，仍允许请求原生停止；不把未保存的暂停状态报告为成功。
                             // persist_locked 可能恢复旧元数据，须重新保留本进程的暂停意图。
@@ -4681,6 +4839,12 @@ impl Antigravity {
                     }
                 };
                 self.queue_changed(id).await;
+                if cleared_idle_goal {
+                    self.publish(json!({
+                        "method": "thread/goal/cleared",
+                        "params": { "threadId": id },
+                    }));
+                }
                 let has_requests = self.requests.lock().await.get(id).is_some_and(|r| !r.is_empty());
                 if turn_id.is_none() && !has_requests {
                     if let Some(failure) = storage_error {
@@ -4858,16 +5022,80 @@ impl Antigravity {
     }
 }
 
-fn format_goal_initial_prompt(objective: &str) -> String {
-    format!(
-        "请持续推进以下目标直至彻底完成并在验证无误后，在最终回复末尾单独附带标记 `{GOAL_COMPLETE_MARKER}`：\n\n{objective}"
+#[derive(Debug, PartialEq, Eq)]
+enum AgyGoalCommand {
+    UnsupportedControl,
+    Set(String),
+}
+
+fn is_unsupported_goal_control_word(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "" | "clear" | "pause" | "resume" | "edit"
     )
 }
 
-fn format_goal_continue_prompt(objective: &str, iteration: u64) -> String {
-    format!(
-        "目标自动推进（第 {iteration} 轮）：请检查尚未完成的部分并继续执行以下目标；确认全部完成且验证通过后，请在回复末尾附带 `{GOAL_COMPLETE_MARKER}`：\n\n{objective}"
-    )
+fn strip_leading_goal_command(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let head = trimmed.get(..5)?;
+    if !head.eq_ignore_ascii_case("/goal") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+/// 识别用户直接输入到 Antigravity 的 `/goal ...` 命令。
+/// 携带图片/文件附件时同样校验 `queue_input::prompt`（用户原始输入），避免 `images` 不改写文本块导致 `/goal clear` 穿透执行。
+/// 仅匹配 `/goal` 及紧随的空白或结尾，不误伤 `/goals`、`/goal-helper` 等自定义技能。
+fn parse_antigravity_goal_prompt(payload: &Value) -> Option<AgyGoalCommand> {
+    let raw = crate::queue_input::prompt(payload).as_str()?;
+    let arg = strip_leading_goal_command(raw)?;
+    if is_unsupported_goal_control_word(arg) {
+        Some(AgyGoalCommand::UnsupportedControl)
+    } else {
+        Some(AgyGoalCommand::Set(arg.to_owned()))
+    }
+}
+
+/// 从 `setGoal` / `create(goalMode: true)` 载荷提取 `(目标展示文本, 原生透传 prompt)`，
+/// 无论是否携带图片/文件附件，均拦截空目标与不支持的控制子命令（clear/pause/resume/edit）。
+fn extract_antigravity_goal_input(payload: &Value) -> anyhow::Result<(String, String)> {
+    let raw_input = crate::queue_input::prompt(payload).as_str().unwrap_or("").trim();
+    let objective = strip_leading_goal_command(raw_input).unwrap_or(raw_input);
+    if objective.is_empty() {
+        return Err(error(400, "Antigravity 原生目标需要填写目标描述"));
+    }
+    if is_unsupported_goal_control_word(objective) {
+        return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+    }
+    let raw_dispatch = payload["prompt"].as_str().unwrap_or(raw_input).trim();
+    let dispatch_body = strip_leading_goal_command(raw_dispatch).unwrap_or(raw_dispatch);
+    let dispatch_prompt = if dispatch_body.is_empty() {
+        format_native_goal_prompt(objective)
+    } else {
+        format_native_goal_prompt(dispatch_body)
+    };
+    Ok((objective.to_owned(), dispatch_prompt))
+}
+
+/// 组装发往 `agy acp` 的原生 `/goal` 命令文本，保持用户输入原貌。
+fn format_native_goal_prompt(objective: &str) -> String {
+    format!("/goal {}", objective.trim())
+}
+
+/// 构造 Antigravity 单轮运行态只读目标视图（不编造 iterations / tokenBudget / timeUsedSeconds）。
+fn build_antigravity_turn_goal(objective: &str, now: u64) -> Value {
+    json!({
+        "objective": objective,
+        "status": "active",
+        "createdAt": now,
+        "updatedAt": now,
+        "source": "antigravity",
+    })
 }
 
 fn normalize_path_key(path: &str) -> String {
@@ -6072,7 +6300,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
-        ag.drain_queues_and_goals().await;
+        ag.drain_queues().await;
         let count = rt.client.request_with_timeout("fixture/count", json!({}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
         rt.client.close().await;
         assert_eq!(count["prompts"], 1, "限额后不得自动续发或派发后续队列");
@@ -6085,7 +6313,7 @@ mod tests {
         ]));
         assert!(c.turns[0]["items"].as_array().unwrap().is_empty(), "拒绝不能伪造已接收的用户消息");
         assert!(c.remote_queue.paused);
-        assert_eq!(c.goal["status"], "paused");
+        assert!(c.goal.is_null(), "单轮目标失败结束时应自动清空，不伪造 paused");
         let reopened = Antigravity::new(dir.path()).unwrap();
         let history = reopened.history_authorized(&json!({"threadId":"antigravity-audit"}), None).await.unwrap();
         assert_eq!(history["data"][0]["error"], c.turns[0]["error"]);
@@ -6254,7 +6482,7 @@ mod tests {
         ag.runtimes.lock().await.clear();
         ag.saved.lock().await.conversations.get_mut("antigravity-audit").unwrap()
             .remote_queue.enqueue(json!({"clientUserMessageId":"queued-1","prompt":"queued"}), 1);
-        ag.drain_queues_and_goals().await;
+        ag.drain_queues().await;
         let c = ag.conversation("antigravity-audit").await.unwrap();
         assert_eq!(c.remote_queue.messages.len(), 1, "运行时启动失败不能吞掉待发消息");
         assert!(c.remote_queue.paused);
@@ -6323,14 +6551,6 @@ mod tests {
         }
         assert!(q.reorder(&["a".into(), "a".into(), "b".into()]).is_err());
         assert_eq!(q.messages.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(), ["c","a","b"]);
-    }
-
-    #[tokio::test]
-    async fn audit_history_append_capability_is_required() {
-        let (_dir, _ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-        let result = rt.client.session_new("", Some("retained history")).await;
-        rt.client.close().await;
-        assert!(result.is_err(), "缺少上下文追加能力时不得静默丢弃历史");
     }
 
     #[test]
@@ -6687,9 +6907,11 @@ mod tests {
             assert!(c.remote_queue.paused);
             assert_eq!(c.remote_queue.messages.len(), 1);
             assert!(!c.remote_queue.messages[0].reason.contains("已停止"));
-            assert_eq!(c.goal["status"], "paused");
+            assert_eq!(c.goal["status"], "active", "执行中停止失败不应提前将单轮目标改写为 paused");
             ag.finish_turn("antigravity-audit", "turn-1", Ok(json!({"stopReason":"end_turn"}))).await;
-            assert_eq!(ag.conversation("antigravity-audit").await.unwrap().turns[0]["status"], "completed");
+            let ended = ag.conversation("antigravity-audit").await.unwrap();
+            assert_eq!(ended.turns[0]["status"], "completed");
+            assert!(ended.goal.is_null(), "本轮结束后自动清空单轮运行态目标");
         }
     }
 
@@ -6819,7 +7041,7 @@ mod tests {
         assert_eq!(response["stopped"], true);
         let c = ag.conversation("antigravity-audit").await.unwrap();
         assert!(c.remote_queue.paused);
-        assert_eq!(c.goal["status"], "paused");
+        assert!(c.goal.is_null(), "空闲会话停止时应清理残留单轮目标，不伪造 paused");
         assert!(c.turns.is_empty());
     }
 
@@ -6841,14 +7063,371 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_goal_runtime_failure_pauses_goal() {
-        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    async fn antigravity_native_goal_plan_a_passthrough_lifecycle_and_guardrails() {
+        let script = r#"
+            if(q.method==="session/prompt"){
+                (globalThis.prompts??=[]).push(q.params.prompt);
+                if(globalThis.holdPrompt){
+                    globalThis.heldId=q.id;
+                    return;
+                }
+                console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
+                return;
+            }
+            if(q.method==="fixture/release"&&globalThis.heldId){
+                console.log(JSON.stringify({id:globalThis.heldId,result:{stopReason:"end_turn"}}));
+                globalThis.heldId=null;
+                console.log(JSON.stringify({id:q.id,result:{ok:true}}));
+                return;
+            }
+            if(q.method==="fixture/hold"){
+                globalThis.holdPrompt=!!q.params.hold;
+                console.log(JSON.stringify({id:q.id,result:{ok:true}}));
+                return;
+            }
+            console.log(JSON.stringify({id:q.id,result:{prompts:globalThis.prompts??[]}}));
+        "#;
+        let (dir, ag, auth, rt) = audit_fixture(script, false, true).await;
+
+        // 1. 能力探测：ACP 未宣告原生 /goal 时关闭能力并拒绝 setGoal。
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "compact", "description": "Compact the conversation now." }
+            ]
+        })).await;
+        let initial_view = ag.conversation("antigravity-audit").await.unwrap().view(false, "audit", None, None);
+        assert_eq!(initial_view["capabilities"]["goalComposer"], false);
+        assert_eq!(initial_view["capabilities"]["goalPause"], false);
+        assert_eq!(initial_view["capabilities"]["goalResume"], false);
+        assert_eq!(initial_view["capabilities"]["goalClear"], false);
+        assert_eq!(initial_view["capabilities"]["goalEdit"], false);
+        let rejected = ag.command("setGoal", &json!({
+            "threadId": "antigravity-audit",
+            "goalMode": true,
+            "prompt": "修好所有单测",
+        }), &auth).await.unwrap_err();
+        assert_eq!(rejected.downcast_ref::<ApiError>().unwrap().code, 409);
+
+        // 2. 重名冲突校验：存在 2 条同名 goal 时不启用原生 goal；唯一原生 goal 才启用。
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "goal", "description": "Run until the specified goal is completely finished." },
+                { "name": "goal", "description": "User custom goal skill" }
+            ]
+        })).await;
+        assert_eq!(
+            ag.conversation("antigravity-audit").await.unwrap().view(false, "audit", None, None)["capabilities"]["goalComposer"],
+            false,
+            "存在同名自定义 goal 命令时应关闭原生目标以避免冲突"
+        );
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "goal", "description": "Run until the specified goal is completely finished." },
+                { "name": "compact", "description": "Compact the conversation now." }
+            ]
+        })).await;
+        let enabled_view = ag.conversation("antigravity-audit").await.unwrap().view(false, "audit", None, None);
+        assert_eq!(enabled_view["capabilities"]["goalComposer"], true);
+        assert_eq!(enabled_view["capabilities"]["goalPause"], false);
+        assert_eq!(enabled_view["capabilities"]["goalResume"], false);
+        assert_eq!(enabled_view["capabilities"]["goalClear"], false);
+        assert_eq!(enabled_view["capabilities"]["goalEdit"], false);
+
+        // 3. 非法 /goal 控制子命令防呆拦截（send / setGoal 均拦截，且不误伤 /goals）。
+        for bad in ["/goal", "/goal clear", "/goal PAUSE", "/goal resume", "/goal edit"] {
+            let err = ag.command("send", &json!({
+                "threadId": "antigravity-audit",
+                "prompt": bad,
+            }), &auth).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 400, "send 应拦截 {bad}");
+        }
+        for bad_arg in ["", "clear", "pause", "resume", "edit", "/goal clear"] {
+            let err = ag.command("setGoal", &json!({
+                "threadId": "antigravity-audit",
+                "goalMode": true,
+                "prompt": bad_arg,
+            }), &auth).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 400, "setGoal 应拦截 {bad_arg}");
+        }
+        // updateGoal 一律返回 409 拒绝。
+        for op in ["edit", "pause", "resume", "delete"] {
+            let err = ag.command("updateGoal", &json!({
+                "threadId": "antigravity-audit",
+                "objective": "修好所有单测",
+                "expectedCreatedAt": 1,
+                "expectedObjective": "修好所有单测",
+                "expectedStatus": "active",
+                "operation": op,
+            }), &auth).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 409, "updateGoal({op}) 应拒绝");
+        }
+
+        // 4. 合法 setGoal：原文透传 `/goal <objective>`，运行中挂单轮只读目标，本轮结束后自动清空且不自动续跑。
+        rt.client.request_with_timeout("fixture/hold", json!({"hold":true}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+        let ag_set = ag.clone();
+        let auth_set = auth.clone();
+        let set_task = tokio::spawn(async move {
+            ag_set.command("setGoal", &json!({
+                "threadId": "antigravity-audit",
+                "goalMode": true,
+                "prompt": "修好所有单测",
+            }), &auth_set).await
+        });
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while !ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        ag.confirm_active_turn_message("antigravity-audit", "first_event").await;
+        let set_res = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, set_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(set_res["goal"]["objective"], "修好所有单测");
+        assert_eq!(set_res["goal"]["status"], "active");
+        assert_eq!(set_res["goal"]["source"], "antigravity");
+        assert!(set_res["goal"].get("iterations").is_none(), "不得编造宿主 iterations");
+        assert_eq!(set_res["goalSubmission"]["action"], "setGoal");
+        assert_eq!(set_res["goalSubmission"]["goalSet"], "succeeded");
+
+        let running = ag.conversation("antigravity-audit").await.unwrap();
+        let running_view = running.view(false, "audit", None, None);
+        assert_eq!(running_view["goal"]["objective"], "修好所有单测");
+        assert_eq!(running_view["goal"]["status"], "active");
+
+        rt.client.request_with_timeout("fixture/release", json!({}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let ended = ag.conversation("antigravity-audit").await.unwrap();
+        assert!(ended.goal.is_null(), "本轮结束后单轮目标必须自动清除");
+        assert!(ended.view(false, "audit", None, None)["goal"].is_null());
+
+        // 5. drain_queues 绝不自动续跑 goal；确认发给 ACP 的是原生 `/goal 修好所有单测` 而非 [GOAL_COMPLETE]。
+        ag.drain_queues().await;
+        let recorded = rt.client.request_with_timeout("fixture/prompts", json!({}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+        let prompts = recorded["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 1, "不得触发宿主多轮自动续跑");
+        assert_eq!(prompts[0][0]["text"], "/goal 修好所有单测");
+
+        // 6. 普通斜杠技能 `/goals` 不应被误拦。
+        rt.client.request_with_timeout("fixture/hold", json!({"hold":false}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+        let slash_ok = ag.command("send", &json!({
+            "threadId": "antigravity-audit",
+            "prompt": "/goals 列出目标清单",
+        }), &auth).await;
+        assert!(slash_ok.is_ok(), "/goals 自定义技能不应被 /goal 护栏误拦");
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        // 7. 服务重启恢复时清空历史残留 goal（不恢复为假 paused）。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.goal = json!({"status":"active","objective":"legacy"});
+            ag.persist_locked(&mut saved, None).await.unwrap();
+        }
         rt.client.close().await;
-        ag.runtimes.lock().await.clear();
-        ag.saved.lock().await.conversations.get_mut("antigravity-audit").unwrap().goal =
-            json!({"status":"active","objective":"fixture","iterations":1});
-        ag.drain_queues_and_goals().await;
-        assert_eq!(ag.conversation("antigravity-audit").await.unwrap().goal["status"], "paused");
+        let reopened = Antigravity::new(dir.path()).unwrap();
+        assert!(reopened.conversation("antigravity-audit").await.unwrap().goal.is_null());
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments() {
+        let script = r#"
+            const prompts = (globalThis.prompts ??= []);
+            if (q.method === "fixture/prompts") {
+                console.log(JSON.stringify({ id: q.id, result: { prompts } }));
+                return;
+            }
+            if (q.method === "session/prompt") {
+                prompts.push(q.params?.prompt ?? []);
+                // 立即返回 end_turn，复现“极快完成轮次”场景。
+                console.log(JSON.stringify({ id: q.id, result: { stopReason: "end_turn" } }));
+                return;
+            }
+            console.log(JSON.stringify({ id: q.id, result: {} }));
+        "#;
+        let (_dir, ag, auth, rt) = audit_fixture(script, false, true).await;
+
+        // 1. 静态模型归一化不再硬编码 goal: true；has_native_goal_command 兼容前导 `/` 且识别重名冲突。
+        assert_eq!(
+            projection::normalize_models_from_setup(&json!({}))["nativeCapabilities"]["goal"],
+            false
+        );
+        assert!(projection::has_native_goal_command(&[
+            json!({ "name": "/goal", "description": "Native goal" }),
+            json!({ "name": "/compact", "description": "Compact" }),
+        ]));
+        assert!(!projection::has_native_goal_command(&[
+            json!({ "name": "/goal", "description": "Native goal" }),
+            json!({ "name": "goal", "description": "Custom skill" }),
+        ]));
+        let normalized_cmds = projection::normalize_available_commands(&[
+            json!({ "name": "/goal" }),
+            json!({ "name": "/compact" }),
+            json!({ "name": "/review", "description": "Code review" }),
+        ]);
+        assert_eq!(normalized_cmds.len(), 1);
+        assert_eq!(normalized_cmds[0]["name"], "review");
+
+        // 2. 按 (instance_id, cwd) 隔离命令缓存；空命令列表清旧缓存；未收到能力帧仅短退避不固化 300s。
+        let cfg = ag.conversation("antigravity-audit").await.unwrap().config;
+        let inst = cfg.instance_id();
+        {
+            let mut map = ag.command_catalogs.lock().await;
+            map.insert(
+                (inst.clone(), Antigravity::command_catalog_cwd_key(&cfg, r"E:\proj-a")),
+                CachedCommands {
+                    at: Instant::now(),
+                    commands: vec![json!({"name": "lint"})],
+                    supports_native_goal: Some(true),
+                },
+            );
+            map.insert(
+                (inst.clone(), Antigravity::command_catalog_cwd_key(&cfg, r"E:\proj-b")),
+                CachedCommands {
+                    at: Instant::now(),
+                    commands: vec![],
+                    supports_native_goal: Some(false),
+                },
+            );
+        }
+        assert_eq!(ag.cached_goal_support(&cfg, r"E:\proj-a").await, Some(true));
+        assert_eq!(ag.cached_goal_support(&cfg, r"E:\proj-b").await, Some(false));
+        assert_eq!(ag.cached_goal_support(&cfg, r"E:\proj-c").await, None);
+        let timed_out_old = CachedCommands {
+            at: Instant::now() - Duration::from_secs(20),
+            commands: vec![],
+            supports_native_goal: None,
+        };
+        assert!(!timed_out_old.is_fresh(), "超时未收到能力帧不得固化 300s 假阴性");
+        let confirmed_old = CachedCommands {
+            at: Instant::now() - Duration::from_secs(20),
+            commands: vec![],
+            supports_native_goal: Some(false),
+        };
+        assert!(confirmed_old.is_fresh(), "明确观测到的 false 在 CATALOG_TTL 内有效");
+
+        // 实时 available_commands_update 触发能力变化通知，且空列表覆盖旧命令缓存。
+        ag.published_events.lock().unwrap().clear();
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "/goal", "description": "Native goal" },
+                { "name": "deploy", "description": "Deploy" }
+            ]
+        })).await;
+        {
+            let events = ag.published_events.lock().unwrap();
+            assert!(
+                events.iter().any(|ev| ev["method"] == "thread/settings/updated"
+                    && ev["params"]["nativeCapabilities"]["goal"] == true),
+                "能力首次确认应通知前端刷新"
+            );
+        }
+        let conv_cwd = ag.conversation("antigravity-audit").await.unwrap().cwd;
+        let conv_key = (inst.clone(), Antigravity::command_catalog_cwd_key(&cfg, &conv_cwd));
+        assert_eq!(ag.command_catalogs.lock().await.get(&conv_key).unwrap().commands.len(), 1);
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": []
+        })).await;
+        assert!(
+            ag.command_catalogs.lock().await.get(&conv_key).unwrap().commands.is_empty(),
+            "空命令列表必须清空旧缓存命令"
+        );
+        // 恢复支持原生 goal 供后续测试使用。
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "goal", "description": "Native goal" }]
+        })).await;
+
+        // 3. 带图片/文件附件的非法 /goal 控制子命令不得穿透（send / setGoal / editQueued / deliver_queued）。
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let send_img_err = ag.command("send", &json!({
+            "threadId": "antigravity-audit",
+            "prompt": "/goal clear",
+            "images": [{ "dataUrl": tiny_png }]
+        }), &auth).await.unwrap_err();
+        assert_eq!(send_img_err.downcast_ref::<ApiError>().unwrap().code, 400);
+
+        let set_img_err = ag.command("setGoal", &json!({
+            "threadId": "antigravity-audit",
+            "goalMode": true,
+            "prompt": "/goal pause",
+            "images": [{ "dataUrl": tiny_png }]
+        }), &auth).await.unwrap_err();
+        assert_eq!(set_img_err.downcast_ref::<ApiError>().unwrap().code, 400);
+
+        let edit_q_err = ag.command("editQueued", &json!({
+            "threadId": "antigravity-audit",
+            "editId": "edit-1",
+            "prompt": "/goal resume",
+            "images": [{ "dataUrl": tiny_png }]
+        }), &auth).await.unwrap_err();
+        assert_eq!(edit_q_err.downcast_ref::<ApiError>().unwrap().code, 400);
+
+        // 带图片发送合法 `/goal <objective>` 仍能正确识别为 Set。
+        assert_eq!(
+            parse_antigravity_goal_prompt(&json!({
+                "prompt": "/goal 修好样式",
+                "images": [{ "dataUrl": tiny_png }]
+            })),
+            Some(AgyGoalCommand::Set("修好样式".into()))
+        );
+        // 模拟遗留队列中存在 `/goal clear`：deliver_queued 无论空闲或引导均须拦截。
+        let legacy_msg = {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+            c.remote_queue.enqueue(json!({
+                "prompt": "/goal clear",
+                "images": [{ "dataUrl": tiny_png }]
+            }), now_ms())
+        };
+        let lock = ag.lock("antigravity-audit").await.lock_owned().await;
+        let queued_err = ag.deliver_queued("antigravity-audit", legacy_msg, true, lock).await.unwrap_err();
+        assert_eq!(queued_err.downcast_ref::<ApiError>().unwrap().code, 400);
+
+        // 4. 极快完成轮次竞态回归：thread/goal/updated 必须严格早于 thread/goal/cleared，且不会复活已结束的目标条。
+        ag.published_events.lock().unwrap().clear();
+        let set_res = ag.command("setGoal", &json!({
+            "threadId": "antigravity-audit",
+            "goalMode": true,
+            "prompt": "快速完成目标",
+        }), &auth).await.unwrap();
+        assert_eq!(set_res["goalSubmission"]["goalSet"], "succeeded");
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(ag.conversation("antigravity-audit").await.unwrap().goal.is_null());
+        {
+            let events = ag.published_events.lock().unwrap();
+            let updated_idx = events.iter().position(|e| e["method"] == "thread/goal/updated")
+                .expect("应发布 thread/goal/updated");
+            let cleared_idx = events.iter().position(|e| e["method"] == "thread/goal/cleared")
+                .expect("应发布 thread/goal/cleared");
+            assert!(
+                updated_idx < cleared_idx,
+                "thread/goal/updated ({updated_idx}) 必须严格早于 thread/goal/cleared ({cleared_idx})"
+            );
+            assert!(
+                !events[cleared_idx + 1..].iter().any(|e| e["method"] == "thread/goal/updated"),
+                "cleared 之后不得再补发 thread/goal/updated 复活目标条"
+            );
+        }
+        rt.client.close().await;
     }
 
     #[tokio::test]
@@ -6868,7 +7447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_history_validation_failure_preserves_original_runtime() {
+    async fn antigravity_disables_message_edit_capability_and_rejects_edit_command() {
         let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
         {
             let mut saved = ag.saved.lock().await;
@@ -6876,17 +7455,25 @@ mod tests {
             c.turns = vec![json!({"id":"original","items":[{"id":"user","type":"userMessage",
                 "content":[{"type":"text","text":"original"}]}]})];
         }
+        let c = ag.conversation("antigravity-audit").await.unwrap();
+        let view = c.view(false, "audit", None, None);
+        assert_eq!(view["capabilities"]["messageEdit"], false);
+        assert_eq!(view["capabilities"]["messageEditHistory"], false);
+        assert_eq!(view["capabilities"]["messageEditModelSettings"], false);
+        assert_eq!(view["messageEditReady"], false);
+        assert!(view["editHistoryHead"].is_null());
+        assert_eq!(c.displayed_turn(&c.turns[0])["items"][0]["messageMetadata"]["editable"], false);
+
         let result = ag.command("editMessage", &json!({
-            "threadId":"antigravity-audit","turnId":"original","messageId":"user",
-            "prompt":"invalid-image","images":[{"dataUrl":"invalid"}]
+            "threadId":"antigravity-audit","turnId":"original","messageId":"user","prompt":"edited"
         }), &auth).await;
         let still_original = ag.runtimes.lock().await.get("antigravity-audit")
             .is_some_and(|current| Arc::ptr_eq(current, &rt));
-        let c = ag.conversation("antigravity-audit").await.unwrap();
+        let after = ag.conversation("antigravity-audit").await.unwrap();
         rt.client.close().await;
-        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("Antigravity ACP 暂不支持编辑历史消息"));
         assert!(still_original);
-        assert_eq!(c.turns[0]["id"], "original");
+        assert_eq!(after.turns[0]["id"], "original");
     }
 
     #[tokio::test]
@@ -6901,21 +7488,6 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(c.model, "no-thinking");
         assert!(c.effort.is_empty());
-    }
-
-    #[tokio::test]
-    async fn audit_history_edit_is_blocked_while_queue_exists() {
-        let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-        ag.saved.lock().await.conversations.get_mut("antigravity-audit").unwrap()
-            .remote_queue.enqueue(json!({"clientUserMessageId":"queued-1","prompt":"queued"}), 1);
-        let result = ag.command("editMessage", &json!({
-            "threadId":"antigravity-audit","turnId":"original","messageId":"user","prompt":"edited"
-        }), &auth).await;
-        let editable = ag.conversation("antigravity-audit").await.unwrap().view(false, "audit", None)["messageEditReady"].clone();
-        rt.client.close().await;
-        assert!(result.unwrap_err().to_string().contains("请先处理待发送消息"));
-        assert_eq!(editable, false);
-        assert_eq!(ag.conversation("antigravity-audit").await.unwrap().remote_queue.messages.len(), 1);
     }
 
     #[test]
@@ -7153,26 +7725,6 @@ mod tests {
         assert!(wsl.instance_id().starts_with("antigravity:wsl:"));
         assert!(wsl.validate().is_ok());
 
-        let turns = vec![
-            json!({
-                "id": "turn-1",
-                "items": [
-                    { "type": "userMessage", "content": [{ "type": "text", "text": "Hello" }] },
-                    { "type": "agentMessage", "text": "Hi there!" }
-                ]
-            }),
-            json!({
-                "id": "turn-2",
-                "items": [
-                    { "type": "userMessage", "content": [{ "type": "text", "text": "Second" }] }
-                ]
-            }),
-        ];
-        let sys = projection::build_edit_replay_system_prompt(&turns[..1]).unwrap();
-        assert!(sys.contains("Hello"));
-        assert!(sys.contains("Hi there!"));
-        assert!(!sys.contains("Second"));
-
         let replayed = projection::collect_replay_turns(
             &[
                 json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "Ping" } }),
@@ -7336,6 +7888,7 @@ mod tests {
                     edit_history_head: "agy-head-0".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
@@ -7450,6 +8003,7 @@ mod tests {
                     edit_history_head: "agy-head-1".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
@@ -7541,6 +8095,7 @@ mod tests {
                     edit_history_head: "agy-head-1".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-1".into()),
                     compaction: json!({ "state": "idle" }),
@@ -7858,6 +8413,7 @@ mod tests {
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
+            supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             compaction: json!({"state":"idle"}),
@@ -8094,6 +8650,7 @@ mod tests {
                         "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
                     }),
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some(turn_id.into()),
                     compaction: json!({ "state": "idle" }),
@@ -8207,6 +8764,7 @@ mod tests {
                         "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
                     }),
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-active".into()),
                     compaction: json!({ "state": "idle" }),

@@ -1584,6 +1584,7 @@ impl Antigravity {
             false,
             &self.epoch,
             self.configured_context_window(&parent.config.instance_id()),
+            None,
         );
         let token_usage = if resolved.token_usage.is_null() {
             Value::Null
@@ -1610,6 +1611,8 @@ impl Antigravity {
             "goalComposer": false,
             "goalPause": false,
             "goalResume": false,
+            "goalClear": false,
+            "goalEdit": false,
             "compact": false,
             "sessionPermissions": false,
             "forkThread": false,
@@ -2129,6 +2132,7 @@ mod tests {
                 edit_history_head: "agy-head-0".to_owned(),
                 token_usage: Value::Null,
                 goal: Value::Null,
+                supports_native_goal: None,
                 remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                 // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
                 active_turn_id: Some("agy-turn-live".to_owned()),
@@ -2544,6 +2548,7 @@ mod tests {
                     edit_history_head: "agy-head-1".to_owned(),
                     token_usage: Value::Null,
                     goal: Value::Null,
+                    supports_native_goal: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     compaction: json!({ "state": "idle" }),

@@ -16,7 +16,7 @@ import {
   setGoalEditDraft, setGoalEditPending, setGoalEditPollTimer, setGoalEditReceiptRequest,
   setGoalVersion, setNotifiedGoal, stopGoalLiveTimer, updateGoalLiveView, validGoalEditPayload
 } from "./state.js";
-import { isAntigravity, isClaude, threadReadOnly } from "../session/capabilities.js";
+import { isClaude, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { receiptNotice } from "../conversation/receipt-context.js";
 
@@ -124,6 +124,8 @@ async function resolveGoalEditReceipt() {
   return goalEditReceiptRequest;
 }
 function beginGoalEdit(goal) {
+  // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅当轮只读展示，禁止编辑。
+  if (goal?.source === "antigravity") return;
   if (threadReadOnly() || !selectedId || thread?.id !== selectedId) return;
   const pendingRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null;
   const baseline = goalEditBaseline(goal) || (pendingRecord ? {
@@ -175,6 +177,8 @@ async function submitGoalEdit() {
   await submitGoalUpdate(payload);
 }
 async function changeGoalState(operation, goal) {
+  // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 不支持暂停、恢复或清除。
+  if (goal?.source === "antigravity") return;
   const id = selectedId, baseline = goalEditBaseline(goal);
   if (!baseline || thread?.id !== id || goalEditPending || goalEditDraft
       || threadReadOnly(id) || !connected) return;
@@ -297,7 +301,7 @@ function renderGoalEditor(goal, pendingRecord) {
     title.textContent = controlPending ? "核对目标操作" : "编辑目标";
     const unavailable = !!record && record.deviceId !== session?.device.id;
     if (goalEditDraft?.threadId === thread?.id) goalEditDraft.objective = input.value;
-    const charLimited = isClaude() || isAntigravity();
+    const charLimited = isClaude();
     const tooLong = charLimited ? input.value.trim().length > 4000 : bytes > 16 * 1024;
     count.textContent = charLimited ? `${input.value.trim().length} / 4,000`
       : `${bytes.toLocaleString("zh-CN")} / 16,384 B`;
@@ -362,7 +366,7 @@ export function renderGoalStatus() {
   const hasCurrentGoal = !!objective && !!status && status !== "complete";
   const pendingRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null;
   const editing = !!goalEditDraft && goalEditDraft.threadId === thread?.id;
-  const signature = JSON.stringify([display?.id, objective, status, goal?.createdAt ?? null, goal?.reason ?? null, ready,
+  const signature = JSON.stringify([display?.id, objective, status, goal?.source ?? null, goal?.createdAt ?? null, goal?.reason ?? null, ready,
     threadReadOnly(), connected, editing, !!goalEditPending, !!goalEditDraft,
     pendingRecord ? [pendingRecord.id, pendingRecord.state, pendingRecord.deviceId === session?.device.id,
       pendingFeedbackReady(pendingRecord)] : null]);
@@ -406,9 +410,13 @@ export function renderGoalStatus() {
   summary.append(heading, element("span", "goal-preview", objective));
   summary.append(element("span", "goal-duration"));
   const body = element("div", "goal-body");
+  // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅在当轮执行期间以只读目标条展示，隐藏全部控制按钮。
+  const agyReadOnly = goal?.source === "antigravity";
   body.append(element("p", "goal-objective", objective));
   if (goal?.source === "claude" && typeof goal.reason === "string" && goal.reason)
     body.append(element("p", "muted", goal.reason));
+  if (agyReadOnly)
+    body.append(element("p", "muted", "当前轮次由 Antigravity 原生 /goal 执行。如需停止，请先点击停止中断本轮，再发消息告知停止追求该目标。"));
 
   const metrics = element("dl", "goal-metrics");
   const addMetric = (key, label) => {
@@ -425,10 +433,14 @@ export function renderGoalStatus() {
   body.append(metrics);
   card.append(summary, body);
   const controls = element("div", "goal-controls");
+  const canEdit = !agyReadOnly && thread?.capabilities?.goalEdit !== false;
+  const canToggle = !agyReadOnly && goal?.source !== "claude"
+    && (thread?.capabilities?.goalPause !== false || thread?.capabilities?.goalResume !== false);
+  const canDelete = !agyReadOnly && thread?.capabilities?.goalClear !== false;
   const edit = button("", pendingRecord ? "核对目标操作回执" : editing ? "继续编辑目标" : "编辑目标",
     () => beginGoalEdit(goal), "goal-edit-button");
   edit.replaceChildren(icon("edit"));
-  edit.hidden = threadReadOnly();
+  edit.hidden = threadReadOnly() || !canEdit;
   const editable = editableGoalStatuses.includes(status);
   edit.disabled = !ready || !pendingRecord && (!editable || threadReadOnly() || !connected);
   edit.title = pendingRecord ? "目标操作待确认，点击核对回执"
@@ -440,17 +452,18 @@ export function renderGoalStatus() {
   const toggle = button("", running ? "暂停目标" : "开始目标",
     () => void changeGoalState(running ? "pause" : "resume", goal), "goal-action-button");
   toggle.append(icon(running ? "pause" : "play"));
-  // Claude 首期仅对接原生创建/替换/清除；不把停止或重新创建伪装成暂停、恢复。
-  toggle.hidden = goal?.source === "claude";
+  // Claude 首期仅对接原生创建/替换/清除；Antigravity 原生 /goal 无暂停、恢复、清除与编辑，隐藏全部控制按钮。
+  toggle.hidden = !canToggle;
   const remove = button("", "删除目标", () => void changeGoalState("delete", goal),
     "goal-action-button goal-delete-button");
   remove.append(icon("trash"));
+  remove.hidden = !canDelete;
   const locked = !ready || !!goalEditPending || !!goalEditDraft || !connected || threadReadOnly();
   toggle.disabled = locked || !["active", "paused", "blocked"].includes(status);
   remove.disabled = locked || !editable;
   if (status === "budgetLimited" || status === "usageLimited")
     toggle.title = status === "budgetLimited" ? "目标预算已用尽" : "当前用量受限";
-  controls.hidden = threadReadOnly();
+  controls.hidden = threadReadOnly() || !canEdit && !canToggle && !canDelete;
   controls.append(edit, toggle, remove);
   shell.append(card, controls);
   root.append(shell);

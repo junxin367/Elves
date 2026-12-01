@@ -42,8 +42,8 @@ let goalLiveTimer = null;
 function goalDurationSeconds(goal, now = Date.now()) {
   const seconds = goal?.timeUsedSeconds;
   if (!Number.isFinite(seconds) || seconds < 0) return null;
-  // Claude 只展示原生返回的耗时，等待评估期间不自行累计。
-  if (goal.source === "claude") return seconds;
+  // Claude 与 Antigravity 均不自行累计计时；AGY ACP 不汇报目标耗时，不补造秒表。
+  if (["claude", "antigravity"].includes(goal.source)) return seconds;
   if (goal.status !== "active" || !Number.isFinite(goal.updatedAt) || goal.updatedAt < 0) return seconds;
   const milliseconds = seconds * 1000 + now - goal.updatedAt * 1000;
   return Number.isFinite(milliseconds) ? Math.max(milliseconds, 0) / 1000 : seconds;
@@ -56,7 +56,8 @@ export function syncGoalLiveTimer() {
   const root = $("#goal-area"), goal = thread?.goal;
   if (!session || !connected || pageLeaving || document.hidden
       || !root || root.hidden || thread?.id !== selectedId || root.dataset.goalThread !== selectedId
-      || goal?.source === "claude" || goal?.status !== "active" || !Number.isFinite(goal.timeUsedSeconds) || goal.timeUsedSeconds < 0
+      || ["claude", "antigravity"].includes(goal?.source) || goal?.status !== "active"
+      || !Number.isFinite(goal.timeUsedSeconds) || goal.timeUsedSeconds < 0
       || !Number.isFinite(goal.updatedAt) || goal.updatedAt < 0) {
     stopGoalLiveTimer();
     return;
@@ -165,7 +166,8 @@ export function updateGoalLiveView(root, goal) {
     "tokens-used": tokensUsed,
     "token-budget": goal?.tokenBudget == null ? ["claude", "antigravity"].includes(goal?.source) ? null : "无上限" : tokenBudget,
     "tokens-remaining": tokensRemainingRaw != null ? formatGoalTokens(tokensRemainingRaw) : null,
-    iterations: ["claude", "antigravity"].includes(goal?.source) && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0
+    // 方案 A（2026-12-01）：Antigravity 走原生 /goal，不编造宿主轮次计数，仅在 Claude 原生明确报告时显示。
+    iterations: goal?.source === "claude" && Number.isSafeInteger(goal.iterations) && goal.iterations >= 0
       ? String(goal.iterations) : null,
     duration
   };

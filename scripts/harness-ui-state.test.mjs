@@ -1660,6 +1660,27 @@ test(`${backend} 历史编辑的未知回执只核对同一新消息，排队证
 });
 }
 
+test("Antigravity 会话不开放历史消息编辑，即使收到旧版能力位也拒绝进入编辑", () => {
+  const id = "antigravity-11111111-2222-4333-8444-555555555555";
+  const first = { id: "first-message", type: "userMessage", text: "旧问题",
+    messageMetadata: { turnId: "first-turn", messageId: "first-message", editable: true } };
+  const context = nodeVm.createContext({ nativeConnectionVersion: 1,
+    selectedId: id, thread: { id, editableMessage: null, editHistoryHead: "agy-head-1", messageEditReady: true,
+      capabilities: { messageEdit: true, messageEditHistory: true } },
+    turns: new Map([["first-turn", { id: "first-turn", items: [first] }]]),
+    claudeThreadId: () => false, antigravityThreadId: value => value === id, threadReadOnly: () => false, relatedViewForThread: () => null,
+    connected: true, busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
+    compactionLocked: () => false, isActiveThread: () => false, rememberDraft() {},
+    messageCopyText: item => item.text, randomId: () => "edit-client", closeComposerMenus() {},
+    updateComposer() {}, renderMessages() {},
+  });
+  nodeVm.runInContext(sourceSection("function threadS")
+    + sourceSection("function beginMessageEdit(", "function updateMessageEditor("), context);
+  assert.equal(context.threadSentMessageEditAllowed(id), false);
+  context.beginMessageEdit(id, first);
+  assert.equal(context.editingMessage, null);
+});
+
 test("设置 Select 的调试代理只放行固定设置接口，不扩大到任意路径", () => {
   const context = nodeVm.createContext();
   nodeVm.runInContext(devServerSource.slice(devServerSource.indexOf("function allowedApi("),
@@ -27605,4 +27626,107 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.conversation-header\{display:none\}/);
   assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header\{display:flex;align-items:center;gap:8px;min-height:36px/);
   assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header :is\(#thread-title,#thread-path\)\{display:none!important\}/);
+});
+
+test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
+  // 1. 动态能力探测（antigravityCommandSupported：优先按会话工作区隔离能力，避免同实例其他项目缓存覆盖）
+  const capCtx = vm.createContext({
+    creating: false,
+    selectedId: "antigravity-1",
+    thread: { id: "antigravity-1", backend: "antigravity", instanceId: "antigravity:local", capabilities: { goalComposer: false } },
+    modelsScope: "antigravity:local",
+    modelDefaults: { nativeCapabilities: { goal: true } },
+    modelContextKey: () => "antigravity:local",
+  });
+  vm.runInContext(sourceSection("function antigravityCommandSupported(", "function threadSentMessageEditAllowed("), capCtx);
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "会话未明确探测时沿用同作用域目录能力");
+  capCtx.thread.nativeCapabilities = { goal: false };
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "当前会话工作区已确认不支持时，不得被同实例其他项目的共享模型目录覆盖");
+  capCtx.thread.nativeCapabilities = { goal: null };
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "当前会话能力为 null（尚未探测）时允许回退同作用域目录");
+  capCtx.modelDefaults = { nativeCapabilities: { goal: false } };
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "目录明确不支持时不得借旧能力开放");
+  capCtx.modelsScope = "other-instance";
+  capCtx.thread.capabilities.goalComposer = true;
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "其他实例目录不影响当前会话能力回退");
+  capCtx.creating = true;
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "新建会话未读到当前实例目录前默认关闭");
+  assert.ok(currentModelCatalogCacheVersion >= 8, "AGY 动态能力变更后须递增 modelCatalogCacheVersion 清理旧硬编码缓存");
+
+  // 2. 非法 /goal 控制子命令防呆与 goalPrefix / goalComposerReason 护栏
+  const composerCtx = vm.createContext({
+    isAntigravity: () => true,
+    isClaude: () => false,
+    claudeCommandSupported: () => false,
+    antigravityCommandSupported: () => true,
+    antigravitySupported: true,
+    session: { capabilities: { goalComposer: true } },
+    creating: false,
+    selectedId: "antigravity-1",
+    thread: { id: "antigravity-1", backend: "antigravity", instanceId: "antigravity:local", status: { type: "idle" }, goal: null, capabilities: { goalComposer: true } },
+    modelsScope: "antigravity:local",
+    modelDefaults: { nativeCapabilities: { goal: true } },
+    threadReadOnly: () => false,
+    threadReadOnlyMessage: () => "",
+    temporarySideThread: () => false,
+    editingMessage: null,
+    editingQueuedMessage: null,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    compactionLocked: () => false,
+    isActiveThread: () => false,
+    unfinishedGoal: () => false,
+    connected: true,
+    busy: false,
+    stopping: false,
+    pending: null,
+    goalComposerRecoveries: new Map(),
+    selectedSkills: [],
+  });
+  vm.runInContext(sourceSection("const antigravityGoalControlHint =", "function selectGoalCommand("), composerCtx);
+  for (const blocked of ["/goal", "/goal clear", "/goal PAUSE", "/goal resume", "/goal edit"]) {
+    assert.ok(composerCtx.antigravityUnsupportedGoalControl(blocked), `应拦截 ${blocked}`);
+    assert.equal(composerCtx.goalPrefix(blocked), null, `${blocked} 不应被当作有效目标前缀`);
+  }
+  for (const blockedArg of ["clear", "pause", "resume", "edit", "/goal", "/goal clear", "/goal pause"]) {
+    assert.ok(composerCtx.antigravityUnsupportedGoalControl(blockedArg, { goalMode: true }), `目标模式下应拦截 ${blockedArg}`);
+  }
+  assert.equal(composerCtx.antigravityUnsupportedGoalControl("/goal 修好所有单测"), "");
+  assert.deepEqual({ ...composerCtx.goalPrefix("/goal 修好所有单测") }, { start: 0, end: 6 });
+  assert.equal(composerCtx.antigravityUnsupportedGoalControl("/goals 列出目标"), "", "不得误伤 /goals 技能");
+  assert.equal(composerCtx.antigravityUnsupportedGoalControl("/gooal 测试"), "", "仅匹配精确 /goal，不误把 /gooal 当控制命令");
+  assert.equal(composerCtx.goalPrefix("/gooal 测试"), null, "Antigravity 不把 /gooal 识别为目标前缀，与后端保持一致");
+  assert.ok(composerCtx.antigravityUnsupportedGoalControl("/goal clear", { hasAttachments: true }), "带附件同样拦截 /goal clear，避免文本块穿透到 agy");
+  assert.equal(composerCtx.antigravityUnsupportedGoalControl("/goal 按图修好样式", { hasAttachments: true }), "", "带附件发送合法目标正文应正常放行");
+
+  composerCtx.isActiveThread = () => true;
+  assert.match(composerCtx.goalComposerReason(), /等待 Antigravity 结束当前执行/);
+  composerCtx.isActiveThread = () => false;
+  composerCtx.unfinishedGoal = () => true;
+  assert.match(composerCtx.goalComposerReason(), /当前轮次正在执行原生目标/);
+
+  // 3. AGY 单轮运行态目标条严格只读（隐藏编辑/暂停/删除按钮，不启动编辑或状态更新）
+  const agyGoal = { objective: "修好所有单测", status: "active", createdAt: 100, updatedAt: 100, source: "antigravity" };
+  const h = goalControlHarness();
+  h.context.thread = {
+    id: "antigravity-1",
+    backend: "antigravity",
+    goal: agyGoal,
+    capabilities: { goalComposer: true, goalPause: false, goalResume: false, goalClear: false, goalEdit: false },
+  };
+  h.context.selectedId = "antigravity-1";
+  await h.context.changeGoalState("delete", agyGoal);
+  await h.context.changeGoalState("pause", agyGoal);
+  assert.equal(h.calls.length, 0, "AGY 只读目标不得派发 updateGoal");
+
+  const statusSource = await readFile(new URL("../assets/harness/features/goal/status.js", import.meta.url), "utf8");
+  assert.match(statusSource, /const agyReadOnly = goal\?\.source === "antigravity"/);
+  assert.match(statusSource, /controls\.hidden = threadReadOnly\(\) \|\| !canEdit && !canToggle && !canDelete/);
+  assert.match(statusSource, /当前轮次由 Antigravity 原生 \/goal 执行/);
+
+  const queuedEditSource = await readFile(new URL("../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
+  assert.match(queuedEditSource, /antigravityUnsupportedGoalControl\(draft\.text\)/, "队列编辑提交前也须校验 Antigravity 非法 /goal 子命令");
+
+  const eventsSource = await readFile(new URL("../assets/harness/features/conversation/events.js", import.meta.url), "utf8");
+  assert.match(eventsSource, /thread\/settings\/updated.*nativeCapabilities/, "前端须响应服务端实时推送的 nativeCapabilities 能力变更");
 });

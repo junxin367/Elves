@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use super::super::ApiError;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_REPLAY_CHARS: usize = 36_000;
 
 /// 归一化 `session/list` 返回的 cwd：
 /// Windows 上的 `agy acp` 可能返回 `/e%3A/code/...` 或 `/C:/Users/...` 形式的 URI 路径，
@@ -256,8 +255,9 @@ pub(crate) fn normalize_models_from_setup(setup: &Value) -> Value {
         "defaultModel": default_model,
         "defaultReasoningEffort": default_effort,
         "permissionModes": permission_modes,
+        // session/new 响应不含 availableCommands，原生 /goal 必须待 ACP available_commands_update 实测确认，此处默认 false。
         "nativeCapabilities": {
-            "goal": true,
+            "goal": false,
             "compact": true
         }
     })
@@ -379,7 +379,6 @@ pub(crate) struct UpdateEffect {
     pub title_updated: Option<String>,
     pub config_options_updated: Option<Value>,
     pub mode_updated: Option<String>,
-    pub available_commands: Option<Vec<Value>>,
     pub first_token_at_ms: Option<u64>,
     pub related_threads_changed: bool,
 }
@@ -552,12 +551,6 @@ pub(crate) fn apply_session_update(
                 .filter(|s| !s.is_empty())
             {
                 effect.mode_updated = Some(mode_id.to_owned());
-            }
-        }
-        "available_commands_update" => {
-            if let Some(commands) = update["availableCommands"].as_array() {
-                let normalized = normalize_available_commands(commands);
-                effect.available_commands = Some(normalized);
             }
         }
         _ => {}
@@ -2092,14 +2085,33 @@ fn build_unified_diff_with_starts(
     out
 }
 
+/// 判定 ACP `available_commands_update` 是否唯一宣告了原生内置 `/goal` 命令。
+/// 用户确认方案 A（2026-12-01）：参考 T3 Code 与 Orca，原生目标能力必须由 ACP 动态探测确认，
+/// 且当用户定义了同名自定义 `goal` 命令导致重名冲突（出现多条 `goal`）时关闭原生目标，避免误触发。
+/// 兼容 ACP 名称带前导 `/`（如 `"/goal"`）或无前导 `/`（如 `"goal"`）两种写法。
+pub(crate) fn has_native_goal_command(commands: &[Value]) -> bool {
+    let mut goal_count = 0usize;
+    for cmd in commands {
+        let Some(name) = cmd["name"].as_str().map(|s| s.trim().trim_start_matches('/')) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("goal") {
+            goal_count += 1;
+        }
+    }
+    goal_count == 1
+}
+
 /// 归一化 ACP `available_commands_update` 命令列表为 Elves 斜杠技能结构（自动过滤与内置菜单重复的 `goal`/`compact`）。
 pub(crate) fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for cmd in commands {
-        let Some(name) = cmd["name"].as_str().map(str::trim).filter(|s| {
-            super::local_store::valid_slash_command_name(s)
-        }) else {
+        let Some(name) = cmd["name"]
+            .as_str()
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| super::local_store::valid_slash_command_name(s))
+        else {
             continue;
         };
         let key = name.to_ascii_lowercase();
@@ -2474,69 +2486,6 @@ pub(crate) fn build_permission_response(
         }
     }
     json!({ "outcome": { "outcome": "cancelled" } })
-}
-
-/// 历史消息重新编辑时，因 ACP 暂不提供原生历史截断 / `session/fork`，
-/// 将保留的前序轮次整理为紧凑对话上下文，通过 ACP 官方宣告的 `_meta.antigravity.systemPrompt.append` 传入新会话。
-pub(crate) fn build_edit_replay_system_prompt(kept_turns: &[Value]) -> Option<String> {
-    if kept_turns.is_empty() {
-        return None;
-    }
-    let mut lines = Vec::new();
-    lines.push(
-        "The user edited an earlier message in this conversation. Below is the preserved prior conversation history before the edited message; continue seamlessly from it:"
-            .to_owned(),
-    );
-    let mut total_chars = lines[0].len();
-    for (idx, turn) in kept_turns.iter().enumerate() {
-        let Some(items) = turn["items"].as_array() else {
-            continue;
-        };
-        let mut user_parts = Vec::new();
-        let mut assistant_parts = Vec::new();
-        for item in items {
-            match item["type"].as_str() {
-                Some("userMessage") => {
-                    for part in item["content"].as_array().into_iter().flatten() {
-                        if let Some(text) = part["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                            user_parts.push(text.trim().to_owned());
-                        }
-                    }
-                }
-                Some("agentMessage") => {
-                    if let Some(text) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                        assistant_parts.push(text.trim().to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-        if user_parts.is_empty() && assistant_parts.is_empty() {
-            continue;
-        }
-        let block = format!(
-            "\n[Turn {}]\nUser: {}\nAssistant: {}",
-            idx + 1,
-            clip_text(&user_parts.join("\n"), 4000),
-            clip_text(&assistant_parts.join("\n"), 6000)
-        );
-        if total_chars + block.len() > MAX_REPLAY_CHARS {
-            break;
-        }
-        total_chars += block.len();
-        lines.push(block);
-    }
-    (lines.len() > 1).then(|| lines.join("\n"))
-}
-
-fn clip_text(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let clipped: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{clipped}…")
-    } else {
-        clipped
-    }
 }
 
 /// 将 `session/load` 回放通知流组装为历史轮次列表（若 ACP 返回了回放帧）。

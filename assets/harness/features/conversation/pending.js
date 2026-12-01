@@ -55,7 +55,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       const record = {
         id, action, payload, deviceId: session.device.id, selectionToken, operationScope, receiptSurface, time: Date.now(),
         // AGY 普通消息受理期间只复用发送按钮，不把“等待开始/响应”做成回执提示；传输或送达未知另行处理。
-        ...(!goalAction && (["send", "editMessage"].includes(action) && antigravityThreadId(payload.threadId)
+        ...(!goalAction && (action === "send" && antigravityThreadId(payload.threadId)
           || action === "create" && payload.backend === "antigravity") ? { agySending: true } : {}),
         ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action) ? {
           // 历史回退事件会重新加载正文；先保存编辑文字，失败或刷新后不能随旧消息节点一起丢失。
@@ -497,8 +497,7 @@ async function checkOriginalReceipt(current) {
       }
       if (queuedEditActions.has(current.action) && session.capabilities?.queueEditRecovery === true)
         await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
-      else if ((current.action === "send" || current.action === "editMessage" && antigravityThreadId(current.payload?.threadId))
-          && current.payload?.clientUserMessageId) {
+      else if (current.action === "send" && current.payload?.clientUserMessageId) {
         const confirmed = await confirmPendingSend(current).catch(() => null);
         if (confirmed?.ok === false && stillCurrent()) {
           try { await recoverFailedInput(current); }

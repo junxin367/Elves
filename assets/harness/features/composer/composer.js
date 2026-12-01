@@ -91,7 +91,9 @@ import { savePending } from "../conversation/pending-store.js";
 import {
   applyGoalComposerReceipt, manuallyResolveGoalComposer, renderGoalComposerRecovery
 } from "../goal/composer-submission.js";
-import { goalComposerReason, goalPrefix, selectGoalCommand } from "../goal/composer.js";
+import {
+  antigravityUnsupportedGoalControl, goalComposerReason, goalPrefix, selectGoalCommand
+} from "../goal/composer.js";
 import {
   goalComposerAction, goalComposerPlaceholder,
   goalRecordThreadId, goalVersion, selectedGoal
@@ -100,7 +102,7 @@ import { editingMessage, queuedEditSubmittingAction, updateMessageEditor } from 
 import { restoreUnfinishedQueuedMessageEdit, submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, queueVersion, queuedEditActions } from "../queue/state.js";
-import { claudeCommandSupported } from "../session/action-capabilities.js";
+import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import {
   activeBackend, antigravityThreadId, backendCapability, claudeNativeQueue, claudeThreadId, isActiveThread,
   isAntigravity, isClaude, privateInputScope, queueCapability, serviceSideThread, temporarySideThread,
@@ -243,8 +245,9 @@ export function syncPendingFeedbackTimer() {
   const record = pending;
   if (!session || pageLeaving || document.hidden || !record || !receiptInView(record)
       || record.deviceId !== session.device.id || record.invalid || record.recoveryUnavailable
-      || !pendingFeedbackReady(record) || !["send", "editMessage"].includes(record.action)
-      || !(claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId))) return;
+      || !pendingFeedbackReady(record)
+      || !(["send", "editMessage"].includes(record.action) && claudeThreadId(record.payload?.threadId)
+        || record.action === "send" && antigravityThreadId(record.payload?.threadId))) return;
   // 只更新已经出现的异常提示上的“放弃等待”按钮，不为正常在途的请求设置界面计时器。
   const remaining = record.time + claudeGiveUpDelayMs - Date.now();
   if (!Number.isFinite(remaining) || remaining <= 0) return;
@@ -384,9 +387,11 @@ export function updateComposer({ followEnd = false } = {}) {
       action: chooseComposerLocalInputs
     }] : []),
     { value: "images", label: "图片", icon: "image", disabled: deleting || !composerCanAddImages(), action: chooseComposerImages }
-  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；Antigravity ACP 不支持手动压缩，隐藏压缩项。
+  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；Antigravity ACP 不支持手动压缩，目标入口按 ACP 动态能力探测开放。
   ].filter(option => (option.value !== "goal" || !temporarySideThread())
     && (!isAntigravity() || option.value !== "compact")
+    && (!isAntigravity() || option.value !== "goal"
+      || typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal"))
     && (!isClaude() || !["compact", "goal"].includes(option.value) || claudeCommandSupported(option.value)));
   add.disabled = add.menuOptions.every(option => option.disabled);
   if (activePopup?.trigger === add) renderPopup({ skipUnchanged: true });
@@ -551,10 +556,12 @@ export function updateComposer({ followEnd = false } = {}) {
     const pendingGoal = goalComposerAction(pending.action, pending.payload);
     const pendingQueueItem = ["steerQueued", "removeQueued"].includes(pending.action);
     const pendingWithdrawal = pending.action === "withdrawScheduledMessage";
-    // 用户要求（2026-11-25）：Claude 与 Antigravity 会话的发送/历史编辑由 Harness 自己判定送达结果，不再让用户“查回执”或“已人工确认”；
-    // 页面自动轮询，服务端按原生记录结案。
-    const claudeMessage = !unavailable && ["send", "editMessage"].includes(pending.action)
-      && (claudeThreadId(pending.payload?.threadId) || antigravityThreadId(pending.payload?.threadId));
+    // 用户要求（2026-11-25）：Claude 会话的发送/历史编辑与 Antigravity 会话的普通发送由 Harness 自己判定送达结果，
+    // 不再让用户“查回执”或“已人工确认”；页面自动轮询，服务端按原生记录结案。
+    const claudeMessage = !unavailable && (
+      ["send", "editMessage"].includes(pending.action) && claudeThreadId(pending.payload?.threadId)
+      || pending.action === "send" && antigravityThreadId(pending.payload?.threadId)
+    );
     const box = element("div", "pending-banner", unavailable ? "回执损坏或属于旧授权。请检查原生会话后人工解除锁定，不会自动重发。"
       : claudeMessage ? "正在确认消息送达，确认后会自动更新，无需操作。"
       : pending.action === "reorderQueued" ? "正在确认队列排序结果。"
@@ -737,6 +744,14 @@ export async function sendMessage() {
     }
   }
   let draft = snapshotDraft();
+  const agyGoalControlError = typeof antigravityUnsupportedGoalControl === "function"
+    ? antigravityUnsupportedGoalControl(draft.text, {
+      goalMode: !!draft.goalMode
+    }) : "";
+  if (agyGoalControlError) {
+    notice(agyGoalControlError, true);
+    return;
+  }
   const prefix = goalPrefix(draft.text, draft.skills);
   if (prefix) {
     if (!selectGoalCommand(prefix)) return;
@@ -773,6 +788,10 @@ export async function sendMessage() {
   }
   if (images.length && !backendCapability("imageInput")) {
     notice("当前服务版本尚不支持图片发送，附件已保留，请先更新程序。", true);
+    return;
+  }
+  if (isAntigravity() && goalMode && !prompt) {
+    notice("Antigravity 原生目标需要填写目标描述", true);
     return;
   }
   if (!prompt && !images.length && !files.length) { notice(goalMode ? "请描述目标或添加附件" : "请输入消息或添加附件"); return; }

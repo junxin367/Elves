@@ -7953,10 +7953,10 @@ mod tests {
             std::fs::create_dir_all(&project).unwrap();
             std::fs::write(project.join("keep.txt"), b"preserve").unwrap();
             let (client, _channels) = connect(&executable, &root, &project, product).await;
-            let target = client.session_new(project.to_str().unwrap(), None).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+            let target = client.session_new(project.to_str().unwrap()).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
             let prompt = vec![json!({"type":"text","text":"这是会话删除的隔离验收。只回复 DELETE_TEST_OK 后结束，不调用工具或修改文件。"})];
             tokio::time::timeout(Duration::from_secs(60), client.session_prompt(&target, prompt)).await.unwrap().unwrap();
-            let control = client.session_new(project.to_str().unwrap(), None).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
+            let control = client.session_new(project.to_str().unwrap()).await.unwrap()["sessionId"].as_str().unwrap().to_owned();
             let observed = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":target}));
             assert_eq!(observed["ok"], true, "{observed}");
             assert!(observed["plan"]["ids"].as_array().unwrap().iter().any(|id| id == &target));

@@ -411,6 +411,17 @@ export function receive(event) {
     rememberPermissionSelection(params.threadId, params.permissionMode, params.permissionRevision || 0);
     if (selectedId === params.threadId) updateComposer();
   }
+  if (event.method === "thread/settings/updated" && params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
+    if (thread?.id === params.threadId) {
+      thread.nativeCapabilities = { ...(thread.nativeCapabilities || {}), ...params.nativeCapabilities };
+      thread.capabilities = {
+        ...(thread.capabilities || {}),
+        ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
+        ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
+      };
+    }
+    if (selectedId === params.threadId) updateComposer();
+  }
   rememberBackgroundThreadDisplay(event, params);
   if (event.method === "remote/requestsChanged" || event.method === "serverRequest/resolved") {
     const id = params.threadId ?? params.conversationId;

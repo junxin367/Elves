@@ -27,6 +27,7 @@ import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import { pending, reportMutationError, validQueuedImageSources } from "../conversation/pending-state.js";
+import { antigravityUnsupportedGoalControl } from "../goal/composer.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import {
@@ -230,6 +231,9 @@ export async function submitQueuedMessageEdit() {
       || edit.hydrating || edit.threadId !== selectedId || thread?.id !== selectedId) return;
   const draft = snapshotDraft(), content = composerInputContent(draft, { queueEdit: true });
   const { prompt } = content;
+  const agyGoalControlError = typeof antigravityUnsupportedGoalControl === "function"
+    ? antigravityUnsupportedGoalControl(draft.text) : "";
+  if (agyGoalControlError) { notice(agyGoalControlError, true); return; }
   if (composerAttachmentsLoading()) { notice("附件正在读取，请稍后发送"); return; }
   if (!prompt && !composerHasAttachments()) { notice("请输入消息或保留至少一张图片", true); return; }
   const images = edit.imageEditing ? content.images : [];

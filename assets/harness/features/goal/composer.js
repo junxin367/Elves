@@ -22,8 +22,8 @@ import {
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
-import { claudeCommandSupported } from "../session/action-capabilities.js";
-import { isAntigravity, isClaude, temporarySideThread, threadReadOnly, threadReadOnlyMessage } from "../session/capabilities.js";
+import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
+import { isActiveThread, isAntigravity, isClaude, temporarySideThread, threadReadOnly, threadReadOnlyMessage } from "../session/capabilities.js";
 import { composerScroll } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
@@ -64,8 +64,26 @@ export function restoreGoalComposerRecoveries() {
     }
   } catch {}
 }
+const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
+export function antigravityUnsupportedGoalControl(text, { goalMode = false } = {}) {
+  // 用户确认方案 A（2026-12-01）：参考 T3 Code，在前端提前拦截发往 agy 的非法 /goal 控制子命令，
+  // 保留原草稿并给出清晰提示，防止 agy 将 clear/pause/resume/edit 当作新目标执行。
+  // 图片/文件附件不会改写发往 agy acp 的文本块前缀，带附件与 goalMode 嵌套 `/goal ...` 同样须校验，与后端精确 `/goal` 规则一致。
+  if (!isAntigravity()) return "";
+  const trimmed = String(text ?? "").trim();
+  const prefixed = /^\/goal(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (goalMode) {
+    const arg = prefixed ? (prefixed[1] ?? "").trim() : trimmed;
+    if (prefixed && !arg) return antigravityGoalControlHint;
+    return /^(?:clear|pause|resume|edit)$/i.test(arg) ? antigravityGoalControlHint : "";
+  }
+  if (!prefixed) return "";
+  const arg = (prefixed[1] ?? "").trim();
+  return !arg || /^(?:clear|pause|resume|edit)$/i.test(arg) ? antigravityGoalControlHint : "";
+}
 export function goalComposerReason({ submitting = false } = {}) {
   if (isClaude() && !claudeCommandSupported("goal")) return "当前 Claude 实例尚未确认原生目标能力";
+  if (isAntigravity() && !antigravityCommandSupported("goal")) return "当前 Antigravity 实例尚未确认原生目标能力";
   if (!session || !creating && (!selectedId || thread?.id !== selectedId)) return "请先打开会话或新建会话";
   if (threadReadOnly()) return threadReadOnlyMessage();
   if (temporarySideThread()) return "临时侧边会话不创建持续目标，请返回主会话设置";
@@ -73,7 +91,11 @@ export function goalComposerReason({ submitting = false } = {}) {
   if (editingMessage || editingQueuedMessage) return "请先完成消息或队列编辑";
   if (threadDeletionLocked() || threadDeleted(selectedId)) return "会话正在删除或已删除，请先核对删除结果";
   if (!isClaude() && !isAntigravity() && submitting && compactionLocked()) return "可继续编辑目标，压缩完成后再创建";
-  if (!creating && unfinishedGoal()) return "此会话已有未完成目标，请通过上方目标栏编辑";
+  if (isAntigravity() && !creating && (isActiveThread() || compactionLocked()))
+    return "请等待 Antigravity 结束当前执行后再创建目标";
+  if (!creating && unfinishedGoal()) return isAntigravity()
+    ? "当前轮次正在执行原生目标，请等待结束或先点击停止"
+    : "此会话已有未完成目标，请通过上方目标栏编辑";
   if (!connected) return "连接恢复后可创建目标";
   if (busy || stopping) return "请等待当前提交完成";
   if (pending) return "请先核对上次提交回执，勿重复创建目标";
@@ -83,7 +105,11 @@ export function goalComposerReason({ submitting = false } = {}) {
 }
 export function goalPrefix(text, skills = selectedSkills) {
   if (isClaude() && !claudeCommandSupported("goal")) return null;
-  const match = /^(\/go+al)(?=\s|$)\s*/i.exec(String(text ?? ""));
+  if (isAntigravity() && !antigravityCommandSupported("goal")) return null;
+  if (isAntigravity() && antigravityUnsupportedGoalControl(text)) return null;
+  // Antigravity 原生仅识别精确 `/goal`，与后端解析保持一致，不把 `/gooal` 当作目标前缀。
+  const pattern = isAntigravity() ? /^(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
+  const match = pattern.exec(String(text ?? ""));
   if (match && skills.some(skill => (skill._offset ?? 0) < match[1].length)) return null;
   return match ? { start: 0, end: match[0].length } : null;
 }

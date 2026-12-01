@@ -390,8 +390,9 @@ impl AcpClient {
     async fn request_observing_write(
         &self, method: &str, params: Value, timeout: Option<Duration>, written: Option<oneshot::Sender<()>>,
     ) -> anyhow::Result<Value> {
-        let prompt_gate = if method == "session/prompt" { Some(self.elicitations.lock().await) } else { None };
-        if prompt_gate.as_ref().is_some_and(|pending| !pending.is_empty()) {
+        // 仅在检查表单待答复时短暂持锁并立即释放，绝不跨 write_frame().await 持锁，
+        // 避免大载荷（如多张图片）写入背压与 stdout 读取新 elicitation/create 互相阻塞导致 15s 超时断链。
+        if method == "session/prompt" && !self.elicitations.lock().await.is_empty() {
             return Err(ApiError::new(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单").into());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +408,6 @@ impl AcpClient {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
-        drop(prompt_gate);
         // 仅允许开始核对本次写入后的转录；写入本身不是接收回执。
         if let Some(written) = written { let _ = written.send(()); }
         let reply = match timeout {
@@ -447,14 +447,14 @@ impl AcpClient {
     }
 
     pub(crate) async fn respond_result(&self, id: Value, result: Value) -> anyhow::Result<()> {
-        let mut elicitations = self.elicitations.lock().await;
+        // 不跨 write_frame().await 持有 elicitations 锁；写失败或写完前 id 仍保留在集合中，不放宽表单门禁。
         self.write_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": result,
         }))
         .await?;
-        elicitations.remove(&id.to_string());
+        self.elicitations.lock().await.remove(&id.to_string());
         Ok(())
     }
 
@@ -464,14 +464,14 @@ impl AcpClient {
         code: i64,
         message: &str,
     ) -> anyhow::Result<()> {
-        let mut elicitations = self.elicitations.lock().await;
+        // 不跨 write_frame().await 持有 elicitations 锁；写失败或写完前 id 仍保留在集合中，不放宽表单门禁。
         self.write_frame(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": { "code": code, "message": message },
         }))
         .await?;
-        elicitations.remove(&id.to_string());
+        self.elicitations.lock().await.remove(&id.to_string());
         Ok(())
     }
 
@@ -517,31 +517,16 @@ impl AcpClient {
         Ok(result["sessions"].as_array().cloned().unwrap_or_default())
     }
 
-    pub(crate) async fn session_new(
-        &self,
-        cwd: &str,
-        system_prompt_append: Option<&str>,
-    ) -> anyhow::Result<Value> {
-        let init = self.initialize_result.lock().await.clone();
-        let supports_append = init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]
-            ["append"]
-            == true;
-        let mut params = json!({
-            "cwd": cwd,
-            "mcpServers": [],
-        });
-        if let Some(append) = system_prompt_append.filter(|s| !s.trim().is_empty())
-        {
-            // 历史编辑必须完整保留前文；官方未宣告追加能力时拒绝，不能悄悄创建缺失上下文的会话。
-            anyhow::ensure!(supports_append, ApiError::new(
-                501, "当前 Antigravity ACP 未提供历史上下文追加能力，无法安全编辑历史消息",
-            ));
-            params["_meta"] = json!({
-                "antigravity": { "systemPrompt": { "append": append } }
-            });
-        }
-        self.request_with_timeout("session/new", params, Some(RPC_TIMEOUT))
-            .await
+    pub(crate) async fn session_new(&self, cwd: &str) -> anyhow::Result<Value> {
+        self.request_with_timeout(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": [],
+            }),
+            Some(RPC_TIMEOUT),
+        )
+        .await
     }
 
     pub(crate) async fn session_load(&self, session_id: &str, cwd: &str) -> anyhow::Result<Value> {
