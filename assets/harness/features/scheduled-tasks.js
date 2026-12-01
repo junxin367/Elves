@@ -5,11 +5,12 @@ import { createButton } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeValue } from "../ui/datetime.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
-import { createTextInput } from "../ui/input.js";
+import { createTextarea, createTextInput } from "../ui/input.js";
 import { confirmAction } from "../ui/dialog.js";
 import { notice } from "../ui/notice.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../ui/select.js";
+import { createStateBlock } from "../ui/state-block.js";
 import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
 import { api } from "./api.js";
 import {
@@ -132,7 +133,7 @@ export function mountScheduledTasksPage(root) {
   const heading = element("header", "scheduled-heading");
   const title = element("div", "scheduled-title");
   title.append(element("h1", "", "定时任务"));
-  const refresh = button("", "刷新定时任务", () => void refreshTasks(), "icon-button");
+  const refresh = button("", "刷新定时任务", () => void (instancesReady ? refreshTasks() : initialize()), "icon-button");
   refresh.append(icon("retry"));
   title.append(refresh);
   const add = createButton({
@@ -160,11 +161,13 @@ export function mountScheduledTasksPage(root) {
     className: "scheduled-input",
   });
 
-  const promptInput = element("textarea", "scheduled-textarea");
-  promptInput.rows = 6;
-  promptInput.maxLength = 128 * 1024;
-  promptInput.placeholder = "输入每次执行时发送给模型的提示";
-  promptInput.setAttribute("aria-label", "执行提示");
+  const promptInput = createTextarea({
+    rows: 6,
+    maxLength: 128 * 1024,
+    placeholder: "输入每次执行时发送给模型的提示",
+    ariaLabel: "执行提示",
+    className: "scheduled-textarea",
+  });
 
   const instanceSelect = selectControl("scheduled-instance", "选择会话实例", [], "",
     "scheduled-select", selected => [
@@ -415,10 +418,15 @@ export function mountScheduledTasksPage(root) {
   function renderTasks() {
     if (!tasks.length) {
       taskNodes.clear();
-      const empty = element("div", "scheduled-empty");
-      empty.append(icon("recent"), element("strong", "", "暂无定时任务"),
-        element("span", "muted", "新建任务后会显示在这里。"));
-      list.replaceChildren(empty);
+      const empty = createStateBlock({
+        kind: "empty",
+        density: "default",
+        iconName: "clock",
+        title: "暂无定时任务",
+        description: "新建任务后会显示在这里。",
+        className: "scheduled-empty",
+      });
+      list.replaceChildren(empty.root);
       return;
     }
     // 按任务 id 原位复用定时任务行与操作按钮，后台事件刷新时不销毁正在悬停的按钮节点。
@@ -511,7 +519,12 @@ export function mountScheduledTasksPage(root) {
     if (!silent) {
       refresh.disabled = true;
       taskNodes.clear();
-      list.replaceChildren(element("div", "scheduled-loading", "正在读取定时任务…"));
+      list.replaceChildren(createStateBlock({
+        kind: "loading",
+        density: "default",
+        description: "正在读取定时任务…",
+        className: "scheduled-loading",
+      }).root);
     }
     try {
       const result = await api("/api/read/scheduledTasks", {});
@@ -519,13 +532,22 @@ export function mountScheduledTasksPage(root) {
       tasks = Array.isArray(result?.tasks) ? result.tasks : [];
       renderTasks();
     } catch (error) {
+      if (disposed) return;
       if (!silent) {
         taskNodes.clear();
-        list.replaceChildren(element("div", "scheduled-error", error.message));
+        list.replaceChildren(createStateBlock({
+          kind: "error",
+          density: "default",
+          title: "无法读取定时任务",
+          description: error.message,
+          actions: [{ label: "重试", variant: "primary", onClick: () => void refreshTasks() }],
+          className: "scheduled-error",
+        }).root);
       } else {
         notice(error.message, true);
       }
     } finally {
+      if (disposed) return;
       if (!silent) refresh.disabled = false;
     }
   }
@@ -559,15 +581,37 @@ export function mountScheduledTasksPage(root) {
     }
   }
 
-  void loadSessionInstances(true)
-    .then(() => {
+  async function initialize() {
+    if (disposed) return;
+    refresh.disabled = true;
+    taskNodes.clear();
+    list.replaceChildren(createStateBlock({
+      kind: "loading",
+      density: "default",
+      description: "正在读取定时任务…",
+      className: "scheduled-loading",
+    }).root);
+    try {
+      await loadSessionInstances(true);
       if (disposed) return;
       renderInstances();
-      return refreshTasks();
-    })
-    .catch(error => {
-      if (!disposed) list.replaceChildren(element("div", "scheduled-error", error.message));
-    });
+      await refreshTasks();
+    } catch (error) {
+      if (!disposed) {
+        refresh.disabled = false;
+        taskNodes.clear();
+        list.replaceChildren(createStateBlock({
+          kind: "error",
+          density: "default",
+          title: "无法读取定时任务",
+          description: error.message,
+          actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
+          className: "scheduled-error",
+        }).root);
+      }
+    }
+  }
+  void initialize();
   const refreshOnEvent = () => void refreshTasks({ background: true });
   window.addEventListener("codex-elves-scheduled-tasks-changed", refreshOnEvent);
 

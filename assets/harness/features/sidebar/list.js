@@ -74,7 +74,8 @@ export function threadMenuOptions(item, {
     ...(independentWindow ? [{ value: "openWindow", label: "独立窗口打开", icon: "window",
       disabled: !!deletion, action: openWindow }] : []),
     { value: "copy", label: "复制", icon: "copy", separatorBefore: true,
-      submenu: copies, submenuKey: JSON.stringify([projectPath, copiedId]), submenuWidth: 200 },
+      // 方案 B 收口：复制子菜单按内容紧凑自适应（下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致），不再硬设 200px。
+      submenu: copies, submenuKey: JSON.stringify([projectPath, copiedId]), submenuWidth: 112, submenuAutoWidth: true },
     ...(openIn ? [{ ...openIn, value: "openIn", label: "打开方式", icon: "folder",
       disabled: !!deletion || openIn.disabled }] : []),
     // 用户要求仅最近会话的“优先事项”分组会话右键菜单在“删除会话”上方增加“移出分组”且带分割线；
@@ -650,6 +651,8 @@ export function renderSidebar() {
       if (!entry.menu) {
         const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, options);
         projectMenu.popupClassName = "thread-row-popup";
+        // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）并随内容自适应。
+        projectMenu.popupWidth = 112;
         projectMenu.popupAutoWidth = true;
         projectMenu.disabled = menuDisabled;
         entry.menu = projectMenu;

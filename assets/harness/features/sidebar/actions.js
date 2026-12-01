@@ -3,6 +3,7 @@
 import { desktopWindowBridge } from "../../platform.js";
 import { normalizeWorkspacePreview, openWorkspacePreviewWindow } from "../../workspace-preview.js";
 import { createButton } from "../../ui/button.js";
+import { createModalDialog } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createTextInput } from "../../ui/input.js";
@@ -101,6 +102,7 @@ export function bindSidebarRowMenu(container, menu) {
   });
   container.oncontextmenu = event => {
     event.preventDefault();
+    event.stopPropagation?.();
     const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
     if (sidebarLongPress?.rowId === menu.id) sidebarLongPress.open(position);
     else openPopup(menu, { position });
@@ -189,11 +191,11 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   const trigger = event.currentTarget;
   if (!target || !trigger?.isConnected) return;
   event.preventDefault(); event.stopPropagation();
-  // 按统一菜单规范配置紧凑自适应宽度与统一样式，避免整行触发器把右键菜单拉宽；
+  // 按方案 B 统一右键菜单规范配置 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）紧凑自适应宽度，避免整行触发器拉宽菜单；
   // 菜单无障碍名通过 popupLabel 传递，不向 role="treeitem" 写入 aria-haspopup / aria-expanded 污染树节点语义。
   trigger.popupLabel = `${trigger.title || preview.path} 文件操作`;
   trigger.popupClassName = "workspace-file-context-popup thread-row-popup";
-  trigger.popupWidth = 172;
+  trigger.popupWidth = 112;
   trigger.popupAutoWidth = true;
   trigger.menuOptions = [{ value: "openPreviewWindow", label: "在独立窗口中打开", icon: "window", action: () => {
     // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
@@ -225,13 +227,22 @@ export function renameSidebarThread(item) {
   if (!session || session.readOnly || !connected || sidebarBusy || !item?.id
       || threadDeletionLocked(item.id) || threadDeleted(item.id) || $("#rename-thread-dialog")) return;
   closePopup(); closeComposerMenus();
-  const trigger = document.activeElement, scope = privateInputScope(session), generation = recoveryGeneration;
+  const scope = privateInputScope(session), generation = recoveryGeneration;
   const currentAuthorization = () => session && privateInputScope(session) === scope && recoveryGeneration === generation;
-  const dialog = element("dialog", "confirmation-dialog thread-rename-dialog");
-  dialog.id = "rename-thread-dialog";
-  dialog.setAttribute("aria-labelledby", "thread-rename-title");
+  let saving = false;
+  const modal = createModalDialog({
+    id: "rename-thread-dialog",
+    title: "重命名会话",
+    titleId: "thread-rename-title",
+    className: "confirmation-dialog thread-rename-dialog",
+    closeLabel: "关闭重命名会话",
+    closeOnBackdrop: false,
+    showFooter: false,
+    closeMenusOnOpen: false,
+    canClose: () => !saving,
+  });
+  const { dialog, body, closeButton } = modal;
   const form = element("form");
-  const heading = element("h2", "", "重命名会话"); heading.id = "thread-rename-title";
   const field = element("label", "thread-rename-field", "会话名称");
   const input = createTextInput({
     id: "thread-rename-input",
@@ -251,15 +262,14 @@ export function renameSidebarThread(item) {
     label: "取消",
     ariaLabel: "取消重命名",
     variant: "secondary",
-    onClick: () => dialog.close("cancel")
+    onClick: () => modal.requestClose("cancel")
   });
   const save = createButton({
     label: "保存",
     variant: "primary",
     type: "submit"
   });
-  actions.append(cancel, save); form.append(heading, field, error, actions); dialog.append(form);
-  let saving = false;
+  actions.append(cancel, save); form.append(field, error, actions); body.append(form);
   const automaticButtons = [];
   if (session.capabilities?.conversationNamingMessages === true && sharedSettingsState.settings.conversationNaming?.enabled) {
     // 用户确认可主动跳过累计门槛，并可显式解除手动保护；普通“重新生成”不自动解除手动保护。
@@ -268,18 +278,18 @@ export function renameSidebarThread(item) {
       if (saving || !currentAuthorization() || !connected || session.readOnly
           || threadDeletionLocked(item.id) || threadDeleted(item.id)) return;
       saving = true; error.hidden = true; form.setAttribute("aria-busy", "true");
-      for (const control of [input, save, cancel, ...automaticButtons]) control.disabled = true;
+      for (const control of [input, save, cancel, closeButton, ...automaticButtons]) control.disabled = true;
       try {
         const result = await mutate("nameConversation", { threadId: item.id, mode });
-        if (!currentAuthorization()) { dialog.close("cancel"); return; }
+        if (!currentAuthorization()) { modal.close("cancel"); return; }
         if (result?.ok !== true) throw new Error("命名请求尚未确认，请稍后核对。");
-        dialog.close("automatic");
+        modal.close("automatic");
         notice(mode === "resume" ? "已恢复自动命名，正在生成标题。" : "正在重新生成标题。");
       } catch (failure) {
         if (currentAuthorization() && dialog.open) { error.textContent = failure.message; error.hidden = false; }
       } finally {
         saving = false; form.removeAttribute("aria-busy");
-        for (const control of [input, save, cancel, ...automaticButtons]) control.disabled = false;
+        for (const control of [input, save, cancel, closeButton, ...automaticButtons]) control.disabled = false;
       }
     };
     automaticButtons.push(
@@ -301,17 +311,17 @@ export function renameSidebarThread(item) {
     if (!currentAuthorization() || session.readOnly || !connected || threadDeletionLocked(item.id) || threadDeleted(item.id)) {
       showError("当前无法修改此会话名称，请检查连接和授权后重试。"); return;
     }
-    if (title === item.title) { dialog.close("unchanged"); return; }
-    saving = true; error.hidden = true; input.disabled = true; save.disabled = true; cancel.disabled = true;
+    if (title === item.title) { modal.close("unchanged"); return; }
+    saving = true; error.hidden = true; input.disabled = true; save.disabled = true; cancel.disabled = true; closeButton.disabled = true;
     for (const control of automaticButtons) control.disabled = true;
     save.textContent = "保存中…"; form.setAttribute("aria-busy", "true");
     try {
       const result = await mutate("rename", { threadId: item.id, title });
-      if (!currentAuthorization()) { dialog.close("cancel"); return; }
+      if (!currentAuthorization()) { modal.close("cancel"); return; }
       if (result?.ok !== true) throw new Error("会话名称尚未确认保存，请刷新后核对。");
       // 成功回执只结束编辑；列表和顶部标题统一由 thread/name/updated 事件归并，
       // 事件迟到或断线时再用一次当前会话读取补齐，避免两个界面各自写入不同状态。
-      dialog.close("saved");
+      modal.close("saved");
       void loadSidebar(null, { fresh: true }).catch(failure => {
         if (currentAuthorization()) notice(`名称已保存，列表刷新失败：${failure.message}`, true);
       });
@@ -322,17 +332,12 @@ export function renameSidebarThread(item) {
     } catch (failure) {
       if (currentAuthorization() && dialog.open) showError(failure.message || "重命名失败，请重试。");
     } finally {
-      saving = false; input.disabled = false; save.disabled = false; cancel.disabled = false;
+      saving = false; input.disabled = false; save.disabled = false; cancel.disabled = false; closeButton.disabled = false;
       for (const control of automaticButtons) control.disabled = false;
       save.textContent = "保存"; form.removeAttribute("aria-busy");
       if (dialog.open) input.focus();
     }
   };
-  dialog.oncancel = event => { if (saving) event.preventDefault(); };
-  dialog.onclose = () => {
-    dialog.remove(); document.body.classList.toggle("modal-open", !!document.querySelector("dialog[open]"));
-    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
-  };
-  document.body.append(dialog); document.body.classList.add("modal-open");
-  dialog.showModal(); input.focus(); input.select();
+  modal.open();
+  input.focus(); input.select();
 }

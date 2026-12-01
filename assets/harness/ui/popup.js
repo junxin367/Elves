@@ -21,7 +21,7 @@ export function closePopup(restoreFocus = false) {
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
   if (activePopup.submenu) closePopupSubmenu();
-  const { node, trigger, dismiss, managesAria } = activePopup;
+  const { node, trigger, dismiss, managesAria, restoreFocusOnClose } = activePopup;
   activePopup = null;
   if (managesAria) {
     trigger.setAttribute("aria-expanded", "false");
@@ -30,14 +30,15 @@ export function closePopup(restoreFocus = false) {
   if (node.hasAttribute("popover") && node.matches(":popover-open")) node.hidePopover();
   dismiss?.remove();
   node.remove();
-  if (restoreFocus && trigger.isConnected && !trigger.disabled) trigger.focus();
+  if (restoreFocus && restoreFocusOnClose !== false && trigger.isConnected && !trigger.disabled) trigger.focus();
 }
 export function togglePopup(trigger) {
   if (activePopup?.trigger === trigger) closePopup(true);
   else openPopup(trigger);
 }
 export function openPopup(trigger, {
-  query = "", edge = null, focus = true, focusSearch = true, position = null, host = null
+  query = "", edge = null, focus = true, focusSearch = true, position = null, host = null,
+  managesAria = null, preserveSelection = null, restoreFocus = null
 } = {}) {
   if (trigger.disabled || !trigger.isConnected) return;
   closePopup(); closeAppMenus();
@@ -70,15 +71,31 @@ export function openPopup(trigger, {
   if (note && trigger.popupNotePosition !== "top") node.append(note);
   if (help && !trigger.popupHelpAfterTitle) node.append(help);
   const choices = selecting ? trigger.selectOptions : trigger.menuOptions;
-  // role="treeitem" / "tab" 自带展开或面板控制语义，弹出上下文菜单时不覆盖其 aria-expanded / aria-controls。
-  const managesAria = !["treeitem", "tab"].includes(trigger.getAttribute?.("role"));
-  activePopup = { node, trigger, list, input: null, query, position, managesAria,
+  // role="treeitem" / "tab" 自带展开或面板控制语义，显式关闭 managesAria 的上下文菜单也不得覆盖正文或输入区原有 aria 属性。
+  const resolvedManagesAria = managesAria ?? (trigger.popupManagesAria !== false
+    && !["treeitem", "tab"].includes(trigger.getAttribute?.("role")));
+  const resolvedPreserveSelection = preserveSelection ?? (trigger.popupPreserveSelection === true);
+  const resolvedRestoreFocus = restoreFocus ?? (trigger.popupRestoreFocus !== false);
+  activePopup = { node, trigger, list, input: null, query, position, managesAria: resolvedManagesAria,
+    preserveSelection: resolvedPreserveSelection, restoreFocusOnClose: resolvedRestoreFocus,
     searchBefore: note && trigger.popupNotePosition === "top" ? note : list,
     index: Math.max(0, choices.findIndex(option => option.value === trigger.value)), choices: [] };
-  if (managesAria) {
+  if (resolvedPreserveSelection) {
+    // 正文选区与输入框右键菜单点击选项时不抢焦点，避免指针按下瞬间清除高亮选区或触发输入框 focusout；
+    // 同步绑定 pointerdown 与 mousedown 以兼容 Firefox / Safari。
+    const keepSelection = event => {
+      if (event.target?.tagName !== "INPUT") event.preventDefault();
+    };
+    node.onpointerdown = keepSelection;
+    node.onmousedown = keepSelection;
+  }
+  if (resolvedManagesAria) {
     trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
   }
-  const popupHost = host || trigger.closest("dialog,[data-popup-host]") || document.body;
+  // 触发器位于已打开的模态 dialog 内时，弹层必须留在 dialog 子树内，防止挂到外部容器被浏览器置为 inert 导致菜单可见却无法点击。
+  const triggerDialog = trigger.closest?.("dialog[open]") || null;
+  const allowedHost = host && (!triggerDialog || triggerDialog.contains?.(host)) ? host : null;
+  const popupHost = allowedHost || trigger.closest?.("dialog,[data-popup-host]") || document.body;
   if (trigger.popupDismissLayer) {
     const dismiss = element("div", "session-tools-menu-dismiss");
     dismiss.onpointerdown = event => { event.preventDefault(); event.stopPropagation(); };
@@ -188,7 +205,8 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     choices.map(option => [
       option.value ?? option.label, option.label || "", option.accessibleLabel ?? null,
       option.description || "", option.descriptionPlacement || "below", option.icon || "",
-      option.iconKey ?? null, typeof option.renderIcon === "function", option.disabled === true,
+      option.iconKey ?? null, typeof option.renderIcon === "function", option.shortcut || "",
+      option.ariaKeyShortcuts || "", option.disabled === true,
       option.danger === true, option.separatorBefore === true, option.footer === true,
       option.checkable === true, option.selected === true, option.checkmark ?? null,
       !!option.submenu, option.submenuKey ?? null
@@ -304,9 +322,10 @@ export function fitPopup() {
   const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
   const box = trigger.getBoundingClientRect(), gap = 4, padding = 8;
   const scroller = trigger.closest?.(".sidebar-content,.session-tools-file-list,.workspace-reader-tabs")?.getBoundingClientRect();
-  if (box.bottom <= top || box.top >= top + height || box.right <= left || box.left >= left + width
+  if (!(position && trigger.popupSkipAnchorBounds)
+      && (box.bottom <= top || box.top >= top + height || box.right <= left || box.left >= left + width
       || (scroller && (box.bottom <= scroller.top || box.top >= scroller.bottom
-        || box.right <= scroller.left || box.left >= scroller.right))) { closePopup(); return; }
+        || box.right <= scroller.left || box.left >= scroller.right)))) { closePopup(); return; }
   // 用户要求 Open in 固定向左：业务菜单注册定位函数后，所有重绘及滚动/缩放重定位均回调它，不能被通用方向规则覆盖。
   if (typeof trigger.popupFit === "function") {
     trigger.popupFit();
@@ -443,7 +462,8 @@ function renderPopupSubmenu(popup, submenu, choices, { skipUnchanged = false } =
   const subSignature = JSON.stringify(choices.map(option => [
     option.value ?? option.label, option.label || "", option.accessibleLabel ?? null,
     option.description || "", option.descriptionPlacement || "below", option.icon || "",
-    option.iconKey ?? null, typeof option.renderIcon === "function", option.disabled === true,
+    option.iconKey ?? null, typeof option.renderIcon === "function", option.shortcut || "",
+    option.ariaKeyShortcuts || "", option.disabled === true,
     option.danger === true, option.keepOpen === true
   ]));
   // 父菜单后台同步时，子菜单内容未变则保留按钮节点并更新最新回调，避免悬停子菜单项闪烁。
@@ -499,14 +519,28 @@ function fitPopupSubmenu() {
   const source = submenu.source.getBoundingClientRect(), parent = popup.node.getBoundingClientRect();
   if (source.bottom <= parent.top || source.top >= parent.bottom) { closePopupSubmenu(); return; }
   // 用户要求会话右键使用两级菜单；子菜单贴父菜单优先向右，空间不足向左，窄屏重叠时提供返回入口。
-  // 四边沿用通用弹层的 8px 留白，父子间的 3px 间隔配合悬停延迟，便于移入子菜单。
-  const padding = 8, gap = 3, menuWidth = Math.max(0, Math.min(submenu.option.submenuWidth || 200, width - padding * 2));
+  // 四边沿用通用弹层的 8px 留白，父子间的 3px 间隔配合悬停延迟，便于移入子菜单；
+  // 开启 submenuAutoWidth 时按内容紧凑撑开（默认下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致）。
+  const padding = 8, gap = 3, availableWidth = Math.max(0, width - padding * 2);
+  let menuWidth;
+  if (submenu.option.submenuAutoWidth) {
+    const minWidth = Math.min(submenu.option.submenuWidth || 112, availableWidth);
+    const maxWidth = submenu.option.submenuMaxWidth
+      ? Math.min(Math.max(submenu.option.submenuMaxWidth, minWidth), availableWidth)
+      : availableWidth;
+    submenu.node.style.width = "max-content";
+    submenu.node.style.minWidth = `${minWidth}px`;
+    submenu.node.style.maxWidth = `${maxWidth}px`;
+    menuWidth = Math.max(0, Math.min(submenu.node.getBoundingClientRect().width || minWidth, availableWidth));
+  } else {
+    menuWidth = Math.max(0, Math.min(submenu.option.submenuWidth || 200, availableWidth));
+    submenu.node.style.width = `${menuWidth}px`;
+  }
   const rightSpace = left + width - padding - parent.right - gap;
   const leftSpace = parent.left - gap - left - padding;
   const overlap = Math.max(rightSpace, leftSpace) < menuWidth;
   const rightward = rightSpace >= menuWidth || rightSpace >= leftSpace;
   submenu.back.hidden = !overlap;
-  submenu.node.style.width = `${menuWidth}px`;
   submenu.node.style.maxHeight = `${Math.max(0, height - padding * 2)}px`;
   submenu.node.dataset.direction = overlap ? "overlap" : rightward ? "right" : "left";
   const x = overlap ? parent.left : rightward ? parent.right + gap : parent.left - gap - menuWidth;

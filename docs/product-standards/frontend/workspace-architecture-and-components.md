@@ -75,15 +75,21 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | `ui/dom.js` | `$`、`element`、`button`、`escape` | DOM 查询与创建 |
 | `ui/button.js` | `BUTTON_HEIGHTS`、`BUTTON_MIN_WIDTHS`、`BUTTON_SIZES`、`BUTTON_VARIANTS`、`createButton`、`applyButton`、`setButtonLabel`、`setButtonLoading` | 统一公共普通按钮组件：封装变体、高度档位（32/36/40px）、最小宽度（高度 1.5 倍）、紧凑内边距、图标间距、禁用/加载保护与宽度锁定加载态 |
 | `ui/datetime.js` | `DATETIME_HEIGHTS`、`DATETIME_SIZES`、`DATETIME_MODES`、`DATETIME_TRIGGER_MODES`、`activeDateTimePicker`、`createDateTimePicker`、`setDateTimeValue`、`setDateTimeRange`、`setDateTimeBounds`、`setDateTimeInvalid`、`setDateTimePresets`、`openDateTimePicker`、`closeDateTimePicker`、`fitDateTimePicker`、`isDateTimeOwnedPopup` | 统一公共日期时间组件：支持 `datetime` / `date` / `date-range` 三模式、默认 `icon`（直接编辑时间 + 仅点图标展开）与 `trigger`（点击整块展开）双触发模式、三档高度与单圈内描边、左侧无标题快捷栏、宽格日历及复用 `ui/select.js` / `ui/button.js` 的底栏 |
-| `ui/input.js` | `INPUT_HEIGHTS`、`INPUT_WIDTHS`、`INPUT_SIZES`、`createTextInput`、`applyTextInput`、`createActionInput`、`applyActionInput`、`createSearchInput`、`applySearchInput`、`createUnitInput`、`applyUnitInput` | 统一单行输入（`.ui-input`）、带后置动作图标输入（`.ui-input-action-wrap`）、页面搜索输入（`.ui-input-search`，内置右侧清除按钮与 `Esc` 清空）与带单位后缀数字输入（`.ui-input-unit`）组件：三档高度（32/36/40px）、标准宽度档位、外层 Flex 容器与单圈内描边 |
+| `ui/input.js` | `INPUT_HEIGHTS`、`INPUT_WIDTHS`、`INPUT_SIZES`、`createTextInput`、`applyTextInput`、`createActionInput`、`applyActionInput`、`createSearchInput`、`applySearchInput`、`createUnitInput`、`applyUnitInput`、`createTextarea`、`applyTextarea` | 统一单行输入（`.ui-input`）、带后置动作图标输入（`.ui-input-action-wrap`）、页面搜索输入（`.ui-input-search`，内置右侧清除按钮与 `Esc` 清空）、带单位后缀数字输入（`.ui-input-unit`）与多行文本框（`.ui-textarea` / `.ui-textarea--mono`）组件：三档高度（32/36/40px）、标准宽度档位、外层 Flex 容器、隐藏数字上下微调按钮与单圈内描边 |
+| `ui/switch.js` | `createSwitch`、`applySwitch`、`setSwitchState` | 统一纯开关控件（`.ui-switch`，不内置描述文字）：34×20px 轨道、开启/关闭/原生默认三态（`indeterminate` 对应 `role="checkbox"` + `aria-checked="mixed"`）、加载脉冲（`aria-busy`）与 1px 内描边焦点 |
+| `ui/checkbox.js` | `createCheckbox`、`applyCheckbox`、`setCheckboxState` | 统一纯复选框控件（`.ui-checkbox`，不内置描述文字）：16×16px、4px 圆角、支持已选/未选/半选与禁用态 |
+| `ui/badge.js` | `BADGE_VARIANTS`、`BADGE_SIZES`、`createBadge`、`applyBadge`、`setBadgeVariant` | 统一状态徽章（`.ui-badge`）：6 种语义变体、`md`（22px）/`sm`（20px）两档高度与可选 6px 状态圆点 |
+| `ui/segmented.js` | `SEGMENTED_SIZES`、`createSegmented`、`applySegmented`、`setSegmentedValue` | 统一分段切换器（`.ui-segmented`）：`md`（28px）/`sm`（22px）两档、`tablist`/`tab` 语义、漫游 `tabIndex` 与左右/Home/End 键盘切换 |
+| `ui/state-block.js` | `STATE_BLOCK_KINDS`、`STATE_BLOCK_DENSITIES`、`createStateBlock`、`updateStateBlock` | 统一双密度状态缺省块（`.ui-state-block`，D+E 融合定稿）：支持 `empty`/`no-results`/`error`/`permission`/`loading` 五类与 `default`/`compact` 双密度、径向点阵与局部光晕 |
 | `ui/icons.js` | `icon` | 内置图标 |
 | `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
-| `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型菜单宽度配置及搜索显示判断，不持有业务状态 |
-| `ui/popup.js` | `openPopup`、`togglePopup`、`closePopup`、`renderPopup`、`fitPopup`、`activePopup`、`registerAppMenuCloser`、`registerSelectCommitter` | Select 与按钮菜单共用的弹层宿主：定位、搜索、键盘导航、焦点恢复与 dialog 顶层规则 |
+| `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`COMPACT_CONTEXT_MENU_MIN_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型与紧凑右键菜单宽度配置及搜索显示判断，不持有业务状态 |
+| `ui/popup.js` | `openPopup`、`togglePopup`、`closePopup`、`renderPopup`、`fitPopup`、`activePopup`、`registerAppMenuCloser`、`registerSelectCommitter` | Select 与按钮菜单共用的弹层宿主：定位、搜索、键盘导航、选区保护、自适应子菜单、焦点恢复与 dialog 顶层规则 |
 | `ui/select.js` | `selectControl`、`setSelectValue`、`setSelectOptions`、`commitSelectValue`、`createSelectComponent` | 主题化 Select；页面使用默认实例，`createSelectComponent` 保留依赖注入供测试替换 DOM |
-| `ui/dialog.js` | `confirmAction` | 确认对话框，返回 `Promise<boolean>` 并恢复触发前焦点 |
+| `ui/text-context-menu.js` | `installTextContextMenu`、`findEditableTarget`、`selectionContainsPoint`、`platformContextShortcuts` | PC 与桌面端正文选区及可编辑输入框的统一 HTML 方案 B 右键菜单（支持快捷键提示、选区保护与 `#prompt` 自定义粘贴钩子） |
+| `ui/dialog.js` | `confirmAction`、`openSettingsPrompt`、`createModalDialog`、`bindDialogBackdropClose` | 确认对话框、提示词编辑弹窗与标准容器弹窗壳（固定头、滚动正文、可选右对齐底栏、完整遮罩指针序列防拖选误关、背景滚动锁定与回焦） |
 | `ui/notice.js` | `notice` | 页面提示条 |
-| `ui/clipboard.js` | `copyText` | 复制文本 |
+| `ui/clipboard.js` | `copyText`、`copyImage`、`readClipboardText`、`readClipboardContent` | 复制文本/图片与受控剪贴板读取 |
 | `ui/tooltip.js` | `HOVER_POPUP_DELAY_MS`、`installComposerTooltips`、`composerTooltips`、`sideTooltipPoint` | 输入区与悬停气泡统一延迟（300ms）及主题化工具提示 |
 | `ui/position.js` | `menuHorizontalLeft` | Select、普通按钮菜单和模型菜单的共享水平对齐；会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则) |
 

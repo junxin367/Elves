@@ -49,6 +49,7 @@
 @property --warning{syntax:"<color>";inherits:true;initial-value:#a56200}
 @property --danger{syntax:"<color>";inherits:true;initial-value:#b42318}
 @property --green{syntax:"<color>";inherits:true;initial-value:#168350}
+@property --info{syntax:"<color>";inherits:true;initial-value:#2563eb}
 @property --session-status-occupied{syntax:"<color>";inherits:true;initial-value:#9f4f84}
 @property --session-status-reply{syntax:"<color>";inherits:true;initial-value:#626b77}
 @property --session-status-scheduled{syntax:"<color>";inherits:true;initial-value:#7153c1}
@@ -61,7 +62,7 @@ html.theme-transition{
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
-    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green,
+    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green,--info,
     --session-status-occupied,--session-status-reply,--session-status-scheduled,--session-status-background;
   transition-duration:300ms;
   transition-timing-function:linear
@@ -79,10 +80,11 @@ html.theme-transition{
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
-/* 审批保留琥珀色；其余新状态按用户确认的语义色区分。运行时由 appearanceThemeColors 按实际底色校正。 */
-:root{--warning:#a56200}
+/* 审批保留琥珀色，信息态在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
+:root{--warning:#a56200;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--info:#60a5fa}}
+:root[data-theme=dark]{--info:#60a5fa}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -116,9 +118,7 @@ html.theme-transition{
 .scheduled-row-error{display:block;margin-top:8px;overflow-wrap:anywhere}
 .scheduled-row-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
 .scheduled-row-actions .danger{color:var(--danger,#c83b32)}
-.scheduled-empty,.scheduled-loading,.scheduled-error{display:flex;align-items:center;justify-content:center;gap:8px;min-height:180px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);text-align:center}
-.scheduled-empty{flex-direction:column}.scheduled-empty .ui-icon{width:24px;height:24px}
-.scheduled-error{color:var(--danger,#c83b32)}
+.ui-state-block.scheduled-empty,.ui-state-block.scheduled-loading,.ui-state-block.scheduled-error{min-height:180px}
 .scheduled-editor{order:-1;margin-bottom:18px;padding:18px;border:1px solid var(--line);border-radius:10px;background:var(--side)}
 .scheduled-editor-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
 .scheduled-editor-heading h2{margin:0;font-size:1.08rem}
@@ -126,7 +126,7 @@ html.theme-transition{
 .scheduled-field{display:flex;flex-direction:column;gap:6px;min-width:0}
 .scheduled-field-wide{grid-column:1/-1}
 .scheduled-field-label{font-size:.8rem;color:var(--muted)}
-.scheduled-textarea{width:100%;min-height:132px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);padding:8px 10px;font-size:var(--control-font-size-md);line-height:1.4;resize:vertical}
+.ui-textarea.scheduled-textarea{min-height:132px;line-height:1.4}
 .scheduled-input{width:100%}
 .scheduled-select{width:100%;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
 #scheduled-model{width:calc(240 * var(--ui-narrow-unit,1px));max-width:100%}
@@ -397,7 +397,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 @media(hover:hover) and (pointer:fine){.ui-input:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
 :is(:root,:root[data-input-modality=pointer]) .ui-input:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .ui-input[aria-invalid=true]{border-color:var(--danger)}
-:is(:root,:root[data-input-modality=pointer]) .ui-input[aria-invalid=true]:focus{outline-color:var(--danger);border-color:transparent}
+:is(:root,:root[data-input-modality=pointer]) .ui-input[aria-invalid=true]:focus{outline:1px solid var(--danger);outline-offset:-1px;border-color:transparent}
 .ui-input:disabled{opacity:.45;cursor:not-allowed}
 .ui-input-action-wrap{--ui-input-height:36px;--ui-input-pad-x:var(--ui-control-pad-x,10px);display:flex;align-items:center;width:var(--ui-input-responsive-width,var(--ui-input-width,100%));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
 .ui-input-action-wrap[hidden]{display:none}
@@ -453,6 +453,90 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-unit>.ui-input-unit-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .ui-input-unit>.ui-input-unit-field:disabled{opacity:1;cursor:not-allowed}
 .ui-input-unit-suffix{flex:0 0 auto;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1;white-space:nowrap;user-select:none}
+/* 用户要求开关与复选框收口到统一纯控件组件（ui/switch.js / ui/checkbox.js），不内置状态描述文字：
+ * .ui-switch 固定 34×20px 胶囊轨道与 14px 圆球，支持开/关/原生默认三态/加载脉冲与单圈 1px 内描边；
+ * .ui-checkbox 固定 16×16px 圆角 4px，支持已选/未选/半选与单圈 1px 内描边；共享区块同时供代理管理器提取。 */
+.ui-switch{appearance:none;-webkit-appearance:none;position:relative;display:inline-block;width:34px;height:20px;min-width:34px;margin:0;padding:0;border:1px solid color-mix(in srgb,var(--line) 82%,var(--muted));border-radius:999px;background:var(--composer-bg,var(--side));cursor:pointer;vertical-align:middle;flex:0 0 auto;transition:background-color var(--duration-control,160ms),border-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
+.ui-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);transition:transform var(--duration-control,160ms) ease-out,background-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
+@media(hover:hover) and (pointer:fine){.ui-switch:hover:not(:disabled){border-color:var(--muted)}}
+.ui-switch:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.ui-switch:checked{background:var(--accent-solid,var(--button-bg,var(--primary-bg)));border-color:var(--accent-solid,var(--button-bg,var(--primary-bg)))}
+.ui-switch:checked::after{transform:translateX(14px);background:var(--on-accent,var(--button-text,var(--primary-text)))}
+.ui-switch:indeterminate{background:var(--control-hover,var(--hover));border-color:color-mix(in srgb,var(--line) 75%,var(--muted))}
+.ui-switch:indeterminate::after{transform:translateX(7px);background:var(--text-secondary,var(--muted));opacity:.85}
+.ui-switch:disabled{opacity:.45;cursor:not-allowed}
+.ui-switch[aria-busy=true]::after{opacity:.4;animation:ui-pulse .9s infinite ease-in-out}
+.ui-checkbox{appearance:none;-webkit-appearance:none;position:relative;display:inline-grid;place-items:center;width:16px;height:16px;min-width:16px;margin:0;padding:0;border:1px solid color-mix(in srgb,var(--line) 75%,var(--muted));border-radius:4px;background:var(--composer-bg,var(--bg));cursor:pointer;vertical-align:middle;flex:0 0 16px;transition:background-color var(--duration-control,160ms),border-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
+@media(hover:hover) and (pointer:fine){.ui-checkbox:hover:not(:disabled){border-color:var(--text-secondary,var(--muted))}}
+.ui-checkbox:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.ui-checkbox:checked,.ui-checkbox:indeterminate{background:var(--accent-solid,var(--button-bg,var(--primary-bg)));border-color:var(--accent-solid,var(--button-bg,var(--primary-bg)))}
+.ui-checkbox:checked::after{content:"";width:9px;height:5px;margin-top:-2px;border-left:1.8px solid var(--on-accent,var(--button-text,var(--primary-text)));border-bottom:1.8px solid var(--on-accent,var(--button-text,var(--primary-text)));transform:rotate(-45deg)}
+.ui-checkbox:indeterminate::after{content:"";width:8px;height:2px;border-radius:1px;background:var(--on-accent,var(--button-text,var(--primary-text)))}
+.ui-checkbox:disabled{opacity:.45;cursor:not-allowed}
+/* 用户要求多行文本框收口到 ui/input.js（createTextarea / applyTextarea），默认与等宽双变体共用 8px 圆角、单圈 1px 内描边焦点与错误态。 */
+.ui-textarea{display:block;width:100%;min-width:0;min-height:84px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-family:inherit;font-size:var(--control-font-size-md);line-height:1.55;resize:vertical;transition:background-color var(--duration-control-color,var(--duration-control)),border-color var(--duration-control-color,var(--duration-control)),opacity var(--duration-control)}
+.ui-textarea--mono{font-family:var(--code-font-family,monospace);font-size:var(--code-font-size,12px);line-height:1.6}
+@media(hover:hover) and (pointer:fine){.ui-textarea:hover:not(:disabled,:focus){background:var(--composer-hover,var(--hover))}}
+.ui-textarea:focus{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.ui-textarea[aria-invalid=true]{border-color:var(--danger)}
+.ui-textarea[aria-invalid=true]:focus{outline:1px solid var(--danger);outline-offset:-1px;border-color:transparent}
+.ui-textarea:disabled{opacity:.45;cursor:not-allowed;resize:none}
+/* 统一状态徽章（ui/badge.js）与分段切换器（ui/segmented.js）：共享区块同步供代理管理器提取，避免两端重复手写 pill/segment。 */
+.ui-badge{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid transparent;border-radius:6px;font-size:var(--control-font-size-sm,12px);font-weight:500;line-height:1;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ui-badge--sm{height:20px;padding:0 6px;font-size:var(--menu-description-font-size,11px)}
+.ui-badge--neutral{background:var(--control-hover,var(--hover));border-color:var(--line);color:var(--text-secondary,var(--muted))}
+.ui-badge--primary{background:color-mix(in srgb,var(--accent-solid,var(--primary-bg)) 15%,transparent);border-color:color-mix(in srgb,var(--accent-solid,var(--primary-bg)) 34%,transparent);color:var(--accent-solid,var(--primary-bg))}
+.ui-badge--success{background:color-mix(in srgb,var(--green,#16a34a) 14%,transparent);border-color:color-mix(in srgb,var(--green,#16a34a) 32%,transparent);color:var(--green,#16a34a)}
+.ui-badge--warning{background:color-mix(in srgb,var(--warning,#d97706) 14%,transparent);border-color:color-mix(in srgb,var(--warning,#d97706) 32%,transparent);color:var(--warning,#d97706)}
+.ui-badge--danger{background:color-mix(in srgb,var(--danger) 14%,transparent);border-color:color-mix(in srgb,var(--danger) 32%,transparent);color:var(--danger)}
+.ui-badge--info{background:color-mix(in srgb,var(--info,#2563eb) 14%,transparent);border-color:color-mix(in srgb,var(--info,#2563eb) 32%,transparent);color:var(--info,#2563eb)}
+.ui-badge-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}
+.ui-segmented{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--side);max-width:100%}
+.ui-segmented--sm{padding:1px;border-radius:6px}
+/* 公共分段项与 sm 档位均用 :where() 降权为 0 特指度，避免压过 .instance-api-auth-btn（18px）与 .claude-usage-group-tab（24px）等业务定制高度。 */
+:where(.ui-segmented-item){display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-family:inherit;font-size:var(--control-font-size-sm,12px);font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color var(--duration-control,160ms),color var(--duration-control,160ms)}
+:where(.ui-segmented--sm>.ui-segmented-item){height:22px;padding:0 8px;font-size:var(--menu-description-font-size,11px);border-radius:4px}
+@media(hover:hover) and (pointer:fine){.ui-segmented-item:hover:not(:disabled,[aria-selected=true]){color:var(--text)}}
+.ui-segmented-item[aria-selected=true]{background:var(--bg);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.14)}
+.ui-segmented-item:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.ui-segmented-item:disabled{opacity:.45;cursor:not-allowed}
+/* 用户审定的 State Block D+E 融合定稿（ui/state-block.js 与代理管理器 HarnessStateBlock 共用）：
+ * 方案 D：细腻径向点阵底纹 + 微投影独立图标盒（40/30px）+ 错误/受限态仅图标后局部柔和光晕（不整块铺红）；
+ * 方案 E：default（独立主区纵向居中）与 compact（卡片/表格/侧栏横向紧凑）双密度，避免小容器出现大空块；
+ * 加载态保留认可的虚线轻底色 + 16px 线性旋转环，同样适配双密度。 */
+.ui-spinner{display:inline-block;width:16px;height:16px;border:2px solid color-mix(in srgb,var(--line) 82%,var(--muted));border-top-color:var(--accent-solid,var(--primary-bg));border-radius:50%;animation:thread-spin .7s linear infinite;flex:0 0 16px}
+.ui-state-block{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px;padding:24px 18px 20px;border:1px solid var(--line);border-radius:var(--radius-popup,12px);background:var(--bg);overflow:hidden;isolation:isolate}
+.ui-state-block[hidden]{display:none}
+.ui-state-block::before{content:"";position:absolute;inset:0;z-index:-2;pointer-events:none;background-image:radial-gradient(color-mix(in srgb,var(--text) 11%,transparent) 1px,transparent 1px);background-size:14px 14px;mask-image:radial-gradient(ellipse 75% 75% at 50% 42%,#000 30%,transparent 100%);-webkit-mask-image:radial-gradient(ellipse 75% 75% at 50% 42%,#000 30%,transparent 100%)}
+.ui-state-block--error{border-color:color-mix(in srgb,var(--danger) 28%,var(--line))}
+.ui-state-block--error::after{content:"";position:absolute;top:-18px;left:50%;transform:translateX(-50%);width:220px;height:112px;z-index:-1;pointer-events:none;filter:blur(24px);opacity:.72;background:radial-gradient(circle,color-mix(in srgb,var(--danger) 22%,transparent) 0%,transparent 72%)}
+.ui-state-block--permission{border-color:color-mix(in srgb,var(--warning,#d97706) 28%,var(--line))}
+.ui-state-block--permission::after{content:"";position:absolute;top:-18px;left:50%;transform:translateX(-50%);width:220px;height:112px;z-index:-1;pointer-events:none;filter:blur(24px);opacity:.68;background:radial-gradient(circle,color-mix(in srgb,var(--warning,#d97706) 20%,transparent) 0%,transparent 72%)}
+.ui-state-block--loading{border-style:dashed;border-radius:var(--radius-control);background:var(--side);padding:16px;gap:8px}
+.ui-state-block--loading::before{display:none}
+.ui-state-main{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0}
+.ui-state-copy{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0}
+.ui-state-icon{display:inline-grid;place-items:center;width:40px;height:40px;margin-bottom:4px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:0 1px 2px rgba(0,0,0,.08),0 4px 10px rgba(0,0,0,.06);color:var(--text);flex:0 0 40px}
+.ui-state-icon>.ui-icon,.ui-state-icon>svg{width:18px;height:18px}
+.ui-state-block--error .ui-state-icon{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 30%,var(--line))}
+.ui-state-block--permission .ui-state-icon{color:var(--warning,#d97706);border-color:color-mix(in srgb,var(--warning,#d97706) 30%,var(--line))}
+.ui-state-spinner-slot{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
+.ui-state-title{display:block;font-size:var(--control-font-size-lg,14px);font-weight:600;line-height:1.4;color:var(--text)}
+.ui-state-title[hidden]{display:none}
+.ui-state-desc{max-width:360px;margin:0;font-size:var(--control-font-size-sm,12px);color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.ui-state-desc[hidden]{display:none}
+.ui-state-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;margin-top:2px}
+.ui-state-actions[hidden]{display:none}
+.ui-state-block--compact{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;text-align:left;gap:10px 12px;padding:12px 14px;border-radius:var(--radius-control)}
+.ui-state-block--compact::before{mask-image:linear-gradient(90deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.14) 55%,transparent 100%);-webkit-mask-image:linear-gradient(90deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.14) 55%,transparent 100%)}
+.ui-state-block--compact.ui-state-block--error::after,.ui-state-block--compact.ui-state-block--permission::after{top:50%;left:-18px;transform:translateY(-50%);width:132px;height:92px}
+.ui-state-block--compact .ui-state-main{flex-direction:row;align-items:center;gap:10px;flex:1 1 180px}
+.ui-state-block--compact .ui-state-copy{align-items:flex-start;gap:2px;flex:1 1 auto}
+.ui-state-block--compact .ui-state-icon{width:30px;height:30px;margin-bottom:0;border-radius:8px;flex:0 0 30px}
+.ui-state-block--compact .ui-state-icon>.ui-icon,.ui-state-block--compact .ui-state-icon>svg{width:15px;height:15px}
+.ui-state-block--compact .ui-state-title{font-size:var(--control-font-size-md,13px);line-height:1.35}
+.ui-state-block--compact .ui-state-desc{max-width:none;font-size:var(--control-font-size-sm,12px);line-height:1.45}
+.ui-state-block--compact .ui-state-actions{margin-top:0;justify-content:flex-end;flex:0 0 auto}
 /* 用户要求 Harness 日期时间选择统一收口到公共组件 ui/datetime.js（.ui-datetime-trigger / .ui-datetime-popover）：
  * 触发器支持两种触发方式并默认采用 icon 触发方式（triggerMode="icon"：左侧文本直接编辑、仅点右侧日历图标触发；triggerMode="trigger"：点击整块触发）；
  * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距与间距在 360px～760px 视口连续线性收缩（10px→5px、8px→4px；紧凑模式固定 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
@@ -527,7 +611,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-confirm{flex-shrink:0}
 .ui-datetime-select-popup{font-variant-numeric:tabular-nums}
 @media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px}}
-@media(prefers-reduced-motion:reduce){.ui-datetime-popover{animation:none}}
+@media(prefers-reduced-motion:reduce){.ui-datetime-popover,.ui-spinner,.ui-switch[aria-busy=true]::after{animation:none}.ui-switch,.ui-switch::after,.ui-checkbox,.ui-segmented-item{transition:none}}
 /* @harness-shared-ui:end button-input-datetime */
 :is(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove):active:not(:disabled){opacity:.65}
 .error-text{color:var(--danger);white-space:pre-wrap}
@@ -641,8 +725,9 @@ html{scrollbar-color:var(--muted) transparent}
 .composer-anchor>.claude-usage{position:absolute;top:100%;right:12px;display:flex;align-items:center;justify-content:flex-end;gap:5px;max-width:calc(100% - 24px);height:20px;min-height:0;margin:0;padding:0 2px;border:0;border-radius:0;background:transparent;color:var(--text);font:inherit;font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;cursor:pointer}
 .composer-anchor>.claude-usage:is(:hover,:active,[aria-expanded=true]){background:transparent}
 /* 用户确认“48tk/s 本轮 20步 1m 总 5m”放在输入框外侧左下方，与右侧额度共用既有 20px 空位。
- * 12px 内侧对齐、.785714 × 默认 14px = 11px 字号与额度一致；只让统计避开额度宽度及 8px 空隙，不增高输入框或移动工具栏。 */
-.composer-anchor>.composer-metrics{position:absolute;top:100%;left:12px;display:inline-flex;align-items:center;gap:10px;max-width:calc(100% - 24px - var(--composer-quota-width,0px));height:20px;margin:0;padding:0 2px;color:var(--text);font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;overflow:hidden;cursor:default}
+ * 12px 内侧对齐、.785714 × 默认 14px = 11px 字号与额度一致；只让统计避开额度宽度及 8px 空隙，不增高输入框或移动工具栏。
+ * 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，入口按 DESIGN.md 第 43 条使用 pointer 光标。 */
+.composer-anchor>.composer-metrics{position:absolute;top:100%;left:12px;display:inline-flex;align-items:center;gap:10px;max-width:calc(100% - 24px - var(--composer-quota-width,0px));height:20px;margin:0;padding:0 2px;color:var(--text);font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;overflow:hidden;cursor:pointer}
 .composer-metric-group{display:inline-flex;align-items:center;flex:0 0 auto;white-space:pre}
 /* 用户要求底栏数值增大向上滚、减小向下滚；只动画数字，不改变已有 20px 底行、字号和左右位置。 */
 .composer-metric-number{position:relative;display:inline-flex;line-height:1em;font-variant-numeric:tabular-nums}
@@ -883,12 +968,13 @@ input:focus,textarea:focus,.prompt-editor:focus,select:focus,button:focus-visibl
 .agent-message{font-size:var(--font-size)}
 .agent-message.commentary{font-size:calc(var(--font-size)*.93)}
 @media(max-width:760px){.composer-toolbar{margin-left:-7px}.composer-toolbar>.composer-controls{gap:2px}.composer-toolbar .model-button{max-width:100%;min-width:0}.context-info{font-size:calc(var(--font-size)*.72)}.conversation-header .icon-button{padding:5px;font-size:18px}.user-bubble{font-size:var(--font-size)}.appearance-font input{max-width:120px}}
-:root{--radius-control:8px;--radius-popup:12px;--layer-sidebar:20;--layer-session-menu:18;--layer-menu:200;--layer-toast:600;--duration-control:150ms;--duration-popup:200ms}
+:root{--radius-control:8px;--radius-popup:12px;--layer-sidebar:20;--layer-session-menu:18;--layer-menu:200;--layer-overlay:400;--layer-modal:500;--layer-toast:600;--duration-control:150ms;--duration-popup:200ms}
 button,input,textarea,.prompt-editor{transition:background-color var(--duration-control-color,var(--duration-control)),border-color var(--duration-control-color,var(--duration-control)),opacity var(--duration-control)}
 button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button){background:transparent}
 .primary:disabled:hover{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
-:root[data-input-modality=pointer] :is(button,input,textarea,select,.prompt-editor):focus{outline:none;box-shadow:none}
+/* 指针模式下仅抑制非文本输入控件的非 :focus-visible 默认焦点，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影、已展开触发器及 :focus-visible 键盘焦点。 */
+:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor):not(.ui-input,.ui-textarea,.ui-segmented-item,[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 /* @harness-shared-ui:start ui-icon */
 .ui-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .ui-icon svg{display:block;width:100%;height:100%}
@@ -1055,6 +1141,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .ui-menu .menu-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1em;width:1em;height:1em;font-size:inherit;line-height:1}
 .ui-menu .menu-icon>svg,.ui-menu .menu-icon>img,.ui-menu .menu-icon>.ui-icon{width:100%;height:100%;object-fit:contain}
 .menu-check{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1em;width:1em;height:1em;font-size:inherit;line-height:1;color:inherit}
+/* 用户选定右键/复制菜单方案 B：右侧快捷键提示复用说明字号与次要文字色，不引入额外色值。 */
+.menu-shortcut{flex-shrink:0;margin-left:16px;color:var(--muted);font-family:var(--ui-font-family);font-size:var(--menu-description-font-size);letter-spacing:.01em;white-space:nowrap}
 .menu-submenu-arrow{transform:rotate(-90deg);color:var(--muted)}
 .menu-separator{flex-shrink:0;height:1px;margin:var(--menu-padding) 0;background:var(--menu-divider,var(--line))}
 /* 独立按钮按普通 Button 的 5px 图文间距、左右 10px 内边距整体居中；高度沿用公共菜单行高，普通菜单项继续左对齐。 */
@@ -1174,6 +1262,23 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .confirmation-content>div{min-width:0}
 .confirmation-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .confirmation-actions button{min-height:36px}
+/* 标准容器弹窗壳（ui/dialog.js createModalDialog 与代理管理器 HarnessModalDialog 共用）：
+ * 遵循 DESIGN.md 第 86/87/88/91/92.1 条；默认尺寸与边距用 :where() 降权，保留各业务弹窗定制宽度与断点高度。 */
+:where(dialog.ui-modal){width:min(520px,calc(100vw - 32px));max-height:min(82dvh,680px);margin:auto;padding:0;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden}
+:where(dialog.ui-modal[open]){display:flex;flex-direction:column;animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+:where(dialog.ui-modal)::backdrop{background:var(--overlay,rgba(0,0,0,.52))}
+.ui-modal-backdrop{position:fixed;inset:0;z-index:var(--layer-modal,500);display:flex;align-items:center;justify-content:center;padding:16px;background:var(--overlay,rgba(0,0,0,.52))}
+:where(.ui-modal-panel){display:flex;flex-direction:column;width:min(560px,100%);max-height:min(84dvh,720px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden;animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+:where(.ui-modal-head){display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);flex:0 0 auto}
+.ui-modal-title-group{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+:where(.ui-modal-head h2,.ui-modal-head h3){margin:0;font-size:1.08rem;font-weight:600;line-height:1.35;color:var(--text)}
+.ui-modal-close{display:inline-grid;place-items:center;flex:0 0 auto;width:30px;height:30px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+@media(hover:hover) and (pointer:fine){.ui-modal-close:hover:not(:disabled){background:var(--hover);color:var(--text)}}
+.ui-modal-close:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.ui-modal-close>.ui-icon{width:16px;height:16px}
+:where(.ui-modal-body){display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0;padding:16px 18px;overflow-y:auto;overscroll-behavior:contain}
+:where(.ui-modal-foot){display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:var(--side);flex:0 0 auto}
+@media(prefers-reduced-motion:reduce){:where(dialog.ui-modal[open]),:where(.ui-modal-panel){animation:none}}
 /* @harness-shared-ui:end confirmation-dialog */
 /* 两处提示词共享弹窗：留出桌面阅读宽度，手机或软键盘缩小视口时只滚动正文，操作按钮仍可见。 */
 .confirmation-dialog.settings-prompt-dialog{
@@ -1195,7 +1300,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .settings-prompt-actions{justify-content:flex-end;gap:12px;padding:12px 16px 16px;border-top:1px solid var(--line)}
 .settings-prompt-actions>button:first-child{margin-right:auto}
 /* 用户要求左侧会话菜单使用重命名弹窗；输入框沿用会话编辑框配色，PC 与手机共用现有确认框宽度。 */
-.thread-rename-dialog form{display:grid;gap:18px}
+.confirmation-dialog.thread-rename-dialog{padding:0}
+.thread-rename-dialog form{display:grid;gap:16px}
 .thread-rename-field{display:flex;flex-direction:column;gap:8px;font-size:.92857rem}
 .thread-rename-field .ui-input{background:var(--composer-bg,var(--side))}
 .thread-rename-dialog .thread-rename-error{margin:0;color:var(--danger);font-size:.85714rem}
@@ -1220,6 +1326,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* @harness-shared-ui:start keyframes */
 @keyframes thread-spin{to{transform:rotate(360deg)}}
 @keyframes popup-appear{from{opacity:0}to{opacity:1}}
+@keyframes ui-pulse{50%{opacity:.9}}
+/* 使用独立 translate/scale 属性，避免覆写业务弹窗（如 .settings-prompt-dialog 的 transform:translateY(-50%)）导致打开半屏闪跳。 */
+@keyframes ui-modal-in{from{opacity:0;translate:0 6px;scale:.985}to{opacity:1;translate:0 0;scale:1}}
 /* @harness-shared-ui:end keyframes */
 @media(hover:none){.row-menu-button{opacity:1}}
 @media(max-width:760px){.sidebar{width:80vw;padding-bottom:max(12px,env(safe-area-inset-bottom));transition:transform var(--duration-popup) ease-out}.row-menu-button{opacity:1}.footer-button{min-height:40px}.appearance-font input{width:100%;max-width:120px;min-width:48px}.appearance-font{flex:1;justify-content:flex-end}.appearance-field{gap:12px}.appearance-field>span:first-child{flex-shrink:0}.appearance-thread-limit-field>span:first-child{min-width:0;flex-shrink:1;line-height:1.4}#notice{top:max(16px,env(safe-area-inset-top))}}
@@ -1338,11 +1447,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-plan-chevron{width:14px;height:14px;flex-shrink:0;transition:transform var(--duration-control)}
 .turn-plan-block[open] .turn-plan-chevron{transform:rotate(180deg)}
 /* 用户要求任务列表明细固定最多 120px，按内容实际宽度占位（上限 100%）；
-   PC 端（hover:hover 且 pointer:fine）超出高度出现滚动时在内容宽度边缘显示细滚动条，预留 12px 右内边距与稳定滚动槽避免挤压换行；
-   移动端/触屏仍隐藏滚动条并保留触摸滚动，标题行始终可见。 */
+   PC 端（hover:hover 且 pointer:fine）在按内容尺寸显示的前提下，展开态最小宽度为 350px（窄会话区受 100% 上限约束，min(350px,100%)），
+   明细区右侧额外增加 50px 空白区域（padding-inline-end:50px）并随父容器对齐（min-width:100%），最大仍不超过会话区域宽度（100%），
+   超出高度出现滚动时在右侧边缘显示细滚动条与稳定滚动槽；移动端/触屏仍隐藏滚动条并保留触摸滚动，标题行始终可见。 */
 .turn-plan-block>.turn-plan{width:fit-content;max-width:100%;min-width:0;max-height:120px;overflow-x:hidden;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:none;-ms-overflow-style:none}
 .turn-plan-block>.turn-plan>li{overflow-wrap:anywhere}
-@media(hover:hover) and (pointer:fine){.turn-plan-block>.turn-plan{padding-inline-end:12px;scrollbar-width:thin;scrollbar-gutter:stable;-ms-overflow-style:auto}}
+@media(hover:hover) and (pointer:fine){
+  .turn-plan-block[open]{min-width:min(350px,100%)}
+  .turn-plan-block>.turn-plan{min-width:100%;padding-inline-end:50px;scrollbar-width:thin;scrollbar-gutter:stable;-ms-overflow-style:auto}
+}
 /* 保留 120px 内部滚动；控制器预先接管清单纵向滑动，手指越界后可交给会话，横滑和双指缩放仍由浏览器处理。
    只在控制器已挂载时限制原生纵向手势，未挂载或已释放时沿用原生滚动。 */
 .task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
@@ -1575,6 +1688,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 @media(hover:none),(max-width:760px){.message-more-button{opacity:1}}
 .message-editor{width:100%;min-width:0;margin:0;padding:12px 14px;box-sizing:border-box;background:var(--hover);border-radius:18px}
 .message-editor-input{display:block;box-sizing:border-box;width:100%;min-height:54px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;margin:0;padding:0;resize:none;border:0;outline:0;background:transparent;color:var(--text);font:inherit;line-height:1.625}
+.message-editor-input:focus{outline:0}
 .message-editor-actions{display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-top:10px}
 .message-editor-actions>button{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;min-width:48px;min-height:32px;padding:0 var(--ui-button-pad-x,5px);border:1px solid transparent;border-radius:var(--radius-control);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap}
 .message-editor-actions>.message-editor-cancel{border-color:color-mix(in srgb,var(--text) 12%,transparent);background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
@@ -1796,6 +1910,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .async-question-option-copy small{font-size:.78571rem}
 /* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。 */
 .async-question-input{width:100%;min-height:34px;max-height:120px;resize:vertical;margin-top:6px;padding:5px 8px;font-size:inherit}
+/* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力。 */
+.elicitation-text-input{min-height:36px;padding:6px 10px;line-height:1.5}
 .async-question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:6px}
 .async-question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
 .async-question-status:empty{display:none}
@@ -1820,13 +1936,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .appearance-notification-status{min-height:3em;margin:0 0 4px;color:var(--muted);font-size:calc(var(--font-size)*.82);line-height:1.5;overflow-wrap:anywhere}
 .appearance-notification-rows{display:flex;flex-direction:column;gap:4px}
 .appearance-notification-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;padding:4px 8px;border-radius:8px;font-size:calc(var(--font-size)*.9);line-height:1.4}
-.appearance-notification-switch{appearance:none;-webkit-appearance:none;position:relative;width:32px;height:20px;min-width:32px;margin:0;padding:0;border:1px solid var(--line);border-radius:999px;background:var(--line);cursor:pointer}
-.appearance-notification-switch::after{content:"";position:absolute;top:1px;left:1px;width:16px;height:16px;border-radius:50%;background:var(--bg);transition:transform var(--duration-control),background-color var(--duration-control-color,var(--duration-control))}
-.appearance-notification-rows[aria-busy=true] .appearance-notification-switch::after{opacity:0}
-.appearance-notification-switch:checked{border-color:var(--accent-solid);background:var(--accent-solid)}
-.appearance-notification-switch:checked::after{transform:translateX(12px);background:var(--on-accent)}
-.appearance-notification-switch:disabled{cursor:not-allowed}
-.appearance-notification-row:has(.appearance-notification-switch:disabled){cursor:default}
+.appearance-notification-rows[aria-busy=true] .ui-switch::after{opacity:0}
+.appearance-notification-row:has(.ui-switch:disabled){cursor:default}
 .appearance-notification-categories{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-top:4px;padding-top:8px;border-top:1px solid var(--line)}
 .appearance-notification-categories[aria-disabled=true]{opacity:.45}
 .appearance-notification-action:disabled{opacity:1;cursor:wait}
@@ -2000,8 +2111,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-facts{flex-wrap:wrap;gap:4px 10px;font-size:var(--menu-description-font-size);color:var(--text-secondary);margin:5px 0;font-variant-numeric:tabular-nums}
 .task-running,.task-completed{color:var(--green)}.task-failed{color:var(--danger)}
 .task-view-body{margin-top:12px}
-.task-record{display:block;width:100%;padding:9px 4px;text-align:start;border:0;border-bottom:1px solid var(--line);border-radius:0;font-size:var(--menu-font-size)}
-.task-record-title{overflow-wrap:anywhere}.task-record .task-facts{margin-inline-start:22px}
+/* 用户要求任务记录列表项固定高度、标题超出隐藏省略而不全部展开：
+   高度按两行固定内容精确计算（标题 --menu-font-size×1.4 + 元信息 --menu-description-font-size×1.5 + 5px 行间距 + 上下各 10px 内边距 + 1px 底边框），
+   14px 默认字号下约 61px，随界面字号同步缩放且不裁字；标题与元信息均单行截断，完整命令保留在 title / aria-label 与任务详情页。 */
+.task-record{--task-record-height:calc(var(--menu-font-size) * 1.4 + var(--menu-description-font-size) * 1.5 + 26px);display:flex;flex-direction:column;justify-content:center;gap:5px;width:100%;height:var(--task-record-height);min-height:var(--task-record-height);max-height:var(--task-record-height);padding:10px 4px;text-align:start;border:0;border-bottom:1px solid var(--line);border-radius:0;font-size:var(--menu-font-size);line-height:1.4;overflow:hidden}
+.task-record-title{width:100%;min-width:0;line-height:1.4}
+.task-record-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-record .task-facts{min-width:0;margin:0;margin-inline-start:22px;flex-wrap:nowrap;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-record .task-facts>*{flex:0 0 auto}
 .task-view-note{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);font-size:var(--menu-font-size)}
 .task-mobile-body{min-height:0;flex:1;overflow:auto}.task-mobile .task-view{max-height:none}
 /* 用户确认的任务详情：名称独占最多两行；PC 由外层标签提供页名，手机只保留“任务详情”和返回。
@@ -2086,8 +2203,6 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 /* 独立文件预览沿用标签里的完整文件/差异组件，铺满内容窗口，不创建聊天或额外的右侧面板。 */
 .standalone-file-preview{background:var(--bg);font-family:var(--ui-font-family,inherit)}
 .standalone-file-preview>.session-tools-status{padding:20px}
-.standalone-preview-image{display:grid;place-items:center;overflow:auto}
-.standalone-preview-image>.image-preview-image{max-width:100%;max-height:100%}
 #notice.file-preview-notice{z-index:400}
 .workspace-reader-view>.session-tools-screen{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;background:transparent;transform:none;transition:none;will-change:auto}
 .workspace-reader-view .session-tools-back{display:none}
@@ -2262,7 +2377,8 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-agent-icon{width:1.1em;height:1.1em}
 .session-related-menu-completed-count{min-width:0;font-variant-numeric:tabular-nums}
 .session-related-menu-status{margin-top:var(--menu-padding);border-top:1px solid var(--line)}
-.session-related-menu-context{z-index:1;padding:var(--menu-padding)}
+/* 用户选定方案 B 统一右键视觉：侧边会话右键并入 .ui-menu.thread-row-popup，复用公共表面色、图标列、1px 聚焦描边与紧凑自适应宽度。 */
+.session-related-menu-context{z-index:1;display:flex;flex-direction:column;width:max-content;padding:var(--menu-padding);background:var(--control-bg,var(--side));border-color:var(--line);border-radius:var(--radius-popup,12px);box-shadow:var(--menu-shadow)}
 .session-related-menu-danger{color:var(--danger)}
 /* /session-related-menu */
 .session-files-screen .session-tools-page{min-height:0}
@@ -2320,8 +2436,6 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 .session-files-wrap .session-files-source{width:100%}
 .session-files-wrap .session-files-source-line>code{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .session-files-selected-line{background:color-mix(in srgb,#3b82f6 16%,var(--bg))}
-.session-files-image{display:flex;align-items:flex-start;justify-content:center;padding:16px}
-.session-files-image>img{display:block;max-width:100%;height:auto}
 /* 用户要求手机在线读表格、文档：表格只在自身容器横向滚动，不能撑宽文件页；字号沿用文件阅读设置。 */
 /* 用户要求预览左右及工作表选择与数据之间均为 2px，文档/PDF 使用相同外边距；行数放入文件大小行。 */
 .session-files-rich-preview{min-width:0;padding:2px;font-size:var(--file-reading-font-size,12px);line-height:1.6}
@@ -2461,7 +2575,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .session-instance-group h4{margin:0 0 6px;font-size:.92857rem}
 .session-instance-row{gap:16px;align-items:center}
 .session-instance-row .appearance-environment-copy{flex:1}
-.session-instance-row .appearance-notification-switch{flex-shrink:0}
+.session-instance-row .ui-switch{flex-shrink:0}
 .session-instance-path{overflow-wrap:anywhere;word-break:break-word}
 /* 用户要求自定义指令的实例 Select 与下方编辑区保留清晰间隔，不改变编辑区高度和卡片剩余空间分配。 */
 .instruction-selectors{display:flex;align-items:flex-end;gap:12px;min-width:0;margin-bottom:12px}
@@ -2602,11 +2716,10 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-section-heading{display:flex;align-items:center;gap:8px}
 .instance-settings-content .appearance-section{margin-bottom:14px}
 .instance-settings-content .appearance-section:not(:first-child){margin-top:26px}
-.instance-settings-content .appearance-notification-switch:indeterminate::after{transform:translateX(6px);opacity:.5}
 /* 用户要求 Skills 与 MCP 搜索框统一为 240px（复用 ui/input.js createSearchInput 连续线性收缩 240px→180px），此处仅保留右对齐定位外边距。 */
 .appearance-screen .instance-settings-search-control{margin:0 0 12px auto}
 .instance-settings-inventory-list{min-width:0}
-.instance-settings-inventory-empty{margin:0;padding:16px;border-top:1px solid var(--line);text-align:center}
+.ui-state-block.instance-settings-inventory-empty{margin:12px}
 .instance-settings-status:empty{display:none}
 .instance-settings-actions{justify-content:flex-end;margin-top:12px}
 /* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
@@ -2701,13 +2814,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-map-table tr.is-custom-first td{padding-top:12px;border-top:1px dashed var(--line)}
 .instance-api-role-pill{display:flex;align-items:center;width:100%;height:36px;padding:0 12px;border:1px solid color-mix(in srgb,var(--line) 75%,transparent);border-radius:var(--radius-control);background:var(--side);color:var(--text);font-size:var(--control-font-size-md);font-weight:500;user-select:none}
 .instance-api-role-pill.is-custom{border-style:dashed;background:transparent;color:var(--muted);font-weight:400}
-.instance-api-map-check{display:inline-flex;align-items:center;gap:6px;height:36px;color:var(--text);font-size:var(--control-font-size-md);cursor:pointer;user-select:none;white-space:nowrap}
-.instance-api-map-checkbox{appearance:none;-webkit-appearance:none;width:16px;height:16px;margin:0;flex:0 0 16px;border:1px solid var(--line);border-radius:4px;background:var(--composer-bg);display:inline-grid;place-items:center;cursor:pointer;transition:background-color var(--duration-control),border-color var(--duration-control)}
-.instance-api-map-checkbox:hover:not(:disabled){border-color:var(--muted)}
-.instance-api-map-checkbox:checked{background:var(--button-bg,var(--primary-bg));border-color:var(--button-bg,var(--primary-bg))}
-.instance-api-map-checkbox:checked::after{content:"";width:9px;height:5px;margin-top:-2px;border-left:2px solid var(--button-text,var(--primary-text));border-bottom:2px solid var(--button-text,var(--primary-text));transform:rotate(-45deg)}
-.instance-api-map-checkbox:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
-.instance-api-map-checkbox:disabled{opacity:.45;cursor:not-allowed}
+.instance-api-map-check{display:inline-flex;align-items:center;justify-content:center;width:100%;height:36px;cursor:pointer;user-select:none}
 .instance-api-drag-handle{display:inline-grid;place-items:center;width:22px;height:36px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted);cursor:grab}
 .instance-api-drag-handle:hover:not(:disabled){color:var(--text);background:var(--hover)}
 .instance-api-drag-handle:active{cursor:grabbing}
@@ -2716,19 +2823,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-remove-btn{width:36px;height:36px;padding:0;color:var(--muted);border-radius:var(--radius-control)}
 .instance-api-remove-btn:hover:not(:disabled){color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent)}
 .instance-api-remove-btn .ui-icon{width:16px;height:16px}
-.instance-api-empty{padding:24px 16px;border:1px dashed var(--line);border-radius:var(--radius-control);text-align:center;color:var(--muted);font-size:var(--control-font-size-md)}
-.instance-api-empty strong{display:block;color:var(--text);font-weight:500;margin-bottom:4px}
-.instance-api-empty[hidden]{display:none}
-/* 遵循 DESIGN.md 第 9.1 节：初始读取失败时以错误缺省状态替换表单主体，保留标题、面包屑与重试入口，不展示无效空表单。 */
-.instance-api-load-error{display:flex;align-items:flex-start;gap:12px;padding:20px 16px;border:1px solid color-mix(in srgb,var(--danger) 35%,var(--line));border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 6%,var(--side))}
-.instance-api-load-error[hidden]{display:none}
-/* 遵循 DESIGN.md 第 12.1 / 56.1 条：告警图标与标题首行居中由独立槽位容器承载，内部 .ui-icon 仅设 20px 图形规格。 */
-.instance-api-load-error-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 20px;width:20px;min-height:1.4em;color:var(--danger)}
-.instance-api-load-error-icon>.ui-icon{width:20px;height:20px}
-.instance-api-load-error-body{flex:1 1 auto;min-width:0}
-.instance-api-load-error-body strong{display:block;color:var(--text);font-size:var(--control-font-size-md);font-weight:600;line-height:1.4}
-.instance-api-load-error-body p{margin:4px 0 0;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1.5;overflow-wrap:anywhere}
-.instance-api-load-error-actions{display:flex;align-items:center;gap:8px;margin-top:12px}
+/* API 设置空模型与初始读取失败已统一迁入 ui/state-block.js（D+E 融合紧凑形态），此处仅保留 [hidden] 显隐约束。 */
+.instance-api-empty[hidden],.instance-api-load-error[hidden]{display:none}
 .instance-api-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
 .instance-api-status{margin:0;flex:1 1 auto;min-width:0}
 .instance-api-footer-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
@@ -2763,7 +2859,7 @@ body{font-weight:var(--ui-font-weight,400)}
  .instance-settings-target.appearance-card .appearance-field,.instance-settings-content .appearance-card .appearance-field{flex-wrap:nowrap}
  .instance-settings-target .select-trigger,.instance-settings-content .select-trigger{max-width:58%;flex-shrink:0}
  .instance-settings-target .appearance-field>.appearance-field-copy,.instance-settings-content .appearance-field>.appearance-field-copy{flex:1 1 0;overflow-wrap:anywhere}
- .instance-settings-target .appearance-notification-switch,.instance-settings-content .appearance-notification-switch{flex-shrink:0}
+ .instance-settings-target .ui-switch,.instance-settings-content .ui-switch{flex-shrink:0}
  .instance-settings-content .appearance-card .conversation-naming-target-row{flex-direction:column;align-items:stretch;gap:10px}
  .instance-settings-content .conversation-naming-target-row>.appearance-field-copy{flex:none}
  .instance-settings-content .appearance-card .conversation-naming-target-row>.conversation-naming-target-selectors{flex:none;width:100%;max-width:100%}
@@ -2889,7 +2985,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-effort){width:var(--settings-effort-width)}
 .prompt-optimization-settings .select-trigger:where(#prompt-optimization-model,#prompt-optimization-effort){max-width:100%}
 /* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact){
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap
@@ -2976,15 +3072,45 @@ body{font-weight:var(--ui-font-weight,400)}
 /* @harness-shared-ui:end notice */
 .file-preview-paging:not([hidden]),.session-files-range:not([hidden]){display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .file-page-picture{display:block;max-width:100%;max-height:75dvh;object-fit:contain;margin:0 auto}
-/* 用户要求本机、远程图片和视频直接在文件标签内展示：标题与信息行之外的剩余宽高就是预览边界。
-   不使用窗口 vw/vh；拖动面板或改变窗口时由弹性容器重新分配，图片缩放同步观察这个容器。 */
+/* 用户要求文件页内图片仅作静态完整展示、禁止页内滚动与滚轮缩放，点击后复用现有图片预览弹窗（#image-preview-dialog），
+   PC 端弹窗按整个 Harness 可视区域完整显示图片；音视频继续直接占用内容区剩余宽高。
+   图片容器采用 container-type:size 配合 100cqw/100cqh 与 JS 写入的自然宽/纵横比约束，
+   确保超宽/超高大图等比完整适配、小图不放大、无显式宽高的 SVG 不塌陷为 0 且不产生滚动条。 */
 .session-files-content.session-files-media-content{display:flex;overflow:hidden}
 .file-preview-stage{display:flex;flex:1;flex-direction:column;position:relative;min-width:0;min-height:0;width:100%;overflow:hidden}
-.file-image-viewport.image-preview-viewport{flex:1;min-width:0;min-height:0;height:auto}
+.file-image-viewport{display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:0;width:100%;padding:12px;overflow:hidden;overscroll-behavior:contain;container-type:size}
+.file-image-trigger{display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;min-width:0;min-height:0;margin:0;padding:0;border:0;border-radius:6px;background:transparent;cursor:pointer;overflow:hidden}
+.file-image-trigger:hover{background:transparent}
+.file-image-trigger:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.file-image-preview{display:block;width:min(var(--file-image-width,100cqw),100cqw,calc(100cqh * var(--file-image-ratio,1)));height:auto;max-width:100%;max-height:100%;max-width:100cqw;max-height:100cqh;aspect-ratio:var(--file-image-ratio,auto);object-fit:contain;user-select:none;-webkit-user-drag:none}
 .file-preview-status{flex-shrink:0;max-width:100%;margin:auto 0;padding:12px 16px;text-align:center;color:var(--muted);font-size:var(--control-font-size-sm);overflow-wrap:anywhere}
 .file-preview-status>button{margin-left:8px}
 .file-media-viewport{position:relative;display:grid;place-items:center;flex:1;min-width:0;min-height:0;width:100%;overflow:hidden}
-.file-video-player{display:block;max-width:100%;max-height:100%;min-width:0;min-height:0;object-fit:contain;background:transparent}
+/* 用户要求文件内视频：1) 按真实宽高比例（竖屏/横屏等）等比适配；2) 展示视频封面并在未播放时始终显示居中播放按钮；
+   3) 保留页内直接播放，点击全屏改用现有视频预览弹窗（#video-preview-dialog）而非原生全屏覆盖 Harness。
+   .file-video-box 与画面保持同宽高，使用统一自绘轻量播放栏（28px 按钮适配窄竖屏视频，彻底避免原生灰色禁用全屏图标）。 */
+.file-video-box{position:relative;display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;min-width:0;min-height:0;border-radius:8px;overflow:hidden;background:#111318}
+.file-video-player{display:block;max-width:100%;max-height:100%;min-width:0;min-height:0;object-fit:contain;background:transparent;cursor:pointer}
+.file-video-box>.file-video-player{width:100%;height:100%}
+.file-video-poster{position:absolute;inset:0;z-index:1;width:100%;height:100%;object-fit:contain;pointer-events:none;background:transparent}
+.file-video-poster[hidden]{display:none}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：播放三角形视觉重心微调由外层圆形按钮 padding-left:2px 承载，.ui-icon 仅设 22px 图形规格。 */
+.file-video-overlay-play{position:absolute;inset:0;margin:auto;z-index:2;display:grid;place-items:center;width:54px;height:54px;padding:0 0 0 2px;border:1.5px solid #fff7;border-radius:50%;background:rgba(0,0,0,.56);color:#fff;box-shadow:0 6px 20px rgba(0,0,0,.38);backdrop-filter:blur(4px);cursor:pointer;transition:background-color var(--duration-control),border-color var(--duration-control),transform var(--duration-control)}
+.file-video-overlay-play[hidden]{display:none}
+.file-video-overlay-play>.ui-icon{width:22px;height:22px}
+.file-video-overlay-play:hover{background:rgba(0,0,0,.56)}
+@media(hover:hover) and (pointer:fine){.file-video-overlay-play:hover:not(:disabled){background:rgba(0,0,0,.74);border-color:#fffa;transform:scale(1.05)}}
+.file-video-overlay-play:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.file-video-controls{position:absolute;inset:auto 0 0 0;z-index:3;display:flex;align-items:center;gap:4px;min-width:0;padding:20px 8px 6px;background:linear-gradient(to top,rgba(0,0,0,.78) 0%,rgba(0,0,0,.42) 65%,transparent 100%);color:#f3f4f6}
+.file-video-btn{flex:0 0 auto;display:grid;place-items:center;width:var(--control-inline-size);height:var(--control-inline-size);padding:0;border:0;border-radius:6px;background:transparent;color:inherit;line-height:1;cursor:pointer;transition:background-color var(--duration-control),opacity var(--duration-control)}
+.file-video-btn>.ui-icon{width:16px;height:16px}
+.file-video-btn:hover{background:transparent}
+@media(hover:hover) and (pointer:fine){.file-video-btn:hover:not(:disabled){background:#fff2}}
+.file-video-btn:active:not(:disabled){opacity:.7}
+.file-video-btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.file-video-progress{flex:1 1 0;min-width:min(36px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid);cursor:pointer}
+.file-video-time{flex:0 0 auto;padding:0 2px;font-size:.75rem;font-variant-numeric:tabular-nums;white-space:nowrap;color:#e5e7eb;user-select:none}
+@media(prefers-reduced-motion:reduce){.file-video-overlay-play,.file-video-btn{transition:none}}
 .file-audio-player{display:block;width:min(100%,480px);max-width:100%}
 .file-archive-list{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px}
 .file-archive-list dt{overflow-wrap:anywhere}

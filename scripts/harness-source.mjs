@@ -128,21 +128,54 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "createTextInput", "applyTextInput",
       "createActionInput", "applyActionInput",
       "createSearchInput", "applySearchInput",
-      "createUnitInput", "applyUnitInput"
+      "createUnitInput", "applyUnitInput",
+      "createTextarea", "applyTextarea"
     ];
     if (inputParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/input.js")}\nreturn { ${inputParts.join(", ")} };\n})()`, context);
       for (const name of inputParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    const switchParts = ["createSwitch", "applySwitch", "setSwitchState"];
+    if (switchParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/switch.js")}\nreturn { ${switchParts.join(", ")} };\n})()`, context);
+      for (const name of switchParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const checkboxParts = ["createCheckbox", "applyCheckbox", "setCheckboxState"];
+    if (checkboxParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/checkbox.js")}\nreturn { ${checkboxParts.join(", ")} };\n})()`, context);
+      for (const name of checkboxParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const badgeParts = ["BADGE_VARIANTS", "BADGE_SIZES", "createBadge", "applyBadge", "setBadgeVariant"];
+    if (badgeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/badge.js")}\nreturn { ${badgeParts.join(", ")} };\n})()`, context);
+      for (const name of badgeParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const segmentedParts = ["SEGMENTED_SIZES", "createSegmented", "applySegmented", "setSegmentedValue"];
+    if (segmentedParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/segmented.js")}\nreturn { ${segmentedParts.join(", ")} };\n})()`, context);
+      for (const name of segmentedParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     const buttonParts = ["BUTTON_HEIGHTS", "BUTTON_MIN_WIDTHS", "BUTTON_SIZES", "BUTTON_VARIANTS",
       "createButton", "applyButton", "setButtonLabel", "setButtonLoading"];
+    const dialogParts = ["bindDialogBackdropClose", "createModalDialog"];
+    const needsDialog = dialogParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
+    const stateBlockParts = ["STATE_BLOCK_KINDS", "STATE_BLOCK_DENSITIES", "createStateBlock", "updateStateBlock"];
+    const needsStateBlock = stateBlockParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
     const datetimeParts = ["DATETIME_HEIGHTS", "DATETIME_SIZES", "DATETIME_MODES", "DATETIME_TRIGGER_MODES", "activeDateTimePicker",
       "createDateTimePicker", "setDateTimeValue", "setDateTimeBounds", "setDateTimeInvalid", "setDateTimePresets",
       "openDateTimePicker", "closeDateTimePicker", "fitDateTimePicker", "isDateTimeOwnedPopup"];
     const needsDatetime = datetimeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
-    if (needsDatetime || buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+    if (needsDatetime || needsDialog || needsStateBlock || buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/button.js")}\nreturn { ${buttonParts.join(", ")} };\n})()`, context);
       for (const name of buttonParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    if (needsDialog) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/dialog.js")}\nreturn { ${dialogParts.join(", ")} };\n})()`, context);
+      for (const name of dialogParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    if (needsStateBlock) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/state-block.js")}\nreturn { ${stateBlockParts.join(", ")} };\n})()`, context);
+      for (const name of stateBlockParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     // 统一日期时间组件复用真实 ui/datetime.js；显式注入的用例桩优先，activeDateTimePicker 以实时 getter 暴露。
     if (needsDatetime) {

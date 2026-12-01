@@ -1,6 +1,7 @@
 // 定时发送：时间选择与当前会话的独立定时消息列表。
 
 import { createButton } from "../../ui/button.js";
+import { createModalDialog } from "../../ui/dialog.js";
 import {
   closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue
 } from "../../ui/datetime.js";
@@ -84,24 +85,47 @@ function scheduledMessagePresets() {
 
 function ensureDialog() {
   if (scheduledDialog?.isConnected) return scheduledDialog;
-  const dialog = element("dialog", "scheduled-send-dialog");
-  dialog.id = "scheduled-send-dialog";
-  dialog.setAttribute("aria-labelledby", "scheduled-send-title");
-  const heading = element("div", "scheduled-send-heading");
-  const title = element("h2", "", "定时发送");
-  title.id = "scheduled-send-title";
-  const close = button("", "关闭定时发送设置", () => void closeScheduledDialog(), "icon-button");
-  close.append(icon("close"));
-  heading.append(title, close);
-  const body = element("div", "scheduled-send-body");
-  // 用户要求触发器顶部的标题不触发日期时间组件（不通过 <label> 转发点击或聚焦）；无障碍名称由 trigger 的 aria-label 提供。
-  const field = element("div", "scheduled-send-field");
-  field.append(element("span", "scheduled-send-label", "发送时间"));
+  let input = null;
   const error = element("p", "scheduled-send-error");
   error.setAttribute("role", "status");
   error.setAttribute("aria-live", "polite");
+  const modal = createModalDialog({
+    id: "scheduled-send-dialog",
+    title: "定时发送",
+    titleId: "scheduled-send-title",
+    className: "scheduled-send-dialog",
+    headClassName: "scheduled-send-heading",
+    bodyClassName: "scheduled-send-body",
+    footClassName: "scheduled-send-actions",
+    closeLabel: "关闭定时发送设置",
+    closeOnBackdrop: false,
+    removeOnClose: false,
+    closeMenusOnOpen: false,
+    onRequestClose: () => { void closeScheduledDialog(); },
+    onClose: () => {
+      closeDateTimePicker();
+      const sameScope = dialogScope === scheduledScope();
+      const restore = dialogRestorePrompt ? dialogPromptSelection : null;
+      dialogScope = null; error.textContent = "";
+      if (input) setDateTimeInvalid(input, false);
+      dialogPromptSelection = null; dialogRestorePrompt = false;
+      if (!sameScope) return true;
+      if (restore?.prompt === $("#prompt") && restore?.prompt?.isConnected && !restore.prompt.disabled) {
+        // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；复用目标的正文/Skill 边界换算。
+        // 等原生 dialog 关闭并完成默认焦点恢复后再还原选区，避免 focus 把光标重新放到标签前。
+        restore.prompt.focus({ preventScroll: true });
+        const selection = restore.selection;
+        setPromptSelection(restore.prompt, selection.start, selection.end, selection);
+      } else (dialogTrigger?.isConnected ? dialogTrigger : $("#prompt"))?.focus({ preventScroll: true });
+      return true;
+    },
+  });
+  const { dialog, title, closeButton: close, body, foot: actions } = modal;
+  // 用户要求触发器顶部的标题不触发日期时间组件（不通过 <label> 转发点击或聚焦）；无障碍名称由 trigger 的 aria-label 提供。
+  const field = element("div", "scheduled-send-field");
+  field.append(element("span", "scheduled-send-label", "发送时间"));
   // 用户要求替换原生 datetime-local 为统一公共日期时间组件 ui/datetime.js（左侧无标题快捷栏 + 右侧日历 + 底部双自定义 Select 与确定同行）。
-  const input = createDateTimePicker({
+  input = createDateTimePicker({
     id: "scheduled-send-input",
     label: "发送时间",
     mode: "datetime",
@@ -115,7 +139,6 @@ function ensureDialog() {
   });
   field.append(input);
   const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
-  const actions = element("div", "scheduled-send-actions");
   const cancel = createButton({ label: "取消", accessibleLabel: "取消定时发送设置", variant: "text", onClick: () => void closeScheduledDialog() });
   const confirm = createButton({
     label: "确定", accessibleLabel: "确认定时发送时间", variant: "primary",
@@ -148,30 +171,7 @@ function ensureDialog() {
   });
   actions.append(cancel, confirm);
   body.append(field, hint, error);
-  dialog.append(heading, body, actions);
-  dialog.scheduleFields = { title, input, error, close, cancel, confirm };
-  dialog.oncancel = event => { event.preventDefault(); void closeScheduledDialog(); };
-  window.addEventListener("codex-elves-native-back", event => {
-    if (event.defaultPrevented || !dialog.open || [...document.querySelectorAll("dialog[open]")].at(-1) !== dialog) return;
-    event.preventDefault(); void closeScheduledDialog();
-  });
-  dialog.addEventListener("close", () => {
-    closeDateTimePicker();
-    const sameScope = dialogScope === scheduledScope();
-    const restore = dialogRestorePrompt ? dialogPromptSelection : null;
-    dialogScope = null; error.textContent = "";
-    setDateTimeInvalid(input, false);
-    dialogPromptSelection = null; dialogRestorePrompt = false;
-    document.body.classList?.toggle("modal-open", !!document.querySelector?.("dialog[open]"));
-    if (!sameScope) return;
-    if (restore?.prompt === $("#prompt") && restore?.prompt?.isConnected && !restore.prompt.disabled) {
-      // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；复用目标的正文/Skill 边界换算。
-      // 等原生 dialog 关闭并完成默认焦点恢复后再还原选区，避免 focus 把光标重新放到标签前。
-      restore.prompt.focus({ preventScroll: true });
-      const selection = restore.selection;
-      setPromptSelection(restore.prompt, selection.start, selection.end, selection);
-    } else (dialogTrigger?.isConnected ? dialogTrigger : $("#prompt"))?.focus({ preventScroll: true });
-  });
+  dialog.scheduleFields = { title, input, error, close, cancel, confirm, open: modal.open };
   document.body.append(dialog);
   scheduledDialog = dialog;
   return dialog;
@@ -195,7 +195,7 @@ export function openScheduledMessagePicker() {
   const dialog = ensureDialog();
   dialogScope = scheduledScope(); dialogTrigger = document.activeElement;
   dialogPromptSelection = prompt ? { prompt, selection } : null; dialogRestorePrompt = false;
-  const { input, title, confirm, close, cancel, error } = dialog.scheduleFields;
+  const { input, title, confirm, close, cancel, error, open } = dialog.scheduleFields;
   title.textContent = "定时发送"; confirm.textContent = "确定";
   confirm.setAttribute("aria-label", "确认定时发送时间");
   input.disabled = confirm.disabled = close.disabled = cancel.disabled = false; error.textContent = "";
@@ -203,8 +203,7 @@ export function openScheduledMessagePicker() {
   const min = minScheduledAt(), max = maxScheduledAt();
   setDateTimeBounds(input, { min, max });
   setDateTimeValue(input, selectedScheduledAt && selectedScheduledAt >= min ? selectedScheduledAt : min);
-  document.body.classList?.add("modal-open");
-  dialog.showModal();
+  open();
   queueMicrotask(() => input.focus({ preventScroll: true }));
 }
 
@@ -417,20 +416,20 @@ export function renderScheduledMessages() {
     ])
   ]);
   const rowsCache = root._scheduledRows || (root._scheduledRows = new Map());
+  const buildMenuOptions = (entry, message, blocked) => [
+    { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
+      action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
+    { label: "删除", value: "remove", icon: "trash", danger: true,
+      disabled: message.canCancel === false || message.status === "running",
+      action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
+  ];
   // 后台重读返回相同内容的新数组时，原位保留卡片与“…”菜单按钮并同步最新回调，不关闭已打开的菜单。
   if (previous && previous.signature === signature && root.hidden === !current.length) {
     for (const message of current) {
       const entry = rowsCache.get(message.id || "");
       if (!entry) continue;
       entry.message = message;
-      const blocked = editBlock(message);
-      entry.menu.menuOptions = [
-        { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
-          action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
-        { label: "删除", value: "remove", icon: "trash",
-          disabled: message.canCancel === false || message.status === "running",
-          action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
-      ];
+      entry.menu.menuOptions = buildMenuOptions(entry, message, editBlock(message));
       if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
     }
     return;
@@ -469,7 +468,11 @@ export function renderScheduledMessages() {
       const menu = button("", "定时消息操作", () => togglePopup(menu), "queued-menu-button scheduled-message-menu");
       menu.append(icon("more"));
       menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-expanded", "false");
-      menu.popupClassName = "queued-message-popup";
+      // 方案 B 收口：补齐 .thread-row-popup 统一图标色（--muted）及 112px 紧凑自适应宽度（上限 280px 防止禁用说明过宽）。
+      menu.popupClassName = "queued-message-popup thread-row-popup";
+      menu.popupWidth = 112;
+      menu.popupAutoWidth = true;
+      menu.popupMaxWidth = 280;
       menu.onkeydown = event => {
         if (["ArrowDown", "ArrowUp"].includes(event.key)) {
           event.preventDefault(); openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
@@ -495,13 +498,7 @@ export function renderScheduledMessages() {
     entry.row.dataset.status = message.status || "scheduled";
     entry.menu.dataset.scheduledMessageMenu = key;
     entry.menu.disabled = !connected || readOnly;
-    entry.menu.menuOptions = [
-      { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
-        action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
-      { label: "删除", value: "remove", icon: "trash",
-        disabled: message.canCancel === false || message.status === "running",
-        action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
-    ];
+    entry.menu.menuOptions = buildMenuOptions(entry, message, blocked);
     if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
     desired.push(entry.row);
   }

@@ -2,6 +2,7 @@ import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
 import { sha256Hex } from "./sha256.js";
 import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, validateLocalInputs } from "./local-inputs.js";
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "./transfer-inputs.js";
+import { readClipboardContent } from "./ui/clipboard.js";
 import { icon } from "./ui/icons.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
@@ -1192,6 +1193,33 @@ export function handleComposerLocalPasteShortcut(event) {
     if (version === attachmentVersion && shortcut === localPasteShortcut)
       void addLocalInputs(pasteLocalInputs, null, true);
   }, 0);
+}
+
+// 供方案 B 聊天输入区右键“粘贴”复用：优先读取本机 CF_HDROP 文件/目录/图片，其次读取剪贴板图片或纯文本。
+// 排队消息编辑（附件只读锁定 locked）或附件读取中（readingFiles）仅跳过文件/图片附件分支，仍允许粘贴纯文本；
+// 仅输入区整体 disabled 时彻底禁止粘贴。
+export async function pasteComposerFromContextMenu() {
+  if (disabled) return { handled: true };
+  const allowAttachments = !locked && !readingFiles;
+  if (allowAttachments && composerLocalInputsSupported()) {
+    try {
+      const local = await pasteLocalInputs();
+      if (Array.isArray(local) && local.length) {
+        await addLocalInputs(() => Promise.resolve(local), null, true);
+        return { handled: true };
+      }
+    } catch (error) {
+      showNotice(error?.message || String(error) || "无法读取剪贴板附件", true);
+      return { handled: true };
+    }
+  }
+  const clip = await readClipboardContent();
+  if (!clip.ok) return { handled: false, failed: true };
+  if (clip.images.length && !clip.text) {
+    if (allowAttachments) await addFiles(clip.images);
+    return { handled: true };
+  }
+  return { handled: true, text: clip.text };
 }
 
 export function composerLocalInputsPayload() { return attachments.filter(isLocalInput).map(copyLocalInput); }

@@ -3,12 +3,16 @@
 // Claude 保留名称、API 请求地址、API Key（含 Auth Token / API Key 鉴权切换）与单表合并「模型映射」
 // （前 4 行固定 Sonnet/Opus/Fable/Haiku 原生角色槽位，下方可手动追加自定义行写入原生 modelPicker）。
 // 远程网页、PWA 和 Android 不开放此入口，服务端 /api/settings/instance-api 亦强制校验本机授权。
+import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
+import { createCheckbox } from "../../ui/checkbox.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { createActionInput, createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
+import { createSegmented } from "../../ui/segmented.js";
+import { createStateBlock } from "../../ui/state-block.js";
 import { api } from "../api.js";
 
 const DEFAULT_CONTEXT_WINDOW = 1000000;
@@ -221,27 +225,42 @@ export function mountInstanceApiSettings({
   keyLabel.append(document.createTextNode("API Key"), element("span", "instance-api-required", "*"));
   keyLabelRow.append(keyLabel);
 
+  let authSegmented = null;
   const authButtons = [];
   if (isClaude) {
-    // Claude 支持 Auth Token（Bearer 头，默认）与 API Key（x-api-key 头）两种原生 env 鉴权方式，互斥落盘。
-    const authSeg = element("div", "instance-api-auth-seg");
-    authSeg.setAttribute("role", "group");
-    authSeg.setAttribute("aria-label", "Claude 鉴权字段");
-    for (const [mode, labelText, tip] of [
-      ["auth_token", "Auth Token", "写入 env.ANTHROPIC_AUTH_TOKEN（Bearer 头，适用于绝大多数第三方中转/网关）"],
-      ["api_key", "API Key", "写入 env.ANTHROPIC_API_KEY（x-api-key 头，适用于官方直连或直通网关）"]
-    ]) {
-      const btn = button(labelText, tip, () => {
+    // Claude 支持 Auth Token（Bearer 头，默认）与 API Key（x-api-key 头）两种原生 env 鉴权方式，互斥落盘；
+    // 复用 ui/segmented.js 并保留 .instance-api-auth-seg 22px 紧凑高度以免撑高标签行。
+    authSegmented = createSegmented({
+      size: "sm",
+      value: draft.authMode,
+      ariaLabel: "Claude 鉴权字段",
+      className: "instance-api-auth-seg",
+      itemClassName: "instance-api-auth-btn",
+      syncPressed: true,
+      options: [
+        {
+          value: "auth_token",
+          label: "Auth Token",
+          title: "写入 env.ANTHROPIC_AUTH_TOKEN（Bearer 头，适用于绝大多数第三方中转/网关）",
+          ariaLabel: "写入 env.ANTHROPIC_AUTH_TOKEN（Bearer 头，适用于绝大多数第三方中转/网关）",
+          dataset: { authMode: "auth_token" },
+        },
+        {
+          value: "api_key",
+          label: "API Key",
+          title: "写入 env.ANTHROPIC_API_KEY（x-api-key 头，适用于官方直连或直通网关）",
+          ariaLabel: "写入 env.ANTHROPIC_API_KEY（x-api-key 头，适用于官方直连或直通网关）",
+          dataset: { authMode: "api_key" },
+        },
+      ],
+      onChange: mode => {
         if (loading || saving || loadError) return;
         draft.authMode = mode;
         syncAuthMode();
-      }, "instance-api-auth-btn");
-      btn.dataset.authMode = mode;
-      btn.title = tip;
-      authButtons.push(btn);
-      authSeg.append(btn);
-    }
-    keyLabelRow.append(authSeg);
+      },
+    });
+    authButtons.push(...authSegmented.items);
+    keyLabelRow.append(authSegmented.root);
   }
 
   const keyToggle = button("", "显示 API Key", () => {
@@ -270,7 +289,7 @@ export function mountInstanceApiSettings({
   const modelSection = element("section", "instance-api-model-section");
   const modelHeading = element("div", "instance-api-model-heading");
   const modelTitle = element("h4", "");
-  const modelCount = element("span", "instance-api-model-count", "0");
+  const modelCount = createBadge({ label: "0", size: "sm", variant: "neutral", className: "instance-api-model-count" });
   modelTitle.append(document.createTextNode(isClaude ? "模型映射" : "模型列表"), modelCount);
   const addModelButton = createButton({
     label: "手动添加", accessibleLabel: "手动添加模型", icon: "plus", variant: "secondary",
@@ -335,11 +354,13 @@ export function mountInstanceApiSettings({
   table.append(colgroup, thead, modelRowsBody);
   tableScroll.append(table);
 
-  const emptyModels = element("div", "instance-api-empty");
-  emptyModels.append(
-    element("strong", "", "还没有模型"),
-    document.createTextNode("点击“手动添加”，然后选择或输入实际请求模型。")
-  );
+  const emptyModels = createStateBlock({
+    kind: "empty",
+    density: "compact",
+    title: "还没有模型",
+    description: "点击“手动添加”，然后选择或输入实际请求模型。",
+    className: "instance-api-empty",
+  }).root;
   emptyModels.hidden = true;
 
   const modelError = element("p", "instance-api-field-error");
@@ -368,29 +389,27 @@ export function mountInstanceApiSettings({
 
   form.append(nameField, connectionGrid, modelSection, footer);
 
-  // 遵循 DESIGN.md 第 9.1 节：初始读取失败时保留面包屑与页头，以错误缺省状态替换表单主体并提供重试与返回。
-  const loadErrorState = element("section", "instance-api-load-error");
-  loadErrorState.setAttribute("role", "alert");
-  loadErrorState.hidden = true;
-  // 遵循 DESIGN.md 第 12.1 / 56.1 条：图标对齐由独立容器承载，内部图标仅按 20px 图形规格设置。
-  const loadErrorIcon = element("span", "instance-api-load-error-icon");
-  loadErrorIcon.setAttribute("aria-hidden", "true");
-  loadErrorIcon.append(icon("warning"));
-  const loadErrorBody = element("div", "instance-api-load-error-body");
-  const loadErrorTitle = element("strong", "", "无法读取当前实例 API 设置");
-  const loadErrorReason = element("p", "");
-  const loadErrorActions = element("div", "instance-api-load-error-actions");
+  // 遵循 DESIGN.md 第 9.1 节与用户审定的 State Block D+E 融合定稿：初始读取失败时以紧凑错误缺省块替换表单主体并提供重试与返回。
   const retryLoadButton = createButton({
-    label: "重试", accessibleLabel: "重新读取当前实例 API 设置", icon: "retry", variant: "primary",
+    label: "重试", accessibleLabel: "重新读取当前实例 API 设置", icon: "retry", variant: "primary", size: "sm",
     className: "instance-api-btn", onClick: () => void loadApiSettings(),
   });
   const errorBackButton = createButton({
-    label: "返回会话实例", accessibleLabel: "返回会话实例", variant: "secondary",
+    label: "返回会话实例", accessibleLabel: "返回会话实例", variant: "secondary", size: "sm",
     className: "instance-api-btn", onClick: () => void requestClose(),
   });
-  loadErrorActions.append(retryLoadButton, errorBackButton);
-  loadErrorBody.append(loadErrorTitle, loadErrorReason, loadErrorActions);
-  loadErrorState.append(loadErrorIcon, loadErrorBody);
+  const loadErrorBlock = createStateBlock({
+    kind: "error",
+    density: "compact",
+    title: "无法读取当前实例 API 设置",
+    description: "",
+    actions: [retryLoadButton, errorBackButton],
+    className: "instance-api-load-error",
+    role: "alert",
+  });
+  const loadErrorState = loadErrorBlock.root;
+  const loadErrorReason = loadErrorBlock.descNode;
+  loadErrorState.hidden = true;
 
   page.append(breadcrumb, heading, loadErrorState, form);
   container.append(page);
@@ -416,11 +435,9 @@ export function mountInstanceApiSettings({
   }
 
   function syncAuthMode() {
-    if (!isClaude) return;
+    if (!isClaude || !authSegmented) return;
     const mode = draft.authMode === "api_key" ? "api_key" : "auth_token";
-    for (const btn of authButtons) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.authMode === mode));
-    }
+    authSegmented.setValue(mode);
   }
 
   function syncKeyVisibility() {
@@ -441,10 +458,13 @@ export function mountInstanceApiSettings({
     form.hidden = failed;
     loadErrorState.hidden = !failed;
     loadErrorReason.textContent = loadError;
+    loadErrorReason.hidden = !loadError;
     retryLoadButton.disabled = loading;
     errorBackButton.disabled = saving;
     nameInput.disabled = urlInput.disabled = keyInput.disabled = keyToggle.disabled = busy;
-    for (const btn of authButtons) btn.disabled = busy;
+    // 通过分段切换器统一同步容器 aria-disabled 与当前激活项 tabIndex，避免加载完成后全员 tabIndex = -1 导致 Tab 死锁。
+    if (typeof authSegmented?.setDisabled === "function") authSegmented.setDisabled(busy);
+    else for (const btn of authButtons) btn.disabled = busy;
     addModelButton.disabled = busy;
     setButtonLoading(saveButton, saving, { busyLabel: "正在保存", disabled: busy });
     backButton.disabled = cancelButton.disabled = saving;
@@ -649,7 +669,11 @@ export function mountInstanceApiSettings({
 
       // 1. 模型角色（前 4 行固定不可删，第 5 行起为可删自定义行）
       const roleTd = document.createElement("td");
-      const pill = element("span", isCustom ? "instance-api-role-pill is-custom" : "instance-api-role-pill", label);
+      const pill = createBadge({
+        label,
+        variant: "neutral",
+        className: isCustom ? "instance-api-role-pill is-custom" : "instance-api-role-pill",
+      });
       roleTd.append(pill);
 
       // 2. 菜单显示名
@@ -687,16 +711,16 @@ export function mountInstanceApiSettings({
       comboWrap.append(reqInput);
       reqTd.append(comboWrap);
 
-      // 4. 支持 1M
+      // 4. 支持 1M（用户要求纯复选框，表头已有「支持 1M」，单元格不再重复渲染 1M 文案）
       const ctx1mTd = document.createElement("td");
       const checkLabel = element("label", "instance-api-map-check");
-      const checkbox = element("input", "instance-api-map-checkbox");
-      checkbox.type = "checkbox";
+      const checkbox = createCheckbox({
+        checked: row.supports1m === true,
+        ariaLabel: `${label}支持 1M 上下文`,
+      });
       checkbox.dataset.field = "supports1m";
-      checkbox.checked = row.supports1m === true;
-      checkbox.setAttribute("aria-label", `${label}支持 1M 上下文`);
       checkbox.onchange = () => { row.supports1m = checkbox.checked; };
-      checkLabel.append(checkbox, element("span", "", "1M"));
+      checkLabel.append(checkbox);
       ctx1mTd.append(checkLabel);
 
       // 5. 操作列（仅自定义行可删除）

@@ -463,8 +463,8 @@ export function renderComposerMetrics() {
     }
   }
   const description = details.join(" · ");
-  // 复用编辑区现有主题提示组件，不再创建一套 hover 配色或监听器。
-  node.title = description;
+  // 复用编辑区现有主题弹层组件，不再创建一套配色或监听器；
+  // 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，不再写入 DOM 原生 title，由 composerTooltips.update 与 aria-label 承载摘要。
   const content = sameTurn ? composerMetricsDetail(value, timingData) : null;
   node.setAttribute("role", "button");
   node.setAttribute("aria-haspopup", "dialog");

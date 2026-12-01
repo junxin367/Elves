@@ -71,6 +71,7 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
 // 页面默认实例：弹层由 ui/popup.js 提供，重绘仅作用于当前打开的同一触发器。
 export const { selectControl, setSelectValue, setSelectOptions, commitSelectValue } = createSelectComponent({
   element, icon, button, togglePopup, openPopup,
-  refreshPopup(node) { if (activePopup?.trigger === node) renderPopup(); }
+  // 后台轮询或状态同步未改变选项与选中值时原位保留菜单按钮节点，避免展开态菜单反复重建闪烁。
+  refreshPopup(node) { if (activePopup?.trigger === node) renderPopup({ skipUnchanged: true }); }
 });
 registerSelectCommitter(commitSelectValue);

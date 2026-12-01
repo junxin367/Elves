@@ -1,6 +1,7 @@
 // 用户确认的实例设置：顶部实例栏统一展示实例选择、显示开关与接入方式；
 // 主体按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体与常规设置 → 记忆 → 高级选项」分组，
 // 本机端在 API 接入行提供独立 API 设置页入口，远程网页/PWA/Android 隐藏且后端拒绝。
+import { createBadge } from "../../ui/badge.js";
 import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
@@ -8,6 +9,8 @@ import { icon } from "../../ui/icons.js";
 import { applyTextInput, createSearchInput, createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
+import { createStateBlock } from "../../ui/state-block.js";
+import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { connected, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
@@ -78,12 +81,12 @@ function fieldCopy(label, description) {
   return copy;
 }
 function switchControl(label, value) {
-  const control = element("input", "appearance-notification-switch");
-  // 缺少显式值时使用原生默认；使用原生混合态及对应无障碍语义，不能读成“关闭”。
-  control.type = "checkbox"; control.setAttribute("role", value == null ? "checkbox" : "switch");
-  control.setAttribute("aria-label", value == null ? `${label}，使用原生默认` : label);
-  control.checked = value === true; control.indeterminate = value == null;
-  return control;
+  // 缺少显式值时使用原生默认；通过 ui/switch.js 三态（indeterminate）写入 role="checkbox" + aria-checked="mixed"，不能读成“关闭”。
+  return createSwitch({
+    checked: value === true,
+    indeterminate: value == null,
+    ariaLabel: value == null ? `${label}，使用原生默认` : label,
+  });
 }
 function section(parent, label, backend = null) {
   const node = element("section", "appearance-section");
@@ -295,7 +298,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       identityValue.append(element("span", "muted", "账号登录"));
     }
     if (plan) {
-      identityValue.append(element("span", "instance-identity-plan", plan));
+      identityValue.append(createBadge({ label: plan, size: "sm", variant: "neutral", className: "instance-identity-plan" }));
     }
   }
 
@@ -304,11 +307,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       || !availableSessionInstances().length;
     reload.disabled = !alive() || detecting || saving || resettingMemories || loading
       || !session || !connected || !currentInstance() || !!currentInstance().error;
-    display.checked = sessionInstanceEnabled(selected);
-    display.indeterminate = !currentInstance();
     // 显示开关来自服务端共享偏好，不等待原生配置读取；实例检测或保存期间仍锁定目标。
-    display.disabled = !alive() || detecting || saving || resettingMemories || !currentInstance()
-      || !connected || !sharedSettingsWritable(session);
+    // 统一经 setSwitchState 同步 checked / indeterminate / disabled 与 role / aria-checked。
+    setSwitchState(display, {
+      checked: sessionInstanceEnabled(selected),
+      indeterminate: !currentInstance(),
+      disabled: !alive() || detecting || saving || resettingMemories || !currentInstance()
+        || !connected || !sharedSettingsWritable(session),
+    });
     // 用户要求已有配置在后台核对时继续显示，不再反复进入整页读取状态；首次无缓存时才显示读取提示。
     status.textContent = detecting ? "正在检测会话实例…"
       : loading && !record ? "正在读取实例设置…"
@@ -777,8 +783,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           value.name, value.id, value.path, value.transport, value.description
         ].filter(Boolean).join(" ").toLocaleLowerCase().includes(query));
         if (!filtered.length) {
-          list.append(element("p", "appearance-hint instance-settings-inventory-empty",
-            rows.length ? "没有匹配的结果。" : inventory.error || `所选实例尚未返回${sections[name]}。`));
+          const emptyKind = rows.length ? "no-results" : inventory.error ? "error" : "empty";
+          const emptyTitle = rows.length
+            ? "没有匹配的结果"
+            : inventory.error ? `无法读取${sections[name]}` : `暂无${sections[name]}`;
+          const emptyDesc = rows.length
+            ? "尝试更换关键词或清除搜索后再试。"
+            : inventory.error || `所选实例尚未返回${sections[name]}。`;
+          list.append(createStateBlock({
+            kind: emptyKind,
+            density: "compact",
+            title: emptyTitle,
+            description: emptyDesc,
+            className: "instance-settings-inventory-empty",
+          }).root);
           return;
         }
         appendInventoryRows(list, filtered);
@@ -787,7 +805,13 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       return;
     }
     if (!rows.length) {
-      content.append(element("p", "appearance-hint", inventory.error || `所选实例尚未返回${sections[name]}。`));
+      content.append(createStateBlock({
+        kind: inventory.error ? "error" : "empty",
+        density: "compact",
+        title: inventory.error ? `无法读取${sections[name]}` : `暂无${sections[name]}`,
+        description: inventory.error || `所选实例尚未返回${sections[name]}。`,
+        className: "instance-settings-inventory-empty",
+      }).root);
       return;
     }
     const card = section(content, ["skills", "mcp"].includes(name) ? "" : `所选实例的 ${sections[name]}`);
@@ -1255,6 +1279,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     selected = instances.value; setSelectedInstance(selected); void read();
   };
   display.onchange = () => {
+    setSwitchState(display, { checked: Boolean(display.checked) });
     if (alive() && !detecting && !saving && !resettingMemories && sharedSettingsWritable(session))
       void setInstanceDisplay(selected, display.checked).catch(error => { notice(error.message, true); sync(); });
     sync();

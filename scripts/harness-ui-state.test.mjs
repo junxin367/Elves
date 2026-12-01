@@ -57,7 +57,7 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
     },
     mutate: async () => ({ ok: true }),
   });
-  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.moduleText("ui/input.js") + "\n" + source.moduleText("features/settings/conversation-naming.js"), context);
+  rawVm.runInContext(source.moduleText("ui/button.js") + "\n" + source.moduleText("ui/input.js") + "\n" + source.moduleText("ui/switch.js") + "\n" + source.moduleText("features/settings/conversation-naming.js"), context);
   const page = element("div"), mounted = context.mountConversationNaming(page);
   await mounted.show();
   const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
@@ -4392,7 +4392,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     if (supported) {
       assert.deepEqual(opened, [item.id]);
       assert.equal(trigger.popupClassName, "workspace-file-context-popup thread-row-popup");
-      assert.equal(trigger.popupWidth, 172);
+      assert.equal(trigger.popupWidth, 112);
       assert.equal(trigger.popupAutoWidth, true);
       assert.match(trigger.popupLabel, /src\/main\.rs 文件操作/);
       trigger.menuOptions[0].action();
@@ -7494,7 +7494,7 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     /\.ui-input\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.ui-input-action-wrap\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-primary-button,\.scheduled-editor-actions \.primary-button\{[^}]*font-size:var\(--control-font-size-md\)/,
-    /\.scheduled-textarea\{[^}]*font-size:var\(--control-font-size-md\)/,
+    /\.ui-textarea\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-select\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.scheduled-editor-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
     /\.confirmation-actions button,\.goal-edit-actions button,\.approval-actions button\{[^}]*font-size:var\(--control-font-size-md\)/,
@@ -20485,34 +20485,55 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   metrics.id = "session-metrics"; metrics.setAttribute("title", "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
   metrics.querySelector = selector => selector === ".composer-metric-group"
     ? { getBoundingClientRect: () => ({ left: 114 }) } : null;
+  tooltip.update(metrics, "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
+  assert.equal(metrics.hasAttribute("title"), false, "Token 统计由弹层托管后立即移除 DOM 原生 title，避免悬停触发浏览器原生提示");
+  listeners.get("pointerover")({ target: metrics, pointerType: "mouse" });
+  assert.equal(timers.size, 0, "鼠标悬停 Token 统计不启动 hover 计时");
+  flush();
+  assert.equal(nodes.length, 0, "鼠标悬停 Token 统计不弹出弹窗");
+  document.documentElement.dataset.inputModality = "keyboard";
+  listeners.get("focusin")({ target: metrics });
+  assert.equal(nodes.length, 0, "键盘 Tab 聚焦 Token 统计不自动弹出弹窗，须显式点击或按键");
+  const enterKey = { target: metrics, key: "Enter", preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
+  listeners.get("keydown:capture")(enterKey);
+  assert.equal(nodes.length, 1, "键盘 Enter 显式打开 Token 统计弹窗");
+  assert.equal(enterKey.prevented, true);
+  assert.equal(metrics.getAttribute("aria-expanded"), "true");
+  listeners.get("keydown:capture")({ ...enterKey, key: " " });
+  assert.equal(nodes.length, 0, "键盘 Space 可收起已打开的 Token 统计弹窗");
+  assert.equal(metrics.getAttribute("aria-expanded"), "false");
+  assert.equal(metrics.hasAttribute("title"), false, "关闭 Token 统计弹窗后不回写 DOM 原生 title");
+  document.documentElement.dataset.inputModality = "pointer";
   listeners.get("click")({ target: metrics });
-  assert.equal(nodes.length, 1, "点击 Token 统计立即显示提示");
+  assert.equal(nodes.length, 1, "点击 Token 统计立即显示弹窗");
+  assert.equal(nodes[0].className, "composer-tooltip composer-metrics-tooltip");
   assert.equal(nodes[0].style.left, "114px", "卡片左侧边框与统计文字对齐，包含控件内边距");
   assert.equal(nodes[0].style.maxWidth, "678px", "最大宽度从统计文字左侧算到视口右侧 8px");
   assert.equal(metrics.getAttribute("aria-expanded"), "true");
-  listeners.get("click")({ target: metrics });
-  assert.equal(nodes.length, 0, "再次点击收起固定提示");
-  assert.equal(metrics.getAttribute("aria-expanded"), "false");
-  listeners.get("pointerover")({ target: metrics, pointerType: "mouse" }); flush();
-  assert.equal(nodes[0].className, "composer-tooltip composer-metrics-tooltip");
   listeners.get("pointerout")({ target: metrics, relatedTarget: null });
+  assert.equal(nodes.length, 1, "点击展开的 Token 统计弹窗移开鼠标不自动关闭");
+  listeners.get("focusout")({ target: metrics, relatedTarget: null });
+  assert.equal(nodes.length, 1, "点击弹窗内选中文字导致入口失焦时不关闭弹窗");
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes.length, 0, "再次点击收起弹窗");
+  assert.equal(metrics.getAttribute("aria-expanded"), "false");
   const side = document.documentElement.dataset;
   side.workspaceSidePanel = side.workspaceSidePanelVisible = "true";
   listeners.get("pointerover")({ target: metrics, pointerType: "mouse", clientX: 114, clientY: 203 });
   listeners.get("pointermove")({ target: metrics, pointerType: "mouse", clientX: 204, clientY: 226 });
+  assert.equal(timers.size, 0, "侧边会话鼠标悬停 Token 统计同样不触发 hover 弹窗");
   flush();
-  assert.equal(nodes[0].style.left, "114px", "侧边统计 hover 也沿文字左边缘向右展开，不跟随悬停点");
-  assert.equal(nodes[0].style.top, "166px", "统计 hover 与点击共用底部入口上边缘和 6px 间距");
-  listeners.get("pointermove")({ target: metrics, pointerType: "mouse", clientX: 130, clientY: 220 });
-  assert.equal(nodes[0].style.left, "114px", "气泡显示后不随鼠标抖动");
+  assert.equal(nodes.length, 0);
   listeners.get("pointerdown:capture")({ target: metrics });
   listeners.get("click")({ target: metrics });
-  assert.equal(nodes.length, 1, "侧边 Token 提示点击后固定");
-  assert.equal(nodes[0].style.left, "114px");
-  assert.equal(nodes[0].style.top, "166px", "从 hover 切换到固定不会改变定位锚点");
+  assert.equal(nodes.length, 1, "侧边 Token 统计点击后立即展开");
+  assert.equal(nodes[0].style.left, "114px", "侧边统计沿文字左边缘向右展开，不跟随鼠标点");
+  assert.equal(nodes[0].style.top, "166px", "侧边统计使用底部入口上边缘和 6px 间距");
   listeners.get("pointerdown:capture")({ target: metrics });
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "侧边 Token 提示点击后可再次收起");
+  listeners.get("click")({ target: metrics });
+  assert.equal(nodes.length, 1);
   side.workspaceSidePanelVisible = "false"; observers.at(-1).callback();
   assert.equal(nodes.length, 0, "隐藏侧边标签时收起原气泡");
   side.workspaceSidePanelVisible = "true";
@@ -20531,7 +20552,10 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   metrics.getBoundingClientRect = () => ({ left: 20, top: 200, bottom: 228, width: 120, height: 28 });
   listeners.get("click")({ target: metrics });
   assert.equal(nodes[0].style.left, "58px", "文字结构缺失时回退入口，并保留可视区域左边 8px");
+  tooltip.clearContent(metrics);
+  assert.equal(nodes.length, 0, "clearContent 清理 Token 统计缓存并收起弹窗");
   listeners.get("click")({ target: metrics });
+  assert.equal(nodes.length, 0, "清理后点击不弹出空弹窗");
   metrics.getBoundingClientRect = originalMetricsRect;
   context.window.visualViewport = null;
   listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
@@ -20635,9 +20659,12 @@ function composerMetricsHarness({ animate = false, reducedMotion = false } = {})
     style: { setProperty: (key, value) => properties.set(key, value) },
     replaceChildren(...children) { this.children = children; },
     setAttribute(key, value) { this.attributes[key] = value; } };
+  let tooltipText = "";
   const quota = { hidden: false, getBoundingClientRect: () => ({ width: 118 }) };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    composerTooltips: null,
+    composerTooltips: {
+      update(target, text) { if (target === node) tooltipText = text || ""; },
+    },
     composerMetricsState: null, session: { device: { id: "metrics-device", createdAtMs: 1 },
       capabilities: { sessionMetrics: true }, runtime: { revision: 1 } },
     thread: { id: "thread-a" }, selectedId: "thread-a", selectionVersion: 1, messageVersion: 0, tokenUsageVersion: 0,
@@ -20666,6 +20693,7 @@ function composerMetricsHarness({ animate = false, reducedMotion = false } = {})
     durationMs: 18620, tokensPerSecond: 48, firstTokenMs: 1240, cacheHitRate: 0.968, ...overrides });
   return { context, requests, timers, node, quota, properties, remembered, value, animations,
     text: () => node.children.map(child => child.textContent).join("  "),
+    tooltip: () => tooltipText,
     advance: amount => { now += amount; },
     complete(index = 0, overrides = {}) {
       requests[index].resolve({ ok: true, threadId: requests[index].payload.threadId,
@@ -20699,14 +20727,15 @@ test("会话底栏统计按步数在前展示，百万与千单位一致，未�
 test("Token hover 按当前轮次单行展示实测字段，未返回字段整项隐藏", async () => {
   const h = composerMetricsHarness(), c = h.context;
   c.syncComposerMetrics(); h.complete(); await h.flush();
-  assert.equal(h.node.title, "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
-  assert.doesNotMatch(h.node.title, /输入：|输出：|模型调用|会话累计/);
+  assert.equal(h.tooltip(), "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
+  assert.equal(h.node.title, undefined, "不得向 DOM 写入原生 title 触发浏览器 hover 提示");
+  assert.doesNotMatch(h.tooltip(), /输入：|输出：|模型调用|会话累计/);
   h.advance(2001); c.syncComposerMetrics();
   h.complete(1, { firstTokenMs: 1, durationMs: null, cacheHitRate: null }); await h.flush();
-  assert.equal(h.node.title, "首 Token 时间 1ms");
+  assert.equal(h.tooltip(), "首 Token 时间 1ms");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(2, { firstTokenMs: null, durationMs: null, cacheHitRate: null }); await h.flush();
-  assert.equal(h.node.title, "");
+  assert.equal(h.tooltip(), "");
 });
 
 test("Token hover 只展示本轮工具实测区间并集和去重后的上下文压缩耗时", async () => {
@@ -20730,16 +20759,16 @@ test("Token hover 只展示本轮工具实测区间并集和去重后的上下�
     compact("manual", { source: "manual", durationMs: 1000 }),
   ] });
   c.syncComposerMetrics(); h.complete(); await h.flush();
-  assert.match(h.node.title, /工具耗时 8s（按事件计时） · 上下文压缩耗时 3s（按事件计时）$/u);
+  assert.match(h.tooltip(), /工具耗时 8s（按事件计时） · 上下文压缩耗时 3s（按事件计时）$/u);
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "新增数据不进入底栏");
   assert.equal(h.requests.length, 1, "新增数据不发起额外读取");
   turn.itemsComplete = false; c.messageVersion++; c.renderComposerMetrics();
-  assert.doesNotMatch(h.node.title, /工具耗时|压缩耗时/u);
+  assert.doesNotMatch(h.tooltip(), /工具耗时|压缩耗时/u);
   turn.itemsComplete = true; turn.items = [tool("zero", { startedAtMs: 2000, completedAtMs: 2000 })];
   c.messageVersion++; c.renderComposerMetrics();
-  assert.match(h.node.title, /工具耗时 0ms$/u, "同一个轮次对象发生实时变化后仍重新计算");
+  assert.match(h.tooltip(), /工具耗时 0ms$/u, "同一个轮次对象发生实时变化后仍重新计算");
   c.turns.set("next-turn", { id: "next-turn", items: turn.items }); c.renderComposerMetrics();
-  assert.equal(h.node.title, "", "等新轮统计时不沿用上一轮的 hover");
+  assert.equal(h.tooltip(), "", "等新轮统计时不沿用上一轮的 hover");
 
   const claude = composerMetricsHarness(), ctx = claude.context;
   ctx.backend = "claude";
@@ -20749,8 +20778,8 @@ test("Token hover 只展示本轮工具实测区间并集和去重后的上下�
     compact("legacy-mixed-clocks", { backend: "claude", startedAtMs: 2000, completedAtMs: 3100 }),
   ];
   ctx.syncComposerMetrics(); claude.complete(0, { source: "claude-native" }); await claude.flush();
-  assert.match(claude.node.title, /工具耗时 250ms（调用至结果）$/u);
-  assert.doesNotMatch(claude.node.title, /上下文压缩耗时/u);
+  assert.match(claude.tooltip(), /工具耗时 250ms（调用至结果）$/u);
+  assert.doesNotMatch(claude.tooltip(), /上下文压缩耗时/u);
 });
 
 test("缓存倒计时在总 Token 后显示，满一分钟用分钟，到期隐藏", async () => {
@@ -20830,7 +20859,7 @@ test("Token hover 本轮耗时沿用目标的天时分秒格式", async () => {
   for (const [index, [durationMs, expected]] of cases.entries()) {
     h.advance(2001); c.syncComposerMetrics();
     h.complete(index, { durationMs }); await h.flush();
-    assert.equal(h.node.title, `首 Token 时间 1.24s · 本轮耗时 ${expected} · 缓存命中率 96.8%`);
+    assert.equal(h.tooltip(), `首 Token 时间 1.24s · 本轮耗时 ${expected} · 缓存命中率 96.8%`);
   }
 });
 
@@ -20850,7 +20879,7 @@ test("侧边会话按自身身份读取 Token 统计，主会话迟到回执不�
   h.complete(2, { source: "codex-side", turnId: "side-turn", steps: 2, turnTokens: 400, totalTokens: 400,
     tokensPerSecond: 25, firstTokenMs: 1000, durationMs: 4000, cacheHitRate: 0.4 }); await h.flush();
   assert.equal(h.text(), "25tk/s  本轮 2步 400  总 400");
-  assert.equal(h.node.title, "首 Token 时间 1s · 本轮耗时 4s · 缓存命中率 40%");
+  assert.equal(h.tooltip(), "首 Token 时间 1s · 本轮耗时 4s · 缓存命中率 40%");
   h.advance(2001); c.syncComposerMetrics();
   h.complete(3, { source: "codex-side", turnId: "side-turn", steps: null, turnTokens: null,
     totalTokens: null, tokensPerSecond: null, totalIncomplete: true }); await h.flush();
@@ -20900,7 +20929,7 @@ test("会话底栏统计新轮次保留上一轮数据，拒绝错会话响应�
   c.turns.set("next", { id: "next", status: "inProgress" }); ++c.messageVersion;
   c.syncComposerMetrics();
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
-  assert.equal(h.node.title, "", "新轮次尚未返回时不把上一轮摘要标成本轮");
+  assert.equal(h.tooltip(), "", "新轮次尚未返回时不把上一轮摘要标成本轮");
   h.requests[1].resolve({ ok: true, backend: "codex", threadId: "other-thread", metrics: h.value({ turnId: "next" }) });
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "turn-current");
@@ -20917,7 +20946,7 @@ test("会话底栏统计新轮次保留上一轮数据，拒绝错会话响应�
   await h.flush();
   assert.equal(c.composerMetricsState.value.turnId, "next");
   assert.equal(h.text(), "100tk/s  本轮 1步 1.3k  总 5M");
-  assert.equal(h.node.title, "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
+  assert.equal(h.tooltip(), "首 Token 时间 1.24s · 本轮耗时 18s · 缓存命中率 96.8%");
 });
 
 test("会话底栏统计空数据保持隐藏，部分数据仅展示已知项且保留真实零值", async () => {
@@ -22633,7 +22662,7 @@ test("时间弹窗点确定后先画出编辑框标记再记录草稿，首次�
     },
   });
   h.context.openScheduledMessagePicker();
-  const dialog = h.nodes.find(node => node.className === "scheduled-send-dialog");
+  const dialog = h.nodes.find(node => node.className?.includes("scheduled-send-dialog"));
   const input = h.find(dialog, "scheduled-send-input");
   assert.equal(dialog.open, true);
   assert.ok(input.value >= input.min && input.value <= input.max);
@@ -22662,7 +22691,7 @@ test("定时发送补一个空格并保留正文位置与 Skill 边界，再次�
       rememberDraft() { events.push("draft"); }, updateComposer() { events.push("update"); },
     });
     h.context.openScheduledMessagePicker();
-    const dialog = h.nodes.find(node => node.className === "scheduled-send-dialog");
+    const dialog = h.nodes.find(node => node.className?.includes("scheduled-send-dialog"));
     current = { start: text.length, end: text.length }; // 时间输入框取得焦点后，页面选区不再代表正文原位置。
     dialog.close = () => { dialog.open = false; };
     h.nodes.find(node => node.ariaLabel === "确认定时发送时间").onClick();
@@ -22694,7 +22723,7 @@ test("定时发送取消或关闭前切换会话不应用旧选区", () => {
     renderSelectedSkills() {}, rememberDraft() {}, updateComposer() {}, queueMicrotask() {},
   });
   h.context.openScheduledMessagePicker();
-  const dialog = h.nodes.find(node => node.className === "scheduled-send-dialog");
+  const dialog = h.nodes.find(node => node.className?.includes("scheduled-send-dialog"));
   h.nodes.find(node => node.ariaLabel === "取消定时发送设置").onClick();
   assert.equal(restored, 0);
   h.context.openScheduledMessagePicker();
@@ -23454,8 +23483,11 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   const stripModule = code => code
     .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
     .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
-  const [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -23659,7 +23691,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   });
 
   rawVm.runInContext(
-    [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
     context,
   );
   const getActivePopup = () => rawVm.runInContext("activePopup", context);
@@ -23857,6 +23889,7 @@ test("Token 明细按双列显示整串数量与金额，合计单独一行，�
   assert.match(css, /\.composer-metrics-detail-field\[data-slot=total\]\{[^}]*grid-column:1\/-1/);
   assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
   assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
+  assert.match(css, /\.composer-anchor>\.composer-metrics\{[^}]*cursor:pointer/);
 });
 
 test("Token 明细保留未知费用，极小非零费用不显示免费，非法快照不能补齐合计", () => {
@@ -24101,8 +24134,11 @@ test("任务清单正文起始滚动不被清单接管，释放后撤销所有�
 });
 
 test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机专属 API 设置入口边界", async () => {
-  const [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -24250,7 +24286,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       },
     });
     rawVm.runInContext(
-      [buttonCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
       context,
     );
     const page = makeNode("div", "appearance-settings-page");
@@ -24337,9 +24373,13 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
 });
 
 test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固定角色 + 自定义追加行 + 鉴权切换）", async () => {
-  const [buttonCode, inputCode, apiPageCode] = await Promise.all([
+  const [badgeCode, buttonCode, checkboxCode, inputCode, segmentedCode, stateBlockCode, apiPageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/checkbox.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
   ]);
   const stripModule = code => code
@@ -24504,7 +24544,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
     },
   });
 
-  rawVm.runInContext([buttonCode, inputCode, apiPageCode].map(stripModule).join("\n"), context);
+  rawVm.runInContext([badgeCode, buttonCode, checkboxCode, inputCode, segmentedCode, stateBlockCode, apiPageCode].map(stripModule).join("\n"), context);
   const view = context.mountInstanceApiSettings({
     container,
     instanceId: "claude:wsl:test",
@@ -24645,7 +24685,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
       return { ok: true, updated: true };
     },
   });
-  rawVm.runInContext([buttonCode, inputCode, apiPageCode].map(stripModule).join("\n"), errContext);
+  rawVm.runInContext([badgeCode, buttonCode, checkboxCode, inputCode, segmentedCode, stateBlockCode, apiPageCode].map(stripModule).join("\n"), errContext);
   const errView = errContext.mountInstanceApiSettings({
     container: errContainer,
     instanceId: "claude:wsl:test",
@@ -24700,7 +24740,8 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.match(styleCss, /\.instance-api-btn\.primary\{background:var\(--surface-button-bg,var\(--button-bg\)\);/);
   assert.doesNotMatch(styleCss, /--accent-fg/);
   assert.match(styleCss, /\.instance-api-model-menu\{position:fixed;z-index:var\(--layer-menu\);/);
-  assert.match(styleCss, /\.instance-api-map-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
+  assert.match(apiPageCode, /createCheckbox\(/, "Claude 1M 勾选框应复用 ui/checkbox.js createCheckbox");
+  assert.match(styleCss, /\.ui-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
   assert.match(styleCss, /@media\(max-width:520px\)\{\.instance-api-connection-grid\{grid-template-columns:1fr\}\}/);
 });
 
@@ -25805,12 +25846,13 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.match(editedFilesJs, /element\("span",\s*"edited-files-icon"\)/);
   assert.match(taskViewsJs, /element\("span",\s*"task-detail-state-check"\)/);
   assert.match(dialogJs, /element\("span",\s*"confirmation-icon"\)/);
-  assert.match(apiSettingsJs, /element\("span",\s*"instance-api-load-error-icon"\)/);
+  assert.match(apiSettingsJs, /createStateBlock\(/);
   assert.match(css, /\.edited-files-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:40px;height:40px;/);
   assert.match(css, /\.edited-files-icon>\.ui-icon\{width:20px;height:20px\}/);
   assert.match(css, /\.task-detail-state-check\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:12px;height:12px;/);
   assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:24px;/);
-  assert.match(css, /\.instance-api-load-error-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:20px;/);
+  assert.match(css, /\.ui-state-icon\{display:inline-grid;place-items:center;width:40px;height:40px;/);
+  assert.match(css, /\.ui-state-icon>\.ui-icon,\.ui-state-icon>svg\{width:18px;height:18px\}/);
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
   const [shellCode, instanceSettingsCode, remoteAccessCode] = await Promise.all([
@@ -27628,6 +27670,301 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header :is\(#thread-title,#thread-path\)\{display:none!important\}/);
 });
 
+
+test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输入框接管、二级自适应子菜单与全站收口契约", async () => {
+  const [
+    menuPartsSrc, popupSrc, textMenuSrc, mediaMenuSrc, actionsSrc,
+    sessionToolsSrc, markdownSrc, listSrc, queueSrc, scheduledSrc,
+    sessionMenuSrc, appSrc, previewSrc, desktopRs, styleCss
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/media-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/sidebar/actions.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/sidebar/list.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/queue/queue.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/scheduled-message.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/app.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) createMenuItem 支持方案 B 右侧快捷键提示与 COMPACT_CONTEXT_MENU_MIN_WIDTH = 112
+  const makeNode = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
+    const node = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      className,
+      textContent: text,
+      children: [],
+      style: {},
+      dataset: {},
+      disabled: false,
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); node.className = [...classes].join(" "); },
+        contains(n) { return classes.has(n); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...items) { this.children.push(...items); },
+      closest: () => null,
+    };
+    return node;
+  };
+  const partsCtx = rawVm.createContext({
+    element: (tag, cls, text) => makeNode(tag, cls, text),
+    button: (text, label, onClick, cls) => {
+      const b = makeNode("button", cls, text);
+      b.setAttribute("aria-label", label);
+      b.onclick = onClick;
+      return b;
+    },
+    icon: name => makeNode("span", `ui-icon icon-${name}`),
+  });
+  rawVm.runInContext(menuPartsSrc.replace(/^import .*$/gm, "").replace(/^export /gm, ""), partsCtx);
+  assert.equal(rawVm.runInContext("COMPACT_CONTEXT_MENU_MIN_WIDTH", partsCtx), 112);
+  const copyItem = partsCtx.createMenuItem({
+    label: "复制", icon: "copy", shortcut: "Ctrl+C", ariaKeyShortcuts: "Control+C",
+    className: "popup-option", labelClassName: "popup-option-label"
+  });
+  assert.equal(copyItem.getAttribute("aria-keyshortcuts"), "Control+C");
+  const shortcutNode = copyItem.children.find(child => child.classList.contains("menu-shortcut"));
+  assert.ok(shortcutNode, "方案 B 菜单项须渲染右侧 .menu-shortcut 提示");
+  assert.equal(shortcutNode.textContent, "Ctrl+C");
+  assert.equal(shortcutNode.getAttribute("aria-hidden"), "true");
+
+  // 2) ui/text-context-menu.js：正文选区、空白处、业务优先、触屏保留、普通输入与 #prompt 富文本行为
+  let openedPopup = null, activePopupState = null, closeCount = 0;
+  const copiedTexts = [], notices = [];
+  let clipboardCopyResult = true;
+  let clipboardReadResult = { ok: true, text: "line1\r\nline2" };
+  let androidFlag = false;
+  let desktopFlag = true;
+  let selectionState = null;
+  let platformName = "Win32";
+  const listeners = new Map();
+  const fakeRoot = {
+    addEventListener(name, handler) { listeners.set(name, handler); },
+    removeEventListener(name) { listeners.delete(name); },
+  };
+  const textCtx = rawVm.createContext({
+    Set, Math, Object, String, Array, Promise,
+    isAndroidContainer: () => androidFlag,
+    COMPACT_CONTEXT_MENU_MIN_WIDTH: 112,
+    copyText: async (text, opts) => {
+      copiedTexts.push({ text, silent: !!opts?.silent });
+      return clipboardCopyResult;
+    },
+    readClipboardText: async () => clipboardReadResult,
+    notice: (msg, err) => notices.push({ msg, err: !!err }),
+    get activePopup() { return activePopupState; },
+    closePopup: () => { closeCount++; activePopupState = null; },
+    openPopup: (anchor, opts) => { openedPopup = { anchor, opts }; activePopupState = { trigger: anchor, node: {} }; },
+    document: {
+      body: { isConnected: true, closest: () => null, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }) },
+      createRange: () => ({
+        selected: null,
+        selectNodeContents(node) { this.selected = node; },
+      }),
+    },
+    Event: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+    InputEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+  });
+  textCtx.globalThis = textCtx;
+  textCtx.navigator = { get platform() { return platformName; } };
+  textCtx.window = { getSelection: () => selectionState };
+  textCtx.matchMedia = () => ({ matches: false });
+  rawVm.runInContext(textMenuSrc.replace(/^import .*$/gm, "").replace(/^export /gm, ""), textCtx);
+  const disposeTextMenu = textCtx.installTextContextMenu({ root: fakeRoot, isDesktopClient: () => desktopFlag });
+  const dispatchContext = event => {
+    const ev = { defaultPrevented: false, clientX: 120, clientY: 80, pointerType: "mouse",
+      preventDefault() { this.defaultPrevented = true; }, ...event };
+    listeners.get("contextmenu")(ev);
+    return ev;
+  };
+
+  // 2a) 正文选区命中坐标弹出方案 B 单项「复制 Ctrl+C」，未命中选区的空白处关闭旧弹层且不弹新菜单
+  const paragraph = {
+    nodeType: 1, tagName: "P", isConnected: true, hidden: false,
+    closest: () => null, getBoundingClientRect: () => ({ left: 100, top: 60, right: 400, bottom: 100, width: 300, height: 40 }),
+  };
+  selectionState = {
+    isCollapsed: false, rangeCount: 1,
+    toString: () => "Elves 选中正文",
+    getRangeAt: () => ({
+      getClientRects: () => [{ left: 100, top: 70, right: 220, bottom: 92, width: 120, height: 22 }],
+    }),
+  };
+  const evSelected = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+  assert.equal(evSelected.defaultPrevented, true);
+  assert.ok(openedPopup, "选区内右键应弹出 HTML 复制菜单");
+  assert.equal(openedPopup.anchor.popupClassName, "text-context-popup thread-row-popup");
+  assert.equal(openedPopup.anchor.popupWidth, 112);
+  assert.equal(openedPopup.anchor.popupAutoWidth, true);
+  assert.equal(openedPopup.opts.managesAria, false);
+  assert.equal(openedPopup.opts.preserveSelection, true);
+  assert.equal(openedPopup.anchor.contains(), false, "右键菜单锚点不吞掉外部点击检测");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut]))),
+    [["复制", "copy", "Ctrl+C"]]
+  );
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(copiedTexts.at(-1).text, "Elves 选中正文");
+
+  // 未命中选区空白处：不弹菜单、关闭已有弹层、桌面端屏蔽原生菜单
+  openedPopup = null;
+  const evBlank = dispatchContext({ target: paragraph, clientX: 500, clientY: 300 });
+  assert.equal(openedPopup, null, "选区外空白处右键不应弹出复制菜单");
+  assert.equal(closeCount, 1, "点空白处右键应关闭先前打开的弹层");
+  assert.equal(evBlank.defaultPrevented, true, "桌面端空白处右键须屏蔽原生菜单");
+
+  // 2b) 业务已消费的 contextmenu、已打开弹层内部、以及触屏/Android 均不被接管
+  openedPopup = null;
+  dispatchContext({ target: paragraph, clientX: 150, clientY: 82, defaultPrevented: true });
+  assert.equal(openedPopup, null, "已有业务自定义右键（defaultPrevented=true）不得被全局文本菜单覆盖");
+  const insidePopupNode = { nodeType: 1, tagName: "BUTTON", closest: sel => sel.includes(".ui-popup") ? {} : null };
+  dispatchContext({ target: insidePopupNode, clientX: 150, clientY: 82 });
+  assert.equal(openedPopup, null, "已打开菜单内部右键不得嵌套弹出新菜单");
+  androidFlag = true;
+  const evAndroid = dispatchContext({ target: paragraph, clientX: 150, clientY: 82 });
+  assert.equal(openedPopup, null);
+  assert.equal(evAndroid.defaultPrevented, false, "Android 容器保留系统原生选字菜单");
+  androidFlag = false;
+  const evTouch = dispatchContext({ target: paragraph, clientX: 150, clientY: 82, pointerType: "touch" });
+  assert.equal(openedPopup, null);
+  assert.equal(evTouch.defaultPrevented, false, "触屏长按保留系统原生选字菜单");
+
+  // 2c) 普通 <input> 右键：剪切/复制/粘贴/全选、单行去换行、剪切复制失败不删词、密码框禁切/复、macOS 显示 ⌘
+  const inputEvents = [];
+  const textInput = {
+    nodeType: 1, tagName: "INPUT", type: "text", value: "hello world",
+    selectionStart: 0, selectionEnd: 5, readOnly: false, disabled: false, isConnected: true, hidden: false,
+    closest(sel) { return sel.includes("input") ? this : null; },
+    getBoundingClientRect: () => ({ left: 20, top: 20, right: 220, bottom: 56, width: 200, height: 36 }),
+    focus() {},
+    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+    setRangeText(rep, s, e, mode) {
+      this.value = this.value.slice(0, s) + rep + this.value.slice(e);
+      const pos = mode === "start" ? s : s + rep.length;
+      this.selectionStart = this.selectionEnd = pos;
+    },
+    select() { this.selectionStart = 0; this.selectionEnd = this.value.length; },
+    dispatchEvent(ev) { inputEvents.push(ev); },
+  };
+  platformName = "MacIntel";
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(openedPopup.anchor.menuOptions.map(o => [o.label, o.icon, o.shortcut, !!o.disabled, !!o.separatorBefore]))),
+    [
+      ["剪切", "eraser", "⌘X", false, false],
+      ["复制", "copy", "⌘C", false, false],
+      ["粘贴", "document", "⌘V", false, false],
+      ["全选", "allSessions", "⌘A", false, true],
+    ]
+  );
+  // 复制失败时剪切不得清空用户输入
+  clipboardCopyResult = false;
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(textInput.value, "hello world", "剪贴板写入失败时剪切必须保留原文本");
+  // 复制成功时剪切删除选区并派发 input 事件
+  clipboardCopyResult = true;
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(textInput.value, " world");
+  assert.equal(inputEvents.at(-1).inputType, "deleteByCut");
+  // 单行输入框粘贴自动移除换行符
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.equal(textInput.value, "line1line2 world", "单行 input 粘贴应去除换行符");
+  assert.equal(inputEvents.at(-1).inputType, "insertFromPaste");
+  // 全选
+  openedPopup.anchor.menuOptions[3].action();
+  assert.equal(textInput.selectionStart, 0);
+  assert.equal(textInput.selectionEnd, textInput.value.length);
+  // 密码输入框禁止剪切和复制
+  textInput.type = "password";
+  platformName = "Win32";
+  dispatchContext({ target: textInput, clientX: 60, clientY: 40 });
+  assert.equal(openedPopup.anchor.menuOptions[0].disabled, true, "密码框禁止剪切");
+  assert.equal(openedPopup.anchor.menuOptions[1].disabled, true, "密码框禁止复制");
+  assert.equal(openedPopup.anchor.menuOptions[2].disabled, false, "密码框允许粘贴");
+  // 剪贴板读取被浏览器拒绝时给出明确快捷键提示
+  clipboardReadResult = { ok: false, text: "" };
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.match(notices.at(-1).msg, /Ctrl\+V/);
+
+  // 2d) 聊天富文本输入框 #prompt：点击内联 Skill 仍命中编辑框、支持自定义粘贴钩子、不污染 aria-controls="skill-menu"
+  const promptAttrs = new Map([["contenteditable", "true"], ["aria-controls", "skill-menu"], ["aria-expanded", "false"]]);
+  const promptEvents = [];
+  const promptNode = {
+    nodeType: 1, tagName: "DIV", isConnected: true, hidden: false, disabled: false,
+    value: "abc", selectionStart: 1, selectionEnd: 2,
+    getAttribute: k => promptAttrs.get(k) ?? null,
+    setAttribute: (k, v) => promptAttrs.set(k, String(v)),
+    removeAttribute: k => promptAttrs.delete(k),
+    contains: () => true,
+    closest(sel) { return sel.includes("contenteditable") ? this : null; },
+    getBoundingClientRect: () => ({ left: 20, top: 500, right: 620, bottom: 580, width: 600, height: 80 }),
+    focus() {},
+    setRangeText(rep, s, e) { this.value = this.value.slice(0, s) + rep + this.value.slice(e); },
+    dispatchEvent(ev) { promptEvents.push(ev); },
+    handleContextMenuPaste: async () => ({ handled: true, text: "X\r\nY" }),
+  };
+  const inlineSkill = { nodeType: 1, tagName: "SPAN", closest: sel => sel.includes("contenteditable") ? promptNode : null };
+  selectionState = { isCollapsed: true, rangeCount: 0, removeAllRanges() {}, addRange() {} };
+  dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
+  await openedPopup.anchor.menuOptions[2].action();
+  assert.equal(promptNode.value, "aX\nYc", "#prompt 自定义粘贴钩子应按多行规范化换行并替换原选区");
+  assert.equal(promptEvents.at(-1).inputType, "insertFromPaste");
+  assert.equal(promptAttrs.get("aria-controls"), "skill-menu", "右键菜单不得覆盖 #prompt 原有 aria-controls");
+  disposeTextMenu();
+
+  // 3) 自适应二级子菜单（fitPopupSubmenu submenuAutoWidth）与全站右键收口契约核对
+  const subNode = { style: {}, dataset: {}, getBoundingClientRect: () => ({ width: 144, height: 72 }) };
+  const subCtx = rawVm.createContext({
+    activePopup: {
+      node: { getBoundingClientRect: () => ({ left: 100, right: 324, top: 100, bottom: 420 }) },
+      submenu: {
+        node: subNode, back: { hidden: false },
+        source: { isConnected: true, disabled: false, getBoundingClientRect: () => ({ top: 200, bottom: 232 }) },
+        option: { submenuWidth: 112, submenuAutoWidth: true },
+      },
+    },
+    closePopupSubmenu() {},
+    window: { innerWidth: 1280, innerHeight: 800, visualViewport: null },
+  });
+  rawVm.runInContext(sourceSection("function fitPopupSubmenu("), subCtx);
+  subCtx.fitPopupSubmenu();
+  assert.equal(subNode.style.width, "max-content");
+  assert.equal(subNode.style.minWidth, "112px");
+  assert.equal(subNode.style.left, "327px", "自适应复制子菜单优先向右贴父菜单 3px 展开");
+
+  assert.match(mediaMenuSrc, /popupWidth\s*=\s*COMPACT_CONTEXT_MENU_MIN_WIDTH/, "图片右键收口至 112px 紧凑下限");
+  assert.match(actionsSrc, /trigger\.popupWidth\s*=\s*112/, "文件树右键收口至 112px 紧凑下限");
+  assert.match(sessionToolsSrc, /tab\.popupWidth\s*=\s*112/, "标签页右键收口至 112px 紧凑下限");
+  assert.match(markdownSrc, /link\.popupWidth\s*=\s*112/, "正文文件引用右键收口至 112px 紧凑下限");
+  assert.match(listSrc, /submenuWidth:\s*112,\s*submenuAutoWidth:\s*true/, "侧栏复制二级子菜单开启 112px 自适应");
+  assert.match(listSrc, /projectMenu\.popupWidth\s*=\s*112/, "侧栏项目菜单补齐 112px 下限");
+  assert.match(queueSrc, /menu\.popupClassName\s*=\s*"queued-message-popup thread-row-popup"/, "排队消息菜单补齐 .thread-row-popup");
+  assert.match(queueSrc, /value:\s*"remove",\s*icon:\s*"trash",\s*danger:\s*true/, "排队消息删除项补齐危险语义");
+  assert.match(scheduledSrc, /menu\.popupClassName\s*=\s*"queued-message-popup thread-row-popup"/, "定时消息菜单补齐 .thread-row-popup");
+  assert.match(scheduledSrc, /value:\s*"remove",\s*icon:\s*"trash",\s*danger:\s*true/, "定时消息删除项补齐危险语义");
+  assert.match(sessionMenuSrc, /ui-menu session-related-menu session-related-menu-context thread-row-popup/, "侧边会话右键并入公共 .ui-menu.thread-row-popup 视觉");
+  assert.match(sessionMenuSrc, /actionMenu\.style\.width\s*=\s*"max-content"/, "侧边会话右键改为紧凑自适应宽度");
+  assert.match(appSrc, /installTextContextMenu\(\)/, "主工作区与侧边 iframe 挂载统一文本右键菜单");
+  assert.match(previewSrc, /installTextContextMenu\(\)/, "独立文件预览窗挂载统一文本右键菜单");
+  assert.doesNotMatch(desktopRs, /retain_context_menu_copy/, "桌面端 WebView2 彻底屏蔽原生系统右键菜单，不再放行原生 copy");
+  assert.match(desktopRs, /COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ[\s\S]*?allows_service_url/, "桌面端仅对受信任本机来源用户主动操作放行剪贴板读取");
+  assert.match(styleCss, /\.menu-shortcut\{[^}]*font-size:var\(--menu-description-font-size\)/, "公共样式包含方案 B 快捷键提示规则");
+  assert.match(popupSrc, /option\.shortcut \|\| ""/, "弹层签名包含快捷键字段防止原位复用漏更新");
+});
 test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
   // 1. 动态能力探测（antigravityCommandSupported：优先按会话工作区隔离能力，避免同实例其他项目缓存覆盖）
   const capCtx = vm.createContext({

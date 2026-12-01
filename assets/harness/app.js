@@ -5,6 +5,7 @@
 import { configureAndroidDiagnostics } from "./diagnostics.js";
 import { installAndroidClickHapticFeedback, postPlatformMessage } from "./platform.js";
 import { registerAppMenuCloser } from "./ui/popup.js";
+import { installTextContextMenu } from "./ui/text-context-menu.js";
 import { registerActions } from "./core/actions.js";
 import { session } from "./core/state.js";
 import { api } from "./features/api.js";
@@ -77,6 +78,7 @@ startAppearance();
 installLocalFileOpenListener();
 installComposerMenuViewportListeners();
 installGlobalInputHandlers();
+installTextContextMenu();
 installBackNavigationHandlers();
 registerAppMenuCloser(closeComposerMenus);
 installMarkdownRefresh();

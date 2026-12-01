@@ -1,7 +1,7 @@
 // AGY 官方 ACP 表单：选项显示名称与原值分开，答案保留每题的字段身份和原生类型。
 import { createButton } from "../ui/button.js";
 import { element } from "../ui/dom.js";
-import { createTextInput } from "../ui/input.js";
+import { createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 
 export function elicitationContent(questions, draft) {
@@ -89,14 +89,15 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
           inputMode: question.kind === "integer" ? "numeric" : "decimal",
           className: "question-input",
         })
-        : element("textarea");
+        : createTextarea({
+          rows: 1,
+          ariaLabel: title,
+          value: String(draft.get(question.id) ?? ""),
+          placeholder: question.required ? "填写回答…" : "可留空",
+          // 单行问答文本框使用 36px 紧凑起高类，避免被 .ui-textarea 默认 84px 撑高。
+          className: "elicitation-text-input",
+        });
       input.setAttribute("aria-required", String(question.required));
-      if (!numeric) {
-        input.setAttribute("aria-label", title);
-        input.value = String(draft.get(question.id) ?? "");
-        input.placeholder = question.required ? "填写回答…" : "可留空";
-        input.rows = 1;
-      }
       input.oninput = () => draft.set(question.id, input.value);
       field.append(input);
     }

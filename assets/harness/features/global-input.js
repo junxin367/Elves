@@ -50,6 +50,16 @@ export function installGlobalInputHandlers() {
         && !event.relatedTarget?.closest?.("#model-button,#model-settings")) checkModelMenuFocus();
   });
   window.addEventListener("blur", checkModelMenuFocus);
+  // 输入框右键打开上下文菜单后焦点仍停留在输入框内；在捕获阶段优先收起 activePopup，
+  // 防止冒泡阶段先销毁历史消息编辑器或清空搜索词并阻断冒泡导致弹层悬空不关。
+  // 若展开了二级子菜单且事件落在当前弹层内，则放行给 ui/popup.js 仅关闭子菜单。
+  document.addEventListener("keydown", event => {
+    if (event.isComposing || event.key !== "Escape" || !activePopup) return;
+    if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation?.();
+    closePopup(true);
+  }, { capture: true });
   document.addEventListener("keydown", event => {
     if (event.isComposing) return;
     if (!$(".workspace[hidden]") && handleSideThreadShortcut(event)) return;

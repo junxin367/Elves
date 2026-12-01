@@ -3,7 +3,7 @@
 import { createButton } from "../ui/button.js";
 import { confirmAction } from "../ui/dialog.js";
 import { $, element } from "../ui/dom.js";
-import { createTextInput } from "../ui/input.js";
+import { createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
 import { connected, session, thread } from "../core/state.js";
 import { renderQueueArea, renderSidebar } from "../core/actions.js";
@@ -39,11 +39,15 @@ function renderAsyncQuestion(card, request, requestThreadId) {
     const options = (question.options || []).map(option => option.label);
     if (!draft.has(question.id)) draft.set(question.id, options[0] || "");
     const choices = element("div", "async-question-options");
-    const input = element("textarea", "async-question-input");
     // 用户要求问答菜单紧凑：自由回答默认一行，与 CSS 的 34px 最小高度配合，仍可输入多行或手动拉高。
-    input.rows = 1; input.placeholder = options.length ? "或输入其他回答…" : "输入你的回答…";
-    input.setAttribute("aria-label", `${question.question || question.header}：其他回答`);
-    input.value = options.includes(draft.get(question.id)) ? "" : draft.get(question.id);
+    const input = createTextarea({
+      rows: 1,
+      placeholder: options.length ? "或输入其他回答…" : "输入你的回答…",
+      ariaLabel: `${question.question || question.header}：其他回答`,
+      value: options.includes(draft.get(question.id)) ? "" : draft.get(question.id),
+      disabled: !allowed || !!submissionState,
+      className: "async-question-input",
+    });
     for (const [optionIndex, option] of (question.options || []).entries()) {
       const label = element("label", "async-question-option");
       const radio = element("input"); radio.type = "radio";
@@ -215,10 +219,12 @@ export function renderApprovals() {
           }));
         if (options.some(option => option.action === "feedback")) {
           const draft = blockingApprovalDraft(requestThreadId, request);
-          const feedback = element("textarea", "plan-feedback");
-          feedback.placeholder = "告诉 Claude 需要修改什么";
-          feedback.setAttribute("aria-label", "计划修改意见");
-          feedback.value = draft.get("feedback") || "";
+          const feedback = createTextarea({
+            placeholder: "告诉 Claude 需要修改什么",
+            ariaLabel: "计划修改意见",
+            value: draft.get("feedback") || "",
+            className: "plan-feedback",
+          });
           feedback.oninput = () => draft.set("feedback", feedback.value);
           card.append(feedback);
           actions.append(createButton({
@@ -338,8 +344,12 @@ export function renderApprovals() {
       }
     } else if (request.method === "mcpServer/elicitation/request" && ["form", "openai/form"].includes(request.params?.mode)) {
       const draft = blockingApprovalDraft(requestThreadId, request);
-      const input = element("textarea"); input.placeholder = "按请求的 JSON 格式填写回答"; input.setAttribute("aria-label", "工具询问回答");
-      input.value = draft.get("content") || "";
+      const input = createTextarea({
+        mono: true,
+        placeholder: "按请求的 JSON 格式填写回答",
+        ariaLabel: "工具询问回答",
+        value: draft.get("content") || "",
+      });
       input.oninput = () => draft.set("content", input.value);
       card.append(input);
       actions.append(

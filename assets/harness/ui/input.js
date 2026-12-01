@@ -570,3 +570,56 @@ export function createSearchInput({
     onClear,
   });
 }
+
+/**
+ * 为已存在的 <textarea> 补齐统一 .ui-textarea 样式（可选等宽 .ui-textarea--mono）与通用属性。
+ */
+export function applyTextarea(textarea, {
+  mono = false,
+  className = "",
+  ariaInvalid = null,
+} = {}) {
+  if (!textarea) return null;
+  const tokens = ["ui-textarea"];
+  if (mono) tokens.push("ui-textarea--mono");
+  if (className) tokens.push(className);
+  textarea.className = joinUnitClasses(textarea.className || "", tokens);
+  if (ariaInvalid != null) setUnitAttr(textarea, "aria-invalid", String(Boolean(ariaInvalid)));
+  return textarea;
+}
+
+/**
+ * 创建符合 DESIGN.md 的统一多行文本框（支持默认/等宽变体、单圈 1px 内描边焦点与错误态）。
+ */
+export function createTextarea({
+  id = "",
+  name = "",
+  value = "",
+  placeholder = "",
+  ariaLabel = "",
+  ariaDescribedBy = "",
+  ariaInvalid = null,
+  rows = null,
+  maxLength = null,
+  disabled = false,
+  readOnly = false,
+  required = false,
+  spellcheck = null,
+  mono = false,
+  className = "",
+} = {}) {
+  const textarea = createUnitNode("textarea", "");
+  if (id) textarea.id = id;
+  if (name) textarea.name = name;
+  if (ariaLabel) setUnitAttr(textarea, "aria-label", ariaLabel);
+  if (ariaDescribedBy) setUnitAttr(textarea, "aria-describedby", ariaDescribedBy);
+  if (value != null) textarea.value = String(value);
+  if (placeholder) textarea.placeholder = placeholder;
+  if (rows != null) textarea.rows = rows;
+  if (maxLength != null) textarea.maxLength = maxLength;
+  if (disabled) textarea.disabled = true;
+  if (readOnly) textarea.readOnly = true;
+  if (required) textarea.required = true;
+  if (spellcheck != null) textarea.spellcheck = spellcheck;
+  return applyTextarea(textarea, { mono, className, ariaInvalid });
+}

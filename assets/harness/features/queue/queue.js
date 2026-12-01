@@ -370,7 +370,10 @@ function renderQueuedMessages(messages, previous = null) {
     menu.setAttribute("aria-haspopup", "menu");
     menu.setAttribute("aria-expanded", "false");
     menu.disabled = unavailable || thread?.backend === "claude" && accepted;
-    menu.popupClassName = "queued-message-popup";
+    // 方案 B 收口：补齐 .thread-row-popup 统一图标色（--muted）及 112px 紧凑自适应宽度，删除项统一危险语义色。
+    menu.popupClassName = "queued-message-popup thread-row-popup";
+    menu.popupWidth = 112;
+    menu.popupAutoWidth = true;
     menu.menuOptions = [
       ...(!compact ? [{
         label: "编辑消息",
@@ -383,6 +386,7 @@ function renderQueuedMessages(messages, previous = null) {
         label: accepted ? "移除已发送记录" : "删除排队消息",
         value: "remove",
         icon: "trash",
+        danger: true,
         action: () => void removeQueuedMessage(threadId, messageId)
       }
     ];
@@ -394,6 +398,7 @@ function renderQueuedMessages(messages, previous = null) {
     };
     row.oncontextmenu = event => {
       event.preventDefault();
+      event.stopPropagation?.();
       if (thread?.backend === "claude" && (thread.capabilities?.remoteQueue !== true || accepted)) return;
       if (queueDrag || event.target.closest(".queued-drag-handle")) return;
       openPopup(menu, { position: { x: event.clientX, y: event.clientY } });

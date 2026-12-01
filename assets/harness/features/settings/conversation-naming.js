@@ -5,6 +5,7 @@ import { icon } from "../../ui/icons.js";
 import { createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
+import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { notice } from "../../ui/notice.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { mutate, saveSharedSettings } from "../../core/actions.js";
@@ -48,11 +49,7 @@ export function mountConversationNaming(page) {
     const node = element("section", "appearance-section");
     node.append(element("h4", "", label), content); return node;
   };
-  const switchControl = label => {
-    const input = element("input", "appearance-notification-switch");
-    input.type = "checkbox"; input.setAttribute("role", "switch"); input.setAttribute("aria-label", label);
-    return input;
-  };
+  const switchControl = label => createSwitch({ ariaLabel: label });
   const enabled = switchControl(namingLabels.enabled), refresh = switchControl(namingLabels.refresh);
   const instances = selectControl("conversation-naming-instance", namingLabels.instance, [], "", "instance-settings-select",
     option => {
@@ -149,7 +146,8 @@ export function mountConversationNaming(page) {
   function restore() {
     base = structuredClone(sharedSettingsState.settings); draft = structuredClone(base.conversationNaming);
     revision = sharedSettingsState.revision; epoch = sharedSettingsState.epoch;
-    enabled.checked = draft.enabled; refresh.checked = draft.refreshEnabled;
+    setSwitchState(enabled, { checked: Boolean(draft.enabled) });
+    setSwitchState(refresh, { checked: Boolean(draft.refreshEnabled) });
     length.value = String(draft.maxTitleChars); interval.value = String(draft.refreshEveryMessages);
     characters.value = String(draft.refreshAfterChars);
     renderInstances(); renderModels(); sync();
@@ -318,8 +316,16 @@ export function mountConversationNaming(page) {
       if (alive()) status.textContent = `${error.message} 修改内容已保留，请核对其他客户端的设置。`;
     } finally { if (alive()) { saving = false; sync(); } }
   }
-  enabled.onchange = () => { draft.enabled = enabled.checked; sync(); };
-  refresh.onchange = () => { draft.refreshEnabled = refresh.checked; sync(); };
+  enabled.onchange = () => {
+    setSwitchState(enabled, { checked: Boolean(enabled.checked) });
+    draft.enabled = enabled.checked;
+    sync();
+  };
+  refresh.onchange = () => {
+    setSwitchState(refresh, { checked: Boolean(refresh.checked) });
+    draft.refreshEnabled = refresh.checked;
+    sync();
+  };
   instances.onchange = () => {
     draft.instanceId = instances.value; draft.model = ""; status.textContent = ""; void readNamingModels(); sync();
   };

@@ -2,11 +2,14 @@
 
 import { isAndroidContainer } from "../../platform.js";
 import { createButton } from "../../ui/button.js";
-import { $, button, element } from "../../ui/dom.js";
+import { createModalDialog } from "../../ui/dialog.js";
+import { $, element } from "../../ui/dom.js";
+import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
+import { createSwitch } from "../../ui/switch.js";
 import { closeComposerMenus, updateComposer } from "../../core/actions.js";
 import { busy, selectionVersion, session, stopping, turns } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
@@ -72,44 +75,38 @@ export async function openPromptOptimizationSettings() {
   }
   if (promptOptimizationSettingsDialog?.isConnected) { promptOptimizationSettingsDialog.focus(); return; }
   closePopup(); closeComposerMenus();
-  const scope = privateInputScope(session), dialog = element("dialog", "prompt-optimization-settings");
-  dialog.id = "prompt-optimization-settings";
-  dialog.setAttribute("aria-label", "提示词优化设置");
-  const header = element("header", "prompt-optimization-settings-header");
-  const heading = element("div"), supplier = element("small", "muted", "正在读取设置…");
-  heading.append(element("h2", "", "提示词优化"), supplier);
-  const close = button("×", "关闭提示词优化设置", () => { if (!saving) dialog.close(); }, "icon-button");
-  header.append(heading, close);
-  const body = element("div", "prompt-optimization-settings-body");
-  const status = element("p", "prompt-optimization-settings-status muted", "正在读取设置…");
-  status.setAttribute("role", "status");
-  const footer = element("footer", "prompt-optimization-settings-footer");
-  const cancel = createButton({ label: "取消", accessibleLabel: "取消修改", variant: "secondary", onClick: () => { if (!saving) dialog.close(); } });
-  const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", disabled: true, onClick: () => void persist() });
-  footer.append(cancel, save); dialog.append(header, body, status, footer);
+  const scope = privateInputScope(session);
   let saving = false, draft = null, revision = "", activeStyle = "", textarea = null;
   let modelControl = null, effortControl = null, styleControl = null, contextControl = null;
+  const modal = createModalDialog({
+    id: "prompt-optimization-settings",
+    title: "提示词优化",
+    subtitle: "正在读取设置…",
+    ariaLabel: "提示词优化设置",
+    className: "prompt-optimization-settings",
+    headClassName: "prompt-optimization-settings-header",
+    bodyClassName: "prompt-optimization-settings-body",
+    footClassName: "prompt-optimization-settings-footer",
+    closeLabel: "关闭提示词优化设置",
+    // 遵循 DESIGN.md 第 87 条：表单类弹窗禁止点击遮罩直接关闭，避免误触丢失提示词编辑草稿。
+    closeOnBackdrop: false,
+    closeMenusOnOpen: false,
+    canClose: () => !saving,
+    onClose: () => {
+      if (promptOptimizationSettingsDialog === modal.dialog) promptOptimizationSettingsDialog = null;
+    },
+  });
+  const { dialog, subtitle: supplier, closeButton: close, body, foot: footer } = modal;
+  const status = element("p", "prompt-optimization-settings-status muted", "正在读取设置…");
+  status.setAttribute("role", "status");
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消修改", variant: "secondary", onClick: () => modal.requestClose("cancel") });
+  const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", disabled: true, onClick: () => void persist() });
+  footer.append(cancel, save);
+  dialog.insertBefore(status, footer);
   const current = () => dialog.isConnected && promptOptimizationSettingsDialog === dialog
     && session && privateInputScope(session) === scope && !session.readOnly;
-  dialog.oncancel = event => {
-    event.preventDefault();
-    if (activePopup?.trigger.closest("dialog") === dialog) closePopup(true);
-    else if (!saving) dialog.close();
-  };
-  let backdrop = false;
-  const outside = event => {
-    const box = dialog.getBoundingClientRect();
-    return event.target === dialog && (event.clientX < box.left || event.clientX > box.right
-      || event.clientY < box.top || event.clientY > box.bottom);
-  };
-  dialog.onpointerdown = event => { backdrop = outside(event); };
-  dialog.onclick = event => { if (backdrop && outside(event) && !saving) dialog.close(); backdrop = false; };
-  dialog.onclose = () => {
-    if (activePopup?.trigger.closest("dialog") === dialog) closePopup();
-    if (promptOptimizationSettingsDialog === dialog) promptOptimizationSettingsDialog = null;
-    dialog.remove();
-  };
-  document.body.append(dialog); promptOptimizationSettingsDialog = dialog; dialog.showModal();
+  promptOptimizationSettingsDialog = dialog;
+  modal.open();
   async function persist() {
     if (!current() || saving || !draft || save.disabled) return;
     draft.prompts[activeStyle] = textarea.value;
@@ -181,10 +178,10 @@ export async function openPromptOptimizationSettings() {
     syncEffort(draft.reasoningEffort);
     modelControl.onchange = () => syncEffort(effortControl.value);
     styleControl = selectControl("prompt-optimization-style", "优化风格", definitions, draft.style);
-    contextControl = element("input", "appearance-notification-switch");
-    contextControl.type = "checkbox"; contextControl.checked = draft.includeRecentContext;
-    contextControl.setAttribute("role", "switch");
-    contextControl.setAttribute("aria-label", "优化时附带最近一轮上下文");
+    contextControl = createSwitch({
+      checked: Boolean(draft.includeRecentContext),
+      ariaLabel: "优化时附带最近一轮上下文",
+    });
     const context = element("label", "prompt-optimization-context");
     context.append(element("span", "", "优化时附带"), contextControl);
     field("模型", modelControl); field("思考深度", effortControl);
@@ -196,8 +193,7 @@ export async function openPromptOptimizationSettings() {
       onClick: () => { textarea.value = data.defaults.prompts[activeStyle]; textarea.focus(); },
     });
     promptHeader.append(promptTitle, reset);
-    textarea = element("textarea"); textarea.spellcheck = false;
-    textarea.maxLength = 40000;
+    textarea = createTextarea({ mono: true, spellcheck: false, maxLength: 40000 });
     const switchStyle = () => {
       if (activeStyle) draft.prompts[activeStyle] = textarea.value;
       activeStyle = styleControl.value;

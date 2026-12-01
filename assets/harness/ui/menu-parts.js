@@ -7,6 +7,9 @@ import { icon } from "./icons.js";
 // 窄视口仍由定位逻辑按视口宽度减两侧各 8px 安全边距收窄。
 export const MODEL_MENU_MIN_WIDTH = 250;
 export const MODEL_MENU_MAX_WIDTH = 350;
+// 用户选定右键/复制菜单方案 B：紧凑上下文菜单统一按内容自适应（width: max-content），
+// 最小下限收口至 112px（替代原先零散的 172px / 200px / 240px / 180px 硬编码宽度），避免短文案右侧留白过宽。
+export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
 
 export function configureModelMenuWidth(trigger) {
   trigger.popupWidth = MODEL_MENU_MIN_WIDTH;
@@ -58,7 +61,8 @@ export function shouldShowMenuSearch(mode = "off", candidateCount = 0, wasVisibl
 
 export function createMenuItem({
   label, accessibleLabel = label, description, descriptionPlacement = "below",
-  icon: iconName, renderIcon, role = "menuitem", selected = null, showCheck = selected !== null,
+  icon: iconName, renderIcon, shortcut = "", ariaKeyShortcuts = "",
+  role = "menuitem", selected = null, showCheck = selected !== null,
   checkmark = "✓", disabled = false, danger = false, submenu = false, action,
   className = "", labelClassName = "", descriptionClassName = "", labelTag = "span"
 }) {
@@ -67,6 +71,7 @@ export function createMenuItem({
   }, `menu-item${danger ? " menu-item-danger" : ""} ${className}`.trim());
   node.disabled = !!disabled;
   node.setAttribute("role", role);
+  if (ariaKeyShortcuts) node.setAttribute("aria-keyshortcuts", ariaKeyShortcuts);
   if (selected !== null) node.setAttribute(role === "option" ? "aria-selected" : "aria-checked", String(selected));
   appendMenuIcon(node, iconName, renderIcon);
   const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
@@ -78,6 +83,12 @@ export function createMenuItem({
     labels.append(detail);
   }
   node.append(labels);
+  if (shortcut) {
+    // 方案 B 右侧快捷键提示：视觉复用 --menu-description-font-size 与 --muted，读屏侧通过 aria-keyshortcuts 暴露。
+    const hint = element("span", "menu-shortcut", shortcut);
+    hint.setAttribute("aria-hidden", "true");
+    node.append(hint);
+  }
   if (showCheck) {
     // 用户要求勾号与文字等大，并保留未选中时的占位；优先事项仍可传入既有“√”符号。
     const check = element("span", "choice-check menu-check", selected ? checkmark || "✓" : "");

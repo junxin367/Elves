@@ -1,9 +1,10 @@
 // 目标状态：渲染目标状态与目标编辑器，提交目标编辑、状态修改与删除并核对回执；计时、编辑草稿与回执状态在 goal/state.js。
 
 import { createButton } from "../../ui/button.js";
-import { confirmAction } from "../../ui/dialog.js";
+import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { reloadThread } from "../../core/actions.js";
 import { connected, selectedId, session, thread } from "../../core/state.js";
@@ -228,32 +229,39 @@ function renderGoalEditor(goal, pendingRecord) {
     return;
   }
 
-  const trigger = document.activeElement;
-  dialog = element("dialog", "goal-edit-dialog");
-  dialog.id = "goal-edit-dialog";
-  dialog.dataset.threadId = draft.threadId;
-  dialog.setAttribute("aria-labelledby", "goal-edit-title");
-  const heading = element("div", "goal-edit-heading");
   const controlPending = pendingRecord && (pendingRecord.payload.operation ?? "edit") !== "edit";
-  const title = element("h2", "", controlPending ? "核对目标操作" : "编辑目标");
-  title.id = "goal-edit-title";
-  const close = button("", "关闭目标编辑并取消草稿", cancelGoalEdit, "icon-button goal-edit-close");
-  close.append(icon("close"));
-  heading.append(title, close);
-  const scroll = element("div", "goal-edit-scroll");
+  const modal = createModalDialog({
+    id: "goal-edit-dialog",
+    title: controlPending ? "核对目标操作" : "编辑目标",
+    titleId: "goal-edit-title",
+    className: "goal-edit-dialog",
+    headClassName: "goal-edit-heading",
+    bodyClassName: "goal-edit-scroll",
+    footClassName: "goal-edit-actions",
+    closeLabel: "关闭目标编辑并取消草稿",
+    closeClassName: "goal-edit-close",
+    closeOnBackdrop: true,
+    closeMenusOnOpen: false,
+    nativeBack: false,
+    onRequestClose: cancelGoalEdit,
+  });
+  dialog = modal.dialog;
+  dialog.dataset.threadId = draft.threadId;
+  const { title, body: scroll, foot: actions } = modal;
   const field = element("div", "goal-edit-field");
-  const input = element("textarea", "goal-edit-input");
-  input.id = "goal-edit-input";
-  input.value = draft.objective;
-  input.maxLength = isClaude() ? 4000 : 16 * 1024;
-  input.rows = 4;
-  input.setAttribute("aria-label", "目标内容");
+  const input = createTextarea({
+    id: "goal-edit-input",
+    value: draft.objective,
+    maxLength: isClaude() ? 4000 : 16 * 1024,
+    rows: 4,
+    ariaLabel: "目标内容",
+    className: "goal-edit-input",
+  });
   const count = element("span", "goal-edit-count muted");
   field.append(input, count);
   const status = element("div", "goal-edit-status muted");
   status.hidden = true;
   scroll.append(field, status);
-  const actions = element("div", "goal-edit-actions");
   const receiptActions = element("div", "goal-edit-receipt-actions");
   const primaryActions = element("div", "goal-edit-primary-actions");
   const revert = createButton({
@@ -291,8 +299,6 @@ function renderGoalEditor(goal, pendingRecord) {
   receiptActions.append(check, unlock);
   primaryActions.append(revert, cancel, save);
   actions.append(receiptActions, primaryActions);
-  dialog.append(heading, scroll, actions);
-  document.body.append(dialog);
 
   const sync = (currentGoal = thread?.goal, currentRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null) => {
     const bytes = new TextEncoder().encode(input.value.trim()).byteLength;
@@ -332,27 +338,7 @@ function renderGoalEditor(goal, pendingRecord) {
     }
   };
   dialog.goalEditorSync = sync;
-  let backdropPressed = false;
-  const onBackdrop = event => {
-    const box = dialog.getBoundingClientRect();
-    return event.target === dialog && (event.clientX < box.left || event.clientX > box.right
-      || event.clientY < box.top || event.clientY > box.bottom);
-  };
-  dialog.onpointerdown = event => { backdropPressed = onBackdrop(event); };
-  dialog.onpointermove = event => { if (!onBackdrop(event)) backdropPressed = false; };
-  dialog.onpointercancel = () => { backdropPressed = false; };
-  dialog.onpointerup = event => {
-    if (backdropPressed && onBackdrop(event)) cancelGoalEdit();
-    backdropPressed = false;
-  };
-  dialog.oncancel = event => { event.preventDefault(); cancelGoalEdit(); };
-  dialog.onclose = () => {
-    dialog.remove();
-    document.body.classList.toggle("modal-open", !!document.querySelector("dialog[open]"));
-    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus();
-  };
-  document.body.classList.add("modal-open");
-  dialog.showModal();
+  modal.open();
   sync(goal, pendingRecord);
   if (!input.disabled) input.focus();
 }

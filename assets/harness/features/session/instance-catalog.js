@@ -2,6 +2,7 @@
 
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
+import { createSwitch } from "../../ui/switch.js";
 import { loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
 import { creating, nativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
@@ -95,10 +96,11 @@ export function renderSessionInstances() {
       const copy = element("span", "appearance-environment-copy");
       copy.append(element("strong", "", instance.label), element("small", "muted", instance.status || "可接入"));
       if (instance.executable) copy.append(element("small", "muted session-instance-path", instance.executable));
-      const control = element("input", "appearance-notification-switch");
-      control.type = "checkbox"; control.setAttribute("role", "switch");
-      control.dataset.instanceId = instance.id; control.setAttribute("aria-label", `显示此实例：${instance.label}`);
-      control.checked = sessionInstanceEnabled(instance.id);
+      const control = createSwitch({
+        checked: sessionInstanceEnabled(instance.id),
+        ariaLabel: `显示此实例：${instance.label}`,
+      });
+      control.dataset.instanceId = instance.id;
       control.onchange = () => {
         void setInstanceDisplay(instance.id, control.checked).catch(error => { notice(error.message, true); renderSessionInstances(); });
       };

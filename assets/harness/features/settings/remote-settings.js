@@ -4,6 +4,7 @@ import { applyButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $ } from "../../ui/dom.js";
 import { setSelectOptions } from "../../ui/select.js";
+import { applySwitch, setSwitchState } from "../../ui/switch.js";
 import { connected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
@@ -225,9 +226,8 @@ export function mountClaudeRecapSettings({
   const copy = element("span", "appearance-environment-copy");
   copy.append(element("strong", "", "离开期间回顾"),
     element("small", "muted", "离开后返回时自动回顾会话进展；关闭后保留已有回顾。"));
-  const control = element("input", "appearance-notification-switch");
-  control.id = "claude-recap-enabled"; control.type = "checkbox";
-  control.setAttribute("role", "switch"); control.setAttribute("aria-label", "离开期间回顾");
+  const control = applySwitch(element("input"), { ariaLabel: "离开期间回顾" });
+  control.id = "claude-recap-enabled";
   const status = element("p", "appearance-hint claude-recap-status", "连接远程服务后可读取 Claude 配置。");
   status.id = "claude-recap-status"; status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   control.setAttribute("aria-describedby", status.id);
@@ -241,10 +241,12 @@ export function mountClaudeRecapSettings({
     element("p", "appearance-hint", "与所选实例的 Claude CLI 共用设置，CLI 重新加载配置后生效。项目或启动参数的同名设置优先。"),
     status, actions);
   function sync() {
-    control.checked = current?.enabled === true;
-    control.indeterminate = !current;
-    control.disabled = !alive() || !current || loading || saving || needsRead || readOnly() || current.readOnly === true;
-    control.setAttribute("aria-busy", String(loading || saving));
+    setSwitchState(control, {
+      checked: current?.enabled === true,
+      indeterminate: !current,
+      disabled: !alive() || !current || loading || saving || needsRead || readOnly() || current.readOnly === true,
+      busy: loading || saving,
+    });
     instances.disabled = loading || saving || !selected;
     reload.disabled = !alive() || loading || saving;
   }

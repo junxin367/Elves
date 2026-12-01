@@ -9,6 +9,7 @@ import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createActionInput, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
+import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { formatDateTime, formatTimeOnly } from "../format.js";
 import { api } from "./api.js";
 
@@ -113,20 +114,14 @@ function formatError(error) {
 
 function createSwitchControl(label, onChange) {
   const wrap = element("label", "remote-switch-label");
-  const input = element("input", "appearance-notification-switch");
-  input.type = "checkbox";
-  input.setAttribute("role", "switch");
-  input.setAttribute("aria-label", label);
+  const input = createSwitch({ ariaLabel: label, onChange });
   const text = element("span", "remote-switch-text", "已停用");
-  input.addEventListener("change", () => onChange(input.checked));
   wrap.append(input, text);
   return {
     wrap,
     input,
     setState(checked, disabled, activeLabel = "已启用", inactiveLabel = "已停用") {
-      input.checked = Boolean(checked);
-      input.setAttribute("aria-checked", String(Boolean(checked)));
-      input.disabled = Boolean(disabled);
+      setSwitchState(input, { checked: Boolean(checked), disabled: Boolean(disabled) });
       text.textContent = checked ? activeLabel : inactiveLabel;
     }
   };

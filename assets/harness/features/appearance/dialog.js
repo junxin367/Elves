@@ -16,6 +16,7 @@ import { applyUnitInput, createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
+import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
 import { connected, creating, session } from "../../core/state.js";
 import { api } from "../api.js";
@@ -382,7 +383,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div class="appearance-card appearance-instructions-card">
     <!-- 用户要求只选择实例并编辑用户级全局指令；菜单仅由 Select 本体触发，路径与 Select 同行显示在右侧。 -->
     <div class="instruction-selectors"><div class="instruction-selector-field"><span>会话实例</span><div id="instruction-instance-slot"></div></div><p id="instruction-path" class="appearance-hint instruction-path"></p></div>
-    <textarea id="instruction-content" class="instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea>
+    <textarea id="instruction-content" class="ui-textarea ui-textarea--mono instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea>
     <!-- 用户要求提示替换操作栏左侧的原描述，不另占一行；没有提示时恢复描述，按钮仍在右侧。 -->
     <div class="instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button><button id="instruction-save" type="button" class="ui-button ui-button--primary ui-button--md primary" disabled>保存指令</button></div></div>
     </div></section>
@@ -619,13 +620,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     const addSwitch = (key, label, destination) => {
       const row = element("label", "appearance-notification-row");
       const text = element("span", "", label);
-      const control = document.createElement("input");
-      control.type = "checkbox";
-      control.className = "appearance-notification-switch";
-      control.setAttribute("role", "switch");
-      control.setAttribute("aria-label", label);
+      const control = createSwitch({ ariaLabel: label, disabled: true });
       control.dataset.notificationSetting = key;
-      control.disabled = true;
       row.append(text, control);
       destination.append(row);
       controls.set(key, control);
@@ -692,7 +688,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       rows.hidden = false;
       rows.removeAttribute("aria-busy");
       for (const [key, control] of controls) {
-        control.checked = state.settings[key];
+        setSwitchState(control, { checked: Boolean(state.settings[key]) });
       }
       setBusy(notificationOperations > 0);
       const permissionText = {
@@ -754,7 +750,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     const saveSetting = async (key, enabled) => {
       if (!isCurrent() || !state || notificationOperations) return;
       const oldValue = state.settings[key];
-      controls.get(key).checked = oldValue;
+      setSwitchState(controls.get(key), { checked: Boolean(oldValue) });
       beginNotificationOperation();
       let saveCompleted = false;
       try {

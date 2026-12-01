@@ -12,7 +12,13 @@ export function notice(message, error = false, owner = null) {
   node.className = `visible${error ? " error" : ""}`;
   if (typeof node.showPopover === "function") {
     node.setAttribute("popover", "manual");
-    if (!node.matches(":popover-open")) node.showPopover();
+    // 若模态 dialog 在前一条提示尚在显示时打开，重新置顶 popover 避免“图片已复制”等提示被压在 dialog 之下。
+    if (node.matches(":popover-open")) {
+      if (document.querySelector?.("dialog[open]")) {
+        node.hidePopover();
+        node.showPopover();
+      }
+    } else node.showPopover();
   }
   clearTimeout(notice.timer);
   notice.timer = setTimeout(hideNotice, 6500);
