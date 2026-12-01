@@ -2303,7 +2303,14 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-tools-image-link{display:block;border:1px solid var(--line);border-radius:8px;background:var(--side);overflow:hidden}
 .session-tools-image-link>img{display:block;max-width:100%;width:auto;max-height:240px;margin:auto;object-fit:contain}
 @media(max-width:760px){
-  .session-tools-heading{padding-inline:12px}
+  /* 用户确认手机端变更/文件等全屏工具页顶栏采用紧凑等高布局（方案 A）：
+     gap 收紧至 6px，左留白 12px 对齐正文、右留白 8px 抵消无框“返回”按钮内边距；
+     返回按钮按 DESIGN.md 32px 紧凑档设为 48×32px（宽 = 1.5×高，每侧 5px 内边距），
+     与 32×32px 刷新纯图标按钮严格同行等高，顶栏最小高度仍保持 48px 与主会话顶栏对齐。 */
+  .session-tools-heading{gap:6px;padding-inline:12px 8px}
+  .session-tools-heading-copy{gap:3px}
+  .session-tools-heading-location{gap:6px}
+  .session-tools-back{--ui-button-height:32px;--ui-button-pad-x:5px;min-width:48px;height:32px;min-height:32px;padding:0 5px}
   .conversation-header,.session-tools-heading{min-height:48px;padding-block:3px}
   .thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:.85714rem}
   .thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.64286rem}

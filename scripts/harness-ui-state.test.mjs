@@ -7666,6 +7666,11 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
   assert.match(css, /\.session-related-menu-heading\{[^}]*font-size:var\(--menu-description-font-size\)/);
   assert.match(css, /\.session-related-menu-item\.session-related-menu-heading-action\{[^}]*font-size:var\(--menu-description-font-size\)/);
   assert.doesNotMatch(css, /\.session-related-menu-item\.session-related-menu-thread[^{]*\{font-size:calc\(var\(--font-size\) - 1px\)\}/);
+  // 手机端变更/文件等全屏工具页顶栏采用方案 A 紧凑等高布局：gap 6px、左 12px 右 8px、返回按钮 48×32px 与 32×32px 刷新按钮同行等高
+  assert.match(
+    css,
+    /@media\(max-width:760px\)\{[^@]*\.session-tools-heading\{gap:6px;padding-inline:12px 8px\}[^@]*\.session-tools-heading-copy\{gap:3px\}[^@]*\.session-tools-heading-location\{gap:6px\}[^@]*\.session-tools-back\{--ui-button-height:32px;--ui-button-pad-x:5px;min-width:48px;height:32px;min-height:32px;padding:0 5px\}/,
+  );
 });
 
 test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 350px 自适应上限", async () => {
