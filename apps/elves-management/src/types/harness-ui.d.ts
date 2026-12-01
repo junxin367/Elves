@@ -180,6 +180,76 @@ declare module "@harness-ui/input.js" {
       leadingIcon?: boolean;
     },
   ): SearchInputHandle;
+  export interface ApplyTextareaOptions {
+    mono?: boolean;
+    className?: string;
+    ariaInvalid?: boolean | null;
+  }
+  export function applyTextarea(
+    textarea: HTMLTextAreaElement | null,
+    options?: ApplyTextareaOptions,
+  ): HTMLTextAreaElement | null;
+  export function createTextarea(
+    options?: ApplyTextareaOptions & {
+      id?: string;
+      name?: string;
+      value?: string;
+      placeholder?: string;
+      ariaLabel?: string;
+      ariaDescribedBy?: string;
+      rows?: number | null;
+      maxLength?: number | null;
+      disabled?: boolean;
+      readOnly?: boolean;
+      required?: boolean;
+      spellcheck?: boolean | null;
+    },
+  ): HTMLTextAreaElement;
+}
+
+declare module "@harness-ui/switch.js" {
+  export interface SwitchStateOptions {
+    checked?: boolean;
+    indeterminate?: boolean;
+    disabled?: boolean;
+    busy?: boolean;
+    ariaLabel?: string;
+  }
+  export interface ApplySwitchOptions extends SwitchStateOptions {
+    className?: string;
+  }
+  export interface CreateSwitchOptions extends ApplySwitchOptions {
+    id?: string;
+    name?: string;
+    ariaDescribedBy?: string;
+    title?: string;
+    onChange?: ((checked: boolean, event: Event) => void) | null;
+  }
+  export function setSwitchState(input: HTMLInputElement | null, options?: SwitchStateOptions): HTMLInputElement | null;
+  export function applySwitch(input: HTMLInputElement | null, options?: ApplySwitchOptions): HTMLInputElement | null;
+  export function createSwitch(options?: CreateSwitchOptions): HTMLInputElement;
+}
+
+declare module "@harness-ui/checkbox.js" {
+  export interface CheckboxStateOptions {
+    checked?: boolean;
+    indeterminate?: boolean;
+    disabled?: boolean;
+    ariaLabel?: string;
+  }
+  export interface ApplyCheckboxOptions extends CheckboxStateOptions {
+    className?: string;
+  }
+  export interface CreateCheckboxOptions extends ApplyCheckboxOptions {
+    id?: string;
+    name?: string;
+    ariaDescribedBy?: string;
+    title?: string;
+    onChange?: ((checked: boolean, event: Event) => void) | null;
+  }
+  export function setCheckboxState(input: HTMLInputElement | null, options?: CheckboxStateOptions): HTMLInputElement | null;
+  export function applyCheckbox(input: HTMLInputElement | null, options?: ApplyCheckboxOptions): HTMLInputElement | null;
+  export function createCheckbox(options?: CreateCheckboxOptions): HTMLInputElement;
 }
 
 declare module "@harness-ui/select.js" {
@@ -338,6 +408,51 @@ declare module "@harness-ui/datetime.js" {
 }
 
 declare module "@harness-ui/dialog.js" {
+  export function bindDialogBackdropClose(
+    target: HTMLElement | null,
+    options?: {
+      canClose?: () => boolean;
+      onClose?: (event: PointerEvent) => void;
+      isBackdrop?: (event: PointerEvent) => boolean;
+    },
+  ): () => void;
+  export interface ModalDialogOptions {
+    id?: string;
+    title?: string;
+    titleId?: string;
+    subtitle?: string;
+    ariaLabel?: string;
+    className?: string;
+    headClassName?: string;
+    bodyClassName?: string;
+    footClassName?: string;
+    closeLabel?: string;
+    closeClassName?: string;
+    closeOnBackdrop?: boolean;
+    canClose?: (reason?: string) => boolean;
+    onRequestClose?: (reason: string) => void;
+    onClose?: (info: { trigger: Element | null; returnValue: string }) => boolean | void;
+    returnFocus?: (trigger: Element | null) => HTMLElement | null;
+    nativeBack?: boolean;
+    showHead?: boolean;
+    showClose?: boolean;
+    showFooter?: boolean;
+    removeOnClose?: boolean;
+    closeMenusOnOpen?: boolean;
+  }
+  export interface ModalDialogHandle {
+    dialog: HTMLDialogElement;
+    head: HTMLDivElement | null;
+    title: HTMLHeadingElement | null;
+    subtitle: HTMLElement | null;
+    closeButton: HTMLButtonElement | null;
+    body: HTMLDivElement;
+    foot: HTMLDivElement | null;
+    open: (options?: { initialFocus?: HTMLElement | null }) => HTMLDialogElement;
+    close: (returnValue?: string) => void;
+    requestClose: (reason?: string) => boolean;
+  }
+  export function createModalDialog(options?: ModalDialogOptions): ModalDialogHandle;
   export function confirmAction(
     title: string,
     message: string,
@@ -345,6 +460,125 @@ declare module "@harness-ui/dialog.js" {
     danger?: boolean,
     className?: string,
   ): Promise<boolean>;
+}
+
+declare module "@harness-ui/badge.js" {
+  export type HarnessBadgeVariant = "neutral" | "primary" | "success" | "warning" | "danger" | "info";
+  export type HarnessBadgeSize = "md" | "sm";
+  export const BADGE_VARIANTS: readonly HarnessBadgeVariant[];
+  export const BADGE_SIZES: readonly HarnessBadgeSize[];
+  export function setBadgeVariant(
+    node: HTMLElement | null,
+    options?: { variant?: HarnessBadgeVariant; size?: HarnessBadgeSize; className?: string },
+  ): HTMLElement | null;
+  export function applyBadge(
+    node: HTMLElement | null,
+    options?: {
+      variant?: HarnessBadgeVariant;
+      size?: HarnessBadgeSize;
+      className?: string;
+      title?: string;
+      ariaLabel?: string;
+    },
+  ): HTMLElement | null;
+  export function createBadge(options?: {
+    label?: string;
+    variant?: HarnessBadgeVariant;
+    size?: HarnessBadgeSize;
+    dot?: boolean;
+    title?: string;
+    ariaLabel?: string;
+    className?: string;
+  }): HTMLSpanElement;
+}
+
+declare module "@harness-ui/segmented.js" {
+  export type HarnessSegmentedSize = "md" | "sm";
+  export const SEGMENTED_SIZES: readonly HarnessSegmentedSize[];
+  export interface SegmentedOptionSpec {
+    value: string;
+    label?: string;
+    id?: string;
+    title?: string;
+    ariaLabel?: string;
+    ariaControls?: string;
+    disabled?: boolean;
+    className?: string;
+    dataset?: Record<string, string>;
+  }
+  export function setSegmentedValue(
+    root: HTMLElement | null,
+    value: string,
+    options?: { syncPressed?: boolean },
+  ): HTMLElement | null;
+  export function applySegmented(
+    root: HTMLElement | null,
+    options?: {
+      size?: HarnessSegmentedSize;
+      ariaLabel?: string;
+      className?: string;
+      disabled?: boolean;
+      syncPressed?: boolean;
+      onSelect?: ((value: string, item: HTMLButtonElement, event: KeyboardEvent) => void) | null;
+    },
+  ): HTMLElement | null;
+  export function createSegmented(options?: {
+    options?: SegmentedOptionSpec[];
+    value?: string;
+    size?: HarnessSegmentedSize;
+    ariaLabel?: string;
+    className?: string;
+    itemClassName?: string;
+    disabled?: boolean;
+    syncPressed?: boolean;
+    onChange?: ((value: string, event: Event) => void) | null;
+  }): {
+    root: HTMLDivElement;
+    items: HTMLButtonElement[];
+    setValue: (value: string) => void;
+    setDisabled: (disabled: boolean) => void;
+  };
+}
+
+declare module "@harness-ui/state-block.js" {
+  export type HarnessStateBlockKind = "empty" | "no-results" | "error" | "permission" | "loading";
+  export type HarnessStateBlockDensity = "default" | "compact";
+  export const STATE_BLOCK_KINDS: readonly HarnessStateBlockKind[];
+  export const STATE_BLOCK_DENSITIES: readonly HarnessStateBlockDensity[];
+  export interface StateBlockHandle {
+    root: HTMLElement;
+    iconWrap: HTMLSpanElement;
+    titleNode: HTMLElement;
+    descNode: HTMLParagraphElement;
+    actionsWrap: HTMLDivElement;
+    kind: HarnessStateBlockKind;
+    density: HarnessStateBlockDensity;
+    iconName: string;
+    extraClassName: string;
+  }
+  export function createStateBlock(options?: {
+    kind?: HarnessStateBlockKind;
+    density?: HarnessStateBlockDensity;
+    title?: string;
+    description?: string;
+    iconName?: string;
+    actions?: Array<HTMLElement | Record<string, unknown>>;
+    className?: string;
+    role?: string;
+    tag?: string;
+  }): StateBlockHandle;
+  export function updateStateBlock(
+    handle: StateBlockHandle,
+    patch?: {
+      kind?: HarnessStateBlockKind;
+      density?: HarnessStateBlockDensity;
+      title?: string;
+      description?: string;
+      iconName?: string;
+      actions?: Array<HTMLElement | Record<string, unknown>>;
+      className?: string;
+    },
+  ): StateBlockHandle;
 }
 
 declare module "@harness-ui/notice.js" {

@@ -1,31 +1,4 @@
 html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
-.management-app{height:100dvh;min-width:0;display:flex;flex-direction:column;background:hsl(var(--background));color:hsl(var(--foreground));font-family:var(--managed-font,inherit)}
-/* 用户要求独立管理器的代理设置和会话管理内容固定 1000px 居中；标题、提示和卡片共用边界，窄屏按剩余宽度收缩。 */
-.management-page-width{width:100%;max-width:1000px;min-width:0;margin-inline:auto;box-sizing:border-box}
-.management-header{flex-shrink:0;padding:24px 28px 16px;border-bottom:1px solid hsl(var(--border))}
-.management-header>.management-page-width{display:flex;align-items:center;justify-content:space-between;gap:16px}
-.management-header h1{margin:0;font-size:22px;font-weight:600}
-.management-header p{margin:6px 0 0;color:hsl(var(--muted-foreground));font-size:12px}
-.manager-nav{display:flex;gap:8px;width:100%;max-width:1000px;margin:16px auto 0;padding:0 28px;box-sizing:border-box}
-.manager-nav button{border:1px solid hsl(var(--border));border-radius:8px;background:transparent;color:hsl(var(--muted-foreground));padding:8px 14px;cursor:pointer}
-.manager-nav button:hover,.manager-nav button.selected{background:hsl(var(--accent));color:hsl(var(--accent-foreground));border-color:hsl(var(--accent))}
-/* 桌面两侧对称预留纵向滚动条位置，保留内容与标题的共同中线；760px 以下沿用原手机留白，避免压窄控件。 */
-.management-content{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable both-edges;padding:24px 28px;display:flex;flex-direction:column;gap:20px}
-.management-content>.management-page-width{display:flex;flex-direction:column;gap:inherit;flex-shrink:0}
-.management-content>.management-page-width>.card{flex-shrink:0;min-width:0}
-/* 用户要求代理二级页沿用父级 1000px 上限：回到内容流并共用父级滚动，不能再以 absolute/inset 覆盖整个管理窗口。
- * 详情期间只隐藏同容器内的父页内容，保留日志筛选等组件状态；返回后恢复，不能靠提高 z-index 遮住仍可操作的父页。 */
-.management-content>.management-page-width:has(>.relay-detail-page)>:not(.relay-detail-page){display:none}
-.management-content .relay-detail-page{position:relative;inset:auto;grid-template-columns:minmax(0,1fr);width:100%;max-width:100%;min-width:0;overflow:visible;scrollbar-gutter:auto;isolation:isolate;background:hsl(var(--background))}
-/* 二级工具栏、表单和配置预览共用父页边界；不再叠加旧独立窗口的 20px 外边距。 */
-.management-content .relay-detail-sticky{z-index:var(--z-topbar);background:hsl(var(--background))}
-.management-content .relay-detail-sticky .toolbar{padding:0}
-.management-content .relay-detail-page>.relay-profile-editor{min-width:0;margin:0}
-.management-content .relay-detail-page>.relay-file-grid{min-width:0;margin:0}
-.management-notice{padding:12px 28px;background:hsl(var(--secondary));font-size:13px;flex-shrink:0;overflow-wrap:anywhere}
-.management-notice.error{color:hsl(var(--destructive))}
-.management-content .session-summary-grid{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:16px}
-.management-content .session-management-grid{display:none}
 /* 用户要求恢复历史管理器的三页导航；顶栏状态徽标与主题/刷新按钮保持 36px 等高，支持点击启动未运行的本地代理。 */
 .manager-proxy-status{appearance:none;display:inline-flex;align-items:center;gap:7px;height:36px;padding:0 11px;border:1px solid hsl(var(--border));border-radius:8px;background:hsl(var(--surface-raised));color:hsl(var(--muted-foreground));font-family:inherit;font-size:12px;font-weight:600;white-space:nowrap}
 .manager-proxy-status.clickable{cursor:pointer}
@@ -40,16 +13,14 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .manager-proxy-status.failed .proxy-status-dot{background:hsl(var(--destructive));box-shadow:0 0 0 3px hsl(var(--destructive) / .14)}
 .manager-proxy-status.launching .proxy-status-dot{animation:proxy-topbar-dot-pulse .8s ease-in-out infinite}
 .proxy-status-reason{color:hsl(var(--destructive)) !important;font-family:inherit !important;white-space:normal !important;overflow:visible !important;text-overflow:clip !important;line-height:1.4}
-/* 窄屏二级页沿用单列布局：同时清除旧字段的第 2 列定位，避免隐式列把标题和输入挤窄；操作按钮按可用宽度换行。 */
-@media(max-width:860px){
-  .management-content .relay-editor-head{flex-wrap:wrap;align-items:flex-start}
-  .management-content .relay-editor-title{flex:1 1 100%}
-  .management-content .relay-editor-actions{max-width:100%;flex-wrap:wrap}
-  .management-content .relay-fields,.management-content .relay-api-fields,.management-content .relay-advanced-fields{grid-template-columns:minmax(0,1fr)}
-  .management-content .relay-fields>.field,.management-content .relay-api-fields>.field,.management-content .relay-advanced-fields>.field{grid-column:1/-1}
-  .management-content .relay-field-model-list .field-label-row{flex-wrap:wrap}
-}
-@media(max-width:760px){.management-header{padding:18px 16px 14px}.management-header>.management-page-width{gap:10px}.management-header h1{font-size:19px}.management-header p{max-width:24ch}.management-content{padding:16px 12px;gap:14px;scrollbar-gutter:auto}.management-notice{padding:10px 16px}.management-content .session-summary-grid{grid-template-columns:1fr}.management-content .session-row{flex-wrap:wrap}}
+
+/* 用户要求请求详情返回操作区分段切换器与同行 size="sm" 复制按钮保持 32px 等高对齐
+ * （外框 32px = 上下边框 2px + 上下内边距 4px + 选项高度 26px）；置于最后加载的 management.css
+ * 并覆盖 .ui-segmented--sm > .ui-segmented-item，避免被 virtual:harness-ui-components.css 压回 22px。 */
+.proxy-detail-pane-actions .ui-segmented,
+.proxy-detail-pane-actions .ui-segmented--sm{height:32px;padding:2px;border-radius:8px}
+.proxy-detail-pane-actions .ui-segmented>.ui-segmented-item,
+.proxy-detail-pane-actions .ui-segmented--sm>.ui-segmented-item{height:26px;padding:0 10px;font-size:12px;border-radius:6px}
 
 /* 纯多协议聚合网关渠道管理与日志徽标样式（遵循 DESIGN.md：36px 控件、1px 内描边焦点环、弱装饰分隔）。 */
 .gateway-overview-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
@@ -59,8 +30,6 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-overview-sub{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.4}
 .gateway-endpoint-row{display:flex;align-items:center;gap:6px;min-width:0}
 .gateway-endpoint-row code{font-size:12.5px;font-weight:600;color:hsl(var(--foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.gateway-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:28px 16px;text-align:center;color:hsl(var(--muted-foreground));font-size:13px}
-.gateway-empty.compact{padding:18px 16px}
 .gateway-card-list{display:flex;flex-direction:column;gap:10px}
 .gateway-channel-card{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border:1px solid hsl(var(--border));border-radius:10px;background:hsl(var(--surface-raised));transition:border-color .15s ease}
 .gateway-channel-card.active{border-color:hsl(var(--brand-accent) / .55)}
@@ -71,10 +40,7 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-channel-url{font-size:12px;color:hsl(var(--muted-foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gateway-channel-actions{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap}
 .gateway-switch-inline{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:hsl(var(--muted-foreground));cursor:pointer;padding:0 4px}
-.gateway-pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:600}
-.gateway-pill.active{background:hsl(var(--brand-accent) / .14);color:hsl(var(--brand-accent))}
-.gateway-pill.subtle{background:hsl(var(--accent));color:hsl(var(--foreground))}
-.gateway-pill.muted{background:hsl(var(--muted));color:hsl(var(--muted-foreground))}
+.gateway-switch-inline:has(.ui-switch:disabled){cursor:not-allowed}
 .gateway-proto-strip,.gateway-member-chips{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .gateway-proto-badge{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:500;border:1px solid hsl(var(--border))}
 .gateway-proto-badge.supported{border-color:hsl(var(--brand-accent) / .38);background:hsl(var(--brand-accent) / .09);color:hsl(var(--brand-accent))}
@@ -87,12 +53,12 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-field.full{grid-column:1 / -1}
 .gateway-field-toggle{justify-content:flex-end}
 .gateway-field-hint{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.45}
+.gateway-inline-error{font-size:12px;color:hsl(var(--destructive));line-height:1.4}
 .gateway-probe-section{margin-top:18px;padding-top:16px;border-top:1px solid hsl(var(--border));display:flex;flex-direction:column;gap:12px}
 .gateway-probe-head{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .gateway-probe-head strong{display:block;font-size:13px;font-weight:600}
 .gateway-probe-head p{margin:2px 0 0;font-size:12px;color:hsl(var(--muted-foreground))}
-.gateway-probe-controls{display:flex;align-items:center;gap:8px}
-.gateway-probe-model-input{width:200px}
+.gateway-probe-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .gateway-probe-table{display:flex;flex-direction:column;border:1px solid hsl(var(--border));border-radius:8px;overflow:hidden}
 .gateway-probe-row{display:grid;grid-template-columns:92px minmax(0,1.2fr) 68px minmax(0,1fr);align-items:center;gap:10px;padding:8px 12px;font-size:12px;border-bottom:1px solid hsl(var(--border))}
 .gateway-probe-row:last-child{border-bottom:none}
@@ -107,14 +73,49 @@ html,body,#app{width:100%;height:100%;min-width:0;margin:0;overflow:hidden}
 .gateway-member-info strong{font-size:13px;font-weight:600}
 .gateway-member-info small{font-size:12px;color:hsl(var(--muted-foreground));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gateway-member-controls{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.gateway-weight-cell{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
 .gateway-weight-inline{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:hsl(var(--muted-foreground))}
 .gateway-form-error{margin:14px 0 0;font-size:12.5px;color:hsl(var(--destructive))}
 .gateway-form-footer{margin-top:18px;padding-top:14px;border-top:1px solid hsl(var(--border));display:flex;justify-content:flex-end;gap:10px}
 .gateway-transport-tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;margin-left:6px;border-radius:5px;font-size:10.5px;font-weight:600;border:1px solid hsl(var(--border));color:hsl(var(--muted-foreground))}
 .gateway-transport-tag.ws_delta,.gateway-transport-tag.ws{border-color:hsl(var(--brand-accent) / .4);color:hsl(var(--brand-accent));background:hsl(var(--brand-accent) / .08)}
 .gateway-fallback-tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;margin-left:6px;border-radius:5px;font-size:10.5px;font-weight:600;background:hsl(var(--accent));color:hsl(var(--foreground))}
+
+/* 上下文压缩独立页面布局（用户要求删除会话管理并单独增加上下文压缩页面，全面采用 Harness 公共组件）。 */
+.compaction-option-list{display:flex;flex-direction:column;gap:12px}
+.compaction-option-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 14px;border:1px solid hsl(var(--border));border-radius:10px;background:hsl(var(--surface-raised))}
+.compaction-option-row.disabled{opacity:.62}
+.compaction-option-copy{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}
+.compaction-option-copy strong{font-size:13.5px;font-weight:600;color:hsl(var(--foreground))}
+.compaction-option-copy small{font-size:12px;color:hsl(var(--muted-foreground));line-height:1.45}
+.compaction-option-control{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
+.compaction-option-control--stack{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.compaction-inline-error{font-size:12px;color:hsl(var(--destructive));line-height:1.4;text-align:right;max-width:260px}
+.compaction-route-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;border:1px solid hsl(var(--border));border-radius:8px;background:hsl(var(--surface-sunken));font-size:12px;color:hsl(var(--muted-foreground))}
+.compaction-route-bar-meta{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.compaction-route-bar-meta strong{color:hsl(var(--foreground));font-weight:600}
+.compaction-route-error{margin:0;font-size:12px;color:hsl(var(--destructive));line-height:1.45}
+.compaction-family-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.compaction-family-field{display:flex;flex-direction:column;gap:6px;min-width:0;padding:12px 14px;border:1px solid hsl(var(--border));border-radius:10px;background:hsl(var(--surface-raised))}
+.compaction-family-label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:600;color:hsl(var(--foreground))}
+.compaction-prompt-stack{display:flex;flex-direction:column;gap:10px}
+.compaction-prompt-textarea{min-height:220px}
+.compaction-prompt-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;color:hsl(var(--muted-foreground))}
+.compaction-default-prompt-modal{max-width:760px;width:min(760px,92vw)}
+.compaction-default-prompt-pre{margin:0;padding:14px 16px;border:1px solid hsl(var(--border));border-radius:8px;background:hsl(var(--surface-sunken));color:hsl(var(--foreground));font-family:var(--code-font-family,monospace);font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:58vh;overflow:auto}
+
+@media(max-width:960px){
+  .compaction-family-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 @media(max-width:860px){
   .gateway-overview-grid,.gateway-form-grid{grid-template-columns:minmax(0,1fr)}
   .gateway-channel-card{flex-direction:column;align-items:stretch}
   .gateway-probe-row{grid-template-columns:88px minmax(0,1fr)}
+}
+@media(max-width:640px){
+  .compaction-option-row{flex-direction:column;align-items:stretch}
+  .compaction-option-control{justify-content:flex-start}
+  .compaction-option-control--stack{align-items:flex-start}
+  .compaction-inline-error{text-align:left;max-width:none}
+  .compaction-family-grid{grid-template-columns:minmax(0,1fr)}
 }

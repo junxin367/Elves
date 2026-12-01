@@ -7,6 +7,7 @@ import {
   HarnessButton,
   HarnessInput,
   HarnessInputActionButton,
+  HarnessSwitch,
   HarnessUnitInput,
   confirmAction,
 } from "@/components/harness";
@@ -50,8 +51,10 @@ export function RemoteAccessScreen({
   const [keyDirty, setKeyDirty] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busySwitch, setBusySwitch] = useState<"web" | "ngrok" | null>(null);
   const [message, setMessage] = useState("");
   const mounted = useRef(true);
+  const busyRef = useRef(false);
   const refreshing = useRef(false);
   const loadedZrokSetupValue = useRef(settings.zrokSetupValue);
   const fixedNameDirtyRef = useRef(false);
@@ -130,10 +133,19 @@ export function RemoteAccessScreen({
     if (!fixedNameDirtyRef.current && status?.zrok?.fixedName) setFixedNameValue(status.zrok.fixedName);
   }, [status?.zrok?.fixedName]);
   const run = async (operation: () => Promise<void>) => {
+    // 同步互斥守卫：阻止同帧连点或多个写操作并发重入。
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setMessage("");
-    try { await operation(); } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
-    finally { if (mounted.current) setBusy(false); }
+    try {
+      await operation();
+    } catch (error) {
+      if (mounted.current) setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
   };
   const copy = async (value: string) => {
     try { await copyToClipboard(value); setMessage("已复制到剪贴板"); }
@@ -189,13 +201,23 @@ export function RemoteAccessScreen({
       throw error;
     }
   };
-  const toggleWebService = () => runApply(() => applySettings({ ...settings, enabled: !settings.enabled }));
+  const toggleWebService = () => {
+    if (busyRef.current) return Promise.resolve();
+    setBusySwitch("web");
+    return runApply(() => {
+      const next = { ...latestSettings.current, enabled: !latestSettings.current.enabled };
+      return applySettings(next);
+    }).finally(() => {
+      if (mounted.current) setBusySwitch((current) => (current === "web" ? null : current));
+    });
+  };
   const preparePrimaryAction = async (provider: PrimaryProvider) => {
     if (provider !== "zrok" || !zrok) return;
-    const setupChanged = zrokInput !== settings.zrokSetupValue.trim() || fixedNameDirtyRef.current;
+    const currentSettings = latestSettings.current;
+    const setupChanged = zrokInput !== currentSettings.zrokSetupValue.trim() || fixedNameDirtyRef.current;
     if (!setupChanged) return;
     if (zrokInput) await saveZrokSetupValue(zrokInput);
-    if (!settings.enabled) return;
+    if (!currentSettings.enabled) return;
     if (zrokEmail) throw new Error("当前输入是注册邮箱，请先点击右侧「注册公网」，收到 token 后再测试主入口。");
     if (!zrok.installed) throw new Error("请先下载 zrok 程序。");
     if (!zrokToken) throw new Error("请输入 zrok token。");
@@ -210,10 +232,16 @@ export function RemoteAccessScreen({
     fixedNameDirtyRef.current = false;
     setFixedNameValue(result.zrok?.fixedName || normalizedFixedName);
   };
-  const toggleNgrok = () => runApply(() => {
-    const next = { ...latestSettings.current, ngrokEnabled: !latestSettings.current.ngrokEnabled };
-    return applySettings(next, next.ngrokEnabled ? "ngrok 第二线路已启用。" : "ngrok 第二线路已停用，Token 已保留。");
-  });
+  const toggleNgrok = () => {
+    if (busyRef.current) return Promise.resolve();
+    setBusySwitch("ngrok");
+    return runApply(() => {
+      const next = { ...latestSettings.current, ngrokEnabled: !latestSettings.current.ngrokEnabled };
+      return applySettings(next, next.ngrokEnabled ? "ngrok 第二线路已启用。" : "ngrok 第二线路已停用，Token 已保留。");
+    }).finally(() => {
+      if (mounted.current) setBusySwitch((current) => (current === "ngrok" ? null : current));
+    });
+  };
   const renderZrokBadge = () => {
     switch (zrok?.state) {
       case "ready":
@@ -311,16 +339,23 @@ export function RemoteAccessScreen({
       true,
     ));
   const applySettings = async (next: RemoteAccessSettings, successMessage?: string) => {
+    // 在乐观更新前捕获当前配置快照，失败回滚使用该快照而非陈旧渲染闭包 settings。
+    const previous = latestSettings.current;
     const error = remoteAccessValidation(next);
     if (error) throw new Error(error);
     onChange(next);
     try {
       await onSave(next);
     } catch (error) {
-      onChange({ ...latestSettings.current, enabled: settings.enabled, ngrokEnabled: settings.ngrokEnabled });
+      onChange({
+        ...latestSettings.current,
+        enabled: previous.enabled,
+        ngrokEnabled: previous.ngrokEnabled,
+      });
       throw error;
     }
     const result = await command<RemoteAccessStatus>("apply");
+    if (!mounted.current) return;
     setStatus(result);
     if (result.status !== "ok") throw new Error(result.message || "配置未应用");
     if (result.error) throw new Error(result.error);
@@ -341,7 +376,7 @@ export function RemoteAccessScreen({
       ? `设置已保存，远程网页服务已启动。${zrokNotice}${authorizationNotice}`
       : "设置已保存，远程访问已关闭。"));
   };
-  const save = () => runApply(() => applySettings(settings));
+  const save = () => runApply(() => applySettings(latestSettings.current));
 
   return (
     <>
@@ -352,10 +387,16 @@ export function RemoteAccessScreen({
             <CardDescription>通过手机浏览器安全访问本机会话；修改监听地址或端口会断开当前连接。</CardDescription>
           </div>
           <div className="panel-head-actions">
-            <button type="button" role="switch" aria-label="启用远程会话网页" aria-checked={settings.enabled} disabled={busy} className={`context-enabled-switch compact-enabled-switch ${settings.enabled ? "active" : ""}`} onClick={() => void toggleWebService()}>
-              <span className="context-switch-track" aria-hidden="true"><span className="context-switch-thumb" /></span>
+            <label className="remote-switch-label">
+              <HarnessSwitch
+                aria-label="启用远程会话网页"
+                checked={settings.enabled}
+                disabled={busy}
+                busy={busySwitch === "web"}
+                onCheckedChange={() => void toggleWebService()}
+              />
               <span>{settings.enabled ? "已启用" : "已停用"}</span>
-            </button>
+            </label>
             <HarnessButton size="sm" variant="primary" disabled={busy} onClick={save}>{busy ? "处理中…" : "保存并应用"}</HarnessButton>
           </div>
         </CardHeader>
@@ -367,21 +408,18 @@ export function RemoteAccessScreen({
             <div>
               <div className="remote-access-expiry-heading">
                 <Label htmlFor="remote-expiry">设备授权有效期</Label>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="限制设备授权有效期"
-                  aria-checked={settings.deviceSessionHours > 0}
-                  disabled={busy}
-                  className={`context-enabled-switch remote-access-expiry-switch ${settings.deviceSessionHours > 0 ? "active" : ""}`}
-                  onClick={() => {
-                    if (settings.deviceSessionHours > 0) patch({ deviceSessionHours: 0 });
-                    else patch({ deviceSessionHours: 168 });
-                  }}
-                >
-                  <span className="context-switch-track" aria-hidden="true"><span className="context-switch-thumb" /></span>
+                <label className="remote-switch-label">
+                  <HarnessSwitch
+                    aria-label="限制设备授权有效期"
+                    checked={settings.deviceSessionHours > 0}
+                    disabled={busy}
+                    onCheckedChange={(next) => {
+                      if (busyRef.current) return;
+                      patch({ deviceSessionHours: next ? 168 : 0 });
+                    }}
+                  />
                   <span>{settings.deviceSessionHours > 0 ? "已开启" : "已关闭"}</span>
-                </button>
+                </label>
               </div>
               {settings.deviceSessionHours > 0 ? (
                 <HarnessUnitInput
@@ -530,18 +568,16 @@ export function RemoteAccessScreen({
             <div className="remote-access-wide">
               <div className="remote-access-expiry-heading">
                 <span className="text-sm font-semibold">ngrok 第二线路</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="启用 ngrok 第二线路"
-                  aria-checked={settings.ngrokEnabled}
-                  disabled={busy}
-                  className={`context-enabled-switch compact-enabled-switch ${settings.ngrokEnabled ? "active" : ""}`}
-                  onClick={() => void toggleNgrok()}
-                >
-                  <span className="context-switch-track" aria-hidden="true"><span className="context-switch-thumb" /></span>
+                <label className="remote-switch-label">
+                  <HarnessSwitch
+                    aria-label="启用 ngrok 第二线路"
+                    checked={settings.ngrokEnabled}
+                    disabled={busy}
+                    busy={busySwitch === "ngrok"}
+                    onCheckedChange={() => void toggleNgrok()}
+                  />
                   <span>{settings.ngrokEnabled ? "已启用" : "已停用"}</span>
-                </button>
+                </label>
               </div>
               {settings.ngrokEnabled ? <>
               <Label className="sr-only" htmlFor="remote-ngrok-token">ngrok Token</Label>

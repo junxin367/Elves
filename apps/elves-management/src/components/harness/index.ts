@@ -4,7 +4,18 @@
 import { notice } from "@harness-ui/notice.js";
 
 export { confirmAction } from "@harness-ui/dialog.js";
+export { HarnessBadge, type HarnessBadgeProps, type HarnessBadgeSize, type HarnessBadgeVariant } from "./HarnessBadge";
 export { HarnessButton, HarnessIconButton, type HarnessButtonProps, type HarnessButtonSize, type HarnessButtonVariant, type HarnessIconButtonProps } from "./HarnessButton";
+export { HarnessCheckbox, type HarnessCheckboxProps } from "./HarnessCheckbox";
+export { HarnessModalDialog, type HarnessModalDialogProps } from "./HarnessModalDialog";
+export {
+  HarnessSegmented,
+  type HarnessSegmentedOption,
+  type HarnessSegmentedProps,
+  type HarnessSegmentedSize,
+} from "./HarnessSegmented";
+export { HarnessSwitch, type HarnessSwitchProps } from "./HarnessSwitch";
+export { HarnessTextarea, type HarnessTextareaProps } from "./HarnessTextarea";
 export {
   HarnessActionInput,
   HarnessInput,
@@ -17,6 +28,12 @@ export {
   type HarnessUnitInputProps,
 } from "./HarnessInput";
 export { HarnessSelect, type HarnessSelectOption, type HarnessSelectProps } from "./HarnessSelect";
+export {
+  HarnessStateBlock,
+  type HarnessStateBlockDensity,
+  type HarnessStateBlockKind,
+  type HarnessStateBlockProps,
+} from "./HarnessStateBlock";
 export {
   HarnessDateTimePicker,
   type HarnessDateTimeMode,

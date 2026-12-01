@@ -9,6 +9,8 @@
   --radius-control: 8px;
   --radius-popup: 12px;
   --control-icon-size: 32px;
+  /* 对齐 styles.css 中的 --z-modal (20000)，防止 .ui-modal-backdrop 跌落默认 40 被顶栏 (200) 遮挡并透传点击。 */
+  --layer-modal: var(--z-modal, 20000);
   --layer-menu: 20050;
   --layer-toast: var(--z-toast, 2147483647);
   --popup-max-height: 80dvh;
@@ -24,10 +26,17 @@
   --line: hsl(var(--border));
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
+  --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 78%, hsl(var(--muted-foreground)));
   --muted: hsl(var(--muted-foreground));
   --focus-ring: hsl(var(--ring));
   --danger: hsl(var(--destructive));
   --on-danger: hsl(var(--destructive-foreground));
+  --green: #34d399;
+  --warning: #fbbf24;
+  --info: #75b7ef;
+  --overlay: rgba(0, 0, 0, 0.56);
+  --duration-control: 160ms;
+  --code-font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 
   --accent-solid: hsl(var(--primary));
   --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
@@ -62,10 +71,17 @@
   --line: hsl(var(--border));
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
+  --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 74%, hsl(var(--muted-foreground)));
   --muted: hsl(var(--muted-foreground));
   --focus-ring: hsl(var(--ring));
   --danger: hsl(var(--destructive));
   --on-danger: hsl(var(--destructive-foreground));
+  --green: #16a34a;
+  --warning: #b45309;
+  --info: #2563eb;
+  --overlay: rgba(0, 0, 0, 0.45);
+  --duration-control: 160ms;
+  --code-font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 
   --accent-solid: hsl(var(--primary));
   --accent-solid-hover: color-mix(in srgb, hsl(var(--primary)) 90%, hsl(var(--primary-foreground)));
@@ -92,6 +108,25 @@
 .ui-popup.ui-menu,
 .ui-datetime-popover {
   background: var(--side);
+}
+
+/* 代理管理器分段切换器（HarnessSegmented）主题对比度修正：
+ * 浅色模式下 --bg 与 --side 均接近纯白，需以 --surface-sunken 作轨道、--card 作激活滑块；
+ * 深色模式下以 --surface-sunken 作轨道、--secondary 作激活滑块，确保文字与背景在双主题下均清晰可读。 */
+.ui-segmented {
+  background: hsl(var(--surface-sunken));
+}
+
+.ui-segmented-item[aria-selected="true"] {
+  background: hsl(var(--secondary));
+  color: hsl(var(--foreground));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.24);
+}
+
+.light .ui-segmented-item[aria-selected="true"] {
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.12);
 }
 
 /* 遵循 DESIGN.md 与 product-behavior.md#公共-button：纯图标按钮豁免 .ui-button 的 1.5 倍最小宽规则，
@@ -146,17 +181,21 @@
   flex: 0 0 16px;
 }
 
-/* React 挂载 Harness 原生 DOM 控件（Select / DateTime）的布局宿主：保持弹性宽度且不引入多余装饰。 */
-.harness-select-host,
-.harness-datetime-host {
+/* React 挂载 Harness 原生 DOM 控件（Select / DateTime）的布局宿主：
+ * 使用 :where(...) 零优先级，避免后加载的桥接样式反压业务定宽类（如 .proxy-log-filter-select）导致控件撑满换行。 */
+:where(.harness-select-host, .harness-datetime-host) {
   display: block;
   min-width: 0;
   width: 100%;
 }
 
-/* 会话筛选日期范围触发器接入统一 360px～760px 连续线性收缩（240px→180px），并受容器宽度上限保护。 */
-.session-date-picker-host .ui-datetime-trigger {
-  min-width: min(100%, calc(240 * var(--ui-narrow-unit, 1px)));
+/* 弹窗打开时锁定主内容区背景滚动并阻止遮罩滚轮穿透，遵循 DESIGN.md 第 86 条。 */
+body.modal-open .screen {
+  overflow: hidden;
+}
+
+.ui-modal-backdrop {
+  overscroll-behavior: contain;
 }
 
 /* 代理管理页指针模式下避免点击按钮或输入框后残留多余外圈，同时保留 .ui-input / .ui-datetime-trigger 的内描边焦点。 */

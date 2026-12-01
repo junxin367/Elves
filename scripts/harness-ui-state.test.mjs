@@ -26274,7 +26274,7 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.doesNotMatch(styleCss, /\.appearance-screen input\[type=number\]\[placeholder\]\{--settings-input-width:160px\}/);
   assert.match(styleCss, /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*--select-pad-x:var\(--ui-control-pad-x,10px\);gap:var\(--ui-select-gap,8px\);/);
   assert.match(styleCss, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;/);
-  assert.match(bridgeCss, /\.session-date-picker-host \.ui-datetime-trigger\s*\{\s*min-width:\s*min\(100%,\s*calc\(240 \* var\(--ui-narrow-unit,\s*1px\)\)\);/);
+  assert.match(bridgeCss, /--layer-modal:\s*var\(--z-modal,\s*20000\);/, "代理管理器桥接样式须定义 --layer-modal，防止模态遮罩被顶栏遮挡");
 
   // 9. 回归保护：Open in 顶部按钮与下拉菜单/右侧会话菜单统一前景色 var(--text)，且 10px 箭头补偿线宽（2.24）与 14px 主图标等粗
   assert.match(styleCss, /\.workspace-open-in\{[^}]*color:var\(--text\)\}/, "Open in 顶部按钮应与下拉菜单项统一使用 var(--text)");
@@ -27965,6 +27965,240 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   assert.match(styleCss, /\.menu-shortcut\{[^}]*font-size:var\(--menu-description-font-size\)/, "公共样式包含方案 B 快捷键提示规则");
   assert.match(popupSrc, /option\.shortcut \|\| ""/, "弹层签名包含快捷键字段防止原位复用漏更新");
 });
+
+test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/StateBlock）行为与两端全仓替换契约", async () => {
+  const source = await loadHarnessAppSource();
+  const makeNode = (tag, cls = "", text = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: cls,
+      textContent: text == null ? "" : String(text),
+      value: "",
+      type: "",
+      checked: false,
+      indeterminate: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      returnValue: "",
+      tabIndex: 0,
+      dataset: {},
+      style: { setProperty(k, v) { this[k] = v; } },
+      children: [],
+      parentNode: null,
+      isConnected: true,
+      classList: {
+        add(...names) { node.className = [...new Set([...node.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove(...names) { node.className = node.className.split(/\s+/).filter(c => c && !names.includes(c)).join(" "); },
+        toggle(name, force) {
+          const has = node.className.split(/\s+/).includes(name);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.add(name); else this.remove(name);
+          return next;
+        },
+        contains(name) { return node.className.split(/\s+/).includes(name); },
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item == null) continue;
+          const child = typeof item === "string" ? makeNode("#text", "", item) : item;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() { node.isConnected = false; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners.has(type)) return;
+        listeners.set(type, listeners.get(type).filter(f => f !== fn));
+      },
+      dispatch(type, event = {}) {
+        const payload = { target: node, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...event };
+        for (const fn of [...(listeners.get(type) || [])]) fn(payload);
+        if (type === "close") node.onclose?.(payload);
+        if (type === "cancel") node.oncancel?.(payload);
+        return payload;
+      },
+      focus() { doc.activeElement = node; },
+      showModal() { node.open = true; },
+      close(rv = "") { node.open = false; node.returnValue = rv; node.dispatch("close"); },
+      getBoundingClientRect: () => ({ left: 100, right: 500, top: 100, bottom: 400 }),
+    };
+    return node;
+  };
+  const body = makeNode("body");
+  const doc = {
+    body,
+    activeElement: body,
+    createElement: tag => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const winListeners = new Map();
+  const win = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (!winListeners.has(type)) return;
+      winListeners.set(type, winListeners.get(type).filter(f => f !== fn));
+    },
+  };
+  const ctx = rawVm.createContext({
+    Set, Map, WeakMap, Object, Array, String, Number, Boolean, RegExp, Error, Promise,
+    document: doc,
+    window: win,
+    $: () => null,
+    element: makeNode,
+    button: (text, label, onclick, cls = "") => {
+      const node = makeNode("button", cls, text);
+      node.onclick = onclick;
+      if (label) node.setAttribute("aria-label", label);
+      return node;
+    },
+    icon: name => makeNode("span", `ui-icon ${name}`),
+    activePopup: null,
+    closePopup() {},
+    closeAppMenus() {},
+  });
+  rawVm.runInContext([
+    source.moduleText("ui/button.js"),
+    source.moduleText("ui/input.js"),
+    source.moduleText("ui/switch.js"),
+    source.moduleText("ui/checkbox.js"),
+    source.moduleText("ui/dialog.js"),
+    source.moduleText("ui/badge.js"),
+    source.moduleText("ui/segmented.js"),
+    source.moduleText("ui/state-block.js"),
+  ].join("\n"), ctx);
+
+  // 1. Switch（纯控件、三态原生默认、加载态）与 Checkbox（纯控件、半选）
+  const sw = ctx.createSwitch({ indeterminate: true, ariaLabel: "允许工具，使用原生默认" });
+  assert.equal(sw.className, "ui-switch");
+  assert.equal(sw.getAttribute("role"), "checkbox");
+  assert.equal(sw.getAttribute("aria-checked"), "mixed");
+  ctx.setSwitchState(sw, { checked: true, busy: true });
+  assert.equal(sw.getAttribute("role"), "switch");
+  assert.equal(sw.getAttribute("aria-checked"), "true");
+  assert.equal(sw.getAttribute("aria-busy"), "true");
+
+  const cb = ctx.createCheckbox({ indeterminate: true, ariaLabel: "全选成员" });
+  assert.equal(cb.className, "ui-checkbox");
+  assert.equal(cb.indeterminate, true);
+  assert.equal(cb.checked, false);
+
+  // 2. Textarea（默认/等宽变体、空字符串显式赋值与错误态）
+  const ta = ctx.createTextarea({ mono: true, value: "", ariaInvalid: true, placeholder: "输入提示词" });
+  assert.ok(ta.className.includes("ui-textarea") && ta.className.includes("ui-textarea--mono"));
+  assert.equal(ta.value, "");
+  assert.equal(ta.getAttribute("aria-invalid"), "true");
+
+  // 3. Container Modal + 完整遮罩指针序列防拖选误关
+  let modalClosed = 0;
+  const triggerBtn = makeNode("button", "trigger");
+  doc.activeElement = triggerBtn;
+  const modal = ctx.createModalDialog({
+    id: "test-modal",
+    title: "测试弹窗",
+    closeOnBackdrop: true,
+    onClose: () => { modalClosed += 1; },
+  });
+  modal.open();
+  assert.equal(modal.dialog.open, true);
+  assert.equal(body.classList.contains("modal-open"), true);
+  // 内容区按下拖到遮罩松手不得误关
+  modal.dialog.dispatch("pointerdown", { target: modal.dialog, clientX: 200, clientY: 200 });
+  modal.dialog.dispatch("pointerup", { target: modal.dialog, clientX: 20, clientY: 20 });
+  assert.equal(modal.dialog.open, true, "弹窗内拖选文本滑出边界松手不得误关");
+  // 遮罩按下但滑入内容再滑出松手也不得误关
+  modal.dialog.dispatch("pointerdown", { target: modal.dialog, clientX: 20, clientY: 20 });
+  modal.dialog.dispatch("pointermove", { target: modal.dialog, clientX: 200, clientY: 200 });
+  modal.dialog.dispatch("pointerup", { target: modal.dialog, clientX: 20, clientY: 20 });
+  assert.equal(modal.dialog.open, true, "遮罩按压中途滑入弹窗内容区不得关闭");
+  // 完整按压并抬起都在遮罩上才关闭并恢复焦点
+  modal.dialog.dispatch("pointerdown", { target: modal.dialog, clientX: 20, clientY: 20 });
+  modal.dialog.dispatch("pointerup", { target: modal.dialog, clientX: 25, clientY: 25 });
+  assert.equal(modal.dialog.open, false);
+  assert.equal(modalClosed, 1);
+  assert.equal(doc.activeElement, triggerBtn, "关闭后应自动回焦触发按钮");
+
+  // 4. Badge 与 Segmented（含方向键 / End / Home 键盘切换）
+  const badge = ctx.createBadge({ label: "当前生效", variant: "primary", size: "sm", dot: true });
+  assert.ok(badge.className.includes("ui-badge--primary") && badge.className.includes("ui-badge--sm"));
+  assert.equal(badge.children[0].className, "ui-badge-dot");
+
+  const segChanges = [];
+  const seg = ctx.createSegmented({
+    value: "a",
+    size: "sm",
+    ariaLabel: "模式切换",
+    options: [{ value: "a", label: "A" }, { value: "b", label: "B" }, { value: "c", label: "C" }],
+    onChange: v => segChanges.push(v),
+  });
+  assert.equal(seg.root.getAttribute("role"), "tablist");
+  assert.equal(seg.items[0].getAttribute("aria-selected"), "true");
+  seg.root.dispatch("keydown", { key: "ArrowRight", target: seg.items[0] });
+  assert.deepEqual(segChanges, ["b"]);
+  assert.equal(seg.items[1].getAttribute("aria-selected"), "true");
+  seg.root.dispatch("keydown", { key: "End", target: seg.items[1] });
+  assert.deepEqual(segChanges, ["b", "c"]);
+  seg.root.dispatch("keydown", { key: "Home", target: seg.items[2] });
+  assert.deepEqual(segChanges, ["b", "c", "a"]);
+
+  // 5. State Block（D+E 融合双密度：default / compact / error / loading）
+  const errBlock = ctx.createStateBlock({
+    kind: "error",
+    density: "compact",
+    title: "无法读取设置",
+    description: "连接已中断",
+    actions: [{ label: "重试", variant: "primary", onClick() {} }],
+  });
+  assert.ok(errBlock.root.className.includes("ui-state-block--error") && errBlock.root.className.includes("ui-state-block--compact"));
+  assert.equal(errBlock.root.getAttribute("role"), "alert");
+  assert.equal(errBlock.descNode.textContent, "连接已中断");
+  ctx.updateStateBlock(errBlock, { kind: "loading", density: "default", description: "正在读取…" });
+  assert.ok(errBlock.root.className.includes("ui-state-block--loading") && !errBlock.root.className.includes("ui-state-block--compact"));
+  assert.equal(errBlock.iconWrap.children[0].className, "ui-spinner");
+
+  // 6. 静态契约：独立旧 badge.tsx 已移除、两端关键业务已接入新共享组件、共享样式区块完整
+  const [styleCss, mgmtScreens, remoteScreen, routeControls] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/management-screens.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/RemoteAccessScreen.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8"),
+  ]);
+  await assert.rejects(
+    readFile(new URL("../apps/elves-management/src/components/ui/badge.tsx", import.meta.url), "utf8"),
+    "代理管理器旧独立 ui/badge.tsx 应已废弃移除",
+  );
+  assert.doesNotMatch(mgmtScreens, /components\/ui\/badge|gateway-pill|gateway-empty|className="modal-backdrop"/);
+  assert.match(mgmtScreens, /HarnessSwitch/);
+  assert.match(mgmtScreens, /HarnessCheckbox/);
+  assert.match(mgmtScreens, /HarnessModalDialog/);
+  assert.match(mgmtScreens, /HarnessBadge/);
+  assert.match(mgmtScreens, /HarnessSegmented/);
+  assert.match(mgmtScreens, /HarnessStateBlock/);
+  assert.match(remoteScreen, /HarnessSwitch/);
+  assert.match(routeControls, /HarnessSegmented/);
+  assert.match(styleCss, /\.ui-switch\{[^}]*width:34px;height:20px/);
+  assert.match(styleCss, /\.ui-checkbox\{[^}]*width:16px;height:16px/);
+  assert.match(styleCss, /\.ui-textarea\{[^}]*border-radius:var\(--radius-control\)/);
+  assert.match(styleCss, /:where\(dialog\.ui-modal\)\{/);
+  assert.match(styleCss, /\.ui-badge\{[^}]*height:22px/);
+  assert.match(styleCss, /\.ui-segmented\{[^}]*border-radius:var\(--radius-control\)/);
+  assert.match(styleCss, /\.ui-state-block--compact\{[^}]*flex-direction:row/);
+});
+
 test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
   // 1. 动态能力探测（antigravityCommandSupported：优先按会话工作区隔离能力，避免同实例其他项目缓存覆盖）
   const capCtx = vm.createContext({

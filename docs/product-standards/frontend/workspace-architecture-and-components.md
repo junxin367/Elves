@@ -60,11 +60,11 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 
 ## 统一导航与独立代理管理器
 
-`features/main-navigation.js` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)挂载 Harness 导航，切换时隐藏而不销毁会话 DOM。Harness 不创建管理 iframe，也不加载 `/management/` 资源；代理设置和会话管理由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。
+`features/main-navigation.js` 按[主导航规范](../core/product-behavior.md#统一左侧主导航)挂载 Harness 导航，切换时隐藏而不销毁会话 DOM。Harness 不创建管理 iframe，也不加载 `/management/` 资源；渠道管理、本地代理和上下文压缩由 `apps/elves-manager/src-tauri/` 的独立 Tauri 窗口提供。
 
 [设置页](../core/product-behavior.md#远程设置分类与实例配置)由主导航在独立内容区挂载，和管理 iframe 分开；登录页使用同一个设置挂载函数，返回时显示原登录表单。离开设置清理当次页面的监听与读取结果订阅，各分类仍通过自身接口保存。
 
-管理前端源码位于 `apps/elves-management/src/ManagementApp.tsx`，已有代理与会话组件在 `management-screens.tsx` 中复用；公共按钮、单行/带单位/后置图标输入框、Select 与弹出菜单、日期范围选择、确认对话框及顶部提示条通过 Vite 别名 `@harness-ui/*`（直连 `assets/harness/ui/*`）和虚拟样式模块 `virtual:harness-ui-components.css`（从 `assets/harness/style.css` 的 `@harness-shared-ui` 区块实时提取）复用 Harness 单一源码真源，React 薄适配层位于 `apps/elves-management/src/components/harness/`，旧同类独立组件（`ui/button.tsx`、`ui/input.tsx`、`ui/textarea.tsx`、`SelectMenu`、`SessionProjectSelect`、`SessionTimeRangePicker`、`NoticeToast`）已废弃移除。独立管理器命令桥位于 `apps/elves-manager/src-tauri/`，直接调用 `elves-core` 与 `elves-data`。前端修改后运行 `npm --prefix apps/elves-management run check` 和 `run build:manager`，再执行 `cargo check -p elves-manager`。生成的 `apps/elves-management/dist/manager/` 只作为 Tauri 输入，不进入 Harness 资源清单。
+管理前端源码位于 `apps/elves-management/src/ManagementApp.tsx`，渠道管理、本地代理与上下文压缩页面实现位于 `management-screens.tsx`；公共按钮、单行/带单位/后置图标/多行输入框、开关与复选框、Select 与弹出菜单、确认与标准容器弹窗、状态徽章、分段切换器、双密度状态缺省块及顶部提示条通过 Vite 别名 `@harness-ui/*`（直连 `assets/harness/ui/*`）和虚拟样式模块 `virtual:harness-ui-components.css`（从 `assets/harness/style.css` 的 `@harness-shared-ui` 区块实时提取）复用 Harness 单一源码真源，React 薄适配层位于 `apps/elves-management/src/components/harness/`，旧同类独立组件（`ui/button.tsx`、`ui/input.tsx`、`ui/textarea.tsx`、`ui/badge.tsx`、`SelectMenu`、`SessionProjectSelect`、`SessionTimeRangePicker`、`NoticeToast`）已废弃移除。独立管理器命令桥位于 `apps/elves-manager/src-tauri/`，直接调用 `elves-core`。前端修改后运行 `npm --prefix apps/elves-management run check` 和 `run build:manager`，再执行 `cargo check -p elves-manager`。生成的 `apps/elves-management/dist/manager/` 只作为 Tauri 输入，不进入 Harness 资源清单。
 
 管理器命令固定在 Tauri `manager_command` 白名单内，由独立管理器进程核对配置 revision；远程设备不参与管理器调用。代理服务使用单独的 `--proxy-service` 进程模式，管理器退出不会回收代理监听。
 

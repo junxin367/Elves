@@ -2,9 +2,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Copy, Eye, EyeOff, FolderOpen } from "lucide-react";
 import {
   HarnessActionInput,
+  HarnessBadge,
   HarnessButton,
   HarnessInput,
   HarnessInputActionButton,
+  HarnessSegmented,
 } from "@/components/harness";
 import { Label } from "@/components/ui/label";
 import { defaultFrpConfig, frpPublicOrigin, normalizeFrpServerAddress, type FrpConfig, type PrimaryProvider, type RemoteAccessStatus } from "@/remote-access-types";
@@ -24,31 +26,40 @@ export function PrimaryRouteTabs({ value, onChange, disabled }: {
   onChange: (provider: PrimaryProvider) => void;
   disabled: boolean;
 }) {
-  const labels: Record<PrimaryProvider, string> = {
-    zrok: "免费",
-    frp: "⚡️推荐",
-  };
-  return <div className="remote-primary-breadcrumbs" role="tablist" aria-label="主链路配置">
-    {(["zrok", "frp"] as const).map((provider, index) => (
-      <span className="remote-primary-crumb" key={provider}>
-        {index > 0 ? <span aria-hidden="true">/</span> : null}
-        <button id={`remote-primary-${provider}`} type="button" role="tab"
-          aria-selected={value === provider} aria-controls={`remote-primary-panel-${provider}`}
-          tabIndex={value === provider ? 0 : -1} disabled={disabled}
-          onClick={() => onChange(provider)}
-          onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            const next = event.key === "Home" ? "zrok" : event.key === "End" ? "frp" : provider === "zrok" ? "frp" : "zrok";
-            onChange(next);
-            document.getElementById(`remote-primary-${next}`)?.focus();
-          }}>
-          {provider}
-          <span className={`remote-primary-label remote-primary-label-${provider}`}>{labels[provider]}</span>
-        </button>
-      </span>
-    ))}
-  </div>;
+  return (
+    <HarnessSegmented
+      ariaLabel="主链路配置"
+      className="remote-primary-segmented"
+      disabled={disabled}
+      size="md"
+      value={value}
+      onChange={onChange}
+      options={[
+        {
+          value: "zrok",
+          id: "remote-primary-zrok",
+          ariaControls: "remote-primary-panel-zrok",
+          label: (
+            <>
+              <span>zrok</span>
+              <HarnessBadge size="sm" variant="neutral">免费</HarnessBadge>
+            </>
+          ),
+        },
+        {
+          value: "frp",
+          id: "remote-primary-frp",
+          ariaControls: "remote-primary-panel-frp",
+          label: (
+            <>
+              <span>frp</span>
+              <HarnessBadge size="sm" variant="primary">⚡️推荐</HarnessBadge>
+            </>
+          ),
+        },
+      ]}
+    />
+  );
 }
 
 export function PrimaryRouteControls({

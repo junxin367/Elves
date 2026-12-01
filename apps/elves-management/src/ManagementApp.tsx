@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   KeyRound,
-  MessageCircle,
+  Minimize2,
   Moon,
   Network,
   RefreshCw,
@@ -10,6 +10,7 @@ import {
 import {
   HarnessButton,
   HarnessIconButton,
+  HarnessStateBlock,
   confirmAction,
   installHarnessOverlayBridge,
   showHarnessNotice,
@@ -17,20 +18,20 @@ import {
 import { TooltipLayer } from "@/components/ui/tooltip-layer";
 import { copyToClipboard } from "@/lib/utils";
 import {
+  CompactionScreen,
   LocalProxyScreen,
   RelayScreen,
-  SessionsScreen,
   defaultSettings,
   normalizeSettings,
   type Actions,
+  type ActiveRelayModelsResult,
   type BackendSettings,
   type CcsProvidersResult,
-  type CommandResult,
   type LocalProxyLogDetailResult,
   type LocalProxyLogsResult,
   type LocalProxyStatusResult,
-  type LocalSessionsResult,
   type ProbeRelayProtocolsResult,
+  type ProxyToggleKey,
   type SettingsResult,
   type Status,
 } from "./management-screens";
@@ -40,8 +41,8 @@ import "./components/harness/harness-bridge.css";
 import "./management.css";
 import elvesLogoUrl from "../../../assets/harness/icons/elves-logo.svg";
 
-// 独立代理管理器三页结构：渠道管理（纯上游渠道与聚合路由）、本地代理（状态与请求日志）、会话管理（本地 Codex 会话浏览与删除）。
-type Page = "relay" | "localProxy" | "sessions";
+// 用户要求独立代理管理器删除会话管理，改为三页结构：渠道管理、本地代理、上下文压缩（恢复自定义上下文压缩功能）。
+type Page = "relay" | "localProxy" | "compaction";
 type Theme = "dark" | "light";
 
 const THEME_STORAGE_KEY = "elves-manager-theme";
@@ -50,17 +51,17 @@ const LEGACY_THEME_STORAGE_KEY = "codex-elves-theme";
 const titles: Record<Page, string> = {
   relay: "渠道管理",
   localProxy: "本地代理",
-  sessions: "会话管理",
+  compaction: "上下文压缩",
 };
 const subtitles: Record<Page, string> = {
   relay: "管理上游渠道池、四协议自动探测与聚合路由",
   localProxy: "查看本地多协议网关状态、请求日志和完整返回内容",
-  sessions: "浏览、筛选和删除本机 Codex 会话",
+  compaction: "配置本地上下文压缩、保留最近一轮记录、独立压缩模型与自定义压缩提示词",
 };
 const navItems: Array<{ id: Page; label: string; icon: typeof KeyRound }> = [
   { id: "relay", label: "渠道管理", icon: KeyRound },
   { id: "localProxy", label: "本地代理", icon: Network },
-  { id: "sessions", label: "会话管理", icon: MessageCircle },
+  { id: "compaction", label: "上下文压缩", icon: Minimize2 },
 ];
 const isPage = (value: unknown): value is Page =>
   typeof value === "string" && Object.hasOwn(titles, value);
@@ -77,6 +78,49 @@ const PROXY_AFFECTING_KEYS: ReadonlyArray<keyof BackendSettings> = [
   "relayProfiles",
   "aggregateRelayProfiles",
 ];
+
+const PROXY_TOGGLE_KEYS: ReadonlyArray<ProxyToggleKey> = [
+  "localProxyStartupEnabled",
+  "relayProfilesEnabled",
+  "lanProxyEnabled",
+];
+
+const ROUTE_AFFECTING_KEYS: ReadonlyArray<keyof BackendSettings> = [
+  "activeRelayId",
+  "activeAggregateRelayId",
+  "relayProfiles",
+  "aggregateRelayProfiles",
+];
+
+type ManagerCommandError = Error & {
+  payload?: Record<string, unknown>;
+};
+
+function computeActiveRouteSignature(value: BackendSettings): string {
+  return JSON.stringify({
+    activeRelayId: value.activeRelayId,
+    activeAggregateRelayId: value.activeAggregateRelayId,
+    relayProfiles: value.relayProfiles.map((p) => [
+      p.id,
+      p.name,
+      p.baseUrl,
+      p.apiKey,
+      p.userAgent,
+      p.enabled,
+    ]),
+    aggregateRelayProfiles: value.aggregateRelayProfiles.map((g) => [
+      g.id,
+      g.name,
+      g.members.map((m) => m.relayId),
+    ]),
+  });
+}
+
+function hasPersistedSettingsPayload(value: unknown): value is SettingsResult {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return Boolean(record.settings && typeof record.settings === "object" && !Array.isArray(record.settings));
+}
 
 function loadInitialTheme(): Theme {
   if (typeof window === "undefined") return "dark";
@@ -106,14 +150,13 @@ function standaloneInvoke() {
   return current.__TAURI__?.core?.invoke || current.__TAURI_INTERNALS__?.invoke || null;
 }
 
-const standaloneManager = window.parent === window && standaloneInvoke() !== null;
-
 function stringifyError(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
 
 export function App() {
-  const initialRoute = initialPage === "proxy" ? "relay" : initialPage;
+  const initialRoute =
+    initialPage === "proxy" || initialPage === "sessions" ? "relay" : initialPage;
   const [page, setPage] = useState<Page>(isPage(initialRoute) ? initialRoute : "relay");
   const [theme, setTheme] = useState<Theme>(loadInitialTheme);
   const [initialized, setInitialized] = useState(false);
@@ -121,7 +164,9 @@ export function App() {
   const [form, setForm] = useState<BackendSettings>(defaultSettings);
   const [settings, setSettings] = useState<SettingsResult | null>(null);
   const [providers, setProviders] = useState<CcsProvidersResult | null>(null);
-  const [sessions, setSessions] = useState<LocalSessionsResult | null>(null);
+  const [activeRelayModels, setActiveRelayModels] = useState<ActiveRelayModelsResult | null>(null);
+  const [loadingRelayModels, setLoadingRelayModels] = useState(false);
+  const [relayModelsError, setRelayModelsError] = useState<string | null>(null);
   const [proxyStatus, setProxyStatus] = useState<LocalProxyStatusResult | null>(null);
   const [proxyLogs, setProxyLogs] = useState<LocalProxyLogsResult | null>(null);
   const [proxyError, setProxyError] = useState<string | null>(null);
@@ -129,6 +174,8 @@ export function App() {
   const [selectedLog, setSelectedLog] = useState<string | null>(null);
   const [loadingLog, setLoadingLog] = useState<string | null>(null);
   const [launchingProxy, setLaunchingProxy] = useState(false);
+  const [pendingProxyToggles, setPendingProxyToggles] = useState<Partial<Record<ProxyToggleKey, boolean>>>({});
+  const [savingProxyConfig, setSavingProxyConfig] = useState(false);
   const [reloadEpoch, setReloadEpoch] = useState(0);
 
   const revision = useRef("");
@@ -136,15 +183,43 @@ export function App() {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const generation = useRef(0);
   const detailGeneration = useRef(0);
+  const relayModelsGeneration = useRef(0);
   const uncertain = useRef(false);
   const alive = useRef(true);
   const visible = useRef(true);
   const draft = useRef(form);
   draft.current = form;
   const localEdits = useRef(false);
+  const subpageDirty = useRef(false);
   const queued = useRef(0);
   const checking = useRef(false);
   const conflictNotice = useRef("");
+  const proxySyncCount = useRef(0);
+  const launchingProxyRef = useRef(false);
+  const proxyToggleCounts = useRef<Record<ProxyToggleKey, number>>({
+    localProxyStartupEnabled: 0,
+    relayProfilesEnabled: 0,
+    lanProxyEnabled: 0,
+  });
+
+  const reportSubpageDirty = useCallback((dirty: boolean) => {
+    subpageDirty.current = dirty;
+  }, []);
+
+  const hasUnsavedChanges = () =>
+    localEdits.current ||
+    subpageDirty.current ||
+    JSON.stringify(draft.current) !== JSON.stringify(persisted.current);
+
+  const syncProxyTogglePendingState = () => {
+    if (!alive.current) return;
+    setSavingProxyConfig(proxySyncCount.current > 0);
+    setPendingProxyToggles({
+      localProxyStartupEnabled: proxyToggleCounts.current.localProxyStartupEnabled > 0,
+      relayProfilesEnabled: proxyToggleCounts.current.relayProfilesEnabled > 0,
+      lanProxyEnabled: proxyToggleCounts.current.lanProxyEnabled > 0,
+    });
+  };
 
   // 统一复用 Harness ui/notice.js 顶部通知条（#notice），废弃管理器独立 NoticeToast。
   const showNotice = (title: string, value: unknown, failed = false) => {
@@ -192,10 +267,18 @@ export function App() {
       if (write) uncertain.current = true;
       throw failure;
     }
-    if (value.status === "failed") {
-      throw new Error(typeof value.message === "string" && value.message ? value.message : "操作失败。");
+    // 写命令即使返回 status="failed"（例如配置已落盘但代理监听同步失败），也要先同步最新 revision，
+    // 避免客户端滞留旧 revision 引发后续所有写操作死锁。
+    if (write && typeof value.revision === "string" && value.revision) {
+      revision.current = value.revision;
     }
-    if (write && typeof value.revision === "string") revision.current = value.revision;
+    if (value.status === "failed") {
+      const error: ManagerCommandError = new Error(
+        typeof value.message === "string" && value.message ? value.message : "操作失败。",
+      );
+      error.payload = value;
+      throw error;
+    }
     return value as T;
   }
 
@@ -217,13 +300,26 @@ export function App() {
     return result;
   }
 
+  function invalidateActiveRelayModelsCache() {
+    relayModelsGeneration.current++;
+    if (!alive.current) return;
+    setActiveRelayModels(null);
+    setRelayModelsError(null);
+    setLoadingRelayModels(false);
+  }
+
   function acceptSettings(result: SettingsResult, editVersion: number) {
+    const prevRouteSignature = computeActiveRouteSignature(persisted.current);
     const next = normalizeSettings(result.settings);
+    const nextRouteSignature = computeActiveRouteSignature(next);
     persisted.current = next;
     if (generation.current === editVersion) {
       draft.current = next;
       localEdits.current = false;
       setForm(next);
+    }
+    if (prevRouteSignature !== nextRouteSignature) {
+      invalidateActiveRelayModelsCache();
     }
     setSettings(result);
   }
@@ -250,11 +346,7 @@ export function App() {
     try {
       const result = await call<{ revision: string }>("settings_revision");
       if (result.revision === revision.current) return;
-      if (
-        localEdits.current ||
-        uncertain.current ||
-        JSON.stringify(draft.current) !== JSON.stringify(persisted.current)
-      ) {
+      if (hasUnsavedChanges() || uncertain.current) {
         if (conflictNotice.current !== result.revision) {
           conflictNotice.current = result.revision;
           showNotice("配置冲突", "配置文件已更新，当前输入已保留，请刷新后合并配置。", true);
@@ -262,7 +354,7 @@ export function App() {
         return;
       }
       await enqueue(async () => {
-        if (localEdits.current || uncertain.current) return;
+        if (hasUnsavedChanges() || uncertain.current) return;
         if (await refreshSettings()) await refreshStatus();
       });
     } catch (failure) {
@@ -272,10 +364,43 @@ export function App() {
     }
   }
 
-  const refreshSessions = async () => {
-    const result = await call<LocalSessionsResult>("list_local_sessions");
-    if (alive.current) setSessions(result);
-    return result;
+  const refreshActiveRelayModels = async (forceRefresh = false) => {
+    const version = ++relayModelsGeneration.current;
+    if (alive.current) {
+      setLoadingRelayModels(true);
+      setRelayModelsError(null);
+      if (forceRefresh) {
+        // 强制刷新或切换路由前清空过期的旧模型列表，避免请求中或失败时残留旧数据。
+        setActiveRelayModels((prev) => (prev ? { ...prev, models: [] } : null));
+      }
+    }
+    try {
+      const result = await call<ActiveRelayModelsResult>("list_active_relay_models", {
+        forceRefresh,
+      });
+      if (!alive.current || relayModelsGeneration.current !== version) return null;
+      setActiveRelayModels(result);
+      setRelayModelsError(null);
+      return result;
+    } catch (failure) {
+      if (!alive.current || relayModelsGeneration.current !== version) return null;
+      const payload = (failure as ManagerCommandError)?.payload;
+      const nextRouteName =
+        typeof payload?.activeRouteName === "string" ? payload.activeRouteName : "";
+      const errMsg = stringifyError(failure);
+      setActiveRelayModels({
+        status: "failed",
+        message: errMsg,
+        activeRouteName: nextRouteName,
+        models: [],
+      });
+      setRelayModelsError(errMsg);
+      throw failure;
+    } finally {
+      if (alive.current && relayModelsGeneration.current === version) {
+        setLoadingRelayModels(false);
+      }
+    }
   };
   const refreshStatus = async () => {
     const result = await call<LocalProxyStatusResult>("local_proxy_status");
@@ -312,7 +437,29 @@ export function App() {
     const snapshot = explicitPatch ? null : { ...value };
     const fixedPatch = explicitPatch ? { ...explicitPatch } : null;
 
+    // 入队前立即标记涉及的代理开关与同步状态，阻止用户在写盘与代理收敛期间并发连点。
+    const prePatch = fixedPatch
+      ? fixedPatch
+      : (Object.fromEntries(
+          Object.entries(snapshot!).filter(
+            ([key, entry]) =>
+              JSON.stringify(entry) !== JSON.stringify(persisted.current[key as keyof BackendSettings]),
+          ),
+        ) as Partial<BackendSettings>);
+    const toggledProxyKeys = PROXY_TOGGLE_KEYS.filter((key) => Object.hasOwn(prePatch, key));
+    const affectsProxyAtEnqueue =
+      toggledProxyKeys.length > 0 || PROXY_AFFECTING_KEYS.some((key) => Object.hasOwn(prePatch, key));
+    if (affectsProxyAtEnqueue) {
+      proxySyncCount.current++;
+      for (const key of toggledProxyKeys) {
+        proxyToggleCounts.current[key]++;
+      }
+      syncProxyTogglePendingState();
+    }
+
     return enqueue(async () => {
+      let proxyChanged = affectsProxyAtEnqueue;
+      let routeChanged = ROUTE_AFFECTING_KEYS.some((key) => Object.hasOwn(prePatch, key));
       try {
         const base = persisted.current;
         const patch = fixedPatch
@@ -323,36 +470,89 @@ export function App() {
                   JSON.stringify(entry) !== JSON.stringify(base[key as keyof BackendSettings]),
               ),
             ) as Partial<BackendSettings>);
-        const proxyChanged = PROXY_AFFECTING_KEYS.some((key) => Object.hasOwn(patch, key));
+        proxyChanged = PROXY_AFFECTING_KEYS.some((key) => Object.hasOwn(patch, key));
+        routeChanged = ROUTE_AFFECTING_KEYS.some((key) => Object.hasOwn(patch, key));
         const next = { ...base, ...patch };
         const result = await call<SettingsResult>("save_settings", { settings: next }, true);
         if (alive.current) {
           acceptSettings(result, editVersion);
+          if (routeChanged) {
+            invalidateActiveRelayModelsCache();
+          }
           if (proxyChanged) {
             await refreshStatus().catch(() => {});
           }
           if (!silent) showNotice("配置已保存", result.message, false);
         }
       } catch (failure) {
-        if (alive.current && generation.current === editVersion) {
-          draft.current = persisted.current;
-          localEdits.current = false;
-          setForm(persisted.current);
+        const payload = (failure as ManagerCommandError)?.payload;
+        if (alive.current) {
+          if (hasPersistedSettingsPayload(payload)) {
+            // 写盘成功但代理同步失败（或写盘失败回读权威快照）时，按服务端最新落盘配置同步 UI 与 persisted，
+            // 避免把已落盘配置错回滚为旧状态。
+            acceptSettings(payload, editVersion);
+            if (routeChanged) {
+              invalidateActiveRelayModelsCache();
+            }
+            if (proxyChanged) {
+              await refreshStatus().catch(() => {});
+            }
+          } else if (generation.current === editVersion) {
+            draft.current = persisted.current;
+            localEdits.current = false;
+            setForm(persisted.current);
+          }
         }
         throw failure;
+      } finally {
+        if (affectsProxyAtEnqueue) {
+          proxySyncCount.current = Math.max(0, proxySyncCount.current - 1);
+          for (const key of toggledProxyKeys) {
+            proxyToggleCounts.current[key] = Math.max(0, proxyToggleCounts.current[key] - 1);
+          }
+          syncProxyTogglePendingState();
+        }
       }
     });
   }
 
+  async function switchPage(nextPage: Page) {
+    if (nextPage === page) return;
+    if (
+      initialized &&
+      hasUnsavedChanges() &&
+      !(await confirmAction(
+        "切换页面",
+        "当前页面有尚未保存的修改，切换页面会放弃这些未保存修改，继续？",
+        "放弃并切换",
+        false,
+      ))
+    ) {
+      return;
+    }
+    subpageDirty.current = false;
+    setPage(nextPage);
+  }
+
   async function launchProxyFromTopbar() {
-    if (launchingProxy || !proxyStatus || !proxyStatus.enabled || proxyStatus.listening) return;
+    // 同步互斥：本地代理配置保存/收敛期间或启动中禁止重复触发顶栏启动。
+    if (
+      launchingProxyRef.current ||
+      proxySyncCount.current > 0 ||
+      !proxyStatus ||
+      !proxyStatus.enabled ||
+      proxyStatus.listening
+    ) {
+      return;
+    }
     if (!proxyStatus.startupEnabled) {
-      setPage("localProxy");
+      await switchPage("localProxy");
       showNotice("本地代理", "当前已关闭“随 Elves 启动”，请在本地代理页开启开关后再启动。", true);
       return;
     }
     const invoke = standaloneInvoke();
     if (!invoke) return;
+    launchingProxyRef.current = true;
     setLaunchingProxy(true);
     try {
       await invoke("ensure_proxy_service");
@@ -365,6 +565,7 @@ export function App() {
     } catch (failure) {
       showNotice("本地代理", failure, true);
     } finally {
+      launchingProxyRef.current = false;
       if (alive.current) setLaunchingProxy(false);
     }
   }
@@ -372,7 +573,7 @@ export function App() {
   async function refresh() {
     if (
       initialized &&
-      (localEdits.current || JSON.stringify(form) !== JSON.stringify(persisted.current)) &&
+      hasUnsavedChanges() &&
       !(await confirmAction(
         "刷新配置",
         "刷新会重新读取最新配置，并放弃当前尚未保存的修改，继续？",
@@ -382,13 +583,23 @@ export function App() {
     ) {
       return;
     }
+    subpageDirty.current = false;
     generation.current++;
     if (!(await enqueue(refreshSettings))) return;
     setReloadEpoch((value) => value + 1);
     if (page === "relay") await Promise.all([refreshProviders(), refreshStatus()]);
     if (page === "localProxy") await Promise.all([refreshStatus(), refreshLogs()]);
-    if (page === "sessions") await Promise.all([refreshSessions(), refreshStatus()]);
-    showNotice("刷新完成", "已读取最新配置。", false);
+    let relayModelsFailed = false;
+    if (page === "compaction") {
+      const [modelsResult] = await Promise.all([
+        run(() => refreshActiveRelayModels(true), "读取渠道模型列表失败"),
+        refreshStatus(),
+      ]);
+      relayModelsFailed = modelsResult === null;
+    }
+    if (!relayModelsFailed) {
+      showNotice("刷新完成", "已读取最新配置。", false);
+    }
   }
 
   const actions: Actions = {
@@ -425,67 +636,8 @@ export function App() {
         "导入渠道失败",
       );
     },
-    refreshLocalSessions: () => run(refreshSessions, "读取会话失败"),
-    deleteLocalSession: async (thread) => {
-      if (
-        !(await confirmAction(
-          "删除本地会话",
-          `永久删除“${thread.title || "未命名会话"}”及其会话记录？项目文件不受影响，此操作不可恢复。`,
-          "永久删除",
-          true,
-        ))
-      ) {
-        return;
-      }
-      await run(async () => {
-        const result = await call<CommandResult<unknown>>(
-          "delete_local_session",
-          {
-            request: {
-              sessionId: thread.id.replace(/^local:/, ""),
-              title: thread.title,
-              dbPath: thread.dbPath,
-            },
-          },
-          true,
-        );
-        await refreshSessions();
-        showNotice("会话管理", result.message || "本地会话已删除。", false);
-      }, "删除会话失败");
-    },
-    deleteLocalSessionsBatch: async (threads) => {
-      if (
-        !(await confirmAction(
-          "批量删除会话",
-          `永久删除筛选出的 ${threads.length} 个会话及其记录？项目文件不受影响，此操作不可恢复。`,
-          "全部删除",
-          true,
-        ))
-      ) {
-        return;
-      }
-      let deleted = 0;
-      try {
-        for (const thread of threads) {
-          await call<CommandResult<unknown>>(
-            "delete_local_session",
-            {
-              request: {
-                sessionId: thread.id.replace(/^local:/, ""),
-                title: thread.title,
-                dbPath: thread.dbPath,
-              },
-            },
-            true,
-          );
-          deleted++;
-        }
-        showNotice("会话管理", `已删除 ${deleted} 个会话。`, false);
-      } catch (failure) {
-        showNotice("会话管理", `已删除 ${deleted} 个会话；${stringifyError(failure)}`, true);
-      }
-      await run(refreshSessions, "读取会话失败");
-    },
+    refreshActiveRelayModels: (forceRefresh = false) =>
+      run(() => refreshActiveRelayModels(forceRefresh), "读取渠道模型列表失败"),
     refreshLocalProxyStatus: () => run(refreshStatus, "读取代理状态失败"),
     refreshLocalProxyLogs: () => run(refreshLogs, "读取代理日志失败"),
     loadLocalProxyLogDetail: async (id) => {
@@ -575,7 +727,10 @@ export function App() {
 
   useEffect(() => {
     if (!initialized) return;
-    if (page === "sessions") void run(refreshSessions, "读取会话失败");
+    if (page === "compaction") {
+      void run(() => refreshActiveRelayModels(false), "读取渠道模型列表失败");
+      return;
+    }
     if (page !== "localProxy") return;
     let polling = false;
     const poll = async () => {
@@ -593,6 +748,7 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [page, initialized]);
 
+  const proxyActionBusy = savingProxyConfig || launchingProxy;
   const canLaunchProxyFromTopbar = Boolean(
     proxyStatus && !proxyStatus.settingsError && proxyStatus.enabled && !proxyStatus.listening,
   );
@@ -613,7 +769,7 @@ export function App() {
             : "代理未就绪";
 
   return (
-    <div className={`shell ${theme} ${standaloneManager ? "manager-shell" : ""}`}>
+    <div className={`shell ${theme}`}>
       <aside className="sidebar">
         <div className="brand">
           <img className="brand-mark" src={elvesLogoUrl} alt="" aria-hidden="true" />
@@ -634,12 +790,14 @@ export function App() {
                   return (
                     <button
                       aria-current={active ? "page" : undefined}
+                      aria-label={label}
                       className={`nav-item ${active ? "active" : ""}`}
+                      data-tooltip={label}
                       key={id}
-                      onClick={() => setPage(id)}
+                      onClick={() => void switchPage(id)}
                       type="button"
                     >
-                      <span className="nav-icon" data-tooltip={label}>
+                      <span className="nav-icon">
                         <Icon className="h-4 w-4" aria-hidden="true" />
                       </span>
                       <span className="nav-label">{label}</span>
@@ -663,7 +821,7 @@ export function App() {
                 <button
                   className={`manager-proxy-status clickable ${launchingProxy ? "launching" : ""}`}
                   data-tooltip={proxyStatus.message || "点击启动独立本地代理"}
-                  disabled={launchingProxy}
+                  disabled={proxyActionBusy}
                   onClick={() => void launchProxyFromTopbar()}
                   type="button"
                 >
@@ -701,7 +859,23 @@ export function App() {
         </header>
         <section className="screen" key={`${page}-${reloadEpoch}`}>
           {!initialized ? (
-            <p>{loadFailed ? "配置未读取成功，请刷新后重试。" : "正在读取本地配置…"}</p>
+            <HarnessStateBlock
+              density="default"
+              kind={loadFailed ? "error" : "loading"}
+              title={loadFailed ? "配置读取失败" : "正在读取本地配置…"}
+              description={loadFailed ? "请刷新后重试，或检查本地配置文件完整性。" : undefined}
+              actions={
+                loadFailed ? (
+                  <HarnessButton
+                    size="sm"
+                    variant="primary"
+                    onClick={() => void run(refresh, "刷新失败")}
+                  >
+                    重试读取
+                  </HarnessButton>
+                ) : undefined
+              }
+            />
           ) : (
             <>
               {page === "relay" ? (
@@ -710,6 +884,7 @@ export function App() {
                   ccsProviders={providers}
                   form={form}
                   onFormChange={edit}
+                  onDirtyChange={reportSubpageDirty}
                   actions={actions}
                 />
               ) : null}
@@ -722,12 +897,23 @@ export function App() {
                   selectedId={selectedLog}
                   loadingDetailId={loadingLog}
                   form={form}
+                  pendingProxyToggles={pendingProxyToggles}
+                  savingProxyConfig={proxyActionBusy}
                   onFormChange={edit}
                   actions={actions}
                 />
               ) : null}
-              {page === "sessions" ? (
-                <SessionsScreen sessions={sessions} actions={actions} />
+              {page === "compaction" ? (
+                <CompactionScreen
+                  settings={settings}
+                  activeRelayModels={activeRelayModels}
+                  loadingRelayModels={loadingRelayModels}
+                  relayModelsError={relayModelsError}
+                  form={form}
+                  onFormChange={edit}
+                  onDirtyChange={reportSubpageDirty}
+                  actions={actions}
+                />
               ) : null}
             </>
           )}

@@ -6,7 +6,7 @@
 
 ## 核心原则
 
-保留 Elves 项目命名、本地代理及 Elves 工作区与独立 Harness。Harness 只负责会话执行与工作区；代理设置、会话管理和上下文压缩由独立代理管理器提供。
+保留 Elves 项目命名、本地代理及 Elves 工作区与独立 Harness。Harness 只负责会话执行与工作区；代理设置、本地代理状态/日志和自定义上下文压缩由独立代理管理器提供。
 
 ## 后台命令默认无窗口启动（强制）
 
@@ -71,8 +71,8 @@
 - Windows 客户端及共享管理库版本号以根 `Cargo.toml` 的 `workspace.package.version` 为准。Android 版本独立维护于 `apps/elves-android/version.properties`，不随 Windows 版本号同步。普通编译不调整 Android 版本；桌面发版需要同步发布 Android 时，按下方发布规则递增 Android 独立版本和 `versionCode`，并保持现有正式签名证书。
 - 默认本地协议代理端口保持 `45221`。
 - Windows 客户端关闭主窗口时收进托盘，再次启动唤回原窗口，并保持上次窗口大小、位置及显示器。
-- Elves/Harness 本机主导航固定为会话、定时任务、远程会话；网页、PWA、Android 仅显示会话入口，不开放代理设置、会话管理、远程会话配置、供应商/API 配置、本地代理、请求日志或相应管理接口。代理管理器使用独立窗口和 Tauri 命令桥；导航宽 52px，按钮 36px，左右各 8px，设置固定底部。
-- 会话管理只保留浏览、筛选及单个/批量删除，不恢复历史会话修复和上下文压缩入口。
+- Elves/Harness 本机主导航固定为会话、定时任务、远程会话；网页、PWA、Android 仅显示会话入口，不开放代理设置、上下文压缩、远程会话配置、供应商/API 配置、本地代理、请求日志或相应管理接口。代理管理器使用独立窗口和 Tauri 命令桥；导航宽 52px，按钮 36px，左右各 8px，设置固定底部。
+- 独立代理管理器固定三页结构（渠道管理、本地代理、上下文压缩），不提供会话管理页；会话删除由 Elves 工作区侧栏直接完成。
 - 各端设置与退出入口遵循[产品规范的主导航约定](docs/product-standards/core/product-behavior.md#统一左侧主导航)。
 - 快捷入口中文不能乱码；NSIS 编译必须使用 `/INPUTCHARSET UTF8`。
 - 产品 logo 以 `assets/harness/icons/elves-logo.svg` 为唯一源，网页和文档优先直接使用 SVG；原生图标用 `npm --prefix apps/elves-management run assets:brand` 生成，资源按实际用途命名。项目及 Codex、Claude 实例图标继续使用原有资源。
@@ -89,7 +89,8 @@
 - **Magpie 风格双段解耦 WebSocket**：
   - 下游接入 `/v1/responses` WS，单连接缓存最近 2 轮输入输出补全 `previous_response_id`（缺失返回 `previous_response_not_found`），每帧 `response.create` 重放进统一核心网关管线并将 SSE 实时写回 WS 帧，天然兼容聚合、Failover 与跨协议翻译；
   - 上游出站到 Responses 协议流式请求时，传输层自动优先走按会话复用的上游 WS 连接池（上限 32 条、空闲 10 分钟 / 建连 55 分钟回收）并自动比对生成 `previous_response_id` 增量发送，保留 GPT WS 低延迟优势；具备不支持冷却（中转站 6h / 临时故障 10m）、假增量识别（24h 改全量）、1009 过长帧阈值自愈（10m 走 HTTP）、旧连接失效换新重试及应用层 Ping/Pong 死链探测（30s 安静发 Ping、20s 无 Pong 断链）。
-- **已移除的代理旧功能**：代理侧不再提供 Remote Compaction V2、本地分层压缩拦截/改写、子代理配置（`multi_agent_v2` / 并发数）、官方账号登录/混用 API Key、MCP/Skills/Plugins 上下文裁剪、逐模型协议表及模型测速。独立管理器保留三页结构（渠道管理、本地代理、会话管理）。
+- **本地自定义上下文压缩**：本地代理支持按需开启自定义上下文压缩（默认关闭），覆盖传统 Codex 压缩及非 GPT/跨协议 Remote Compaction V2 降级摘要（原生 GPT Remote Compaction V2 保持直通）；支持自定义压缩提示词覆盖（留空走内置默认提示词）、按 `20,000–64,000 token` 补回最近一轮原始记录、摘要格式严格校验与单次重试，以及按模型家族（GPT / Claude / 其他）和缓存策略（`cacheMiss` / `default`）选择独立压缩模型（上游报错自动回退原会话模型、响应模型名还原）。
+- **已移除的代理旧功能**：代理侧不再提供子代理配置（`multi_agent_v2` / 并发数）、官方账号登录/混用 API Key、MCP/Skills/Plugins 上下文裁剪、逐模型协议表及模型测速。独立管理器保留三页结构（渠道管理、本地代理、上下文压缩）。
 - **思考深度与上下文默认值保留在实例侧**：GPT 类最高 `xhigh`（支持 Ultra 时另按实例开关控制），Claude 类最高 `max`，Gemini 4 Neon/Hydrogen 支持 `xhigh`，常见模型上下文大小表继续供实例 API 设置页自动补填（未命中默认 `1000000`，不覆盖手动值）。
 
 ## Claude 实例测试规则

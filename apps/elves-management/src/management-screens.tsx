@@ -1,4 +1,4 @@
-// 独立代理管理器三页视图：渠道管理（纯上游渠道池 + 四协议一键探测 + 聚合路由）、本地代理（运行状态与请求日志）、会话管理（本地 Codex 会话浏览与删除）。
+// 独立代理管理器三页视图：渠道管理（纯上游渠道池 + 四协议一键探测 + 聚合路由）、本地代理（运行状态与请求日志）、上下文压缩（本地分层压缩、独立压缩模型与自定义提示词）。
 import {
   ArrowLeft,
   CheckCircle2,
@@ -7,16 +7,16 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  FileText,
   Layers,
   Plus,
   Radar,
   RefreshCw,
+  RotateCcw,
   Save,
   Trash2,
-  X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AggregateRelayMember,
   AggregateRelayProfile,
@@ -37,17 +37,22 @@ import { JsonViewer } from "@/components/JsonViewer";
 import { defaultRemoteAccessSettings, type RemoteAccessSettings } from "@/remote-access-types";
 import {
   HarnessActionInput,
+  HarnessBadge,
   HarnessButton,
-  HarnessDateTimePicker,
+  HarnessCheckbox,
   HarnessIconButton,
   HarnessInput,
   HarnessInputActionButton,
+  HarnessModalDialog,
+  HarnessSegmented,
   HarnessSelect,
+  HarnessStateBlock,
+  HarnessSwitch,
+  HarnessTextarea,
+  HarnessUnitInput,
   confirmAction,
-  type HarnessDateTimePreset,
   type HarnessSelectOption,
 } from "@/components/harness";
-import { Badge as UiBadge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 
@@ -58,12 +63,37 @@ export type CommandResult<T> = T & {
   message: string;
 };
 
+export type LayeredCompactionModelFamily = "gpt" | "claude" | "other";
+export type LayeredCompactionModelUsage = "cacheMiss" | "default";
+export type LayeredCompactionModels = Record<LayeredCompactionModelFamily, string>;
+
+export type ProxyToggleKey =
+  | "localProxyStartupEnabled"
+  | "relayProfilesEnabled"
+  | "lanProxyEnabled";
+
+/** 透传保留本机 Harness 配置（含 desktopPort），代理管理器保存设置时必须原样保留不得丢失或重置。 */
+export type HarnessSettings = {
+  desktopPort?: number;
+  [key: string]: unknown;
+};
+
 export type BackendSettings = {
+  harness?: HarnessSettings;
   codexHomePath: string;
   relayProfilesEnabled: boolean;
   localProxyStartupEnabled: boolean;
   lanProxyEnabled: boolean;
   remoteAccess: RemoteAccessSettings;
+  layeredCompactionEnabled: boolean;
+  layeredCompactionRetainRecentRoundEnabled: boolean;
+  layeredCompactionRetainTokens: number;
+  layeredCompactionPromptOverride: string;
+  layeredCompactionModelOverrideEnabled: boolean;
+  layeredCompactionModelUsage: LayeredCompactionModelUsage;
+  layeredCompactionModels: LayeredCompactionModels;
+  /** 旧版单一压缩模型配置，仅用于读取迁移。 */
+  layeredCompactionModel: string;
   relayProfiles: RelayProfile[];
   activeRelayId: string;
   aggregateRelayProfiles: AggregateRelayProfile[];
@@ -79,11 +109,17 @@ export type SettingsResult = CommandResult<{
   settingsPath: string;
   codexHome: string;
   proxyPort: number;
+  layeredCompactionDefaultPrompt?: string;
 }>;
 
 export type ProbeRelayProtocolsResult = CommandResult<{
   detectedProtocols: DetectedProtocolEndpoint[];
   detectedAtMs: number;
+}>;
+
+export type ActiveRelayModelsResult = CommandResult<{
+  activeRouteName: string;
+  models: string[];
 }>;
 
 export type CcsProviderImport = {
@@ -96,23 +132,6 @@ export type CcsProviderImport = {
 export type CcsProvidersResult = CommandResult<{
   dbPath: string;
   providers: CcsProviderImport[];
-}>;
-
-export type LocalSession = {
-  id: string;
-  title: string;
-  cwd: string;
-  dbPath: string;
-  archived: boolean;
-  modelProvider?: string | null;
-  updatedAtMs?: number | null;
-};
-
-export type LocalSessionsResult = CommandResult<{
-  dbPath: string;
-  dbPaths: string[];
-  projectlessWorkspaceRoot: string;
-  sessions: LocalSession[];
 }>;
 
 export type LocalProxyStatusResult = CommandResult<{
@@ -159,11 +178,17 @@ export type LocalProxyLogEntry = {
   model?: string | null;
   upstreamRequestModel?: string | null;
   upstreamResponseModel?: string | null;
+  independentCompactionModel?: string | null;
+  independentCompactionUsage?: LayeredCompactionModelUsage | null;
   reasoningTokens?: number | null;
   outputTokens?: number | null;
   reasoningEffort?: string | null;
   reasoningSource?: string | null;
   compactionRequested?: boolean | null;
+  layeredCompactionTriggered?: boolean | null;
+  layeredCompactionRetainTokens?: number | null;
+  layeredCompactionRetainedItems?: number | null;
+  layeredCompactionRetainedChars?: number | null;
   serviceTier?: string | null;
   relayId?: string | null;
   relayName?: string | null;
@@ -194,6 +219,7 @@ export type LocalProxyLogEntry = {
 export type LocalProxyLogDetail = LocalProxyLogEntry & {
   requestBody: string;
   responseBody: string;
+  layeredCompactionBeforeResponseBody?: string | null;
 };
 
 export type LocalProxyLogsResult = CommandResult<{
@@ -220,9 +246,7 @@ export type Actions = {
   ) => Promise<ProbeRelayProtocolsResult | null>;
   refreshCcsProviders: (silent?: boolean) => Promise<CcsProvidersResult | null>;
   importCcsProviders: () => Promise<void>;
-  refreshLocalSessions: () => Promise<LocalSessionsResult | null>;
-  deleteLocalSession: (session: LocalSession) => Promise<void>;
-  deleteLocalSessionsBatch: (sessions: LocalSession[]) => Promise<void>;
+  refreshActiveRelayModels: (forceRefresh?: boolean) => Promise<ActiveRelayModelsResult | null>;
   refreshLocalProxyStatus: () => Promise<LocalProxyStatusResult | null>;
   refreshLocalProxyLogs: () => Promise<LocalProxyLogsResult | null>;
   loadLocalProxyLogDetail: (id: string) => Promise<void>;
@@ -234,12 +258,27 @@ export type Actions = {
   copyLocalProxyAddress: (text: string) => Promise<void>;
 };
 
+export const COMPACTION_MIN_RETAIN_TOKENS = 20000;
+export const COMPACTION_MAX_RETAIN_TOKENS = 64000;
+
 export const defaultSettings: BackendSettings = {
   codexHomePath: "",
   relayProfilesEnabled: true,
   localProxyStartupEnabled: true,
   lanProxyEnabled: false,
   remoteAccess: defaultRemoteAccessSettings,
+  layeredCompactionEnabled: false,
+  layeredCompactionRetainRecentRoundEnabled: false,
+  layeredCompactionRetainTokens: COMPACTION_MIN_RETAIN_TOKENS,
+  layeredCompactionPromptOverride: "",
+  layeredCompactionModelOverrideEnabled: false,
+  layeredCompactionModelUsage: "cacheMiss",
+  layeredCompactionModels: {
+    gpt: "",
+    claude: "",
+    other: "",
+  },
+  layeredCompactionModel: "",
   relayProfiles: [],
   activeRelayId: "",
   aggregateRelayProfiles: [],
@@ -249,6 +288,26 @@ export const defaultSettings: BackendSettings = {
   cliWrapperApiKey: "",
   cliWrapperApiKeyEnv: "CUSTOM_OPENAI_API_KEY",
 };
+
+function clampCompactionRetainTokens(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return COMPACTION_MIN_RETAIN_TOKENS;
+  return Math.min(COMPACTION_MAX_RETAIN_TOKENS, Math.max(COMPACTION_MIN_RETAIN_TOKENS, Math.round(num)));
+}
+
+function normalizeLayeredCompactionModels(raw?: Partial<BackendSettings> | null): LayeredCompactionModels {
+  const normalized: LayeredCompactionModels = {
+    gpt: String(raw?.layeredCompactionModels?.gpt ?? "").trim(),
+    claude: String(raw?.layeredCompactionModels?.claude ?? "").trim(),
+    other: String(raw?.layeredCompactionModels?.other ?? "").trim(),
+  };
+  if (normalized.gpt || normalized.claude || normalized.other) return normalized;
+  const legacy = String(raw?.layeredCompactionModel ?? "").trim();
+  if (legacy) {
+    return { gpt: legacy, claude: legacy, other: legacy };
+  }
+  return normalized;
+}
 
 export function normalizeSettings(input?: Partial<BackendSettings> | null): BackendSettings {
   const raw = input ?? {};
@@ -278,7 +337,12 @@ export function normalizeSettings(input?: Partial<BackendSettings> | null): Back
           : [],
       }))
     : [];
+  const harness: HarnessSettings | undefined =
+    raw.harness && typeof raw.harness === "object" && !Array.isArray(raw.harness)
+      ? { ...raw.harness }
+      : undefined;
   return {
+    ...(harness ? { harness } : {}),
     codexHomePath: String(raw.codexHomePath ?? ""),
     relayProfilesEnabled: raw.relayProfilesEnabled !== false,
     localProxyStartupEnabled: raw.localProxyStartupEnabled !== false,
@@ -286,6 +350,14 @@ export function normalizeSettings(input?: Partial<BackendSettings> | null): Back
     remoteAccess: raw.remoteAccess
       ? { ...defaultRemoteAccessSettings, ...raw.remoteAccess }
       : defaultRemoteAccessSettings,
+    layeredCompactionEnabled: Boolean(raw.layeredCompactionEnabled),
+    layeredCompactionRetainRecentRoundEnabled: Boolean(raw.layeredCompactionRetainRecentRoundEnabled),
+    layeredCompactionRetainTokens: clampCompactionRetainTokens(raw.layeredCompactionRetainTokens),
+    layeredCompactionPromptOverride: String(raw.layeredCompactionPromptOverride ?? ""),
+    layeredCompactionModelOverrideEnabled: Boolean(raw.layeredCompactionModelOverrideEnabled),
+    layeredCompactionModelUsage: raw.layeredCompactionModelUsage === "default" ? "default" : "cacheMiss",
+    layeredCompactionModels: normalizeLayeredCompactionModels(raw),
+    layeredCompactionModel: "",
     relayProfiles,
     activeRelayId: String(raw.activeRelayId ?? "").trim(),
     aggregateRelayProfiles,
@@ -337,24 +409,6 @@ function CardHead({
 
 function Toolbar({ children }: { children: ReactNode }) {
   return <div className="toolbar">{children}</div>;
-}
-
-function Metric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="metric-item">
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
-  );
-}
-
-function Badge({ status }: { status: "ok" | "archived" | string }) {
-  const label = status === "archived" ? "已归档" : "活跃";
-  return (
-    <UiBadge variant={status === "archived" ? "secondary" : "default"}>
-      {label}
-    </UiBadge>
-  );
 }
 
 // ---------- 渠道管理（纯上游渠道池 + 四协议探测 + 聚合路由） ----------
@@ -431,22 +485,53 @@ function createEmptyAggregateProfile(existing: AggregateRelayProfile[]): Aggrega
   };
 }
 
+function parsePositiveWeight(raw: string): { value: number | null; error: string } {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    return { value: null, error: "权重不能为空，请输入大于或等于 1 的整数。" };
+  }
+  if (!/^\d+$/.test(cleaned)) {
+    return { value: null, error: "权重仅支持正整数（>= 1）。" };
+  }
+  const parsed = Number(cleaned);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return { value: null, error: "权重必须大于或等于 1。" };
+  }
+  return { value: parsed, error: "" };
+}
+
 export function RelayScreen({
   settings,
   ccsProviders,
   form,
   onFormChange,
+  onDirtyChange,
   actions,
 }: {
   settings: SettingsResult | null;
   ccsProviders: CcsProvidersResult | null;
   form: BackendSettings;
   onFormChange: (value: BackendSettings) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   actions: Actions;
 }) {
   const [editingChannel, setEditingChannel] = useState<{ profile: RelayProfile; isNew: boolean } | null>(null);
   const [editingAggregate, setEditingAggregate] = useState<{ group: AggregateRelayProfile; isNew: boolean } | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
+  // 用 ref 持有最新 form，避免异步确认框或协议探测返回后用旧闭包覆写并发期间的其他配置改动。
+  const formRef = useRef(form);
+  formRef.current = form;
+
+  const isInEditor = Boolean(editingChannel || editingAggregate);
+  useEffect(() => {
+    if (!isInEditor) onDirtyChange?.(false);
+  }, [isInEditor, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const proxyPort = settings?.proxyPort ?? 45221;
   const activeAggregate = form.activeAggregateRelayId
@@ -458,23 +543,33 @@ export function RelayScreen({
       null
     : null;
 
-  const persistPatch = (patch: Partial<BackendSettings>, silent = false) => {
-    const next = { ...form, ...patch };
+  const persistLatestPatch = (
+    buildPatch: (latest: BackendSettings) => Partial<BackendSettings> | null,
+    silent = false,
+  ) => {
+    const latest = formRef.current;
+    const patch = buildPatch(latest);
+    if (!patch) return;
+    const next = { ...latest, ...patch };
     onFormChange(next);
     void actions.saveSettingsValue(next, silent, false, patch);
   };
 
   const activateSingle = (relayId: string) => {
-    persistPatch({ activeRelayId: relayId, activeAggregateRelayId: "" });
+    persistLatestPatch(() => ({ activeRelayId: relayId, activeAggregateRelayId: "" }));
   };
 
   const activateAggregate = (groupId: string) => {
-    persistPatch({ activeAggregateRelayId: groupId });
+    persistLatestPatch(() => ({ activeAggregateRelayId: groupId }));
   };
 
   const toggleChannelEnabled = (relayId: string, enabled: boolean) => {
-    const nextProfiles = form.relayProfiles.map((p) => (p.id === relayId ? { ...p, enabled } : p));
-    persistPatch({ relayProfiles: nextProfiles }, true);
+    persistLatestPatch(
+      (latest) => ({
+        relayProfiles: latest.relayProfiles.map((p) => (p.id === relayId ? { ...p, enabled } : p)),
+      }),
+      true,
+    );
   };
 
   const deleteChannel = async (profile: RelayProfile) => {
@@ -488,19 +583,22 @@ export function RelayScreen({
     ) {
       return;
     }
-    const nextProfiles = form.relayProfiles.filter((p) => p.id !== profile.id);
-    const nextAggregates = form.aggregateRelayProfiles.map((group) => ({
-      ...group,
-      members: group.members.filter((m) => m.relayId !== profile.id),
-    }));
-    const nextActiveRelayId =
-      form.activeRelayId === profile.id
-        ? nextProfiles.find((p) => p.enabled && p.baseUrl.trim())?.id ?? nextProfiles[0]?.id ?? ""
-        : form.activeRelayId;
-    persistPatch({
-      relayProfiles: nextProfiles,
-      aggregateRelayProfiles: nextAggregates,
-      activeRelayId: nextActiveRelayId,
+    persistLatestPatch((latest) => {
+      if (!latest.relayProfiles.some((p) => p.id === profile.id)) return null;
+      const nextProfiles = latest.relayProfiles.filter((p) => p.id !== profile.id);
+      const nextAggregates = latest.aggregateRelayProfiles.map((group) => ({
+        ...group,
+        members: group.members.filter((m) => m.relayId !== profile.id),
+      }));
+      const nextActiveRelayId =
+        latest.activeRelayId === profile.id
+          ? nextProfiles.find((p) => p.enabled && p.baseUrl.trim())?.id ?? nextProfiles[0]?.id ?? ""
+          : latest.activeRelayId;
+      return {
+        relayProfiles: nextProfiles,
+        aggregateRelayProfiles: nextAggregates,
+        activeRelayId: nextActiveRelayId,
+      };
     });
   };
 
@@ -515,11 +613,14 @@ export function RelayScreen({
     ) {
       return;
     }
-    const nextAggregates = form.aggregateRelayProfiles.filter((g) => g.id !== group.id);
-    const nextActiveAggId = form.activeAggregateRelayId === group.id ? "" : form.activeAggregateRelayId;
-    persistPatch({
-      aggregateRelayProfiles: nextAggregates,
-      activeAggregateRelayId: nextActiveAggId,
+    persistLatestPatch((latest) => {
+      if (!latest.aggregateRelayProfiles.some((g) => g.id === group.id)) return null;
+      const nextAggregates = latest.aggregateRelayProfiles.filter((g) => g.id !== group.id);
+      const nextActiveAggId = latest.activeAggregateRelayId === group.id ? "" : latest.activeAggregateRelayId;
+      return {
+        aggregateRelayProfiles: nextAggregates,
+        activeAggregateRelayId: nextActiveAggId,
+      };
     });
   };
 
@@ -529,16 +630,22 @@ export function RelayScreen({
     try {
       const result = await actions.probeRelayProtocols(profile);
       if (result) {
-        const nextProfiles = form.relayProfiles.map((item) =>
-          item.id === profile.id
-            ? {
-                ...item,
-                detectedProtocols: result.detectedProtocols,
-                detectedAtMs: result.detectedAtMs,
-              }
-            : item,
-        );
-        persistPatch({ relayProfiles: nextProfiles }, true);
+        persistLatestPatch((latest) => {
+          const target = latest.relayProfiles.find((item) => item.id === profile.id);
+          // 探测期间若目标渠道已被删除或修改了 Base URL，放弃合并旧地址的探测结果。
+          if (!target || target.baseUrl.trim() !== profile.baseUrl.trim()) return null;
+          return {
+            relayProfiles: latest.relayProfiles.map((item) =>
+              item.id === profile.id
+                ? {
+                    ...item,
+                    detectedProtocols: result.detectedProtocols,
+                    detectedAtMs: result.detectedAtMs,
+                  }
+                : item,
+            ),
+          };
+        }, true);
       }
     } finally {
       setProbingId(null);
@@ -548,24 +655,31 @@ export function RelayScreen({
   if (editingChannel) {
     return (
       <GatewayChannelEditor
+        key={editingChannel.isNew ? `new-${editingChannel.profile.id}` : editingChannel.profile.id}
         profile={editingChannel.profile}
         isNew={editingChannel.isNew}
         actions={actions}
-        onCancel={() => setEditingChannel(null)}
+        onDirtyChange={onDirtyChange}
+        onCancel={() => {
+          onDirtyChange?.(false);
+          setEditingChannel(null);
+        }}
         onSave={async (saved) => {
-          const exists = form.relayProfiles.some((p) => p.id === saved.id);
+          const latest = formRef.current;
+          const exists = latest.relayProfiles.some((p) => p.id === saved.id);
           const nextProfiles = exists
-            ? form.relayProfiles.map((p) => (p.id === saved.id ? saved : p))
-            : [...form.relayProfiles, saved];
+            ? latest.relayProfiles.map((p) => (p.id === saved.id ? saved : p))
+            : [...latest.relayProfiles, saved];
           const shouldAutoActivate =
-            !form.activeAggregateRelayId && (!form.activeRelayId || form.relayProfiles.length === 0);
+            !latest.activeAggregateRelayId && (!latest.activeRelayId || latest.relayProfiles.length === 0);
           const patch: Partial<BackendSettings> = {
             relayProfiles: nextProfiles,
             ...(shouldAutoActivate ? { activeRelayId: saved.id } : {}),
           };
-          const next = { ...form, ...patch };
+          const next = { ...latest, ...patch };
           onFormChange(next);
           await actions.saveSettingsValue(next, false, true, patch);
+          onDirtyChange?.(false);
           setEditingChannel(null);
         }}
       />
@@ -575,19 +689,26 @@ export function RelayScreen({
   if (editingAggregate) {
     return (
       <AggregateGroupEditor
+        key={editingAggregate.isNew ? `new-${editingAggregate.group.id}` : editingAggregate.group.id}
         group={editingAggregate.group}
         isNew={editingAggregate.isNew}
         channels={form.relayProfiles}
-        onCancel={() => setEditingAggregate(null)}
+        onDirtyChange={onDirtyChange}
+        onCancel={() => {
+          onDirtyChange?.(false);
+          setEditingAggregate(null);
+        }}
         onSave={async (saved) => {
-          const exists = form.aggregateRelayProfiles.some((g) => g.id === saved.id);
+          const latest = formRef.current;
+          const exists = latest.aggregateRelayProfiles.some((g) => g.id === saved.id);
           const nextGroups = exists
-            ? form.aggregateRelayProfiles.map((g) => (g.id === saved.id ? saved : g))
-            : [...form.aggregateRelayProfiles, saved];
+            ? latest.aggregateRelayProfiles.map((g) => (g.id === saved.id ? saved : g))
+            : [...latest.aggregateRelayProfiles, saved];
           const patch: Partial<BackendSettings> = { aggregateRelayProfiles: nextGroups };
-          const next = { ...form, ...patch };
+          const next = { ...latest, ...patch };
           onFormChange(next);
           await actions.saveSettingsValue(next, false, true, patch);
+          onDirtyChange?.(false);
           setEditingAggregate(null);
         }}
       />
@@ -598,37 +719,22 @@ export function RelayScreen({
 
   return (
     <>
-      {/* 网关总览与本地入口端点卡片：纯代理定位，彻底解耦 CLI 配置文件。 */}
+      {/* 网关总览与本地入口端点卡片：纯代理定位，彻底解耦 CLI 配置文件；“启用本地代理”总开关已按用户要求迁至「本地代理」页“局域网代理”左侧。 */}
       <Panel>
         <CardHead
           title="多协议网关总览"
           detail="自动识别同协议直通与跨协议 IR 翻译（Responses / Chat / Anthropic / Gemini），出站 GPT 流式自动启用上游 WS 加速"
           actions={
-            <>
-              <label
-                className="proxy-inline-toggle"
-                data-tooltip="开启后，127.0.0.1:45221 按当前生效的上游渠道或聚合路由转发请求。"
+            ccsCount > 0 ? (
+              <HarnessButton
+                onClick={() => void actions.importCcsProviders()}
+                size="sm"
+                variant="secondary"
               >
-                <input
-                  checked={form.relayProfilesEnabled}
-                  onChange={(event) =>
-                    persistPatch({ relayProfilesEnabled: event.currentTarget.checked })
-                  }
-                  type="checkbox"
-                />
-                <span>启用本地代理</span>
-              </label>
-              {ccsCount > 0 ? (
-                <HarnessButton
-                  onClick={() => void actions.importCcsProviders()}
-                  size="sm"
-                  variant="secondary"
-                >
-                  <Download aria-hidden="true" />
-                  导入 cc-switch（{ccsCount}）
-                </HarnessButton>
-              ) : null}
-            </>
+                <Download aria-hidden="true" />
+                导入 cc-switch（{ccsCount}）
+              </HarnessButton>
+            ) : undefined
           }
         />
         <CardContent>
@@ -711,21 +817,27 @@ export function RelayScreen({
         />
         <CardContent>
           {form.relayProfiles.length === 0 ? (
-            <div className="gateway-empty">
-              <p>还没有配置任何上游 API 渠道。</p>
-              <HarnessButton
-                onClick={() =>
-                  setEditingChannel({
-                    profile: createEmptyRelayProfile(form.relayProfiles),
-                    isNew: true,
-                  })
-                }
-                variant="primary"
-              >
-                <Plus aria-hidden="true" />
-                新建第一个上游渠道
-              </HarnessButton>
-            </div>
+            <HarnessStateBlock
+              kind="empty"
+              density="default"
+              title="还没有配置上游 API 渠道"
+              description="添加上游 Base URL 与 API Key 后，本地多协议网关即可开始自动路由与协议翻译。"
+              actions={
+                <HarnessButton
+                  onClick={() =>
+                    setEditingChannel({
+                      profile: createEmptyRelayProfile(form.relayProfiles),
+                      isNew: true,
+                    })
+                  }
+                  size="sm"
+                  variant="primary"
+                >
+                  <Plus aria-hidden="true" />
+                  新建第一个上游渠道
+                </HarnessButton>
+              }
+            />
           ) : (
             <div className="gateway-card-list">
               {form.relayProfiles.map((profile) => {
@@ -743,12 +855,12 @@ export function RelayScreen({
                       <div className="gateway-channel-title-row">
                         <strong>{profile.name || profile.id}</strong>
                         {isActive ? (
-                          <span className="gateway-pill active">当前生效</span>
+                          <HarnessBadge size="sm" variant="primary" dot>当前生效</HarnessBadge>
                         ) : null}
                         {!profile.enabled ? (
-                          <span className="gateway-pill muted">已停用</span>
+                          <HarnessBadge size="sm" variant="neutral">已停用</HarnessBadge>
                         ) : null}
-                        <span className="gateway-pill subtle">权重 {profile.weight}</span>
+                        <HarnessBadge size="sm" variant="neutral">权重 {profile.weight}</HarnessBadge>
                       </div>
                       <div className="gateway-channel-url" title={profile.baseUrl}>
                         {profile.baseUrl || "未填写 Base URL"}
@@ -789,12 +901,12 @@ export function RelayScreen({
                     </div>
                     <div className="gateway-channel-actions">
                       <label className="gateway-switch-inline" data-tooltip="停用后不会参与单渠道转发或聚合路由">
-                        <input
+                        <HarnessSwitch
+                          aria-label={`启用渠道 ${profile.name || profile.id}`}
                           checked={profile.enabled}
-                          onChange={(event) =>
-                            toggleChannelEnabled(profile.id, event.currentTarget.checked)
+                          onCheckedChange={(checked) =>
+                            toggleChannelEnabled(profile.id, checked)
                           }
-                          type="checkbox"
                         />
                         <span>启用</span>
                       </label>
@@ -870,9 +982,12 @@ export function RelayScreen({
         />
         <CardContent>
           {form.aggregateRelayProfiles.length === 0 ? (
-            <div className="gateway-empty compact">
-              <p>暂无聚合路由组。配置 2 个以上上游渠道后，可在此组合容灾或轮询策略。</p>
-            </div>
+            <HarnessStateBlock
+              kind="empty"
+              density="compact"
+              title="暂无聚合路由组"
+              description="配置 2 个以上上游渠道后，可在此组合容灾或轮询策略。"
+            />
           ) : (
             <div className="gateway-card-list">
               {form.aggregateRelayProfiles.map((group) => {
@@ -892,13 +1007,15 @@ export function RelayScreen({
                     <div className="gateway-channel-main">
                       <div className="gateway-channel-title-row">
                         <strong>{group.name || group.id}</strong>
-                        {isActive ? <span className="gateway-pill active">当前生效</span> : null}
-                        <span className="gateway-pill subtle">
+                        {isActive ? (
+                          <HarnessBadge size="sm" variant="primary" dot>当前生效</HarnessBadge>
+                        ) : null}
+                        <HarnessBadge size="sm" variant="info">
                           {aggregateStrategyLabel(group.strategy)}
-                        </span>
-                        <span className="gateway-pill muted">
+                        </HarnessBadge>
+                        <HarnessBadge size="sm" variant="neutral">
                           可用 {usableCount} / {group.members.length}
-                        </span>
+                        </HarnessBadge>
                       </div>
                       <div className="gateway-member-chips">
                         {memberDetails.length === 0 ? (
@@ -968,40 +1085,112 @@ function GatewayChannelEditor({
   profile: initial,
   isNew,
   actions,
+  onDirtyChange,
   onCancel,
   onSave,
 }: {
   profile: RelayProfile;
   isNew: boolean;
   actions: Actions;
+  onDirtyChange?: (dirty: boolean) => void;
   onCancel: () => void;
   onSave: (profile: RelayProfile) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<RelayProfile>(initial);
+  const [weightInput, setWeightInput] = useState(String(initial.weight));
+  const [weightError, setWeightError] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [testModel, setTestModel] = useState("");
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorText, setErrorText] = useState("");
+  const mountedRef = useRef(true);
+  const probeGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      probeGenRef.current++;
+    };
+  }, []);
+
+  const isDirty = useMemo(
+    () =>
+      draft.name !== initial.name ||
+      draft.baseUrl !== initial.baseUrl ||
+      draft.apiKey !== initial.apiKey ||
+      draft.userAgent !== initial.userAgent ||
+      draft.enabled !== initial.enabled ||
+      weightInput !== String(initial.weight) ||
+      JSON.stringify(draft.detectedProtocols) !== JSON.stringify(initial.detectedProtocols),
+    [draft, initial, weightInput],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  const handleCancel = async () => {
+    if (saving) return;
+    if (
+      isDirty &&
+      !(await confirmAction(
+        "放弃渠道编辑",
+        "当前渠道表单有尚未保存的修改，返回列表会放弃这些修改，继续？",
+        "放弃修改",
+        false,
+      ))
+    ) {
+      return;
+    }
+    onCancel();
+  };
+
+  const commitWeightInput = () => {
+    const { value, error } = parsePositiveWeight(weightInput);
+    if (value === null) {
+      setWeightError(error);
+      return;
+    }
+    setWeightError("");
+    setWeightInput(String(value));
+    setDraft((prev) => (prev.weight === value ? prev : { ...prev, weight: value }));
+  };
 
   const handleProbe = async () => {
-    if (!draft.baseUrl.trim()) {
+    const probedBaseUrl = draft.baseUrl.trim();
+    if (!probedBaseUrl) {
       setErrorText("请先填写上游 Base URL 再探测协议。");
       return;
     }
+    // 记录探测代数与发起时的 Base URL，异步返回时核对未卸载、代数一致且地址未变。
+    const probeGen = ++probeGenRef.current;
     setErrorText("");
     setProbing(true);
     try {
       const result = await actions.probeRelayProtocols(draft, testModel);
+      if (!mountedRef.current || probeGenRef.current !== probeGen) return;
       if (result) {
-        setDraft((prev) => ({
-          ...prev,
-          detectedProtocols: result.detectedProtocols,
-          detectedAtMs: result.detectedAtMs,
-        }));
+        setDraft((prev) => {
+          if (prev.baseUrl.trim() !== probedBaseUrl) return prev;
+          return {
+            ...prev,
+            detectedProtocols: result.detectedProtocols,
+            detectedAtMs: result.detectedAtMs,
+          };
+        });
       }
     } finally {
-      setProbing(false);
+      if (mountedRef.current && probeGenRef.current === probeGen) {
+        setProbing(false);
+      }
     }
   };
 
@@ -1016,6 +1205,14 @@ function GatewayChannelEditor({
       setErrorText("上游 Base URL 必须以 http:// 或 https:// 开头。");
       return;
     }
+    const parsedWeight = parsePositiveWeight(weightInput);
+    if (parsedWeight.value === null) {
+      setWeightError(parsedWeight.error);
+      setErrorText(parsedWeight.error);
+      return;
+    }
+    setWeightError("");
+    setWeightInput(String(parsedWeight.value));
     setErrorText("");
     setSaving(true);
     try {
@@ -1025,8 +1222,10 @@ function GatewayChannelEditor({
         baseUrl,
         apiKey: draft.apiKey.trim(),
         userAgent: draft.userAgent.trim(),
-        weight: Math.max(1, Math.round(Number(draft.weight) || 1)),
+        weight: parsedWeight.value,
       });
+    } catch {
+      // 写盘/同步错误已由 saveSettingsValue 经顶部通知展示，保留当前编辑草稿并避免 Unhandled Rejection。
     } finally {
       setSaving(false);
     }
@@ -1038,7 +1237,7 @@ function GatewayChannelEditor({
         title={isNew ? "新建上游渠道" : `编辑渠道 · ${initial.name || initial.id}`}
         detail="只保存连接凭据与协议探测结果，不修改本地 Codex / Claude 配置文件"
         actions={
-          <HarnessButton onClick={onCancel} size="sm" variant="secondary">
+          <HarnessButton disabled={saving} onClick={() => void handleCancel()} size="sm" variant="secondary">
             <ArrowLeft aria-hidden="true" />
             返回列表
           </HarnessButton>
@@ -1058,18 +1257,28 @@ function GatewayChannelEditor({
           <div className="gateway-field">
             <Label htmlFor="gw-channel-weight">默认权重</Label>
             <HarnessInput
+              aria-describedby={weightError ? "gw-channel-weight-error" : undefined}
+              aria-invalid={weightError ? true : undefined}
               id="gw-channel-weight"
               inputMode="numeric"
-              min={1}
-              type="number"
-              value={draft.weight}
-              onChange={(event) =>
-                setDraft({
-                  ...draft,
-                  weight: Math.max(1, Number.parseInt(event.currentTarget.value, 10) || 1),
-                })
-              }
+              placeholder=">= 1 的整数"
+              type="text"
+              value={weightInput}
+              onBlur={commitWeightInput}
+              onChange={(event) => {
+                const nextText = event.currentTarget.value;
+                setWeightInput(nextText);
+                if (weightError) {
+                  const checked = parsePositiveWeight(nextText);
+                  if (checked.value !== null) setWeightError("");
+                }
+              }}
             />
+            {weightError ? (
+              <small className="gateway-inline-error" id="gw-channel-weight-error" role="alert">
+                {weightError}
+              </small>
+            ) : null}
           </div>
           <div className="gateway-field full">
             <Label htmlFor="gw-channel-url">上游 Base URL *</Label>
@@ -1079,12 +1288,17 @@ function GatewayChannelEditor({
               value={draft.baseUrl}
               onChange={(event) => {
                 const nextUrl = event.currentTarget.value;
-                // 修改 Base URL 后立即清空旧协议探测缓存，避免旧探测地址劫持流量。
+                const urlChanged = nextUrl.trim() !== draft.baseUrl.trim();
+                if (urlChanged) {
+                  // 修改 Base URL 后作废在途探测代数并清空旧协议探测缓存，避免旧探测地址污染新配置。
+                  probeGenRef.current++;
+                  setProbing(false);
+                }
                 setDraft({
                   ...draft,
                   baseUrl: nextUrl,
-                  detectedProtocols: nextUrl.trim() === draft.baseUrl.trim() ? draft.detectedProtocols : [],
-                  detectedAtMs: nextUrl.trim() === draft.baseUrl.trim() ? draft.detectedAtMs : null,
+                  detectedProtocols: urlChanged ? [] : draft.detectedProtocols,
+                  detectedAtMs: urlChanged ? null : draft.detectedAtMs,
                 });
               }}
             />
@@ -1124,10 +1338,10 @@ function GatewayChannelEditor({
           <div className="gateway-field gateway-field-toggle">
             <Label>渠道状态</Label>
             <label className="proxy-inline-toggle">
-              <input
+              <HarnessSwitch
+                aria-label="渠道启用状态"
                 checked={draft.enabled}
-                onChange={(event) => setDraft({ ...draft, enabled: event.currentTarget.checked })}
-                type="checkbox"
+                onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked })}
               />
               <span>{draft.enabled ? "已启用（参与路由）" : "已停用（跳过转发）"}</span>
             </label>
@@ -1143,7 +1357,6 @@ function GatewayChannelEditor({
             <div className="gateway-probe-controls">
               <HarnessInput
                 aria-label="可选探测测试模型"
-                className="gateway-probe-model-input"
                 placeholder="测试模型（留空自动挑选）"
                 value={testModel}
                 width={200}
@@ -1190,7 +1403,7 @@ function GatewayChannelEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <HarnessButton onClick={onCancel} variant="secondary">
+          <HarnessButton disabled={saving} onClick={() => void handleCancel()} variant="secondary">
             取消
           </HarnessButton>
           <HarnessButton busyLabel="正在保存渠道" loading={saving} onClick={() => void handleSave()} variant="primary">
@@ -1207,27 +1420,93 @@ function AggregateGroupEditor({
   group: initial,
   isNew,
   channels,
+  onDirtyChange,
   onCancel,
   onSave,
 }: {
   group: AggregateRelayProfile;
   isNew: boolean;
   channels: RelayProfile[];
+  onDirtyChange?: (dirty: boolean) => void;
   onCancel: () => void;
   onSave: (group: AggregateRelayProfile) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<AggregateRelayProfile>(initial);
+  const [memberWeightInputs, setMemberWeightInputs] = useState<Record<string, string>>(() =>
+    Object.fromEntries(initial.members.map((m) => [m.relayId, String(m.weight)])),
+  );
+  const [memberWeightErrors, setMemberWeightErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [errorText, setErrorText] = useState("");
 
+  const isDirty = useMemo(() => {
+    if (draft.name !== initial.name || draft.strategy !== initial.strategy) return true;
+    if (JSON.stringify(draft.members) !== JSON.stringify(initial.members)) return true;
+    if (draft.strategy !== "weightedRoundRobin") return false;
+    return draft.members.some((m) => {
+      const text = memberWeightInputs[m.relayId];
+      return text !== undefined && text !== String(m.weight);
+    });
+  }, [draft, initial, memberWeightInputs]);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  const handleCancel = async () => {
+    if (saving) return;
+    if (
+      isDirty &&
+      !(await confirmAction(
+        "放弃聚合路由编辑",
+        "当前聚合路由组有尚未保存的修改，返回列表会放弃这些修改，继续？",
+        "放弃修改",
+        false,
+      ))
+    ) {
+      return;
+    }
+    onCancel();
+  };
+
   const toggleMember = (relayId: string, checked: boolean) => {
+    if (checked) {
+      const ch = channels.find((c) => c.id === relayId);
+      const defaultWeight = Math.max(1, ch?.weight ?? 1);
+      setMemberWeightInputs((prev) => ({ ...prev, [relayId]: String(defaultWeight) }));
+      setMemberWeightErrors((prev) => {
+        if (!prev[relayId]) return prev;
+        const next = { ...prev };
+        delete next[relayId];
+        return next;
+      });
+    } else {
+      setMemberWeightInputs((prev) => {
+        if (!(relayId in prev)) return prev;
+        const next = { ...prev };
+        delete next[relayId];
+        return next;
+      });
+      setMemberWeightErrors((prev) => {
+        if (!(relayId in prev)) return prev;
+        const next = { ...prev };
+        delete next[relayId];
+        return next;
+      });
+    }
     setDraft((prev) => {
       if (checked) {
         if (prev.members.some((m) => m.relayId === relayId)) return prev;
         const ch = channels.find((c) => c.id === relayId);
         return {
           ...prev,
-          members: [...prev.members, { relayId, weight: ch?.weight ?? 1 }],
+          members: [...prev.members, { relayId, weight: Math.max(1, ch?.weight ?? 1) }],
         };
       }
       return {
@@ -1237,11 +1516,25 @@ function AggregateGroupEditor({
     });
   };
 
-  const updateMemberWeight = (relayId: string, weight: number) => {
+  const commitMemberWeight = (relayId: string) => {
+    const raw = memberWeightInputs[relayId] ?? "";
+    const parsed = parsePositiveWeight(raw);
+    if (parsed.value === null) {
+      setMemberWeightErrors((prev) => ({ ...prev, [relayId]: parsed.error }));
+      return;
+    }
+    const validWeight = parsed.value;
+    setMemberWeightErrors((prev) => {
+      if (!prev[relayId]) return prev;
+      const next = { ...prev };
+      delete next[relayId];
+      return next;
+    });
+    setMemberWeightInputs((prev) => ({ ...prev, [relayId]: String(validWeight) }));
     setDraft((prev) => ({
       ...prev,
       members: prev.members.map((m) =>
-        m.relayId === relayId ? { ...m, weight: Math.max(1, weight) } : m,
+        m.relayId === relayId ? { ...m, weight: validWeight } : m,
       ),
     }));
   };
@@ -1267,10 +1560,38 @@ function AggregateGroupEditor({
       setErrorText("请至少选择一个上游渠道作为成员。");
       return;
     }
+    let validatedMembers: AggregateRelayMember[] = draft.members;
+    if (draft.strategy === "weightedRoundRobin") {
+      const nextWeightErrors: Record<string, string> = {};
+      validatedMembers = [];
+      for (const member of draft.members) {
+        const raw = memberWeightInputs[member.relayId] ?? String(member.weight);
+        const parsed = parsePositiveWeight(raw);
+        if (parsed.value === null) {
+          nextWeightErrors[member.relayId] = parsed.error;
+          validatedMembers.push(member);
+        } else {
+          validatedMembers.push({ ...member, weight: parsed.value });
+        }
+      }
+      if (Object.keys(nextWeightErrors).length > 0) {
+        setMemberWeightErrors(nextWeightErrors);
+        setErrorText("成员权重必须为大于或等于 1 的整数。");
+        return;
+      }
+      setMemberWeightErrors({});
+      setMemberWeightInputs(
+        Object.fromEntries(validatedMembers.map((m) => [m.relayId, String(m.weight)])),
+      );
+    } else {
+      setMemberWeightErrors({});
+    }
     setErrorText("");
     setSaving(true);
     try {
-      await onSave({ ...draft, name });
+      await onSave({ ...draft, name, members: validatedMembers });
+    } catch {
+      // 错误已由 saveSettingsValue 经顶部通知展示，保留当前草稿并避免 Unhandled Rejection。
     } finally {
       setSaving(false);
     }
@@ -1292,7 +1613,7 @@ function AggregateGroupEditor({
         title={isNew ? "新建聚合路由组" : `编辑聚合路由 · ${initial.name || initial.id}`}
         detail="组合多个上游渠道，按选定策略进行分发与故障转移"
         actions={
-          <HarnessButton onClick={onCancel} size="sm" variant="secondary">
+          <HarnessButton disabled={saving} onClick={() => void handleCancel()} size="sm" variant="secondary">
             <ArrowLeft aria-hidden="true" />
             返回列表
           </HarnessButton>
@@ -1316,7 +1637,28 @@ function AggregateGroupEditor({
               ariaLabel="选择聚合调度策略"
               options={strategyOptions}
               value={draft.strategy}
-              onChange={(strategy) => setDraft({ ...draft, strategy })}
+              onChange={(strategy) => {
+                setDraft((prev) => ({ ...prev, strategy }));
+                if (strategy !== "weightedRoundRobin") {
+                  // 切离权重轮询时将非法权重文本复位为当前合法成员权重并清错，避免隐藏字段阻塞保存。
+                  setMemberWeightInputs((prev) => {
+                    let changed = false;
+                    const next = { ...prev };
+                    for (const member of draft.members) {
+                      const raw = prev[member.relayId];
+                      if (raw !== undefined && parsePositiveWeight(raw).value === null) {
+                        next[member.relayId] = String(member.weight);
+                        changed = true;
+                      }
+                    }
+                    return changed ? next : prev;
+                  });
+                  setMemberWeightErrors({});
+                  setErrorText((prev) =>
+                    prev === "成员权重必须为大于或等于 1 的整数。" ? "" : prev,
+                  );
+                }
+              }}
             />
             <small className="gateway-field-hint">{aggregateStrategyHelp(draft.strategy)}</small>
           </div>
@@ -1334,13 +1676,15 @@ function AggregateGroupEditor({
               const memberIdx = draft.members.findIndex((m) => m.relayId === ch.id);
               const member: AggregateRelayMember | null =
                 memberIdx >= 0 ? draft.members[memberIdx] : null;
+              const memberWeightError = member ? memberWeightErrors[ch.id] : "";
+              const memberWeightText = member ? (memberWeightInputs[ch.id] ?? String(member.weight)) : "";
               return (
                 <div className="gateway-member-row" key={ch.id}>
                   <label className="gateway-member-check">
-                    <input
+                    <HarnessCheckbox
+                      aria-label={`选择成员渠道 ${ch.name || ch.id}`}
                       checked={Boolean(member)}
-                      onChange={(event) => toggleMember(ch.id, event.currentTarget.checked)}
-                      type="checkbox"
+                      onCheckedChange={(checked) => toggleMember(ch.id, checked)}
                     />
                     <span className="gateway-member-info">
                       <strong>{ch.name || ch.id}</strong>
@@ -1350,24 +1694,38 @@ function AggregateGroupEditor({
                   {member ? (
                     <div className="gateway-member-controls">
                       {draft.strategy === "weightedRoundRobin" ? (
-                        <label className="gateway-weight-inline">
-                          <span>权重</span>
-                          <HarnessInput
-                            aria-label={`${ch.name || ch.id} 权重`}
-                            compact
-                            min={1}
-                            size="sm"
-                            type="number"
-                            value={member.weight}
-                            width={68}
-                            onChange={(event) =>
-                              updateMemberWeight(
-                                ch.id,
-                                Number.parseInt(event.currentTarget.value, 10) || 1,
-                              )
-                            }
-                          />
-                        </label>
+                        <div className="gateway-weight-cell">
+                          <label className="gateway-weight-inline">
+                            <span>权重</span>
+                            <HarnessInput
+                              aria-invalid={memberWeightError ? true : undefined}
+                              aria-label={`${ch.name || ch.id} 权重`}
+                              compact
+                              inputMode="numeric"
+                              size="sm"
+                              type="text"
+                              value={memberWeightText}
+                              width={68}
+                              onBlur={() => commitMemberWeight(ch.id)}
+                              onChange={(event) => {
+                                const nextText = event.currentTarget.value;
+                                setMemberWeightInputs((prev) => ({ ...prev, [ch.id]: nextText }));
+                                if (memberWeightError && parsePositiveWeight(nextText).value !== null) {
+                                  setMemberWeightErrors((prev) => {
+                                    const next = { ...prev };
+                                    delete next[ch.id];
+                                    return next;
+                                  });
+                                }
+                              }}
+                            />
+                          </label>
+                          {memberWeightError ? (
+                            <small className="gateway-inline-error" role="alert">
+                              {memberWeightError}
+                            </small>
+                          ) : null}
+                        </div>
                       ) : null}
                       <HarnessButton
                         disabled={memberIdx <= 0}
@@ -1400,7 +1758,7 @@ function AggregateGroupEditor({
         ) : null}
 
         <div className="gateway-form-footer">
-          <HarnessButton onClick={onCancel} variant="secondary">
+          <HarnessButton disabled={saving} onClick={() => void handleCancel()} variant="secondary">
             取消
           </HarnessButton>
           <HarnessButton busyLabel="正在保存聚合路由" loading={saving} onClick={() => void handleSave()} variant="primary">
@@ -1425,6 +1783,8 @@ export function LocalProxyScreen({
   selectedId,
   loadingDetailId,
   form,
+  pendingProxyToggles,
+  savingProxyConfig = false,
   onFormChange,
   actions,
 }: {
@@ -1435,6 +1795,8 @@ export function LocalProxyScreen({
   selectedId: string | null;
   loadingDetailId: string | null;
   form: BackendSettings;
+  pendingProxyToggles?: Partial<Record<ProxyToggleKey, boolean>>;
+  savingProxyConfig?: boolean;
   onFormChange: (value: BackendSettings) => void;
   actions: Actions;
 }) {
@@ -1443,12 +1805,21 @@ export function LocalProxyScreen({
   const [page, setPage] = useState(1);
   const [modelFilter, setModelFilter] = useState("");
   const [logFilter, setLogFilter] = useState<"high" | "">("");
+  const formRef = useRef(form);
+  formRef.current = form;
+  const toggleLockRef = useRef(false);
+  const detailTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const modelOptions = useMemo(
-    () =>
-      Array.from(new Set(entries.map(proxyLogDisplayModel).filter((m): m is string => Boolean(m))))
-        .sort((a, b) => a.localeCompare(b)),
-    [entries],
+  // 按内容签名稳定缓存模型筛选列表，确保 10 秒轮询在模型集合未变化时保持引用不变，避免展开中的下拉菜单重建闪烁。
+  const modelOptionsKey = useMemo(() => {
+    const unique = Array.from(
+      new Set(entries.map(proxyLogDisplayModel).filter((m): m is string => Boolean(m))),
+    ).sort((a, b) => a.localeCompare(b));
+    return JSON.stringify(unique);
+  }, [entries]);
+  const modelOptions = useMemo<string[]>(
+    () => JSON.parse(modelOptionsKey) as string[],
+    [modelOptionsKey],
   );
   const modelFilteredEntries = useMemo(
     () => entries.filter((entry) => (!modelFilter || proxyLogDisplayModel(entry) === modelFilter)),
@@ -1481,9 +1852,14 @@ export function LocalProxyScreen({
         : "未检测到局域网 IPv4";
 
   const toggleProxyOption = (patch: Partial<BackendSettings>) => {
-    const next = { ...form, ...patch };
+    // 同步锁拦截三开关同帧连点竞态，并受 savingProxyConfig（含顶栏启动代理互斥态）约束。
+    if (savingProxyConfig || toggleLockRef.current) return;
+    toggleLockRef.current = true;
+    const next = { ...formRef.current, ...patch };
     onFormChange(next);
-    void actions.saveSettingsValue(next, false, false, patch);
+    void actions.saveSettingsValue(next, false, false, patch).finally(() => {
+      toggleLockRef.current = false;
+    });
   };
 
   const visibleEntries = useMemo(
@@ -1523,25 +1899,45 @@ export function LocalProxyScreen({
                 className="proxy-inline-toggle"
                 data-tooltip="开启后，Elves 启动时会同步拉起独立本地代理进程。"
               >
-                <input
+                <HarnessSwitch
+                  aria-label="随 Elves 启动"
+                  busy={Boolean(pendingProxyToggles?.localProxyStartupEnabled)}
                   checked={form.localProxyStartupEnabled}
-                  onChange={(event) =>
-                    toggleProxyOption({ localProxyStartupEnabled: event.currentTarget.checked })
+                  disabled={savingProxyConfig}
+                  onCheckedChange={(checked) =>
+                    toggleProxyOption({ localProxyStartupEnabled: checked })
                   }
-                  type="checkbox"
                 />
                 <span>随 Elves 启动</span>
+              </label>
+              {/* 用户要求将“启用本地代理”开关从渠道管理页调整到本页“局域网代理”左侧，统一采用 HarnessSwitch。 */}
+              <label
+                className="proxy-inline-toggle"
+                data-tooltip="开启后，127.0.0.1:45221 按当前生效的上游渠道或聚合路由转发请求。"
+              >
+                <HarnessSwitch
+                  aria-label="启用本地代理"
+                  busy={Boolean(pendingProxyToggles?.relayProfilesEnabled)}
+                  checked={form.relayProfilesEnabled}
+                  disabled={savingProxyConfig}
+                  onCheckedChange={(checked) =>
+                    toggleProxyOption({ relayProfilesEnabled: checked })
+                  }
+                />
+                <span>启用本地代理</span>
               </label>
               <label
                 className="proxy-inline-toggle"
                 data-tooltip="开启后允许同局域网设备访问模型代理端点（Responses / Chat / Anthropic / Models）。"
               >
-                <input
+                <HarnessSwitch
+                  aria-label="局域网代理"
+                  busy={Boolean(pendingProxyToggles?.lanProxyEnabled)}
                   checked={form.lanProxyEnabled}
-                  onChange={(event) =>
-                    toggleProxyOption({ lanProxyEnabled: event.currentTarget.checked })
+                  disabled={savingProxyConfig}
+                  onCheckedChange={(checked) =>
+                    toggleProxyOption({ lanProxyEnabled: checked })
                   }
-                  type="checkbox"
                 />
                 <span>局域网代理</span>
               </label>
@@ -1679,10 +2075,13 @@ export function LocalProxyScreen({
         />
         <CardContent>
           {logsError ? (
-            <div className="mb-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm" role="alert">
-              <p>{logs ? "刷新失败，当前显示上次成功读取的数据。" : "日志读取失败，请重试。"}</p>
-              <p className="mt-1 break-words text-muted-foreground">{logsError}</p>
-            </div>
+            <HarnessStateBlock
+              className="mb-3"
+              density="compact"
+              kind="error"
+              title={logs ? "刷新失败，当前显示上次成功读取的数据" : "日志读取失败，请重试"}
+              description={logsError}
+            />
           ) : null}
           <div className="proxy-log-table">
             {filteredEntries.length ? (
@@ -1718,6 +2117,24 @@ export function LocalProxyScreen({
                         <span className={`gateway-transport-tag ${entry.upstreamTransport || "http"}`}>
                           {formatUpstreamTransportLabel(entry)}
                         </span>
+                        {entry.layeredCompactionTriggered ? (
+                          <HarnessBadge size="sm" variant="info">
+                            分层压缩
+                          </HarnessBadge>
+                        ) : entry.compactionRequested ? (
+                          <HarnessBadge size="sm" variant="neutral">
+                            上下文压缩
+                          </HarnessBadge>
+                        ) : null}
+                        {entry.independentCompactionModel ? (
+                          <HarnessBadge
+                            size="sm"
+                            variant="primary"
+                            title={`本次压缩由独立模型 ${entry.independentCompactionModel} 执行`}
+                          >
+                            压缩模型 · {entry.independentCompactionModel}
+                          </HarnessBadge>
+                        ) : null}
                         {typeof entry.fallbackCount === "number" && entry.fallbackCount > 0 ? (
                           <span className="gateway-fallback-tag">
                             切换 {entry.fallbackCount} 次
@@ -1770,7 +2187,11 @@ export function LocalProxyScreen({
                       loading={loadingDetailId === entry.id}
                       size="sm"
                       variant={selectedId === entry.id ? "primary" : "secondary"}
-                      onClick={() => void actions.loadLocalProxyLogDetail(entry.id)}
+                      onClick={(event) => {
+                        // 记住触发按钮引用，详情异步加载导致按钮短暂 disabled 后仍可在弹窗关闭时准确恢复焦点。
+                        detailTriggerRef.current = event.currentTarget;
+                        void actions.loadLocalProxyLogDetail(entry.id);
+                      }}
                     >
                       查看
                     </HarnessButton>
@@ -1778,13 +2199,47 @@ export function LocalProxyScreen({
                 ))}
               </>
             ) : (
-              <div className="empty">
-                {entries.length
-                  ? "没有符合筛选条件的请求日志。"
-                  : logsError
-                    ? "日志暂时不可用，请刷新重试。"
-                    : "暂无代理请求日志。启用本地代理并指向 127.0.0.1:45221 后，请求会记录在这里。"}
-              </div>
+              <HarnessStateBlock
+                density="default"
+                kind={entries.length ? "no-results" : logsError ? "error" : "empty"}
+                title={
+                  entries.length
+                    ? "没有符合筛选条件的请求日志"
+                    : logsError
+                      ? "日志暂时不可用"
+                      : "暂无代理请求日志"
+                }
+                description={
+                  entries.length
+                    ? "调整当前模型或推理筛选条件后重试。"
+                    : logsError
+                      ? "请刷新重试，或检查本地代理运行状态。"
+                      : "启用本地代理并指向 127.0.0.1:45221 后，请求会记录在这里。"
+                }
+                actions={
+                  entries.length ? (
+                    <HarnessButton
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setModelFilter("");
+                        setLogFilter("");
+                        setPage(1);
+                      }}
+                    >
+                      清除筛选条件
+                    </HarnessButton>
+                  ) : logsError ? (
+                    <HarnessButton
+                      size="sm"
+                      variant="primary"
+                      onClick={() => void actions.refreshLocalProxyLogs()}
+                    >
+                      重试读取
+                    </HarnessButton>
+                  ) : undefined
+                }
+              />
             )}
           </div>
           <div className="proxy-log-footer">
@@ -1827,6 +2282,7 @@ export function LocalProxyScreen({
       {selectedEntry ? (
         <LocalProxyLogDetailDialog
           entry={selectedEntry}
+          returnFocus={detailTriggerRef}
           onClose={actions.closeLocalProxyLogDetail}
           onCopyRequest={actions.copyLocalProxyRequest}
           onCopyResponse={actions.copyLocalProxyResponse}
@@ -1838,35 +2294,48 @@ export function LocalProxyScreen({
 
 export function LocalProxyLogDetailDialog({
   entry,
+  returnFocus,
   onClose,
   onCopyRequest,
   onCopyResponse,
 }: {
   entry: LocalProxyLogDetail;
+  returnFocus?: { readonly current: HTMLElement | null } | HTMLElement | null;
   onClose: () => void;
   onCopyRequest: (text?: string) => Promise<void>;
   onCopyResponse: (text?: string) => Promise<void>;
 }) {
+  const [responseView, setResponseView] = useState<"full" | "precompaction">("full");
   const [responseFormat, setResponseFormat] = useState<"summary" | "raw">("summary");
   useEffect(() => {
+    setResponseView("full");
     setResponseFormat("summary");
   }, [entry.id]);
 
+  const layeredCompactionBeforeBody = entry.layeredCompactionBeforeResponseBody?.trim() || "";
+  const hasLayeredCompactionView = Boolean(
+    entry.layeredCompactionTriggered && layeredCompactionBeforeBody,
+  );
+  const activeResponseBody =
+    hasLayeredCompactionView && responseView === "precompaction"
+      ? layeredCompactionBeforeBody
+      : entry.responseBody;
+
   const formattedRequestViewBody = formatProxyBody(entry.requestBody);
   const responseBodyView = useMemo(
-    () => readProxyResponseBody(entry.responseBody),
-    [entry.responseBody],
+    () => readProxyResponseBody(activeResponseBody),
+    [activeResponseBody],
   );
   const formattedResponseViewBody = responseBodyView.formatted;
   const displayedResponseBody = responseBodyView.summary
     ? responseFormat === "raw"
-      ? entry.responseBody
+      ? activeResponseBody
       : responseBodyView.summary
     : formattedResponseViewBody;
 
   const tokenUsage = useMemo(
-    () => readProxyTokenUsage(formattedResponseViewBody),
-    [formattedResponseViewBody],
+    () => readProxyTokenUsage(readProxyResponseBody(entry.responseBody).formatted),
+    [entry.responseBody],
   );
   const requestCacheTtl = useMemo(
     () => readProxyRequestCacheTtl(formattedRequestViewBody),
@@ -1886,43 +2355,31 @@ export function LocalProxyLogDetailDialog({
     { label: "推理", value: tokenUsage.reasoning, hint: "响应 usage 报告的推理用量" },
   ];
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
-  return createPortal(
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="proxy-log-detail-title"
-      onClick={onClose}
-    >
-      <div
-        className="modal-card proxy-log-detail-modal"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="modal-head proxy-log-detail-head">
-          <div className="proxy-detail-title-block">
-            <div className="proxy-detail-title-row">
-              <h2 id="proxy-log-detail-title">请求详情</h2>
-              <span className={localProxyStatusCodeClass(entry)}>
-                {formatLocalProxyStatusCode(entry)}
-              </span>
-              <span className="proxy-detail-endpoint" data-tooltip={entry.endpoint || entry.path}>
-                {entry.endpoint || entry.path}
-              </span>
-            </div>
+  return (
+    <HarnessModalDialog
+      titleId="proxy-log-detail-title"
+      closeLabel="关闭请求详情"
+      closeOnBackdrop
+      returnFocus={returnFocus}
+      className="proxy-log-detail-modal"
+      headClassName="proxy-log-detail-head"
+      bodyClassName="proxy-log-detail-body"
+      onClose={onClose}
+      headerContent={
+        <div className="proxy-detail-title-block">
+          <div className="proxy-detail-title-row">
+            <h2 id="proxy-log-detail-title">请求详情</h2>
+            <span className={localProxyStatusCodeClass(entry)}>
+              {formatLocalProxyStatusCode(entry)}
+            </span>
+            <span className="proxy-detail-endpoint" data-tooltip={entry.endpoint || entry.path}>
+              {entry.endpoint || entry.path}
+            </span>
           </div>
-          <HarnessIconButton onClick={onClose} size="sm" title="关闭请求详情" variant="ghost">
-            <X aria-hidden="true" />
-          </HarnessIconButton>
         </div>
-        <div className="proxy-detail-summary">
+      }
+    >
+      <div className="proxy-detail-summary">
           <div className="proxy-detail-head">
             <div>
               <strong className="proxy-detail-model-title">
@@ -1961,6 +2418,30 @@ export function LocalProxyLogDetailDialog({
             <span>协议/渠道回退：{entry.fallbackCount ?? 0} 次</span>
             <span>入站传输：{entry.transport === "ws" ? "WebSocket" : "HTTP"}</span>
             <span>响应码：{entry.statusCode ?? "未记录"}</span>
+            {entry.independentCompactionModel ? (
+              <span>
+                独立压缩模型：{entry.independentCompactionModel}
+                {entry.independentCompactionUsage === "default"
+                  ? "（默认使用）"
+                  : entry.independentCompactionUsage === "cacheMiss"
+                    ? "（缓存失效时使用）"
+                    : ""}
+              </span>
+            ) : null}
+            {entry.layeredCompactionTriggered ? (
+              <span>
+                分层保留：
+                {typeof entry.layeredCompactionRetainedItems === "number"
+                  ? `${entry.layeredCompactionRetainedItems} 项`
+                  : "已启用"}
+                {typeof entry.layeredCompactionRetainedChars === "number"
+                  ? ` · ${entry.layeredCompactionRetainedChars.toLocaleString()} 字符`
+                  : ""}
+                {typeof entry.layeredCompactionRetainTokens === "number"
+                  ? `（目标 ${entry.layeredCompactionRetainTokens.toLocaleString()} token）`
+                  : ""}
+              </span>
+            ) : null}
             {localProxyFailureReason(entry) ? (
               <span className="proxy-detail-failure" title={entry.error || undefined}>
                 原因：{localProxyFailureReason(entry)}
@@ -1995,369 +2476,848 @@ export function LocalProxyLogDetailDialog({
             <div className="proxy-detail-pane">
               <div className="proxy-detail-pane-head">
                 <span>完整请求</span>
-                <HarnessButton
-                  aria-label="复制请求"
-                  className="proxy-detail-copy-button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void onCopyRequest(formattedRequestViewBody)}
-                >
-                  <Copy aria-hidden="true" />
-                  复制
-                </HarnessButton>
+                <div className="proxy-detail-pane-actions">
+                  <HarnessButton
+                    aria-label="复制请求"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void onCopyRequest(formattedRequestViewBody)}
+                  >
+                    <Copy aria-hidden="true" />
+                    复制
+                  </HarnessButton>
+                </div>
               </div>
               <JsonViewer text={formattedRequestViewBody} label="请求 JSON 查看器" onCopy={onCopyRequest} />
             </div>
             <div className="proxy-detail-pane">
               <div className="proxy-detail-pane-head">
                 <span>完整返回</span>
-                {responseBodyView.summary ? (
-                  <span className="proxy-detail-response-tabs" role="group" aria-label="返回展示方式">
-                    <HarnessButton
-                      aria-pressed={responseFormat === "summary"}
-                      className={`proxy-detail-copy-button proxy-detail-view-button ${responseFormat === "summary" ? "active" : ""}`}
-                      onClick={() => setResponseFormat("summary")}
+                <div className="proxy-detail-pane-actions">
+                  {hasLayeredCompactionView ? (
+                    <HarnessSegmented
+                      ariaLabel="分层压缩前后对比"
+                      options={[
+                        { value: "full", label: "最终返回" },
+                        { value: "precompaction", label: "压缩前摘要" },
+                      ]}
                       size="sm"
-                      variant={responseFormat === "summary" ? "primary" : "secondary"}
-                    >
-                      汇总
-                    </HarnessButton>
-                    <HarnessButton
-                      aria-pressed={responseFormat === "raw"}
-                      className={`proxy-detail-copy-button proxy-detail-view-button ${responseFormat === "raw" ? "active" : ""}`}
-                      onClick={() => setResponseFormat("raw")}
+                      value={responseView}
+                      onChange={setResponseView}
+                    />
+                  ) : null}
+                  {responseBodyView.summary ? (
+                    <HarnessSegmented
+                      ariaLabel="返回展示方式"
+                      options={[
+                        { value: "summary", label: "汇总" },
+                        { value: "raw", label: "原始事件" },
+                      ]}
                       size="sm"
-                      variant={responseFormat === "raw" ? "primary" : "secondary"}
-                    >
-                      原始事件
-                    </HarnessButton>
-                  </span>
-                ) : null}
-                <HarnessButton
-                  aria-label="复制返回"
-                  className="proxy-detail-copy-button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void onCopyResponse(displayedResponseBody)}
-                >
-                  <Copy aria-hidden="true" />
-                  复制
-                </HarnessButton>
+                      value={responseFormat}
+                      onChange={setResponseFormat}
+                    />
+                  ) : null}
+                  <HarnessButton
+                    aria-label="复制返回"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void onCopyResponse(displayedResponseBody)}
+                  >
+                    <Copy aria-hidden="true" />
+                    复制
+                  </HarnessButton>
+                </div>
               </div>
               <JsonViewer text={displayedResponseBody} label="返回 JSON 查看器" onCopy={onCopyResponse} />
             </div>
           </div>
         </div>
-      </div>
-    </div>,
-    document.body,
+    </HarnessModalDialog>
   );
 }
 
-// ---------- 会话管理（仅保留浏览、筛选与单个/批量删除） ----------
+// ---------- 上下文压缩（恢复旧代理管理器自定义上下文压缩，全面采用 Harness 公共组件） ----------
 
-export function SessionsScreen({
-  sessions,
+const COMPACTION_MODEL_FAMILIES: ReadonlyArray<{
+  value: LayeredCompactionModelFamily;
+  label: string;
+  hint: string;
+}> = [
+  { value: "gpt", label: "GPT 系列", hint: "会话模型为 GPT / o 系列 / Codex 时使用" },
+  { value: "claude", label: "Claude 系列", hint: "会话模型为 Claude 系列时使用" },
+  { value: "other", label: "其他模型", hint: "DeepSeek / GLM / Gemini / Kimi 等其他模型时使用" },
+];
+
+const COMPACTION_CUSTOM_MODEL_OPTION = "__custom_compaction_model__";
+
+function parseStrictRetainTokens(raw: string): { value: number | null; error: string } {
+  // 允许粘贴带空白与千分位逗号的整数（如 "64,000"），拒绝小数、科学计数法（如 "3e4"）及越界值，不静默改数落盘。
+  const cleaned = raw.trim().replace(/,/g, "");
+  if (!cleaned) {
+    return {
+      value: null,
+      error: `请输入 ${COMPACTION_MIN_RETAIN_TOKENS.toLocaleString()}–${COMPACTION_MAX_RETAIN_TOKENS.toLocaleString()} 之间的整数。`,
+    };
+  }
+  if (!/^\d+$/.test(cleaned)) {
+    return {
+      value: null,
+      error: "仅支持输入整数（可包含千分位逗号），不支持小数或科学计数法。",
+    };
+  }
+  const parsed = Number(cleaned);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < COMPACTION_MIN_RETAIN_TOKENS ||
+    parsed > COMPACTION_MAX_RETAIN_TOKENS
+  ) {
+    return {
+      value: null,
+      error: `保留目标须在 ${COMPACTION_MIN_RETAIN_TOKENS.toLocaleString()}–${COMPACTION_MAX_RETAIN_TOKENS.toLocaleString()} token 之间。`,
+    };
+  }
+  return { value: parsed, error: "" };
+}
+
+function readPersistedPromptOverride(failure: unknown): string | null {
+  if (!failure || typeof failure !== "object") return null;
+  const payload = (failure as { payload?: unknown }).payload;
+  if (!payload || typeof payload !== "object") return null;
+  const persistedSettings = (payload as { settings?: unknown }).settings;
+  if (!persistedSettings || typeof persistedSettings !== "object" || Array.isArray(persistedSettings)) {
+    return null;
+  }
+  const value = (persistedSettings as Record<string, unknown>).layeredCompactionPromptOverride;
+  return typeof value === "string" ? value : null;
+}
+
+export function CompactionScreen({
+  settings,
+  activeRelayModels,
+  loadingRelayModels,
+  relayModelsError,
+  form,
+  onFormChange: _onFormChange,
+  onDirtyChange,
   actions,
 }: {
-  sessions: LocalSessionsResult | null;
+  settings: SettingsResult | null;
+  activeRelayModels: ActiveRelayModelsResult | null;
+  loadingRelayModels: boolean;
+  relayModelsError?: string | null;
+  form: BackendSettings;
+  onFormChange?: (value: BackendSettings) => void;
+  onDirtyChange?: (dirty: boolean) => void;
   actions: Actions;
 }) {
-  const items = sessions?.sessions ?? [];
-  const projectlessWorkspaceRoot = sessions?.projectlessWorkspaceRoot ?? "";
-  const activeCount = items.filter((item) => !item.archived).length;
-  const archivedCount = items.length - activeCount;
+  const [retainTokensInput, setRetainTokensInput] = useState(
+    String(form.layeredCompactionRetainTokens),
+  );
+  const [retainTokensError, setRetainTokensError] = useState("");
+  const [promptDraft, setPromptDraft] = useState(form.layeredCompactionPromptOverride);
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [showDefaultPrompt, setShowDefaultPrompt] = useState(false);
+  const [customMode, setCustomMode] = useState<Record<LayeredCompactionModelFamily, boolean>>({
+    gpt: false,
+    claude: false,
+    other: false,
+  });
+  const [modelDrafts, setModelDrafts] = useState<LayeredCompactionModels>({
+    ...form.layeredCompactionModels,
+  });
+  const [focusedFamily, setFocusedFamily] = useState<LayeredCompactionModelFamily | null>(null);
+  const formRef = useRef(form);
+  formRef.current = form;
+  const focusedFamilyRef = useRef<LayeredCompactionModelFamily | null>(null);
+  focusedFamilyRef.current = focusedFamily;
+  const retainTokensInputRef = useRef(retainTokensInput);
+  retainTokensInputRef.current = retainTokensInput;
+  const promptDraftRef = useRef(promptDraft);
+  promptDraftRef.current = promptDraft;
+  const modelDraftsRef = useRef<LayeredCompactionModels>(modelDrafts);
+  modelDraftsRef.current = modelDrafts;
+  const prevSavedRetainTokensRef = useRef(form.layeredCompactionRetainTokens);
+  const prevSavedPromptRef = useRef(form.layeredCompactionPromptOverride);
+  const prevSavedModelsRef = useRef<LayeredCompactionModels>({ ...form.layeredCompactionModels });
+  const prevChannelModelsCountRef = useRef<number>(activeRelayModels?.models?.length ?? 0);
 
-  const [projectFilter, setProjectFilter] = useState<string>("");
-  const [startMs, setStartMs] = useState<number | null>(null);
-  const [endMs, setEndMs] = useState<number | null>(null);
-  const [batchDeleting, setBatchDeleting] = useState(false);
-  const [localSessionPage, setLocalSessionPage] = useState(1);
-
-  const projectOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of items) {
-      const projectKey = sessionProjectKey(item.cwd, projectlessWorkspaceRoot);
-      if (projectKey) counts.set(projectKey, (counts.get(projectKey) ?? 0) + 1);
+  // 仅在保留目标非脏（或等价于新落盘值）时同步外部更新，避免轮询或写盘失败冲掉用户草稿。
+  useEffect(() => {
+    const prevSaved = prevSavedRetainTokensRef.current;
+    const nextSaved = form.layeredCompactionRetainTokens;
+    prevSavedRetainTokensRef.current = nextSaved;
+    if (prevSaved === nextSaved) return;
+    const normalizedDraft = retainTokensInputRef.current.trim().replace(/,/g, "");
+    if (normalizedDraft === String(prevSaved) || normalizedDraft === String(nextSaved)) {
+      setRetainTokensInput(String(nextSaved));
+      setRetainTokensError("");
     }
-    return Array.from(counts.entries())
-      .map(([value, count]) => ({ value, count }))
-      .sort((a, b) => sessionProjectLabel(a.value).localeCompare(sessionProjectLabel(b.value)));
-  }, [items, projectlessWorkspaceRoot]);
+  }, [form.layeredCompactionRetainTokens]);
 
-  const endCutoffMs = endMs === null ? null : endMs + 24 * 60 * 60 * 1000 - 1;
-  const hasTimeFilter = startMs !== null || endMs !== null;
+  // 隐藏保留目标输入框时复位未提交输入与错误，避免不可见字段阻塞切页确认。
+  useEffect(() => {
+    if (!form.layeredCompactionEnabled || !form.layeredCompactionRetainRecentRoundEnabled) {
+      setRetainTokensInput(String(formRef.current.layeredCompactionRetainTokens));
+      setRetainTokensError("");
+    }
+  }, [form.layeredCompactionEnabled, form.layeredCompactionRetainRecentRoundEnabled]);
 
-  const filteredItems = useMemo(() => {
-    return items.filter((item) => {
-      if (projectFilter && sessionProjectKey(item.cwd, projectlessWorkspaceRoot) !== projectFilter) return false;
-      const updated = item.updatedAtMs ?? 0;
-      if (startMs !== null && !(updated >= startMs)) return false;
-      if (endCutoffMs !== null && !(updated > 0 && updated <= endCutoffMs)) return false;
-      return true;
+  // 仅在提示词草稿非脏（或归一化后等价于新落盘值）时同步外部更新，避免打断正在编辑的草稿。
+  useEffect(() => {
+    const prevSaved = prevSavedPromptRef.current;
+    const nextSaved = form.layeredCompactionPromptOverride;
+    prevSavedPromptRef.current = nextSaved;
+    if (prevSaved === nextSaved) return;
+    const currentDraft = promptDraftRef.current;
+    const currentNormalized = currentDraft.trim() ? currentDraft : "";
+    if (currentDraft === prevSaved || currentNormalized === nextSaved) {
+      setPromptDraft(nextSaved);
+    }
+  }, [form.layeredCompactionPromptOverride]);
+
+  // 按家族增量同步外部已保存模型值：仅在对应家族草稿非脏且未聚焦时覆盖，避免保存失败或并发编辑被冲掉。
+  useEffect(() => {
+    const prev = prevSavedModelsRef.current;
+    const next = form.layeredCompactionModels;
+    const changedFamilies = COMPACTION_MODEL_FAMILIES.map((f) => f.value).filter(
+      (family) => prev[family] !== next[family],
+    );
+    if (changedFamilies.length > 0) {
+      setModelDrafts((current) => {
+        let changed = false;
+        const updated = { ...current };
+        for (const family of changedFamilies) {
+          const currentDraft = current[family];
+          const isClean = currentDraft === prev[family] || currentDraft.trim() === next[family];
+          if (isClean && focusedFamilyRef.current !== family && updated[family] !== next[family]) {
+            updated[family] = next[family];
+            changed = true;
+          }
+        }
+        return changed ? updated : current;
+      });
+    }
+    prevSavedModelsRef.current = { ...next };
+  }, [
+    form.layeredCompactionModels.gpt,
+    form.layeredCompactionModels.claude,
+    form.layeredCompactionModels.other,
+  ]);
+
+  useEffect(() => {
+    if (!form.layeredCompactionEnabled || !form.layeredCompactionModelOverrideEnabled) {
+      setModelDrafts({ ...formRef.current.layeredCompactionModels });
+    }
+  }, [form.layeredCompactionEnabled, form.layeredCompactionModelOverrideEnabled]);
+
+  const channelModelsKey = useMemo(
+    () => JSON.stringify(activeRelayModels?.models ?? []),
+    [activeRelayModels?.models],
+  );
+  const channelModels = useMemo<string[]>(
+    () => JSON.parse(channelModelsKey) as string[],
+    [channelModelsKey],
+  );
+
+  // 首次进入页面时 /v1/models 异步返回：若某家族手动输入框正聚焦或已有未提交修改，
+  // 立即锁定 customMode[family]=true，确保输入框绝不在同帧被卸载丢焦。
+  useEffect(() => {
+    const prevCount = prevChannelModelsCountRef.current;
+    prevChannelModelsCountRef.current = channelModels.length;
+    if (prevCount === 0 && channelModels.length > 0) {
+      setCustomMode((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const { value: family } of COMPACTION_MODEL_FAMILIES) {
+          const isFocused = focusedFamilyRef.current === family;
+          const isModified =
+            modelDraftsRef.current[family] !== (formRef.current.layeredCompactionModels[family] || "");
+          if ((isFocused || isModified) && !next[family]) {
+            next[family] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [channelModels.length]);
+
+  const activeRouteName = useMemo(() => {
+    if (activeRelayModels?.activeRouteName) return activeRelayModels.activeRouteName;
+    const agg = form.aggregateRelayProfiles.find((g) => g.id === form.activeAggregateRelayId);
+    if (agg) return `聚合 · ${agg.name}`;
+    const single =
+      form.relayProfiles.find((p) => p.id === form.activeRelayId) ??
+      form.relayProfiles.find((p) => p.enabled && p.baseUrl.trim());
+    return single?.name || "";
+  }, [activeRelayModels?.activeRouteName, form]);
+
+  // 不在落盘确认前乐观修改 form，改为直接提交 saveSettingsValue 并由后端落盘响应推进状态，
+  // 确保写盘失败或版本冲突时完整保留 retainTokensInput、promptDraft 与 modelDrafts。
+  const persistPatch = (patch: Partial<BackendSettings>, silent = false) => {
+    const next = { ...formRef.current, ...patch };
+    void actions.saveSettingsValue(next, silent, false, patch);
+  };
+
+  const commitRetainTokens = (): boolean => {
+    const { value, error } = parseStrictRetainTokens(retainTokensInput);
+    if (value === null) {
+      setRetainTokensError(error);
+      return false;
+    }
+    setRetainTokensError("");
+    setRetainTokensInput(String(value));
+    if (value !== formRef.current.layeredCompactionRetainTokens) {
+      persistPatch({ layeredCompactionRetainTokens: value });
+    }
+    return true;
+  };
+
+  const saveFamilyModel = (family: LayeredCompactionModelFamily, nextModel: string) => {
+    const trimmed = nextModel.trim();
+    const latestModels = formRef.current.layeredCompactionModels;
+    if (trimmed === latestModels[family]) return;
+    persistPatch({
+      layeredCompactionModels: {
+        ...latestModels,
+        [family]: trimmed,
+      },
+      layeredCompactionModel: "",
     });
-  }, [items, projectFilter, startMs, endCutoffMs, projectlessWorkspaceRoot]);
+  };
 
-  const localSessionPageSize = 100;
-  const localSessionTotalPages = Math.max(1, Math.ceil(filteredItems.length / localSessionPageSize));
-  const currentLocalSessionPage = Math.min(localSessionPage, localSessionTotalPages);
-  const visibleSessionItems = useMemo(() => {
-    const start = (currentLocalSessionPage - 1) * localSessionPageSize;
-    return filteredItems.slice(start, start + localSessionPageSize);
-  }, [currentLocalSessionPage, filteredItems]);
+  const commitFamilyModel = (family: LayeredCompactionModelFamily, rawValue: string) => {
+    const trimmed = rawValue.trim();
+    // 失焦后始终回显去首尾空白的受控文本，避免值未变时输入框残留空白。
+    setModelDrafts((prev) => (prev[family] === trimmed ? prev : { ...prev, [family]: trimmed }));
+    // 清空或输入了渠道列表内已存在的模型名时，自动复位 customMode 使下拉与实际选择一致。
+    if (!trimmed || channelModels.includes(trimmed)) {
+      setCustomMode((prev) => (prev[family] ? { ...prev, [family]: false } : prev));
+    }
+    saveFamilyModel(family, trimmed);
+  };
 
-  const hasFilter = Boolean(projectFilter) || hasTimeFilter;
-  const batchDeleteDisabled = !hasFilter || batchDeleting || filteredItems.length === 0;
+  const defaultPrompt = settings?.layeredCompactionDefaultPrompt?.trim() || "";
+  const promptTrimmed = promptDraft.trim();
+  const savedPromptTrimmed = form.layeredCompactionPromptOverride.trim();
+  const promptDirty = promptDraft !== form.layeredCompactionPromptOverride;
+  const usingCustomPrompt = Boolean(savedPromptTrimmed);
 
-  const onBatchDelete = async () => {
-    if (batchDeleteDisabled) return;
-    setBatchDeleting(true);
+  const retainVisible =
+    form.layeredCompactionEnabled && form.layeredCompactionRetainRecentRoundEnabled;
+  const retainTokensDirty =
+    retainVisible &&
+    (Boolean(retainTokensError) ||
+      retainTokensInput.trim().replace(/,/g, "") !== String(form.layeredCompactionRetainTokens));
+  const modelsVisible =
+    form.layeredCompactionEnabled && form.layeredCompactionModelOverrideEnabled;
+  const familyModelsDirty =
+    modelsVisible &&
+    COMPACTION_MODEL_FAMILIES.some(
+      ({ value: family }) => modelDrafts[family] !== form.layeredCompactionModels[family],
+    );
+  const pageDirty = promptDirty || retainTokensDirty || familyModelsDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(pageDirty);
+  }, [pageDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  const savePromptOverride = async () => {
+    if (savingPrompt) return;
+    setSavingPrompt(true);
+    const normalized = promptTrimmed ? promptDraft : "";
+    const patch: Partial<BackendSettings> = { layeredCompactionPromptOverride: normalized };
+    const next = { ...formRef.current, ...patch };
     try {
-      await actions.deleteLocalSessionsBatch(filteredItems);
-      setProjectFilter("");
-      setStartMs(null);
-      setEndMs(null);
-      setLocalSessionPage(1);
+      // 不在落盘确认前乐观改写 form，写盘失败或版本冲突时完整保留 promptDraft。
+      await actions.saveSettingsValue(next, false, true, patch);
+      // 显式同步归一化结果（如纯空白输入保存后归一为 ""），防止 form 未变造成脏态卡死。
+      setPromptDraft(normalized);
+    } catch (failure) {
+      // 当“配置已落盘但代理同步失败”（后端返回 status="failed" + 已保存 settings）时，
+      // 若落盘后的 layeredCompactionPromptOverride === normalized，同步草稿为 normalized，避免纯空白输入导致脏态卡死。
+      const persistedPrompt = readPersistedPromptOverride(failure);
+      if (persistedPrompt !== null && persistedPrompt === normalized) {
+        setPromptDraft(normalized);
+      }
     } finally {
-      setBatchDeleting(false);
+      setSavingPrompt(false);
     }
   };
 
-  const projectSelectOptions = useMemo<HarnessSelectOption[]>(() => {
-    const totalCount = projectOptions.reduce((sum, item) => sum + item.count, 0);
-    return [
-      { value: "", label: `全部项目（${totalCount}）` },
-      ...projectOptions.map((item) => {
-        const displayName = sessionProjectLabel(item.value);
-        const fullPath = item.value === CONVERSATION_PROJECT_KEY ? projectlessWorkspaceRoot : item.value;
-        return {
-          value: item.value,
-          label: `${displayName}（${item.count}）`,
-          description: fullPath,
-          searchText: `${displayName} ${fullPath}`,
-        };
-      }),
-    ];
-  }, [projectOptions, projectlessWorkspaceRoot]);
+  const resetPromptToDefault = async () => {
+    if (savingPrompt || (!usingCustomPrompt && !promptDraft)) return;
+    if (
+      !(await confirmAction(
+        "恢复默认压缩提示词",
+        "清空当前自定义提示词并恢复使用 Elves 内置默认上下文压缩提示词？",
+        "恢复默认",
+        false,
+      ))
+    ) {
+      return;
+    }
+    // 若已保存值本就为空，仅清空本地未保存草稿，不触发冗余写盘。
+    if (formRef.current.layeredCompactionPromptOverride === "") {
+      setPromptDraft("");
+      return;
+    }
+    setSavingPrompt(true);
+    const patch: Partial<BackendSettings> = { layeredCompactionPromptOverride: "" };
+    const next = { ...formRef.current, ...patch };
+    try {
+      await actions.saveSettingsValue(next, false, true, patch);
+      setPromptDraft("");
+    } catch (failure) {
+      if (readPersistedPromptOverride(failure) === "") {
+        setPromptDraft("");
+      }
+    } finally {
+      setSavingPrompt(false);
+    }
+  };
 
-  const timeRangePresets = useMemo<HarnessDateTimePreset[]>(
+  const loadDefaultPromptToEditor = async () => {
+    if (savingPrompt) return;
+    if (
+      promptDirty &&
+      promptTrimmed &&
+      promptDraft !== defaultPrompt &&
+      !(await confirmAction(
+        "覆盖当前未保存草稿",
+        "编辑器中已有尚未保存的自定义提示词，载入内置默认提示词会覆盖当前草稿，继续？",
+        "继续载入",
+        false,
+      ))
+    ) {
+      return;
+    }
+    setPromptDraft(defaultPrompt);
+    setShowDefaultPrompt(false);
+  };
+
+  const selectOptions = useMemo<HarnessSelectOption[]>(
     () => [
-      { label: "最近 1 周", resolve: () => ({ start: daysAgoStartMs(7), end: startOfDayMs(new Date()) }) },
-      { label: "最近 2 周", resolve: () => ({ start: daysAgoStartMs(14), end: startOfDayMs(new Date()) }) },
-      { label: "最近 1 月", resolve: () => ({ start: daysAgoStartMs(30), end: startOfDayMs(new Date()) }) },
-      { label: "1 周前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(7) }) },
-      { label: "2 周前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(14) }) },
-      { label: "1 月前（更早）", resolve: () => ({ start: null, end: daysAgoStartMs(30) }) },
+      { value: "", label: "使用会话原模型（不覆盖）" },
+      ...channelModels.map((model) => ({ value: model, label: model })),
+      { value: COMPACTION_CUSTOM_MODEL_OPTION, label: "手动输入自定义模型名称…" },
     ],
-    [],
+    [channelModels],
   );
+
+  const compactionEnabled = form.layeredCompactionEnabled;
 
   return (
     <>
-      <Panel>
-        <CardHead title="会话管理" detail="浏览本机 Codex 会话，按项目和时间筛选后删除" />
-        <CardContent>
-          <div className="metric-list session-summary-grid">
-            <Metric label="会话总数" value={`${items.length} 个`} />
-            <Metric label="未归档" value={`${activeCount} 个`} />
-            <Metric label="已归档" value={`${archivedCount} 个`} />
-          </div>
-          <HarnessButton onClick={() => void actions.refreshLocalSessions()} variant="primary">
-            <RefreshCw aria-hidden="true" />
-            刷新会话
-          </HarnessButton>
-        </CardContent>
-      </Panel>
-
+      {/* 卡片 1：本地上下文压缩总开关与最近一轮保留策略 */}
       <Panel>
         <CardHead
-          title="会话列表"
-          detail={
-            items.length
-              ? "按更新时间倒序显示；可按项目和时间筛选后批量删除"
-              : "点击刷新会话读取本机 Codex 会话"
+          title="本地上下文压缩"
+          detail="通过本地协议代理接管摘要生成与格式校验，支持保留最近一轮原始记录，避免长对话压缩后丢失近期工具配对与指代"
+          actions={
+            <>
+              <HarnessBadge
+                dot={compactionEnabled}
+                size="sm"
+                variant={compactionEnabled ? "success" : "neutral"}
+              >
+                {compactionEnabled ? "已启用" : "未启用"}
+              </HarnessBadge>
+              <label
+                className="proxy-inline-toggle"
+                data-tooltip="开启后，本地代理拦截传统 Codex 压缩及跨协议压缩请求，应用自定义提示词、摘要校验与可选分层保留。"
+              >
+                <HarnessSwitch
+                  aria-label="启用本地上下文压缩"
+                  checked={compactionEnabled}
+                  onCheckedChange={(checked) =>
+                    persistPatch({ layeredCompactionEnabled: checked })
+                  }
+                />
+                <span>启用本地上下文压缩</span>
+              </label>
+            </>
           }
         />
         <CardContent>
-          {items.length ? (
-            <>
-              <div className="session-filter-bar">
-                <div className="session-filter-field">
-                  <span className="session-filter-label">项目</span>
-                  <HarnessSelect
-                    id="session-project-filter"
-                    ariaLabel="按项目筛选会话"
-                    focusSearch
-                    options={projectSelectOptions}
-                    popupAutoWidth
-                    popupEmptyText="无匹配项目"
-                    popupMaxWidth={460}
-                    popupWidth={300}
-                    searchLabel="搜索项目"
-                    searchMode="on"
-                    searchPlaceholder="搜索项目路径…"
-                    value={projectFilter}
-                    onChange={(next) => {
-                      setProjectFilter(next);
-                      setLocalSessionPage(1);
+          <div className="compaction-option-list">
+            <div className={`compaction-option-row ${compactionEnabled ? "" : "disabled"}`}>
+              <div className="compaction-option-copy">
+                <strong>保留最近一轮原始记录</strong>
+                <small>
+                  压缩时额外保留最近一轮用户、助手和工具调用原始记录，并在下一轮发往上游时自动还原展开。
+                </small>
+              </div>
+              <div className="compaction-option-control">
+                <HarnessSwitch
+                  aria-label="保留最近一轮原始记录"
+                  checked={form.layeredCompactionRetainRecentRoundEnabled}
+                  disabled={!compactionEnabled}
+                  onCheckedChange={(checked) =>
+                    persistPatch({ layeredCompactionRetainRecentRoundEnabled: checked })
+                  }
+                />
+              </div>
+            </div>
+
+            {retainVisible ? (
+              <div className="compaction-option-row">
+                <div className="compaction-option-copy">
+                  <strong>保留目标</strong>
+                  <small>
+                    范围 {COMPACTION_MIN_RETAIN_TOKENS.toLocaleString()}–
+                    {COMPACTION_MAX_RETAIN_TOKENS.toLocaleString()} token，用于控制补回原始记录的长度上限。
+                  </small>
+                </div>
+                <div className="compaction-option-control compaction-option-control--stack">
+                  <HarnessUnitInput
+                    aria-describedby={retainTokensError ? "compaction-retain-tokens-error" : undefined}
+                    aria-invalid={retainTokensError ? true : undefined}
+                    aria-label="保留最近一轮目标 token 数"
+                    inputMode="numeric"
+                    type="text"
+                    unit="token"
+                    value={retainTokensInput}
+                    width={176}
+                    onBlur={() => {
+                      commitRetainTokens();
                     }}
+                    onChange={(event) => {
+                      const nextText = event.currentTarget.value;
+                      setRetainTokensInput(nextText);
+                      if (retainTokensError) {
+                        const checked = parseStrictRetainTokens(nextText);
+                        if (checked.value !== null) setRetainTokensError("");
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        if (commitRetainTokens()) {
+                          event.currentTarget.blur();
+                        }
+                      }
+                    }}
+                  />
+                  {retainTokensError ? (
+                    <small
+                      className="compaction-inline-error"
+                      id="compaction-retain-tokens-error"
+                      role="alert"
+                    >
+                      {retainTokensError}
+                    </small>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </CardContent>
+      </Panel>
+
+      {/* 卡片 2：按模型家族配置独立压缩模型与生效策略 */}
+      <Panel>
+        <CardHead
+          title="独立压缩模型"
+          detail="独立压缩模型只用于本地代理压缩；原生 Remote Compaction V2 仍使用会话原模型；独立模型出错时自动回退会话原模型"
+          actions={
+            <label
+              className="proxy-inline-toggle"
+              data-tooltip="开启后，可为不同模型家族指定更轻量或高性价比的独立模型执行上下文压缩摘要。"
+            >
+              <HarnessSwitch
+                aria-label="使用独立压缩模型"
+                checked={form.layeredCompactionModelOverrideEnabled}
+                disabled={!compactionEnabled}
+                onCheckedChange={(checked) =>
+                  persistPatch({ layeredCompactionModelOverrideEnabled: checked })
+                }
+              />
+              <span>使用独立压缩模型</span>
+            </label>
+          }
+        />
+        <CardContent>
+          {!compactionEnabled ? (
+            <HarnessStateBlock
+              density="compact"
+              kind="empty"
+              title="尚未启用本地上下文压缩"
+              description="先开启上方「启用本地上下文压缩」总开关，再配置独立压缩模型与生效方式。"
+            />
+          ) : !form.layeredCompactionModelOverrideEnabled ? (
+            <HarnessStateBlock
+              density="compact"
+              kind="empty"
+              title="当前使用会话原模型执行压缩"
+              description="开启右上角「使用独立压缩模型」后，可按 GPT / Claude / 其他家族分别指定独立摘要模型。"
+            />
+          ) : (
+            <div className="compaction-option-list">
+              <div className="compaction-option-row">
+                <div className="compaction-option-copy">
+                  <strong>生效方式</strong>
+                  <small>
+                    {form.layeredCompactionModelUsage === "default"
+                      ? "每次本地上下文压缩都优先使用独立压缩模型。"
+                      : "仅在当前会话的提示词缓存租约已过期或未知时使用独立压缩模型，缓存仍有效时继续沿用原模型复用缓存。"}
+                  </small>
+                </div>
+                <div className="compaction-option-control">
+                  <HarnessSegmented
+                    ariaLabel="独立压缩模型生效方式"
+                    options={[
+                      { value: "cacheMiss", label: "缓存失效时使用" },
+                      { value: "default", label: "默认使用" },
+                    ]}
+                    value={form.layeredCompactionModelUsage}
+                    onChange={(usage) => persistPatch({ layeredCompactionModelUsage: usage })}
                   />
                 </div>
-                <div className="session-filter-field">
-                  <span className="session-filter-label">时间范围（按更新时间）</span>
-                  <HarnessDateTimePicker
-                    id="session-time-range-filter"
-                    ariaLabel="按更新时间范围筛选会话"
-                    className="session-date-picker-host"
-                    endMs={endMs}
-                    mode="date-range"
-                    placeholder="全部时间"
-                    presets={timeRangePresets}
-                    startMs={startMs}
-                    triggerMode="trigger"
-                    onRangeChange={(nextStart, nextEnd) => {
-                      setStartMs(nextStart);
-                      setEndMs(nextEnd);
-                      setLocalSessionPage(1);
-                    }}
-                  />
+              </div>
+
+              <div className="compaction-route-bar">
+                <div className="compaction-route-bar-meta">
+                  <span>当前生效路由：</span>
+                  <strong>{activeRouteName || "尚未配置可用上游渠道"}</strong>
+                  <HarnessBadge
+                    size="sm"
+                    variant={
+                      loadingRelayModels
+                        ? "neutral"
+                        : relayModelsError
+                          ? "danger"
+                          : channelModels.length
+                            ? "info"
+                            : "neutral"
+                    }
+                  >
+                    {loadingRelayModels
+                      ? "正在拉取模型…"
+                      : relayModelsError
+                        ? "拉取模型失败"
+                        : channelModels.length
+                          ? `已读取 ${channelModels.length} 个模型`
+                          : "未拉取到模型列表，可直接手填"}
+                  </HarnessBadge>
                 </div>
                 <HarnessButton
-                  busyLabel="正在批量删除会话"
-                  className="session-filter-delete"
-                  disabled={!hasFilter || filteredItems.length === 0}
-                  loading={batchDeleting}
-                  variant="danger"
-                  onClick={() => void onBatchDelete()}
+                  busyLabel="正在刷新渠道模型"
+                  loading={loadingRelayModels}
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void actions.refreshActiveRelayModels(true)}
                 >
-                  <Trash2 aria-hidden="true" />
-                  {`批量删除${hasFilter ? `（${filteredItems.length}）` : ""}`}
+                  <RefreshCw aria-hidden="true" />
+                  刷新渠道模型
                 </HarnessButton>
               </div>
-              <div className="session-filter-summary">
-                {hasFilter
-                  ? `匹配 ${filteredItems.length} 个会话（共 ${items.length} 个）`
-                  : `共 ${items.length} 个会话；选择项目或时间范围后可批量删除`}
-              </div>
-              {filteredItems.length ? (
-                <>
-                  <div className="session-list">
-                    {visibleSessionItems.map((session) => (
-                      <div className="session-row" key={session.id}>
-                        <div className="session-main">
-                          <strong>{session.title || "未命名会话"}</strong>
-                          <span>{session.id}</span>
-                          <small data-tooltip={session.cwd || undefined}>
-                            {sessionProjectLabel(
-                              sessionProjectKey(session.cwd, projectlessWorkspaceRoot),
-                            ) || "未记录项目路径"}
-                          </small>
-                        </div>
-                        <div className="session-meta">
-                          <Badge status={session.archived ? "archived" : "ok"} />
-                          <span>{session.modelProvider || "provider 未记录"}</span>
-                          <span>{formatTime(session.updatedAtMs ?? 0)}</span>
-                        </div>
-                        <HarnessButton variant="secondary" onClick={() => void actions.deleteLocalSession(session)}>
-                          <Trash2 aria-hidden="true" />
-                          删除
-                        </HarnessButton>
+              {relayModelsError && !loadingRelayModels ? (
+                <p className="compaction-route-error" role="alert">
+                  {relayModelsError}
+                </p>
+              ) : null}
+
+              <div className="compaction-family-grid">
+                {COMPACTION_MODEL_FAMILIES.map(({ value: family, label, hint }) => {
+                  const currentValue = form.layeredCompactionModels[family] || "";
+                  const draftValue = modelDrafts[family] ?? "";
+                  const effectiveDraftValue = draftValue.trim();
+                  const inChannelList = Boolean(
+                    effectiveDraftValue && channelModels.includes(effectiveDraftValue),
+                  );
+                  const keepCustomForFocus = focusedFamily === family;
+                  const effectiveCustomMode = customMode[family] || keepCustomForFocus;
+                  const showCustomInput =
+                    effectiveCustomMode ||
+                    (Boolean(effectiveDraftValue) && !inChannelList) ||
+                    channelModels.length === 0;
+                  const selectValue = !effectiveDraftValue
+                    ? effectiveCustomMode
+                      ? COMPACTION_CUSTOM_MODEL_OPTION
+                      : ""
+                    : inChannelList && !effectiveCustomMode
+                      ? effectiveDraftValue
+                      : COMPACTION_CUSTOM_MODEL_OPTION;
+
+                  return (
+                    <div className="compaction-family-field" key={family}>
+                      <div className="compaction-family-label">
+                        <span>{label}</span>
+                        {currentValue ? (
+                          <HarnessBadge size="sm" variant="primary">
+                            已覆盖
+                          </HarnessBadge>
+                        ) : (
+                          <HarnessBadge size="sm" variant="neutral">
+                            跟随原模型
+                          </HarnessBadge>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                  {localSessionTotalPages > 1 ? (
-                    <div className="session-pagination" aria-label="本地会话分页">
-                      <span>{`每页 ${localSessionPageSize} 条 · 第 ${currentLocalSessionPage} / ${localSessionTotalPages} 页`}</span>
-                      <HarnessButton
-                        disabled={currentLocalSessionPage <= 1}
-                        onClick={() => setLocalSessionPage(1)}
-                        size="sm"
-                        variant="secondary"
-                      >
-                        首页
-                      </HarnessButton>
-                      <HarnessButton
-                        disabled={currentLocalSessionPage <= 1}
-                        onClick={() => setLocalSessionPage((c) => Math.max(1, c - 1))}
-                        size="sm"
-                        variant="secondary"
-                      >
-                        上一页
-                      </HarnessButton>
-                      <HarnessButton
-                        disabled={currentLocalSessionPage >= localSessionTotalPages}
-                        onClick={() => setLocalSessionPage((c) => Math.min(localSessionTotalPages, c + 1))}
-                        size="sm"
-                        variant="secondary"
-                      >
-                        下一页
-                      </HarnessButton>
+                      <span className="gateway-field-hint">{hint}</span>
+                      {channelModels.length > 0 ? (
+                        <HarnessSelect
+                          ariaLabel={`${label}独立压缩模型`}
+                          modelMenu
+                          options={selectOptions}
+                          searchLabel={`搜索 ${label} 独立压缩模型`}
+                          searchMode="auto"
+                          searchPlaceholder="搜索模型名称…"
+                          value={selectValue}
+                          onChange={(next) => {
+                            if (next === COMPACTION_CUSTOM_MODEL_OPTION) {
+                              setCustomMode((prev) => ({ ...prev, [family]: true }));
+                              return;
+                            }
+                            setCustomMode((prev) => ({ ...prev, [family]: false }));
+                            setModelDrafts((prev) => ({ ...prev, [family]: next.trim() }));
+                            saveFamilyModel(family, next);
+                          }}
+                        />
+                      ) : null}
+                      {showCustomInput ? (
+                        <HarnessInput
+                          aria-label={`手动输入${label}独立压缩模型`}
+                          placeholder="留空表示使用会话原模型，例如 gpt-5.4-mini"
+                          value={draftValue}
+                          onFocus={() => {
+                            setFocusedFamily(family);
+                          }}
+                          onChange={(event) => {
+                            const nextText = event.currentTarget.value;
+                            setModelDrafts((prev) => ({ ...prev, [family]: nextText }));
+                          }}
+                          onBlur={(event) => {
+                            setFocusedFamily((current) => (current === family ? null : current));
+                            commitFamilyModel(family, event.currentTarget.value);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.currentTarget.blur();
+                            }
+                          }}
+                        />
+                      ) : null}
                     </div>
-                  ) : null}
-                </>
-              ) : (
-                <div className="empty">没有符合筛选条件的会话。</div>
-              )}
-            </>
-          ) : (
-            <div className="empty">未读取到本地会话，或当前 SQLite 会话库不存在。</div>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </CardContent>
       </Panel>
+
+      {/* 卡片 3：自定义上下文压缩提示词 */}
+      <Panel>
+        <CardHead
+          title="自定义压缩提示词"
+          detail="留空时自动使用 Elves 内置默认交接提示词；本地代理会自动附加固定交接前缀与 <summary></summary> 输出格式约束"
+          actions={
+            <>
+              <HarnessBadge size="sm" variant={usingCustomPrompt ? "primary" : "neutral"}>
+                {usingCustomPrompt ? "已自定义" : "使用内置默认"}
+              </HarnessBadge>
+              {defaultPrompt ? (
+                <HarnessButton
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setShowDefaultPrompt(true)}
+                >
+                  <FileText aria-hidden="true" />
+                  查看默认提示词
+                </HarnessButton>
+              ) : null}
+              <HarnessButton
+                disabled={savingPrompt || (!usingCustomPrompt && !promptDraft)}
+                size="sm"
+                variant="secondary"
+                onClick={() => void resetPromptToDefault()}
+              >
+                <RotateCcw aria-hidden="true" />
+                恢复默认
+              </HarnessButton>
+              <HarnessButton
+                busyLabel="正在保存提示词"
+                disabled={!promptDirty}
+                loading={savingPrompt}
+                size="sm"
+                variant="primary"
+                onClick={() => void savePromptOverride()}
+              >
+                <Save aria-hidden="true" />
+                保存提示词
+              </HarnessButton>
+            </>
+          }
+        />
+        <CardContent>
+          <div className="compaction-prompt-stack">
+            <HarnessTextarea
+              aria-label="自定义上下文压缩提示词"
+              className="compaction-prompt-textarea"
+              mono
+              placeholder="留空表示使用 Elves 内置默认上下文压缩提示词；填写后仅在开启「启用本地上下文压缩」时生效。"
+              readOnly={savingPrompt}
+              rows={11}
+              value={promptDraft}
+              onChange={(event) => setPromptDraft(event.currentTarget.value)}
+            />
+            <div className="compaction-prompt-foot">
+              <span>
+                {promptDirty
+                  ? "提示词有未保存修改，点击右上角「保存提示词」生效。"
+                  : usingCustomPrompt
+                    ? `当前已保存自定义提示词（${savedPromptTrimmed.length} 字符），留空保存即可恢复默认。`
+                    : "当前未设置覆盖，压缩时将使用 Elves 内置默认提示词。"}
+              </span>
+              {!compactionEnabled ? (
+                <span>提示：请开启「启用本地上下文压缩」总开关，上述提示词才会在压缩时生效。</span>
+              ) : null}
+            </div>
+          </div>
+        </CardContent>
+      </Panel>
+
+      {showDefaultPrompt ? (
+        <HarnessModalDialog
+          className="compaction-default-prompt-modal"
+          closeLabel="关闭默认提示词弹窗"
+          closeOnBackdrop
+          title="Elves 内置默认上下文压缩提示词"
+          titleId="compaction-default-prompt-title"
+          footer={
+            <>
+              <HarnessButton
+                disabled={savingPrompt}
+                size="sm"
+                variant="secondary"
+                onClick={() => void loadDefaultPromptToEditor()}
+              >
+                载入到编辑器作为起点
+              </HarnessButton>
+              <HarnessButton
+                size="sm"
+                variant="primary"
+                onClick={() => setShowDefaultPrompt(false)}
+              >
+                关闭
+              </HarnessButton>
+            </>
+          }
+          onClose={() => setShowDefaultPrompt(false)}
+        >
+          <pre className="compaction-default-prompt-pre">{defaultPrompt}</pre>
+        </HarnessModalDialog>
+      ) : null}
     </>
   );
-}
-
-// ---------- 会话筛选辅助函数（原 SelectMenu / SessionProjectSelect / SessionTimeRangePicker 已废弃并统一由 Harness 公共组件承载） ----------
-
-const CONVERSATION_PROJECT_KEY = "__codex_conversation__";
-const CONVERSATION_PROJECT_LABEL = "无项目任务";
-
-function sessionProjectKey(path: string, projectlessWorkspaceRoot: string): string {
-  const trimmed = path.trim();
-  if (!trimmed) return "";
-  return isCodexConversationProjectPath(trimmed, projectlessWorkspaceRoot)
-    ? CONVERSATION_PROJECT_KEY
-    : trimmed;
-}
-
-function sessionProjectLabel(pathOrKey: string): string {
-  if (pathOrKey === CONVERSATION_PROJECT_KEY) return CONVERSATION_PROJECT_LABEL;
-  const trimmed = pathOrKey.replace(/[\\/]+$/, "");
-  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : pathOrKey;
-}
-
-function isCodexConversationProjectPath(path: string, workspaceRoot: string): boolean {
-  const normalize = (value: string) => {
-    const slashed = value.trim().replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
-    const prefix = slashed.startsWith("//") ? "//" : slashed.startsWith("/") ? "/" : "";
-    const parts: string[] = [];
-    for (const part of slashed.split("/")) {
-      if (!part || part === ".") continue;
-      if (part === "..") parts.pop();
-      else parts.push(part);
-    }
-    return prefix + parts.join("/");
-  };
-  let root = normalize(workspaceRoot);
-  let cwd = normalize(path);
-  if (!root || !cwd) return false;
-  if (/^(?:[a-z]:|\/\/)/i.test(root)) {
-    root = root.toLowerCase();
-    cwd = cwd.toLowerCase();
-  }
-  return cwd === root || cwd.startsWith(root.endsWith("/") ? root : `${root}/`);
-}
-
-function startOfDayMs(date: Date): number {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-}
-
-function daysAgoStartMs(days: number): number {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return startOfDayMs(d);
 }
 
 // ---------- 日志辅助与格式化函数 ----------
@@ -2476,8 +3436,14 @@ function formatLocalProxyStatusCode(entry: LocalProxyLogEntry): string {
 }
 
 function localProxyFailureReason(entry: LocalProxyLogEntry): string {
+  const code = entry.errorCode || "";
+  if (code.endsWith("_summary_tag_missing")) return "摘要缺少 <summary> 标记";
+  if (code.endsWith("_summary_empty")) return "摘要内容为空";
+  if (code.endsWith("_no_terminal_response")) return "未收到完整上游响应";
+  if (code.endsWith("_not_completed")) return "上游响应未完成";
+  if (code.endsWith("_tool_call_output")) return "压缩结果包含工具调用";
   if (entry.error?.trim()) return entry.error.trim().slice(0, 80);
-  if (entry.outcome === "failed") return entry.errorCode || "请求失败";
+  if (entry.outcome === "failed") return code || "请求失败";
   return "";
 }
 
