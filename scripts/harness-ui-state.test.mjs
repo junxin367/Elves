@@ -27693,6 +27693,7 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
   }
   assert.equal(composerCtx.antigravityUnsupportedGoalControl("/goal 修好所有单测"), "");
   assert.deepEqual({ ...composerCtx.goalPrefix("/goal 修好所有单测") }, { start: 0, end: 6 });
+  assert.deepEqual({ ...composerCtx.goalPrefix("  /goal 修好所有单测") }, { start: 0, end: 8 }, "前导空白 /goal 与后端解析保持一致");
   assert.equal(composerCtx.antigravityUnsupportedGoalControl("/goals 列出目标"), "", "不得误伤 /goals 技能");
   assert.equal(composerCtx.antigravityUnsupportedGoalControl("/gooal 测试"), "", "仅匹配精确 /goal，不误把 /gooal 当控制命令");
   assert.equal(composerCtx.goalPrefix("/gooal 测试"), null, "Antigravity 不把 /gooal 识别为目标前缀，与后端保持一致");

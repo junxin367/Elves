@@ -696,6 +696,10 @@ fn task_from_payload(
     {
         return Err(ApiError::new(409, "会话类型与实例不匹配"));
     }
+    // 用户确认方案 A（2026-12-01）：Antigravity 定时任务创建/编辑前置拦截非法 /goal 控制子命令，避免到期派发才失败。
+    if backend == "antigravity" {
+        super::antigravity::validate_goal_control_prompt(&prompt)?;
+    }
     let project_id = object
         .get("projectId")
         .and_then(Value::as_str)
@@ -1045,5 +1049,42 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, 409);
+    }
+
+    #[test]
+    fn antigravity_scheduled_task_rejects_unsupported_goal_controls() {
+        let now = 1_800_000_000_000;
+        for bad in ["/goal", "  /goal clear", "/goal PAUSE", "/goal resume", "/goal edit"] {
+            let err = task_from_payload(
+                &json!({
+                    "name": "AGY 定时检查",
+                    "prompt": bad,
+                    "instanceId": "antigravity:local",
+                    "model": "gemini-4-neon",
+                    "schedule": { "kind": "once", "startAtMs": now + 60_000 }
+                }),
+                None,
+                now,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, 400, "Antigravity 定时任务应拦截 {bad}");
+        }
+        for allowed in ["/goal 修好单测", "/goals 列出目标"] {
+            assert!(
+                task_from_payload(
+                    &json!({
+                        "name": "AGY 定时目标",
+                        "prompt": allowed,
+                        "instanceId": "antigravity:local",
+                        "model": "gemini-4-neon",
+                        "schedule": { "kind": "once", "startAtMs": now + 60_000 }
+                    }),
+                    None,
+                    now,
+                )
+                .is_ok(),
+                "Antigravity 定时任务应放行 {allowed}"
+            );
+        }
     }
 }

@@ -107,10 +107,11 @@ export function goalPrefix(text, skills = selectedSkills) {
   if (isClaude() && !claudeCommandSupported("goal")) return null;
   if (isAntigravity() && !antigravityCommandSupported("goal")) return null;
   if (isAntigravity() && antigravityUnsupportedGoalControl(text)) return null;
-  // Antigravity 原生仅识别精确 `/goal`，与后端解析保持一致，不把 `/gooal` 当作目标前缀。
-  const pattern = isAntigravity() ? /^(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
+  // Antigravity 原生仅识别精确 `/goal`（允许前导空白与后端 trim 规则保持一致），不把 `/gooal` 当作目标前缀。
+  const pattern = isAntigravity() ? /^\s*(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
   const match = pattern.exec(String(text ?? ""));
-  if (match && skills.some(skill => (skill._offset ?? 0) < match[1].length)) return null;
+  const tokenEnd = match ? match[0].indexOf(match[1]) + match[1].length : 0;
+  if (match && skills.some(skill => (skill._offset ?? 0) < tokenEnd)) return null;
   return match ? { start: 0, end: match[0].length } : null;
 }
 export function selectGoalCommand(range = slashQuery()) {

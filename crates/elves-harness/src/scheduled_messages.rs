@@ -459,6 +459,10 @@ impl ScheduledMessages {
         if prompt.trim().is_empty() && !has_attachments || prompt.len() > MAX_PROMPT_BYTES {
             return Err(ApiError::new(400, "消息不能为空或超过 128 KiB").into());
         }
+        // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错。
+        if thread_id.starts_with("antigravity-") {
+            super::antigravity::validate_goal_control_payload(payload)?;
+        }
         super::validate_input_images(payload)?;
         super::input_files::validate_for_device(
             payload,

@@ -1273,8 +1273,9 @@ impl Antigravity {
             return Ok((cached, cmds));
         }
 
-        let probe_cwd = if !cwd.is_empty() {
-            cwd.to_owned()
+        let trimmed_cwd = cwd.trim();
+        let probe_cwd = if !trimmed_cwd.is_empty() {
+            trimmed_cwd.to_owned()
         } else if config.is_local() {
             directories::BaseDirs::new()
                 .map(|d| d.home_dir().to_string_lossy().into_owned())
@@ -1467,7 +1468,8 @@ impl Antigravity {
         let (_, cmds) = self.probe_catalog(&config, cwd, force).await?;
         let inst_id = config.instance_id();
         let gemini_root = self.resolve_gemini_root(&config).await;
-        let workspace_path = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
+        let trimmed_cwd = cwd.trim();
+        let workspace_path = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
         let local_skills = if let Some(root) = gemini_root {
             let user_home = root.parent().map(Path::to_path_buf);
             let ws = workspace_path.clone();
@@ -3648,6 +3650,9 @@ impl Antigravity {
             if goal_mode {
                 // 用户确认方案 A（2026-12-01）：原生透传 `/goal <objective>` 给 agy acp，不改写提示词或注入完成标记。
                 dispatch_payload["prompt"] = json!(goal_prompt);
+            } else if use_native_goal {
+                // 手打前导空白的 `  /goal <目标>` 同步去除前导空白，确保发往 agy acp 的文本严格以 `/goal` 开头。
+                dispatch_payload = normalize_leading_goal_prompt_payload(&dispatch_payload);
             }
             if use_native_goal {
                 Some(build_antigravity_turn_goal(&objective, now))
@@ -4309,10 +4314,15 @@ impl Antigravity {
                 let (runtime, _) = self.ensure_runtime(&current, false).await?;
                 Self::apply_acp_options(&runtime, &mut current, &msg.payload).await?;
                 self.save_options(&current).await?;
+                let dispatch_payload = if queued_goal.is_some() {
+                    normalize_leading_goal_prompt_payload(&msg.payload)
+                } else {
+                    msg.payload.clone()
+                };
                 self.dispatch_turn_releasing(
                     id,
                     &runtime,
-                    &msg.payload,
+                    &dispatch_payload,
                     queued_goal,
                     Some(guard),
                     Some(lifecycle),
@@ -4543,10 +4553,15 @@ impl Antigravity {
                         self.persist_locked(&mut saved, None).await?;
                     }
                 }
+                let dispatch_payload = if active_goal.is_some() {
+                    normalize_leading_goal_prompt_payload(payload)
+                } else {
+                    payload.clone()
+                };
                 self.dispatch_turn_releasing(
                     id,
                     &runtime,
-                    payload,
+                    &dispatch_payload,
                     active_goal,
                     Some(_guard),
                     Some(lifecycle),
@@ -5059,6 +5074,40 @@ fn parse_antigravity_goal_prompt(payload: &Value) -> Option<AgyGoalCommand> {
     } else {
         Some(AgyGoalCommand::Set(arg.to_owned()))
     }
+}
+
+/// 供定时任务创建/编辑前置校验 Antigravity 提示词：拦截空 `/goal` 及不支持的 `clear/pause/resume/edit` 子命令。
+pub(crate) fn validate_goal_control_prompt(prompt: &str) -> Result<(), ApiError> {
+    if let Some(arg) = strip_leading_goal_command(prompt)
+        && is_unsupported_goal_control_word(arg)
+    {
+        return Err(ApiError::new(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+    }
+    Ok(())
+}
+
+/// 供定时消息创建前置校验 Antigravity 消息载荷：无论是否附带图片/文件均拦截非法 `/goal` 控制子命令。
+pub(crate) fn validate_goal_control_payload(payload: &Value) -> Result<(), ApiError> {
+    if matches!(
+        parse_antigravity_goal_prompt(payload),
+        Some(AgyGoalCommand::UnsupportedControl)
+    ) {
+        return Err(ApiError::new(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+    }
+    Ok(())
+}
+
+/// 手打带前导空白的 `  /goal <目标>` 在确认按原生目标派发时，仅剥离 prompt 前导空白（保留正文及后续附件路径），
+/// 避免 `agy acp` 因行首空格未识别斜杠命令而与宿主只读目标条状态割裂。
+fn normalize_leading_goal_prompt_payload(payload: &Value) -> Value {
+    let mut normalized = payload.clone();
+    if let Some(prompt) = normalized["prompt"].as_str() {
+        let trimmed_start = prompt.trim_start();
+        if trimmed_start.len() != prompt.len() {
+            normalized["prompt"] = json!(trimmed_start);
+        }
+    }
+    normalized
 }
 
 /// 从 `setGoal` / `create(goalMode: true)` 载荷提取 `(目标展示文本, 原生透传 prompt)`，
@@ -7427,6 +7476,31 @@ mod tests {
                 "cleared 之后不得再补发 thread/goal/updated 复活目标条"
             );
         }
+
+        // 5. 前导空白手打 `/goal` 派发给 ACP 时必须剥离前导空白，且定时消息/定时任务前置校验一致拦截非法控制子命令。
+        let leading_ws_res = ag.command("send", &json!({
+            "threadId": "antigravity-audit",
+            "prompt": "   /goal 清理前导空格目标",
+        }), &auth).await.unwrap();
+        assert_eq!(leading_ws_res["confirmed"], true);
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let recorded = rt.client.request_with_timeout("fixture/prompts", json!({}), Some(AUDIT_ACTION_TIMEOUT)).await.unwrap();
+        let last_prompt = recorded["prompts"].as_array().unwrap().last().unwrap()[0]["text"].as_str().unwrap();
+        assert_eq!(last_prompt, "/goal 清理前导空格目标");
+
+        for bad in ["/goal", "  /goal clear", "/goal PAUSE", "/goal resume", "/goal edit"] {
+            assert_eq!(validate_goal_control_prompt(bad).unwrap_err().code, 400);
+            assert_eq!(
+                validate_goal_control_payload(&json!({ "prompt": bad, "images": [{ "dataUrl": tiny_png }] })).unwrap_err().code,
+                400
+            );
+        }
+        assert!(validate_goal_control_prompt("/goal 修好测试").is_ok());
+        assert!(validate_goal_control_prompt("/goals 列出清单").is_ok());
         rt.client.close().await;
     }
 
