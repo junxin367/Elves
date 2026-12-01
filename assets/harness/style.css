@@ -355,10 +355,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .markdown a:hover{color:var(--accent-text-hover)}
 /* @harness-shared-ui:start button-input-datetime */
 .text-button,.icon-button{border:0;padding:6px 9px}
-.icon-button{display:inline-grid;place-items:center;flex-shrink:0;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-size:20px;line-height:1;cursor:pointer;touch-action:manipulation}
-@media(hover:hover) and (pointer:fine){.icon-button:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
-.icon-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.icon-button:disabled{opacity:.45;cursor:not-allowed}
+/* Harness 图标按钮默认保持悬停透明（见上方 :where(button:not(.icon-button,...)):hover 排除规则）；代理管理器纯图标按钮交互样式由 harness-bridge.css 的 .manager-icon-button 自行承担，避免反向影响 Harness。 */
+.icon-button{display:inline-grid;place-items:center;flex-shrink:0;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;font-size:20px;line-height:1}
 /* 用户要求 Harness 普通按钮统一收口到公共按钮组件 ui/button.js（.ui-button）：
  * 遵循根 DESIGN.md 普通 Button 规范：宽度按内容自适应居中，最小宽度为高度的 1.5 倍（48px / 54px / 60px）确保紧凑/短字始终宽大于高，
  * 左右内边距默认 10px（紧凑/窄屏 5px），图标与当前按钮文字等大（1em）且整体水平垂直居中、图文间距 5px，高度档位 32px / 36px（默认）/ 40px；焦点使用 1px 内描边，最外缘与原外框对齐不跳动。 */
@@ -724,8 +722,8 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
 .composer-toolbar>.composer-controls>.composer-add-button{margin-inline-end:auto;flex-shrink:0}
 .composer-toolbar>.composer-controls>.composer-add-button:has(+.permission-button:not([hidden])){margin-inline-end:0}
 .composer-toolbar>.composer-controls>.permission-button{margin-inline-end:auto}
-/* 用户要求输入区工具栏按钮字号对齐 Codex App（92.86% 取整，与对应下拉菜单同档）；使用 min-height 保留 30px 桌面外观并在大字号时自然撑高。 */
-.composer-toolbar .permission-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;min-width:0;max-width:150px;min-height:30px;padding:4px 6px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:var(--control-font-size-md);white-space:nowrap}
+/* 用户要求输入区工具栏按钮字号对齐 Codex App（92.86% 取整，与对应下拉菜单同档）；桌面端按内容自适应宽高（width/height:auto，上限 150px，min-height:30px 并在大字号时自然撑高），不套用表单型 Select 固定尺寸。 */
+.composer-toolbar .permission-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:0 0 auto;width:auto;min-width:0;max-width:150px;height:auto;min-height:30px;padding:4px 6px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:var(--control-font-size-md);white-space:nowrap}
 .composer-toolbar .permission-button .ui-icon{flex:0 0 16px;width:16px;height:16px}
 /* 用户要求会话权限入口不显示右侧下拉箭头；通用 Select 和其他控件继续保留各自箭头。 */
 .permission-button>.ui-icon:last-child{display:none}
@@ -943,10 +941,12 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 @media(max-width:760px){.sidebar-search-control{--search-pad-x:5px}}
 .new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 /* @harness-shared-ui:start select */
-:where(.select-trigger){--select-height:36px;--select-pad-x:10px;width:100%;min-width:60px;max-width:100%;height:var(--select-height);padding:0 var(--select-pad-x);border:1px solid var(--line);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.2;cursor:pointer;touch-action:manipulation}
-:where(.select-trigger):disabled{opacity:.45;cursor:not-allowed}
-@media(hover:hover) and (pointer:fine){:where(.select-trigger):hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
-:where(.select-trigger):is(:focus-visible,[aria-expanded=true]){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover));transition-property:background-color,opacity}
+/* 表单型 Select 外框默认样式（width:100%、固定高度档位、边框、内边距与展开内描边）仅作用于显式声明尺寸档位（--sm/--md/--lg，供代理管理器等标准表单复用）的触发器，
+ * 禁止套用到未声明档位的裸 .select-trigger，避免影响 Harness 中无边框自适应的专用入口（新建会话项目/实例胶囊、输入区权限按钮等）。 */
+:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg){--select-height:36px;--select-pad-x:10px;width:100%;min-width:60px;max-width:100%;height:var(--select-height);padding:0 var(--select-pad-x);border:1px solid var(--line);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.2;cursor:pointer;touch-action:manipulation}
+:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):disabled{opacity:.45;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
+:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):is(:focus-visible,[aria-expanded=true]){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover));transition-property:background-color,opacity}
 .select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;border-radius:var(--radius-control);font-size:var(--control-font-size-md);text-align:left}
 .select-trigger--sm{--select-height:32px;height:32px;min-height:32px;font-size:var(--control-font-size-sm)}
 .select-trigger--md{--select-height:36px;height:36px;min-height:36px;font-size:var(--control-font-size-md)}
@@ -1119,7 +1119,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
    手机断点同步使用 30px 最小按钮高度，大字号仍允许内容自然撑高，不压缩文字。 */
 .new-chat-project{position:relative;z-index:1;display:flex;align-items:center;width:calc(100% - 24px);min-width:0;margin:0 12px -1px;padding:3px 8px;border:1px solid var(--line);border-bottom:0;border-radius:12px 12px 0 0;background:var(--side)}
 .new-chat-project-control{position:relative;display:inline-flex;min-width:0;max-width:min(100%,320px)}
-#project-select.new-chat-project-select{width:auto;max-width:100%;min-height:30px;margin:0;padding:3px 10px;border-color:transparent;border-radius:999px;background:transparent;color:var(--text);font-size:var(--control-font-size-md);line-height:1.2}
+#project-select.new-chat-project-select{width:auto;max-width:100%;height:auto;min-height:30px;margin:0;padding:3px 10px;border-color:transparent;border-radius:999px;background:transparent;color:var(--text);font-size:var(--control-font-size-md);line-height:1.2}
 #project-select.new-chat-project-select:is(:hover,:focus-visible,[aria-expanded=true]),.new-chat-project-control:has(>.new-chat-project-clear:hover)>#project-select{background:var(--hover)}
 .new-chat-project-control:has(>:focus-visible)>#project-select{background:var(--hover)}
 #project-select.new-chat-project-select>.ui-icon:first-child{width:14px;height:14px;color:var(--muted)}
@@ -1135,8 +1135,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .new-chat-project>.new-chat-branch{margin-left:8px;max-width:min(45%,24em)}
 /* 用户要求类型选择位于分支右侧；选择器不压缩，项目/分支可收缩，窄屏不足时允许换行。 */
 .new-chat-project{flex-wrap:wrap;row-gap:3px}
-/* 用户要求类型按钮与项目按钮的字号、30px 最小高度、内边距、胶囊圆角和展开背景一致；品牌图文间距仍为 3px。 */
-.new-chat-project>.new-chat-backend{flex:0 0 auto;min-width:0;max-width:100%;margin-left:8px;min-height:30px;padding:3px 10px;border:0;border-radius:999px;background:transparent;font-size:var(--control-font-size-md);line-height:1.2}
+/* 用户要求类型按钮与项目按钮的字号、30px 最小高度、内边距、胶囊圆角和展开背景一致，且宽高按内容自适应（width/height:auto），不套用表单型 Select 固定宽高；品牌图文间距仍为 3px。 */
+.new-chat-project>.new-chat-backend{flex:0 0 auto;width:auto;min-width:0;max-width:100%;height:auto;margin-left:8px;min-height:30px;padding:3px 10px;border:0;border-radius:999px;background:transparent;font-size:var(--control-font-size-md);line-height:1.2}
 .new-chat-project>.new-chat-backend:is(:hover,:focus-visible,[aria-expanded=true]){background:var(--hover)}
 /* 用户要求最近会话标题行、项目/置顶列表、顶部标题、收起类型按钮的品牌图标与文字均间隔 3px；
    调整时同步核对这四处，不给项目名行预留图标列，也不改变其他选择器的 8px 间距与箭头。 */

@@ -25453,4 +25453,19 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   }
   assert.doesNotMatch(managerScreens, /\bfunction\s+(?:SelectMenu|SessionProjectSelect|SessionTimeRangePicker)\b/, "代理管理器自建下拉与日期选择器应已废弃移除");
   assert.doesNotMatch(managerApp, /\bfunction\s+NoticeToast\b/, "代理管理器独立 NoticeToast 应已废弃移除");
+
+  // 5. 回归保护：共享表单型 Select 与代理管理器图标按钮样式不得污染 Harness 专用入口
+  const bridgeCss = await readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
+  assert.doesNotMatch(styleCss, /:where\(\.select-trigger\)\{/, "表单型 Select 默认外框禁止直接挂在裸 :where(.select-trigger)，避免拉宽或撑高 Harness 专用入口");
+  assert.match(
+    styleCss,
+    /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*width:100%;[^}]*height:var\(--select-height\);/,
+    "表单型 Select 默认外框应仅作用于显式尺寸档位类（--sm/--md/--lg）",
+  );
+  assert.match(styleCss, /\.composer-toolbar \.permission-button\{[^}]*width:auto;[^}]*height:auto;min-height:30px;/);
+  assert.match(styleCss, /#project-select\.new-chat-project-select\{[^}]*width:auto;[^}]*height:auto;min-height:30px;/);
+  assert.match(styleCss, /\.new-chat-project>\.new-chat-backend\{[^}]*width:auto;[^}]*height:auto;[^}]*min-height:30px;/);
+  assert.doesNotMatch(styleCss, /\.icon-button:hover:not\(:disabled\)\{/, "Harness 公共 .icon-button 不得强加悬停底色，保持原有透明约定");
+  assert.match(bridgeCss, /\.manager-icon-button:hover:not\(:disabled\)\s*\{/, "代理管理器纯图标按钮悬停样式应由 harness-bridge.css 承载");
 });
+

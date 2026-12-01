@@ -95,7 +95,8 @@
 }
 
 /* 遵循 DESIGN.md 与 product-behavior.md#公共-button：纯图标按钮豁免 .ui-button 的 1.5 倍最小宽规则，
- * 复用 Harness .icon-button 方形点击区（sm 32×32 / md 36×36）与固定 16px 图标图形规格。 */
+ * 复用 Harness .icon-button 方形点击区（sm 32×32 / md 36×36）与固定 16px 图标图形规格；
+ * 代理管理器独有的悬停背景、焦点内描边与禁用态仅挂在 .manager-icon-button，避免反向影响 Harness 的悬停透明图标按钮。 */
 .manager-icon-button {
   display: inline-flex;
   align-items: center;
@@ -108,6 +109,24 @@
   background: transparent;
   color: var(--text);
   font-size: 16px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .manager-icon-button:hover:not(:disabled) {
+    background: var(--control-hover, var(--hover));
+  }
+}
+
+.manager-icon-button:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.manager-icon-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .manager-icon-button--md {
