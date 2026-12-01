@@ -81,6 +81,7 @@ import {
   currentCompaction, renderCompactionBanner
 } from "../conversation/compaction.js";
 import { historyInitialized, setFollowMessages, updateScrollControl } from "../conversation/history-state.js";
+import { tokenUsageVersion } from "../conversation/event-sync.js";
 import { taskPlanScrollHandled } from "../conversation/task-plan-scroll.js";
 import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt, syncReceiptSelection } from "../conversation/receipt-registry.js";
@@ -1007,47 +1008,94 @@ export function syncComposerMetrics() {
   if (!$("#session-metrics")) return;
   const context = composerMetricsContext();
   if (!context) { resetComposerMetrics(); return; }
+  const usageVersion = typeof tokenUsageVersion === "number" ? tokenUsageVersion : 0;
   if (composerMetricsState?.key !== context.key) {
     resetComposerMetrics();
     const saved = currentThreadDisplay()?.sessionMetrics;
     setComposerMetricsState({ key: context.key, value: saved?.source === context.source ? normalizeComposerMetrics(saved) : null,
-      checkedAt: 0, pending: false, controller: null, timer: null, fingerprint: "", retryAt: 0 });
+      checkedAt: 0, pending: false, controller: null, timer: null, fingerprint: "", retryAt: 0,
+      usageVersion, usageSignalAt: 0, refreshAt: 0, wasActive: false, settleTurnId: "", settleDelays: [] });
   }
-  const state = composerMetricsState, active = isActiveThread();
-  const fingerprint = JSON.stringify([composerMetricsLatestTurn(state)?.id, active]);
-  if (state.fingerprint !== fingerprint) { state.fingerprint = fingerprint; state.checkedAt = 0; }
+  const state = composerMetricsState, active = isActiveThread(), latestTurnId = composerMetricsLatestTurn(state)?.id || "";
+  const fingerprint = JSON.stringify([latestTurnId || undefined, active]);
+  const now = Date.now();
+  // 用户要求按方案 A 仅优化统计拉取时机，不混用上下文占用（used/size），也不清空上一轮快照。
+  // 1) 轮次从执行中转为结束时，若首次拉取早于原生转录落盘（缺少本轮步数或未反映刚到的用量事件），
+  // 在进入 15 秒空闲轮询前最多短补刷 2 次（300ms、1000ms），避免落盘竞态造成 15 秒滞后。
+  if (active) {
+    state.settleTurnId = ""; state.settleDelays = [];
+  } else if (state.wasActive && latestTurnId) {
+    state.settleTurnId = latestTurnId; state.settleDelays = [300, 1000];
+  } else if (state.settleTurnId && state.settleTurnId !== latestTurnId) {
+    state.settleTurnId = ""; state.settleDelays = [];
+  }
+  state.wasActive = active;
+  if (state.fingerprint !== fingerprint) {
+    state.fingerprint = fingerprint; state.checkedAt = 0; state.refreshAt = 0;
+  }
+  // 2) 收到 thread/tokenUsage/updated（单步模型调用完成信号）时，仅防抖 120ms 提前触发 /api/read/sessionMetrics，
+  // 跨过原生用量通知与本地转录落盘的毫秒级间隙，避免多步执行中空等剩余 2 秒轮询。
+  if (state.usageVersion !== usageVersion) {
+    state.usageVersion = usageVersion;
+    state.usageSignalAt = now;
+    if (state.checkedAt > 0 || state.pending) state.refreshAt = now + 120;
+  }
   renderComposerMetrics();
   clearTimeout(state.timer); state.timer = null;
   if (!connected) { state.controller?.abort(); return; }
   if (state.pending) return;
   // 统计只在可见的当前会话后台读取；执行中每 2 秒、空闲每 15 秒，发送与停止均不等待统计。
   const interval = active ? 2000 : 15000;
-  const remaining = Math.max(state.retryAt - Date.now(), state.checkedAt + interval - Date.now());
+  const regularDue = state.checkedAt > 0 ? state.checkedAt + interval : now;
+  const nextDue = state.refreshAt > 0 ? Math.min(regularDue, state.refreshAt) : regularDue;
+  const remaining = Math.max(state.retryAt - now, nextDue - now);
   if (remaining > 0) {
     state.timer = setTimeout(() => { if (composerMetricsState === state) syncComposerMetrics(); }, remaining);
     return;
   }
   state.pending = true;
+  state.refreshAt = 0;
   const controller = new AbortController();
   state.controller = controller;
   void api("/api/read/sessionMetrics", context.payload, undefined, controller.signal, { resourcePriority: "background" })
     .then(result => {
       if (composerMetricsState !== state || state.controller !== controller || controller.signal.aborted
           || composerMetricsContext()?.key !== state.key
-          || result?.ok !== true || result.threadId !== context.payload.threadId || result.backend !== context.payload.backend
-          || result.metrics?.source !== context.source) return;
-      const value = normalizeComposerMetrics(result.metrics, state.value);
+          || result?.ok !== true || result.threadId !== context.payload.threadId || result.backend !== context.payload.backend) return;
+      const previous = state.value;
+      const value = result.metrics?.source === context.source
+        ? normalizeComposerMetrics(result.metrics, previous) : null;
       // 新轮次可能先只返回累计或空统计；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
-      if (value && (value.totalIncomplete || !composerMetricsHasTurn(state.value) || composerMetricsHasTurn(value))) {
+      if (value && (value.totalIncomplete || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
         state.value = value;
         if (thread?.id === result.threadId) thread.sessionMetrics = value;
         rememberThreadDisplay({ id: result.threadId, sessionMetrics: value }, { persist: !isActiveThread() });
       }
       state.retryAt = 0;
+      const advanced = !!value && (!previous || previous.turnId !== value.turnId
+        || value.steps !== previous.steps || value.turnTokens !== previous.turnTokens
+        || value.totalTokens !== previous.totalTokens);
+      if (advanced) state.usageSignalAt = 0;
+      if (state.fingerprint === fingerprint && !active && state.settleTurnId === latestTurnId && state.settleDelays.length) {
+        const waitingUsageFlush = state.usageSignalAt > 0 && Date.now() - state.usageSignalAt < 150 && !advanced;
+        const settled = !!value && value.turnId === latestTurnId
+          && typeof value.steps === "number" && composerMetricsHasTurn(value) && !waitingUsageFlush;
+        if (settled) {
+          state.settleTurnId = ""; state.settleDelays = [];
+        } else {
+          const delay = state.settleDelays.shift();
+          const retryAt = Date.now() + delay;
+          state.refreshAt = state.refreshAt > 0 ? Math.min(state.refreshAt, retryAt) : retryAt;
+          if (!state.settleDelays.length) state.settleTurnId = "";
+        }
+      }
     })
     .catch(() => {
-      if (composerMetricsState === state && state.controller === controller && !controller.signal.aborted)
+      if (composerMetricsState === state && state.controller === controller && !controller.signal.aborted) {
         state.retryAt = Date.now() + 15000;
+        state.refreshAt = 0;
+        state.settleTurnId = ""; state.settleDelays = [];
+      }
     })
     .finally(() => {
       if (composerMetricsState !== state || state.controller !== controller) return;

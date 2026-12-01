@@ -20611,7 +20611,7 @@ function composerMetricsHarness({ animate = false, reducedMotion = false } = {})
     composerTooltips: null,
     composerMetricsState: null, session: { device: { id: "metrics-device", createdAtMs: 1 },
       capabilities: { sessionMetrics: true }, runtime: { revision: 1 } },
-    thread: { id: "thread-a" }, selectedId: "thread-a", selectionVersion: 1, messageVersion: 0,
+    thread: { id: "thread-a" }, selectedId: "thread-a", selectionVersion: 1, messageVersion: 0, tokenUsageVersion: 0,
     instance: "codex:local", backend: "codex", active: true, creating: false,
     connected: true, pageLeaving: false, document: { hidden: false }, AbortController,
     reducedMotion, matchMedia: () => ({ matches: context.reducedMotion }),
@@ -21001,6 +21001,126 @@ test("会话底栏统计离线中止读取，旧回执不回写且重新连接�
   assert.equal(h.requests.length, 2);
   h.complete(1); await h.flush();
   assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+});
+
+test("会话底栏统计收到 tokenUsageVersion 事件后防抖 120ms 提前拉取，不清空旧快照也不混入占用数据", async () => {
+  const h = composerMetricsHarness(), c = h.context;
+  c.backend = "antigravity"; c.instance = "antigravity:local";
+  const step1 = { source: "antigravity-acp", turnId: "turn-current", steps: 1, turnTokens: 400_000,
+    totalTokens: 2_000_000, tokensPerSecond: 50, inputTokens: 398_000, outputTokens: 2_000 };
+  const step2 = { ...step1, steps: 2, turnTokens: 820_000, totalTokens: 2_420_000, tokensPerSecond: 58 };
+  const fireMetricsTimer = () => {
+    const id = c.composerMetricsState.timer, task = h.timers.get(id);
+    assert.ok(task, "应存在待触发的统计定时器");
+    h.timers.delete(id); h.advance(task.delay); task.callback();
+  };
+  c.syncComposerMetrics(); h.complete(0, step1); await h.flush();
+  assert.equal(h.text(), "50tk/s  本轮 1步 400k  总 2M");
+  assert.equal(h.timers.get(c.composerMetricsState.timer).delay, 2000);
+
+  // 单步完成触发 thread/tokenUsage/updated，但底栏不读取上下文占用数据，先保留第 1 步快照并改排 120ms 防抖刷新。
+  h.advance(300);
+  c.thread.tokenUsage = { last: { totalTokens: 422_933 }, modelContextWindow: 1_048_576 };
+  c.tokenUsageVersion += 1;
+  c.syncComposerMetrics();
+  assert.equal(h.requests.length, 1, "防抖窗口内不立刻发请求，等待转录落盘");
+  assert.equal(h.text(), "50tk/s  本轮 1步 400k  总 2M", "事件本身不改写或清空底栏");
+  assert.equal(h.timers.get(c.composerMetricsState.timer).delay, 120);
+
+  // 50ms 后突发第二次用量通知，合并为距末次事件 120ms 的单次请求。
+  h.advance(50);
+  c.tokenUsageVersion += 1;
+  c.syncComposerMetrics();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.timers.get(c.composerMetricsState.timer).delay, 120);
+
+  fireMetricsTimer();
+  assert.equal(h.requests.length, 2, "120ms 到期后提前拉取，不必空等剩余 2 秒轮询");
+  // 若请求在途又收到新用量通知，20ms 后请求完成时应按剩余防抖时间（100ms）补拉。
+  c.tokenUsageVersion += 1;
+  c.syncComposerMetrics();
+  h.advance(20);
+  h.complete(1, step2); await h.flush();
+  assert.equal(h.text(), "58tk/s  本轮 2步 820k  总 2.4M");
+  assert.equal(h.timers.get(c.composerMetricsState.timer).delay, 100, "在途期间的新事件按剩余防抖时间补拉");
+
+  fireMetricsTimer();
+  assert.equal(h.requests.length, 3);
+  h.complete(2, step2); await h.flush();
+  assert.equal(h.timers.get(c.composerMetricsState.timer).delay, 2000, "无新事件后恢复 2 秒正常执行轮询");
+});
+
+test("轮次结束首读未落盘或缺少步数时仅短补刷 2 次后回归 15 秒空闲轮询，不清空上一轮快照", async () => {
+  const fireMetricsTimer = (h, c) => {
+    const id = c.composerMetricsState.timer, task = h.timers.get(id);
+    assert.ok(task, "应存在待触发的统计定时器");
+    h.timers.delete(id); h.advance(task.delay); task.callback();
+  };
+
+  // 场景 1：新轮次结束时首读只拿到无 steps 的回执，300ms 补刷拿到完整转录后直接回到 15 秒空闲周期。
+  const h1 = composerMetricsHarness(), c1 = h1.context;
+  c1.backend = "antigravity"; c1.instance = "antigravity:local";
+  const prev = { source: "antigravity-acp", turnId: "turn-current", steps: 4, turnTokens: 1_600_000,
+    totalTokens: 24_000_000, tokensPerSecond: 60 };
+  c1.syncComposerMetrics(); h1.complete(0, prev); await h1.flush();
+  c1.turns.set("turn-next", { id: "turn-next", status: "inProgress" }); ++c1.messageVersion;
+  c1.syncComposerMetrics();
+  h1.requests[1].resolve({ ok: true, threadId: c1.selectedId, backend: "antigravity", metrics: null });
+  await h1.flush();
+  assert.equal(h1.text(), "60tk/s  本轮 4步 1.6M  总 24M", "新轮未落盘时保留上一轮快照");
+
+  c1.turns.get("turn-next").status = "completed"; c1.active = false; ++c1.messageVersion;
+  c1.syncComposerMetrics();
+  assert.equal(h1.requests.length, 3);
+  h1.complete(2, { source: "antigravity-acp", turnId: "turn-next", steps: null, turnTokens: 422_933,
+    totalTokens: 24_422_933, tokensPerSecond: 65 });
+  await h1.flush();
+  assert.equal(h1.timers.get(c1.composerMetricsState.timer).delay, 300, "缺少 steps 时安排 300ms 短补刷");
+
+  fireMetricsTimer(h1, c1);
+  assert.equal(h1.requests.length, 4);
+  h1.complete(3, { source: "antigravity-acp", turnId: "turn-next", steps: 1, turnTokens: 422_933,
+    totalTokens: 24_422_933, tokensPerSecond: 65 });
+  await h1.flush();
+  assert.equal(h1.text(), "65tk/s  本轮 1步 422.9k  总 24.4M");
+  assert.equal(h1.timers.get(c1.composerMetricsState.timer).delay, 15000, "补齐后立刻回到 15 秒空闲周期");
+
+  // 场景 2：首读及 300ms、1000ms 均未落盘（如空轮/取消），最多补刷 2 次后收敛回 15 秒。
+  const h2 = composerMetricsHarness(), c2 = h2.context;
+  c2.syncComposerMetrics(); h2.complete(0); await h2.flush();
+  c2.turns.set("turn-empty", { id: "turn-empty", status: "completed" }); c2.active = false; ++c2.messageVersion;
+  c2.syncComposerMetrics();
+  h2.requests[1].resolve({ ok: true, threadId: c2.selectedId, backend: "codex", metrics: null });
+  await h2.flush();
+  assert.equal(h2.text(), "48tk/s  本轮 20步 1M  总 5M", "补刷扑空仍保留上一轮快照不清空");
+  assert.equal(h2.timers.get(c2.composerMetricsState.timer).delay, 300);
+  fireMetricsTimer(h2, c2);
+  h2.requests[2].resolve({ ok: true, threadId: c2.selectedId, backend: "codex", metrics: null });
+  await h2.flush();
+  assert.equal(h2.timers.get(c2.composerMetricsState.timer).delay, 1000);
+  fireMetricsTimer(h2, c2);
+  h2.requests[3].resolve({ ok: true, threadId: c2.selectedId, backend: "codex", metrics: null });
+  await h2.flush();
+  assert.equal(h2.timers.get(c2.composerMetricsState.timer).delay, 15000, "2 次短补刷后收敛回 15 秒");
+
+  // 场景 3：多步末步刚收到 tokenUsageVersion 5ms 后轮次结束，若首读仍是旧步数则短补刷拿到末步。
+  const h3 = composerMetricsHarness(), c3 = h3.context;
+  c3.backend = "antigravity"; c3.instance = "antigravity:local";
+  const s1 = { source: "antigravity-acp", turnId: "turn-current", steps: 1, turnTokens: 400_000,
+    totalTokens: 1_400_000, tokensPerSecond: 50 };
+  const s2 = { ...s1, steps: 2, turnTokens: 820_000, totalTokens: 1_820_000, tokensPerSecond: 60 };
+  c3.syncComposerMetrics(); h3.complete(0, s1); await h3.flush();
+  h3.advance(500);
+  c3.tokenUsageVersion += 1; c3.syncComposerMetrics();
+  h3.advance(5);
+  c3.active = false; c3.syncComposerMetrics();
+  assert.equal(h3.requests.length, 2, "turn/completed 立即触发首读");
+  h3.complete(1, s1); await h3.flush();
+  assert.equal(h3.timers.get(c3.composerMetricsState.timer).delay, 300, "刚有新用量通知但步数未前进时补刷一次");
+  fireMetricsTimer(h3, c3);
+  h3.complete(2, s2); await h3.flush();
+  assert.equal(h3.text(), "60tk/s  本轮 2步 820k  总 1.8M");
+  assert.equal(h3.timers.get(c3.composerMetricsState.timer).delay, 15000);
 });
 
 test("Token 数字从个位开始向上滚动到 11，下降时反向经过数字且首次显示不补零", async () => {
