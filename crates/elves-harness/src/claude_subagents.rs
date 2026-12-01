@@ -236,6 +236,33 @@ impl Claude {
             }
         }
         decorate_turns(&parent, &mut turns);
+        // 与主会话一致支持按 turnId 返回 scope="items"，使子代理正文内失效图片可单轮重试恢复。
+        if !payload["turnId"].is_null() {
+            let turn_id = payload["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(400, "Claude 子代理轮次标识无效"))?;
+            if !payload["itemCursor"].is_null() {
+                return Err(error(400, "Claude 子代理消息分页游标无效"));
+            }
+            let turn = turns
+                .into_iter()
+                .find(|turn| turn["id"] == turn_id)
+                .ok_or_else(|| error(404, "Claude 子代理轮次不存在"))?;
+            let items = turn["items"].as_array().cloned().unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": child,
+                "turnId": turn_id,
+                "data": items,
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "claude",
+            }));
+        }
         let end = match &payload["cursor"] {
             Value::Null => turns.len(),
             Value::String(value) => value

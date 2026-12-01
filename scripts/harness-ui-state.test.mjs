@@ -11888,6 +11888,106 @@ test("图片重读期间切换会话、重新进入或授权变化后丢弃迟�
   }
 });
 
+test("内联图片重启后按相同 SHA-256 URL 重新注册时，推进读取序号可自动替换重试占位且不反复触发 404", async () => {
+  const sameUrl = `/api/images/${"2".repeat(64)}`, inlineSource = `inline:${"2".repeat(64)}`;
+  const h = messageImageRefreshHarness(), c = h.context;
+  const cachedAsset = { source: inlineSource, url: sameUrl, mime: "image/png" };
+  const cachedItem = { id: "agy-turn-32-user", type: "userMessage",
+    content: [{ type: "text", text: "这个是什么问题" }, { type: "image", url: inlineSource }],
+    remoteImages: [cachedAsset] };
+  const cachedTurn = { id: "agy-turn-32", status: "interrupted", items: [cachedItem] };
+  c.turns = new Map([[cachedTurn.id, cachedTurn]]);
+  c.reconcileConfirmedInputOrder = () => false;
+  c.desktopImagePattern = /^\/api\/desktop\/input-files\//;
+  c.safeInlineImageSource = () => null;
+  const loaded = [];
+  c.loadAttachmentThumbnail = (img, src) => { img.src = src; loaded.push(src); };
+  c.bindMessageImages = () => {};
+  c.openImagePreview = () => {};
+  c.element = (tag, className = "") => ({
+    tagName: tag.toUpperCase(),
+    className,
+    classList: { contains: name => className.split(/\s+/).includes(name) },
+    children: [],
+    append(...nodes) { this.children.push(...nodes); }
+  });
+  vm.runInContext([
+    sourceSection("function mergeLi"),
+    sourceSection("function mergeRe"),
+    sourceSection("function mergeHi", "async functi"),
+    sourceSection("function messageImage(", "function setMarkdown("),
+  ].join("\n"), c);
+
+  // 1) 缓存恢复阶段 mediaVersion=0，首轮 404 后形成失败占位按钮。
+  assert.equal(c.itemMediaReadVersion(cachedItem), 0);
+  assert.equal(c.assetMediaReadVersion(cachedAsset), 0);
+  const failedPlaceholder = {
+    classList: { contains: name => name === "image-load-retry" },
+    messageImageSource: sameUrl,
+    messageImageLabel: "图片附件",
+    messageImageMediaVersion: 0
+  };
+  assert.equal(
+    c.messageImage(cachedAsset, "图片附件", inlineSource, failedPlaceholder),
+    failedPlaceholder,
+    "未收到新历史读取时保留失败占位，避免重绘时反复 404"
+  );
+
+  // 2) /api/read/history 返回相同 SHA-256 URL（mediaReadVersion=1），必须打破短路并重建 <img>。
+  const snapshotTurn = {
+    id: cachedTurn.id,
+    status: "interrupted",
+    items: [{
+      id: cachedItem.id,
+      type: "userMessage",
+      content: [{ type: "text", text: "这个是什么问题" }, { type: "image", url: inlineSource }],
+      remoteImages: [{ source: inlineSource, url: sameUrl, mime: "image/png" }]
+    }]
+  };
+  const v1 = c.setMessageImageReadSequence(c.messageImageReadSequence + 1);
+  const merged = c.mergeHistoryTurn(snapshotTurn, 0, { cached: true, mediaReadVersion: v1 });
+  const mergedItem = merged.items[0];
+  const mergedAsset = mergedItem.remoteImages[0];
+  assert.equal(c.itemMediaReadVersion(mergedItem), 1);
+  assert.equal(c.assetMediaReadVersion(mergedAsset), 1);
+
+  const rebuilt = c.messageImage(mergedAsset, "图片附件", inlineSource, failedPlaceholder);
+  assert.notEqual(rebuilt, failedPlaceholder, "服务端重新注册后必须放弃旧的失败占位按钮");
+  assert.equal(rebuilt.messageImageSource, sameUrl);
+  assert.equal(rebuilt.children[0].messageImageMediaVersion, 1);
+  assert.equal(loaded.length, 1);
+
+  // 3) 正常已加载的图片链接在后续版本推进时仍应复用，不闪烁重建。
+  c.turns.set(cachedTurn.id, merged);
+  h.respond = async () => ({
+    ok: true,
+    scope: "items",
+    threadId: c.selectedId,
+    turnId: cachedTurn.id,
+    data: [{ id: cachedItem.id, type: "userMessage", remoteImages: [{ source: inlineSource, url: sameUrl, mime: "image/png" }] }],
+    itemsNextCursor: null
+  });
+  const owner = { threadId: c.selectedId, turnId: cachedTurn.id, itemId: cachedItem.id,
+    source: inlineSource, scope: c.privateInputScope(c.session), selection: c.selectionVersion };
+  const retriedAsset = await c.refreshMessageImageAsset(owner);
+  assert.equal(retriedAsset.url, sameUrl);
+  assert.equal(h.renders, 1, "点击重试返回同 URL 内联图时也必须触发重绘刷新失败占位");
+  assert.equal(h.remembered, 1);
+  assert.equal(
+    c.messageImage(retriedAsset, "图片附件", inlineSource, rebuilt),
+    rebuilt,
+    "正常图片链接在版本号递增后仍复用原节点"
+  );
+  // 4) 若在新版本下该图仍失败，同版本重绘继续复用新占位而不反复请求。
+  const failedAtV2 = {
+    classList: { contains: name => name === "image-load-retry" },
+    messageImageSource: sameUrl,
+    messageImageLabel: "图片附件",
+    messageImageMediaVersion: c.assetMediaReadVersion(retriedAsset)
+  };
+  assert.equal(c.messageImage(retriedAsset, "图片附件", inlineSource, failedAtV2), failedAtV2);
+});
+
 function independentPromptOptimizationHarness(backend = "claude") {
   const control = { hidden: true, dataset: {}, attributes: {},
     setAttribute(name, value) { this.attributes[name] = value; } };
@@ -17838,6 +17938,7 @@ function claudeExecutionFeedbackHarness(turn) {
     messageFrame: null, followMessages: true, composerScroll: null, relatedSessionView: null, sessionPlan: null,
     editingMessage: null, editingQueuedMessage: null, pending: null, busy: false, stopping: false, connected: true,
     historyError: "", historyCursor: null, historyInitialized: true, historyScrollTop: 0, markdownRenderVersion: 0,
+    itemMediaReadVersion: () => 0,
     textContent: item => item.text || "", $: selector => selector === "#messages" ? root : null,
     renderTurnPlan: (plan, turnId, expansionId) => {
       if (!Array.isArray(plan) || !plan.length) return null;

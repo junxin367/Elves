@@ -199,6 +199,12 @@ export function mergeRemoteImageProjection(previous, snapshot, item, mediaReadVe
     messageImageMediaReads.set(projected, reads);
     // 流式正文会浅拷贝条目；共享媒体数组也保留读取序号，复制正文不能丢失图片的新旧关系。
     messageImageMediaReads.set(projected.remoteImages, reads);
+    // 内联图片重启后按内容 SHA-256 仍映射为同一 URL；同步在具体 asset 对象登记最新读取序号，
+    // 让 messageImage 能识别服务端已重新注册并自动替换先前 404 留下的“重试图片”占位按钮。
+    for (const asset of projected.remoteImages || []) {
+      const read = reads.get(asset?.source);
+      if (read && asset && typeof asset === "object") messageImageMediaReads.set(asset, read.version);
+    }
   }
   return projected;
 }

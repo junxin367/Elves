@@ -144,6 +144,24 @@ export function currentMessageImageOwner(owner) {
   return owner && owner.threadId === selectedId && owner.selection === selectionVersion
     && owner.scope === privateInputScope(session) && !pageLeaving;
 }
+function latestMediaReadVersion(reads) {
+  if (!(reads instanceof Map)) return 0;
+  let latest = 0;
+  for (const entry of reads.values())
+    if (Number.isSafeInteger(entry?.version) && entry.version > latest) latest = entry.version;
+  return latest;
+}
+export function itemMediaReadVersion(item) {
+  if (!item || typeof item !== "object") return 0;
+  return latestMediaReadVersion(messageImageMediaReads.get(item) || messageImageMediaReads.get(item.remoteImages));
+}
+export function remoteImagesMediaVersion(remoteImages) {
+  return Array.isArray(remoteImages) ? latestMediaReadVersion(messageImageMediaReads.get(remoteImages)) : 0;
+}
+export function assetMediaReadVersion(asset) {
+  const version = asset && typeof asset === "object" ? messageImageMediaReads.get(asset) : 0;
+  return Number.isSafeInteger(version) ? version : 0;
+}
 export function scheduleMermaidBlocks() {
   if (mermaidScanPending) return;
   mermaidScanPending = true;

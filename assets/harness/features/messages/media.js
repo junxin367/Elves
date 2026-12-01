@@ -26,8 +26,9 @@ import { rememberTranscript } from "../conversation/transcript.js";
 import { localFileReferenceActions } from "../local-files.js";
 import { reconcileChildren } from "./item-presentation.js";
 import {
-  currentMessageImageOwner, markdownRenderVersion, messageImageOwner, messageImageReadSequence,
-  messageImageRefreshes, openImagePreview, scheduleMermaidBlocks, setMarkdownRenderVersion,
+  assetMediaReadVersion, currentMessageImageOwner, itemMediaReadVersion, markdownRenderVersion,
+  messageImageOwner, messageImageReadSequence, messageImageRefreshes, openImagePreview,
+  remoteImagesMediaVersion, scheduleMermaidBlocks, setMarkdownRenderVersion,
   setMessageImageReadSequence
 } from "./media-state.js";
 import { composerScroll, sessionTools } from "../shell-state.js";
@@ -70,9 +71,11 @@ async function refreshMessageImageAsset(owner) {
       if (!currentMessageImageOwner(owner) || request.controller.signal.aborted) return null;
       const turn = turns.get(owner.turnId);
       if (!turn) return null;
+      const beforeVersions = (turn.items || []).map(item => itemMediaReadVersion(item));
       const items = (turn.items || []).map(item =>
         mergeRemoteImageProjection(item, snapshots.get(item.id), item, request.mediaReadVersion));
-      if (items.some((item, index) => item !== turn.items[index])) {
+      if (items.some((item, index) => item !== turn.items[index]
+          || itemMediaReadVersion(item) > beforeVersions[index])) {
         turns.set(owner.turnId, { ...turn, items });
         renderMessages();
         rememberTranscript();
@@ -88,8 +91,9 @@ async function refreshMessageImageAsset(owner) {
   return turns.get(owner.turnId)?.items?.find(item => item.id === owner.itemId)
     ?.remoteImages?.find(asset => asset.source === owner.source) || null;
 }
-function bindMessageImages(node) {
+function bindMessageImages(node, mediaVersion = 0) {
   for (const image of node.querySelectorAll(".message-image")) {
+    if (mediaVersion > (image.messageImageMediaVersion || 0)) image.messageImageMediaVersion = mediaVersion;
     const link = image.closest(".message-image-link");
     const source = image.getAttribute("data-remote-media");
     if (source && !image.getAttribute("src")) loadAttachmentThumbnail(image, source);
@@ -112,6 +116,7 @@ function bindMessageImages(node) {
         placeholder.setAttribute("aria-label", `重新加载图片：${image.alt || "附件"}`);
         placeholder.messageImageSource = image.getAttribute("data-remote-media") || image.getAttribute("src");
         placeholder.messageImageLabel = image.alt;
+        placeholder.messageImageMediaVersion = image.messageImageMediaVersion || 0;
         placeholder.messageImageKey = JSON.stringify([placeholder.messageImageSource, image.alt, link?.getAttribute("href") || ""]);
         placeholder.onclick = async () => {
           if (!placeholder.isConnected || placeholder.disabled) return;
@@ -153,10 +158,18 @@ export function messageImage(asset, label, inlineSource, previous) {
   const source = remoteUrl || desktopUrl || safeInlineImageSource(inlineSource);
   if (!source) return null;
   const caption = label || "图片附件";
-  if (previous?.messageImageSource === source && previous.messageImageLabel === caption) return previous;
+  const mediaVersion = assetMediaReadVersion(asset);
+  // 内联图片在服务重启后经内容哈希重新注册仍保留同一 URL；
+  // 只有服务端完成更新一轮历史读取（mediaVersion 推进）时，才放弃旧的“重试图片”失败占位并重新加载，
+  // 避免流式重绘反复触发 404，也避免缓存先 404 后永远卡死在失败按钮。
+  const staleRetryPlaceholder = !!previous?.classList?.contains("image-load-retry")
+    && mediaVersion > (previous.messageImageMediaVersion || 0);
+  if (previous?.messageImageSource === source && previous.messageImageLabel === caption
+      && !staleRetryPlaceholder) return previous;
   const link = element(remoteUrl ? "a" : "button", "message-image-link"), image = element("img", "message-image");
   link.messageImageSource = source;
   link.messageImageLabel = caption;
+  image.messageImageMediaVersion = mediaVersion;
   if (remoteUrl) {
     link.href = remoteUrl; link.target = "_blank"; link.rel = "noopener noreferrer";
   } else link.type = "button";
@@ -164,14 +177,18 @@ export function messageImage(asset, label, inlineSource, previous) {
   loadAttachmentThumbnail(image, source);
   link.append(image);
   if (desktopUrl) link.onclick = () => openImagePreview(link, image);
-  else bindMessageImages(link);
+  else bindMessageImages(link, mediaVersion);
   return link;
 }
 export function setMarkdown(node, text, remoteImages = [], options) {
   node.markdownSource = { text, remoteImages, options };
   scheduleMermaidBlocks();
   const html = markdown(text, remoteImages, options).trim();
-  if (node.markdownHtml === html) return;
+  const mediaVersion = remoteImagesMediaVersion(remoteImages);
+  const hasStaleRetryPlaceholder = mediaVersion > 0
+    && [...node.querySelectorAll(".attachment-placeholder.image-load-retry")]
+      .some(button => (button.messageImageMediaVersion || 0) < mediaVersion);
+  if (node.markdownHtml === html && !hasStaleRetryPlaceholder) return;
   if (node.querySelector(".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview")) {
     const template = document.createElement("template");
     template.innerHTML = html;
@@ -191,6 +208,7 @@ export function setMarkdown(node, text, remoteImages = [], options) {
       for (const child of [...source.childNodes]) {
         const key = imageKeys(child);
         const index = key ? previous.findIndex(node => (node.nodeName === child.nodeName || node.messageImageKey)
+          && !(node.classList?.contains("image-load-retry") && (node.messageImageMediaVersion || 0) < mediaVersion)
           && imageKeys(node) === key) : -1;
         const current = index < 0 ? null : previous.splice(index, 1)[0];
         if (!current) { children.push(child); continue; }
@@ -220,7 +238,7 @@ export function setMarkdown(node, text, remoteImages = [], options) {
   bindLocalFileReferences(node, localFileReferenceActions({
     openFile: (path, line) => sessionTools?.openFile(path, line)
   }));
-  bindMessageImages(node);
+  bindMessageImages(node, mediaVersion);
   bindMessageVideos(node, prepareRemoteTunnelAccess);
 }
 function refreshMarkdown() {

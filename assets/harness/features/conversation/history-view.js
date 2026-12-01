@@ -37,7 +37,7 @@ import {
 import { renderActivity } from "../messages/activity.js";
 import { renderEditedFiles } from "../messages/edited-files.js";
 import { reasoningPreviewText, reconcileChildren } from "../messages/item-presentation.js";
-import { markdownRenderVersion, scheduleMermaidBlocks } from "../messages/media-state.js";
+import { itemMediaReadVersion, markdownRenderVersion, scheduleMermaidBlocks } from "../messages/media-state.js";
 import { beginMessageEdit, editingMessage } from "../messages/message-edit.js";
 import { claudeQuestionReplies } from "../messages/question-reply.js";
 import { isSubagentItem, subagentTool } from "../messages/subagents.js";
@@ -176,17 +176,20 @@ export function renderMessages(keepScroll = true) {
       const skillKey = userMessageHasSkills(item)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
       const relatedEnabled = subagentsEnabled();
+      // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。
+      const mediaVersion = itemMediaReadVersion(item);
       const node = cached?.item === item && cached.nativeError === nativeError
         && cached.inActivity === inActivity && cached.running === running
         && cached.editing === editing && cached.skillKey === skillKey && cached.markdownVersion === markdownRenderVersion
         && cached.relatedViewKind === relatedViewKind && cached.relatedEnabled === relatedEnabled
+        && cached.mediaVersion === mediaVersion
         ? cached.node : nativeError ? renderTurnError(
           recordedErrorTexts ? item : turn.error,
           recordedErrorTexts ? { turnCompletedAtMs: item.recordedAtMs } : turn,
           recordedErrorTexts || [nativeErrorText])
           : renderItem(item, cached?.item.type === item.type && !cached.nativeError ? cached.node : null, inActivity, running);
       node.dataset.key = key;
-      renderedItems.set(key, { item, node, nativeError, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, markdownVersion: markdownRenderVersion });
+      renderedItems.set(key, { item, node, nativeError, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion, markdownVersion: markdownRenderVersion });
       if (editing) node.messageActionBinding?.dispose();
       else if (!nativeError && (item.type === "userMessage" || item.type === "agentMessage")) {
         const threadId = selectedId;

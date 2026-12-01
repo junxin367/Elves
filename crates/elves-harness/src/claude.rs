@@ -1988,6 +1988,37 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
+        // 与 Codex/Antigravity 一致支持按 turnId 返回 scope="items"，供重试失效图片重新向内存注册。
+        if !payload["turnId"].is_null() {
+            let turn_id = payload["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(400, "Claude 轮次标识无效"))?;
+            if !payload["itemCursor"].is_null() {
+                return Err(error(400, "Claude 消息分页游标无效"));
+            }
+            let turn = c
+                .turns
+                .iter()
+                .find(|turn| turn["id"] == turn_id)
+                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
+            let items = c.displayed_turn(turn)["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": id,
+                "turnId": turn_id,
+                "data": items,
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "claude",
+            }));
+        }
         let end = match &payload["cursor"] {
             Value::Null => c.turns.len(),
             Value::String(value) => value
@@ -10164,5 +10195,57 @@ mod tests {
         assert_eq!(reply["warm"], false);
         assert_eq!(reply["reason"], "held-elsewhere");
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
+        let (_directory, service, mut c) = fixture();
+        c.discovered = false;
+        c.turns = vec![
+            json!({
+                "id": "claude-turn-1",
+                "status": "completed",
+                "items": [{
+                    "id": "u1",
+                    "type": "userMessage",
+                    "content": [
+                        {"type": "text", "text": "截图问题"},
+                        {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
+                    ]
+                }]
+            }),
+        ]
+        .into();
+        service
+            .change(|saved| {
+                saved.conversations.insert(c.id.clone(), c.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let res = service
+            .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": null}))
+            .await
+            .unwrap();
+        assert_eq!(res["scope"], "items");
+        assert_eq!(res["threadId"], c.id);
+        assert_eq!(res["turnId"], "claude-turn-1");
+        assert_eq!(res["itemsComplete"], true);
+        assert!(res["itemsNextCursor"].is_null());
+        assert_eq!(res["data"].as_array().unwrap().len(), 1);
+        assert_eq!(res["data"][0]["id"], "u1");
+        assert!(
+            service
+                .history(&json!({"threadId": c.id, "turnId": "missing"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": "bad"}))
+                .await
+                .is_err()
+        );
     }
 }

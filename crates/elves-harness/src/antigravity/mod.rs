@@ -2109,6 +2109,45 @@ impl Antigravity {
         if c.discovered && !c.history_loaded && !self.is_externally_occupied(&c).await {
             self.spawn_background_acp_sync(id).await;
         }
+        // 用户要求服务重启后可单轮重试恢复历史图片：与 Codex 对齐支持按 turnId 返回 scope="items"，
+        // 由外层 attach_history_images 按原消息重新向内存 ImageRegistry 注册图片。
+        if !payload["turnId"].is_null() {
+            let turn_id = payload["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| error(400, "Antigravity 轮次标识无效"))?;
+            if !payload["itemCursor"].is_null() {
+                return Err(error(400, "Antigravity 消息分页游标无效"));
+            }
+            let turn = c
+                .turns
+                .iter()
+                .find(|turn| turn["id"] == turn_id)
+                .ok_or_else(|| error(404, "Antigravity 会话轮次不存在"))?;
+            let mut single = vec![c.displayed_turn(turn)];
+            if subagents::turns_have_subagent_cards(&single)
+                && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
+            {
+                subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+            }
+            let items = single
+                .pop()
+                .and_then(|mut t| t.get_mut("items").map(Value::take))
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            return Ok(json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": id,
+                "turnId": turn_id,
+                "data": items,
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "antigravity",
+            }));
+        }
         let end = match &payload["cursor"] {
             Value::Null => c.turns.len(),
             Value::String(value) => value
@@ -7858,5 +7897,76 @@ mod tests {
             &json!({})
         ));
         assert!(saved.conversations["antigravity-managed-ext"].updated_at > base_updated);
+    }
+
+    #[tokio::test]
+    async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let id = "antigravity-audit";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.turns = vec![
+                json!({
+                    "id": "agy-turn-first",
+                    "status": "completed",
+                    "items": [{
+                        "id": "agy-turn-first-user",
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "第一轮"}]
+                    }]
+                }),
+                json!({
+                    "id": "agy-turn-image",
+                    "status": "interrupted",
+                    "items": [{
+                        "id": "agy-turn-image-user",
+                        "type": "userMessage",
+                        "content": [
+                            {"type": "text", "text": "这个是什么问题"},
+                            {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
+                        ]
+                    }]
+                }),
+            ];
+        }
+
+        let res = ag
+            .history_authorized(
+                &json!({"threadId": id, "turnId": "agy-turn-image", "itemCursor": null}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["scope"], "items");
+        assert_eq!(res["threadId"], id);
+        assert_eq!(res["turnId"], "agy-turn-image");
+        assert_eq!(res["itemsComplete"], true);
+        assert!(res["itemsNextCursor"].is_null());
+        let items = res["data"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "agy-turn-image-user");
+        assert_eq!(items[0]["content"][1]["url"], "data:image/png;base64,iVBORw0KGgo=");
+
+        // 未知轮次、空轮次标识与非空消息游标均明确报错。
+        assert!(
+            ag.history_authorized(&json!({"threadId": id, "turnId": "missing-turn"}), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            ag.history_authorized(&json!({"threadId": id, "turnId": ""}), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            ag.history_authorized(
+                &json!({"threadId": id, "turnId": "agy-turn-image", "itemCursor": "cursor-1"}),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        rt.client.close().await;
     }
 }
