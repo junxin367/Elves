@@ -12,6 +12,7 @@ use std::{
 
 const PRODUCTS: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
+const MAX_WAL_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
@@ -71,8 +72,7 @@ fn safe(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     Ok(result)
 }
 
-fn stamp(path: &Path) -> anyhow::Result<Stamp> {
-    let meta = fs::metadata(path)?;
+fn stamp_meta(meta: &fs::Metadata) -> anyhow::Result<Stamp> {
     Ok(Stamp {
         len: meta.len(),
         modified: meta
@@ -81,6 +81,176 @@ fn stamp(path: &Path) -> anyhow::Result<Stamp> {
             .as_nanos()
             .try_into()?,
     })
+}
+
+fn stamp(path: &Path) -> anyhow::Result<Stamp> {
+    stamp_meta(&fs::metadata(path)?)
+}
+
+fn sqlite_immutable_uri(path: &Path) -> anyhow::Result<String> {
+    let raw = path.to_str().context("会话数据库路径编码无效")?;
+    #[cfg(windows)]
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.to_owned();
+    let mut encoded = String::with_capacity(normalized.len() + 32);
+    if normalized.starts_with("//") {
+        encoded.push_str("file:");
+    } else if normalized.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Ok(encoded)
+}
+
+#[cfg(windows)]
+fn file_unoccupied(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn file_unoccupied(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+        return false;
+    }
+    let _ = fs2::FileExt::unlock(&file);
+    true
+}
+
+fn presence_unoccupied(root: &Path, id: &str) -> bool {
+    for product in PRODUCTS {
+        let Ok(path) = safe(root, &format!("{product}/presence/{id}.lock")) else {
+            return false;
+        };
+        match path.try_exists() {
+            Ok(false) => continue,
+            Err(_) => return false,
+            Ok(true) => {}
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            return false;
+        };
+        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            return false;
+        }
+        let _ = fs2::FileExt::unlock(&file);
+    }
+    true
+}
+
+fn steps_all_terminal(db: &Connection) -> bool {
+    // 经 agy 1.5.20 原生 protobuf 描述符与本地会话库核对的 CortexStepStatus 终态白名单：
+    // 3=DONE, 4=INVALID, 5=CLEARED, 6=CANCELED, 7=ERROR, 12=INTERRUPTED；
+    // 其余（含 0=UNSPECIFIED, 1=PENDING, 2=RUNNING, 8=GENERATING, 9=WAITING, 11=QUEUED、NULL 及未知类型/值）一律按非终态拦截。
+    let result: rusqlite::Result<(i64, i64)> = db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN typeof(status) = 'integer' AND status IN (3, 4, 5, 6, 7, 12) THEN 0 ELSE 1 END), 0) FROM steps",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    );
+    matches!(result, Ok((total, 0)) if total > 0)
+}
+
+/// 当原生 `agy 1.5.20` 的 `ListConversations` 将所属目录摘要的 `status` 刷为空字符串（`not_fully_idle=0`）
+/// 但会话已有历史步数时，不能仅凭空状态放行（运行中会话同样可能被刷空），必须联合核验三项本地事实：
+/// 1) 所有产品目录的 `presence/<id>.lock` 均未被锁定；
+/// 2) 所属目录 `conversations/<id>.db`（及并存的 `-wal`/`-shm`）无任何进程占用句柄；
+/// 3) 无目录副作用地只读核验该 `.db`（含非空未 checkpoint 的 `-wal`）的 `steps` 表非空且全部步骤为已确认终态。
+fn native_db_idle(root: &Path, product: &str, id: &str) -> bool {
+    if !presence_unoccupied(root, id) {
+        return false;
+    }
+    let Ok(db_path) = safe(root, &format!("{product}/conversations/{id}.db")) else {
+        return false;
+    };
+    let Ok(db_meta) = fs::metadata(&db_path) else {
+        return false;
+    };
+    if !db_meta.is_file() || !file_unoccupied(&db_path) {
+        return false;
+    }
+    for suffix in [".db-wal", ".db-shm"] {
+        let Ok(side) = safe(root, &format!("{product}/conversations/{id}{suffix}")) else {
+            return false;
+        };
+        match side.try_exists() {
+            Ok(true) => {
+                let Ok(meta) = fs::metadata(&side) else {
+                    return false;
+                };
+                if !meta.is_file() || !file_unoccupied(&side) {
+                    return false;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    let Ok(wal_path) = safe(root, &format!("{product}/conversations/{id}.db-wal")) else {
+        return false;
+    };
+    let wal_len = match wal_path.try_exists() {
+        Ok(true) => match fs::metadata(&wal_path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => return false,
+        },
+        Ok(false) => 0,
+        Err(_) => return false,
+    };
+    if wal_len > 0 {
+        if db_meta.len().saturating_add(wal_len) > MAX_WAL_INSPECT_BYTES {
+            return false;
+        }
+        let Ok(temp) = tempfile::tempdir() else {
+            return false;
+        };
+        let temp_db = temp.path().join("session.db");
+        let temp_wal = temp.path().join("session.db-wal");
+        if fs::copy(&db_path, &temp_db).is_err() || fs::copy(&wal_path, &temp_wal).is_err() {
+            return false;
+        }
+        let Ok(db) = Connection::open_with_flags(&temp_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return false;
+        };
+        let ok = steps_all_terminal(&db);
+        drop(db);
+        return ok;
+    }
+    let Ok(uri) = sqlite_immutable_uri(&db_path) else {
+        return false;
+    };
+    let Ok(db) = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    ) else {
+        return false;
+    };
+    let ok = steps_all_terminal(&db);
+    drop(db);
+    ok
 }
 
 fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -307,11 +477,16 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
         ensure!(copies.iter().all(|copy| copy.parent == row.parent),
             "目标或关联子会话的父子关联索引互相冲突，本次未删除");
         // 只对本次删除范围校验关联；执行状态以实际数据所属目录为基础，
-        // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据。
-        let idle = !row.busy
-            && (row.status == "CASCADE_RUN_STATUS_IDLE" || row.status.is_empty() && row.steps == 0)
-            && copies.iter().all(|copy| !copy.busy
-                && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+        // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据；
+        // 若所属目录自身因原生 `ListConversations` 同步而为空状态且已有步数，则必须经原生 `.db` 占用锁与 `steps` 终态联合核验。
+        let replicas_clean = copies
+            .iter()
+            .all(|copy| !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+        let owner_idle = !row.busy
+            && (row.status == "CASCADE_RUN_STATUS_IDLE"
+                || row.status.is_empty()
+                    && (row.steps == 0 || native_db_idle(&root, product, id)));
+        let idle = owner_idle && replicas_clean;
         if !idle {
             plan.busy_ids.push(id.clone());
         }
@@ -463,7 +638,21 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
     for (relative, expected) in &plan.files {
         let path = safe(&plan.root, relative)?;
         ensure!(&stamp(&path)? == expected, "会话文件已变化，未删除");
-        leases.push(Lease::acquire(path)?);
+        let lease = Lease::acquire(path)?;
+        // 持有排他句柄后再核对文件元数据，消除 prepare 核验至加锁之间的并发写入窗口。
+        ensure!(
+            &stamp_meta(&lease.file.metadata()?)? == expected,
+            "会话文件已变化，未删除"
+        );
+        leases.push(lease);
+    }
+    for relative in &plan.paths {
+        if (relative.ends_with(".db-wal") || relative.ends_with(".db-shm"))
+            && !plan.files.contains_key(relative)
+            && safe(&plan.root, relative)?.try_exists()?
+        {
+            anyhow::bail!("会话文件已变化，未删除");
+        }
     }
     let mut databases = Vec::new();
     for relative in &plan.databases {
@@ -473,6 +662,20 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
         )?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         db.execute_batch("BEGIN IMMEDIATE")?;
+        for id in &plan.ids {
+            let mut stmt = db.prepare(
+                "SELECT not_fully_idle,status FROM conversation_summaries WHERE conversation_id=?",
+            )?;
+            let mut rows = stmt.query([id])?;
+            if let Some(row) = rows.next()? {
+                let busy: i64 = row.get(0)?;
+                let status: String = row.get(1)?;
+                ensure!(
+                    busy == 0 && (status.is_empty() || status == "CASCADE_RUN_STATUS_IDLE"),
+                    "会话或关联子会话仍在执行或状态未知"
+                );
+            }
+        }
         databases.push(db);
     }
     let mut replacements = Vec::new();

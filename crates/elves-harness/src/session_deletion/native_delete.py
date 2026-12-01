@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import uuid
 PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
 LIMIT = 4096
 MAX_INDEX = 64 * 1024 * 1024
+MAX_WAL_INSPECT_BYTES = 256 * 1024 * 1024
 
 
 def require(condition, message="原生会话清理条件未满足"):
@@ -128,6 +130,93 @@ def filter_index(kind, data, ids):
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
+def agy_presence_unoccupied(root, sid):
+    for product in PRODUCTS:
+        try:
+            path = safe(root, product + "/presence/" + sid + ".lock")
+        except Exception:
+            return False
+        if not path.exists():
+            continue
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            return False
+    return True
+
+
+def agy_files_unoccupied(paths):
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return False
+    targets = {os.path.realpath(str(p)) for p in paths}
+    my_pid = str(os.getpid())
+    my_uid = os.getuid()
+    for process in proc.iterdir():
+        if not process.name.isdigit() or process.name == my_pid:
+            continue
+        try:
+            if process.stat().st_uid != my_uid:
+                continue
+            for fd in (process / "fd").iterdir():
+                try:
+                    if os.path.realpath(os.readlink(fd)) in targets:
+                        return False
+                except OSError:
+                    continue
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return True
+
+
+def agy_steps_all_terminal(db):
+    # 与本机 Rust 实现共用官方 CortexStepStatus 终态白名单（经 agy 1.5.20 原生描述符核对）：
+    # 3=DONE, 4=INVALID, 5=CLEARED, 6=CANCELED, 7=ERROR, 12=INTERRUPTED；其余一律视为非终态。
+    row = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN typeof(status) = 'integer' "
+        "AND status IN (3, 4, 5, 6, 7, 12) THEN 0 ELSE 1 END), 0) FROM steps"
+    ).fetchone()
+    return bool(row and row[0] > 0 and row[1] == 0)
+
+
+def agy_db_idle(root, product, sid):
+    # 原生 agy 1.5.20 的 ListConversations 会把所属摘要的 status 写为空字符串（运行中会话亦然）；
+    # 仅在 presence 锁未占用、对话 .db/-wal/-shm 无进程打开且 steps 均为已确认终态时才认定空闲。
+    if not agy_presence_unoccupied(root, sid):
+        return False
+    try:
+        db_path = safe(root, product + "/conversations/" + sid + ".db")
+        if not db_path.exists() or not db_path.is_file():
+            return False
+        watched = [db_path]
+        wal_path = safe(root, product + "/conversations/" + sid + ".db-wal")
+        shm_path = safe(root, product + "/conversations/" + sid + ".db-shm")
+        for side in (wal_path, shm_path):
+            if side.exists():
+                if not side.is_file():
+                    return False
+                watched.append(side)
+        if not agy_files_unoccupied(watched):
+            return False
+        wal_len = wal_path.stat().st_size if wal_path.exists() else 0
+        if wal_len > 0:
+            if db_path.stat().st_size + wal_len > MAX_WAL_INSPECT_BYTES:
+                return False
+            with tempfile.TemporaryDirectory(prefix="elves-agy-check-") as temp_dir:
+                temp_db = Path(temp_dir) / "session.db"
+                temp_wal = Path(temp_dir) / "session.db-wal"
+                shutil.copy2(db_path, temp_db)
+                shutil.copy2(wal_path, temp_wal)
+                with contextlib.closing(sqlite3.connect(temp_db.as_uri() + "?mode=ro", uri=True)) as db:
+                    return agy_steps_all_terminal(db)
+        with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            return agy_steps_all_terminal(db)
+    except Exception:
+        return False
+
+
 def agy_rows(root):
     rows, databases = {}, []
     for product in PRODUCTS:
@@ -189,10 +278,17 @@ def prepare(backend, root, sid, check_idle=True):
             require(all(copy["parent"] == row["parent"] for copy in copies),
                     "目标或关联子会话的父子关联索引互相冲突，本次未删除")
             # 与 Windows 实现一致：所属目录须有空闲证据，任一副本明确忙碌或状态未知仍拒绝；
-            # 非所属目录的空状态与步数差异不能独立决定删除，也不能掩盖真实活动。
-            idle = (not row["busy"]
-                    and (row["status"] == "CASCADE_RUN_STATUS_IDLE" or not row["status"] and row["steps"] == 0)
-                    and all(not copy["busy"] and copy["status"] in ("", "CASCADE_RUN_STATUS_IDLE") for copy in copies))
+            # 非所属目录的空状态与步数差异不能独立决定删除，也不能掩盖真实活动；
+            # 所属目录因原生 ListConversations 同步为空状态且已有历史时，须经本地锁、句柄与 steps 终态联合核验。
+            replicas_clean = all(not copy["busy"] and copy["status"] in ("", "CASCADE_RUN_STATUS_IDLE") for copy in copies)
+            owner_idle = (
+                not row["busy"]
+                and (
+                    row["status"] == "CASCADE_RUN_STATUS_IDLE"
+                    or (not row["status"] and (row["steps"] == 0 or agy_db_idle(root, product, current)))
+                )
+            )
+            idle = owner_idle and replicas_clean
             if not idle:
                 busy_ids.append(current)
             require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
@@ -297,11 +393,18 @@ def execute(root, plan, progress, executable=None):
     holders(root, plan, executable)
     with contextlib.ExitStack() as stack:
         # 同一 WSL 原生 presence 锁与数据库写锁覆盖清理窗口；占用或无法核对时不执行。
+        conv_dbs = {}
         if plan["backend"] == "antigravity":
+            for relative in plan["paths"]:
+                if (relative.endswith(".db-wal") or relative.endswith(".db-shm")) and relative not in plan["files"]:
+                    require(not safe(root, relative).exists(), "会话文件已变化，未删除")
             for relative in plan["files"]:
                 if "/conversations/" in relative and relative.endswith(".db"):
-                    db = stack.enter_context(contextlib.closing(sqlite3.connect(safe(root, relative), timeout=0)))
+                    path = safe(root, relative)
+                    require(stamp(path) == plan["files"][relative], "会话文件已变化，未删除")
+                    db = stack.enter_context(contextlib.closing(sqlite3.connect(path, timeout=0)))
                     db.execute("BEGIN EXCLUSIVE")
+                    conv_dbs[relative] = db
         databases = []
         for relative in plan["databases"]:
             db = stack.enter_context(contextlib.closing(sqlite3.connect(safe(root, relative), timeout=0)))
@@ -313,6 +416,34 @@ def execute(root, plan, progress, executable=None):
                 if path.exists():
                     lock = stack.enter_context(path.open("rb"))
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if plan["backend"] == "antigravity":
+            for db in databases:
+                for sid in plan["ids"]:
+                    srow = db.execute(
+                        "SELECT not_fully_idle,status FROM conversation_summaries WHERE conversation_id=?",
+                        (sid,),
+                    ).fetchone()
+                    if srow is not None:
+                        require(
+                            srow[0] == 0 and srow[1] in ("", "CASCADE_RUN_STATUS_IDLE"),
+                            "会话或关联子会话仍在执行或状态未知",
+                        )
+            for relative, conv_db in conv_dbs.items():
+                product, _, tail = relative.partition("/conversations/")
+                sid = tail[:-3]
+                summary_rel = product + "/conversation_summaries.db"
+                if summary_rel in plan["databases"]:
+                    summary_db = databases[plan["databases"].index(summary_rel)]
+                    srow = summary_db.execute(
+                        "SELECT not_fully_idle,status,step_count FROM conversation_summaries WHERE conversation_id=?",
+                        (sid,),
+                    ).fetchone()
+                    require(
+                        srow is not None and srow[0] == 0 and srow[1] in ("", "CASCADE_RUN_STATUS_IDLE"),
+                        "会话或关联子会话仍在执行或状态未知",
+                    )
+                    if srow[1] == "" and srow[2] > 0:
+                        require(agy_steps_all_terminal(conv_db), "会话或关联子会话仍在执行或状态未知")
         replacements = []
         for index in plan["indexes"]:
             path = safe(root, index["path"])
@@ -330,6 +461,13 @@ def execute(root, plan, progress, executable=None):
             # SQLite 写锁可能建立 WAL/SHM；主记录的身份仍必须与原计划相同。
             require(path.exists() and stamp(path) == expected, "会话文件在清理时发生变化")
             path.unlink()
+        if plan["backend"] == "antigravity":
+            # 清理本进程 BEGIN EXCLUSIVE 在 WAL 模式下新建立的伴随 -wal/-shm，避免主 .db 删除后残留导致 verify 失败。
+            for relative in plan["paths"]:
+                if (relative.endswith(".db-wal") or relative.endswith(".db-shm")) and relative not in plan["files"]:
+                    side = safe(root, relative)
+                    if side.exists():
+                        side.unlink()
         for relative in sorted(plan["directories"], key=lambda p: len(Path(p).parts), reverse=True):
             safe(root, relative).rmdir()
     require(verify(root, plan), "删除后的原生会话数据核对未通过")

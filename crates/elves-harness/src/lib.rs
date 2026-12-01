@@ -7710,6 +7710,178 @@ mod tests {
         assert_eq!(session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}))["ok"], true);
     }
 
+    fn write_agy_steps_db(path: &std::path::Path, statuses: &[Option<i64>], wal_mode: bool) {
+        let _ = std::fs::remove_file(path);
+        let db = rusqlite::Connection::open(path).unwrap();
+        if wal_mode {
+            db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER)").unwrap();
+        for (idx, status) in statuses.iter().enumerate() {
+            db.execute("INSERT INTO steps (idx, status) VALUES (?, ?)", rusqlite::params![idx as i64, status]).unwrap();
+        }
+    }
+
+    #[test]
+    fn permanent_deletion_empty_owner_status_accepts_verified_terminal_sqlite_db() {
+        let temp = tempfile::tempdir().unwrap();
+        // 路径包含空格与 #，验证 SQLite URI 编码与 WAL 只读零副作用。
+        let root = temp.path().join("gemini #1");
+        let data = root.join("antigravity-cli");
+        std::fs::create_dir_all(data.join("conversations")).unwrap();
+        std::fs::create_dir_all(data.join("annotations")).unwrap();
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        let ids = [uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string()];
+        let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+        summary.execute_batch("CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,not_fully_idle INTEGER,
+            status TEXT,step_count INTEGER,app_data_dir TEXT)").unwrap();
+        let mut cache = json!({"version":7,"conversations":{}});
+        let mut proto = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            summary.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,0,'',6,'antigravity-cli')",
+                rusqlite::params![id, if index == 1 { ids[0].as_str() } else { "" }],
+            ).unwrap();
+            let db_path = data.join("conversations").join(format!("{id}.db"));
+            write_agy_steps_db(&db_path, &[Some(3), Some(4), Some(5), Some(6), Some(7), Some(12)], true);
+            let brain = data.join("brain").join(id);
+            std::fs::create_dir_all(&brain).unwrap();
+            std::fs::write(brain.join("transcript.jsonl"), format!("message {id}")).unwrap();
+            std::fs::write(data.join("annotations").join(format!("{id}.pbtxt")), id).unwrap();
+            cache["conversations"][id] = json!({"summary":{"ID":id,"NumSteps":6}});
+            proto.extend(permanent_proto_entry(id));
+        }
+        drop(summary);
+        std::fs::write(data.join("jetbox_summaries_proto.pb"), proto).unwrap();
+        std::fs::write(data.join("cache/conversation_metadata.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
+
+        let conv_dir = data.join("conversations");
+        let discovered = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["busyIds"], json!([]));
+        // WAL 只读核验不得在原目录残留新建的 -wal / -shm 文件。
+        assert!(!conv_dir.join(format!("{}.db-shm", ids[0])).exists());
+        assert!(!conv_dir.join(format!("{}.db-wal", ids[0])).exists());
+
+        let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let deleted = session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        let checked = session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+        assert_eq!(checked["deleted"], true, "{checked}");
+        assert!(conv_dir.join(format!("{}.db", ids[2])).exists());
+    }
+
+    #[test]
+    fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_invalid_dbs() {
+        for bad_status in [Some(0), Some(1), Some(2), Some(8), Some(9), Some(11), Some(99), None] {
+            let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
+            let data = root.join("antigravity-cli");
+            let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+            summary.execute("UPDATE conversation_summaries SET status=''", []).unwrap();
+            drop(summary);
+            write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[0])), &[Some(3)], true);
+            write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[1])), &[Some(3), bad_status], true);
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], false, "status={bad_status:?}: {prepared}");
+            assert_eq!(prepared["changed"], false);
+            let discovered = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+            assert_eq!(discovered["ok"], true);
+            assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]), "status={bad_status:?}");
+        }
+
+        // 未 checkpoint 的 -wal 中含非终态步骤时必须拦截，且不污染原目录。
+        {
+            let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
+            let data = root.join("antigravity-cli");
+            let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+            summary.execute("UPDATE conversation_summaries SET status=''", []).unwrap();
+            drop(summary);
+            write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[0])), &[Some(3)], true);
+            let wal_src = tempfile::tempdir().unwrap();
+            let src_db = wal_src.path().join("child.db");
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (0, 3);").unwrap();
+            conn.execute("INSERT INTO steps VALUES (1, 2)", []).unwrap();
+            let dst_db = data.join("conversations").join(format!("{}.db", ids[1]));
+            let dst_wal = data.join("conversations").join(format!("{}.db-wal", ids[1]));
+            std::fs::copy(&src_db, &dst_db).unwrap();
+            std::fs::copy(wal_src.path().join("child.db-wal"), &dst_wal).unwrap();
+            drop(conn);
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], false, "wal non-terminal should fail: {prepared}");
+            assert!(!data.join("conversations").join(format!("{}.db-shm", ids[1])).exists());
+        }
+
+        // 空 steps 表、仅 .pb 文件、副本忙碌、presence 锁占用均必须拒绝。
+        for case in ["empty-steps", "pb-only", "replica-busy", "presence-lock"] {
+            let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
+            let data = root.join("antigravity-cli");
+            let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+            summary.execute("UPDATE conversation_summaries SET status=''", []).unwrap();
+            drop(summary);
+            write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[0])), &[Some(3)], true);
+            write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[1])), &[Some(3)], true);
+            let mut _held_lock = None;
+            match case {
+                "empty-steps" => write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[1])), &[], true),
+                "pb-only" => {
+                    std::fs::remove_file(data.join("conversations").join(format!("{}.db", ids[1]))).unwrap();
+                    std::fs::write(data.join("conversations").join(format!("{}.pb", ids[1])), b"legacy").unwrap();
+                }
+                "replica-busy" => {
+                    let replica = permanent_agy_replica(&root, "antigravity-cli", "antigravity");
+                    replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap();
+                }
+                "presence-lock" => {
+                    let presence_dir = data.join("presence");
+                    std::fs::create_dir_all(&presence_dir).unwrap();
+                    let lock_path = presence_dir.join(format!("{}.lock", ids[1]));
+                    let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+                    fs2::FileExt::try_lock_exclusive(&lock_file).unwrap();
+                    _held_lock = Some(lock_file);
+                }
+                _ => unreachable!(),
+            }
+            let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], false, "{case}: {prepared}");
+            let discovered = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+            assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]), "{case}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn permanent_deletion_empty_owner_status_detects_open_windows_db_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
+        let data = root.join("antigravity-cli");
+        let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+        summary.execute("UPDATE conversation_summaries SET status=''", []).unwrap();
+        drop(summary);
+        write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[0])), &[Some(3)], true);
+        write_agy_steps_db(&data.join("conversations").join(format!("{}.db", ids[1])), &[Some(3)], true);
+        // 模拟外部 agy 进程以常规读写共享模式打开子会话 .db（对应运行中或外部打开的会话）。
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(data.join("conversations").join(format!("{}.db", ids[1])))
+            .unwrap();
+        let discovered = session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]));
+        let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], false, "{prepared}");
+        drop(held);
+        let prepared = session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}))["ok"], true);
+    }
+
     #[test]
     fn permanent_deletion_journal_survives_restart_and_binds_original_receipt() {
         let temp = tempfile::tempdir().unwrap();

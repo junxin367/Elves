@@ -107,6 +107,12 @@ impl Antigravity {
             self.deletion_idle(&self.conversation(&child.id).await?)
                 .await?;
         }
+        // 与本实例的定时 session/list 发现互斥（保持 conv_lock -> discover:<inst_id> 锁顺序避免死锁），
+        // 避免删除准备与落盘期间被后台 session/list 并发改写索引或短暂打开原生 .db。
+        let discovery_gate = self
+            .lock(&format!("discover:{}", c.config.instance_id()))
+            .await;
+        let _discovery_guard = discovery_gate.lock().await;
         let owned: HashSet<String> = {
             let runtimes = self.runtimes.lock().await;
             affected
@@ -119,7 +125,15 @@ impl Antigravity {
                 .map(|child| child.native_id.clone())
                 .collect()
         };
-        let busy: Vec<String> = serde_json::from_value(initial["busyIds"].clone())?;
+        let mut busy: Vec<String> = serde_json::from_value(initial["busyIds"].clone())?;
+        if busy.iter().any(|id| !owned.contains(id)) {
+            // 若首次只读发现恰好撞上正在收尾的后台 discover_in，持有 discover 锁后只读复核一次。
+            let refreshed = self.deletion_plan(c, false).await?;
+            if permanent::ids(&refreshed)? != native_ids {
+                return Err(error(409, "关联子会话范围已变化，本次未删除，请重新核对"));
+            }
+            busy = serde_json::from_value(refreshed["busyIds"].clone())?;
+        }
         if busy.iter().any(|id| !owned.contains(id)) {
             return Err(error(
                 409,
