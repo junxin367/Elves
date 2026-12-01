@@ -1728,6 +1728,7 @@ const vm = {
       syncWorkspaceSidePanelState() {},
       workspaceSidePanel: false,
       appearance: { sessionTypes: { codex: true, claude: false }, sessionFilter: "all" },
+      skillCatalogs: new Map(), skillScopeKey: scope => `context:${scope}`,
       transcriptEvents: new Map(), claudeHistoryOrder: null, sessionPlan: null, turnFieldVersions: new Map(),
     })) if (!Object.hasOwn(context, key)) context[key] = value;
     context.appearance.sessionTypes ??= { codex: true, claude: false };
@@ -28752,28 +28753,47 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
 });
 
 test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
-  // 1. 动态能力探测（antigravityCommandSupported：优先按会话工作区隔离能力，避免同实例其他项目缓存覆盖）
+  // 1. 动态能力探测（antigravityCommandSupported：严格按当前会话/项目工作区隔离，不读写同实例跨项目共享的 modelDefaults）
+  const catalogs = new Map([
+    ["context:antigravity:antigravity:local:thread:antigravity-1", { backend: "antigravity", nativeCapabilities: { goal: true } }],
+    ["context:antigravity:antigravity:local:project:proj-a", { backend: "antigravity", nativeCapabilities: { goal: true } }],
+    ["context:antigravity:antigravity:local:project:proj-b", { backend: "antigravity", nativeCapabilities: { goal: false } }],
+  ]);
   const capCtx = vm.createContext({
+    $: () => null,
     creating: false,
+    creationBackend: "antigravity",
+    creationInstanceId: "antigravity:local",
     selectedId: "antigravity-1",
+    creationProject: "",
+    sessionInstances: [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity · 本机", ready: true, legacyDefault: true }],
     thread: { id: "antigravity-1", backend: "antigravity", instanceId: "antigravity:local", capabilities: { goalComposer: false } },
     modelsScope: "antigravity:local",
     modelDefaults: { nativeCapabilities: { goal: true } },
-    modelContextKey: () => "antigravity:local",
+    backendCapability: () => false,
+    skillCatalogs: catalogs,
+    skillScopeKey: scope => `context:${scope}`,
   });
-  vm.runInContext(sourceSection("function antigravityCommandSupported(", "function threadSentMessageEditAllowed("), capCtx);
-  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "会话未明确探测时沿用同作用域目录能力");
+  vm.runInContext(sourceSection("function antigravitySkillCatalogRecord(", "function threadSentMessageEditAllowed("), capCtx);
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "会话未明确探测时沿用当前会话作用域 skillCatalogs 能力");
   capCtx.thread.nativeCapabilities = { goal: false };
-  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "当前会话工作区已确认不支持时，不得被同实例其他项目的共享模型目录覆盖");
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "当前会话工作区已确认不支持时，不得被目录能力覆盖");
   capCtx.thread.nativeCapabilities = { goal: null };
-  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "当前会话能力为 null（尚未探测）时允许回退同作用域目录");
-  capCtx.modelDefaults = { nativeCapabilities: { goal: false } };
-  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "目录明确不支持时不得借旧能力开放");
-  capCtx.modelsScope = "other-instance";
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "当前会话能力为 null（尚未探测）时允许回退当前会话工作区目录");
+  catalogs.set("context:antigravity:antigravity:local:thread:antigravity-1", { backend: "antigravity", nativeCapabilities: { goal: false } });
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "工作区目录明确不支持时不得借共享 modelDefaults 或旧能力开放");
+  catalogs.delete("context:antigravity:antigravity:local:thread:antigravity-1");
   capCtx.thread.capabilities.goalComposer = true;
-  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "其他实例目录不影响当前会话能力回退");
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "无工作区目录记录时可回退当前会话 capabilities");
+  // 新建会话按项目工作区隔离：项目 A 开启，切到项目 B（或未探测项目 C）绝不从 modelDefaults 泄漏
   capCtx.creating = true;
-  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "新建会话未读到当前实例目录前默认关闭");
+  capCtx.selectedId = "";
+  capCtx.creationProject = "proj-a";
+  assert.equal(capCtx.antigravityCommandSupported("goal"), true, "新建会话命中项目 A 的工作区目录时开放");
+  capCtx.creationProject = "proj-b";
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "切到项目 B 不得被项目 A 或共享 modelDefaults 污染");
+  capCtx.creationProject = "proj-unprobed";
+  assert.equal(capCtx.antigravityCommandSupported("goal"), false, "未探测项目即使 modelDefaults.nativeCapabilities.goal=true 也必须保持关闭");
   assert.ok(currentModelCatalogCacheVersion >= 8, "AGY 动态能力变更后须递增 modelCatalogCacheVersion 清理旧硬编码缓存");
 
   // 2. 非法 /goal 控制子命令防呆与 goalPrefix / goalComposerReason 护栏

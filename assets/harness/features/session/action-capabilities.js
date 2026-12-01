@@ -1,9 +1,13 @@
 // 会话动作能力：已发送消息能否编辑、Claude 原生命令是否可用；依赖关联会话视图与模型目录，因此不放在 capabilities.js。
 
+import { $ } from "../../ui/dom.js";
 import { creating, selectedId, thread } from "../../core/state.js";
+import { creationProject } from "../composer/creation-state.js";
 import { modelContextKey } from "../composer/model-catalog.js";
 import { modelDefaults, modelsScope } from "../composer/options-state.js";
-import { antigravityThreadId, claudeThreadId, threadReadOnly } from "./capabilities.js";
+import { skillCatalogs, skillScopeKey } from "../composer/skill-catalog.js";
+import { antigravityThreadId, backendCapability, claudeThreadId, threadReadOnly } from "./capabilities.js";
+import { activeInstanceId } from "./instances.js";
 import { relatedViewForThread } from "./related.js";
 
 export function claudeCommandSupported(name) {
@@ -13,15 +17,25 @@ export function claudeCommandSupported(name) {
   return typeof catalog?.[name] === "boolean" ? catalog[name]
     : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
+function antigravitySkillCatalogRecord() {
+  const instanceId = activeInstanceId();
+  if (!instanceId) return null;
+  const projectId = creating ? ($("#project-select")?.value || creationProject) : "";
+  const baseScope = selectedId ? `thread:${selectedId}` : projectId ? `project:${projectId}`
+    : creating && backendCapability("projectlessCreation") ? "projectless" : "";
+  if (!baseScope) return null;
+  const record = skillCatalogs.get(skillScopeKey(`antigravity:${instanceId}:${baseScope}`));
+  return record?.backend === "antigravity" ? record : null;
+}
 export function antigravityCommandSupported(name) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 能力须由 ACP available_commands_update 动态探测确认，
-  // 优先采用当前会话已确认的按工作区隔离能力（thread.nativeCapabilities），避免同实例下不同项目的共享模型目录缓存互相覆盖；
-  // 新建会话或当前会话尚未探测时，再回退同作用域模型/技能目录及会话 capabilities，不硬编码开放。
+  // 严格按当前会话/项目工作区隔离（thread.nativeCapabilities -> 当前工作区 skillCatalogs 记录 -> 当前会话 capabilities），
+  // 不读取同实例跨项目共享的 modelDefaults.nativeCapabilities，避免项目 A 的探测结果污染项目 B。
   if (!creating && thread?.id === selectedId && typeof thread?.nativeCapabilities?.[name] === "boolean")
     return thread.nativeCapabilities[name];
-  const catalog = modelsScope === modelContextKey() ? modelDefaults.nativeCapabilities : null;
-  if (typeof catalog?.[name] === "boolean") return catalog[name];
-  return !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
+  const record = antigravitySkillCatalogRecord();
+  if (typeof record?.nativeCapabilities?.[name] === "boolean") return record.nativeCapabilities[name];
+  return !creating && thread?.id === selectedId && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 export function threadSentMessageEditAllowed(id = selectedId) {
   // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；

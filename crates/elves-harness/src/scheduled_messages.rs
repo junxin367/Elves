@@ -565,6 +565,12 @@ impl ScheduledMessages {
         }
         let mut next = message.clone();
         next.payload["prompt"] = payload["prompt"].clone();
+        // 原位更新替换正文时同步清除或刷新残留的 inputPrompt，避免展示或派发仍读到旧原文。
+        if let Some(obj) = next.payload.as_object_mut()
+            && obj.contains_key("inputPrompt")
+        {
+            obj.insert("inputPrompt".into(), payload["prompt"].clone());
+        }
         let has_attachments = ["images", "files"].iter().any(|key| {
             next.payload[key]
                 .as_array()
@@ -572,6 +578,11 @@ impl ScheduledMessages {
         });
         if payload["prompt"].as_str().unwrap().trim().is_empty() && !has_attachments {
             return Err(ApiError::new(400, "消息不能为空"));
+        }
+        // 用户确认方案 A（2026-12-01）：Antigravity 定时消息原位更新同样必须拦截非法 /goal 控制子命令，
+        // 避免先建合法定时消息再通过 update 绕过前置校验。
+        if thread_id.starts_with("antigravity-") {
+            super::antigravity::validate_goal_control_payload(&next.payload)?;
         }
         // 编辑仅替换正文与时间，原图片、文件、Skill 和模型设置完整保留，并按本次授权核对文件来源。
         super::input_files::validate_for_device(
@@ -1718,5 +1729,74 @@ mod tests {
         })
         .unwrap();
         assert_eq!(state.stored.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_rejects_antigravity_goal_control_subcommands_and_syncs_input_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(SendBridge {
+            calls: Default::default(),
+            send_fails: Default::default(),
+        });
+        let controller =
+            HarnessController::with_test_backend(bridge, directory.path().to_path_buf()).unwrap();
+        let store = controller.scheduled_messages.clone();
+        let device = crate::Device {
+            id: "desktop-dev".into(),
+            name: "Desktop".into(),
+            token_hash: String::new(),
+            client_id_hash: String::new(),
+            created_at_ms: 1,
+            expires_at_ms: u64::MAX,
+            last_seen_at_ms: 1,
+            key_id: crate::desktop::DEVICE_KEY_ID.into(),
+            public_origin: None,
+        };
+        let auth = controller.authorization(device, None);
+        let now = crate::now_ms();
+        let mut msg = message(1, "antigravity-sched-1", now + 60_000, now, 10);
+        msg.payload["prompt"] = json!("原始消息");
+        msg.payload["inputPrompt"] = json!("原始输入展示");
+        {
+            let mut state = store.state.lock().await;
+            save_locked(&store.path, &mut state, |stored| {
+                stored.messages.push(msg.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        // 更新为非法 /goal 控制子命令必须被 400 拒绝。
+        for bad in ["/goal", "  /goal clear", "/goal pause", "/goal edit"] {
+            let err = store
+                .update(
+                    &json!({
+                        "threadId": "antigravity-sched-1",
+                        "messageId": msg.id,
+                        "expectedUpdatedAtMs": msg.updated_at_ms,
+                        "prompt": bad,
+                        "sendAtMs": now + 120_000,
+                    }),
+                    &auth,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400, "update 应拒绝非法子命令：{bad}");
+        }
+        // 合法更新同时刷新 prompt 与 inputPrompt。
+        let updated = store
+            .update(
+                &json!({
+                    "threadId": "antigravity-sched-1",
+                    "messageId": msg.id,
+                    "expectedUpdatedAtMs": msg.updated_at_ms,
+                    "prompt": "/goal 修复回归",
+                    "sendAtMs": now + 120_000,
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.payload["prompt"], "/goal 修复回归");
+        assert_eq!(updated.payload["inputPrompt"], "/goal 修复回归");
     }
 }

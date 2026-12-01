@@ -208,12 +208,14 @@ function applySkillCatalog(record, scope) {
   const allowedGlobals = new Set(record.globalPaths);
   setSkillChoices(["claude", "antigravity"].includes(record.backend) ? [...record.data]
     : [...globalSkillChoices.filter(skill => allowedGlobals.has(skill.path)), ...record.data]);
-  if ((record.backend === "claude" && isClaude() || record.backend === "antigravity" && isAntigravity())
-      && modelsScope === modelContextKey() && record.nativeCapabilities) {
+  if (record.backend === "claude" && isClaude() && modelsScope === modelContextKey() && record.nativeCapabilities) {
     // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能按真实探测结果更新菜单底部入口。
     const changed = JSON.stringify(modelDefaults.nativeCapabilities) !== JSON.stringify(record.nativeCapabilities);
     setModelDefaults({ ...modelDefaults, nativeCapabilities: record.nativeCapabilities });
     if (changed) updateComposer();
+  } else if (record.backend === "antigravity" && isAntigravity() && record.nativeCapabilities) {
+    // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味。
+    updateComposer();
   }
   setSkillScope(scope); setSkillIndex(0);
   if (previous) {
