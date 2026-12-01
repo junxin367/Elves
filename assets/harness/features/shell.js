@@ -144,7 +144,9 @@ export function shell() {
   $("#thread-ownership-release").onclick = () => void releaseThreadHolders();
   configurePromptEditor($("#prompt"));
   $("#prompt").addEventListener("click", event => {
-    if (event.target.closest(".inline-scheduled")) openScheduledMessagePicker();
+    // 禁用态编辑框不响应点击修改定时时间，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
+    if (event.target?.closest?.(".inline-scheduled") && event.currentTarget.getAttribute("aria-disabled") !== "true")
+      openScheduledMessagePicker();
   });
   mountContextUsage();
   mountClaudeUsage();

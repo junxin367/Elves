@@ -22950,7 +22950,7 @@ test("定时消息撤回确认立即移除等待项，撤回前的迟到列表�
   assert.equal(h.rows().length, 0);
 });
 
-test("编辑框的定时标记显示“定时发送 · 时间”，按目标标记的结构渲染", () => {
+test("编辑框的定时标记显示“定时发送 · 时间”，按目标标记的结构渲染并具备可点击光标与悬停反馈", async () => {
   const made = [];
   const context = vm.createContext({
     Intl, Date,
@@ -22970,6 +22970,7 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   const token = context.scheduledToken(today.getTime());
   assert.equal(token.className, "inline-scheduled");
   assert.equal(token.contentEditable, "false");
+  assert.equal(token.role, "button", "定时标签具备可点击按钮语义");
   assert.deepEqual(token.children.map(child => child.className), ["inline-skill-icon", "inline-skill-name"]);
   assert.match(token.children[1].textContent, /^定时发送 · 今天 .*05$/);
   let prevented = 0;
@@ -22978,6 +22979,12 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   token.onpointerdown({ isPrimary: true, button: 2, preventDefault: () => prevented++ });
   token.onpointerdown({ isPrimary: false, button: 0, preventDefault: () => prevented++ });
   assert.equal(prevented, 1, "只处理主指针的普通点击");
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.inline-scheduled\{cursor:pointer\}/, "可用态鼠标悬停显示手型光标");
+  assert.match(css, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-scheduled:hover>\.inline-skill-name\{text-decoration:underline;text-underline-offset:3px\}/, "悬停显示文字下划线反馈且不改变行内尺寸");
+  assert.match(css, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-scheduled\{cursor:not-allowed\}/, "禁用态编辑框显示禁止光标");
+  const shellJs = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  assert.match(shellJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*event\.currentTarget\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
 });
 
 test("Antigravity 权限模式、无限制警示色、会话身份与图标品牌标记符合约定", async () => {

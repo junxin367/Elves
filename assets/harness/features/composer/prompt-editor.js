@@ -248,11 +248,13 @@ function goalToken() {
   node.append(glyph, element("span", "inline-skill-name", "目标"));
   return node;
 }
-// 用户确认编辑框标记为“时钟图标 + 定时发送 · 今天 HH:mm”，渲染方式与“目标”一致（样式在 style.css 同一规则）。
+// 用户确认编辑框标记为“时钟图标 + 定时发送 · 今天 HH:mm”，渲染方式与“目标”一致（样式在 style.css 同一规则）；
+// 用户要求该标签可点击修改时间且鼠标 hover 显示手型光标与悬停反馈（cursor: pointer 及禁用态 not-allowed 见 style.css）。
 function scheduledToken(sendAtMs) {
   const node = element("span", "inline-scheduled"), glyph = icon("recent");
   const label = `定时发送 · ${scheduledTimeLabel(sendAtMs)}`;
   node.contentEditable = "false";
+  node.setAttribute("role", "button");
   node.setAttribute("aria-label", label);
   node.title = `${label}：点击修改时间，删除此标记可取消`;
   // 用户要求设置及修改定时时间保留原光标；标签点击仅打开时间选择，不能先把编辑器选区移到标签前。

@@ -610,6 +610,12 @@ html{scrollbar-color:var(--muted) transparent}
 .native-turn-error-text{white-space:pre-wrap;overflow-wrap:anywhere}
 /* 用户要求输入区上内边距为 4px，下内边距至少 20px 并保留安全区；桌面和手机共用，两侧留白沿用各自规则。 */
 .composer-area{padding-top:4px;padding-bottom:max(20px,env(safe-area-inset-bottom))}
+/* 用户要求编辑框内“定时发送”标签支持点击修改时间且鼠标 hover 显示对应可点击效果；
+ * 遵循 DESIGN.md 第 43/44/45 条：可用态显示手型光标与文字下划线反馈，编辑框禁用态显示 not-allowed 且不显示悬停反馈；
+ * 不改变行内标签高度、字号、基线或间距，避免输入区布局跳动。 */
+.inline-scheduled{cursor:pointer}
+.prompt-editor:not([aria-disabled=true]) .inline-scheduled:hover>.inline-skill-name{text-decoration:underline;text-underline-offset:3px}
+.prompt-editor[aria-disabled=true] .inline-scheduled{cursor:not-allowed}
 /* 用户要求输入框使用独立的不透明表面色；与 applyAppearance 的默认深色 12.8% 混色结果同步，
  * 自定义配色由 JS 写入 --composer-bg，主题切换与全局颜色同样过渡 300ms，桌面和手机共用。 */
 @media(prefers-color-scheme:dark){:root{--composer-bg:#323232;--composer-hover:#414141;--control-bg:#2a2a2a;--control-hover:#393939;--menu-divider:#484848;--tooltip-bg:#2a2a2a;--tooltip-text:#ededed}}
