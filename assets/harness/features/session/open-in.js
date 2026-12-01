@@ -12,6 +12,7 @@ import { api } from "../api.js";
 import { privateInputScope, threadReadOnlyApartFromOwnership } from "./capabilities.js";
 import { relatedSessionView } from "./related-state.js";
 import { workspaceSidePanel } from "./side-panel.js";
+import { currentThreadDisplay } from "./thread-cache.js";
 
 // 用户要求补齐 IDEA、WSL 和 PowerShell；ID 须与独立服务 open_in.rs 的 TARGETS 同步，不能在前端再次过滤掉已支持应用。
 const applicationIds = new Set(["vscode", "visualStudio", "sublimeText", "githubDesktop",
@@ -30,21 +31,40 @@ function workspaceOpenInAvailable() {
   return session?.transport === "desktop" && session?.capabilities?.workspaceOpenIn === true;
 }
 
+function selectedOpenInThread(id) {
+  if (thread?.id === id) return thread;
+  // 用户要求切换会话时 Open in 不得先隐藏再显示：selection.js 切会话初期会先置空 thread 再异步请求 /api/read/thread，
+  // 此时复用侧栏摘要与线程展示缓存保留当前会话元数据，避免按钮闪隐；无可用元数据或确认只读/子代理时再隐藏。
+  const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
+  const cachedItem = cached?.id === id ? cached : null;
+  const list = typeof sidebar !== "undefined" && sidebar ? [
+    ...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
+    ...(sidebar.projects || []).flatMap(project => project.threads || [])
+  ] : [];
+  const summary = list.find(item => item?.id === id) || null;
+  if (!summary && !cachedItem) return null;
+  return { ...summary, ...cachedItem, cwd: cachedItem?.cwd || summary?.cwd || "" };
+}
+
 export function clientOpenInContext() {
   // 顶部入口另要求 Windows 独立客户端；关联阅读页及无会话页面不新增入口。
   // 用户要求会话被其他应用占用并不影响 Open in：占用只让输入区只读，这里不能因此隐藏入口（WSL 项在点击时再按占用状态处理）。
   if (typeof window.__TAURI__?.core?.invoke !== "function" || pageLeaving || creating || !selectedId
-      || thread?.id !== selectedId || !workspaceOpenInAvailable() || threadReadOnlyApartFromOwnership()
+      || !workspaceOpenInAvailable() || threadReadOnlyApartFromOwnership()
       || relatedSessionView || workspaceSidePanel) return null;
+  const active = selectedOpenInThread(selectedId);
+  if (!active || active.viewKind === "subagent"
+      || active.readOnly === true && active.externalWriter !== true) return null;
   const scope = privateInputScope(session);
   if (!scope) return null;
   // 用户要求 WSL 只显示于实际执行的 WSL 会话实例；Windows 挂载目录仍可能是 WSL 会话，不能按 cwd 的路径格式推断。
-  const wslInstance = typeof thread.instanceId === "string" && thread.instanceId.includes(":wsl:")
-    && typeof thread.wslDistribution === "string" && !!thread.wslDistribution;
-  return { scope, threadId: selectedId,
+  const wslInstance = typeof active.instanceId === "string" && active.instanceId.includes(":wsl:")
+    && typeof active.wslDistribution === "string" && !!active.wslDistribution;
+  const cwd = active.cwd || "";
+  return { scope, threadId: selectedId, cwd,
     wslInstance,
-    key: JSON.stringify([scope, selectedId, nativeConnectionVersion, thread.cwd || "",
-      thread.instanceId || "", thread.wslDistribution || "", thread.wslUser || ""]) };
+    key: JSON.stringify([scope, selectedId, nativeConnectionVersion, cwd,
+      active.instanceId || "", active.wslDistribution || "", active.wslUser || ""]) };
 }
 
 export function applicationIcon(target) {
@@ -217,13 +237,42 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
   group.append(primary, arrow); anchor.before(group);
 
   let contextKey = null, loaded = null, pending = null, opening = false, disposed = false;
+  let displayedPrimaryKey = null, lastPrimary = null, lastScope = null;
+  const targetsCache = new Map();
   const current = () => !disposed && group.isConnected ? clientOpenInContext() : null;
   const owns = context => !!context && current()?.key === context.key;
   const ownsPopup = () => activePopup?.trigger === arrow;
+  function rememberTargetsCache(context, result) {
+    if (!context?.scope) return;
+    for (const root of new Set([context.cwd || "", result.root || ""].filter(Boolean))) {
+      const key = JSON.stringify([context.scope, root, !!context.wslInstance]);
+      targetsCache.delete(key);
+      targetsCache.set(key, result);
+      while (targetsCache.size > 32) targetsCache.delete(targetsCache.keys().next().value);
+    }
+  }
+  function previewPrimary(context) {
+    if (!context) return null;
+    if (context.cwd) {
+      const cached = targetsCache.get(JSON.stringify([context.scope, context.cwd, !!context.wslInstance]));
+      if (cached) return preferredTarget(context, cached);
+      let preferred = "";
+      try { preferred = localStorage.getItem(preferenceKey(context, context.cwd)) || ""; } catch {}
+      if (applicationIds.has(preferred) && (preferred !== "wsl" || context.wslInstance))
+        return lastPrimary?.target === preferred ? lastPrimary : { target: preferred };
+    }
+    return lastPrimary && (lastPrimary.target !== "wsl" || context.wslInstance) ? lastPrimary : null;
+  }
   function setPrimary(target) {
-    primary.replaceChildren(applicationIcon(target));
-    const title = target ? `用 ${target.label} 打开工作区` : "用首选应用打开工作区";
+    // 切换会话期间首选图标未变时跳过重建 DOM，避免应用图标或 PNG 短暂闪回默认窗口图标。
+    const key = target ? JSON.stringify([target.target || "", target.icon || ""]) : "fallback";
+    if (key !== displayedPrimaryKey) {
+      displayedPrimaryKey = key;
+      primary.replaceChildren(applicationIcon(target));
+    }
+    const title = target?.label ? `用 ${target.label} 打开工作区` : "用首选应用打开工作区";
     primary.title = title; primary.setAttribute("aria-label", title);
+    lastPrimary = target?.target ? target : null;
   }
   function syncDisabled() {
     const valid = !!current();
@@ -246,6 +295,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     request.promise = api("/api/workspace/open-in-targets", { threadId: context.threadId },
       undefined, request.controller.signal).then(value => {
       const result = normalizeTargets(value, context);
+      rememberTargetsCache(context, result);
       if (owns(context) && pending === request) {
         loaded = { ...result, key: context.key, at: Date.now() };
         setPrimary(preferredTarget(context, result)); syncDisabled();
@@ -332,7 +382,13 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     const context = current();
     if ((context?.key || null) === contextKey) { syncDisabled(); return; }
     contextKey = context?.key || null;
-    close(); cancelRead(); loaded = null; setPrimary(null);
+    close(); cancelRead(); loaded = null;
+    if (lastScope && context?.scope && lastScope !== context.scope) {
+      targetsCache.clear();
+      lastPrimary = null;
+    }
+    if (context) lastScope = context.scope;
+    setPrimary(previewPrimary(context));
     group.hidden = !context; syncDisabled();
     if (context) void readTargets(context).catch(error => {
       if (owns(context) && error.name !== "AbortError") primary.title = error.message || "无法读取工作区应用";
@@ -347,7 +403,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
   setPrimary(null); updateContext();
   return { updateContext, close, dispose() {
     if (disposed) return;
-    close(); cancelRead(); disposed = true; resize?.disconnect(); group.remove();
+    close(); cancelRead(); targetsCache.clear(); lastPrimary = null; disposed = true; resize?.disconnect(); group.remove();
     window.removeEventListener("resize", fitMenu); window.removeEventListener("blur", close);
     window.visualViewport?.removeEventListener("resize", fitMenu);
     document.removeEventListener("visibilitychange", visibility);

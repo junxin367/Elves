@@ -25932,4 +25932,122 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(styleCss, /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*--select-pad-x:var\(--ui-control-pad-x,10px\);gap:var\(--ui-select-gap,8px\);/);
   assert.match(styleCss, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;/);
   assert.match(bridgeCss, /\.session-date-picker-host \.ui-datetime-trigger\s*\{\s*min-width:\s*min\(100%,\s*calc\(240 \* var\(--ui-narrow-unit,\s*1px\)\)\);/);
+
+  // 9. 回归保护：Open in 顶部按钮与下拉菜单/右侧会话菜单统一前景色 var(--text)，且 10px 箭头补偿线宽（2.24）与 14px 主图标等粗
+  assert.match(styleCss, /\.workspace-open-in\{[^}]*color:var\(--text\)\}/, "Open in 顶部按钮应与下拉菜单项统一使用 var(--text)");
+  assert.match(styleCss, /\.workspace-open-in-arrow>\.ui-icon svg\{stroke-width:2\.24\}/, "10px Open in 箭头应补偿线宽避免亚像素发暗");
+});
+
+test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先隐藏再显示或图标闪回默认窗口", async () => {
+  const itemA = { id: "thread-a", cwd: "E:\\repo", instanceId: "codex:local" };
+  const itemB = { id: "thread-b", cwd: "E:\\repo", instanceId: "codex:local" };
+  const itemSubagent = { id: "thread-sub", cwd: "E:\\repo", instanceId: "codex:local", viewKind: "subagent" };
+  const itemReadOnly = { id: "thread-ro", cwd: "E:\\repo", instanceId: "codex:local", readOnly: true, externalWriter: false };
+  const requests = [], localDisk = new Map([
+    ['codex-elves-open-in-v1:["scope","E:\\\\repo"]', "powershell"]
+  ]);
+  const makeNode = (tag, className = "") => ({
+    tag, className, hidden: false, disabled: false, isConnected: true, title: "",
+    children: [], attributes: {}, innerHTML: "", textContent: "", replaceCount: 0,
+    setAttribute(k, v) { this.attributes[k] = v; },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.replaceCount += 1; this.children = items; },
+    before() {}, remove() {}, addEventListener() {},
+  });
+  let createdGroup = null, createdPrimary = null;
+  const context = rawVm.createContext({
+    window: { __TAURI__: { core: { invoke() {} } }, addEventListener() {}, removeEventListener() {} },
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    AbortController,
+    localStorage: { getItem: k => localDisk.get(k) ?? null, setItem: (k, v) => localDisk.set(k, v) },
+    nativeConnectionVersion: 1, pageLeaving: false, creating: false,
+    selectedId: itemA.id, thread: { ...itemA },
+    sidebar: { recent: [itemA, itemB, itemSubagent, itemReadOnly], pinnedThreads: [], projects: [] },
+    session: { transport: "desktop", readOnly: false, device: { id: "device-a" }, capabilities: { workspaceOpenIn: true } },
+    relatedSessionView: null, workspaceSidePanel: false, activePopup: null,
+    currentThreadDisplay: () => null,
+    privateInputScope: () => "scope",
+    threadReadOnlyApartFromOwnership: () => !!(context.session?.readOnly
+      || context.thread?.id === context.selectedId && (context.thread.viewKind === "subagent"
+        || context.thread.readOnly === true && context.thread.externalWriter !== true)),
+    element: (tag, className = "") => {
+      const node = makeNode(tag, className);
+      if (className === "workspace-open-in") createdGroup = node;
+      return node;
+    },
+    button: (_text, _label, _action, className = "") => {
+      const node = makeNode("button", className);
+      if (className === "workspace-open-in-primary") createdPrimary = node;
+      return node;
+    },
+    icon: name => makeNode("span", `ui-icon ${name}`),
+    closePopup() {}, openPopup() {}, renderPopup() {}, notice() {},
+    api: (path, payload) => new Promise((resolve, reject) => {
+      requests.push({ path, payload, resolve, reject });
+    }),
+  });
+  rawVm.runInContext(
+    workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("const applicationIds ="),
+      workspaceOpenInSource.indexOf("function sidebarOpenInContext(")).replace(/^export /gm, ""),
+    context);
+
+  const mounted = context.mountWorkspaceOpenIn({ anchor: { before() {}, parentElement: {} } });
+  assert.equal(createdGroup.hidden, false, "初始已选会话时应立即显示 Open in");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].payload.threadId, "thread-a");
+  assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/,
+    "命中已保存首选应用时首次展示即显示 PowerShell 图标");
+  requests[0].resolve({
+    ok: true, root: "E:\\repo",
+    targets: [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "powershell", label: "PowerShell", available: true },
+    ],
+  });
+  await Promise.resolve(); await Promise.resolve();
+  const replacesAfterA = createdPrimary.replaceCount;
+  assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/);
+
+  // 模拟 selection.js 切换会话初期：先置 selectedId=thread-b 且 thread=null，尚未收到 /api/read/thread
+  context.selectedId = itemB.id;
+  context.thread = null;
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, false, "切换会话等待详情期间 Open in 不得先隐藏");
+  assert.equal(createdPrimary.replaceCount, replacesAfterA, "同项目切换会话不得把图标重置回默认窗口图标");
+  assert.match(createdPrimary.children[0].className, /workspace-open-in-powershell/);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].payload.threadId, "thread-b");
+
+  // 模拟 /api/read/thread 返回完整 thread-b 后再次 updateContext：不应重复发请求或闪烁
+  context.thread = { ...itemB };
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, false);
+  assert.equal(requests.length, 2, "元数据一致时 /api/read/thread 返回后不应重复请求应用列表");
+  requests[1].resolve({
+    ok: true, root: "E:\\repo",
+    targets: [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "powershell", label: "PowerShell", available: true },
+    ],
+  });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(createdPrimary.replaceCount, replacesAfterA, "返回相同首选图标时保持 DOM 稳定无闪烁");
+
+  // 切换到子代理、非占用只读会话、新建会话时仍必须立即隐藏
+  context.selectedId = itemSubagent.id; context.thread = null;
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, true, "子代理会话仍立即隐藏");
+
+  context.selectedId = itemReadOnly.id; context.thread = null;
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, true, "非占用只读会话仍立即隐藏");
+
+  context.selectedId = itemB.id; context.thread = { ...itemB };
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, false);
+  context.creating = true; context.selectedId = null; context.thread = null;
+  mounted.updateContext();
+  assert.equal(createdGroup.hidden, true, "新建会话页仍立即隐藏");
+
+  mounted.dispose();
 });

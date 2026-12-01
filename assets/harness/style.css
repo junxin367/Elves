@@ -1904,12 +1904,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .connection-state .connection-route.pending{color:var(--muted)}
 .connection-state .connection-route.unavailable{color:var(--danger)}
 /* 用户要求独立客户端在会话菜单左侧沿用注入版 Open in：28px 高、30px 主按钮、14px 箭头；
-   两个 1px 外边框合计宽 46px，按钮图标 14px；需同步核对 features/session/open-in.js 的按钮顺序。 */
-.workspace-open-in{display:inline-flex;align-items:center;flex:0 0 auto;height:28px;gap:0;overflow:hidden;border:1px solid transparent;border-radius:7px;background:color-mix(in oklab,var(--text) 5%,transparent);color:var(--muted)}
+   两个 1px 外边框合计宽 46px，按钮图标 14px；需同步核对 features/session/open-in.js 的按钮顺序。
+   前景色与展开菜单项（.menu-item）及右侧会话菜单（#open-session-tools）统一为 var(--text)，避免无独立品牌色的终端图标在按钮与菜单中出现双色差异；
+   右侧 10px 下拉箭头按 1.6×(14/10)=2.24 补偿描边，使其渲染线宽与左侧 14px 图标（ui/icons.js 默认 1.6）同为 0.933px，消除亚像素抗锯齿发暗。 */
+.workspace-open-in{display:inline-flex;align-items:center;flex:0 0 auto;height:28px;gap:0;overflow:hidden;border:1px solid transparent;border-radius:7px;background:color-mix(in oklab,var(--text) 5%,transparent);color:var(--text)}
 .workspace-open-in>button{display:inline-grid;place-items:center;flex:0 0 auto;height:26px;min-width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:inherit}
 .workspace-open-in-primary{width:30px}
 .workspace-open-in>.workspace-open-in-arrow{width:14px;border-left:1px solid color-mix(in srgb,var(--line) 48%,transparent)}
 .workspace-open-in-arrow>.ui-icon{width:10px;height:10px;transition:transform .12s ease}
+.workspace-open-in-arrow>.ui-icon svg{stroke-width:2.24}
 .workspace-open-in-arrow[aria-expanded=true]>.ui-icon{transform:rotate(180deg)}
 .workspace-open-in-primary>.workspace-open-in-app-icon{width:14px;height:14px}
 .workspace-open-in-app-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:18px;height:18px}
