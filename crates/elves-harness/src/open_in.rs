@@ -91,7 +91,6 @@ impl Occupancy {
 
 struct LaunchOutcome {
     foreground: bool,
-    warning: Option<String>,
 }
 
 fn identity(payload: &Value, opening: bool) -> Result<Value, ApiError> {
@@ -485,11 +484,9 @@ pub(super) async fn dispatch(
     .await
     .map_err(|_| ApiError::new(503, "无法启动工作区应用"))?
     .map_err(super::authorization_error)?;
-    // 用户要求打开后显示在前台；启动成功与窗口激活分别回执，激活失败不能触发重复启动。
+    // 用户要求打开后显示在前台且去除“未能确认切到前台/在任务栏查看”提示：
+    // 仍如实回执 foreground 状态，激活未确认时不返回 warning，也不触发重复启动。
     result["foreground"] = json!(outcome.foreground);
-    if let Some(warning) = outcome.warning {
-        result["warning"] = json!(warning);
-    }
     Ok(result)
 }
 

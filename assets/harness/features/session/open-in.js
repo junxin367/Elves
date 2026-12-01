@@ -205,8 +205,8 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
       try { localStorage.setItem(preferenceKey(context, opened.root), chosen.target); }
       catch { notice("应用启动请求已提交，但首选打开方式未能保存。", true); }
     }
-    // 启动成功但未确认前台时保留成功回执，只提示在任务栏查看，不能再次启动。
-    if (typeof opened.warning === "string" && opened.warning.trim()) notice(opened.warning);
+    // 用户要求去除部分程序打开成功但前台未确认时的提示（含兼容旧服务端可能返回的 warning）；
+    // 仍保留成功回执清理与首选应用记忆，不因前台未确认而重复启动。
     if (chosen.target === "wsl") recheckOwnershipAfterTerminalOpen(context.threadId);
     return opened;
   } catch (error) {

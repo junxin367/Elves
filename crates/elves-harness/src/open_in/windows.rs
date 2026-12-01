@@ -558,15 +558,8 @@ pub(super) fn launch(application: &Application, root: &Path) -> Result<LaunchOut
             file.as_deref().unwrap_or(root)
         },
     );
-    Ok(LaunchOutcome {
-        foreground: focus,
-        warning: (!focus).then(|| {
-            format!(
-                "已打开 {}，但未能确认窗口已切到前台，请在任务栏查看。",
-                application.label
-            )
-        }),
-    })
+    // 用户要求去除部分程序打开成功但前台未确认时的任务栏提示；仍如实返回 foreground 状态。
+    Ok(LaunchOutcome { foreground: focus })
 }
 
 pub(super) fn launch_default_file(
@@ -578,13 +571,9 @@ pub(super) fn launch_default_file(
     let snapshot = foreground::Snapshot::capture();
     let process_id = start::open_with_default_app(&file)
         .map_err(|error| ApiError::new(422, format!("无法用 Default app 打开文件：{error}")))?;
-    // Windows 可能复用已打开的应用而不返回进程；这种情况不猜测前台窗口或重复启动。
+    // Windows 可能复用已打开的应用而不返回进程；这种情况不猜测前台窗口或重复启动，也不再额外提示。
     let foreground = foreground::activate(&snapshot, None, None, process_id, &file);
-    Ok(LaunchOutcome {
-        foreground,
-        warning: (!foreground)
-            .then(|| "已交由系统默认应用打开，未能确认窗口已切到前台，请在任务栏查看。".into()),
-    })
+    Ok(LaunchOutcome { foreground })
 }
 
 #[cfg(test)]
@@ -789,10 +778,7 @@ mod tests {
             &root,
         )
         .unwrap();
-        eprintln!(
-            "前台确认: {}; 提示: {:?}",
-            outcome.foreground, outcome.warning
-        );
+        eprintln!("前台确认: {}", outcome.foreground);
         assert!(outcome.foreground, "启动成功但前台验收尚未通过");
     }
 }

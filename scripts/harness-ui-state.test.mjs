@@ -6018,7 +6018,7 @@ test("Open in 按执行实例显示 WSL，Windows 挂载目录保留 WSL 身份�
   assert.equal(context.clientOpenInContext().wslInstance, false, "WSL 目录不能让本机实例获得入口");
 });
 
-test("Open in 前台未确认时只提示，保留成功回执与首选应用且不重复启动", async () => {
+test("Open in 前台未确认时不弹出提示，静默保留成功回执与首选应用且不重复启动", async () => {
   for (const warning of ["已打开，但未能确认窗口已切到前台", ""]) {
     const requests = [], notices = [], selected = [];
     const disk = storage(), preferences = storage();
@@ -6029,7 +6029,7 @@ test("Open in 前台未确认时只提示，保留成功回执与首选应用且
       opening: false, disposed: false, close() {}, syncDisabled() {},
       readTargets: async () => ({ root: "E:\\项目", targets: [{ target: "powershell", label: "PowerShell" }] }),
       api: async (...args) => { requests.push(args); return { state: "completed",
-        result: { target: "powershell", root: "E:\\项目", foreground: !warning, warning } }; },
+        result: { target: "powershell", root: "E:\\项目", foreground: !warning, ...(warning ? { warning } : {}) } }; },
       validateRemoteReceipt: value => value,
       setPrimary: value => selected.push(value.target), notice: message => notices.push(message),
       sessionStorage: disk, localStorage: preferences, randomId: () => "request-one",
@@ -6045,7 +6045,7 @@ test("Open in 前台未确认时只提示，保留成功回执与首选应用且
     assert.deepEqual(selected, ["powershell"]);
     assert.equal(disk.records.size, 0, "已完成的请求不能保留成待重试");
     assert.deepEqual([...preferences.records.values()], ["powershell"]);
-    assert.deepEqual(notices, warning ? [warning] : []);
+    assert.deepEqual(notices, [], "启动成功但前台未确认（含兼容旧服务端 warning）时不得弹出提示");
     assert.equal(context.opening, false);
   }
 });
