@@ -67,6 +67,8 @@ pub(super) struct Request {
 pub(super) struct Observed {
     /// 快照需要重新拼装发出。
     pub dirty: bool,
+    /// 终态错误等关键帧须立即冲出快照，不能因合并窗口被随后的 CLI 退出竞态吞掉。
+    pub urgent: bool,
     /// 需要告知 Python 读取器的实时信号（压缩进行中、命令失败等）。
     pub signals: Vec<Signal>,
     /// 正文预览有新内容。
@@ -104,6 +106,10 @@ pub(super) struct PeerState {
     tasks: BackgroundTasks,
     native_task_work: BTreeSet<String>,
     turn_users: Vec<String>,
+    /// 保留最近一轮的用户消息 UUID，避免 `session_state_changed: idle` 早于 `result(is_error: true)` 到达时丢失归属。
+    last_turn_users: Vec<String>,
+    /// 最近一次已写入 CLI 的命令/客户端消息 UUID，用于尚未经过 `status: requesting` 即报错时的兜底归属。
+    last_sent_user: Option<String>,
     /// 当前流式消息的各内容块文字；只用于临时预览，正式正文以 JSONL 为准。
     streaming: BTreeMap<u64, String>,
     message_id: String,
@@ -112,6 +118,12 @@ pub(super) struct PeerState {
     // 已核验请求集合的耗时回执独立于对话状态和后台任务；只经合成快照交给统计，不渲染正文。
     api_timing: Option<Value>,
     generation_timings: Option<Value>,
+    /// 当前活跃轮次的瞬态 API 重试状态（来自 `system/api_retry`）；收到正文、结果或空闲时清空。
+    api_retry: Option<Value>,
+    /// 当前活跃轮次是否已在重试后恢复流式正文输出，防止 JSONL 旧 `api_retry` 在收到首个 token 后闪回前台。
+    streaming_recovered: bool,
+    /// 当前或刚结束轮次的 SDK 终态错误兜底（来自 `result.is_error == true`），供 JSONL 尚未落盘时同步标记失败。
+    sdk_turn_error: Option<Value>,
 }
 
 impl PeerState {
@@ -131,12 +143,17 @@ impl PeerState {
             tasks: BackgroundTasks::default(),
             native_task_work: BTreeSet::new(),
             turn_users: Vec::new(),
+            last_turn_users: Vec::new(),
+            last_sent_user: None,
             streaming: BTreeMap::new(),
             message_id: String::new(),
             preview_text: String::new(),
             preview_user: String::new(),
             api_timing: None,
             generation_timings: None,
+            api_retry: None,
+            streaming_recovered: false,
+            sdk_turn_error: None,
         }
     }
 
@@ -190,9 +207,14 @@ impl PeerState {
             self.requests.clear();
             self.tasks.clear();
             self.native_task_work.clear();
-            self.turn_users.clear();
+            if !self.turn_users.is_empty() {
+                self.last_turn_users = std::mem::take(&mut self.turn_users);
+            }
             self.streaming.clear();
             self.preview_text.clear();
+            self.api_retry = None;
+            self.streaming_recovered = false;
+            // 不在此清空 sdk_turn_error：CLI 报错后若立即退出，上层队列与视图仍须看到最后一轮错误并暂停续发。
             self.session_state_seen = false;
         }
         self.since_ms = now;
@@ -207,6 +229,9 @@ impl PeerState {
                 phase: Phase::Written,
             },
         );
+        self.last_sent_user = Some(uuid.to_owned());
+        self.sdk_turn_error = None;
+        self.streaming_recovered = false;
     }
 
     pub(super) fn forget_sent(&mut self, uuid: &str) {
@@ -244,8 +269,24 @@ impl PeerState {
                     self.settle_after_request(&mut seen);
                 }
             }
-            Some("stream_event") => self.observe_stream(frame, &mut seen),
+            Some("stream_event") => {
+                if self.api_retry.take().is_some() || self.sdk_turn_error.take().is_some() {
+                    seen.dirty = true;
+                }
+                if !self.streaming_recovered {
+                    self.streaming_recovered = true;
+                    seen.dirty = true;
+                }
+                self.observe_stream(frame, &mut seen);
+            }
             Some("assistant") => {
+                if self.api_retry.take().is_some() || self.sdk_turn_error.take().is_some() {
+                    seen.dirty = true;
+                }
+                if !self.streaming_recovered {
+                    self.streaming_recovered = true;
+                    seen.dirty = true;
+                }
                 // 完整的助手消息会落进 JSONL，由读取器的快照接替；这里只让流式缓冲不再重复展示。
                 if let Some(id) = frame["message"]["id"].as_str()
                     && id == self.message_id
@@ -255,6 +296,46 @@ impl PeerState {
             }
             Some("result") => {
                 self.streaming.clear();
+                self.api_retry = None;
+                self.streaming_recovered = false;
+                if frame["is_error"] == true {
+                    let message = frame["result"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            frame["errors"].as_array().and_then(|errors| {
+                                let joined = errors
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                (!joined.is_empty()).then_some(joined)
+                            })
+                        })
+                        .unwrap_or_else(|| "Claude 请求执行失败".to_owned());
+                    let users: Vec<String> = if !self.turn_users.is_empty() {
+                        self.turn_users.clone()
+                    } else if !self.last_turn_users.is_empty() {
+                        self.last_turn_users.clone()
+                    } else if let Some(sent) = &self.last_sent_user {
+                        vec![sent.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    self.sdk_turn_error = Some(json!({
+                        "message": message,
+                        "subtype": frame["subtype"],
+                        "userUuids": users,
+                        "atMs": now,
+                    }));
+                    seen.urgent = true;
+                } else {
+                    self.sdk_turn_error = None;
+                }
                 if !self.session_state_seen && !self.has_active_lifecycle() {
                     self.set_tempo(Tempo::Idle, now, &mut seen);
                 }
@@ -293,11 +374,56 @@ impl PeerState {
                     Some("requires_action") => Tempo::Blocked,
                     _ => Tempo::Idle,
                 };
-                if tempo == Tempo::Idle {
-                    self.turn_users.clear();
+                if tempo == Tempo::Active {
+                    self.sdk_turn_error = None;
+                    self.streaming_recovered = false;
+                } else if tempo == Tempo::Idle {
+                    if !self.turn_users.is_empty() {
+                        self.last_turn_users = std::mem::take(&mut self.turn_users);
+                    }
                     self.streaming.clear();
+                    self.api_retry = None;
+                    self.streaming_recovered = false;
                 }
                 self.set_tempo(tempo, now, seen);
+            }
+            Some("api_retry") => {
+                // Claude CLI 在 429/529/5xx 瞬态重试时发出 system/api_retry，透传给上层投影为原位“正在重新连接 X/Y”。
+                self.streaming_recovered = false;
+                let users: Vec<String> = if !self.turn_users.is_empty() {
+                    self.turn_users.clone()
+                } else if !self.last_turn_users.is_empty() {
+                    self.last_turn_users.clone()
+                } else if let Some(sent) = &self.last_sent_user {
+                    vec![sent.clone()]
+                } else {
+                    Vec::new()
+                };
+                let max_retries = if frame["max_retries"].is_null() {
+                    frame["maxRetries"].clone()
+                } else {
+                    frame["max_retries"].clone()
+                };
+                let retry_delay_ms = if frame["retry_delay_ms"].is_null() {
+                    frame["retryDelayMs"].clone()
+                } else {
+                    frame["retry_delay_ms"].clone()
+                };
+                let error_status = if frame["error_status"].is_null() {
+                    frame["errorStatus"].clone()
+                } else {
+                    frame["error_status"].clone()
+                };
+                self.api_retry = Some(json!({
+                    "attempt": frame["attempt"],
+                    "max_retries": max_retries,
+                    "retry_delay_ms": retry_delay_ms,
+                    "error_status": error_status,
+                    "error": frame["error"],
+                    "userUuids": users,
+                    "atMs": now,
+                }));
+                seen.dirty = true;
             }
             Some("status") => {
                 if let Some(mode) = frame["permissionMode"].as_str() {
@@ -323,8 +449,14 @@ impl PeerState {
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
                         .collect();
+                    if !self.turn_users.is_empty() {
+                        self.last_turn_users = self.turn_users.clone();
+                    }
                     self.preview_user = self.turn_users.first().cloned().unwrap_or_default();
                     self.preview_text.clear();
+                    self.api_retry = None;
+                    self.streaming_recovered = false;
+                    self.sdk_turn_error = None;
                     if !self.session_state_seen {
                         self.set_tempo(Tempo::Active, now, seen);
                     }
@@ -661,6 +793,15 @@ impl PeerState {
         }
         if let Some(receipt) = &self.generation_timings {
             frame["generation_timings"] = receipt.clone();
+        }
+        if let Some(retry) = &self.api_retry {
+            frame["sdk_api_retry"] = retry.clone();
+        }
+        if self.streaming_recovered {
+            frame["sdk_api_retry_cleared"] = json!(true);
+        }
+        if let Some(turn_error) = &self.sdk_turn_error {
+            frame["sdk_turn_error"] = turn_error.clone();
         }
         frame["job_id"] = json!("");
         frame["native_status"] = self.status();
@@ -1113,5 +1254,63 @@ mod tests {
         );
         assert!(frame["native_control"]["dialog"].is_null());
         assert!(frame["native_control"]["versionRecovery"].is_null());
+    }
+
+    #[test]
+    fn api_retry_and_result_error_are_composed_and_cleared_on_recovery() {
+        let mut state = state();
+        state.set_alive(true, 1);
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u1"]}),
+            2,
+        );
+        let retry = json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":5,"error_status":529,"error":"overloaded_error","retry_delay_ms":1500});
+        assert!(state.observe_cli(&retry, 3).dirty);
+        let snap1 = state.compose(&json!({"messages":[]}), &json!({}));
+        assert_eq!(snap1["sdk_api_retry"]["attempt"], 1);
+        assert_eq!(snap1["sdk_api_retry"]["error_status"], 529);
+
+        let err_result = json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 Overloaded"]});
+        assert!(state.observe_cli(&err_result, 4).dirty);
+        let snap2 = state.compose(&json!({"messages":[]}), &json!({}));
+        assert!(snap2.get("sdk_api_retry").is_none());
+        assert_eq!(snap2["sdk_turn_error"]["message"], "API Error: 529 Overloaded");
+
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u2"]}),
+            5,
+        );
+        let snap3 = state.compose(&json!({"messages":[]}), &json!({}));
+        assert!(snap3.get("sdk_turn_error").is_none());
+    }
+
+    #[test]
+    fn sdk_turn_error_retains_user_uuid_across_idle_and_cli_exit_and_clears_on_next_send() {
+        let mut state = state();
+        state.set_alive(true, 1);
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"requesting","user_message_uuids":["u-prev"]}),
+            2,
+        );
+        // idle 先于 result(is_error: true) 到达时，仍应保留本轮用户 UUID 归属。
+        state.observe_cli(
+            &json!({"type":"system","subtype":"session_state_changed","state":"idle"}),
+            3,
+        );
+        let seen = state.observe_cli(
+            &json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 Overloaded"]}),
+            4,
+        );
+        assert!(seen.dirty);
+        assert!(seen.urgent, "终态错误须立刻推送快照");
+        // CLI 紧接着退出不得擦除 sdk_turn_error。
+        state.set_alive(false, 5);
+        let snap = state.compose(&json!({"messages":[]}), &json!({}));
+        assert_eq!(snap["sdk_turn_error"]["userUuids"], json!(["u-prev"]));
+        assert_eq!(snap["sdk_turn_error"]["message"], "API Error: 529 Overloaded");
+        // 直到下次发送或新一轮开始才清除。
+        state.record_sent("client-next");
+        let snap_after_send = state.compose(&json!({"messages":[]}), &json!({}));
+        assert!(snap_after_send.get("sdk_turn_error").is_none());
     }
 }

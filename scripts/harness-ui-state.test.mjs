@@ -15,6 +15,10 @@ import { defaultSharedSettings } from "../assets/harness/features/settings/share
 import { messageActionState, renderMessageActions } from "../assets/harness/message-actions.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, taskNoticeText, updateSessionMenuAria, visibleTaskTurn } from "../assets/harness/background-tasks.js";
 import {
+  appendLinkedText, computeRetryChainState, isRetryableTurnError, nativeTurnErrorTexts, parseTurnError,
+  renderActivityErrorItem, renderTurnErrorNotice
+} from "../assets/harness/features/conversation/turn-error.js";
+import {
   formatDate, formatDateTime, formatDateTimeLocalInput, formatDuration, formatDurationMs,
   formatExactTokenCount, formatMessageTimestamp, formatQuotaResetCompact, formatQuotaResetDetailed,
   formatResponsiveDateTimeParts, formatScheduledTime, formatTimeOnly, formatTokenCount
@@ -7672,6 +7676,10 @@ test("触发按钮、标准按钮、输入框与工具栏字号对齐 Codex App 
     css,
     /@media\(max-width:760px\)\{[^@]*\.session-tools-heading\{gap:6px;padding-inline:12px 8px\}[^@]*\.session-tools-heading-copy\{gap:3px\}[^@]*\.session-tools-heading-location\{gap:6px\}[^@]*\.session-tools-back\{--ui-button-height:32px;--ui-button-pad-x:5px;min-width:48px;height:32px;min-height:32px;padding:0 5px\}/,
   );
+  // 三实例统一问答卡片：选项卡片自然换行杜绝长文案爆框，底部按钮统一 32px 等高，同时保留 .is-checked Android 兼容类
+  assert.match(css, /\.question-card \.approval-actions button\{height:32px;min-height:32px\}/);
+  assert.match(css, /\.question-card \.question-options \.question-option,\.question-option\{[^}]*height:auto;min-height:34px;[^}]*white-space:normal/);
+  assert.match(css, /\.async-question-option\.is-checked/);
 });
 
 test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 350px 自适应上限", async () => {
@@ -18303,6 +18311,9 @@ function claudeExecutionFeedbackHarness(turn) {
     threadReadOnly: () => false, threadSentMessageEditAllowed: () => false, compactionLocked: () => false,
     threadForkAllowed: () => false, forkAvailable: () => false,
     renderItem: item => makeNode(item.text || item.type), renderMessageActions() {}, renderEditedFiles: () => null,
+    nativeTurnErrorTexts, computeRetryChainState, isRetryableTurnError,
+    activeBackend: () => "codex", canRetryFailedTurn: () => false,
+    renderTurnError: (error, _turn, options = {}) => makeNode(options?.nativeTexts?.[0] || error?.message || ""),
     claudeQuestionReplies: () => null, renderClaudeQuestionReply: () => makeNode(),
     renderActivity: (value, work, running) => {
       const presentation = context.activityPresentation(value, running);
@@ -18315,7 +18326,6 @@ function claudeExecutionFeedbackHarness(turn) {
   });
   nodeVm.runInContext(sourceSection("function compactionAfterTurn(", "function enrichTurnTranscriptEvents(")
     + sourceSection("function finalMessageIndex(", "function updateActivitySummary(")
-    + sourceSection("function nativeTurnErrorTexts(", "function renderTurnError(")
     + sourceSection("function renderMessa", "function res"), context);
   return { context, activities, taskPlans, root, render() {
     activities.length = 0; taskPlans.length = 0; context.renderMessages(); return activities;
@@ -18424,100 +18434,332 @@ test("Codex 历史合并实际执行确认输入的原生顺序纠正", () => {
   assert.deepEqual(Array.from(merged.items, item => item.id), ["native", "reply"]);
 });
 
-test("AGY 最终限额提示仅显示原文并保留复制和结束时间", () => {
-  const copies = [], actions = [];
-  const element = (tag, className = "", textContent = "") => ({
-    tag, className, textContent, children: [], attributes: {},
-    append(...children) { this.children.push(...children); },
-    setAttribute(name, value) { this.attributes[name] = value; },
-  });
-  const context = nodeVm.createContext({
-    selectedId: "antigravity-fixture", element, icon: name => name,
-    copyText: text => copies.push(text),
-    renderMessageActions(node, item, options, callbacks) {
-      actions.push({ item, state: messageActionState({ item, ...options }), callbacks });
-    },
-    setTimeout() { assert.fail("限额提示不得定时续发"); },
-    api() { assert.fail("展示提示不得查询额度或重发消息"); },
-  });
-  nodeVm.runInContext(sourceSection("function isRateLimitTurnError(", "function scheduleMessages("), context);
-  const original = " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
-  const node = context.renderTurnError({
-    source: "antigravity", nativeMessage: original, message: "不能代替原文的模板", code: -32603
-  }, { turnCompletedAtMs: 1234567890 });
-  assert.equal(node.className, "native-turn-error");
-  assert.equal(node.attributes.role, "alert");
-  assert.equal(node.children.length, 1);
-  assert.equal(node.children[0].className, "message agent-message");
-  assert.equal(node.children[0].children[0].textContent, original, "原文按纯文本写入，不能解析成 HTML 或丢失空白/换行/时区");
-  assert.equal(actions[0].state.canCopy, true);
-  assert.equal(actions[0].state.canEdit, false);
-  assert.equal(actions[0].state.canFork, false);
-  assert.equal(actions[0].state.sentAtMs, 1234567890);
-  actions[0].callbacks.copy(actions[0].item);
-  assert.deepEqual(copies, [original]);
+function withMockDom(run) {
+  const previousDocument = globalThis.document;
+  const makeEl = tag => {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      children: [],
+      attributes: {},
+      dataset: {},
+      classList: {
+        add(...names) { node.className = [node.className, ...names].filter(Boolean).join(" "); },
+        contains(name) { return node.className.split(/\s+/u).includes(name); }
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item == null) continue;
+          node.children.push(typeof item === "string" ? { nodeType: 3, textContent: item } : item);
+        }
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.append(...items);
+      },
+      setAttribute(name, value) { node.attributes[name] = String(value); },
+      getAttribute(name) { return node.attributes[name] ?? null; },
+    };
+    return node;
+  };
+  globalThis.document = {
+    createElement: tag => makeEl(tag),
+    createElementNS: (_ns, tag) => makeEl(tag),
+  };
+  try {
+    return run();
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+}
 
-  const generic = context.renderTurnError({ source: "antigravity", nativeMessage: "Internal error" });
-  assert.equal(generic.children[0].children[0].textContent, "Internal error", "CLI 未返回额度详情时不得补造限额原因");
-  const detail = "  Resets 2:40pm\r\n(America/Los_Angeles)\t";
-  const separate = context.renderTurnError({
-    source: "antigravity", nativeMessage: original, nativeDetails: [detail, detail]
+function collectText(node) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  if (node.nodeType === 3) return node.textContent || "";
+  if (node.children?.length) return node.children.map(collectText).join("");
+  return node.textContent || "";
+}
+
+function findNodes(node, predicate, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (predicate(node)) out.push(node);
+  for (const child of node.children || []) findNodes(child, predicate, out);
+  return out;
+}
+
+test("三实例会话内错误统一无边框展示：拆壳、真实上游错误码去重、AGY 禁显本地 503 与末尾独立链接换行", () => {
+  withMockDom(() => {
+    // 1) AGY 终态限额错误：逐字保留原文、换行、时区和去重扩展详情，不展示本地兜底 503，不出现重试按钮。
+    const original = " \tRESOURCE_EXHAUSTED: Weekly quota exhausted.\r\nResets 2:40pm (America/Los_Angeles)\n<limit>& details  \n";
+    const detail = "  Resets 2:40pm\r\n(America/Los_Angeles)\t";
+    const agyNode = renderTurnErrorNotice({
+      source: "antigravity",
+      nativeMessage: original,
+      nativeDetails: [detail, detail],
+      message: "不能代替原文的模板",
+      code: -32603,
+      statusCode: 503,
+      statusCodeSource: "localFallback",
+    }, { canRetry: false });
+    assert.equal(agyNode.className, "turn-error-notice");
+    assert.equal(agyNode.attributes.role, "alert");
+    assert.equal(findNodes(agyNode, n => n.className === "turn-error-code").length, 0, "AGY 本地兜底 503 不得显示为上游错误码");
+    assert.equal(findNodes(agyNode, n => n.tagName === "BUTTON").length, 0, "AGY 不得渲染重试按钮");
+    const agyPrimary = findNodes(agyNode, n => n.className?.includes("turn-error-text"))[0];
+    assert.equal(collectText(agyPrimary), original, "原文按纯文本写入，不丢失空白、换行与时区");
+    const agySubs = findNodes(agyNode, n => n.className?.includes("turn-error-subdetail"));
+    assert.equal(agySubs.length, 1, "重复的扩展详情应去重");
+    assert.equal(collectText(agySubs[0]), detail);
+
+    // 2) Codex 429 嵌套 JSON 壳 + 末尾链接独立换行 + 内联重试按钮
+    let retried = 0;
+    const codex429 = renderTurnErrorNotice({
+      statusCode: 429,
+      codexErrorInfo: "usageLimitExceeded",
+      message: JSON.stringify({
+        error: { message: "You've hit your usage limit. Upgrade at https://chatgpt.com/codex/settings/usage" }
+      })
+    }, { canRetry: true, onRetry: () => { retried++; } });
+    assert.equal(codex429.className, "turn-error-notice");
+    const codeSpan = findNodes(codex429, n => n.className === "turn-error-code")[0];
+    assert.equal(codeSpan.textContent, "429");
+    const tailLinks = findNodes(codex429, n => n.className?.includes("turn-error-tail-link"));
+    assert.equal(tailLinks.length, 1, "位于文案末尾的 URL 应独立换行渲染");
+    assert.equal(tailLinks[0].href, "https://chatgpt.com/codex/settings/usage");
+    const retryBtn = findNodes(codex429, n => n.className?.includes("turn-error-retry-inline"))[0];
+    assert.ok(retryBtn, "Codex 429 终态应显示内联重试按钮");
+    retryBtn.onclick();
+    assert.equal(retried, 1);
+
+    // 3) 头部已带同错误码时自动去重，不出现 "429 429"
+    const deduped = parseTurnError({ statusCode: 429, message: "429 Too Many Requests" });
+    assert.equal(deduped.displayCode, "", "正文已以 429 开头时不得重复前缀");
+
+    // 4) Claude API Error: 529 JSON 拆壳 -> warning 语义 + 529 前缀，且不支持重试
+    const claude529 = renderTurnErrorNotice({
+      source: "claude",
+      message: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+    }, { canRetry: false });
+    assert.equal(claude529.className, "turn-error-notice tone-warning");
+    assert.equal(findNodes(claude529, n => n.className === "turn-error-code")[0].textContent, "529");
+    assert.ok(collectText(claude529).includes("Overloaded"));
+    assert.equal(findNodes(claude529, n => n.tagName === "BUTTON").length, 0, "Claude 不支持重试按钮");
+
+    // 5) 地区限制 / 鉴权失效 -> danger 语义且不可重试；网络错误 -> neutral 语义且不可重试
+    const regionErr = { statusCode: 403, message: "Country, region, or territory not supported (unsupported_country_region_territory)" };
+    assert.equal(parseTurnError(regionErr).tone, "danger");
+    assert.equal(isRetryableTurnError(regionErr), false);
+    const networkErr = { message: "stream disconnected before completion: connection reset by peer" };
+    assert.equal(parseTurnError(networkErr).tone, "neutral");
+    assert.equal(isRetryableTurnError(networkErr), false);
+    // XSS 防护：javascript: 协议与 HTML 标签不得被解析为链接或标签
+    const xssNode = elementMock();
+    appendLinkedText(xssNode, "<img src=x onerror=1> javascript:alert(1) https://example.com/a");
+    const links = findNodes(xssNode, n => n.tagName === "A");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].href, "https://example.com/a");
   });
-  assert.deepEqual(separate.children.map(part => part.children[0].textContent), [original, detail],
-    "主错误与扩展详情分别原样展示，只去除完全相同的重复文本");
-  for (const action of actions.slice(-2)) action.callbacks.copy(action.item);
-  assert.deepEqual(copies, [original, original, detail], "每份原生文本独立复制，不插入额外换行或文案");
-  const unknown = context.renderTurnError({ message: "连接中断，结果待核对" });
-  assert.equal(unknown.textContent, "连接中断，结果待核对");
-  const codex = context.renderTurnError({ statusCode: 429, message: "usage limit" });
-  assert.equal(codex.children[0].textContent, "已达到上游使用上限", "本次不修改其他实例的展示");
 });
 
-test("AGY 原生正文已包含相同提示时不重复展示最终错误", () => {
+function elementMock() {
+  const node = { tagName: "DIV", children: [], append(...items) {
+    for (const item of items) node.children.push(typeof item === "string" ? { nodeType: 3, textContent: item } : item);
+  } };
+  return node;
+}
+
+test("Codex 重试链收敛：续跑中/成功隐藏前置错误，连续失败折叠为最新 1 条，Claude/AGY 不参与折叠", () => {
+  const err429 = { statusCode: 429, codexErrorInfo: "usageLimitExceeded", message: "usage limit" };
+  // 场景 A：第 1 轮 429 失败 -> 第 2 轮空输入续跑运行中 -> 隐藏第 1 轮错误，第 2 轮标记为 continuation
+  const runningChain = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "inProgress", items: [] },
+  ], "codex");
+  assert.equal(runningChain.suppressedErrorTurnIds.has("t1"), true);
+  assert.equal(runningChain.continuationTurnIds.has("t2"), true);
+  assert.equal(runningChain.hiddenTurnIds.size, 0, "原始包含用户消息的 t1 轮次不能整体隐藏");
+
+  // 场景 B：连续 2 次空输入重试失败 -> 只展示最新 t3 的 1 条错误，t1 隐藏错误，纯空壳 t2 整体折叠
+  const repeatFailChain = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "failed", error: err429, items: [] },
+    { id: "t3", status: "failed", error: err429, items: [] },
+  ], "codex");
+  assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t1"), true);
+  assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t2"), true);
+  assert.equal(repeatFailChain.hiddenTurnIds.has("t2"), true, "连续失败的中间空输入轮次应整体折叠");
+  assert.equal(repeatFailChain.suppressedErrorTurnIds.has("t3"), false, "最新失败轮次必须展示");
+
+  // 非 Codex 不触发重试链折叠
+  const claudeChain = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "completed", items: [] },
+  ], "claude");
+  assert.equal(claudeChain.suppressedErrorTurnIds.size, 0);
+
+  // 审查回归 1：续跑刚启动就被中断且无正文/新错误，不得隐藏前置 429 错误
+  const interruptedRetry = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "interrupted", items: [] },
+  ], "codex");
+  assert.equal(interruptedRetry.suppressedErrorTurnIds.size, 0);
+
+  // 审查回归 2：独立压缩轮次或未完整加载的摘要轮次（itemsComplete: false）不得误触发重试链收敛
+  const compactionAfterFail = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "completed", items: [{ id: "c1", type: "contextCompaction" }] },
+  ], "codex");
+  assert.equal(compactionAfterFail.suppressedErrorTurnIds.size, 0);
+  const incompleteNext = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "completed", itemsComplete: false, items: [] },
+  ], "codex");
+  assert.equal(incompleteNext.suppressedErrorTurnIds.size, 0);
+
+  // 审查回归 3：用户刚发送新消息（存在 remoteSentDisplayOnly 占位）时，先到达的空 turn/started 不应误隐藏前置 429
+  const newSendRace = computeRetryChainState([
+    { id: "t1", status: "failed", error: err429, items: [{ id: "u1", type: "userMessage" }] },
+    { id: "t2", status: "inProgress", items: [] },
+    { id: "pending-send", remoteSentDisplayOnly: true, items: [{ id: "u2", type: "userMessage" }] },
+  ], "codex");
+  assert.equal(newSendRace.suppressedErrorTurnIds.size, 0);
+});
+
+test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、色调优先级、AGY 负码与重复消息过滤", () => {
+  withMockDom(() => {
+    // 1) 末尾独立 URL 不丢弃尾随句号，Wikipedia 平衡括号链接完整保留，括号包裹 URL 保持行内，裸 https:// 不建链
+    const tailDot = elementMock();
+    appendLinkedText(tailDot, "See https://en.wikipedia.org/wiki/Foo_(bar).");
+    const tailDotLinks = findNodes(tailDot, n => n.tagName === "A");
+    assert.equal(tailDotLinks.length, 1);
+    assert.equal(tailDotLinks[0].href, "https://en.wikipedia.org/wiki/Foo_(bar)");
+    assert.equal(collectText(tailDot), "Seehttps://en.wikipedia.org/wiki/Foo_(bar).", "末尾句号必须完整保留");
+    assert.equal(findNodes(tailDot, n => n.className?.includes("turn-error-tail-link-wrap")).length, 1);
+
+    const parenWrapped = elementMock();
+    appendLinkedText(parenWrapped, "Details (https://example.com/docs).");
+    const parenLinks = findNodes(parenWrapped, n => n.tagName === "A");
+    assert.equal(parenLinks.length, 1);
+    assert.equal(parenLinks[0].href, "https://example.com/docs");
+    assert.equal(findNodes(parenWrapped, n => n.className?.includes("turn-error-tail-link")).length, 0, "括号包裹链接应保持行内");
+    assert.equal(collectText(parenWrapped), "Details (https://example.com/docs).");
+
+    const bareScheme = elementMock();
+    appendLinkedText(bareScheme, "Invalid https:// only");
+    assert.equal(findNodes(bareScheme, n => n.tagName === "A").length, 0, "裸 https:// 不得生成链接");
+
+    // 2) 多层嵌套 JSON + 空字符串 error.message 回退 + 可选冒号 API Error: 429: {...}
+    const nested = parseTurnError({
+      message: `API Error: 429: ${JSON.stringify({
+        error: { message: "", type: "rate_limit_error" },
+        message: JSON.stringify({ error: { message: "Nested limit reached" } })
+      })}`
+    });
+    assert.equal(nested.httpCode, 429);
+    assert.equal(nested.message, "Nested limit reached");
+
+    // 3) 色调优先级与 429+insufficient_quota：403 优先 danger，余额不足 429 归 danger 且不可重试
+    const forbiddenOverloaded = { statusCode: 403, message: "Forbidden: server temporarily overloaded for this region" };
+    assert.equal(parseTurnError(forbiddenOverloaded).tone, "danger");
+    assert.equal(isRetryableTurnError(forbiddenOverloaded), false);
+    const billing429 = { statusCode: 429, message: "You exceeded your current quota (insufficient_quota)" };
+    assert.equal(parseTurnError(billing429).tone, "danger");
+    assert.equal(isRetryableTurnError(billing429), false);
+
+    // 4) AGY 任意负 JSON-RPC 码（如 -32000）与场景 04b localFallback 不得伪造上游错误码前缀
+    const agyAuth = parseTurnError({ source: "antigravity", code: -32000, statusCode: 401, nativeMessage: "Authentication required" });
+    assert.equal(agyAuth.displayCode, "", "AGY 负 JSON-RPC 码本地映射的 401 不得伪造上游前缀");
+    assert.equal(agyAuth.tone, "danger");
+    const inline04b = parseTurnError({ source: "codex", statusCode: 503, statusCodeSource: "localFallback", message: "进程已退出" });
+    assert.equal(inline04b.displayCode, "", "场景 04b 本地兜底 503 不得伪造上游前缀");
+    assert.equal(inline04b.tone, "danger");
+
+    // 5) 过程错误去重 additionalDetails 并在同签名下复用原 DOM 节点
+    const act1 = renderActivityErrorItem({ message: "Boom", additionalDetails: "Detail A" });
+    const act2 = renderActivityErrorItem({ message: "Boom", additionalDetails: "Detail A" }, act1);
+    assert.equal(act2, act1, "同签名过程错误应复用原 DOM 节点");
+    const dedupAct = renderActivityErrorItem({ source: "antigravity", nativeMessage: "Boom", nativeDetails: ["Detail A"], additionalDetails: "Detail A" });
+    assert.equal(findNodes(dedupAct, n => n.className === "activity-error-detail-line").length, 1, "重复扩展详情应去重");
+  });
+
+  // 6) AGY 尾部重复错误 agentMessage 被跳过时，前序真实回复与 edited-files-card 仍须正常保留
+  const dupText = "RESOURCE_EXHAUSTED: Weekly quota exhausted.";
+  const turn = {
+    id: "agy-partial-then-error",
+    status: "failed",
+    items: [
+      { id: "real-reply", type: "agentMessage", text: "前半段真实回复", phase: "final_answer" },
+      { id: "dup-err", type: "agentMessage", text: dupText }
+    ],
+    error: { source: "antigravity", nativeMessage: dupText }
+  };
+  const h = claudeExecutionFeedbackHarness(turn);
+  const renderedAgents = [];
+  let editedRendered = 0;
+  h.context.renderItem = item => { if (item.type === "agentMessage") renderedAgents.push(item.id); return { dataset: {}, textContent: item.text || "" }; };
+  h.context.renderEditedFiles = () => { editedRendered++; return { dataset: {}, textContent: "edited" }; };
+  h.render();
+  assert.deepEqual(renderedAgents, ["real-reply"], "跳过尾部重复 AGY 错误后仍须保留前序真实回复");
+  assert.equal(editedRendered, 1, "前序真实 finalIndex 不应丢失，edited-files-card 正常渲染");
+});
+
+test("AGY 原生正文已包含相同提示时不再作为普通助手回复重复渲染，统一以轮次无边框错误展示", () => {
   const original = "Quota exhausted · resets 2:40pm (America/Los_Angeles)";
   const turn = { id: "agy-turn-fixture", status: "failed", items: [
     { id: "native-reply", type: "agentMessage", text: original, phase: "final_answer" }
   ], error: { source: "antigravity", nativeMessage: original } };
   const h = claudeExecutionFeedbackHarness(turn);
-  const notices = [];
-  h.context.renderTurnError = (_error, _turn, texts) => { notices.push(Array.from(texts)); return { dataset: {} }; };
+  const renderedAgents = [], notices = [];
+  h.context.renderItem = item => { renderedAgents.push(item.id); return { dataset: {}, textContent: item.text || "" }; };
+  h.context.renderTurnError = (_error, _turn, options = {}) => { notices.push(Array.from(options.nativeTexts || [])); return { dataset: {} }; };
   h.render();
-  assert.deepEqual(notices, [[original]], "原生正文中的同一错误改用纯文本原样渲染，不再追加重复错误");
+  assert.deepEqual(renderedAgents, [], "与 AGY turn.error 相同的 agentMessage 不再按普通回复渲染");
+  assert.deepEqual(notices, [[original]], "统一在轮次尾部渲染一份无边框错误");
   turn.error.nativeDetails = ["  Additional native details\r\n"];
   h.render();
-  assert.deepEqual(notices, [[original], ["  Additional native details\r\n"]], "正文去重不能隐藏尚未展示的原生扩展详情");
+  assert.deepEqual(notices[1], [original, "  Additional native details\r\n"], "合并去重后的扩展详情一并展示");
   turn.items[0].text = "本轮已执行的部分输出";
   h.render();
-  assert.deepEqual(notices[2], [original, "  Additional native details\r\n"], "不同正文必须保留原文限额提示");
+  assert.deepEqual(renderedAgents, ["native-reply"], "不同的正常部分输出必须保留");
+  assert.deepEqual(notices[2], [original, "  Additional native details\r\n"]);
 });
 
-test("AGY 历史错误按原文活动记录展示，不把记录时间替换为轮次结束时间", () => {
+test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终态且保留先后顺序", () => {
   const raw = " \tQuota exceeded\r\n(America/Los_Angeles)  ";
-  for (const afterReply of [false, true]) for (const recordedAtMs of [2000, undefined]) {
-    const record = { id: "native-error", type: "error", source: "antigravity",
-      message: raw, nativeMessage: raw, recordedAtMs };
-    const reply = { id: "reply", type: "agentMessage", text: "随后恢复的回复" };
-    const turn = { id: "agy-local-turn", status: "completed", turnCompletedAtMs: 9000,
-      items: afterReply ? [reply, record] : [record, reply] };
-    const h = claudeExecutionFeedbackHarness(turn), errors = [];
-    h.context.renderTurnError = (error, clock, texts) => {
-      errors.push({ error, clock, texts: Array.from(texts) });
-      return { dataset: {}, children: [], textContent: texts[0] };
-    };
-    h.context.renderActivity = (value, work, _running, _collapsible, render) => ({
-      dataset: { activityKey: value.id }, children: work.map(item => render(item, true)), textContent: ""
-    });
-    h.render();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].error, record);
-    assert.deepEqual(errors[0].texts, [raw]);
-    assert.equal(errors[0].clock.turnCompletedAtMs, recordedAtMs);
-    assert.equal(turn.error, undefined);
-    assert.equal(turn.status, "completed", "展示历史记录不得更改整轮结果");
-    const content = node => [node.textContent || "", ...(node.children || []).map(content)].join("");
-    const visible = content(h.root);
-    assert.equal(visible.indexOf(raw) > visible.indexOf(reply.text), afterReply, "错误必须保留原始先后顺序");
-  }
+  withMockDom(() => {
+    for (const afterReply of [false, true]) {
+      const record = { id: "native-error", type: "error", source: "antigravity",
+        message: raw, nativeMessage: raw, recordedAtMs: 2000 };
+      const reply = { id: "reply", type: "agentMessage", text: "随后恢复的回复" };
+      const turn = { id: "agy-local-turn", status: "completed", turnCompletedAtMs: 9000,
+        items: afterReply ? [reply, record] : [record, reply] };
+      const h = claudeExecutionFeedbackHarness(turn);
+      const itemNodes = [];
+      h.context.renderItem = item => {
+        if (item.type === "error") {
+          const row = renderActivityErrorItem(item);
+          itemNodes.push(row);
+          return row;
+        }
+        return { dataset: {}, children: [], textContent: item.text || "" };
+      };
+      h.context.renderActivity = (value, work, _running, _collapsible, render) => ({
+        dataset: { activityKey: value.id }, children: work.map(item => render(item, true)), textContent: ""
+      });
+      h.render();
+      assert.equal(itemNodes.length, 1);
+      assert.equal(itemNodes[0].className, "activity-error-row");
+      assert.equal(collectText(itemNodes[0]), raw);
+      assert.equal(turn.error, undefined);
+      assert.equal(turn.status, "completed", "展示历史过程记录不得更改整轮结果");
+      const visible = collectText(h.root);
+      assert.equal(visible.indexOf(raw) > visible.indexOf(reply.text), afterReply, "过程错误必须保留原始先后顺序");
+    }
+  });
 });
 
 test("Codex turn/completed 通过真实事件入口纠正引导位置", () => {

@@ -1677,7 +1677,7 @@ impl HarnessController {
         }
         if matches!(
             action,
-            "send" | "setGoal" | "editMessage" | "steerQueued" | "createSideThread" | "forkThread"
+            "send" | "retryTurn" | "setGoal" | "editMessage" | "steerQueued" | "createSideThread" | "forkThread"
         ) {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             if let Some(selection) = match payload["threadId"].as_str() {
@@ -2069,6 +2069,10 @@ impl HarnessController {
         if action == "releaseExternalHolders" && !claude_thread {
             // 只有 Claude 会话能核对并关闭别的进程的持有；Codex 与 Antigravity 的占用提示仍只提供重试。
             return Err(ApiError::new(409, "仅 Claude 会话支持关闭其他占用").into());
+        }
+        if action == "retryTurn" && (claude_thread || antigravity_thread) {
+            // 用户要求仅在支持原生空输入续跑的 Codex 实例开放原位重试；Claude 与 Antigravity 不支持该接口。
+            return Err(ApiError::new(409, "当前实例不支持原位重试").into());
         }
         let requested_owned = payload["backend"].as_str().map(str::to_owned);
         let requested = requested_owned.as_deref();
@@ -4977,6 +4981,8 @@ async fn session(
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。
     response["capabilities"]["releaseExternalHolders"] = json!(true);
+    // 用户要求仅在支持原生空输入续跑的 Codex 实例显示重试按钮；显式声明能力供前端按实例判断。
+    response["capabilities"]["codexTurnRetry"] = json!(native_write_available);
     // 新网页只对支持独立压缩条目事件的服务短暂等待；连接旧服务仍立即读取权威历史。
     response["capabilities"]["compactionItemEvents"] = json!(true);
     // 用户要求缩短首条消息的等待：输入框开始输入时提前启动 Claude CLI。声明为能力，是为了让内置旧网页包
@@ -6203,6 +6209,7 @@ async fn action(
     if !matches!(
         action.as_str(),
         "send"
+            | "retryTurn"
             | "setFast"
             | "setPermissions"
             | "stop"
@@ -6263,6 +6270,26 @@ async fn action(
                     .is_none()
         }) {
             return Err(ApiError::new(400, "关闭其他占用只接受会话标识"));
+        }
+    }
+    if action == "retryTurn" {
+        // 用户要求原位重试必须显式绑定要重试的失败轮次 ID，并仅接受固定白名单字段，避免并发或过期点击误发新一轮。
+        let allowed_keys = payload.as_object().is_some_and(|object| {
+            object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "threadId" | "expectedFailedTurnId" | "permissionMode" | "permissionConfig"
+                )
+            })
+        });
+        if !allowed_keys
+            || notification_thread_id(&payload["threadId"]).is_none()
+            || payload["expectedFailedTurnId"]
+                .as_str()
+                .map(str::trim)
+                .is_none_or(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err(ApiError::new(400, "原位重试缺少有效的会话或失败轮次标识"));
         }
     }
     if matches!(action.as_str(), "approve" | "answer") && !state.settings.allow_approvals {

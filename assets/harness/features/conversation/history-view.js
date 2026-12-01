@@ -6,7 +6,7 @@ import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { renderItem, renderQueueArea, selectThread } from "../../core/actions.js";
+import { mutate, reloadThread, renderItem, renderQueueArea, selectThread, updateComposer } from "../../core/actions.js";
 import {
   busy, connected, creating, selectedId, selectionVersion, session, setTurns, stopping, thread,
   turns
@@ -18,18 +18,23 @@ import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
-  followMessages, historyCursor, historyError, historyInitialized, historyLoadButton,
+  clearThreadInlineError, followMessages, historyCursor, historyError, historyInitialized, historyLoadButton,
   legacySentDisplayTurn, messageFrame, renderTurnPlan, renderedItems, renderedTurns,
   setFollowMessages, setHistoryCursor, setHistoryInitialized, setHistoryScrollTop, setMessageFrame,
   sessionPlan, setRecentHistoryPage, setSessionPlan, setTranscriptChecking, syncHistoryButtons,
-  turnFieldVersions, updateScrollControl, visibleMessageAnchor
+  threadInlineError, turnFieldVersions, updateScrollControl, visibleMessageAnchor
 } from "./history-state.js";
 import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
 import { pending } from "./pending-state.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "./receipt-context.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
 import {
   compactionAfterTurn, replaceTranscriptEvents, transcriptEventTypes
 } from "./transcript-events.js";
+import {
+  computeRetryChainState, isRetryableTurnError, nativeTurnErrorTexts, renderTurnErrorNotice,
+  turnErrorSignature
+} from "./turn-error.js";
 import {
   activityPresentation, claudeTurnAwaitingStart, finalMessageIndex, renderedActivities,
   syncActivityTimer
@@ -48,58 +53,103 @@ import { reconcileSentMessageDisplays, withSentMessageDisplays } from "../queue/
 import { editingQueuedMessage } from "../queue/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
 import {
-  claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled, threadForkAllowed, threadReadOnly
+  activeBackend, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled,
+  threadForkAllowed, threadReadOnly
 } from "../session/capabilities.js";
+import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
 import { currentThreadDisplay, readScope } from "../session/thread-cache.js";
 import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
-function isRateLimitTurnError(error) {
-  const text = JSON.stringify(error ?? "").toLowerCase();
-  return error?.statusCode === 429 || error?.code === 429
-    || /usage_limit|rate\s*limit|ratelimit|too many requests|quota/u.test(text);
+const retryingTurnKeys = new Set();
+
+function retryKey(threadId, turnId) {
+  return `${threadId || ""}:${turnId || ""}`;
 }
 
-function nativeTurnErrorTexts(error) {
-  if (error?.source !== "antigravity" || typeof error.nativeMessage !== "string") return null;
-  return [error.nativeMessage, ...(Array.isArray(error.nativeDetails) ? error.nativeDetails : [])]
-    .filter((text, index, texts) => typeof text === "string" && text.length > 0 && texts.indexOf(text) === index);
+function canRetryFailedTurn(turn, lastRealTurn, backend) {
+  // 用户明确要求：仅在支持原生空输入续跑的 Codex 实例显示重试按钮，且只对最新轮次的限额/过载失败开放；
+  // Claude 与 Antigravity 绝不显示重试按钮。正在提交本次重试期间保留按钮于禁用加载态，避免界面闪烁跳动。
+  const retryingCurrent = retryingTurnKeys.has(retryKey(selectedId, turn?.id));
+  const instanceReady = typeof sessionInstanceEnabled !== "function"
+    || typeof activeInstanceId !== "function"
+    || sessionInstanceEnabled(activeInstanceId());
+  const deletionFree = (typeof threadDeletionLocked !== "function" || !threadDeletionLocked(selectedId))
+    && (typeof threadDeleted !== "function" || !threadDeleted(selectedId));
+  return backend === "codex"
+    && session?.capabilities?.codexTurnRetry === true
+    && !!selectedId
+    && thread?.id === selectedId
+    && connected
+    && instanceReady
+    && deletionFree
+    && !threadReadOnly(selectedId)
+    && (!busy || retryingCurrent)
+    && !stopping
+    && !pending
+    && !compactionLocked()
+    && !isActiveThread()
+    && !(thread?.requests?.length)
+    && turn === lastRealTurn
+    && (turn?.status === "failed" || !!turn?.error)
+    && isRetryableTurnError(turn?.error);
 }
 
-function renderTurnError(error, turn = {}, nativeTexts = nativeTurnErrorTexts(error)) {
-  if (nativeTexts) {
-    // 用户要求 AGY 错误内容逐字不变：各原生文本独立展示与复制，不翻译、拼接、trim 或补写时间/时区。
-    // 仅保留普通回复的复制与结束时间，不增加重试或自动续发。
-    const group = element("div", "native-turn-error");
-    group.setAttribute("role", "alert");
-    for (const text of nativeTexts) {
-      const node = element("article", "message agent-message");
-      node.append(element("div", "native-turn-error-text", text));
-      const item = { type: "agentMessage", text, sentAtMs: turn.turnCompletedAtMs ?? turn.completedAt };
-      renderMessageActions(node, item, { threadId: selectedId, completed: true }, {
-        icon, copy: message => void copyText(message.text)
-      });
-      group.append(node);
+async function retryFailedTurn(threadId, turnId) {
+  const key = retryKey(threadId, turnId);
+  if (!threadId || !turnId || retryingTurnKeys.has(key) || threadId !== selectedId || !connected
+      || busy || stopping || pending || compactionLocked() || isActiveThread() || threadReadOnly(threadId)
+      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
+      || (typeof threadDeleted === "function" && threadDeleted(threadId))
+      || (typeof sessionInstanceEnabled === "function" && typeof activeInstanceId === "function"
+        && !sessionInstanceEnabled(activeInstanceId()))) return;
+  const version = selectionVersion, scope = privateInputScope(session);
+  const owner = typeof captureReceiptOwner === "function" ? captureReceiptOwner({ threadId }) : null;
+  const finishActivity = typeof beginReceiptActivity === "function"
+    ? beginReceiptActivity(owner?.payload || { threadId }, "retry") : () => {};
+  retryingTurnKeys.add(key);
+  clearThreadInlineError(threadId);
+  scheduleMessages();
+  updateComposer();
+  let started = false;
+  try {
+    await mutate("retryTurn", { threadId, expectedFailedTurnId: turnId });
+    started = true;
+  } catch (error) {
+    if (scope === privateInputScope(session) && !error?.pendingFeedback) {
+      if (owner && typeof receiptNotice === "function") receiptNotice(owner, error?.message || "重试失败", true);
+      else notice(error?.message || "重试失败", true);
     }
-    return group;
+  } finally {
+    retryingTurnKeys.delete(key);
+    finishActivity();
+    scheduleMessages();
+    updateComposer();
   }
-  const rateLimited = isRateLimitTurnError(error);
-  const node = element("div", `turn-error${rateLimited ? " rate-limit-error" : ""}`);
-  node.setAttribute("role", "alert");
-  if (!rateLimited) {
-    node.textContent = error?.message || "此轮执行失败";
-    return node;
+  if (started && scope === privateInputScope(session) && version === selectionVersion && selectedId === threadId) {
+    try {
+      await reloadThread();
+    } catch {
+      // 重试已成功启动，后续刷新失败交由实时流和常规重连补齐，不误报“重试失败”。
+    }
   }
-  // 用户要求 Harness 对齐 Codex：429 终态明确告诉用户已达到上游使用上限，
-  // 不把原始 JSON 当作唯一可读反馈；详细错误仍可展开查看，便于诊断。
-  node.append(element("strong", "turn-error-title", "已达到上游使用上限"));
-  node.append(element("p", "turn-error-message", "你已达到使用上限，请稍后再试。"));
-  const detail = typeof error?.message === "string" && error.message.trim()
-    || typeof error?.additionalDetails === "string" && error.additionalDetails.trim();
-  if (detail && !/usage limit|rate limit|quota/iu.test(detail))
-    node.append(element("small", "turn-error-detail", detail));
-  return node;
+}
+
+function renderTurnError(error, turn = {}, { nativeTexts = nativeTurnErrorTexts(error), canRetry = false, existing = null } = {}) {
+  const key = retryKey(selectedId, turn?.id);
+  const retrying = canRetry && retryingTurnKeys.has(key);
+  if (existing && typeof turnErrorSignature === "function") {
+    const signature = turnErrorSignature(error, { nativeTexts, canRetry, retrying });
+    if (existing.dataset?.errorSignature === signature) return existing;
+  }
+  return renderTurnErrorNotice(error, {
+    nativeTexts,
+    canRetry,
+    retrying,
+    onRetry: canRetry ? () => void retryFailedTurn(selectedId, turn.id) : null
+  });
 }
 
 export function scheduleMessages() {
@@ -137,6 +187,10 @@ export function renderMessages(keepScroll = true) {
     children.push(source);
   }
   const lastRealTurn = [...sorted].reverse().find(turn => turns.has(turn.id));
+  const currentBackend = typeof activeBackend === "function" ? activeBackend() : "codex";
+  const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
+    ? computeRetryChainState(sorted, currentBackend)
+    : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(sessionPlan);
   loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []));
@@ -150,6 +204,7 @@ export function renderMessages(keepScroll = true) {
     children.push(load);
   }
   for (const turn of sorted) {
+    if (hiddenTurnIds.has(turn.id)) continue;
     const group = renderedTurns.get(turn.id) || element("section", "turn"), items = [];
     group.dataset.turnId = turn.id; renderedTurns.set(turn.id, group); turnKeys.add(turn.id);
     let historyLoad = null;
@@ -158,19 +213,17 @@ export function renderMessages(keepScroll = true) {
         || historyLoadButton("加载更早的过程记录", () => void loadHistory(true, selectionVersion, turn.id), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
-    const nativeErrorTexts = nativeTurnErrorTexts(turn.error);
-    const turnItems = turn.items || [], finalIndex = finalMessageIndex(turn),
-      turnRunning = turn === lastRealTurn && turn.status === "inProgress"
-        && (thread == null || isActiveThread());
+    const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
+    const isDuplicateAgyErrorMessage = item => item?.type === "agentMessage"
+      && turn.error?.source === "antigravity"
+      && !!nativeErrorTexts?.includes(textContent(item));
+    const turnItems = turn.items || [];
+    const finalIndex = finalMessageIndex(turn, { ignoreItem: isDuplicateAgyErrorMessage });
+    const turnRunning = turn === lastRealTurn && turn.status === "inProgress"
+      && (thread == null || isActiveThread());
     for (const item of turnItems) itemKeys.add(`${turn.id}:${item.id}`);
     const renderMessage = (item, inActivity = false) => {
       const key = `${turn.id}:${item.id}`, cached = renderedItems.get(key);
-      // 历史 ERROR_MESSAGE 是过程记录；原样展示并使用该条记录自己的时间，不冒充整轮失败或结束时间。
-      const recordedErrorTexts = item.type === "error" ? nativeTurnErrorTexts(item) : null;
-      // 原生已把同一错误作为正文返回时也按纯文本展示，不能因 Markdown 渲染改变空格、换行或标签内容。
-      const nativeErrorText = item.type === "agentMessage" && nativeErrorTexts?.includes(textContent(item))
-        ? textContent(item) : null;
-      const nativeError = recordedErrorTexts !== null || nativeErrorText !== null;
       const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === turnItems.at(-1));
       const editing = item.type === "userMessage" && editingMessage?.threadId === selectedId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item)
@@ -178,20 +231,17 @@ export function renderMessages(keepScroll = true) {
       const relatedEnabled = subagentsEnabled();
       // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。
       const mediaVersion = itemMediaReadVersion(item);
-      const node = cached?.item === item && cached.nativeError === nativeError
+      const node = cached?.item === item
         && cached.inActivity === inActivity && cached.running === running
         && cached.editing === editing && cached.skillKey === skillKey && cached.markdownVersion === markdownRenderVersion
         && cached.relatedViewKind === relatedViewKind && cached.relatedEnabled === relatedEnabled
         && cached.mediaVersion === mediaVersion
-        ? cached.node : nativeError ? renderTurnError(
-          recordedErrorTexts ? item : turn.error,
-          recordedErrorTexts ? { turnCompletedAtMs: item.recordedAtMs } : turn,
-          recordedErrorTexts || [nativeErrorText])
-          : renderItem(item, cached?.item.type === item.type && !cached.nativeError ? cached.node : null, inActivity, running);
+        ? cached.node
+        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running);
       node.dataset.key = key;
-      renderedItems.set(key, { item, node, nativeError, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion, markdownVersion: markdownRenderVersion });
+      renderedItems.set(key, { item, node, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion, markdownVersion: markdownRenderVersion });
       if (editing) node.messageActionBinding?.dispose();
-      else if (!nativeError && (item.type === "userMessage" || item.type === "agentMessage")) {
+      else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = selectedId;
         renderMessageActions(node, item, {
           threadId, inActivity, readOnly: threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId),
@@ -235,6 +285,7 @@ export function renderMessages(keepScroll = true) {
       }
       const item = turnItems[index];
       if (index === finalIndex) continue;
+      if (isDuplicateAgyErrorMessage(item)) continue;
       // 用户要求 Claude 压缩从开始就位于正确位置；同一锚点的运行、未知与终态共用尾部事件区。
       if ((finalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, turnItems, index)
           || afterTurnEvents[0]?.backend === "claude" && transcriptEventTypes.has(item.type)) {
@@ -258,9 +309,10 @@ export function renderMessages(keepScroll = true) {
     if (historyLoad && historyGap === turnItems.length) content.push({ historyLoad });
     const activeFlags = thread?.status?.status?.activeFlags || thread?.status?.activeFlags || [];
     // 轮次开始事件可能先于用户消息；空活动占位须等本轮用户消息可见后再出现。
+    // 例外：Codex 空输入原位重试轮次没有 userMessage，启动后须立即显示处理中占位，避免短暂空白。
     const awaitingClaude = turn === lastRealTurn && claudeTurnAwaitingStart(turn);
     if ((turnRunning || awaitingClaude) && finalIndex < 0 && !content.at(-1)?.work
-        && turnItems.some(item => item.type === "userMessage")
+        && (turnItems.some(item => item.type === "userMessage") || continuationTurnIds.has(turn.id))
         && !compactionLocked() && !thread?.requests?.length
         && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)))
       content.push({ work: [], collapsible: false });
@@ -289,11 +341,14 @@ export function renderMessages(keepScroll = true) {
       const editedFiles = renderEditedFiles(turn, group.querySelector(":scope > .edited-files-card"));
       if (editedFiles) items.push(editedFiles);
     }
-    // 同一原生提示已作为正文返回时只保留该条正文，不能再附加一份最终错误。
-    if (turn.error) {
-      const nativeTexts = nativeErrorTexts?.filter(text =>
-        !turnItems.some(item => item.type === "agentMessage" && textContent(item) === text));
-      if (!nativeTexts || nativeTexts.length) items.push(renderTurnError(turn.error, turn, nativeTexts));
+    // 三实例终态错误统一采用无边框扁平提示；已被后续原位重试接替或折叠的失败轮次不再展示旧错误。
+    if (turn.error && !suppressedErrorTurnIds.has(turn.id)) {
+      const existingNotice = group.querySelector?.(":scope > .turn-error-notice") || null;
+      items.push(renderTurnError(turn.error, turn, {
+        nativeTexts: nativeErrorTexts,
+        canRetry: canRetryFailedTurn(turn, lastRealTurn, currentBackend),
+        existing: existingNotice
+      }));
     }
     // 原生已结束但没有回复时保留已接收消息，结束等待提示；不把未知的结束原因说成用户主动停止。
     // 出字前停止由连接端按终端输入框确认为原生撤回（Rust _nativeWithdrawn）：原文回到原版终端输入框，不进入对话。
@@ -326,7 +381,25 @@ export function renderMessages(keepScroll = true) {
     reconcileChildren(group, items);
     if (items.length) children.push(group);
   }
-  if (!sorted.length) children.push(creating ? welcomeNode()
+  // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。
+  const inlineError = (typeof creating === "undefined" || !creating) && selectedId && !isActiveThread()
+    && typeof threadInlineError === "function"
+    ? threadInlineError(selectedId) : null;
+  if (inlineError && typeof renderTurnErrorNotice === "function") {
+    const existingInlineSection = root.querySelector?.(":scope > .turn-inline-error") || null;
+    const existingInlineNotice = existingInlineSection?.querySelector?.(":scope > .turn-error-notice") || null;
+    const inlineSig = typeof turnErrorSignature === "function"
+      ? turnErrorSignature(inlineError, { canRetry: false, retrying: false }) : "";
+    if (existingInlineSection && existingInlineNotice && inlineSig && existingInlineNotice.dataset?.errorSignature === inlineSig) {
+      children.push(existingInlineSection);
+    } else {
+      const inlineSection = existingInlineSection || element("section", "turn turn-inline-error");
+      inlineSection.dataset.inlineError = "true";
+      inlineSection.replaceChildren(renderTurnErrorNotice(inlineError, { canRetry: false }));
+      children.push(inlineSection);
+    }
+  }
+  if (!sorted.length && !inlineError) children.push(creating ? welcomeNode()
     : selectedId && (!historyInitialized || historyError) ? historyPlaceholder()
     : element("div", "empty-conversation", "此会话暂无消息。"));
   reconcileChildren(root, children);

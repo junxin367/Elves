@@ -7,6 +7,7 @@ import { icon } from "../../ui/icons.js";
 import { messageEditor } from "../../core/actions.js";
 import { selectedId } from "../../core/state.js";
 import { transcriptEventTypes } from "../conversation/transcript-events.js";
+import { appendLinkedText, renderActivityErrorItem } from "../conversation/turn-error.js";
 import { genericToolPresentation, reconcileChildren, renderTranscriptEvent } from "./item-presentation.js";
 import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
@@ -92,17 +93,53 @@ export function renderItem(item, previous, inActivity = false, running = false) 
   const reconnect = item.type === "error" && typeof item.message === "string"
     ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i) : null;
   if (reconnect) {
+    const description = typeof item.additionalDetails === "string" ? item.additionalDetails.trim() : "";
+    if (!description) {
+      const row = previous?.tagName === "DIV" && previous.classList.contains("reconnecting-status")
+        ? previous : element("div", "reconnecting-status muted");
+      row.className = "reconnecting-status muted is-plain";
+      row.textContent = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
+      return row;
+    }
     const node = previous?.tagName === "DETAILS" && previous.classList.contains("reconnecting-status")
       ? previous : element("details");
     node.className = "reconnecting-status muted";
-    const summary = element("summary", "", `正在重新连接 ${reconnect[1]}/${reconnect[2]}`);
+    const summaryText = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
+    const existingSummary = node.querySelector?.(":scope > summary") || null;
+    const existingDetail = node.querySelector?.(":scope > .reconnecting-error") || null;
+    if (existingSummary && existingDetail && existingSummary.dataset.reconnectLabel === summaryText
+        && existingDetail.dataset.reconnectDetail === description) {
+      return node;
+    }
+    if (existingSummary && existingDetail) {
+      // 原位更新摘要与错误说明，不重建 <details> 子树，保护用户展开后的焦点与文本选择。
+      const textNode = existingSummary.firstChild;
+      if (textNode && textNode.nodeType === 3) textNode.nodeValue = summaryText;
+      else {
+        const chevron = icon("chevron");
+        chevron.classList.add("reconnecting-chevron");
+        existingSummary.replaceChildren(summaryText, chevron);
+      }
+      existingSummary.dataset.reconnectLabel = summaryText;
+      if (existingDetail.dataset.reconnectDetail !== description) {
+        existingDetail.replaceChildren();
+        appendLinkedText(existingDetail, description);
+        existingDetail.dataset.reconnectDetail = description;
+      }
+      return node;
+    }
+    const summary = element("summary", "", summaryText);
+    summary.dataset.reconnectLabel = summaryText;
     const chevron = icon("chevron");
     chevron.classList.add("reconnecting-chevron");
     summary.append(chevron);
-    const description = typeof item.additionalDetails === "string" ? item.additionalDetails.trim() : "";
-    node.replaceChildren(summary, ...(description ? [element("pre", "reconnecting-error", description)] : []));
+    const detail = element("div", "reconnecting-error");
+    appendLinkedText(detail, description);
+    detail.dataset.reconnectDetail = description;
+    node.replaceChildren(summary, detail);
     return node;
   }
+  if (item.type === "error") return renderActivityErrorItem(item, previous);
   if (item.type === "imageView") return renderImageViewItem(item, previous);
   const skillRead = skillReadInfo(item);
   if (skillRead) return renderSkillReadItem(item, previous, skillRead);

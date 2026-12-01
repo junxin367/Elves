@@ -958,6 +958,62 @@ impl Projection {
                 thread["hasUnreadTurn"] =
                     json!(!frame["params"]["readState"]["firstUnread"].is_null());
             }
+            "error" => {
+                let error_payload = if frame["params"]["error"].is_object() {
+                    &frame["params"]["error"]
+                } else {
+                    &frame["params"]
+                };
+                let will_retry = frame["params"]["willRetry"] == true
+                    || frame["params"]["will_retry"] == true
+                    || error_payload["willRetry"] == true
+                    || error_payload["will_retry"] == true;
+                if !will_retry && super::queue_gate::native_terminal_error(error_payload) {
+                    let turn_id = frame["params"]["turnId"]
+                        .as_str()
+                        .or_else(|| frame["params"]["turn"]["id"].as_str())
+                        .or_else(|| error_payload["turnId"].as_str())
+                        .unwrap_or("");
+                    let matches_active = self
+                        .active
+                        .get(&id)
+                        .is_some_and(|active| turn_id.is_empty() || active == turn_id);
+                    if matches_active {
+                        // 终态错误可能独立于 turn/completed 到达；释放当前活跃轮次，避免重试被永久 409 锁死。
+                        self.active.remove(&id);
+                        self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
+                            json!({"type":"idle"});
+                        self.priority_runtime_changed();
+                    }
+                    if !turn_id.is_empty() {
+                        // 终态错误通知到达时立即锚定队列结果为失败，防止后续迟到或缺失完成事件把错误当正常回复续发。
+                        self.queue_turn_outcomes.insert(
+                            id.clone(),
+                            json!({
+                                "turnId": turn_id,
+                                "status": "failed",
+                                "recoveryCheck": frame["_queueRecoveryCheck"] == true
+                            }),
+                        );
+                        if matches_active || !self.active.contains_key(&id) {
+                            let synthetic_turn = json!({
+                                "id": turn_id,
+                                "status": "failed",
+                                "error": error_payload,
+                            });
+                            let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
+                            thread["lastTurnOutcome"] = json!({
+                                "turnId": turn_id,
+                                "status": "failed",
+                                "kind": turn_outcome_kind(&synthetic_turn),
+                                "error": error_payload,
+                                "completedAtMs": frame["params"]["completedAtMs"].as_u64()
+                            });
+                            thread["hasUnreadTurn"] = json!(true);
+                        }
+                    }
+                }
+            }
             "turn/started" => {
                 if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
                     if self.generation_timings.get(&id).is_none_or(|timing| timing.turn_id != turn_id)
@@ -996,16 +1052,45 @@ impl Projection {
                     self.threads.entry(id.clone()).or_insert_with(|| json!({}))["status"] =
                         json!({"type":"idle"});
                 }
-                let turn_status = if !turn["error"].is_null() {
+                let prior_failed_error = turn["error"].is_null().then(|| {
+                    let prior_outcome = self
+                        .threads
+                        .get(&id)
+                        .and_then(|t| t.get("lastTurnOutcome"))
+                        .filter(|o| o["turnId"] == turn["id"] && o["status"] == "failed");
+                    let prior_queue_failed = self.queue_turn_outcomes.get(&id).is_some_and(|o| {
+                        o["turnId"] == turn["id"] && o["status"] == "failed"
+                    });
+                    if prior_outcome.is_some() || prior_queue_failed {
+                        Some(
+                            prior_outcome
+                                .map(|o| o["error"].clone())
+                                .unwrap_or(Value::Null),
+                        )
+                    } else {
+                        None
+                    }
+                }).flatten();
+                let effective_error = if !turn["error"].is_null() {
+                    turn["error"].clone()
+                } else {
+                    prior_failed_error.clone().unwrap_or(Value::Null)
+                };
+                let turn_status = if !effective_error.is_null() || prior_failed_error.is_some() {
                     "failed"
                 } else {
                     turn["status"].as_str().unwrap_or("completed")
                 };
+                let mut turn_for_kind = turn.clone();
+                if !effective_error.is_null() {
+                    turn_for_kind["error"] = effective_error.clone();
+                    turn_for_kind["status"] = json!("failed");
+                }
                 let outcome = json!({
                     "turnId": turn["id"],
                     "status": turn_status,
-                    "kind": turn_outcome_kind(turn),
-                    "error": turn["error"],
+                    "kind": turn_outcome_kind(&turn_for_kind),
+                    "error": effective_error,
                     "completedAtMs": frame["params"]["completedAtMs"]
                         .as_u64()
                         .or_else(|| turn["completedAtMs"].as_u64())
@@ -1040,10 +1125,10 @@ impl Projection {
                     id.clone(),
                     json!({
                         "turnId":frame["params"]["turn"]["id"],
-                        "status":if frame["params"]["turn"]["error"].is_null() {
-                            frame["params"]["turn"]["status"].clone()
-                        } else {
+                        "status":if turn_status == "failed" {
                             json!("failed")
+                        } else {
+                            frame["params"]["turn"]["status"].clone()
                         },
                         "recoveryCheck":frame["_queueRecoveryCheck"] == true
                     }),
@@ -1272,26 +1357,264 @@ fn turn_outcome_kind(turn: &Value) -> &'static str {
     }
 }
 
-fn error_status_code(error: &Value) -> Option<u16> {
-    [
+pub(super) fn error_status_code(error: &Value) -> Option<u16> {
+    let parse_code = |value: &Value| -> Option<u16> {
+        let code = value
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .or_else(|| value.as_str()?.trim().parse::<u16>().ok())?;
+        (400..=599).contains(&code).then_some(code)
+    };
+    if let Some(code) = [
+        "/upstreamStatusCode",
         "/statusCode",
         "/status_code",
         "/httpStatusCode",
         "/http_status_code",
-        "/code",
         "/error/statusCode",
         "/error/status_code",
+        "/error/status",
+        "/codexErrorInfo/httpConnectionFailed/httpStatusCode",
+        "/codexErrorInfo/responseStreamConnectionFailed/httpStatusCode",
+        "/codexErrorInfo/responseStreamDisconnected/httpStatusCode",
+        "/codexErrorInfo/responseTooManyFailedAttempts/httpStatusCode",
+        "/codex_error_info/http_connection_failed/http_status_code",
+        "/codex_error_info/response_stream_connection_failed/http_status_code",
+        "/codex_error_info/response_stream_disconnected/http_status_code",
         "/codex_error_info/response_too_many_failed_attempts/http_status_code",
+        "/code",
     ]
     .iter()
     .filter_map(|pointer| error.pointer(pointer))
-    .find_map(|value| {
-        value
-            .as_u64()
-            .and_then(|value| u16::try_from(value).ok())
-            .or_else(|| value.as_str()?.trim().parse::<u16>().ok())
-    })
+    .find_map(parse_code)
+    {
+        return Some(code);
+    }
+    if let Some(message) = error["message"].as_str() {
+        let trimmed = message.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("API Error:")
+            .or_else(|| trimmed.strip_prefix("API error:"))
+            .map(str::trim_start)
+        {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 3
+                && let Ok(code) = digits.parse::<u16>()
+                && (400..=599).contains(&code)
+            {
+                return Some(code);
+            }
+        }
+        if trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            for pointer in [
+                "/statusCode",
+                "/status_code",
+                "/status",
+                "/error/statusCode",
+                "/error/status_code",
+                "/error/status",
+            ] {
+                if let Some(code) = parsed.pointer(pointer).and_then(parse_code) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
 }
+
+/// 仅 Codex 的限额限制（429 / usageLimitExceeded）与服务器过载（529 / serverOverloaded / policyCapacityUnavailable）
+/// 允许通过空输入 `turn/start (input: [])` 原位重试；鉴权、计费余额不足、上下文、地区限制、模型不存在及通用失败均不允许。
+/// 与前端 `assets/harness/features/conversation/turn-error.js` 的 `isRetryableTurnError` 保持一致。
+pub(super) fn is_retryable_turn_error(error: &Value) -> bool {
+    if !error.is_object() {
+        return false;
+    }
+    let message = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    let details = error["additionalDetails"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let error_code = error["errorCode"]
+        .as_str()
+        .or_else(|| error["error"]["type"].as_str())
+        .or_else(|| error["error"]["code"].as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let combined = format!("{message}\n{details}\n{error_code}");
+    // 明确属于鉴权、计费余额不足、订阅受限、地区限制或上下文超限的失败，即便伴随 429 也不允许重试。
+    if matches!(
+        error_code.as_str(),
+        "authentication_failed"
+            | "authentication_error"
+            | "billing_error"
+            | "subscription_required"
+            | "permission_error"
+            | "forbidden"
+            | "insufficient_quota"
+    ) || [
+        "unsupported_country_region_territory",
+        "country, region, or territory not supported",
+        "region not supported",
+        "authentication required",
+        "authentication_error",
+        "invalid_api_key",
+        "invalid api key",
+        "unauthorized",
+        "subscription_required",
+        "credit balance is too low",
+        "insufficient_quota",
+        "insufficient quota",
+        "insufficient_balance",
+        "insufficient balance",
+        "insufficient_credits",
+        "insufficient credits",
+        "context window",
+        "context_window_exceeded",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+    {
+        return false;
+    }
+    let code = error_status_code(error);
+    if matches!(code, Some(400 | 401 | 402 | 403 | 404 | 413 | 422)) {
+        return false;
+    }
+    if matches!(code, Some(429 | 529)) {
+        return true;
+    }
+    let info = error
+        .get("codexErrorInfo")
+        .or_else(|| error.get("codex_error_info"));
+    if let Some(info) = info {
+        let variant = info.as_str().or_else(|| {
+            info.as_object()
+                .and_then(|map| map.keys().next().map(String::as_str))
+        });
+        if let Some(variant) = variant {
+            let lower = variant.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "usagelimitexceeded"
+                    | "usage_limit_exceeded"
+                    | "serveroverloaded"
+                    | "server_overloaded"
+                    | "policycapacityunavailable"
+                    | "policy_capacity_unavailable"
+            ) {
+                return true;
+            }
+            if matches!(
+                lower.as_str(),
+                "contextwindowexceeded"
+                    | "context_window_exceeded"
+                    | "unauthorized"
+                    | "badrequest"
+                    | "bad_request"
+                    | "sandboxerror"
+                    | "sandbox_error"
+            ) {
+                return false;
+            }
+        }
+    }
+    [
+        "usage limit",
+        "usage_limit",
+        "usage-limit",
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "ratelimit",
+        "too many requests",
+        "server overloaded",
+        "server_overloaded",
+        "server-overloaded",
+        "overloaded_error",
+        "temporarily overloaded",
+        "capacity unavailable",
+        "capacity_unavailable",
+        "capacity-unavailable",
+        "capacity exhausted",
+        "capacity_exhausted",
+        "capacity-exhausted",
+        "quota exceeded",
+        "quota_exceeded",
+        "quota-exceeded",
+        "quota exhausted",
+        "quota_exhausted",
+        "quota-exhausted",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+#[cfg(test)]
+#[test]
+fn error_status_code_and_retryable_classification_cover_camel_and_snake_case() {
+    assert_eq!(
+        error_status_code(&json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":529}}})),
+        Some(529)
+    );
+    assert_eq!(
+        error_status_code(&json!({"codex_error_info":{"response_stream_disconnected":{"http_status_code":429}}})),
+        Some(429)
+    );
+    assert_eq!(error_status_code(&json!({"code":-32603})), None);
+    assert!(is_retryable_turn_error(&json!({"statusCode":429,"message":"rate limit"})));
+    assert!(is_retryable_turn_error(&json!({"codexErrorInfo":"serverOverloaded","message":"overloaded"})));
+    assert!(is_retryable_turn_error(&json!({"codexErrorInfo":"policyCapacityUnavailable","message":"capacity"})));
+    assert!(!is_retryable_turn_error(&json!({"statusCode":401,"message":"unauthorized"})));
+    assert!(!is_retryable_turn_error(&json!({"statusCode":403,"message":"unsupported_country_region_territory"})));
+    assert!(!is_retryable_turn_error(&json!({"codexErrorInfo":"contextWindowExceeded","message":"context"})));
+    assert!(!is_retryable_turn_error(&json!({"message":"connection reset by peer"})));
+    assert!(
+        !is_retryable_turn_error(&json!({"statusCode":429,"message":"You exceeded your current quota: insufficient_quota"})),
+        "计费余额不足(insufficient_quota)即便带 429 也不允许原位重试"
+    );
+    assert_eq!(
+        error_status_code(&json!({"message":"{\"error\":{\"status\":529,\"message\":\"Overloaded\"}}"})),
+        Some(529)
+    );
+    assert!(is_retryable_turn_error(&json!({"message":"{\"error\":{\"status\":429,\"message\":\"rate_limit exceeded\"}}"})));
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_error_clears_active_and_blank_turn_completed_does_not_overwrite_failed() {
+    let mut projection = Projection::default();
+    projection.ingest(json!({"method":"turn/started","params":{"threadId":"t1","turn":{"id":"turn-1"}}}));
+    assert_eq!(projection.active.get("t1").map(String::as_str), Some("turn-1"));
+
+    projection.ingest(json!({
+        "method": "error",
+        "params": {
+            "threadId": "t1",
+            "turnId": "turn-1",
+            "willRetry": false,
+            "error": {"statusCode": 429, "message": "usage limit reached"}
+        }
+    }));
+    assert!(!projection.active.contains_key("t1"), "终态错误须释放 active 锁");
+    assert_eq!(projection.threads["t1"]["status"]["type"], "idle");
+    assert_eq!(projection.queue_turn_outcomes["t1"]["status"], "failed");
+
+    // 紧随其后到达的空白 turn/completed 不能擦除已记录的 failed 结果。
+    projection.ingest(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "t1",
+            "turn": {"id": "turn-1", "status": "completed", "error": null}
+        }
+    }));
+    assert_eq!(projection.queue_turn_outcomes["t1"]["status"], "failed");
+    assert_eq!(projection.threads["t1"]["lastTurnOutcome"]["status"], "failed");
+    assert_eq!(projection.threads["t1"]["lastTurnOutcome"]["error"]["statusCode"], 429);
+}
+
 #[cfg(test)]
 #[test]
 fn recent_priority_uses_native_activity_without_replaying_completed_rounds() {

@@ -114,6 +114,35 @@ impl Data {
         );
     }
 
+    pub(super) fn pause_queue_on_terminal_error(&mut self, id: &str, turn: &str) -> bool {
+        if !self.has_queue(id) {
+            return false;
+        }
+        let gate = self.queue_gates.get(id).cloned();
+        if !turn.is_empty() {
+            // 迟到的旧轮次错误不能误暂停已切换到新轮次的队列。
+            if let Some(expected) = gate.as_ref().and_then(|g| g.turn_id.as_deref())
+                && expected != turn
+            {
+                return false;
+            }
+            if self.finish_queue(id, turn, "failed") {
+                return true;
+            }
+            if gate.as_ref().is_none_or(|g| g.phase != "paused") {
+                return self.pause_queue(id, INTERRUPTED_END);
+            }
+            return false;
+        }
+        if gate
+            .as_ref()
+            .is_none_or(|g| matches!(g.phase.as_str(), "waiting" | "recovering"))
+        {
+            return self.pause_queue(id, INTERRUPTED_END);
+        }
+        false
+    }
+
     pub(super) fn finish_queue(&mut self, id: &str, turn: &str, status: &str) -> bool {
         let Some(gate) = self.queue_gates.get(id) else {
             return false;
@@ -185,13 +214,15 @@ impl CodexHarness {
 
     pub(super) async fn observe_queue_lifecycle(&self, frame: &Value) -> anyhow::Result<bool> {
         let method = frame["method"].as_str().unwrap_or("");
-        // 原生 error.willRetry=true 仍属于当前轮次；只等原生终态，不在远程层重放 turn/start。
+        // 原生 error.willRetry=true 仍属于当前轮次；终态 error（willRetry!=true）必须立即暂停队列，
+        // 不能把报错轮次当作正常回复继续派发后续排队消息。
         if !matches!(
             method,
             "turn/started"
                 | "turn/completed"
                 | "item/started"
                 | "item/completed"
+                | "error"
                 | "harness/disconnected"
         ) || frame.get("id").is_some()
         {
@@ -231,6 +262,7 @@ impl CodexHarness {
         let turn = frame["params"]["turn"]["id"]
             .as_str()
             .or_else(|| frame["params"]["turnId"].as_str())
+            .or_else(|| frame["params"]["error"]["turnId"].as_str())
             .unwrap_or("");
         let compacting = store.data.queue_gates.get(id).is_some_and(|gate| {
             gate.kind == "compaction" && !matches!(gate.phase.as_str(), "ready" | "paused")
@@ -239,6 +271,20 @@ impl CodexHarness {
             && (frame["params"]["item"]["type"] != "contextCompaction" || !compacting)
         {
             return Ok(false);
+        }
+        if method == "error" {
+            let error_payload = if frame["params"]["error"].is_object() {
+                &frame["params"]["error"]
+            } else {
+                &frame["params"]
+            };
+            let will_retry = frame["params"]["willRetry"] == true
+                || frame["params"]["will_retry"] == true
+                || error_payload["willRetry"] == true
+                || error_payload["will_retry"] == true;
+            if will_retry || !native_terminal_error(error_payload) {
+                return Ok(false);
+            }
         }
         let paused = store.commit(|data| {
             Ok(match method {
@@ -253,6 +299,11 @@ impl CodexHarness {
                         "failed"
                     }
                 }),
+                "error" => {
+                    // 终态错误通知可能早于或独立于 turn/completed 到达；仅针对当前轮次或等待态暂停队列，
+                    // 绝不把错误轮次当正常回复续发，也不让旧轮次迟到错误误暂停新队列。
+                    data.pause_queue_on_terminal_error(id, turn)
+                }
                 "item/completed" => data.finish_queue(
                     id,
                     turn,
@@ -429,10 +480,12 @@ impl CodexHarness {
                 .await?;
             return Ok(false);
         }
-        if matches!(
-            turn["status"].as_str(),
-            Some("failed" | "interrupted" | "cancelled" | "canceled")
-        ) {
+        if !turn["error"].is_null()
+            || matches!(
+                turn["status"].as_str(),
+                Some("failed" | "interrupted" | "cancelled" | "canceled")
+            )
+        {
             return self.pause_recovered_queue(id, INTERRUPTED_END, &gate).await;
         }
         if turn["status"] != "completed"
@@ -568,16 +621,26 @@ async fn rollout_completed(path: &Path, target: &str, queued_at: u64) -> anyhow:
     Ok(target_started && completed && last_started.as_deref() == Some(target))
 }
 
-fn native_terminal_error(payload: &Value) -> bool {
+pub(super) fn native_terminal_error(payload: &Value) -> bool {
     if payload["willRetry"] == true || payload["will_retry"] == true {
         return false;
     }
-    let info = &payload["codex_error_info"];
+    let info = payload
+        .get("codex_error_info")
+        .filter(|value| !value.is_null())
+        .or_else(|| payload.get("codexErrorInfo"))
+        .unwrap_or(&Value::Null);
     // 与原生 ErrorEvent.affects_turn_status 一致：回退失败和不可引导提示不改变当前轮次的成功状态。
     !matches!(
         info.as_str(),
-        Some("thread_rollback_failed" | "active_turn_not_steerable")
+        Some(
+            "thread_rollback_failed"
+                | "threadRollbackFailed"
+                | "active_turn_not_steerable"
+                | "activeTurnNotSteerable"
+        )
     ) && info.get("active_turn_not_steerable").is_none()
+        && info.get("activeTurnNotSteerable").is_none()
 }
 
 #[cfg(test)]
@@ -775,6 +838,16 @@ mod tests {
     }
 
     #[test]
+    fn terminal_error_classification_accepts_camel_and_snake_case_and_ignores_retries() {
+        assert!(!native_terminal_error(&json!({"willRetry":true,"message":"Reconnecting 1/5"})));
+        assert!(!native_terminal_error(&json!({"will_retry":true,"message":"Reconnecting 1/5"})));
+        assert!(!native_terminal_error(&json!({"codexErrorInfo":"activeTurnNotSteerable"})));
+        assert!(!native_terminal_error(&json!({"codexErrorInfo":"threadRollbackFailed"})));
+        assert!(native_terminal_error(&json!({"willRetry":false,"codexErrorInfo":"usageLimitExceeded","message":"limit"})));
+        assert!(native_terminal_error(&json!({"message":"generic terminal failure"})));
+    }
+
+    #[test]
     fn compaction_on_the_completed_turn_keeps_its_own_completion_boundary() {
         let mut data = Data::default();
         data.queues.insert(
@@ -800,5 +873,37 @@ mod tests {
         assert_eq!(data.queue_gates["thread"].phase, "waiting");
         data.finish_queue("thread", "A", "completed");
         assert_eq!(data.queue_gates["thread"].phase, "ready");
+    }
+
+    #[test]
+    fn terminal_error_pauses_matching_turn_without_pausing_newer_turn_on_stale_error() {
+        let mut data = Data::default();
+        data.queues.insert(
+            "thread".into(),
+            vec![Queued {
+                compact: false,
+                id: "queued".into(),
+                payload: json!({}),
+                created_at: 1,
+                device_id: "device".into(),
+                key_id: "key".into(),
+                state: "queued".into(),
+                request_id: None,
+            }],
+        );
+        data.wait_queue("thread", Some("turn-new".into()), false);
+        assert!(
+            !data.pause_queue_on_terminal_error("thread", "turn-stale"),
+            "旧轮次迟到的终态错误不得误暂停新轮次队列"
+        );
+        assert_eq!(data.queue_gates["thread"].phase, "waiting");
+        assert_eq!(data.queues["thread"][0].state, "queued");
+
+        assert!(
+            data.pause_queue_on_terminal_error("thread", "turn-new"),
+            "当前轮次终态错误必须立即暂停队列"
+        );
+        assert_eq!(data.queue_gates["thread"].phase, "paused");
+        assert_eq!(data.queues["thread"][0].state, "paused");
     }
 }

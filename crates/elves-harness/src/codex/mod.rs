@@ -1511,10 +1511,13 @@ impl CodexHarness {
                         }
                         .into();
                     }
-                    if message.compact {
-                        // 压缩失败或结果未知时暂停整个后续队列；删除失败项也不能让后面的消息自行续发。
-                        data.pause_queue(id, "压缩未确认完成，后续操作已暂停；请核对后手动重试");
-                    }
+                    // 任何队列消息派发失败或结果未知时均暂停后续队列，不能让后续排队消息越过出错项继续发出。
+                    let pause_reason = if message.compact {
+                        "压缩未确认完成，后续操作已暂停；请核对后手动重试"
+                    } else {
+                        "队列消息派发失败或结果待核对，后续操作已暂停；请核对后手动重试"
+                    };
+                    data.pause_queue(id, pause_reason);
                 }
             }
             Ok(())

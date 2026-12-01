@@ -35,6 +35,7 @@ import { randomId } from "../../core/util.js";
 import { api } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { renderClaudeControlNotices } from "../claude-notices.js";
+import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
 import { syncClaudeUsage } from "./claude-usage.js";
 import { refitComposerMenus } from "./composer-menus.js";
 import {
@@ -845,6 +846,8 @@ export async function sendMessage() {
     notice("当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。", true);
     return;
   }
+  if (!wasCreating && id && typeof clearThreadInlineError === "function") clearThreadInlineError(id);
+  const sendBackend = wasCreating ? payload.backend : (typeof activeBackend === "function" ? activeBackend() : "codex");
   submittedDrafts.set(payload, { ...draft, modelChoice: {
     version: modelChoiceVersion, model: selectedModel, effort: selectedEffort
   } });
@@ -961,11 +964,36 @@ export async function sendMessage() {
       phase: "failure", errorType: error?.name || "Error"
     });
     // 同一请求可能已被原生事件确认；送达核对由原会话状态承载，不追加等待通知。
-    else if (!error.deliveryPending) receiptNotice(owner, error.message, true);
+    else if (!error.deliveryPending) {
+      const code = Number.isSafeInteger(error?.code) ? error.code : null;
+      const msg = typeof error?.message === "string" ? error.message : "";
+      // 排除明确的本地权限/功能拦截（如只读、远程开关关闭、暂存限制），仅把真实鉴权/订阅/地区/CLI 失败纳入 04b 内联错误。
+      const isLocalPolicyReject = code === 403 && /只读|暂存|远程|未开启|已关闭|不支持|无权/u.test(msg);
+      // 场景 04b：已有会话发送遇到鉴权失效、余额/订阅受限、地区限制或 CLI 启动/退出失败时，
+      // 统一在会话消息流末尾渲染与终态一致的无边框错误提示（草稿保留，不伪造上游 HTTP 码前缀），不再只闪现红色 Toast。
+      const isInlineSessionFailure = !wasCreating && action === "send" && !!id && !isLocalPolicyReject
+        && (
+          [401, 402, 403, 500, 502, 503, 504].includes(code)
+          || /authentication|unauthorized|forbidden|not\s+logged\s+in|subscription_required|billing|credit\s+balance|unsupported_country_region_territory|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(msg)
+        );
+      if (isInlineSessionFailure && typeof setThreadInlineError === "function") {
+        setThreadInlineError(id, {
+          source: sendBackend,
+          message: msg || (code ? `HTTP ${code}` : "发送失败"),
+          ...(code ? { statusCode: code } : {}),
+          statusCodeSource: "localFallback",
+          inlineSendFailure: true
+        });
+        if (typeof scheduleMessages === "function") scheduleMessages();
+      } else {
+        receiptNotice(owner, error.message, true);
+      }
+    }
   } finally {
     timing?.flush();
     finishSendDisplay(sendDisplay);
     finishActivity(); updateComposer();
+    if (typeof scheduleMessages === "function" && selectedId) scheduleMessages();
   }
 }
 export async function stopGeneration() {

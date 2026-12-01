@@ -334,6 +334,23 @@ impl CodexHarness {
         id: &str,
         params: &mut Value,
     ) -> anyhow::Result<()> {
+        self.apply_fast_to_turn_inner(id, params, false).await
+    }
+
+    pub(super) async fn apply_fast_to_turn_for_retry(
+        &self,
+        id: &str,
+        params: &mut Value,
+    ) -> anyhow::Result<()> {
+        self.apply_fast_to_turn_inner(id, params, true).await
+    }
+
+    async fn apply_fast_to_turn_inner(
+        &self,
+        id: &str,
+        params: &mut Value,
+        allow_cached_catalog_fallback: bool,
+    ) -> anyhow::Result<()> {
         if !self.fast_preference(id).await {
             let selected = if params["serviceTier"].is_string() {
                 params["serviceTier"].clone()
@@ -382,7 +399,13 @@ impl CodexHarness {
             let detail = self.thread(&json!({"threadId":id})).await?;
             required(&detail["thread"], "model")?.to_owned()
         };
-        let catalog = self.models(&json!({"forceReload":true})).await?;
+        // 用户手动原位重试常发生在上游拥堵或限流期：直接优先复用已缓存目录与可用性核验，
+        // 避免先调用 forceReload=true 把有效缓存清空后再因瞬态 RPC 失败触发 409。
+        let catalog = if allow_cached_catalog_fallback {
+            self.models(&json!({"forceReload": false})).await?
+        } else {
+            self.models(&json!({"forceReload": true})).await?
+        };
         // 当前请求模型优先于保存开关时的模型；切换到非 GPT/未知模型时不得继承 Fast。
         let Some(tier) = fast_tier(&catalog, &name) else {
             if params["serviceTier"].is_null()
@@ -392,7 +415,14 @@ impl CodexHarness {
             }
             return Ok(());
         };
-        if catalog["fastModeAvailability"]["available"] != true {
+        let available = &catalog["fastModeAvailability"]["available"];
+        if *available != true {
+            // 原位重试遇到瞬态不可确认（available 为 null，而非明确 false）时，保守回退 default 继续重试；
+            // 明确不可用（false）或普通发送仍按原约束返回 409。
+            if allow_cached_catalog_fallback && available.is_null() {
+                params["serviceTier"] = json!("default");
+                return Ok(());
+            }
             return Err(error(
                 409,
                 "Fast 暂不可用，消息尚未发送；请关闭 Fast 后重试",

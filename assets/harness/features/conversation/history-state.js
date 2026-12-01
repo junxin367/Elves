@@ -2,8 +2,8 @@
 
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { selectedId, selectionVersion, turns } from "../../core/state.js";
-import { isActiveThread } from "../session/capabilities.js";
+import { selectedId, selectionVersion, session, turns } from "../../core/state.js";
+import { isActiveThread, privateInputScope } from "../session/capabilities.js";
 
 export let historyLoadFrame = null, historyScrollTop = 0, historyLoadVisibleItems = false;
 export function setHistoryLoadFrame(value) { return historyLoadFrame = value; }
@@ -16,6 +16,28 @@ export function setMessageFrame(value) { return messageFrame = value; }
 export let followMessages = true;
 export function setFollowMessages(value) { return followMessages = value; }
 export const renderedItems = new Map(), renderedTurns = new Map();
+// 场景 04b：已有会话中因鉴权失效、未登录或 CLI 启动/退出失败导致发送直接被拒时，
+// 在当前会话末尾内联显示与终态错误一致的无边框错误提示（按授权作用域隔离，切会话/删会话/登出/新轮开始时清除）。
+const threadInlineErrors = new Map();
+function threadInlineErrorKey(threadId) {
+  const scope = typeof privateInputScope === "function" ? privateInputScope(session) || "" : "";
+  return `${scope}:${threadId}`;
+}
+export function threadInlineError(threadId) {
+  return typeof threadId === "string" && threadId ? threadInlineErrors.get(threadInlineErrorKey(threadId)) || null : null;
+}
+export function setThreadInlineError(threadId, error) {
+  if (typeof threadId !== "string" || !threadId) return;
+  const key = threadInlineErrorKey(threadId);
+  if (!error) threadInlineErrors.delete(key);
+  else threadInlineErrors.set(key, error);
+}
+export function clearThreadInlineError(threadId) {
+  if (typeof threadId === "string" && threadId) threadInlineErrors.delete(threadInlineErrorKey(threadId));
+}
+export function clearAllThreadInlineErrors() {
+  threadInlineErrors.clear();
+}
 // Claude 的会话清单独立于已加载的正文页；null 表示旧服务未提供，[] 表示明确没有任务。
 export let sessionPlan = null;
 export function setSessionPlan(value) { return sessionPlan = value; }

@@ -42,7 +42,7 @@ import {
   notifiedStatus, notifiedTokenUsage, setNotifiedTokenUsage, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
-  historyError, historyInitialized, historyLoading, historyRequest, latestHistoryReadFailed,
+  clearThreadInlineError, historyError, historyInitialized, historyLoading, historyRequest, latestHistoryReadFailed,
   messageVersion, setHistoryCursor, setHistoryInitialized, setRecentHistoryPage,
   setTranscriptChecking, threadRequest, transcriptChecking
 } from "./history-state.js";
@@ -106,6 +106,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   const project = projectId === undefined ? selectedThreadProjectId() : projectId;
   closePopup();
   if (selectedId || creating) { rememberDraft(); rememberTranscript({ retainView: true }); }
+  if (selectedId && typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
@@ -213,6 +214,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   setRelatedBackPending(!!exitTransition);
   if (!returningToParent && nextRelatedView?.kind !== "side") sessionMenu?.close();
   clearTimeout(relatedMenuTimer); setRelatedMenuTimer(null);
+  if (selectedId && selectedId !== id && typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setPendingSteer(null);

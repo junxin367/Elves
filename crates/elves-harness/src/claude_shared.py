@@ -2125,7 +2125,7 @@ class NativeSession:
                                    f"data:{source['type']};base64,{source['base64']}"}]}}
                 if row.get("type") not in ("user", "assistant", "system", "attachment"):
                     continue
-                if row.get("type") == "system" and row.get("subtype") not in ("turn_duration", "compact_boundary") \
+                if row.get("type") == "system" and row.get("subtype") not in ("turn_duration", "compact_boundary", "api_retry") \
                         and not (row.get("nativeLocalCommand") or row.get("nativeLocalOutput")
                                  or row.get("nativeSystemNotice")):
                     continue
@@ -2168,7 +2168,9 @@ class NativeSession:
                                       ("type", "uuid", "parentUuid", "interruptedMessageId", "nativeToolInterruption",
                                        "nativeSdkInterruption", "toolDenialKind", "sourceToolAssistantUUID", "timestamp", "message", "subtype", "isMeta",
                                        "isCompactSummary", "isVisibleInTranscriptOnly",
-                                       "isApiErrorMessage", "isUnmetered", "apiBlockIndex", "durationMs",
+                                       "isApiErrorMessage", "error", "error_status", "errorStatus", "statusCode",
+                                       "attempt", "max_retries", "maxRetries", "retry_delay_ms", "retryDelayMs",
+                                       "isUnmetered", "apiBlockIndex", "durationMs",
                                        "requestedModel", "effort", "filename", "remote_upload",
                                        "nativeSettingCommand", "nativeSettingOutput", "nativeControlCommand",
                                        "nativeControlOutput", "attachment", "compactMetadata", "nativeEditable", "nativeOffset",
@@ -2196,7 +2198,7 @@ class NativeSession:
                     message = {key: row["message"][key] for key in
                                # 用户要求显示最后实际请求用量；保留原生 usage（含缓存和 iterations），不读取 job 累计 tokens。
                                ("role", "id", "model", "content", "usage", "stop_reason") if key in row["message"]}
-                    if row["type"] == "assistant" and owner and message.get("stop_reason") in ("end_turn", "stop_sequence"):
+                    if row["type"] == "assistant" and row.get("isApiErrorMessage") is not True and owner and message.get("stop_reason") in ("end_turn", "stop_sequence"):
                         self.messages[-1]["nativeReplyTo"] = owner
                     if isinstance(message.get("content"), list):
                         # 展示不需要加密签名和请求诊断；原生文件保留原文，避免把不可见数据反复传到网页。

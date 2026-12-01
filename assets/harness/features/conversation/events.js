@@ -30,7 +30,7 @@ import {
   setStatusVersion, setTokenUsageVersion, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
-  claudeHistoryCursor, completedItem, itemVersions, messageVersion, normalizeDisplayedTurnItems,
+  claudeHistoryCursor, clearThreadInlineError, completedItem, itemVersions, messageVersion, normalizeDisplayedTurnItems,
   normalizeDisplayedUserMessage, orderClaudeHistoryTurns, partialItems, setHistoryCursor,
   followMessages, setMessageVersion, setSessionPlan, turnFieldVersions, turnVersions
 } from "./history-state.js";
@@ -126,6 +126,10 @@ function receiveClaudeHistory(params) {
     const order = orderClaudeHistoryTurns(params.turnIds, version);
     const cursor = claudeHistoryCursor(order);
     if (cursor !== undefined) setHistoryCursor(cursor);
+  }
+  if (!params.preview && !params.metadataOnly && Array.isArray(params.turns) && params.turns.length
+      && typeof clearThreadInlineError === "function") {
+    clearThreadInlineError(id);
   }
   // 正文流只刷新消息；完整原生快照再保存缓存和更新侧栏，避免逐字重复写历史。
   if (params.preview) { if (applied) scheduleMessages(); return; }
@@ -253,20 +257,33 @@ export function receive(event) {
       || error.willRetry === true || error.will_retry === true
       || reconnectMessagePattern.test(message);
     if (!threadId || !turnId || !message) return null;
-    const statusCandidates = [
-      error.statusCode, error.status_code, error.httpStatusCode,
-      typeof error.code === "number" || typeof error.code === "string" ? error.code : null,
-      error.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
-      error.error?.statusCode, error.error?.status_code
-    ];
+    const isLocalFallback = error.statusCodeSource === "localFallback"
+      || (error.source === "antigravity" && typeof error.code === "number" && error.code < 0);
+    const statusCandidates = isLocalFallback
+      ? [error.upstreamStatusCode]
+      : [
+        error.upstreamStatusCode,
+        error.statusCode, error.status_code, error.httpStatusCode, error.http_status_code,
+        error.error?.statusCode, error.error?.status_code, error.error?.status,
+        error.codexErrorInfo?.httpConnectionFailed?.httpStatusCode,
+        error.codexErrorInfo?.responseStreamConnectionFailed?.httpStatusCode,
+        error.codexErrorInfo?.responseStreamDisconnected?.httpStatusCode,
+        error.codexErrorInfo?.responseTooManyFailedAttempts?.httpStatusCode,
+        error.codex_error_info?.http_connection_failed?.http_status_code,
+        error.codex_error_info?.response_stream_connection_failed?.http_status_code,
+        error.codex_error_info?.response_stream_disconnected?.http_status_code,
+        error.codex_error_info?.response_too_many_failed_attempts?.http_status_code,
+        typeof error.code === "number" || typeof error.code === "string" ? error.code : null
+      ];
     const statusCode = statusCandidates.map(value => Number(value))
-      .find(value => Number.isInteger(value) && value >= 100 && value <= 599) || null;
+      .find(value => Number.isInteger(value) && value >= 400 && value <= 599) || null;
     const details = typeof error.additionalDetails === "string" ? error.additionalDetails.trim()
       : typeof params.additionalDetails === "string" ? params.additionalDetails.trim()
         : typeof error.detail === "string" ? error.detail.trim() : "";
     const turnError = {
       ...(typeof error === "object" ? error : {}),
       message,
+      ...(details ? { additionalDetails: details } : {}),
       ...(statusCode ? { statusCode } : {})
     };
     return {
@@ -393,6 +410,7 @@ export function receive(event) {
     }
   }
   if (event.method === "turn/started" && typeof eventThreadId === "string") {
+    if (typeof clearThreadInlineError === "function") clearThreadInlineError(eventThreadId);
     sidebarChanged = applySidebarThreadStarted(eventThreadId, params.turn) || sidebarChanged;
     if (eventThreadId === selectedId && thread && !(thread.lastTurnOutcome?.turnId === params.turn?.id
         && ["completed", "failed", "interrupted"].includes(thread.lastTurnOutcome?.status))) {
@@ -440,6 +458,7 @@ export function receive(event) {
     } else if (!snapshot && typeof id === "string") {
       invalidateBlockingRequests(id, params.requestId, resolved);
     }
+    if (typeof id !== "string" || id === selectedId) scheduleMessages();
     scheduleSidebarRefresh();
     return;
   }
@@ -476,6 +495,7 @@ export function receive(event) {
     return;
   }
   if (event.method === "remote/threadReverted" && typeof eventThreadId === "string") {
+    if (typeof clearThreadInlineError === "function") clearThreadInlineError(eventThreadId);
     if (pending?.action === "send" && pending.payload?.threadId === eventThreadId)
       retiredSendPayloads.add(pending.payload);
     clearSentMessageDisplays(eventThreadId, { retire: true });
@@ -533,8 +553,11 @@ export function receive(event) {
       let turn = turns.get(turnId);
       if (!turn) { turn = { id: turnId, status: "inProgress", items: [] }; turns.set(turnId, turn); }
       if (["turn/started", "turn/completed"].includes(event.method)) {
+        if (typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
         const timing = Object.fromEntries(["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
           .filter(field => Number.isFinite(turn[field])).map(field => [field, turn[field]]));
+        const preservedTerminalError = event.method === "turn/completed" && turn.error && !params.turn?.error
+          ? turn.error : null;
         const items = new Map((turn.items || []).map(item => [item.id, item]));
         for (const item of params.turn?.items || []) {
           const incoming = event.method === "turn/completed" ? { ...item, remoteItemCompleted: true } : item;
@@ -542,20 +565,10 @@ export function receive(event) {
           itemVersions.set(`${turnId}:${item.id}`, version); partialItems.delete(`${turnId}:${item.id}`);
         }
         Object.assign(turn, params.turn, { items: [...items.values()] });
-        reconcileConfirmedInputOrder(turn, params.turn?.items);
-        for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
-        if (Number.isFinite(params.startedAtMs)) turn.turnStartedAtMs = params.startedAtMs;
-        if (Number.isFinite(params.completedAtMs)) turn.turnCompletedAtMs = params.completedAtMs;
-        turn.status = event.method === "turn/started" ? "inProgress" : params.turn?.status || "completed";
-        turnVersions.set(turnId, version);
-        setNotifiedStatus({ type: event.method === "turn/started" ? "active" : "idle" }); setStatusVersion(statusVersion + 1);
-        if (thread) thread.status = notifiedStatus;
-        updateComposer();
-        if (event.method === "turn/completed") {
-          scheduleReload();
-          void markVisibleThreadRead().catch(error => notice(error.message, true));
+        if (preservedTerminalError) {
+          turn.error = preservedTerminalError;
+          turn.status = "failed";
         }
-      }
         if (event.method === "turn/completed") {
           // 轮次结束合并后，剔除已被同轮原生 ask_question（同题干序列）覆盖的临时 agy-question-reply-* 兜底项。
           const nativeTitleKeys = new Set(
@@ -574,6 +587,21 @@ export function receive(event) {
             });
           }
         }
+        reconcileConfirmedInputOrder(turn, params.turn?.items);
+        for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
+        if (Number.isFinite(params.startedAtMs)) turn.turnStartedAtMs = params.startedAtMs;
+        if (Number.isFinite(params.completedAtMs)) turn.turnCompletedAtMs = params.completedAtMs;
+        turn.status = event.method === "turn/started" ? "inProgress"
+          : (turn.error ? "failed" : params.turn?.status || "completed");
+        turnVersions.set(turnId, version);
+        setNotifiedStatus({ type: event.method === "turn/started" ? "active" : "idle" }); setStatusVersion(statusVersion + 1);
+        if (thread) thread.status = notifiedStatus;
+        updateComposer();
+        if (event.method === "turn/completed") {
+          scheduleReload();
+          void markVisibleThreadRead().catch(error => notice(error.message, true));
+        }
+      }
       if (params.item) {
         let index = turn.items.findIndex(item => item.id === params.item.id);
         if (index < 0 && params.item.type === "userMessage" && typeof params.item.clientId === "string")
@@ -688,6 +716,7 @@ export function receive(event) {
         turn.items[index] = item; itemVersions.set(`${turnId}:${item.id}`, version);
       }
       if (nativeError?.terminal && nativeError.turnId === turnId) {
+        if (typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
         turn.status = "failed";
         turn.error = nativeError.turnError;
         turn.turnCompletedAtMs = Date.now();

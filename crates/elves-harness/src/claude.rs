@@ -4502,8 +4502,12 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
                 // 补回历史配置变更提示不算新回复；CLI 重复同步同一配置也不能制造未读消息。
                 if kind == "modelChanged" && item["source"] == "claude"
                     || item["remoteCompactionLifecycle"] == true
+                    || kind == "error"
+                        && item["id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("native-retry-"))
                 {
-                    // 原生压缩的状态变化不是新回复；重连补回状态行不能让已读会话反复变成未读。
+                    // 原生压缩与瞬态重连状态变化不是新回复；重连补回状态行不能让已读会话反复变成未读。
                     continue;
                 }
                 let id = if kind == "userMessage" {
@@ -4519,9 +4523,33 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
                 };
                 result.insert((owner, kind, id), item);
             }
+            if !turn["error"].is_null() {
+                result.insert((native_user, "turnError", ""), &turn["error"]);
+            }
         }
         result
     }
+    let previous_agent_texts: std::collections::HashSet<(&str, &str)> = previous
+        .iter()
+        .flat_map(|turn| {
+            let native_user = turn["_nativeUserId"]
+                .as_str()
+                .or_else(|| turn["id"].as_str())
+                .unwrap_or("");
+            turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "agentMessage")
+                .filter_map(move |item| {
+                    item["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| (native_user, text))
+                })
+        })
+        .collect();
     let previous = items(previous);
     let previous_task_summaries: std::collections::HashSet<_> = previous.values()
         .filter(|item| matches!(item["type"].as_str(),
@@ -4530,6 +4558,17 @@ fn shared_history_has_new_content(previous: &[Value], current: &[Value]) -> bool
             item["summary"].as_str()?)))
         .collect();
     items(current).into_iter().any(|(key, item)| {
+        if key.1 == "turnError"
+            && !previous.contains_key(&key)
+            && item["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .is_some_and(|text| previous_agent_texts.contains(&(key.0, text)))
+        {
+            // 升级后旧版把 API 错误落为 agentMessage 的历史重投影为 turn.error，不制造未读复活。
+            return false;
+        }
         previous.get(&key).is_none_or(|old| {
             item.as_object().is_some_and(|fields| {
                 fields.iter().any(|(field, value)| {
@@ -5286,31 +5325,57 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
                 {
                     turn["durationMs"] = row["durationMs"].clone();
                 }
+            } else if row["type"] == "system" && row["subtype"] == "api_retry" {
+                // 记录当前轮次最新一次 API 重试信息；仅在轮次仍运行中时投影为原位重连条，不伪造终态错误。
+                turn["_claudeApiRetry"] = row.clone();
             } else if matches!(row["type"].as_str(), Some("assistant" | "user")) {
-                if verify_replies
-                    && let Some(native_user) = turn["_nativeUserId"].as_str()
-                    && let Some(client) = frame["clients"][native_user].as_str()
-                {
-                    reply_evidence.observe(client, native_user, row);
-                }
-                tools::confirm_task_continuation(turn, row);
-                let mut native_frame = row.clone();
-                native_frame["message"]["content"] = content;
-                project_frame(turn, &native_frame);
-                subagents::observe_result(turn, &native_frame);
-                if frame["subagentReadOnly"] == true
-                    && row["type"] == "assistant"
-                    && matches!(
-                        row["message"]["stop_reason"].as_str(),
-                        Some("end_turn" | "stop_sequence")
-                    )
-                {
-                    // 子代理原生 end_turn 结束的是本次输入轮次；不得把多次续聊合并，或将等待下一次输入计入执行耗时。
-                    turn["_nativeDone"] = json!(true);
-                    turn["turnCompletedAtMs"] = row["timestampMs"].clone();
-                }
-                if row["isApiErrorMessage"] == true {
+                if row["type"] == "assistant" && row["isApiErrorMessage"] == true {
+                    // 用户要求统一错误展示且会话报错不能当作正常回复：API 错误行不再投影为普通 agentMessage，
+                    // 改为写入结构化 turn.error 与 failed 终态，保留原文、错误码及结束时间。
+                    let error_obj = claude_api_error_value(row, &content);
                     turn["status"] = json!("failed");
+                    turn["error"] = error_obj;
+                    turn["_nativeDone"] = json!(true);
+                    if !row["timestampMs"].is_null() {
+                        turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+                    }
+                    if let Some(obj) = turn.as_object_mut() {
+                        obj.remove("_claudeApiRetry");
+                    }
+                    if verify_replies
+                        && let Some(native_user) = turn["_nativeUserId"].as_str()
+                        && let Some(client) = frame["clients"][native_user].as_str()
+                    {
+                        reply_evidence.observe(client, native_user, row);
+                    }
+                } else {
+                    if verify_replies
+                        && let Some(native_user) = turn["_nativeUserId"].as_str()
+                        && let Some(client) = frame["clients"][native_user].as_str()
+                    {
+                        reply_evidence.observe(client, native_user, row);
+                    }
+                    tools::confirm_task_continuation(turn, row);
+                    let mut native_frame = row.clone();
+                    native_frame["message"]["content"] = content;
+                    project_frame(turn, &native_frame);
+                    subagents::observe_result(turn, &native_frame);
+                    if row["type"] == "assistant"
+                        && let Some(obj) = turn.as_object_mut()
+                    {
+                        obj.remove("_claudeApiRetry");
+                    }
+                    if frame["subagentReadOnly"] == true
+                        && row["type"] == "assistant"
+                        && matches!(
+                            row["message"]["stop_reason"].as_str(),
+                            Some("end_turn" | "stop_sequence")
+                        )
+                    {
+                        // 子代理原生 end_turn 结束的是本次输入轮次；不得把多次续聊合并，或将等待下一次输入计入执行耗时。
+                        turn["_nativeDone"] = json!(true);
+                        turn["turnCompletedAtMs"] = row["timestampMs"].clone();
+                    }
                 }
             }
         }
@@ -5399,8 +5464,99 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
     let latest = turns.len().checked_sub(1);
     for (index, turn) in turns.iter_mut().enumerate() {
         turn["_metricsVersion"] = json!(2);
+        let is_latest = Some(index) == latest;
+        // 兜底投影 SDK `result.is_error == true`（JSONL 尚未写入 isApiErrorMessage 时）。
+        // 严格核对用户轮次归属：禁止在 userUuids 为空时把旧的已完成正常回复误写成失败。
+        if is_latest
+            && turn["error"].is_null()
+            && frame["sdk_turn_error"].is_object()
+            && turn["status"] != "inProgress"
+        {
+            let sdk_err = &frame["sdk_turn_error"];
+            let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
+            let mapped_client = (!native_user.is_empty())
+                .then(|| frame["clients"][native_user].as_str())
+                .flatten();
+            let turn_id = turn["id"].as_str().unwrap_or("");
+            let users = sdk_err["userUuids"].as_array();
+            let matches_user = match users {
+                Some(users) if !users.is_empty() => users.iter().filter_map(Value::as_str).any(|u| {
+                    (!native_user.is_empty() && u == native_user)
+                        || mapped_client.is_some_and(|client| u == client)
+                        || (!turn_id.is_empty() && u == turn_id)
+                }),
+                _ => {
+                    let has_reply = turn["items"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| {
+                            !matches!(item["type"].as_str(), Some("userMessage" | "error"))
+                        })
+                    });
+                    let unfinished_or_empty = !has_reply
+                        && (matches!(
+                            turn["status"].as_str(),
+                            Some("pending" | "unknown" | "failed")
+                        ) || turn["_nativeEndedWithoutReply"] == true);
+                    let time_ok = match (sdk_err["atMs"].as_u64(), turn["turnStartedAtMs"].as_u64()) {
+                        (Some(err_at), Some(started_at)) if started_at > 0 => err_at >= started_at,
+                        _ => true,
+                    };
+                    unfinished_or_empty && time_ok
+                }
+            };
+            if matches_user {
+                let message = sdk_err["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Claude 请求执行失败");
+                let mut err_obj = json!({"source": "claude", "message": message});
+                if let Some(code) = extract_claude_http_status_code(None, message) {
+                    err_obj["statusCode"] = json!(code);
+                }
+                if let Some(subtype) = sdk_err["subtype"].as_str().filter(|s| !s.is_empty()) {
+                    err_obj["errorCode"] = json!(subtype);
+                }
+                turn["status"] = json!("failed");
+                turn["error"] = err_obj;
+                turn["_nativeDone"] = json!(true);
+                if turn["turnCompletedAtMs"].is_null() && !sdk_err["atMs"].is_null() {
+                    turn["turnCompletedAtMs"] = sdk_err["atMs"].clone();
+                }
+            }
+        }
+        let recorded_retry = turn
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_claudeApiRetry"));
+        if is_latest && turn["status"] == "inProgress" && turn["error"].is_null() {
+            let streaming_recovered = frame["sdk_api_retry_cleared"] == true;
+            let live_retry = frame
+                .get("sdk_api_retry")
+                .filter(|retry| {
+                    if !retry.is_object() {
+                        return false;
+                    }
+                    let native_user = turn["_nativeUserId"].as_str().unwrap_or("");
+                    let mapped_client = (!native_user.is_empty())
+                        .then(|| frame["clients"][native_user].as_str())
+                        .flatten();
+                    retry["userUuids"].as_array().is_none_or(|users| {
+                        users.is_empty()
+                            || users.iter().filter_map(Value::as_str).any(|u| {
+                                (!native_user.is_empty() && u == native_user)
+                                    || mapped_client.is_some_and(|client| u == client)
+                            })
+                    })
+                })
+                .or_else(|| (!streaming_recovered).then_some(recorded_retry.as_ref()).flatten());
+            if let Some(turn_id) = turn["id"].as_str().map(str::to_owned)
+                && let Some(retry_item) = live_retry.and_then(|retry| claude_retry_item(&turn_id, retry))
+                && let Some(items) = turn["items"].as_array_mut()
+            {
+                items.retain(|item| item["id"] != retry_item["id"]);
+                items.push(retry_item);
+            }
+        }
         if turn["nativeInterruption"]["source"] == "claude"
-            || Some(index) == latest && turn["status"] != "inProgress"
+            || is_latest && turn["status"] != "inProgress"
         {
             let unfinished = match turn["status"].as_str() {
                 Some("interrupted") => "interrupted",
@@ -5428,6 +5584,156 @@ fn project_anchored_history<'a>(frame: &'a Value, generation: &str) -> (
     });
     native_controls::project_compactions(compactions, &mut turns, &native_positions, &ended_anchors);
     (turns, anchor, reply_evidence.completed)
+}
+
+/// 提取 Claude API 错误中的真实上游 HTTP 状态码（仅限 400–599；不伪造或猜测状态码）。
+fn extract_claude_http_status_code(row: Option<&Value>, message: &str) -> Option<u16> {
+    let parse_code = |value: &Value| -> Option<u16> {
+        let code = value
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| value.as_str()?.trim().parse::<u16>().ok())?;
+        (400..=599).contains(&code).then_some(code)
+    };
+    if let Some(row) = row {
+        for pointer in [
+            "/error_status",
+            "/errorStatus",
+            "/statusCode",
+            "/status_code",
+            "/httpStatusCode",
+            "/http_status_code",
+            "/status",
+            "/error/statusCode",
+            "/error/status_code",
+            "/error/status",
+        ] {
+            if let Some(code) = row.pointer(pointer).and_then(parse_code) {
+                return Some(code);
+            }
+        }
+    }
+    let trimmed = message.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("API Error:")
+        .or_else(|| trimmed.strip_prefix("API error:"))
+        .map(str::trim_start)
+    {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3
+            && let Ok(code) = digits.parse::<u16>()
+            && (400..=599).contains(&code)
+        {
+            return Some(code);
+        }
+    }
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        for pointer in [
+            "/statusCode",
+            "/status_code",
+            "/status",
+            "/error/statusCode",
+            "/error/status_code",
+            "/error/status",
+        ] {
+            if let Some(code) = parsed.pointer(pointer).and_then(parse_code) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// 将 Claude JSONL 的 `isApiErrorMessage == true` 行投影为结构化 `turn.error`，保留原始文案与可选上游错误码。
+fn claude_api_error_value(row: &Value, content: &Value) -> Value {
+    let text = content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| {
+                    (part["type"] == "text")
+                        .then(|| part["text"].as_str())
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .or_else(|| content.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let message = if text.trim().is_empty() {
+        row["error"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Claude 请求执行失败")
+            .to_owned()
+    } else {
+        text
+    };
+    let mut err = json!({
+        "source": "claude",
+        "message": message,
+    });
+    if let Some(code) = extract_claude_http_status_code(Some(row), err["message"].as_str().unwrap_or("")) {
+        err["statusCode"] = json!(code);
+    }
+    if let Some(kind) = row["error"].as_str().filter(|s| !s.trim().is_empty()) {
+        err["errorCode"] = json!(kind);
+    }
+    err
+}
+
+/// 将 Claude `system/api_retry` 帧转换为与 Codex 一致的原位重连条目（`native-retry-{turnId}`）。
+fn claude_retry_item(turn_id: &str, retry: &Value) -> Option<Value> {
+    let attempt = retry["attempt"].as_u64()?;
+    let max_retries = retry["max_retries"]
+        .as_u64()
+        .or_else(|| retry["maxRetries"].as_u64())?;
+    if attempt == 0 || max_retries == 0 {
+        return None;
+    }
+    let mut details = Vec::new();
+    if let Some(status) = retry["error_status"]
+        .as_u64()
+        .or_else(|| retry["errorStatus"].as_u64())
+        .filter(|code| (400..=599).contains(code))
+    {
+        details.push(format!("HTTP {status}"));
+    }
+    if let Some(err) = retry["error"].as_str().filter(|s| !s.trim().is_empty()) {
+        details.push(err.trim().to_owned());
+    }
+    if let Some(delay_ms) = retry["retry_delay_ms"]
+        .as_u64()
+        .or_else(|| retry["retryDelayMs"].as_u64())
+        .filter(|ms| *ms > 0)
+    {
+        if delay_ms >= 1000 {
+            details.push(format!("{:.1}s 后重试", (delay_ms as f64) / 1000.0));
+        } else {
+            details.push(format!("{delay_ms}ms 后重试"));
+        }
+    }
+    let mut item = json!({
+        "id": format!("native-retry-{turn_id}"),
+        "type": "error",
+        "message": format!("Reconnecting {attempt}/{max_retries}"),
+        "status": "inProgress",
+        "source": "claude",
+    });
+    if !details.is_empty() {
+        item["additionalDetails"] = json!(details.join(" · "));
+    }
+    if let Some(status) = retry["error_status"]
+        .as_u64()
+        .filter(|code| (400..=599).contains(code))
+    {
+        item["statusCode"] = json!(status);
+    }
+    Some(item)
 }
 
 fn new_session_model_defaults(payload: &Value, catalog: &Value) -> Value {
@@ -9088,7 +9394,9 @@ mod tests {
             "[Request interrupted by user]"
         );
         assert_eq!(turns[0]["status"], "failed");
-        assert_eq!(turns[0]["items"][1]["text"], "No response requested.");
+        assert_eq!(turns[0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(turns[0]["error"]["source"], "claude");
+        assert_eq!(turns[0]["error"]["message"], "No response requested.");
         assert!(turns[0]["nativeInterruption"].is_null());
     }
 
@@ -9334,11 +9642,109 @@ mod tests {
         synthetic["message"]["model"] = json!("<synthetic>");
         synthetic["message"]["content"][0]["text"] = json!("  API Error\r\n原因  ");
         let error_turn = &project(receipt.clone(), vec![synthetic])[1];
-        assert_eq!(error_turn["items"].as_array().unwrap().len(), 1);
-        assert_eq!(error_turn["items"][0]["text"], "  API Error\r\n原因  ");
+        assert_eq!(error_turn["status"], "failed");
+        assert!(error_turn["items"].as_array().unwrap().is_empty(), "API 错误行不再投影为普通 agentMessage");
+        assert_eq!(error_turn["error"]["source"], "claude");
+        assert_eq!(error_turn["error"]["message"], "  API Error\r\n原因  ");
         let mut silent = receipt;
         silent["nativeTaskNotification"]["statusOnly"] = json!(true);
         assert_eq!(project(silent, vec![reply])[1]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn api_error_projects_to_turn_error_and_api_retry_updates_in_place() {
+        // 1) 运行中的轮次收到 system/api_retry 应投影为原位 native-retry-{turnId} 重连条
+        let retrying_frame = json!({
+            "clients": {"u1": "c1"},
+            "native_status": {"tempo": "active"},
+            "messages": [
+                {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+                {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529, "error": "overloaded_error", "retry_delay_ms": 2000}
+            ]
+        });
+        let turns = project_shared_history(&retrying_frame, "conn");
+        assert_eq!(turns[0]["status"], "inProgress");
+        let retry_item = turns[0]["items"].as_array().unwrap().iter().find(|i| i["id"] == "native-retry-c1").unwrap();
+        assert_eq!(retry_item["type"], "error");
+        assert_eq!(retry_item["message"], "Reconnecting 2/5");
+        assert_eq!(retry_item["statusCode"], 529);
+
+        // 2) 收到 isApiErrorMessage 后写入 turn.error、置 failed，不投影为正常 agentMessage 且清除重连条
+        let failed_frame = json!({
+            "clients": {"u1": "c1"},
+            "native_status": {"tempo": "idle"},
+            "messages": [
+                {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+                {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529},
+                {"type": "assistant", "isApiErrorMessage": true, "error": "overloaded_error", "timestampMs": 999,
+                 "message": {"id": "err1", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"}]}}
+            ]
+        });
+        let failed_turns = project_shared_history(&failed_frame, "conn");
+        assert_eq!(failed_turns[0]["status"], "failed");
+        assert_eq!(failed_turns[0]["_nativeDone"], true);
+        assert_eq!(failed_turns[0]["error"]["source"], "claude");
+        assert_eq!(failed_turns[0]["error"]["statusCode"], 529);
+        assert_eq!(failed_turns[0]["error"]["errorCode"], "overloaded_error");
+        assert!(
+            failed_turns[0]["items"].as_array().unwrap().iter().all(|i| i["type"] == "userMessage"),
+            "错误行不得冒充正常 agentMessage 或残留重连条"
+        );
+
+        // 3) sdk_turn_error 缺少 userUuids 时，绝不能把已正常完成的旧轮次误写成 failed
+        let completed_with_orphan_err = json!({
+            "clients": {"u1": "c1"},
+            "native_status": {"tempo": "idle"},
+            "sdk_turn_error": {"message": "API Error: 500 boom", "userUuids": [], "atMs": 2000},
+            "messages": [
+                {"type": "user", "uuid": "u1", "timestampMs": 1000, "message": {"content": "hello"}},
+                {"type": "assistant", "timestampMs": 1200, "message": {"id": "a1", "content": [{"type": "text", "text": "正常回答"}]}},
+                {"type": "system", "subtype": "turn_duration", "timestampMs": 1300, "durationMs": 300}
+            ]
+        });
+        let safe_turns = project_shared_history(&completed_with_orphan_err, "conn");
+        assert_eq!(safe_turns[0]["status"], "completed");
+        assert!(safe_turns[0]["error"].is_null(), "缺少归属的 sdk_turn_error 不得污染已完成旧轮次");
+
+        // 4) 流式已恢复（sdk_api_retry_cleared）时，不得把 JSONL 里的旧 api_retry 重新投影回前台
+        let recovered_frame = json!({
+            "clients": {"u1": "c1"},
+            "native_status": {"tempo": "active"},
+            "sdk_api_retry_cleared": true,
+            "messages": [
+                {"type": "user", "uuid": "u1", "message": {"content": "hello"}},
+                {"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "error_status": 529}
+            ]
+        });
+        let recovered_turns = project_shared_history(&recovered_frame, "conn");
+        assert!(
+            recovered_turns[0]["items"].as_array().unwrap().iter().all(|i| i["id"] != "native-retry-c1"),
+            "流式恢复后不应再闪现旧重连条"
+        );
+
+        // 5) 升级后旧版 agentMessage 错误重投影为 turn.error 不应触发未读复活
+        let legacy_turns = vec![json!({
+            "id": "c1",
+            "_nativeUserId": "u1",
+            "status": "completed",
+            "items": [
+                {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]},
+                {"id": "err1", "type": "agentMessage", "text": "API Error: 529 Overloaded"}
+            ]
+        })];
+        let upgraded_turns = vec![json!({
+            "id": "c1",
+            "_nativeUserId": "u1",
+            "status": "failed",
+            "error": {"source": "claude", "message": "API Error: 529 Overloaded", "statusCode": 529},
+            "items": [
+                {"id": "u1", "type": "userMessage", "content": [{"type": "text", "text": "hello"}]}
+            ]
+        })];
+        assert!(
+            !shared_history_has_new_content(&legacy_turns, &upgraded_turns),
+            "旧版 API 错误历史升级重投影为 turn.error 不应复活未读蓝点"
+        );
     }
 
     #[test]

@@ -9,12 +9,13 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 
 let activityTimer = null;
 export const renderedActivities = new Map();
-export function finalMessageIndex(turn) {
+export function finalMessageIndex(turn, { ignoreItem = null } = {}) {
   const items = turn.items || [];
   let trailingCompletedWork = false;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
     if (item.type === "contextCompaction") continue;
+    if (typeof ignoreItem === "function" && ignoreItem(item)) continue;
     if (item.type === "agentMessage") {
       if (!textContent(item).trim() || item.delivery === "async" || item.requestUserInputAsync != null) return -1;
       if (item.phase === "commentary") return -1;

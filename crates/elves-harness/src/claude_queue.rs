@@ -89,6 +89,10 @@ pub(super) struct RemoteQueue {
     abandoned: BTreeMap<String, u64>,
     revision: u64,
     paused: bool,
+    // 记录最近一次已触发自动暂停的失败轮次 ID：避免同一失败轮次在用户人工解除后反复重新暂停，
+    // 同时确保任何新的失败轮次（即使非本队列启动）都立即暂停后续排队消息。
+    #[serde(default)]
+    paused_error_turn_id: Option<String>,
     awaiting_turn: Option<String>,
     awaiting_started: bool,
     // 压缩已交给 CLI 后等待同一命令的终态；短暂 idle 不能让后续消息越过压缩。
@@ -261,8 +265,35 @@ impl RemoteQueue {
     }
 
     pub(super) fn pause(&mut self) {
+        self.pause_with_reason("队列已暂停，请核对后手动重试");
+    }
+
+    fn pause_with_reason(&mut self, reason: &str) {
         self.paused = true;
+        // 统一将尚未发送的排队消息显式标为 paused，避免后续直接发送或单条引导清除 paused 标志时顺带放行旧消息。
+        for message in &mut self.messages {
+            if !message.direct && message.state == "queued" {
+                message.state = "paused".into();
+                if message.reason.is_empty() {
+                    message.reason = reason.to_owned();
+                }
+            }
+        }
         self.revision += 1;
+    }
+
+    fn freeze_other_queued_if_paused(&mut self, excluded_id: &str) {
+        if !self.paused {
+            return;
+        }
+        for message in &mut self.messages {
+            if message.id != excluded_id && !message.direct && message.state == "queued" {
+                message.state = "paused".into();
+                if message.reason.is_empty() {
+                    message.reason = "原队列已暂停，请手动重试".into();
+                }
+            }
+        }
     }
 
     pub(super) fn changed(&mut self) {
@@ -270,6 +301,21 @@ impl RemoteQueue {
     }
 
     pub(super) fn observe_turns(&mut self, turns: &[Value], status: &Value) {
+        // 无论是否正在等待本队列派发的轮次，只要最新一轮报错失败且存在队列消息（含编辑中槽位），
+        // 必须立即暂停队列并锚定该失败轮次 ID，既防止把报错当作正常回复续发，也避免编辑提交后永久卡死。
+        if let Some(last) = turns.last()
+            && (last["status"] == "failed" || !last["error"].is_null())
+        {
+            let last_id = last["id"].as_str().map(str::to_owned);
+            let has_queue_entries = self.messages.iter().any(|m| !m.direct);
+            if has_queue_entries && last_id.is_some() && self.paused_error_turn_id != last_id {
+                self.paused_error_turn_id = last_id;
+                self.awaiting_turn = None;
+                self.awaiting_started = false;
+                self.pause_with_reason("上一轮执行出错，队列已暂停；请核对后手动重试");
+                return;
+            }
+        }
         let Some(client) = self.awaiting_turn.as_deref() else {
             return;
         };
@@ -281,17 +327,28 @@ impl RemoteQueue {
         // 同一顺序历史中后续轮次已完成，也确认此前受理请求结束；不按提示文案识别，不解除既有暂停。
         if let Some(ended) = turns[index..]
             .iter()
-            .find(|turn| turn["_nativeDone"] == true || turn["status"] == "failed")
+            .find(|turn| {
+                turn["_nativeDone"] == true
+                    || turn["status"] == "failed"
+                    || !turn["error"].is_null()
+            })
         {
             self.awaiting_turn = None;
-            // 原生中断也带结束标记，只有正常完成允许续发；中断或失败必须保持暂停，不能误启动下一条。
+            // 原生中断或带错误终态均不能当作正常回复续发；必须保持暂停并暂停尚未发送的排队项。
+            let ended_with_error =
+                ended["status"] == "failed" || !ended["error"].is_null();
             if (matches!(ended["status"].as_str(), Some("interrupted" | "failed"))
+                || !ended["error"].is_null()
                 || ended["_nativeEndedWithoutReply"] == true)
                 && !self.paused
             {
-                // 接收后被原生结束且没有回复时停止自动续发；下一条用户主动发送仍按真实空闲状态直接投递。
-                self.paused = true;
-                self.revision += 1;
+                // 接收后被原生结束且没有回复或发生错误时停止自动续发；下一条用户主动发送仍按真实空闲状态直接投递。
+                if ended_with_error {
+                    self.paused_error_turn_id = ended["id"].as_str().map(str::to_owned);
+                    self.pause_with_reason("上一轮执行出错，队列已暂停；请核对后手动重试");
+                } else {
+                    self.pause_with_reason("上一轮已中断或未生成回复，队列已暂停；请核对后手动重试");
+                }
             }
         } else if matches!(status["tempo"].as_str(), Some("active" | "blocked")) {
             self.awaiting_started = true;
@@ -301,8 +358,7 @@ impl RemoteQueue {
         {
             // 原版 CLI 也可能停止当前轮次；只有真正完成才能自动续发，原生中断后保留暂停。
             self.awaiting_turn = None;
-            self.paused = true;
-            self.revision += 1;
+            self.pause_with_reason("上一轮已中断，队列已暂停；请核对后手动重试");
         }
     }
 
@@ -502,9 +558,17 @@ impl Conversation {
     }
 
     fn can_auto_send(&self) -> bool {
+        let last_turn_failed_unacknowledged = self.turns.last().is_some_and(|turn| {
+            let failed = turn["status"] == "failed" || !turn["error"].is_null();
+            failed
+                && self.remote_queue.paused_error_turn_id.as_deref()
+                    != turn["id"].as_str()
+        });
         self.shared
             && !self.deleted
             && !self.active()
+            // 最新一轮带错或失败且尚未经过暂停核对与人工授权时，绝不把错误当成正常回复自动续发下一条。
+            && !last_turn_failed_unacknowledged
             // 原生草稿或输入状态未知时必须等用户处理，不能由 750ms 自动轮询反复触发版本恢复。
             && !self.version_recovery_blocks_auto_send()
             && !matches!(
@@ -528,7 +592,7 @@ impl Conversation {
                     && self
                         .turns
                         .last()
-                        .is_some_and(|t| t["status"] == "completed"))
+                        .is_some_and(|t| t["status"] == "completed" && t["error"].is_null()))
     }
 }
 
@@ -764,10 +828,14 @@ impl Claude {
                     native_command_id: None,
                     since: 0,
                 });
-                if c.remote_queue.paused && !c.active() && c.queued_messages.is_empty() {
-                    c.remote_queue.awaiting_turn = None;
+                if direct {
+                    if c.remote_queue.paused && !c.active() && c.queued_messages.is_empty() {
+                        c.remote_queue.awaiting_turn = None;
+                    }
+                    // 直接发送新消息只解除当前直接投递的阻塞，不能把原已暂停队列里的待发项顺带放行。
+                    c.remote_queue.freeze_other_queued_if_paused(&client_id);
+                    c.remote_queue.paused = false;
                 }
-                c.remote_queue.paused = false;
                 c.remote_queue.revision += 1;
                 c.updated_at = now_ms();
                 Ok(direct)
@@ -842,8 +910,9 @@ impl Claude {
                     message.native_command_id = Some(uuid::Uuid::new_v4().to_string());
                 }
                 let result = message.clone();
+                c.remote_queue.freeze_other_queued_if_paused(message_id);
                 c.remote_queue.paused = false;
-                c.remote_queue.awaiting_turn = (!message.compact).then(|| message_id.into());
+                c.remote_queue.awaiting_turn = (!result.compact).then(|| message_id.into());
                 c.remote_queue.awaiting_started = false;
                 c.remote_queue.revision += 1;
                 Ok(result)
@@ -1060,7 +1129,8 @@ impl Claude {
                     c.remote_queue.awaiting_turn = None;
                 }
             }
-            if message.compact && result.is_err() {
+            if (message.compact || !remove_if_unsent) && result.is_err() {
+                // 队列消息投递失败或结果待核对时暂停整个队列，防止后续排队项跳过出错项继续发送。
                 c.remote_queue.pause();
             }
             c.remote_queue.revision += 1;
@@ -1289,6 +1359,13 @@ impl RemoteQueue {
                 .context("编辑中的消息已变化")?;
             if action == "cancelQueuedEdit" {
                 *message = edit.original.clone();
+                // 取消编辑必须保留原暂停状态；若编辑期间队列转为暂停，则还原后的待发项也须保持暂停。
+                if self.paused && !message.direct && message.state == "queued" {
+                    message.state = "paused".into();
+                    if message.reason.is_empty() {
+                        message.reason = "原队列已暂停，请手动重试".into();
+                    }
+                }
             } else {
                 let mut edited = crate::queue_input::edit_content(&message.payload, payload, true)?;
                 let original: Vec<_> = edit.original.payload["images"]
@@ -1327,9 +1404,9 @@ impl RemoteQueue {
                 super::super::validate_input_images(&edited)?;
                 input_content(&edited)?;
                 message.payload = edited;
+                message.state = "queued".into();
+                message.reason.clear();
             }
-            message.state = "queued".into();
-            message.reason.clear();
             let state = if action == "editQueued" {
                 "committed"
             } else {
@@ -2550,6 +2627,82 @@ mod tests {
         queue.observe_turns(&turns, &frame["native_status"]);
         assert!(queue.awaiting_turn.is_none());
         assert!(!queue.paused, "真实完成后现有队列可自然续发，不误判为中断");
+    }
+
+    #[test]
+    fn failed_latest_turn_pauses_queue_even_without_awaiting_turn_and_blocks_auto_send() {
+        let mut queue = RemoteQueue::default();
+        queue.messages.push(Message {
+            id: "queued-1".into(),
+            payload: json!({"prompt":"下一条排队消息","clientUserMessageId":"queued-1"}),
+            compact: false,
+            created_at: 100,
+            device_id: "dev".into(),
+            key_id: "key".into(),
+            state: "queued".into(),
+            direct: false,
+            steer: false,
+            reason: String::new(),
+            native_intent: None,
+            native_edit: None,
+            native_command_id: None,
+            since: 0,
+        });
+        let failed_turns = vec![json!({
+            "id": "turn-err",
+            "status": "failed",
+            "_nativeDone": true,
+            "error": {"source": "claude", "message": "API Error: 429 rate limit", "statusCode": 429},
+            "items": [{"id": "u1", "type": "userMessage"}]
+        })];
+        // 即使 awaiting_turn 为空（例如非本队列启动的轮次），最新轮次报错也必须立即暂停队列。
+        queue.observe_turns(&failed_turns, &json!({"tempo": "idle"}));
+        assert!(queue.paused, "会话返回错误时队列必须立即暂停");
+        assert_eq!(queue.messages[0].state, "paused");
+        assert_eq!(queue.paused_error_turn_id.as_deref(), Some("turn-err"));
+
+        // 队列仅有一条正在 editing 的消息时遇到失败轮次：应锚定 paused_error_turn_id，
+        // 取消编辑时保持 paused，确认提交时解除暂停且不触发 can_auto_send 死锁。
+        let mut editing_queue = RemoteQueue::default();
+        let original_msg = Message {
+            id: "queued-edit".into(),
+            payload: json!({"prompt":"原编辑草稿","clientUserMessageId":"queued-edit"}),
+            compact: false,
+            created_at: 200,
+            device_id: "dev".into(),
+            key_id: "key".into(),
+            state: "queued".into(),
+            direct: false,
+            steer: false,
+            reason: String::new(),
+            native_intent: None,
+            native_edit: None,
+            native_command_id: None,
+            since: 0,
+        };
+        editing_queue.messages.push(original_msg.clone());
+        editing_queue
+            .edit(
+                "beginQueuedEdit",
+                &json!({
+                    "messageId": "queued-edit",
+                    "editId": "edit-1",
+                    "originalText": "原编辑草稿",
+                    "clientUserMessageId": "queued-edit",
+                    "createdAt": 200
+                }),
+            )
+            .unwrap();
+        editing_queue.observe_turns(&failed_turns, &json!({"tempo": "idle"}));
+        assert!(editing_queue.paused);
+        assert_eq!(editing_queue.paused_error_turn_id.as_deref(), Some("turn-err"));
+        editing_queue
+            .edit("cancelQueuedEdit", &json!({"editId": "edit-1"}))
+            .unwrap();
+        assert_eq!(
+            editing_queue.messages[0].state, "paused",
+            "编辑期间发生错误暂停后，取消编辑必须恢复为 paused 而非 queued"
+        );
     }
 
     #[test]

@@ -615,8 +615,23 @@ impl Antigravity {
                 && last["status"] == "inProgress"
             {
                 last["status"] = json!("interrupted");
-                last["error"] = json!({ "message": "服务曾重启，请核对上下文后继续；未自动重发消息" });
+                last["error"] = json!({
+                    "source": "antigravity",
+                    "statusCodeSource": "localFallback",
+                    "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
+                });
                 projection::finalize_turn_items(last, false, true, now_ms());
+                let interrupted_id = last["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("turn-index-{}", conversation.turns.len().saturating_sub(1)));
+                if !conversation.remote_queue.messages.is_empty() {
+                    conversation.remote_queue.pause_for_error(
+                        &interrupted_id,
+                        "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试",
+                    );
+                }
             }
             if conversation.edit_history_head.is_empty() {
                 conversation.edit_history_head = format!("agy-head-{}", conversation.turns.len());
@@ -3485,7 +3500,10 @@ impl Antigravity {
             }
             c.updated_at = now;
             if failed || interrupted {
-                c.remote_queue.pause("压缩未确认完成，后续操作已暂停；请核对后手动重试");
+                c.remote_queue.pause_for_error(
+                    turn_id,
+                    "压缩未确认完成，后续操作已暂停；请核对后手动重试",
+                );
             }
             let displayed = if turn_snapshot.is_object() {
                 c.displayed_turn(&turn_snapshot)
@@ -4248,8 +4266,11 @@ impl Antigravity {
             }
             c.updated_at = now;
             c.unread = true;
-            if failed || interrupted {
-                c.remote_queue.pause("上一轮未正常完成，队列已暂停");
+            if failed || interrupted || !turn["error"].is_null() {
+                c.remote_queue.pause_for_error(
+                    turn_id,
+                    "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                );
             }
             // 用户确认方案 A（2026-12-01）：Antigravity ACP 不上报目标状态，原生 `/goal` 仅覆盖当前这一轮；
             // 本轮无论完成、失败还是中断，结束时立即清除单轮运行态目标并通知前端移除只读目标条。
@@ -4515,7 +4536,7 @@ impl Antigravity {
                 }
                 continue;
             }
-            let next = {
+            let (next, paused_for_error) = {
                 let mut saved = self.saved.lock().await;
                 let Some(c) = saved
                     .conversations
@@ -4524,8 +4545,35 @@ impl Antigravity {
                 else {
                     continue;
                 };
-                c.remote_queue.next_ready()
+                // 队列自动续发前再次核对末轮结果：若最新轮次失败或带有错误且尚未触发暂停，
+                // 必须立即暂停队列并落盘，绝不把报错轮次当正常回复继续续发后续消息。
+                let last_failed_id = c.turns.last().and_then(|turn| {
+                    let failed = matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
+                        || !turn["error"].is_null();
+                    failed.then(|| {
+                        turn["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("turn-index-{}", c.turns.len().saturating_sub(1)))
+                    })
+                });
+                if let Some(failed_id) = last_failed_id
+                    && c.remote_queue.pause_for_error(
+                        &failed_id,
+                        "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                    )
+                {
+                    let _ = self.persist_locked(&mut saved, None).await;
+                    (None, true)
+                } else {
+                    (c.remote_queue.next_ready(), false)
+                }
             };
+            if paused_for_error {
+                self.queue_changed(&id).await;
+                continue;
+            }
             if let Some(msg) = next {
                 let _ = self.deliver_queued(&id, msg, false, guard).await;
             }
@@ -4603,6 +4651,7 @@ impl Antigravity {
                             .conversations
                             .get_mut(id)
                             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                        conv.remote_queue.freeze_pending_if_paused();
                         conv.remote_queue.paused = false;
                         let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
                         self.persist_locked(&mut saved, None).await?;
@@ -4645,7 +4694,18 @@ impl Antigravity {
                         conv.effort = c.effort.clone();
                         conv.permission_mode = c.permission_mode.clone();
                         conv.permission_revision = c.permission_revision;
-                        conv.remote_queue.paused = false;
+                        if conv.remote_queue.paused {
+                            // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息仍保持 paused 等待人工核对。
+                            for queued in &mut conv.remote_queue.messages {
+                                if queued.state.is_empty() || queued.state == "queued" {
+                                    queued.state = "paused".into();
+                                    if queued.reason.is_empty() {
+                                        queued.reason = "原队列已暂停，请手动重试".into();
+                                    }
+                                }
+                            }
+                            conv.remote_queue.paused = false;
+                        }
                         self.persist_locked(&mut saved, None).await?;
                     }
                 }
@@ -5029,6 +5089,12 @@ impl Antigravity {
                     return Err(error(409, "问题所属的原生连接已变化，请重新核对"));
                 }
                 let reply = pending.reply(action, payload)?;
+                let question_answers = match &pending.kind {
+                    PendingRequestKind::Form(form) => form.answers_summary(&reply),
+                    PendingRequestKind::Permission(mapped) => {
+                        elicitation::permission_question_answers(mapped, &reply)
+                    }
+                };
                 // 连接/写入失败保留原请求；只有原生管道接收答复后才移除，避免提问凭空消失。
                 rt.client.respond_result(pending.rpc_id.clone(), reply).await.map_err(|failure| {
                     let mut error = ApiError::new(503, format!("Antigravity 答复未确认：{failure}"));
@@ -5039,50 +5105,6 @@ impl Antigravity {
                 if let Some(requests) = self.requests.lock().await.get_mut(id) {
                     requests.remove(req_id);
                 }
-                self.requests_changed(id).await;
-                self.publish(json!({
-                    "method": "serverRequest/resolved",
-                    "params": { "threadId": id, "requestId": req_id }
-                }));
-                Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
-            }
-            "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
-            "warmSession" => Ok(json!({ "ok": true, "threadId": id, "warm": false })),
-            "compact" => {
-                if c.compacting() {
-                    return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
-                }
-                if c.active() {
-                    // 用户要求执行中不打断原任务；手动压缩与普通消息共用同一队列，等本轮结束后再执行。
-                    let msg = {
-                        let mut saved = self.saved.lock().await;
-                        let conv = saved
-                            .conversations
-                            .get_mut(id)
-                            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                        conv.remote_queue.paused = false;
-                        let msg = conv.remote_queue.enqueue_compact(payload.clone(), now_ms());
-                        self.persist_locked(&mut saved, None).await?;
-                        msg
-                    };
-                    self.queue_changed(id).await;
-                    let mut snap = self.queue(id).await?;
-                let question_answers = match &pending.kind {
-                    PendingRequestKind::Form(form) => form.answers_summary(&reply),
-                    PendingRequestKind::Permission(mapped) => {
-                        elicitation::permission_question_answers(mapped, &reply)
-                    }
-                };
-                    snap["messageId"] = json!(msg.id);
-                    snap["confirmed"] = json!(true);
-                    snap["deliveryState"] = json!("queued");
-                    return Ok(snap);
-                }
-                self.start_compaction(id, payload).await
-            }
-            _ => Err(error(409, "此操作暂不支持 Antigravity 会话")),
-        }
-    }
                 if let Some(answers) = question_answers {
                     // 用户要求补齐 Antigravity 问答回复气泡：答复被原生管道确认接收后，
                     // 就地把已确认的结构化问答写入对应 ask_question 工具项（无匹配工具项时补写稳定已完成项）、
@@ -5208,6 +5230,45 @@ impl Antigravity {
                         }));
                     }
                 }
+                self.requests_changed(id).await;
+                self.publish(json!({
+                    "method": "serverRequest/resolved",
+                    "params": { "threadId": id, "requestId": req_id }
+                }));
+                Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
+            }
+            "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
+            "warmSession" => Ok(json!({ "ok": true, "threadId": id, "warm": false })),
+            "compact" => {
+                if c.compacting() {
+                    return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
+                }
+                if c.active() {
+                    // 用户要求执行中不打断原任务；手动压缩与普通消息共用同一队列，等本轮结束后再执行。
+                    let msg = {
+                        let mut saved = self.saved.lock().await;
+                        let conv = saved
+                            .conversations
+                            .get_mut(id)
+                            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                        conv.remote_queue.freeze_pending_if_paused();
+                        conv.remote_queue.paused = false;
+                        let msg = conv.remote_queue.enqueue_compact(payload.clone(), now_ms());
+                        self.persist_locked(&mut saved, None).await?;
+                        msg
+                    };
+                    self.queue_changed(id).await;
+                    let mut snap = self.queue(id).await?;
+                    snap["messageId"] = json!(msg.id);
+                    snap["confirmed"] = json!(true);
+                    snap["deliveryState"] = json!("queued");
+                    return Ok(snap);
+                }
+                self.start_compaction(id, payload).await
+            }
+            _ => Err(error(409, "此操作暂不支持 Antigravity 会话")),
+        }
+    }
 
     async fn change_metadata(
         &self,
@@ -6453,44 +6514,6 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
     }
 }
 
-/// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。
-pub(crate) fn saved_execution_active(directory: &Path) -> bool {
-    let saved = match crate::storage::read_only(directory, crate::storage::Domain::Antigravity) {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return false,
-        Err(_) => return true,
-    };
-    saved["conversations"]
-        .as_object()
-        .into_iter()
-        .flat_map(|map| map.values())
-        .filter(|conv| conv["deleted"] != true)
-        .any(|conv| conv["activeTurnId"].as_str().is_some_and(|s| !s.is_empty()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn discovery_entry(native_id: &str, updated_at: &str) -> Value {
-        json!({"sessionId": native_id, "cwd": "/work/project",
-            "title": "原生标题", "updatedAt": updated_at})
-    }
-
-    fn edited_discovery_store(config: &EnvConfig) -> SavedStore {
-        let mut saved = SavedStore::default();
-        assert!(Antigravity::merge_discovered_session(&mut saved, config,
-            &discovery_entry("before-edit", "2026-11-30T01:00:00Z"), &json!({})));
-        let c = saved.conversations.get_mut("antigravity-before-edit").unwrap();
-        c.native_id = "after-edit".into();
-        c.title = "保留用户标题".into();
-        c.pinned = true;
-        c.permission_mode = Some("bypassPermissions".into());
-        c.active_turn_id = Some("managed-turn".into());
-        c.turns = vec![json!({"id":"managed-turn","status":"inProgress",
-            "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})];
-        saved
-    }
 /// 剥离推送给前端的 item 中的内部 ACP 投影字段，与 `displayed_turn` 保持一致。
 fn sanitize_emitted_item(mut item: Value) -> Value {
     if let Some(obj) = item.as_object_mut() {
@@ -6587,6 +6610,44 @@ fn sync_turn_question_answers_from_transcript(saved_turns: &mut [Value], parsed_
     }
 }
 
+/// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。
+pub(crate) fn saved_execution_active(directory: &Path) -> bool {
+    let saved = match crate::storage::read_only(directory, crate::storage::Domain::Antigravity) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    saved["conversations"]
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.values())
+        .filter(|conv| conv["deleted"] != true)
+        .any(|conv| conv["activeTurnId"].as_str().is_some_and(|s| !s.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discovery_entry(native_id: &str, updated_at: &str) -> Value {
+        json!({"sessionId": native_id, "cwd": "/work/project",
+            "title": "原生标题", "updatedAt": updated_at})
+    }
+
+    fn edited_discovery_store(config: &EnvConfig) -> SavedStore {
+        let mut saved = SavedStore::default();
+        assert!(Antigravity::merge_discovered_session(&mut saved, config,
+            &discovery_entry("before-edit", "2026-11-30T01:00:00Z"), &json!({})));
+        let c = saved.conversations.get_mut("antigravity-before-edit").unwrap();
+        c.native_id = "after-edit".into();
+        c.title = "保留用户标题".into();
+        c.pinned = true;
+        c.permission_mode = Some("bypassPermissions".into());
+        c.active_turn_id = Some("managed-turn".into());
+        c.turns = vec![json!({"id":"managed-turn","status":"inProgress",
+            "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})];
+        saved
+    }
 
     #[test]
     fn agy_discovery_reuses_edited_identity_without_reimporting_or_resetting_state() {
@@ -7164,44 +7225,6 @@ fn sync_turn_question_answers_from_transcript(saved_turns: &mut [Value], parsed_
     }
 
     #[tokio::test]
-    async fn agy_elicitation_blocks_transport_before_business_registration() {
-        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
-        let saved = ag.saved.lock().await;
-        emit_elicitation(&rt, vec![elicitation_frame(json!(7))]).await;
-        assert!(ag.has_pending_form("antigravity-audit").await);
-        let failure = rt.client.session_prompt("audit", vec![]).await.unwrap_err();
-        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
-        assert_eq!(elicitation_state(&rt).await["prompts"], 0);
-        drop(saved);
-        wait_elicitations(&ag, 1).await;
-        emit_elicitation(&rt, vec![json!({"method":"$/cancel_request","params":{"requestId":7}})]).await;
-        wait_elicitations(&ag, 0).await;
-        rt.client.session_prompt("audit", vec![]).await.unwrap();
-        let state = elicitation_state(&rt).await;
-        rt.client.close().await;
-        assert_eq!(state["replies"][0], json!({"jsonrpc":"2.0","id":7,"result":{"action":"cancel"}}));
-        assert_eq!(state["prompts"], 1);
-    }
-
-    #[tokio::test]
-    async fn agy_elicitation_ordered_cancel_and_invalid_schema_release_waiting_gate() {
-        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
-        let mut invalid = elicitation_frame(json!("foreign"));
-        invalid["params"]["sessionId"] = json!("foreign-session");
-        emit_elicitation(&rt, vec![elicitation_frame(json!("immediate")),
-            json!({"method":"$/cancel_request","params":{"requestId":"immediate"}}), invalid]).await;
-        let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-            loop {
-                let state = elicitation_state(&rt).await;
-                if state["replies"].as_array().unwrap().len() == 2 { break state; }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.unwrap();
-        assert_eq!(state["replies"][0]["result"]["action"], "cancel");
-        assert_eq!(state["replies"][1]["error"]["code"], -32602);
-        wait_elicitations(&ag, 0).await;
-        rt.client.session_prompt("audit", vec![]).await.unwrap();
-    #[tokio::test]
     async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_completion() {
         let (dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
         rt.client.initialize().await.unwrap();
@@ -7418,6 +7441,44 @@ fn sync_turn_question_answers_from_transcript(saved_turns: &mut [Value], parsed_
         rt.client.close().await;
     }
 
+    #[tokio::test]
+    async fn agy_elicitation_blocks_transport_before_business_registration() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        let saved = ag.saved.lock().await;
+        emit_elicitation(&rt, vec![elicitation_frame(json!(7))]).await;
+        assert!(ag.has_pending_form("antigravity-audit").await);
+        let failure = rt.client.session_prompt("audit", vec![]).await.unwrap_err();
+        assert_eq!(failure.downcast_ref::<ApiError>().unwrap().code, 409);
+        assert_eq!(elicitation_state(&rt).await["prompts"], 0);
+        drop(saved);
+        wait_elicitations(&ag, 1).await;
+        emit_elicitation(&rt, vec![json!({"method":"$/cancel_request","params":{"requestId":7}})]).await;
+        wait_elicitations(&ag, 0).await;
+        rt.client.session_prompt("audit", vec![]).await.unwrap();
+        let state = elicitation_state(&rt).await;
+        rt.client.close().await;
+        assert_eq!(state["replies"][0], json!({"jsonrpc":"2.0","id":7,"result":{"action":"cancel"}}));
+        assert_eq!(state["prompts"], 1);
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_ordered_cancel_and_invalid_schema_release_waiting_gate() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        let mut invalid = elicitation_frame(json!("foreign"));
+        invalid["params"]["sessionId"] = json!("foreign-session");
+        emit_elicitation(&rt, vec![elicitation_frame(json!("immediate")),
+            json!({"method":"$/cancel_request","params":{"requestId":"immediate"}}), invalid]).await;
+        let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let state = elicitation_state(&rt).await;
+                if state["replies"].as_array().unwrap().len() == 2 { break state; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(state["replies"][0]["result"]["action"], "cancel");
+        assert_eq!(state["replies"][1]["error"]["code"], -32602);
+        wait_elicitations(&ag, 0).await;
+        rt.client.session_prompt("audit", vec![]).await.unwrap();
         rt.client.close().await;
     }
 

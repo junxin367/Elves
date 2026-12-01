@@ -82,7 +82,7 @@ impl CodexHarness {
                 return Ok(json!({"ok":true,"threadId":id,"parentThreadId":parent,
                     "closed":true,"ephemeral":false,"historyRetained":true}));
             }
-            if !matches!(action, "send" | "stop" | "compact" | "rename" | "markRead" | "setGoal"
+            if !matches!(action, "send" | "retryTurn" | "stop" | "compact" | "rename" | "markRead" | "setGoal"
                 | "updateGoal" | "approve" | "answer" | "removeQueued" | "reorderQueued"
                 | "beginQueuedEdit" | "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit" | "steerQueued")
             {
@@ -104,6 +104,10 @@ impl CodexHarness {
             }
             "send" => {
                 self.enqueue(&id, payload, &identity["thread"], authorization)
+                    .await
+            }
+            "retryTurn" => {
+                self.retry_turn(&id, &payload, &identity["thread"], authorization)
                     .await
             }
             "stop" => {
@@ -570,6 +574,64 @@ impl CodexHarness {
         Ok(response)
     }
 
+    /// 用户要求仅在 Codex 的限额（429）与服务器过载（529 / serverOverloaded）失败终态提供原位重试：
+    /// 经由独立 native `turn/start (input: [])` 续跑原用户轮次，不重复插入用户消息、不放松普通 send 的非空校验。
+    async fn retry_turn(
+        &self,
+        id: &str,
+        payload: &Value,
+        fresh_thread: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let expected_turn_id = required(payload, "expectedFailedTurnId")?.trim();
+        if expected_turn_id.is_empty() || expected_turn_id.len() > 256 {
+            return Err(error(400, "缺少有效的待重试失败轮次标识"));
+        }
+        if self.send_is_running(id, fresh_thread).await? {
+            return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
+        }
+        if !self.projection.lock().await.requests_for(id).is_empty() {
+            return Err(error(409, "当前会话存在待处理的审批或提问，请先处理后再重试"));
+        }
+        if self.store.lock().await.data.queues.get(id).into_iter().flatten().any(|message| {
+            matches!(
+                message.state.as_str(),
+                "sending" | "unknown" | "direct-sending" | "direct-unknown"
+            )
+        }) {
+            return Err(error(409, "请先核对尚未确认的消息"));
+        }
+        let latest = self
+            .latest_turn(id)
+            .await?
+            .ok_or_else(|| error(409, "当前会话没有可重试的失败轮次"))?;
+        let latest_id = latest["id"].as_str().unwrap_or("");
+        if latest_id != expected_turn_id {
+            return Err(error(409, "会话已有更新的轮次，当前错误已无需重试"));
+        }
+        let is_failed = latest["status"] == "failed" || !latest["error"].is_null();
+        if !is_failed {
+            return Err(error(409, "当前轮次未处于失败状态，无需重试"));
+        }
+        if !super::projection::is_retryable_turn_error(&latest["error"]) {
+            return Err(error(409, "当前错误类型不支持原位重试"));
+        }
+        // 只保留允许传给 turn/start 的会话权限配置，避免空 payload 中的 null 字段覆盖已保存模型或深度。
+        let mut sanitized = json!({});
+        if let Some(obj) = sanitized.as_object_mut() {
+            for key in ["permissionMode", "permissionConfig"] {
+                if let Some(value) = payload.get(key).filter(|value| !value.is_null()) {
+                    obj.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        let mut response = self
+            .start_input_inner(id, &sanitized, Vec::new(), authorization, true)
+            .await?;
+        response["retriedTurnId"] = json!(expected_turn_id);
+        Ok(response)
+    }
+
     pub(super) async fn start_turn(
         &self,
         id: &str,
@@ -587,6 +649,18 @@ impl CodexHarness {
         input: Vec<Value>,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        self.start_input_inner(id, payload, input, authorization, false)
+            .await
+    }
+
+    async fn start_input_inner(
+        &self,
+        id: &str,
+        payload: &Value,
+        input: Vec<Value>,
+        authorization: &HarnessAuthorization,
+        is_retry: bool,
+    ) -> anyhow::Result<Value> {
         {
             let _stage = crate::send_timing::stage("codexEnsureLoadedMs");
             self.restore_compaction_model_if_needed(id, Some(authorization))
@@ -598,8 +672,10 @@ impl CodexHarness {
                 .insert(id.to_owned(), authorization.device.id.clone());
             Ok(())
         })?;
-        let mut params = json!({"threadId":id,"input":input,
-            "clientUserMessageId":payload["clientUserMessageId"]});
+        let mut params = json!({"threadId":id,"input":input});
+        if !is_retry && !payload["clientUserMessageId"].is_null() {
+            params["clientUserMessageId"] = payload["clientUserMessageId"].clone();
+        }
         let cwd = self
             .projection
             .lock()
@@ -624,7 +700,11 @@ impl CodexHarness {
         }
         self.apply_persistent_turn(id, &mut params).await?;
         // Fast 按保存成功后的偏好在新轮次派发时读取，排队消息不冻结入队时的旧档位。
-        self.apply_fast_to_turn(id, &mut params).await?;
+        if is_retry {
+            self.apply_fast_to_turn_for_retry(id, &mut params).await?;
+        } else {
+            self.apply_fast_to_turn(id, &mut params).await?;
+        }
         let applied_tier = params["serviceTier"].clone();
         crate::send_timing::set_model_and_effort(
             params["model"].as_str().unwrap_or(""),
@@ -646,23 +726,35 @@ impl CodexHarness {
         self.remember_queue_wait(id, Some(turn_id.to_owned()), false)
             .await?;
         self.projection.lock().await.started(id, turn_id);
-        let mut remembered = payload.clone();
-        // 创建草稿中的旧 Fast 值不能在发送回执到达时覆盖执行期间后来保存的会话偏好。
-        if let Some(remembered) = remembered.as_object_mut() {
-            remembered.remove("fastMode");
+        if is_retry {
+            // 原位重试不回写空的 model/reasoningEffort，仅在本次解析出有效 serviceTier 时同步该字段。
+            if !applied_tier.is_null() {
+                self.remember_settings(id, &json!({"serviceTier": applied_tier}))
+                    .await?;
+            }
+        } else {
+            let mut remembered = payload.clone();
+            // 创建草稿中的旧 Fast 值不能在发送回执到达时覆盖执行期间后来保存的会话偏好。
+            if let Some(remembered) = remembered.as_object_mut() {
+                remembered.remove("fastMode");
+            }
+            if !applied_tier.is_null() {
+                remembered["serviceTier"] = applied_tier;
+            }
+            self.remember_settings(id, &remembered).await?;
         }
-        if !applied_tier.is_null() {
-            remembered["serviceTier"] = applied_tier;
+        if !is_retry {
+            self.name_persistent_side(id, payload, authorization).await;
         }
-        self.remember_settings(id, &remembered).await?;
-        self.name_persistent_side(id, payload, authorization).await;
         crate::send_timing::record_stage("codexPostStartMs", post_started.elapsed());
-        Ok(
-            json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn_id,
-            "clientUserMessageId":payload["clientUserMessageId"],"deliveryState":"accepted",
+        let mut receipt = json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn_id,
+            "deliveryState":"accepted",
             "status":response["turn"]["status"],"nativeBridge":"harness",
-            "executionTransport":"app-server-stdio"}),
-        )
+            "executionTransport":"app-server-stdio"});
+        if !is_retry && !payload["clientUserMessageId"].is_null() {
+            receipt["clientUserMessageId"] = payload["clientUserMessageId"].clone();
+        }
+        Ok(receipt)
     }
 
     async fn steer(
@@ -1111,10 +1203,11 @@ impl CodexHarness {
                     *message = edit.original.clone();
                 }
                 message.state = if action == "cancelQueuedEdit"
-                    && data
-                        .queue_gates
-                        .get(id)
-                        .is_some_and(|gate| matches!(gate.phase.as_str(), "paused" | "recovering"))
+                    && (edit.original.state == "paused"
+                        || data
+                            .queue_gates
+                            .get(id)
+                            .is_some_and(|gate| matches!(gate.phase.as_str(), "paused" | "recovering")))
                 {
                     "paused"
                 } else {

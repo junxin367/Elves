@@ -896,7 +896,11 @@ impl Inner {
         if seen.preview {
             self.preview_dirty.notify_one();
         }
-        if seen.dirty || !seen.signals.is_empty() {
+        if seen.urgent {
+            // 终态错误结果必须立刻推送快照，防止紧随其后的 CLI 退出在合并窗口前抹除错误上下文。
+            self.emit_now();
+            self.schedule_pending_permission();
+        } else if seen.dirty || !seen.signals.is_empty() {
             self.bump();
             self.schedule_pending_permission();
         }

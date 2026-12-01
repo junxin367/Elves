@@ -156,6 +156,7 @@ export function setConnection(value) {
       || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
+  if (changed && selectedId && typeof scheduleMessages === "function") scheduleMessages();
   if (thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
 // 线路配置变化时重置延迟测量；存在多条线路时立即重新探测。

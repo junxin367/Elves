@@ -17,6 +17,7 @@ import { deleteDraft, failedInputRecoveries, persistQueuedEditDraft, persistQueu
   persistSmallInputRecoveries, recoveryScope } from "../composer/drafts.js";
 import { cancelPromptOptimization, promptOptimizations } from "../composer/prompt-optimization.js";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction.js";
+import { clearThreadInlineError } from "../conversation/history-state.js";
 import { allReceipts, receiptForPayload } from "../conversation/receipt-registry.js";
 import { savePending } from "../conversation/pending-store.js";
 import { persistGoalComposerRecoveries } from "../goal/composer.js";
@@ -49,6 +50,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   setThreadDeletion(key, { ...previous, deviceId, threadId: id, state: "deleted" });
   if (session?.device.id !== deviceId) return;
   clearSentMessageDisplays(id);
+  if (typeof clearThreadInlineError === "function") clearThreadInlineError(id);
   sessionMenu?.removeThread(id);
   if (selectedId === id) {
     stopGoalLiveTimer(); showWelcome();

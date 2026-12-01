@@ -651,6 +651,7 @@ impl AcpClient {
 #[derive(Debug)]
 struct AcpRpcFailure {
     code: i64,
+    upstream_status_code: Option<u16>,
     native_message: String,
     native_details: Vec<String>,
     api: ApiError,
@@ -660,6 +661,37 @@ impl std::fmt::Display for AcpRpcFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.api.fmt(formatter)
     }
+}
+
+fn extract_acp_upstream_http_code(code: i64, data: Option<&Value>) -> Option<u16> {
+    if (400..=599).contains(&code) {
+        return u16::try_from(code).ok();
+    }
+    let data = data?;
+    for pointer in [
+        "/upstreamStatusCode",
+        "/statusCode",
+        "/status_code",
+        "/httpStatusCode",
+        "/http_status_code",
+        "/status",
+        "/error/statusCode",
+        "/error/status_code",
+        "/error/httpStatusCode",
+        "/error/status",
+        "/error/code",
+    ] {
+        if let Some(parsed) = data.pointer(pointer).and_then(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| value.as_str()?.trim().parse::<u16>().ok())
+        }) && (400..=599).contains(&parsed)
+        {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 pub(crate) fn map_acp_rpc_error(code: i64, message: &str, data: Option<&Value>) -> anyhow::Error {
@@ -680,21 +712,41 @@ pub(crate) fn map_acp_rpc_error(code: i64, message: &str, data: Option<&Value>) 
     }
     // 用户进一步要求错误内容逐字不变：主错误与扩展文本分开保存，不拼接、不 trim、不翻译。
     let native_message = message.to_owned();
-    let api = map_acp_api_error(code, &native_message);
+    let upstream_status_code = extract_acp_upstream_http_code(code, data);
+    let api = map_acp_api_error(code, upstream_status_code, &native_message);
     // 保留 ApiError downcast，既有 HTTP 回执仍使用原入口；额外保留原生响应来源，区分终态与传输断线。
-    anyhow::Error::new(api.clone()).context(AcpRpcFailure { code, native_message, native_details, api })
+    anyhow::Error::new(api.clone()).context(AcpRpcFailure {
+        code,
+        upstream_status_code,
+        native_message,
+        native_details,
+        api,
+    })
 }
 
 pub(super) fn turn_error(failure: &anyhow::Error) -> Value {
-    let mut value = json!({ "message": failure.to_string() });
+    let mut value = json!({
+        "source": "antigravity",
+        "message": failure.to_string(),
+        "statusCodeSource": "localFallback",
+    });
     if let Some(native) = failure.downcast_ref::<AcpRpcFailure>() {
-        value["source"] = json!("antigravity");
         value["nativeMessage"] = json!(native.native_message);
         if !native.native_details.is_empty() {
             value["nativeDetails"] = json!(native.native_details);
         }
         value["code"] = json!(native.code);
         value["statusCode"] = json!(native.api.code);
+        // 区分上游真实 HTTP 状态码与本地 JSON-RPC 映射兜底（例如 -32603 映射的 503）；
+        // 前端仅展示真实上游 HTTP 错误码，绝不将本地兜底 503 伪装为上游错误码前缀。
+        if let Some(upstream_code) = native.upstream_status_code {
+            value["upstreamStatusCode"] = json!(upstream_code);
+            value["statusCodeSource"] = json!("upstream");
+        } else {
+            value["statusCodeSource"] = json!("localFallback");
+        }
+    } else if let Some(api) = failure.downcast_ref::<ApiError>() {
+        value["statusCode"] = json!(api.code);
     }
     value
 }
@@ -704,7 +756,7 @@ pub(super) fn needs_login(failure:&anyhow::Error)->bool {
         || failure.downcast_ref::<ApiError>().is_some_and(|e|e.code==401)
 }
 
-fn map_acp_api_error(code: i64, message: &str) -> ApiError {
+fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str) -> ApiError {
     let lower = message.to_ascii_lowercase();
     if code == -32000
         || lower.contains("authentication required")
@@ -724,5 +776,46 @@ fn map_acp_api_error(code: i64, message: &str) -> ApiError {
     if code == -32602 {
         return ApiError::new(400, message);
     }
-    ApiError::new(if code == 429 { 429 } else { 503 }, message)
+    if let Some(http_code) = upstream_status_code {
+        return ApiError::new(http_code, message);
+    }
+    ApiError::new(503, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_error_marks_local_fallback_vs_upstream_http_code() {
+        let local_err = map_acp_rpc_error(-32603, "RESOURCE_EXHAUSTED: Weekly quota exhausted.", None);
+        let projected = turn_error(&local_err);
+        assert_eq!(projected["source"], "antigravity");
+        assert_eq!(projected["statusCode"], 503);
+        assert_eq!(projected["statusCodeSource"], "localFallback");
+        assert!(projected.get("upstreamStatusCode").is_none(), "本地兜底 503 不得标为上游真实错误码");
+
+        let upstream_err = map_acp_rpc_error(429, "Too Many Requests", None);
+        let projected_upstream = turn_error(&upstream_err);
+        assert_eq!(projected_upstream["upstreamStatusCode"], 429);
+        assert_eq!(projected_upstream["statusCodeSource"], "upstream");
+
+        let data_529 = map_acp_rpc_error(
+            -32603,
+            "Overloaded",
+            Some(&json!({"statusCode": 529, "details": "Upstream busy"})),
+        );
+        let projected_529 = turn_error(&data_529);
+        assert_eq!(projected_529["statusCode"], 529);
+        assert_eq!(projected_529["upstreamStatusCode"], 529);
+        assert_eq!(projected_529["statusCodeSource"], "upstream");
+
+        let auth_401 = map_acp_rpc_error(401, "Unauthorized", None);
+        assert!(needs_login(&auth_401), "真实 401 状态码应触发登录引导");
+
+        let generic = anyhow::anyhow!("Antigravity CLI exited unexpectedly");
+        let projected_generic = turn_error(&generic);
+        assert_eq!(projected_generic["source"], "antigravity");
+        assert_eq!(projected_generic["statusCodeSource"], "localFallback");
+    }
 }

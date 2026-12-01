@@ -648,6 +648,45 @@ impl SideThread {
                     }
                 }
             }
+            "error" => {
+                let error_payload = if params["error"].is_object() {
+                    &params["error"]
+                } else {
+                    params
+                };
+                let will_retry = params["willRetry"] == true
+                    || params["will_retry"] == true
+                    || error_payload["willRetry"] == true
+                    || error_payload["will_retry"] == true;
+                if !will_retry && super::queue_gate::native_terminal_error(error_payload) {
+                    let turn_id = params["turnId"]
+                        .as_str()
+                        .or_else(|| params["turn"]["id"].as_str())
+                        .or_else(|| error_payload["turnId"].as_str())
+                        .unwrap_or("");
+                    let mut matched_latest = turn_id.is_empty();
+                    if !turn_id.is_empty()
+                        && let Some((idx, turn)) = self
+                            .turns
+                            .iter_mut()
+                            .enumerate()
+                            .find(|(_, turn)| turn["id"] == turn_id)
+                    {
+                        turn["status"] = json!("failed");
+                        turn["error"] = error_payload.clone();
+                        matched_latest = idx + 1 == self.turns.len();
+                    }
+                    let thread_id = self.metadata["id"].as_str().unwrap_or("").to_owned();
+                    let paused = self.queue.pause_queue_on_terminal_error(&thread_id, turn_id);
+                    if paused {
+                        self.queue_revision += 1;
+                    }
+                    if matched_latest {
+                        self.metadata["status"] = json!({"type":"idle"});
+                        self.unread = true;
+                    }
+                }
+            }
             "turn/started" | "turn/completed" => {
                 let raw = &params["turn"];
                 let Some(id) = raw["id"].as_str() else { return };
@@ -655,12 +694,20 @@ impl SideThread {
                     self.turns.push(json!({"id":id,"items":[]}));
                 }
                 let turn = self.turns.iter_mut().find(|turn| turn["id"] == id).unwrap();
-                // turn/completed 在当前协议只带摘要 items，不能覆盖已接收的首条输入和工具记录。
+                let preserved_error = (!turn["error"].is_null() && raw["error"].is_null())
+                    .then(|| turn["error"].clone());
+                // turn/completed 在当前协议只带摘要 items，不能覆盖已接收的首条输入和工具记录；
+                // 若先前已由终态 error 帧记下错误，缺失 error 的 turn/completed 也不得擦除失败状态。
                 for key in ["status", "error", "startedAt", "completedAt", "durationMs"] {
                     if let Some(value) = raw.get(key) {
                         turn[key] = value.clone();
                     }
                 }
+                if let Some(err) = preserved_error {
+                    turn["error"] = err;
+                    turn["status"] = json!("failed");
+                }
+                let final_failed = !turn["error"].is_null() || turn["status"] == "failed";
                 for item in raw["items"].as_array().into_iter().flatten() {
                     self.upsert_item(id, item.clone());
                 }
@@ -669,10 +716,10 @@ impl SideThread {
                     self.queue.finish_queue(
                         self.metadata["id"].as_str().unwrap_or(""),
                         id,
-                        if raw["error"].is_null() {
-                            raw["status"].as_str().unwrap_or("unknown")
-                        } else {
+                        if final_failed {
                             "failed"
+                        } else {
+                            raw["status"].as_str().unwrap_or("unknown")
                         },
                     );
                 } else {
@@ -892,16 +939,30 @@ impl SideState {
             return None;
         }
         side.observe(frame);
-        matches!(
-            frame["method"].as_str(),
-            Some(
-                "turn/started"
-                    | "turn/completed"
-                    | "thread/status/changed"
-                    | "thread/closed"
-                    | "thread/unloaded"
-            )
-        )
+        let terminal_error = frame["method"].as_str() == Some("error") && {
+            let params = &frame["params"];
+            let payload = if params["error"].is_object() {
+                &params["error"]
+            } else {
+                params
+            };
+            let will_retry = params["willRetry"] == true
+                || params["will_retry"] == true
+                || payload["willRetry"] == true
+                || payload["will_retry"] == true;
+            !will_retry && super::queue_gate::native_terminal_error(payload)
+        };
+        (terminal_error
+            || matches!(
+                frame["method"].as_str(),
+                Some(
+                    "turn/started"
+                        | "turn/completed"
+                        | "thread/status/changed"
+                        | "thread/closed"
+                        | "thread/unloaded"
+                )
+            ))
         .then(|| (side.parent.clone(), side.closed))
     }
 }
@@ -1326,6 +1387,7 @@ impl CodexHarness {
         let generation = self.side_generation(id).await?;
         match action {
             "send" => self.send_side(id, payload, authorization).await,
+            "retryTurn" => self.retry_side(id, payload, authorization).await,
             "rename" => self.rename_side(id, payload, authorization).await,
             "removeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit" => {
@@ -1440,6 +1502,114 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         self.submit_side(id, payload, authorization, false).await
+    }
+
+    async fn retry_side(
+        &self,
+        id: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let expected_turn_id = required(payload, "expectedFailedTurnId")?.trim();
+        if expected_turn_id.is_empty() || expected_turn_id.len() > 256 {
+            return Err(error(400, "缺少有效的待重试失败轮次标识"));
+        }
+        let generation = self.side_generation(id).await?;
+        let mut params = {
+            let projection = self.projection.lock().await;
+            if projection.active.contains_key(id) || projection.compactions.contains_key(id) {
+                return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
+            }
+            if !projection.requests_for(id).is_empty() {
+                return Err(error(409, "当前会话存在待处理的审批或提问，请先处理后再重试"));
+            }
+            let side = projection
+                .sides
+                .threads
+                .get(id)
+                .ok_or_else(|| error(409, "此会话不是服务创建的侧边会话"))?;
+            if side.closed || side.expired || side.generation != generation {
+                return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
+            }
+            if side.closing || side.incomplete {
+                return Err(error(409, "此侧边会话不能继续重试，请先关闭"));
+            }
+            if side
+                .queue
+                .queues
+                .get(id)
+                .into_iter()
+                .flatten()
+                .any(|message| {
+                    matches!(
+                        message.state.as_str(),
+                        "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                    )
+                })
+            {
+                return Err(error(409, "请先核对尚未确认的消息"));
+            }
+            let latest = side
+                .turns
+                .last()
+                .ok_or_else(|| error(409, "当前会话没有可重试的失败轮次"))?;
+            if latest["id"].as_str().unwrap_or("") != expected_turn_id {
+                return Err(error(409, "会话已有更新的轮次，当前错误已无需重试"));
+            }
+            if latest["status"] != "failed" && latest["error"].is_null() {
+                return Err(error(409, "当前轮次未处于失败状态，无需重试"));
+            }
+            if !super::projection::is_retryable_turn_error(&latest["error"]) {
+                return Err(error(409, "当前错误类型不支持原位重试"));
+            }
+            let mut params = json!({"threadId":id,"input":[]});
+            for (key, value) in side.permissions.as_object().into_iter().flatten() {
+                params[key] = value.clone();
+            }
+            let model = side.metadata["model"]
+                .as_str()
+                .filter(|model| !model.is_empty())
+                .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
+                .to_owned();
+            let effort = side.metadata["reasoningEffort"].clone();
+            let mut mode = side.collaboration_mode.clone();
+            mode["settings"]["model"] = json!(model);
+            mode["settings"]["reasoning_effort"] = effort;
+            params["collaborationMode"] = mode;
+            params
+        };
+        self.apply_fast_to_turn_for_retry(id, &mut params).await?;
+        let applied_tier = params["serviceTier"].clone();
+        let response = self
+            .runtime
+            .request_in_generation(&generation, "turn/start", params, authorization)
+            .await?;
+        let turn_id = response["turn"]["id"]
+            .as_str()
+            .or_else(|| response["turnId"].as_str())
+            .ok_or_else(|| error(503, "侧边原位重试结果未确认，请刷新核对"))?
+            .to_owned();
+        let mut projection = self.projection.lock().await;
+        if let Some(side) = projection.sides.threads.get_mut(id) {
+            if !applied_tier.is_null() {
+                side.metadata["serviceTier"] = applied_tier;
+            }
+            side.queue.wait_queue(id, Some(turn_id.clone()), false);
+            side.queue_revision += 1;
+        }
+        projection.started(id, &turn_id);
+        projection.side_changed(id);
+        Ok(json!({
+            "ok": true,
+            "confirmed": true,
+            "threadId": id,
+            "turnId": turn_id,
+            "retriedTurnId": expected_turn_id,
+            "deliveryState": "accepted",
+            "status": response["turn"]["status"],
+            "nativeBridge": "harness",
+            "executionTransport": "app-server-stdio"
+        }))
     }
 
     async fn rename_side(

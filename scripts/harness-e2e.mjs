@@ -169,7 +169,7 @@ async function state(ctx) {
         key: message.dataset.key || "", text: message.textContent || "",
       })),
       stopped: !!node.querySelector(".turn-end"),
-      error: node.querySelector(".turn-error")?.textContent || "",
+      error: node.querySelector(".turn-error-notice, .turn-error")?.textContent || "",
       processing: [...node.querySelectorAll(".activity-summary")].some(summary =>
         visible(summary) && summary.getAttribute("aria-label")?.endsWith("，仍在处理")),
     }));

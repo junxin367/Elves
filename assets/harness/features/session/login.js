@@ -30,7 +30,7 @@ import {
   setSkillLoading, setSkillRenderVersion, setSkillScope, skillLoadVersion, skillRenderVersion
 } from "../composer/skill-catalog.js";
 import { setNotifiedTokenUsage } from "../conversation/event-sync.js";
-import { setHistoryCursor, setHistoryInitialized } from "../conversation/history-state.js";
+import { clearAllThreadInlineErrors, setHistoryCursor, setHistoryInitialized } from "../conversation/history-state.js";
 import { savePending } from "../conversation/pending-store.js";
 import {
   setSuppressAutomaticNewChat, setThreadReadVersion, threadReadVersion
@@ -89,6 +89,7 @@ export function showLogin() {
   setSuppressAutomaticNewChat(false);
   setSidebar(null);
   sidebarReadRefreshSuppressions.clear();
+  if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   setSelectedId(null); setThread(null); setCreating(false);
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   setHistoryCursor(null); setHistoryInitialized(false); setApprovalSignature(null);

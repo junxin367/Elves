@@ -27,7 +27,7 @@ import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { stopCatalogRefresh } from "../composer/skill-catalog.js";
 import { refreshCachedCatalogs, refreshSkillCatalog } from "../composer/skills.js";
 import {
-  historyController, historyRequest, setHistoryController, setHistoryLoading,
+  clearAllThreadInlineErrors, historyController, historyRequest, setHistoryController, setHistoryLoading,
   setHistoryLoadingOlder, setHistoryLoadingTurnId, setHistoryRequest, setThreadRequest,
   syncHistoryButtons, threadRequest
 } from "../conversation/history-state.js";
@@ -91,6 +91,7 @@ export function disconnect() {
   clearTimeout(streamRetry); setStreamRetry(null);
   setSelectionVersion(selectionVersion + 1); setSidebarVersion(sidebarVersion + 1); setConnected(false);
   sidebarReadRefreshSuppressions.clear();
+  if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   resetMessages();
 }
 export async function reconnectChangedAuthorization() {
