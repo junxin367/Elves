@@ -25658,5 +25658,19 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(styleCss, /\.new-chat-project>\.new-chat-backend\{[^}]*width:auto;[^}]*height:auto;[^}]*min-height:30px;/);
   assert.doesNotMatch(styleCss, /\.icon-button:hover:not\(:disabled\)\{/, "Harness 公共 .icon-button 不得强加悬停底色，保持原有透明约定");
   assert.match(bridgeCss, /\.manager-icon-button:hover:not\(:disabled\)\s*\{/, "代理管理器纯图标按钮悬停样式应由 harness-bridge.css 承载");
+
+  // 6. 回归保护：全局及全部公共数字输入框（.ui-input / .ui-input-action-field / .ui-input-unit-field）均不显示浏览器原生上下微调按钮
+  assert.match(styleCss, /(?:^|\n)input\[type=number\]\{[^}]*appearance:textfield;-moz-appearance:textfield\}/);
+  assert.match(styleCss, /(?:^|\n)input\[type=number\]::-webkit-inner-spin-button,input\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
+  assert.match(styleCss, /\.ui-input\[type=number\]::-webkit-inner-spin-button,\.ui-input\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
+  assert.match(styleCss, /\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]\{[^}]*appearance:textfield;-moz-appearance:textfield\}/);
+  assert.match(styleCss, /\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]::-webkit-inner-spin-button,\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
+  assert.match(styleCss, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,\.ui-input-unit>\.ui-input-unit-field::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
+
+  // 7. 回归保护：带单位后缀数字框输入内容统一左对齐，设置页不得覆写为右对齐贴单位
+  assert.match(styleCss, /\.ui-input-unit>\.ui-input-unit-field\{[^}]*text-align:left;/);
+  assert.doesNotMatch(styleCss, /\.instance-setting-unit-input>\.ui-input-unit-field\{[^}]*text-align:right/);
+  assert.doesNotMatch(styleCss, /\.conversation-naming-number>\.ui-input-unit-field\{[^}]*text-align:right/);
 });
+
 

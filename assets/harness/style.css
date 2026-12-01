@@ -226,8 +226,6 @@ html.theme-transition{
 .remote-status-dot{width:7px;height:7px;border-radius:999px;background:currentColor}
 .remote-frp-fields{display:grid;grid-template-columns:minmax(180px,1fr) minmax(180px,1fr) 80px 80px;gap:14px 18px}
 .remote-frp-port{width:80px}
-.remote-frp-port input[type=number]{appearance:textfield;-moz-appearance:textfield}
-.remote-frp-port input[type=number]::-webkit-inner-spin-button,.remote-frp-port input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
 .remote-primary-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px}
 .remote-primary-actions>p{flex:1;min-width:0;margin:0;font-size:.78rem;line-height:1.7;overflow-wrap:anywhere}
 .remote-primary-buttons{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap}
@@ -320,6 +318,9 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .session-related-menu-disabled>.session-related-menu-group-header>.session-related-menu-heading{opacity:.45}
 .subagent-item-disabled{opacity:.45;cursor:default}
 input,textarea,select{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px;min-width:0}
+/* 用户要求全部数字输入框不显示浏览器原生上下微调按钮（spin button），统一使用等宽数字与简洁输入外观。 */
+input[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
+input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 input:focus,textarea:focus,select:focus,button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
 textarea{resize:none;line-height:1.7}.muted{color:var(--muted)}
 /* 用户要求“按钮颜色”仅作用普通主操作；发送/停止保留原中性色，强调与危险按钮继续使用各自语义色。 */
@@ -401,7 +402,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 /* 统一普通单行输入框与带后置图标动作输入框（ui/input.js）：遵循 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范。 */
 .ui-input{--ui-input-height:36px;--ui-input-pad-x:10px;display:block;width:var(--ui-input-width,100%);min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-family:inherit;font-size:var(--control-font-size-md);line-height:1.4;outline:none;box-shadow:none}
 .ui-input[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
-.ui-input[type=number]::-webkit-inner-spin-button,.ui-input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.ui-input[type=number]::-webkit-inner-spin-button,.ui-input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 .ui-input--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
 .ui-input--md{--ui-input-height:36px;font-size:var(--control-font-size-md)}
 .ui-input--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
@@ -424,6 +425,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 :is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
 .ui-input-action-wrap:has(>.ui-input-action-field:disabled){opacity:.45;cursor:not-allowed}
 .ui-input-action-wrap>.ui-input-action-field{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 0 0 var(--ui-input-pad-x);border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;line-height:1.4;outline:none;box-shadow:none}
+.ui-input-action-wrap>.ui-input-action-field[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
+.ui-input-action-wrap>.ui-input-action-field[type=number]::-webkit-inner-spin-button,.ui-input-action-wrap>.ui-input-action-field[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 .ui-input-action-wrap>.ui-input-action-field::placeholder{color:var(--muted)}
 .ui-input-action-wrap>.ui-input-action-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .ui-input-action-wrap>.ui-input-action-field:disabled{opacity:1;cursor:not-allowed}
@@ -438,7 +441,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 @media(max-width:760px){.ui-input-action-wrap{--ui-input-pad-x:5px}}
 /* 用户要求设置页带单位后缀数字框统一收口到公共组件 ui/input.js（.ui-input-unit）：
  * 遵循根 DESIGN.md 普通单行 Input 规范：三档高度 32/36（默认）/40px，宽度档位 80/100（默认）/120/160/200/240px（最小宽 60px），
- * 左右内边距默认 10px（紧凑/≤760px 5px），单位后缀内嵌在输入框右侧并以静音辅助色呈现，隐藏原生上下微调箭头，
+ * 左右内边距默认 10px（紧凑/≤760px 5px），输入数值统一左对齐、单位后缀靠右内嵌并以静音辅助色呈现，隐藏原生上下微调箭头，
  * 焦点与校验无效统一采用单圈 1px 内描边（Inside Stroke），状态切换不改变外框尺寸。 */
 .ui-input-unit{--ui-input-height:36px;--ui-input-width:100px;--ui-input-pad-x:10px;--ui-input-gap:6px;display:inline-flex;align-items:center;gap:var(--ui-input-gap);flex-shrink:0;width:var(--ui-input-mobile-width,var(--ui-input-width));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;font-variant-numeric:tabular-nums;cursor:text}
 .ui-input-unit--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
@@ -450,8 +453,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]){border-color:var(--danger)}
 :is(:root,:root[data-input-modality=pointer]) .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
 .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:.45;cursor:not-allowed}
-.ui-input-unit>.ui-input-unit-field{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;line-height:1.4;font-variant-numeric:tabular-nums;outline:none;box-shadow:none;appearance:textfield;-moz-appearance:textfield}
-.ui-input-unit>.ui-input-unit-field::-webkit-inner-spin-button,.ui-input-unit>.ui-input-unit-field::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.ui-input-unit>.ui-input-unit-field{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;background:transparent;color:inherit;font-family:inherit;font-size:inherit;line-height:1.4;font-variant-numeric:tabular-nums;text-align:left;outline:none;box-shadow:none;appearance:textfield;-moz-appearance:textfield}
+.ui-input-unit>.ui-input-unit-field::-webkit-inner-spin-button,.ui-input-unit>.ui-input-unit-field::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 .ui-input-unit>.ui-input-unit-field::placeholder{color:var(--muted)}
 .ui-input-unit>.ui-input-unit-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .ui-input-unit>.ui-input-unit-field:disabled{opacity:1;cursor:not-allowed}
@@ -2438,9 +2441,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-number{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
 .appearance-number>input{width:100px;padding:7px 9px}
 .appearance-number>input[aria-invalid=true]{border-color:var(--danger)}
-/* 用户要求缓存与压缩数值项（上下文大小、自动压缩阈值）右侧并排展示“对应 CLI 实际数值 + 输入框”；PC 单行靠右对齐，手机折行避免挤压说明。 */
+/* 用户要求缓存与压缩数值项（上下文大小、自动压缩阈值）右侧并排展示“对应 CLI 实际数值 + 输入框”；PC 单行靠右对齐，手机折行避免挤压说明；输入框内部数值保持公共组件默认左对齐，不右贴单位。 */
 .instance-setting-number-control{gap:10px;max-width:65%;min-width:0;justify-content:flex-end}
-.instance-setting-number-control>input,.instance-setting-unit-input>.ui-input-unit-field{text-align:right;font-variant-numeric:tabular-nums}
 .instance-setting-cli-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums}
 .instance-setting-unit-input{--ui-input-width:100px}
 .instance-setting-unit-input.is-wide{--ui-input-width:120px}
@@ -2777,13 +2779,12 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-settings-content .conversation-naming-target-selectors>.select-trigger{flex:1 1 0;max-width:none;min-width:0}
 .conversation-naming-target-selectors .select-label{flex:1;text-align:left}
 /* 用户确认命名页按首次命名/后续更新分组；两个条件是“或”，只保留短说明，不加主题保持解释块。
-   数值控件沿用统一 100px 宽、36px 高，单位占 28px 保持两行右侧对齐；与命名页 unitControl 联动。 */
+   数值控件接入统一公共带单位数字框（100px/120px 宽、36px 高），数值保持默认左对齐、单位靠右内嵌。 */
 .conversation-naming-check-heading{display:flex;align-items:center;gap:12px;margin:0;padding:16px 16px 4px;font-size:.92857rem}
 .conversation-naming-check-heading>small{color:var(--text-secondary);font-size:.85714rem}
 .conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0}
 .conversation-naming-thresholds[aria-disabled=true]{opacity:.45}
 .conversation-naming-thresholds[aria-disabled=true] input:disabled,.conversation-naming-thresholds[aria-disabled=true] .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:1}
-.conversation-naming-number>.ui-input-unit-field{text-align:right;font-variant-numeric:tabular-nums}
 .conversation-naming-failure{display:flex;align-items:center;gap:12px}
 .conversation-naming-failure>.appearance-hint{margin:0;flex:1}
 .conversation-naming-failure[hidden]{display:none}
