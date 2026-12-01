@@ -1,6 +1,6 @@
 // 输入区权限选择：按实例读取可用权限模式、更新权限控件并提交修改；权限目录与每个会话、新建草稿的选择记录在 options-state.js。
 
-import { permissionLabel, permissionOptions } from "../../permissions.js";
+import { permissionLabel, permissionModeKnown, permissionOptions } from "../../permissions.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { setSelectOptions } from "../../ui/select.js";
@@ -73,7 +73,10 @@ export function updateComposerPermissions() {
   const codex = !isClaude() && !antigravity;
   const nativeDefaultsEnabled = codex && creating && session?.capabilities?.codexSessionDefaults === true;
   if (nativeDefaultsEnabled) syncCodexCreationDefaults();
-  const choice = creating ? draftPermissionChoices.get(draftKey())
+  const rawDraftChoice = creating ? draftPermissionChoices.get(draftKey()) : undefined;
+  const draftChoice = typeof rawDraftChoice === "string" && permissionModeKnown(activeBackend(), rawDraftChoice)
+    ? rawDraftChoice : undefined;
+  const choice = creating ? draftChoice
       ?? (nativeDefaultsEnabled ? newCodexPermissionMode()
         : antigravity ? newAntigravityPermissionMode()
         : !codex ? newClaudePermissionMode() : undefined)
@@ -127,7 +130,7 @@ export function updateComposerPermissions() {
     setSelectOptions(control, options, displayMode);
   }
   control.dataset.permissionMode = displayMode;
-  control.dataset.explicitPermission = String(creating && draftPermissionChoices.has(draftKey()));
+  control.dataset.explicitPermission = String(creating && !!draftChoice);
   const saving = permissionWrites.get(selectedId)?.scope === privateInputScope(session);
   control.dataset.saving = String(saving);
   control.setAttribute("aria-busy", String(saving));

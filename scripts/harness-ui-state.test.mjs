@@ -2035,6 +2035,71 @@ test("本机 Codex 选择、拖放和截图粘贴保留大图字节与引用；�
   }
 });
 
+test("本机 Codex 暂存原图切到 Claude/Antigravity 后自动转内联，超限图保留并提示且切换时中断迟到结果", async () => {
+  const h = await localAttachmentHarness(), c = h.context;
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+  const validStaged = {
+    kind: "staged-image", name: "截图.png", mime: "image/png", size: pngBytes.length,
+    staged: { id: "00000000-0000-4000-8000-000000000010", index: 0, entries: 1 }
+  };
+  const oversizedStaged = {
+    kind: "staged-image", name: "大图.png", mime: "image/png", size: 6 * 1024 * 1024,
+    staged: { id: "00000000-0000-4000-8000-000000000011", index: 0, entries: 1 }
+  };
+  const fetched = [];
+  c.fetch = async (url, options) => {
+    fetched.push({ url, signal: options.signal });
+    return {
+      ok: true,
+      headers: new Headers({ "Content-Type": "image/png" }),
+      blob: async () => new Blob([pngBytes], { type: "image/png" }),
+    };
+  };
+  // 1) 远程无本机读能力时不触发转换
+  c.setComposerAttachments([validStaged]);
+  vm.runInContext("desktopImageInputAvailable = () => false; desktopStagedImageReadAvailable = () => false;", c);
+  assert.equal(c.composerCanInlineStagedImages(), false);
+  // 2) 本机切到 Claude/Antigravity 时自动将 5 MiB 内暂存原图转为 inline
+  vm.runInContext("desktopStagedImageReadAvailable = () => true;", c);
+  assert.equal(c.composerCanInlineStagedImages(), true);
+  assert.equal(await c.inlineStagedComposerImages(), true);
+  assert.equal(fetched.length, 1);
+  assert.equal(fetched[0].url, stagedImageUrl(validStaged));
+  assert.equal(c.composerStagedImageConversionNote(), "");
+  assert.equal(c.composerCanInlineStagedImages(), false);
+  const convertedPayload = JSON.parse(JSON.stringify(c.composerAttachmentsPayload()));
+  assert.equal(convertedPayload.length, 1);
+  assert.equal(convertedPayload[0].staged, undefined);
+  assert.equal(convertedPayload[0].name, "截图.png");
+  assert.equal(convertedPayload[0].mime, "image/png");
+  assert.match(convertedPayload[0].dataUrl, /^data:image\/png;base64,/);
+  // 3) 混合批次：合法图转换成功，超 5 MiB 原图不发请求、保持保留并说明原因，且不重复重试
+  c.setComposerAttachments([validStaged, oversizedStaged]);
+  assert.equal(await c.inlineStagedComposerImages(), true);
+  assert.equal(fetched.length, 2, "超过 5 MiB 的暂存图在预检拦截，不下载原图");
+  const mixedPayload = JSON.parse(JSON.stringify(c.composerAttachmentsPayload()));
+  assert.equal(mixedPayload[0].staged, undefined);
+  assert.deepEqual(mixedPayload[1].staged, oversizedStaged.staged);
+  assert.match(c.composerStagedImageConversionNote(), /大图\.png.*5 MiB/);
+  assert.equal(c.composerCanInlineStagedImages(), false, "失败后同版本草稿不得循环重试");
+  // 4) 转换期间切回其他会话/重置附件时中止并丢弃迟到结果
+  let resolveFetch;
+  c.fetch = (url, options) => new Promise(resolve => { resolveFetch = () => resolve({
+    ok: true, headers: new Headers({ "Content-Type": "image/png" }),
+    blob: async () => new Blob([pngBytes], { type: "image/png" }),
+    aborted: options.signal.aborted,
+  }); });
+  c.setComposerAttachments([validStaged]);
+  const pending = c.inlineStagedComposerImages({ silentStart: true });
+  assert.equal(c.composerConvertingStagedImages(), true);
+  assert.equal(c.composerAttachmentsLoading(), true);
+  c.setComposerAttachments([{ kind: "inline", name: "新图.png", mime: "image/png", size: 4, dataUrl: "data:image/png;base64,AAAA" }]);
+  resolveFetch();
+  assert.equal(await pending, false);
+  assert.equal(c.composerConvertingStagedImages(), false);
+  assert.equal(c.composerAttachmentsPayload()[0].name, "新图.png");
+});
+
 test("现代目录 handle 同样保留目录，捕获拒绝不会降级为空文件", async () => {
   const child = { kind: "file", name: "a.txt", getFile: async () => attachmentTestFile("a.txt", "hi") };
   const empty = { kind: "directory", name: "空目录", async *values() {} };
@@ -6576,6 +6641,132 @@ test("设置强制切换新建类型时保留文字图片，清理旧模型目�
   context.creating = false;
   context.setCreationBackend("codex");
   assert.equal(context.creationBackend, "claude", "已创建会话不能通过此入口切换类型");
+});
+
+test("新建会话在 Codex、Claude 与 Antigravity 间双向切换保留文字图片，忽略空目标草稿且不串权限", () => {
+  const selector = { value: "codex:local" };
+  const drafts = new Map(), attachmentDrafts = new Map(), skillDrafts = new Map(), goalDrafts = new Map();
+  const draftPermissionChoices = new Map();
+  let current = { text: "", attachments: [], skills: [], goalMode: null };
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    creating: true, creationBackend: "codex", creationInstanceId: "codex:local",
+    creationProject: "proj-a", selectionVersion: 1,
+    sessionInstances: [
+      { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
+      { id: "claude:wsl:us", backend: "claude", label: "Claude · claude-us", ready: true, legacyDefault: true },
+      { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, legacyDefault: false },
+    ],
+    appearance: { sessionInstances: { "codex:local": true, "claude:wsl:us": true, "antigravity:local": true } },
+    drafts, attachmentDrafts, skillDrafts, goalDrafts, draftPermissionChoices,
+    $: id => id === "#new-chat-backend" ? selector : null,
+    snapshotDraft: () => structuredClone(current),
+    rememberDraft: () => {
+      const k = context.draftKey();
+      drafts.set(k, current.text);
+      attachmentDrafts.set(k, structuredClone(current.attachments));
+      skillDrafts.set(k, structuredClone(current.skills));
+      if (current.goalMode) goalDrafts.set(k, current.goalMode); else goalDrafts.delete(k);
+      if (current.permissionMode) draftPermissionChoices.set(k, current.permissionMode);
+    },
+    storeDraft: (key, value) => {
+      drafts.set(key, value.text);
+      attachmentDrafts.set(key, structuredClone(value.attachments || []));
+      skillDrafts.set(key, structuredClone(value.skills || []));
+      if (value.goalMode) goalDrafts.set(key, value.goalMode); else goalDrafts.delete(key);
+      const backend = context.draftKeyBackend(key);
+      if (backend && typeof value.permissionMode === "string" && permissionModeKnown(backend, value.permissionMode))
+        draftPermissionChoices.set(key, value.permissionMode);
+    },
+    restoreDraft: key => {
+      current = {
+        text: drafts.get(key) || "",
+        attachments: structuredClone(attachmentDrafts.get(key) || []),
+        skills: structuredClone(skillDrafts.get(key) || []),
+        goalMode: goalDrafts.get(key) || null,
+        ...(draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {}),
+      };
+    },
+    resetComposerOptions() {}, closePopup() {}, closeComposerMenus() {}, renderMessages() {},
+    updateComposer() {}, renderApprovals() {},
+    setSelectOptions: (node, options, value) => { node.value = value; node.selectOptions = options; },
+    randomId: () => "sel-next",
+  });
+  vm.runInContext(sourceSection("function draftKey()", "function storedDraft("), context);
+  vm.runInContext(sourceSection("function draftKeyBackend(", "function storeDraft("), context);
+  vm.runInContext(sourceSection("function changeCreationB", "function res"), context);
+
+  // 1) 空态先切到 Claude 再切回 Codex，不得留下空草稿阻断后续迁移
+  context.setCreationBackend("claude:wsl:us");
+  assert.equal(drafts.has("$new:instance:claude:wsl:us:proj-a"), false);
+  context.setCreationBackend("codex:local");
+  // 即使目标已有清空后的空草稿键（text="", attachments=[]），也不得阻断迁移
+  drafts.set("$new:instance:claude:wsl:us:proj-a", "");
+  attachmentDrafts.set("$new:instance:claude:wsl:us:proj-a", []);
+  // 2) Codex 输入文字 + staged-image + Codex 权限 full-access -> 切到 Claude
+  current = {
+    text: "请分析截图",
+    attachments: [{ kind: "staged-image", name: "a.png", mime: "image/png", size: 120,
+      staged: { id: "00000000-0000-4000-8000-000000000099", index: 0, entries: 1 } }],
+    skills: [{ name: "s", path: "/s" }],
+    goalMode: "g",
+    permissionMode: "full-access",
+  };
+  context.setCreationBackend("claude:wsl:us");
+  assert.equal(context.creationBackend, "claude");
+  assert.equal(current.text, "请分析截图");
+  assert.equal(current.attachments.length, 1);
+  assert.equal(current.permissionMode, undefined, "Codex 专属权限不得带入 Claude");
+  assert.equal(draftPermissionChoices.has("$new:instance:claude:wsl:us:proj-a"), false);
+  // 3) Claude 转为 inline 图片并设置 Claude 专属 bypassPermissions，清掉 Codex 草稿后从 Claude 切回 Codex
+  drafts.set("$new:proj-a", ""); attachmentDrafts.set("$new:proj-a", []);
+  skillDrafts.set("$new:proj-a", []); goalDrafts.delete("$new:proj-a");
+  draftPermissionChoices.delete("$new:proj-a");
+  current = {
+    text: "切回 Codex 发送",
+    attachments: [{ kind: "inline", name: "a.png", mime: "image/png", size: 120, dataUrl: "data:image/png;base64,AAAA" }],
+    skills: [], goalMode: null, permissionMode: "bypassPermissions",
+  };
+  context.setCreationBackend("codex:local");
+  assert.equal(context.creationBackend, "codex");
+  assert.equal(current.text, "切回 Codex 发送");
+  assert.equal(current.attachments[0].kind, "inline");
+  assert.equal(current.permissionMode, undefined, "Claude 专属权限 bypassPermissions 不得带入 Codex");
+  assert.equal(draftPermissionChoices.has("$new:proj-a"), false);
+  // 4) 从 Codex 切到 Antigravity 同样保留文字和附件且隔离权限
+  context.setCreationBackend("antigravity:local");
+  assert.equal(context.creationBackend, "antigravity");
+  assert.equal(current.text, "切回 Codex 发送");
+  assert.equal(current.attachments[0].kind, "inline");
+  assert.equal(draftPermissionChoices.has("$new:instance:antigravity:local:proj-a"), false);
+});
+
+test("Claude 输入区自动适配暂存原图期间不闪现错误提示，适配完成后放行发送", () => {
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    creating: true, creationBackend: "claude", creationInstanceId: "claude:wsl:test",
+    session: { capabilities: { claudeSessions: true, desktopCodexImageInput: true } },
+    editing: false, editingQueuedMessage: null, deleting: false, busy: false, stopping: false,
+    threadReadOnly: () => false,
+    composerAttachmentsPayload: () => [{
+      name: "shot.png", mime: "image/png", size: 128,
+      staged: { id: "00000000-0000-4000-8000-000000000020", index: 0, entries: 1 }
+    }],
+    composerConvertingStagedImages: () => false,
+    composerStagedImageConversionNote: () => "",
+    composerCanInlineStagedImages: () => true,
+  });
+  const evaluate = vm.runInContext(`() => {${sourceSection("  const inputImages =", "  const queueImageNote =")}
+    return { adaptingStagedImages, unsupportedStagedImages, unsupportedImages }; }`, context);
+  assert.deepEqual(JSON.parse(JSON.stringify(evaluate())), { adaptingStagedImages: true, unsupportedStagedImages: false, unsupportedImages: false });
+  // 转换失败后停止自动适配并标为 unsupportedStagedImages
+  context.composerCanInlineStagedImages = () => false;
+  context.composerStagedImageConversionNote = () => "shot.png：单张图片不能超过 5 MiB。";
+  assert.deepEqual(JSON.parse(JSON.stringify(evaluate())), { adaptingStagedImages: false, unsupportedStagedImages: true, unsupportedImages: true });
+  // 转换成功后变为 inline 图片，放行发送
+  context.composerAttachmentsPayload = () => [{ name: "shot.png", mime: "image/png", size: 128, dataUrl: "data:image/png;base64,AAAA" }];
+  context.composerStagedImageConversionNote = () => "";
+  assert.deepEqual(JSON.parse(JSON.stringify(evaluate())), { adaptingStagedImages: false, unsupportedStagedImages: false, unsupportedImages: false });
 });
 
 test("Claude 队列编辑使用会话图片能力，桌面离线不禁用保存且不借用其他会话能力", () => {

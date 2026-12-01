@@ -62,6 +62,12 @@ export function storedDraft(key) {
     ...(draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {})
   };
 }
+export function draftKeyBackend(key) {
+  if (typeof key !== "string" || !key.startsWith("$new:")) return "";
+  if (key.startsWith("$new:claude:") || key.startsWith("$new:instance:claude:")) return "claude";
+  if (key.startsWith("$new:instance:antigravity:")) return "antigravity";
+  return "codex";
+}
 export function storeDraft(key, draft) {
   drafts.set(key, draft.text); skillDrafts.set(key, draft.skills || []);
   attachmentDrafts.set(key, draft.attachments || []);
@@ -72,9 +78,9 @@ export function storeDraft(key, draft) {
   else scheduledAtDrafts.delete(key);
   if (draft.scheduledMessage) scheduledMessageDrafts.set(key, { ...draft.scheduledMessage });
   else scheduledMessageDrafts.delete(key);
-  if (key.startsWith("$new:") && typeof draft.permissionMode === "string"
-      && (permissionModeKnown("codex", draft.permissionMode) || permissionModeKnown("claude", draft.permissionMode)
-        || permissionModeKnown("antigravity", draft.permissionMode)))
+  const permissionBackend = draftKeyBackend(key);
+  if (permissionBackend && typeof draft.permissionMode === "string"
+      && permissionModeKnown(permissionBackend, draft.permissionMode))
     draftPermissionChoices.set(key, draft.permissionMode);
   void persistInputDraft(key).catch(() => {});
 }

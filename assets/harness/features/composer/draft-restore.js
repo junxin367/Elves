@@ -11,7 +11,7 @@ import {
   questionReplyReceipts
 } from "../approval-state.js";
 import {
-  attachmentDrafts, deleteDraft, draftKey, draftWrites, drafts, failedInputRecoveries, goalDrafts,
+  attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries, goalDrafts,
   inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
   persistSmallInputRecoveries, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
@@ -145,9 +145,9 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
       scheduledAtDrafts.set(id, draft.scheduledAtMs);
     if (typeof draft.scheduledMessage?.withdrawalId === "string") scheduledMessageDrafts.set(id, draft.scheduledMessage);
-    if (id.startsWith("$new:") && typeof draft.permissionMode === "string"
-        && (permissionModeKnown("codex", draft.permissionMode) || permissionModeKnown("claude", draft.permissionMode)
-          || permissionModeKnown("antigravity", draft.permissionMode)))
+    const permissionBackend = draftKeyBackend(id);
+    if (permissionBackend && typeof draft.permissionMode === "string"
+        && permissionModeKnown(permissionBackend, draft.permissionMode))
       draftPermissionChoices.set(id, draft.permissionMode);
   }
   for (const { id, value: record } of savedFailures)

@@ -2,9 +2,12 @@
 
 import {
   chooseComposerImages, chooseComposerLocalInputs, composerAttachmentSnapshot, composerAttachmentsLoading,
-  composerAttachmentsPayload, composerCanAddImages, composerCanAddLocalInputs, composerHasAttachments,
-  composerLocalInputsPayload, composerLocalInputsSupported, setComposerAttachmentsDisabled
+  composerAttachmentsPayload, composerCanAddImages, composerCanAddLocalInputs, composerCanInlineStagedImages,
+  composerConvertingStagedImages, composerHasAttachments, composerLocalInputsPayload,
+  composerLocalInputsSupported, composerStagedImageConversionNote, inlineStagedComposerImages,
+  setComposerAttachmentsDisabled
 } from "../../attachments.js";
+import { permissionModeKnown } from "../../permissions.js";
 import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { validateRemoteReceipt } from "../../channels.js";
 import { composerInputContent } from "./input-content.js";
@@ -303,7 +306,18 @@ export function updateComposer({ followEnd = false } = {}) {
   const unsupportedFiles = composerLocalInputsPayload().length > 0
     && session?.capabilities?.localFileInput !== true;
   const inputImages = composerAttachmentsPayload();
-  const unsupportedStagedImages = inputImages.some(image => image.staged)
+  const convertingStagedImages = typeof composerConvertingStagedImages === "function"
+    && composerConvertingStagedImages();
+  const stagedConversionNote = typeof composerStagedImageConversionNote === "function"
+    ? composerStagedImageConversionNote() : "";
+  const canAutoInlineStagedImages = typeof composerCanInlineStagedImages === "function"
+    && !editing && !threadReadOnly() && !deleting && !busy && !stopping && (creating || !!selectedId)
+    && inputImages.some(image => image.staged)
+    && (isClaude() || isAntigravity())
+    && session?.capabilities?.desktopCodexImageInput === true
+    && composerCanInlineStagedImages();
+  const adaptingStagedImages = convertingStagedImages || canAutoInlineStagedImages;
+  const unsupportedStagedImages = !adaptingStagedImages && inputImages.some(image => image.staged)
     && (isClaude() || isAntigravity() || session?.capabilities?.desktopCodexImageInput !== true);
   const unsupportedImages = unsupportedStagedImages
     || !editing && inputImages.length > 0 && !backendCapability("imageInput")
@@ -326,14 +340,16 @@ export function updateComposer({ followEnd = false } = {}) {
   if (attachmentNote) {
     attachmentNote.textContent = unsupportedFiles
       ? "当前远程服务尚不支持文件和文件夹发送，请更新服务；附件已保留。"
+      : adaptingStagedImages
+      ? "正在适配图片以供当前实例发送…"
       : unsupportedStagedImages
-      ? "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送，图片已保留。"
+      ? stagedConversionNote || "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送，图片已保留。"
       : unsupportedImages
       ? editingQueuedMessage
         ? "当前运行的服务尚不支持编辑队列图片，修改已保留，请更新程序后再发送。"
         : "当前运行的服务尚不支持图片发送，请更新程序后再发送。"
       : queueImageNote;
-    attachmentNote.hidden = !unsupportedFiles && !unsupportedImages && !queueImageNote;
+    attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote;
   }
   // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮。
   setComposerAttachmentsDisabled(threadReadOnly() || deleting || busy || stopping
@@ -372,6 +388,10 @@ export function updateComposer({ followEnd = false } = {}) {
     && (!isClaude() || !["compact", "goal"].includes(option.value) || claudeCommandSupported(option.value)));
   add.disabled = add.menuOptions.every(option => option.disabled);
   if (activePopup?.trigger === add) renderPopup();
+  // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。
+  if (typeof canAutoInlineStagedImages !== "undefined" && canAutoInlineStagedImages
+      && typeof inlineStagedComposerImages === "function")
+    void inlineStagedComposerImages({ silentStart: true });
   const queuedEditAction = queuedEditSubmittingAction();
   // 各实例的正常发送只显示原按钮忙态。后台明确返回 pending 时按钮继续等待，不盖住已执行轮次的停止入口。
   const receiptSending = (pending?.agySending === true || pending?.receiptState === "pending"
@@ -405,7 +425,10 @@ export function updateComposer({ followEnd = false } = {}) {
   send.title = sendingLabel || (editingQueuedMessage ? "发送消息" : editingMessage ? "请先完成消息编辑" : goalMode ? goalReason || "创建目标"
     : action === "stop" ? stopLabel : scheduling ? `设置定时发送：${scheduledTimeLabel(selectedScheduledAt)}`
     : queueOnly ? "加入原生消息队列，压缩完成后执行" : compactionSendReason || (active ? "发送补充消息" : "发送消息"));
-  if (unsupportedStagedImages) send.title = "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送";
+  const stagedNotice = typeof composerStagedImageConversionNote === "function" ? composerStagedImageConversionNote() : "";
+  if (typeof composerConvertingStagedImages === "function" && composerConvertingStagedImages())
+    send.title = "正在适配图片，请稍候";
+  else if (unsupportedStagedImages) send.title = stagedNotice || "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送";
   else if (unsupportedImages) send.title = "当前服务版本尚不支持图片发送，请先更新程序";
   if (unsupportedFiles) send.title = "请更新远程服务后发送文件和文件夹";
   if (unsupportedProjectless) send.title = "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目";
@@ -697,7 +720,8 @@ export async function sendMessage() {
     return;
   }
   if (images.some(image => image.staged) && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
-    notice("草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
+    notice((typeof composerStagedImageConversionNote === "function" && composerStagedImageConversionNote())
+      || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
     return;
   }
   // 用户要求浏览器也能发送拖入/粘贴的文件；这里只检查服务能力，不再要求本机路径读取桥。
@@ -728,6 +752,8 @@ export async function sendMessage() {
     reasoningEffort = selectedEffort || (rememberedModel || nativeCodexDefaults ? currentEffort() : "");
   // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；停止或完成后的新发送才应用。
   const modelChoiceApplies = !!draft.scheduledMessage || creating || isClaude() || isAntigravity() || !isActiveThread() && !queueOnly;
+  const explicitDraftPermission = typeof draft.permissionMode === "string"
+    && permissionModeKnown(activeBackend(), draft.permissionMode) ? draft.permissionMode : "";
   const payload = {
     prompt, instanceId: activeInstanceId(), ...(creating ? { projectId: $("#project-select").value, backend: activeBackend() } : {
       threadId: id,
@@ -738,10 +764,10 @@ export async function sendMessage() {
     ...(queueOnly ? { queueOnly: true } : {}),
     ...(modelChoiceApplies && model ? { model } : {}),
     ...(!creating && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
-    // 显式草稿优先；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖。
+    // 显式草稿优先且须属于当前后端；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖或带入其他后端权限。
     ...(creating && session.capabilities?.sessionPermissions === true
-      && (draft.permissionMode || (isClaude() && newClaudePermissionMode()) || (isAntigravity() && newAntigravityPermissionMode()) || $("#permission-button")?.value)
-      ? { permissionMode: draft.permissionMode || (isClaude() ? newClaudePermissionMode() || "configured"
+      && (explicitDraftPermission || (isClaude() && newClaudePermissionMode()) || (isAntigravity() && newAntigravityPermissionMode()) || $("#permission-button")?.value)
+      ? { permissionMode: explicitDraftPermission || (isClaude() ? newClaudePermissionMode() || "configured"
         : isAntigravity() ? newAntigravityPermissionMode() || "default"
         : nativeCodexDefaults ? newCodexPermissionMode() : $("#permission-button").value) } : {}),
     // 新建只传本次草稿的显式选择；已有会话由原生会话偏好控制，发送不增加额外设置请求。

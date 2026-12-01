@@ -569,12 +569,14 @@ let changeListener = () => {};
 let showNotice = () => {};
 let previewImage = () => {};
 let desktopImageInputAvailable = () => false;
+let desktopStagedImageReadAvailable = () => false;
 let disabled = false;
 let locked = false;
 let remoteRemovalAllowed = false;
 let readingFiles = false;
 let attachmentVersion = 0;
 let localPasteShortcut = 0;
+let stagedImageConversion = { version: -1, converting: false, note: "" };
 
 function attachmentName(value, fallback = "图片") {
   const name = String(value || "").replace(/[\u0000-\u001f\u007f]/gu, "").trim();
@@ -894,6 +896,10 @@ function renderComposerAttachments() {
       remove.onclick = () => {
         if (disabled || readingFiles || locked && !(remoteRemovalAllowed && entry.kind === "remote")) return;
         attachments.splice(index, 1);
+        // 移除图片后可能释放 12 MiB 内联额度，重置转换状态以便剩余暂存原图重新尝试适配；若无暂存图则立即清除旧提示。
+        stagedImageConversion = attachments.some(item => item.kind === "staged-image")
+          ? { version: -1, converting: false, note: "" }
+          : { version: attachmentVersion, converting: false, note: "" };
         renderComposerAttachments();
         changeListener();
       };
@@ -958,7 +964,9 @@ async function addFiles(files) {
   return true;
 }
 
-export function mountComposerAttachments({ form, prompt, onChange, notice, onPreview, allowDesktopImages } = {}) {
+export function mountComposerAttachments({
+  form, prompt, onChange, notice, onPreview, allowDesktopImages, canReadDesktopImages
+} = {}) {
   if (!(form instanceof HTMLElement) || !(prompt instanceof HTMLElement))
     throw new Error("图片附件组件缺少编辑框");
   composerPrompt = prompt;
@@ -966,6 +974,7 @@ export function mountComposerAttachments({ form, prompt, onChange, notice, onPre
   showNotice = typeof notice === "function" ? notice : () => {};
   previewImage = typeof onPreview === "function" ? onPreview : () => {};
   desktopImageInputAvailable = typeof allowDesktopImages === "function" ? allowDesktopImages : () => false;
+  desktopStagedImageReadAvailable = typeof canReadDesktopImages === "function" ? canReadDesktopImages : () => false;
   attachmentRoot = document.createElement("div");
   attachmentRoot.id = "composer-attachments";
   attachmentRoot.className = "composer-attachments";
@@ -1195,6 +1204,92 @@ export function composerAttachmentsLoading() {
   return readingFiles;
 }
 
+export function composerConvertingStagedImages() {
+  return stagedImageConversion.converting === true;
+}
+
+export function composerStagedImageConversionNote() {
+  return stagedImageConversion.note || "";
+}
+
+// 用户要求切换会话实例不应影响正常发送图片：当从本机 Codex 切到 Claude / Antigravity
+// （或恢复遗留含暂存原图的草稿）时，若当前客户端可读取本机暂存原图，自动转为目标实例可用的内联图片。
+export function composerCanInlineStagedImages() {
+  return !locked && !readingFiles && !canStageDesktopImages()
+    && desktopStagedImageReadAvailable()
+    && stagedImageConversion.version !== attachmentVersion
+    && attachments.some(entry => entry.kind === "staged-image");
+}
+
+export async function inlineStagedComposerImages({ silentStart = false } = {}) {
+  if (disabled || !composerCanInlineStagedImages()) return false;
+  const version = attachmentVersion;
+  stagedImageConversion = { version, converting: true, note: "" };
+  readingFiles = true;
+  renderComposerAttachments();
+  if (!silentStart) changeListener();
+  let changed = false;
+  try {
+    localInputUpload = new AbortController();
+    const signal = localInputUpload.signal;
+    let inlineBytes = attachments.reduce((sum, entry) => sum + (entry.kind === "inline" ? entry.size : 0), 0);
+    const next = [...attachments];
+    const errors = [];
+    for (let index = 0; index < next.length; index++) {
+      const entry = next[index];
+      if (entry.kind !== "staged-image") continue;
+      if (entry.size > MAX_IMAGE_BYTES) {
+        errors.push(`${entry.name}：单张图片不能超过 5 MiB`);
+        continue;
+      }
+      if (inlineBytes + entry.size > MAX_TOTAL_BYTES) {
+        errors.push(`${entry.name}：图片总大小不能超过 12 MiB`);
+        continue;
+      }
+      const url = stagedImageUrl(entry);
+      if (!url) {
+        errors.push(`${entry.name}：本机图片引用无效，请重新添加`);
+        continue;
+      }
+      try {
+        const response = await fetch(url, { signal, cache: "no-store", redirect: "error", credentials: "same-origin" });
+        if (version !== attachmentVersion) return false;
+        if (!response.ok) throw new Error("本机图片暂存已失效，请重新添加");
+        const blob = await response.blob();
+        if (version !== attachmentVersion) return false;
+        const mime = entry.mime || canonicalImageMime(response.headers?.get?.("Content-Type") || blob.type || "");
+        const file = Object.assign(new Blob([blob], { type: mime }), { name: entry.name });
+        const converted = await readImageFile(file);
+        if (version !== attachmentVersion) return false;
+        if (inlineBytes + converted.size > MAX_TOTAL_BYTES) throw new Error("图片总大小不能超过 12 MiB");
+        next[index] = converted;
+        inlineBytes += converted.size;
+        changed = true;
+      } catch (error) {
+        if (version !== attachmentVersion || error?.name === "AbortError") return false;
+        errors.push(`${entry.name}：${error?.message || "无法读取本机暂存图片"}`);
+      }
+    }
+    if (version !== attachmentVersion) return false;
+    if (changed) attachments = next;
+    const remainingStaged = attachments.some(entry => entry.kind === "staged-image");
+    const note = remainingStaged && errors.length
+      ? `${errors.join("；")}。当前实例仅支持单张不超过 5 MiB、总计不超过 12 MiB 的内联图片，原图已保留，可移除后发送或切回本机 Codex。`
+      : "";
+    stagedImageConversion = { version, converting: false, note };
+  } finally {
+    if (version === attachmentVersion) {
+      localInputUpload = null;
+      readingFiles = false;
+      if (stagedImageConversion.converting)
+        stagedImageConversion = { version, converting: false, note: stagedImageConversion.note };
+      renderComposerAttachments();
+      changeListener();
+    }
+  }
+  return changed;
+}
+
 export function composerCanAddImages() {
   return !disabled && !locked && !readingFiles;
 }
@@ -1227,6 +1322,7 @@ export function setComposerAttachments(value = [], { readOnly = false, removable
   localInputUpload?.abort();
   localInputUpload = null;
   readingFiles = false;
+  stagedImageConversion = { version: -1, converting: false, note: "" };
   let imageCount = 0;
   attachments = Array.isArray(value) ? value.flatMap(entry => {
     if (isQueuedFile(entry)) return [copyAttachment(entry)];

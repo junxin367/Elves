@@ -11,7 +11,7 @@ import {
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
-import { attachmentDrafts, draftKey, drafts, rememberDraft, snapshotDraft, storeDraft } from "./drafts.js";
+import { attachmentDrafts, draftKey, drafts, goalDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import {
   modelChoiceVersion, setModelChoiceVersion, setModelQuery, setRemoteFastState,
@@ -53,11 +53,19 @@ export function setCreationBackend(instanceId) {
   rememberDraft(); closePopup(); closeComposerMenus();
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
   setSelectionVersion(selectionVersion + 1); setSelectionToken(randomId());
-  // 实例按钮、设置开关和恢复默认共用切换流程；目标实例已有草稿优先，首次切换保留文字/图片，清理模型、目标和 Skill。
+  // 用户要求切换实例不影响正常发送图片和内容：目标实例已有实际草稿内容时保留目标草稿；
+  // 否则只要当前输入有文字或附件，就带入文字与附件（不能把旧的空草稿键当成已有草稿），
+  // 同时清理原实例专属的 Skill、目标、权限模式与定时字段；本机 Codex 暂存原图在切到 Claude/Antigravity 后由 updateComposer 自动转为内联图。
   setSelectedSkills([]); setSelectedGoal(null);
-  if (!drafts.has(draftKey()) && !attachmentDrafts.has(draftKey()))
-    storeDraft(draftKey(), { ...draft, skills: [], goalMode: null });
-  restoreDraft(draftKey()); resetComposerOptions();
+  const targetKey = draftKey();
+  const targetHasContent = !!(drafts.get(targetKey) || (attachmentDrafts.get(targetKey) || []).length
+    || (typeof skillDrafts !== "undefined" && (skillDrafts.get(targetKey) || []).length)
+    || (typeof goalDrafts !== "undefined" && goalDrafts.get(targetKey)));
+  const { permissionMode: _sourcePermission, scheduledAtMs: _sourceScheduledAt,
+    scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
+  if (!targetHasContent && (carried.text || (carried.attachments || []).length))
+    storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
+  restoreDraft(targetKey); resetComposerOptions();
   const select = $("#new-chat-backend");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
   renderMessages();

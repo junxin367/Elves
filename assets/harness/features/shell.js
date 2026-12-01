@@ -173,7 +173,8 @@ export function shell() {
     onChange: () => { rememberDraft(); updateComposer(); },
     notice,
     onPreview: openImagePreview,
-    allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activeBackend() === "codex"
+    allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activeBackend() === "codex",
+    canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true
   });
   setComposerScroll(mountComposerScroll());
   setTaskPlanScroll(mountTaskPlanScroll($("#messages"), {
