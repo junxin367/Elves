@@ -1353,20 +1353,25 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-plan{list-style:none;margin:10px 0;padding:0;font-size:.85714rem;color:var(--muted);line-height:1.8}
 .turn-plan>.inProgress{color:var(--text)}
 .turn-plan>.completed{text-decoration:line-through}
-/* 任务列表仍属于对应轮次消息的尾部；details 只增加折叠能力，不改变原有标题和清单间距。 */
-.turn-plan-block{margin:0}
-.turn-plan-block>summary{display:flex;align-items:center;gap:6px;cursor:pointer;list-style:none}
+/* 用户要求所有实例的任务列表按自身内容宽度占位（不占满会话区域），默认收起；
+   details 只增加折叠能力，不改变原有标题和清单间距。 */
+.turn-plan-block{width:fit-content;max-width:100%;min-width:0;margin:0}
+.turn-plan-block>summary{display:flex;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;cursor:pointer;list-style:none}
 .turn-plan-block>summary::-webkit-details-marker{display:none}
 .turn-plan-block>summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-2px}
 .turn-plan-block>summary:hover{color:var(--text)}
-.turn-plan-chevron{width:14px;height:14px;transition:transform var(--duration-control)}
+.turn-plan-chevron{width:14px;height:14px;flex-shrink:0;transition:transform var(--duration-control)}
 .turn-plan-block[open] .turn-plan-chevron{transform:rotate(180deg)}
-/* 用户要求任务列表明细固定最多 120px；隐藏滚动条但保留滚轮、触控板和触摸滚动，标题行始终可见。 */
-.turn-plan-block>.turn-plan{max-height:120px;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:none;-ms-overflow-style:none}
+/* 用户要求任务列表明细固定最多 120px，按内容实际宽度占位（上限 100%）；
+   PC 端（hover:hover 且 pointer:fine）超出高度出现滚动时在内容宽度边缘显示细滚动条，预留 12px 右内边距与稳定滚动槽避免挤压换行；
+   移动端/触屏仍隐藏滚动条并保留触摸滚动，标题行始终可见。 */
+.turn-plan-block>.turn-plan{width:fit-content;max-width:100%;min-width:0;max-height:120px;overflow-x:hidden;overflow-y:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;scrollbar-width:none;-ms-overflow-style:none}
+.turn-plan-block>.turn-plan>li{overflow-wrap:anywhere}
+@media(hover:hover) and (pointer:fine){.turn-plan-block>.turn-plan{padding-inline-end:12px;scrollbar-width:thin;scrollbar-gutter:stable;-ms-overflow-style:auto}}
 /* 保留 120px 内部滚动；控制器预先接管清单纵向滑动，手指越界后可交给会话，横滑和双指缩放仍由浏览器处理。
    只在控制器已挂载时限制原生纵向手势，未挂载或已释放时沿用原生滚动。 */
 .task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
-.turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}
+@media(hover:none),(pointer:coarse){.turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}}
 .send-button[data-action=stop] .ui-icon{width:18px;height:18px}
 /* 240% 背景从 150% 移至 -50%，亮带仍从左向右扫过，重置时两端都是 muted 底色。 */
 @keyframes working-shimmer{from{background-position:150% 0}to{background-position:-50% 0}}

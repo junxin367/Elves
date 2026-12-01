@@ -18318,9 +18318,10 @@ test("Claude 会话级快照只兼容到最新轮次，补齐旧页后各轮次�
   ]);
 });
 
-test("任务列表折叠状态按轮次保留，默认展开不改变原有显示", () => {
+test("任务列表所有实例默认收起，用户展开/收起状态按轮次或会话保留，PC 端按内容宽度展示滚动条", async () => {
   const node = (tag, className = "", textContent = "") => ({
     tag, className, textContent, children: [], dataset: {}, open: false,
+    isConnected: true, clientHeight: 120, scrollHeight: 320, scrollTop: 0,
     classList: { add() {} },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
@@ -18335,16 +18336,36 @@ test("任务列表折叠状态按轮次保留，默认展开不改变原有显�
   vm.runInContext(sourceSection("function renderTurnPlanTitle(", "function legacySentDisplayTurn("), context);
   const plan = [{ step: "任务", status: "inProgress" }];
   const first = context.renderTurnPlan(plan, "turn-a", "claude-session");
-  assert.equal(first.open, true);
+  assert.equal(first.open, false, "任务列表默认保持收起状态");
   assert.equal(first.children[1].children.length, 1);
-  first.open = false; first.listeners.toggle();
+  // 用户手动展开后，新轮次更新保留展开状态并定位到底部
+  first.open = true; first.listeners.toggle();
   const updated = context.renderTurnPlan([...plan, { step: "收尾", status: "pending" }], "turn-b", "claude-session");
-  assert.equal(updated.open, false,
-    "Claude 会话级清单在新轮次继续沿用用户折叠状态");
+  assert.equal(updated.open, true, "Claude 会话级清单在新轮次继续沿用用户展开状态");
   assert.equal(updated, first, "更新任务复用原清单容器");
   assert.equal(updated.children[1].children.length, 2, "更新只替换条目，不重复追加旧任务");
-  assert.equal(context.renderTurnPlan(plan, "turn-b", "turn-b").open, true,
-    "Codex 轮次清单按各自轮次保存折叠状态");
+  // 用户再次收起后继续保持收起
+  updated.open = false; updated.listeners.toggle();
+  assert.equal(context.renderTurnPlan([...plan, { step: "收尾", status: "completed" }], "turn-c", "claude-session").open, false,
+    "用户重新收起后不再自动展开");
+  // Codex/AGY 新轮次默认保持收起，展开只影响对应轮次
+  const turnB = context.renderTurnPlan(plan, "turn-b", "turn-b");
+  assert.equal(turnB.open, false, "Codex/AGY 新轮次清单默认收起");
+  turnB.open = true; turnB.listeners.toggle();
+  assert.equal(context.renderTurnPlan(plan, "turn-b", "turn-b").open, true, "已展开轮次保持展开");
+  assert.equal(context.renderTurnPlan(plan, "turn-c", "turn-c").open, false, "其他轮次仍默认收起");
+  // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端溢出显示细滚动条且紧随内容宽度
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.turn-plan-block\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表块按内容宽度占位");
+  assert.match(css, /\.turn-plan-block>summary\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表标题行按内容宽度占位");
+  assert.match(css, /\.turn-plan-block>\.turn-plan\{[^}]*width:fit-content[^}]*max-width:100%[^}]*max-height:120px[^}]*overflow-y:auto/,
+    "任务列表明细按内容宽度占位并保留 120px 内部滚动");
+  assert.match(css, /@media\(hover:hover\) and \(pointer:fine\)\{\.turn-plan-block>\.turn-plan\{[^}]*padding-inline-end:12px[^}]*scrollbar-width:thin[^}]*scrollbar-gutter:stable/,
+    "PC 端内容溢出时在内容宽度边缘显示细滚动条并预留滚动槽与右侧留白");
+  assert.doesNotMatch(css, /^\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}/m,
+    "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条");
+  assert.match(css, /@media\(hover:none\),\(pointer:coarse\)\{\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}\}/,
+    "移动端/触屏保持隐藏滚动条");
 });
 
 test("Codex 任务计划实时更新与重进历史共用快照，较旧版本和迟到读取不撤回新状态", () => {

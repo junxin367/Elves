@@ -77,7 +77,8 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId) {
   const key = `${selectedId || ""}:${expansionId || turnId || ""}`;
   const existing = turnPlanNodes.get(key);
   const block = existing?.block || element("details", "turn-plan-block");
-  block.open = turnPlanExpansion.get(key) !== false;
+  // 用户要求所有实例的任务列表默认保持收起状态；仅在用户主动展开并记录为 true 时保持展开。
+  block.open = turnPlanExpansion.get(key) === true;
   const title = existing?.title || element("summary", "turn-plan-title");
   title.textContent = renderTurnPlanTitle(plan).textContent;
   title.title = "展开或收起任务清单";
