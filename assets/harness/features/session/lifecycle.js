@@ -128,7 +128,19 @@ function openStream({ suppressErrors = false } = {}) {
       await (suppressErrors ? withRecoveryErrorSilence(refresh) : refresh());
     } catch (error) { if (isCurrent() && !suppressErrors) notice(error.message, true); }
   };
-  current.onmessage = event => { if (isCurrent()) { try { receive(JSON.parse(event.data)); } catch {} } };
+  current.onmessage = event => {
+    if (!isCurrent()) return;
+    let payload;
+    try { payload = JSON.parse(event.data); } catch { return; }
+    try { receive(payload); }
+    catch (error) {
+      // 避免事件处理异常被完全吞掉导致界面局部停更；只记录非敏感事件方法与错误类型。
+      recordRuntimeDiagnostic("stream.receiveError", {
+        method: typeof payload?.method === "string" ? payload.method : "",
+        errorType: error?.name || "Error"
+      });
+    }
+  };
   current.onerror = event => {
     if (!isCurrent()) return;
     recordRuntimeDiagnostic("stream.error", { phase: "failure", reason: event?.reason, errorType: event?.name });

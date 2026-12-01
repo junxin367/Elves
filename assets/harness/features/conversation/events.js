@@ -18,6 +18,7 @@ import {
   blockingRequestState, notifiedQuestions, questionVersion, replaceAsyncQuestions,
   setNotifiedQuestions, setQuestionVersion
 } from "../approval-state.js";
+import { updateContextUsage } from "../composer/metrics.js";
 import { rememberRemoteFastPreference } from "../composer/model-catalog.js";
 import { rememberPermissionSelection } from "../composer/options-state.js";
 import { sending } from "../composer/send-state.js";
@@ -493,6 +494,8 @@ export function receive(event) {
       const display = currentThreadDisplay();
       rememberThreadDisplay({ ...display, id: selectedId, tokenUsage: params.tokenUsage },
         { persist: !!thread || !!display?.model });
+      // 先独立刷新上下文圆环与已展开弹层，避免后续整块 updateComposer 异常或重构波及实时显示。
+      if (typeof updateContextUsage === "function") updateContextUsage();
       updateComposer();
     }
     if (event.method === "thread/status/changed") {

@@ -105,6 +105,8 @@ struct Conversation {
     local_projection_version: u8,
     #[serde(skip)]
     observed_checkpoint_step: Option<(u64, bool, bool)>,
+    #[serde(skip)]
+    observed_usage_step: Option<u64>,
     #[serde(default)]
     edit_history_head: String,
     #[serde(default)]
@@ -746,6 +748,7 @@ impl Antigravity {
                         old.active_turn_id = current.active_turn_id.clone();
                         old.compaction = current.compaction.clone();
                         old.observed_checkpoint_step = current.observed_checkpoint_step;
+                        old.observed_usage_step = current.observed_usage_step;
                     }
                 }
                 *saved = committed;
@@ -1049,6 +1052,7 @@ impl Antigravity {
             local_transcript_len: 0,
             local_projection_version: 0,
             observed_checkpoint_step: None,
+            observed_usage_step: None,
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
@@ -1547,15 +1551,44 @@ impl Antigravity {
             }
         }
         // 历史编辑/新轮次在读取期间改变身份时丢弃旧快照；前端会按当前轮次立即再读。
+        let mut usage_broadcast: Option<(Value, Value, String, String)> = None;
         let new_checkpoint = {
             let mut saved = self.saved.lock().await;
             let Some(current) = saved.conversations.get_mut(&c.id).filter(|current|
                 !current.deleted && current.native_id == c.native_id && current.edit_history_head == c.edit_history_head)
             else { return Ok(Value::Null); };
+            // 空闲或外部进程运行中，若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），
+            // 同步更新单步上下文占用并在显示口径变化时立即广播，避免必须重新点击会话或等下一轮才刷新；
+            // Elves 托管执行/压缩期间不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
+            if !current.active()
+                && !current.compacting()
+                && let Some((step, lu)) = snapshot.as_ref().and_then(|s| s.last_context_usage.as_ref())
+                && (current.observed_usage_step.is_none_or(|prev| *step > prev) || current.token_usage.is_null())
+            {
+                let before = current.token_usage.clone();
+                let merged = projection::merge_token_usage(&before, lu, &current.model);
+                current.observed_usage_step = Some(*step);
+                if merged != before {
+                    current.token_usage = merged.clone();
+                    c.token_usage = merged.clone();
+                    usage_broadcast = Some((before, merged, current.model.clone(), current.config.instance_id()));
+                }
+            }
             // 仅在当前托管轮已经确认所属输入时添加只读展示标记，不碰流式 items、压缩锁或发送队列。
             // 前台正在执行时复用已有增量尾读；最后一次轮询也能补到迟落盘的完成检查点。
             snapshot.as_ref().and_then(|s| current.observe_checkpoints(&s.checkpoints))
         };
+        if let Some((before, after, model, inst_id)) = usage_broadcast {
+            let configured_window = self.configured_context_window(&inst_id);
+            let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
+            let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
+            if projection::context_usage_display_changed(&effective_before, &effective_after) {
+                self.publish(json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": { "threadId": c.id, "tokenUsage": effective_after },
+                }));
+            }
+        }
         if let Some(updates) = new_checkpoint {
             // 只发布原生已完成的检查点；不推测开始，不解除其他手动压缩锁。旧网页仍可按 resync 恢复。
             let mut params = json!({"threadId":c.id,"reason":"antigravity_checkpoint"});
@@ -1773,7 +1806,7 @@ impl Antigravity {
         let Some(parsed) = parsed else {
             return false;
         };
-        let (tail_changed, release_stale_runtime) = {
+        let (tail_changed, release_stale_runtime, usage_broadcast) = {
             let mut saved = self.saved.lock().await;
             if let Some(conv) = saved.conversations.get_mut(id)
                 && !conv.deleted
@@ -1805,20 +1838,37 @@ impl Antigravity {
                 if conv.effort.is_empty() && !parsed.effort.is_empty() {
                     conv.effort = parsed.effort;
                 }
+                let mut usage_ev = None;
                 if !parsed.token_usage.is_null() {
-                    conv.token_usage = projection::merge_token_usage(
-                        &conv.token_usage,
+                    let before = conv.token_usage.clone();
+                    let merged = projection::merge_token_usage(
+                        &before,
                         &parsed.token_usage,
                         &conv.model,
                     );
+                    if merged != before {
+                        conv.token_usage = merged.clone();
+                        usage_ev = Some((before, merged, conv.model.clone(), conv.config.instance_id()));
+                    }
                 }
                 let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
                 let _ = self.persist_locked(&mut saved, Some(id)).await;
-                (outcome.tail_changed, release_idle)
+                (outcome.tail_changed, release_idle, usage_ev)
             } else {
-                (false, false)
+                (false, false, None)
             }
         };
+        if let Some((before, after, model, inst_id)) = usage_broadcast {
+            let configured_window = self.configured_context_window(&inst_id);
+            let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
+            let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
+            if projection::context_usage_display_changed(&effective_before, &effective_after) {
+                self.publish(json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": { "threadId": id, "tokenUsage": effective_after },
+                }));
+            }
+        }
         if release_stale_runtime {
             // 外部 CLI 已推进磁盘轨迹时释放空闲中的旧 ACP 连接，避免下一次在 Elves 续聊复用过期内存上下文。
             let stale = {
@@ -3094,8 +3144,10 @@ impl Antigravity {
             }
             c.compaction = json!({ "state": "idle" });
             let mut usage_ev = None;
+            // 手动 `/compact` 的 PromptResponse.usage 是压缩摘要调用本身的输入输出（压缩前规模），
+            // 不能覆写上下文占用；仅当原生明确携带单次上下文占用（used）或窗口容量（size）时才合并。
             if let Some(ref u) = prompt_usage
-                && let Some(normalized) = projection::normalize_usage_update(u)
+                && let Some(normalized) = projection::normalize_context_usage_from_prompt(u)
             {
                 let mut merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
                 if restore.is_some() && !c.token_usage["modelContextWindow"].is_null() {
@@ -3272,6 +3324,7 @@ impl Antigravity {
             local_transcript_len: 0,
             local_projection_version: 0,
             observed_checkpoint_step: None,
+            observed_usage_step: None,
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
@@ -3766,16 +3819,20 @@ impl Antigravity {
 
             let mut usage_ev = None;
             if let Some(mut u) = prompt_usage
-                && let Some(normalized) = projection::normalize_usage_update(&u)
+                && projection::normalize_usage_update(&u).is_some()
             {
                 u["lastObservedAtMs"] = json!(now);
                 if !c.model.is_empty() {
                     u["model"] = json!(c.model);
                 }
-                turn["_acpUsage"] = u;
-                let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
-                c.token_usage = merged.clone();
-                usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
+                turn["_acpUsage"] = u.clone();
+                // PromptResponse.usage 是整轮所有模型调用的累计总和，不能覆盖单次请求上下文占用 c.token_usage.last；
+                // 仅当原生明确提供上下文占用（used）或窗口容量（size）时才更新上下文视图并广播。
+                if let Some(normalized) = projection::normalize_context_usage_from_prompt(&u) {
+                    let merged = projection::merge_token_usage(&c.token_usage, &normalized, &c.model);
+                    c.token_usage = merged.clone();
+                    usage_ev = Some((merged, c.model.clone(), c.config.instance_id()));
+                }
             }
 
             let assistant_text: String = turn["items"]
@@ -4499,6 +4556,7 @@ impl Antigravity {
                     conv.local_transcript_mtime_ms = 0;
                     conv.local_projection_version = 0;
                     conv.observed_checkpoint_step = None;
+                    conv.observed_usage_step = None;
                     conv.turns = kept_turns;
                     conv.model = c.model.clone();
                     conv.effort = c.effort.clone();
@@ -7274,6 +7332,7 @@ mod tests {
                     local_transcript_len: 0,
                     local_projection_version: 0,
                     observed_checkpoint_step: None,
+            observed_usage_step: None,
                     edit_history_head: "agy-head-0".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
@@ -7387,6 +7446,7 @@ mod tests {
                     local_transcript_len: 0,
                     local_projection_version: 0,
                     observed_checkpoint_step: None,
+            observed_usage_step: None,
                     edit_history_head: "agy-head-1".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
@@ -7477,6 +7537,7 @@ mod tests {
                     local_transcript_len: 0,
                     local_projection_version: 0,
                     observed_checkpoint_step: None,
+            observed_usage_step: None,
                     edit_history_head: "agy-head-1".into(),
                     token_usage: Value::Null,
                     goal: Value::Null,
@@ -7793,6 +7854,7 @@ mod tests {
             local_transcript_len: 0,
             local_projection_version: 5,
             observed_checkpoint_step: None,
+            observed_usage_step: None,
             edit_history_head: "agy-head-0".into(),
             token_usage: Value::Null,
             goal: Value::Null,
@@ -7981,5 +8043,232 @@ mod tests {
             .is_err()
         );
         rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_turn_cumulative_prompt_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let id = "antigravity-context-preserve-1";
+        let turn_id = "agy-turn-1";
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: r"C:\agy\bin\agy.exe".into(),
+        };
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.into(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.into(),
+                    native_id: "context-preserve-1".into(),
+                    project_id: Value::Null,
+                    cwd: r"C:\work".into(),
+                    linux_cwd: String::new(),
+                    config: cfg,
+                    title: "上下文保护测试".into(),
+                    model: "gemini-4-neon".into(),
+                    effort: "xhigh".into(),
+                    permission_mode: Some("bypassPermissions".into()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".into(), "bypassPermissions".into()],
+                    created_at: 1,
+                    updated_at: 1,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: 5,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: "agy-head-1".into(),
+                    token_usage: json!({
+                        "last": { "totalTokens": 349_666 },
+                        "total": { "totalTokens": 349_666 },
+                        "modelContextWindow": 1_048_576,
+                        "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
+                    }),
+                    goal: Value::Null,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: Some(turn_id.into()),
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    turns: vec![json!({
+                        "id": turn_id,
+                        "status": "inProgress",
+                        "turnStartedAtMs": 1_000,
+                        "items": [{
+                            "id": "u1",
+                            "type": "userMessage",
+                            "content": [{"type": "text", "text": "五步任务"}]
+                        }]
+                    })],
+                },
+            );
+        }
+
+        // 模拟多步轮次结束：PromptResponse.usage 返回整轮 5 步总和 1,727,496（不含 used/size）。
+        ag.finish_turn(
+            id,
+            turn_id,
+            Ok(json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 14_023,
+                    "cachedReadTokens": 1_707_895,
+                    "outputTokens": 5_578,
+                    "totalTokens": 1_727_496
+                }
+            })),
+        )
+        .await;
+
+        let conv = ag.conversation(id).await.unwrap();
+        assert_eq!(
+            conv.token_usage["last"]["totalTokens"], 349_666,
+            "整轮累计 PromptResponse.usage 不得覆盖最后一次请求上下文占用"
+        );
+        assert_eq!(conv.token_usage["modelContextWindow"], 1_048_576);
+        assert_eq!(
+            conv.turns[0]["_acpUsage"]["totalTokens"], 1_727_496,
+            "底栏累计统计仍须保留完整整轮 PromptResponse.usage"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_post_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini");
+        let native_id = "context-poll-sync-1";
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join(native_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"step_index\":0,\"created_at\":\"2026-12-01T04:00:00Z\",\"content\":\"hi\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"2026-12-01T04:00:01Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":100,\"cache_read_tokens\":200,\"output_tokens\":50}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"created_at\":\"2026-12-01T04:00:05Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":200,\"cache_read_tokens\":300,\"output_tokens\":60}\n"
+            ),
+        )
+        .unwrap();
+
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let id = "antigravity-context-poll-sync-1";
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: r"C:\agy\bin\agy.exe".into(),
+        };
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.into(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.into(),
+                    native_id: native_id.into(),
+                    project_id: Value::Null,
+                    cwd: r"C:\work".into(),
+                    linux_cwd: String::new(),
+                    config: cfg,
+                    title: "转录同步测试".into(),
+                    model: "gemini-4-neon".into(),
+                    effort: "xhigh".into(),
+                    permission_mode: Some("default".into()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".into()],
+                    created_at: 1,
+                    updated_at: 1,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: 5,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: "agy-head-1".into(),
+                    token_usage: json!({
+                        "last": { "totalTokens": 999 },
+                        "modelContextWindow": 1_048_576,
+                        "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
+                    }),
+                    goal: Value::Null,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: Some("agy-turn-active".into()),
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    turns: vec![json!({
+                        "id": "agy-turn-active",
+                        "status": "inProgress",
+                        "turnStartedAtMs": 1_000,
+                        "items": []
+                    })],
+                },
+            );
+        }
+
+        // 1) Elves 托管执行中：统计轮询不能用滞后的本地转录覆写实时 ACP usage_update（999）。
+        let active_conv = ag.conversation(id).await.unwrap();
+        let _ = ag
+            .session_metrics_from_root(active_conv, Some(gemini_root.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ag.conversation(id).await.unwrap().token_usage["last"]["totalTokens"], 999);
+
+        // 2) 空闲/外部推进状态：统计轮询同步最新末步单次占用（560，而非两步之和 910），且保留原生窗口来源。
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut(id).unwrap();
+            conv.active_turn_id = None;
+            conv.turns[0]["status"] = json!("completed");
+        }
+        let idle_conv = ag.conversation(id).await.unwrap();
+        let _ = ag
+            .session_metrics_from_root(idle_conv, Some(gemini_root.clone()))
+            .await
+            .unwrap();
+        let synced = ag.conversation(id).await.unwrap();
+        assert_eq!(synced.token_usage["last"]["totalTokens"], 560);
+        assert_eq!(synced.token_usage["modelContextWindow"], 1_048_576);
+        assert_eq!(synced.token_usage["modelContextWindowSource"]["kind"], "native");
+
+        // 3) 末步之后紧跟自动压缩 CHECKPOINT 且尚未落盘下一步骤时，不拿压缩前步骤覆写已缩小的上下文。
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&transcript_path).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"CHECKPOINT\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"step_index\":3,\"created_at\":\"2026-12-01T04:00:10Z\",\"content\":\"# Resuming from a compaction\"}}"
+            )
+            .unwrap();
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut(id).unwrap();
+            conv.token_usage["last"]["totalTokens"] = json!(24_000);
+            conv.observed_usage_step = None;
+        }
+        let post_cp_conv = ag.conversation(id).await.unwrap();
+        let _ = ag
+            .session_metrics_from_root(post_cp_conv, Some(gemini_root))
+            .await
+            .unwrap();
+        assert_eq!(
+            ag.conversation(id).await.unwrap().token_usage["last"]["totalTokens"],
+            24_000,
+            "自动压缩检查点之后尚无新模型调用时，不得把上下文回退到压缩前步数"
+        );
     }
 }

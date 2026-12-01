@@ -17345,6 +17345,58 @@ test("后台迟到的旧队列事件不能覆盖已清空的较新展示快照",
   assert.equal(context.currentThreadDisplay().queuedMessages.length, 0);
 });
 
+test("后台会话收到上下文用量事件同步更新缓存，当前会话先即时刷新上下文环", () => {
+  const { context, display } = cachedControlsHarness();
+  context.rememberThreadDisplay({
+    ...display,
+    tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 100_000 } },
+  });
+  context.selectedId = "side";
+  context.thread = { id: "side", ephemeral: true };
+  context.rememberBackgroundThreadDisplay({ method: "thread/tokenUsage/updated" }, {
+    threadId: "main",
+    tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } },
+  });
+  context.selectedId = "main";
+  context.thread = null;
+  assert.equal(context.currentThreadDisplay().tokenUsage.last.totalTokens, 350_818, "切回后台会话时应立即读到最新上下文占用");
+
+  // 当前会话收到 thread/tokenUsage/updated 时，即使后续 updateComposer 抛错，上下文环也须在之前已刷新。
+  const calls = [];
+  const receiveCtx = nodeVm.createContext({
+    nativeConnectionVersion: 1,
+    session: { device: { id: "device" } }, selectedId: "main", privateInputScope: () => "scope",
+    sessionMenu: { invalidate: () => null }, relatedSessionView: null, relatedMenuTimer: null, connected: true,
+    thread: { id: "main", status: { type: "active" }, tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 100_000 } } },
+    turns: new Map(), pending: null, sending: false, followMessages: true,
+    messageVersion: 0, statusVersion: 0, tokenUsageVersion: 0, notifiedTokenUsage: null,
+    itemVersions: new Map(), turnVersions: new Map(), turnFieldVersions: new Map(),
+    partialItems: new Set(), transcriptEventTypes: new Set(), sidebarReadRefreshSuppressions: new Set(),
+    recentPrioritySelectionSuppressions: new Set(), threadDeleted: () => false,
+    handleRemoteChannelEvent: () => false, scheduleRelatedMenuRefresh() {}, rememberBackgroundThreadDisplay() {},
+    receiveCompactionLifecycle() {}, mergeTranscriptEvents() {},
+    mergeItemProjection: (previous, incoming) => ({ ...previous, ...incoming }), enrichTurnTranscriptEvents: value => value,
+    setMessageVersion(v) { return receiveCtx.messageVersion = v; },
+    setNotifiedTokenUsage(v) { return receiveCtx.notifiedTokenUsage = v; },
+    setTokenUsageVersion(v) { return receiveCtx.tokenUsageVersion = v; },
+    currentThreadDisplay: () => receiveCtx.thread,
+    rememberThreadDisplay(v) { calls.push(["remember", v.tokenUsage?.last?.totalTokens]); },
+    updateContextUsage() { calls.push(["updateContextUsage", receiveCtx.thread.tokenUsage?.last?.totalTokens]); },
+    updateComposer() { calls.push(["updateComposer"]); throw new Error("boom"); },
+    scheduleReload() {}, scheduleMessages() {}, rememberTranscript() {}, scheduleSidebarRefresh() {},
+  });
+  nodeVm.runInContext(sourceSection("function normalizeDi") + "\n" + sourceSection("function receive(event) {"), receiveCtx);
+  assert.throws(() => receiveCtx.receive({
+    method: "thread/tokenUsage/updated",
+    params: { threadId: "main", tokenUsage: { modelContextWindow: 1_048_576, last: { totalTokens: 350_818 } } },
+  }), /boom/);
+  assert.deepEqual(calls, [
+    ["remember", 350_818],
+    ["updateContextUsage", 350_818],
+    ["updateComposer"],
+  ]);
+});
+
 // 操作反馈由结果驱动；假时钟验证长时间在途不会被误报为未知。
 function delayFeedbackHarness() {
   let now = 100000, nextTimer = 0;
@@ -25857,5 +25909,3 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.doesNotMatch(styleCss, /\.instance-setting-unit-input>\.ui-input-unit-field\{[^}]*text-align:right/);
   assert.doesNotMatch(styleCss, /\.conversation-naming-number>\.ui-input-unit-field\{[^}]*text-align:right/);
 });
-
-

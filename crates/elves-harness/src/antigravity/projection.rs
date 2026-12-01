@@ -2119,7 +2119,7 @@ pub(crate) fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
     out
 }
 
-/// 将 ACP `usage_update` 通知或 `PromptResponse.usage` 转换为 Elves `tokenUsage` 结构。
+/// 将 ACP `usage_update` 通知转换为 Elves `tokenUsage` 结构；当同时存在 `used` 与 `totalTokens` 时优先采用单次上下文占用 `used`。
 pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     let size = value["size"].as_u64();
     let used = value["used"].as_u64();
@@ -2131,9 +2131,8 @@ pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     let thought = value["thoughtTokens"]
         .as_u64()
         .or_else(|| value["reasoningOutputTokens"].as_u64());
-    let total = value["totalTokens"]
-        .as_u64()
-        .or(used)
+    let total = used
+        .or_else(|| value["totalTokens"].as_u64())
         .or_else(|| match (input, cached, output) {
             (Some(i), Some(c), Some(o)) => i.checked_add(c)?.checked_add(o),
             _ => None,
@@ -2164,8 +2163,39 @@ pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     Some(usage)
 }
 
-/// 合并已有 `tokenUsage` 与新到达的 `usage_update` / `PromptResponse.usage` / 本地转录用量，
-/// 保证 `PromptResponse.usage`（不含 `size`）不会冲掉 `usage_update` 已提供的原生 `modelContextWindow`。
+/// 从 `PromptResponse.usage` 中仅提取显式单次上下文占用（`used`）或原生窗口容量（`size`）。
+///
+/// 原因：ACP `PromptResponse.usage` 的 `inputTokens`/`cachedReadTokens`/`outputTokens`/`totalTokens`
+/// 是整轮所有模型调用的累计总和（手动 `/compact` 时则是压缩前摘要输入输出），绝不能覆盖单次请求上下文占用 `last.totalTokens`。
+pub(crate) fn normalize_context_usage_from_prompt(value: &Value) -> Option<Value> {
+    let used = value["used"].as_u64();
+    let window = value["size"].as_u64().filter(|&w| w > 0);
+    if used.is_none() && window.is_none() {
+        return None;
+    }
+    let mut usage = json!({
+        "last": {
+            "totalTokens": used,
+        },
+        "total": {
+            "totalTokens": used,
+        }
+    });
+    if let Some(window) = window {
+        usage["modelContextWindow"] = json!(window);
+        usage["modelContextWindowSource"] = json!({"kind": "native", "key": "acp.usage_update.size"});
+    }
+    Some(usage)
+}
+
+/// 判断两份最终输出给前端的 `tokenUsage` 视图在上下文环可见口径上是否变化，避免仅补充明细字段时反复广播。
+pub(crate) fn context_usage_display_changed(before: &Value, after: &Value) -> bool {
+    before["last"]["totalTokens"].as_u64() != after["last"]["totalTokens"].as_u64()
+        || before["modelContextWindow"].as_u64() != after["modelContextWindow"].as_u64()
+}
+
+/// 合并已有 `tokenUsage` 与新到达的 `usage_update` / 本地转录单步用量，
+/// 保证不含 `size` 的记录不会冲掉 `usage_update` 已提供的原生 `modelContextWindow`。
 pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_model: &str) -> Value {
     let mut merged = incoming.clone();
     if !merged["modelContextWindow"].is_u64() {
@@ -2178,6 +2208,12 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
             merged["modelContextWindow"] = json!(window);
             merged["modelContextWindowSource"] = json!({"kind": "model-default", "key": fallback_model});
         }
+    } else if merged["modelContextWindowSource"]["kind"] == "model-default"
+        && existing["modelContextWindowSource"]["kind"] == "native"
+        && existing["modelContextWindow"] == merged["modelContextWindow"]
+    {
+        // 同窗口下保留原生 `acp.usage_update.size` 来源标记，避免本地转录同步把原生来源降级为默认表。
+        merged["modelContextWindowSource"] = existing["modelContextWindowSource"].clone();
     }
     if merged["last"]["totalTokens"].as_u64().is_none()
         && existing["last"]["totalTokens"].as_u64().unwrap_or(0) > 0
@@ -2882,5 +2918,43 @@ mod metrics_tests {
         assert_eq!(unknown_model["modelContextWindow"], 600_000);
         // 无用量数据时保持 Null，不虚构上下文占用。
         assert!(apply_configured_context_window(&Value::Null, "gemini-4-neon-high", Some(600_000)).is_null());
+    }
+
+    #[test]
+    fn agy_prompt_response_cumulative_usage_does_not_overwrite_context_occupancy() {
+        // 同时出现 used 与 totalTokens 时优先取单次上下文占用 used，不被累计总量遮蔽。
+        let mixed = normalize_usage_update(&json!({
+            "used": 349_666,
+            "totalTokens": 1_727_496,
+            "size": 1_048_576,
+        }))
+        .unwrap();
+        assert_eq!(mixed["last"]["totalTokens"], 349_666);
+        assert_eq!(mixed["modelContextWindow"], 1_048_576);
+
+        // PromptResponse.usage 为整轮多步累计总和（不含 used/size），不能生成上下文占用覆盖。
+        let cumulative_prompt = json!({
+            "inputTokens": 14_023,
+            "cachedReadTokens": 1_707_895,
+            "outputTokens": 5_578,
+            "totalTokens": 1_727_496,
+        });
+        assert!(normalize_context_usage_from_prompt(&cumulative_prompt).is_none());
+
+        // 仅含 size 的回执合并时须保留已有单步占用。
+        let size_only = normalize_context_usage_from_prompt(&json!({"size": 1_048_576})).unwrap();
+        let kept = merge_token_usage(&mixed, &size_only, "gemini-4-neon");
+        assert_eq!(kept["last"]["totalTokens"], 349_666);
+        assert_eq!(kept["modelContextWindow"], 1_048_576);
+
+        // 本地转录同窗口默认来源合并时保留原生 acp.usage_update.size 来源标记。
+        let from_transcript = json!({
+            "last": { "totalTokens": 349_666 },
+            "modelContextWindow": 1_048_576,
+            "modelContextWindowSource": { "kind": "model-default", "key": "gemini-4-neon" },
+        });
+        let merged = merge_token_usage(&mixed, &from_transcript, "gemini-4-neon");
+        assert_eq!(merged["modelContextWindowSource"]["kind"], "native");
+        assert!(!context_usage_display_changed(&mixed, &merged));
     }
 }

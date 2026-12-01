@@ -21,6 +21,7 @@ struct Ledger {
     users: BTreeMap<u64, (u64, String)>,
     checkpoint_origin: super::checkpoints::Origin,
     checkpoints: BTreeMap<u64, super::checkpoints::Checkpoint>,
+    latest_checkpoint_step: Option<u64>,
     calls: BTreeMap<u64, (Option<u64>, Value)>,
     complete: bool,
     carried: Value,
@@ -33,6 +34,7 @@ pub(crate) struct Snapshot {
     pub turns: Vec<Value>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
     pub usage: Value,
+    pub last_context_usage: Option<(u64, Value)>,
     pub complete: bool,
 }
 
@@ -129,9 +131,15 @@ impl Ledger {
         let kind = entry["type"].as_str().unwrap_or("");
         match self.checkpoint_origin.observe(&entry) {
             Some(super::checkpoints::Boundary::Automatic(cp)) => {
+                self.latest_checkpoint_step = Some(self.latest_checkpoint_step.unwrap_or(0).max(cp.step));
                 self.checkpoints.insert(cp.step, cp);
                 // 仅用于前台增量刷新，最近 128 个边界与输入账本同限；完整历史不受此上限影响。
                 if self.checkpoints.len() > 128 { self.checkpoints.pop_first(); }
+            }
+            Some(super::checkpoints::Boundary::Manual) => {
+                if let Some(step) = entry["step_index"].as_u64() {
+                    self.latest_checkpoint_step = Some(self.latest_checkpoint_step.unwrap_or(0).max(step));
+                }
             }
             Some(super::checkpoints::Boundary::Update(update)) => {
                 if let Some(cp) = self.checkpoints.get_mut(&update.step) {
@@ -243,11 +251,48 @@ impl Ledger {
             })
             .collect();
         let usage = combine(&all);
+        let latest_checkpoint_step = self.latest_checkpoint_step;
+        // 仅在最后一次 PLANNER_RESPONSE 之后没有更新的自动/手动压缩检查点时提供单步上下文占用，
+        // 避免刚完成压缩但尚未落盘下一步骤时把压缩前上下文误写回上下文环。
+        let last_context_usage = self.calls.iter().next_back().and_then(|(&step, (_, call))| {
+            if latest_checkpoint_step.is_some_and(|cp| cp > step) {
+                return None;
+            }
+            let step_total = total(call).filter(|&v| v > 0)?;
+            let mut lu = json!({
+                "last": {
+                    "totalTokens": step_total,
+                    "inputTokens": call["inputTokens"],
+                    "uncachedInputTokens": call["uncachedInputTokens"],
+                    "cachedInputTokens": call["cachedReadTokens"],
+                    "outputTokens": call["outputTokens"],
+                    "reasoningOutputTokens": call["thoughtTokens"],
+                },
+                "total": {
+                    "totalTokens": total(&usage),
+                    "inputTokens": usage["inputTokens"],
+                    "cachedInputTokens": usage["cachedReadTokens"],
+                    "outputTokens": usage["outputTokens"],
+                    "reasoningOutputTokens": usage["thoughtTokens"],
+                }
+            });
+            if let Some(model) = call["model"].as_str().filter(|s| !s.is_empty())
+                && let Some(window) = local_store::known_antigravity_context_window(model)
+            {
+                lu["modelContextWindow"] = json!(window);
+                lu["modelContextWindowSource"] = json!({
+                    "kind": "model-default",
+                    "key": model,
+                });
+            }
+            Some((step, lu))
+        });
         let complete = self.complete && (self.calls.is_empty() || total(&usage).is_some());
         Snapshot {
             turns,
             checkpoints: self.checkpoints.values().cloned().collect(),
             usage,
+            last_context_usage,
             complete,
         }
     }

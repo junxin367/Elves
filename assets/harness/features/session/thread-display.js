@@ -96,8 +96,9 @@ export function rememberThreadDisplay(value = thread, { persist = true } = {}) {
 export function rememberBackgroundThreadDisplay(event, params) {
   const queueChanged = event.method === "thread/queue/changed";
   const goalChanged = ["thread/goal/updated", "thread/goal/cleared"].includes(event.method);
+  const usageChanged = event.method === "thread/tokenUsage/updated";
   const id = params.threadId;
-  if ((!queueChanged && !goalChanged) || id === selectedId || !validRelatedThreadId(id)
+  if ((!queueChanged && !goalChanged && !usageChanged) || id === selectedId || !validRelatedThreadId(id)
       || !threadDisplays.has(threadDisplayKey(id))) return;
   if (queueChanged && Array.isArray(params.queuedMessages)) {
     const previous = threadDisplays.get(threadDisplayKey(id)).queueSnapshotVersion;
@@ -110,6 +111,10 @@ export function rememberBackgroundThreadDisplay(event, params) {
   }
   if (goalChanged)
     rememberThreadDisplay({ id, goal: event.method === "thread/goal/cleared" ? null : params.goal });
+  // 后台会话收到实时上下文用量时同步刷新展示缓存，切回该会话立即显示最新上下文环。
+  if (usageChanged && Object.hasOwn(params, "tokenUsage")
+      && (params.tokenUsage === null || typeof params.tokenUsage === "object"))
+    rememberThreadDisplay({ id, tokenUsage: params.tokenUsage });
 }
 export async function restoreReadViews(value) {
   const scope = privateInputScope(value);
