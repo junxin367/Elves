@@ -5,7 +5,7 @@ import { element } from "./dom.js";
 
 // 高度与宽度档位对应 DESIGN.md 普通单行 Input 规范：
 // 高度 32px / 36px（默认）/ 40px；标准宽度 80 / 100（默认）/ 120 / 160 / 200 / 240px，最小宽 60px；
-// 左右内边距默认 10px（紧凑模式与 <=760px 窄屏 5px），与 style.css 的 .ui-input / .ui-input-unit / .ui-input-action-wrap 同步核对。
+// 左右内边距与定宽在 360px～760px 视口区间按统一算法连续线性收缩（宽度 100%→75%、内边距 10px→5px），与 style.css 的 --ui-narrow-unit / --ui-control-pad-x 同步核对。
 export const INPUT_HEIGHTS = Object.freeze({ sm: 32, md: 36, lg: 40 });
 export const INPUT_WIDTHS = Object.freeze([80, 100, 120, 160, 200, 240]);
 export const INPUT_SIZES = Object.freeze(["sm", "md", "lg"]);
@@ -39,9 +39,26 @@ function setUnitAttr(node, name, value) {
 
 function applyUnitWidthStyle(node, width) {
   if (!node?.style || width == null || width === "") return;
-  const resolved = typeof width === "number" ? `${width}px` : String(width);
-  if (typeof node.style.setProperty === "function") node.style.setProperty("--ui-input-width", resolved);
-  else node.style.width = resolved;
+  const pixelValue = typeof width === "number" && Number.isFinite(width)
+    ? width
+    : typeof width === "string"
+      ? (() => {
+        const match = width.trim().match(/^(\d+(?:\.\d+)?)px$/i);
+        return match ? Number(match[1]) : null;
+      })()
+      : null;
+  const resolved = pixelValue != null ? `${pixelValue}px` : String(width);
+  if (typeof node.style.setProperty === "function") {
+    node.style.setProperty("--ui-input-width", resolved);
+    // 像素定宽统一接入 360px～760px 视口连续线性收缩公式（100%→75%），百分比或 auto 保持容器弹性宽度。
+    if (pixelValue != null) {
+      node.style.setProperty("--ui-input-responsive-width", `calc(${pixelValue} * var(--ui-narrow-unit, 1px))`);
+    } else if (typeof node.style.removeProperty === "function") {
+      node.style.removeProperty("--ui-input-responsive-width");
+    }
+  } else {
+    node.style.width = resolved;
+  }
 }
 
 function bindUnitFocusForward(wrap, input) {

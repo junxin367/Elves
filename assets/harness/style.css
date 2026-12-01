@@ -128,8 +128,8 @@ html.theme-transition{
 .scheduled-field-label{font-size:.8rem;color:var(--muted)}
 .scheduled-input,.scheduled-textarea{width:100%;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);padding:8px 10px;font-size:var(--control-font-size-md);line-height:1.4}
 .scheduled-input{height:36px}.scheduled-textarea{min-height:132px;resize:vertical}
-.scheduled-select{width:100%;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 10px;font-size:var(--control-font-size-md)}
-#scheduled-model{width:240px;max-width:100%}
+.scheduled-select{width:100%;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
+#scheduled-model{width:calc(240 * var(--ui-narrow-unit,1px));max-width:100%}
 .scheduled-select .select-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scheduled-select:disabled{opacity:.55;cursor:not-allowed}
 .scheduled-editor-status{min-height:1.5em;margin:12px 0 0;color:var(--muted);font-size:.82rem;white-space:pre-wrap}
@@ -165,7 +165,7 @@ html.theme-transition{
 .remote-secondary-button:hover:not(:disabled){background:var(--hover)}
 .remote-secondary-button:disabled,.remote-action-button:disabled{opacity:.45;cursor:not-allowed}
 .remote-secondary-button .ui-icon,.remote-device-revoke .ui-icon{width:1em;height:1em}
-.remote-input{--remote-input-pad-x:10px;width:100%;height:36px;min-height:36px;padding:0 var(--remote-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
+.remote-input{--remote-input-pad-x:var(--ui-control-pad-x,10px);width:100%;height:36px;min-height:36px;padding:0 var(--remote-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
 .remote-input:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .remote-input:disabled{opacity:.6;cursor:not-allowed}
 .remote-input[aria-invalid=true]{border-color:var(--danger)}
@@ -190,7 +190,7 @@ html.theme-transition{
 .remote-access-input-row>button{flex-shrink:0}
 /* 遵循 DESIGN.md 第 12.1 / 56.1 条：带后置图标的输入框统一由外层 Flex 边框容器承载 10px/5px 边距与全高独立点击区，
  * 避免绝对定位靠按钮宽与图标宽差值拼边距，内部图标固定 16px 图形规格且热区宽度不低于 32px。 */
-.remote-access-key-input{--remote-input-pad-x:10px;display:flex;align-items:center;flex:1;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
+.remote-access-key-input{--remote-input-pad-x:var(--ui-control-pad-x,10px);display:flex;align-items:center;flex:1;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
 @media(hover:hover) and (pointer:fine){.remote-access-key-input:hover:not(:has(>input:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
 :is(:root,:root[data-input-modality=pointer]) .remote-access-key-input:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .remote-access-key-input:has(>input[aria-invalid=true]){border-color:var(--danger)}
@@ -270,7 +270,6 @@ html.theme-transition{
   .remote-access-workspace{padding:20px 16px 32px}
   .remote-access-section{padding:18px 16px}
   .remote-panel-head{flex-direction:column}
-  .remote-input,.remote-access-key-input{--remote-input-pad-x:5px}
   .zrok-setup-row,.remote-access-public-row{flex-wrap:wrap}
   .remote-access-public-row .remote-access-public-input{flex-basis:100%}
 }
@@ -355,13 +354,23 @@ textarea{resize:none;line-height:1.7}.muted{color:var(--muted)}
 input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--accent-solid)}
 .markdown a:hover{color:var(--accent-text-hover)}
 /* @harness-shared-ui:start button-input-datetime */
+/* 用户要求全部公共组件（Input / 带单位 Input / Select / Button / DateTime 等）统一采用 360px～760px 视口连续线性收缩算法：
+ * - 视口 >= 760px：--ui-narrow-unit = 1px（100% 桌面目标宽）、--ui-control-pad-x = 10px、紧凑间距 6px、Select 间距 8px；
+ * - 视口 360px～760px：无断点跳变，定宽控件从 100% 平滑线性收缩至 75%（下限仍由各自 min-width 兜底），水平内边距从 10px 平滑收缩至 5px；
+ * - 视口 <= 360px：锁定 0.75px（75%）与 5px 内边距，所有组件不缩小字号与高度并受 max-width:100% 约束；共享区块同时供代理管理器提取。 */
+:root{
+  --ui-narrow-unit:calc(0.75px + (clamp(360px,100vw,760px) - 360px) / 1600);
+  --ui-control-pad-x:calc(5px + (clamp(360px,100vw,760px) - 360px) / 80);
+  --ui-control-gap-tight:calc(4px + (clamp(360px,100vw,760px) - 360px) / 200);
+  --ui-select-gap:calc(4px + (clamp(360px,100vw,760px) - 360px) / 100);
+}
 .text-button,.icon-button{border:0;padding:6px 9px}
 /* Harness 图标按钮默认保持悬停透明（见上方 :where(button:not(.icon-button,...)):hover 排除规则）；代理管理器纯图标按钮交互样式由 harness-bridge.css 的 .manager-icon-button 自行承担，避免反向影响 Harness。 */
 .icon-button{display:inline-grid;place-items:center;flex-shrink:0;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;font-size:20px;line-height:1}
 /* 用户要求 Harness 普通按钮统一收口到公共按钮组件 ui/button.js（.ui-button）：
  * 遵循根 DESIGN.md 普通 Button 规范：宽度按内容自适应居中，最小宽度为高度的 1.5 倍（48px / 54px / 60px）确保紧凑/短字始终宽大于高，
- * 左右内边距默认 10px（紧凑/窄屏 5px），图标与当前按钮文字等大（1em）且整体水平垂直居中、图文间距 5px，高度档位 32px / 36px（默认）/ 40px；焦点使用 1px 内描边，最外缘与原外框对齐不跳动。 */
-.ui-button{--ui-button-height:36px;--ui-button-pad-x:10px;position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:max-content;min-width:calc(var(--ui-button-height) * 1.5);max-width:100%;height:var(--ui-button-height);min-height:var(--ui-button-height);padding:0 var(--ui-button-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--control-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer;touch-action:manipulation}
+ * 左右内边距通过 --ui-control-pad-x 在 360px～760px 视口连续线性收缩（10px→5px；紧凑模式固定 5px），图标与当前按钮文字等大（1em）且整体水平垂直居中、图文间距 5px，高度档位 32px / 36px（默认）/ 40px；焦点使用 1px 内描边，最外缘与原外框对齐不跳动。 */
+.ui-button{--ui-button-height:36px;--ui-button-pad-x:var(--ui-control-pad-x,10px);position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:max-content;min-width:calc(var(--ui-button-height) * 1.5);max-width:100%;height:var(--ui-button-height);min-height:var(--ui-button-height);padding:0 var(--ui-button-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--control-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer;touch-action:manipulation}
 .ui-button--sm{--ui-button-height:32px;font-size:var(--control-font-size-sm)}
 .ui-button--md{--ui-button-height:36px;font-size:var(--control-font-size-md)}
 .ui-button--lg{--ui-button-height:40px;font-size:var(--control-font-size-lg)}
@@ -398,9 +407,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button--danger-soft:disabled,.ui-button--danger-soft:disabled:hover,.ui-button--danger-soft:disabled:active{background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:color-mix(in srgb,var(--danger) 45%,transparent);color:var(--danger)}
 .ui-button--accent:disabled,.ui-button--accent:disabled:hover,.ui-button--accent:disabled:active{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-accent)}
 .ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
-@media(max-width:760px){.ui-button{--ui-button-pad-x:5px}}
-/* 统一普通单行输入框与带后置图标动作输入框（ui/input.js）：遵循 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范。 */
-.ui-input{--ui-input-height:36px;--ui-input-pad-x:10px;display:block;width:var(--ui-input-width,100%);min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-family:inherit;font-size:var(--control-font-size-md);line-height:1.4;outline:none;box-shadow:none}
+/* 统一普通单行输入框与带后置图标动作输入框（ui/input.js）：遵循 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范，接入 360px～760px 连续线性收缩令牌。 */
+.ui-input{--ui-input-height:36px;--ui-input-pad-x:var(--ui-control-pad-x,10px);display:block;width:var(--ui-input-responsive-width,var(--ui-input-width,100%));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-family:inherit;font-size:var(--control-font-size-md);line-height:1.4;outline:none;box-shadow:none}
 .ui-input[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
 .ui-input[type=number]::-webkit-inner-spin-button,.ui-input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
 .ui-input--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
@@ -413,8 +421,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input[aria-invalid=true]{border-color:var(--danger)}
 :is(:root,:root[data-input-modality=pointer]) .ui-input[aria-invalid=true]:focus{outline-color:var(--danger);border-color:transparent}
 .ui-input:disabled{opacity:.45;cursor:not-allowed}
-@media(max-width:760px){.ui-input{--ui-input-pad-x:5px}}
-.ui-input-action-wrap{--ui-input-height:36px;--ui-input-pad-x:10px;display:flex;align-items:center;width:var(--ui-input-width,100%);min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
+.ui-input-action-wrap{--ui-input-height:36px;--ui-input-pad-x:var(--ui-control-pad-x,10px);display:flex;align-items:center;width:var(--ui-input-responsive-width,var(--ui-input-width,100%));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4}
 .ui-input-action-wrap--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
 .ui-input-action-wrap--md{--ui-input-height:36px;font-size:var(--control-font-size-md)}
 .ui-input-action-wrap--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
@@ -438,12 +445,11 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 @media(hover:hover) and (pointer:fine){.ui-input-action-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
 .ui-input-action-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .ui-input-action-btn:disabled{opacity:.4;cursor:not-allowed}
-@media(max-width:760px){.ui-input-action-wrap{--ui-input-pad-x:5px}}
 /* 用户要求设置页带单位后缀数字框统一收口到公共组件 ui/input.js（.ui-input-unit）：
  * 遵循根 DESIGN.md 普通单行 Input 规范：三档高度 32/36（默认）/40px，宽度档位 80/100（默认）/120/160/200/240px（最小宽 60px），
- * 左右内边距默认 10px（紧凑/≤760px 5px），输入数值统一左对齐、单位后缀靠右内嵌并以静音辅助色呈现，隐藏原生上下微调箭头，
- * 焦点与校验无效统一采用单圈 1px 内描边（Inside Stroke），状态切换不改变外框尺寸。 */
-.ui-input-unit{--ui-input-height:36px;--ui-input-width:100px;--ui-input-pad-x:10px;--ui-input-gap:6px;display:inline-flex;align-items:center;gap:var(--ui-input-gap);flex-shrink:0;width:var(--ui-input-mobile-width,var(--ui-input-width));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;font-variant-numeric:tabular-nums;cursor:text}
+ * 宽度与左右内边距在 360px～760px 视口连续线性收缩（宽度 100%→75%、内边距 10px→5px、图文间距 6px→4px；紧凑模式固定 5px/4px），
+ * 输入数值统一左对齐、单位后缀靠右内嵌并以静音辅助色呈现，隐藏原生上下微调箭头，焦点与校验无效统一采用单圈 1px 内描边（Inside Stroke），状态切换不改变外框尺寸。 */
+.ui-input-unit{--ui-input-height:36px;--ui-input-width:100px;--ui-input-responsive-width:calc(100 * var(--ui-narrow-unit,1px));--ui-input-pad-x:var(--ui-control-pad-x,10px);--ui-input-gap:var(--ui-control-gap-tight,6px);display:inline-flex;align-items:center;gap:var(--ui-input-gap);flex-shrink:0;width:var(--ui-input-responsive-width,var(--ui-input-width));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);line-height:1.4;font-variant-numeric:tabular-nums;cursor:text}
 .ui-input-unit--sm{--ui-input-height:32px;font-size:var(--control-font-size-sm)}
 .ui-input-unit--md{--ui-input-height:36px;font-size:var(--control-font-size-md)}
 .ui-input-unit--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
@@ -459,12 +465,11 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-unit>.ui-input-unit-field:focus{outline:none;box-shadow:none;border-color:transparent}
 .ui-input-unit>.ui-input-unit-field:disabled{opacity:1;cursor:not-allowed}
 .ui-input-unit-suffix{flex:0 0 auto;color:var(--muted);font-size:var(--control-font-size-sm);line-height:1;white-space:nowrap;user-select:none}
-@media(max-width:760px){.ui-input-unit{--ui-input-pad-x:5px;--ui-input-gap:4px}}
 /* 用户要求 Harness 日期时间选择统一收口到公共组件 ui/datetime.js（.ui-datetime-trigger / .ui-datetime-popover）：
  * 触发器支持两种触发方式并默认采用 icon 触发方式（triggerMode="icon"：左侧文本直接编辑、仅点右侧日历图标触发；triggerMode="trigger"：点击整块触发）；
- * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距 10px（紧凑/≤760px 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
+ * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距与间距在 360px～760px 视口连续线性收缩（10px→5px、8px→4px；紧凑模式固定 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
  * 浮层采用用户确认的方案 C：左侧无标题快捷栏（118px），右侧单月日历（326×273px，日期格 38×28px 宽大于高，列距 6px > 行距 3px）+ 日历列内底部同行「时间双公共 Select（左对齐）+ 确定按钮（固定右侧）」（均 32px 等高），不展示冗长格式/时区/范围文案。 */
-.ui-datetime-trigger{--ui-datetime-height:36px;--ui-datetime-pad-x:10px;position:relative;display:inline-flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:60px;max-width:100%;height:var(--ui-datetime-height);min-height:var(--ui-datetime-height);padding:0 var(--ui-datetime-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:400;line-height:1.2;font-variant-numeric:tabular-nums;text-align:left;white-space:nowrap;cursor:pointer;touch-action:manipulation}
+.ui-datetime-trigger{--ui-datetime-height:36px;--ui-datetime-pad-x:var(--ui-control-pad-x,10px);position:relative;display:inline-flex;align-items:center;justify-content:space-between;gap:var(--ui-select-gap,8px);width:100%;min-width:60px;max-width:100%;height:var(--ui-datetime-height);min-height:var(--ui-datetime-height);padding:0 var(--ui-datetime-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:400;line-height:1.2;font-variant-numeric:tabular-nums;text-align:left;white-space:nowrap;cursor:pointer;touch-action:manipulation}
 .ui-datetime-trigger--sm{--ui-datetime-height:32px;font-size:var(--control-font-size-sm)}
 .ui-datetime-trigger--md{--ui-datetime-height:36px;font-size:var(--control-font-size-md)}
 .ui-datetime-trigger--lg{--ui-datetime-height:40px;font-size:var(--control-font-size-lg)}
@@ -491,7 +496,6 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-trigger[aria-invalid=true]{border-color:var(--danger)}
 .ui-datetime-trigger[aria-invalid=true]:focus-visible,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true][aria-expanded=true]{outline-color:var(--danger);border-color:transparent}
 .ui-datetime-trigger:disabled,.ui-datetime-trigger[data-disabled=true]{opacity:.45;cursor:not-allowed}
-@media(max-width:760px){.ui-datetime-trigger{--ui-datetime-pad-x:5px}}
 .ui-datetime-popover{--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;width:max-content;max-width:calc(100vw - 16px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 8px 28px #0002);z-index:var(--layer-menu);overflow:hidden;font-variant-numeric:tabular-nums;animation:popup-appear var(--duration-popup) ease-out}
 .ui-datetime-popover[popover]:not(:popover-open){display:none}
 .ui-datetime-body{display:flex;align-items:stretch}
@@ -528,13 +532,13 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-time-label{display:inline-flex;align-items:center;gap:4px;font-size:var(--control-font-size-sm);font-weight:500;color:var(--muted);white-space:nowrap}
 .ui-datetime-time-label>.ui-icon{width:1em;height:1em}
 .ui-datetime-time-selects{display:inline-flex;align-items:center;gap:4px}
-.ui-datetime-time-select{width:80px;height:32px;min-height:32px;padding:0 10px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums}
+.ui-datetime-time-select{width:calc(80 * var(--ui-narrow-unit,1px));min-width:60px;height:32px;min-height:32px;padding:0 var(--ui-control-pad-x,10px);border:1px solid var(--line);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums}
 @media(hover:hover) and (pointer:fine){.ui-datetime-time-select:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .ui-datetime-time-select:focus-visible,.ui-datetime-time-select[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover))}
 .ui-datetime-colon{font-size:var(--control-font-size-md);font-weight:600;color:var(--muted);user-select:none}
 .ui-datetime-confirm{flex-shrink:0}
 .ui-datetime-select-popup{font-variant-numeric:tabular-nums}
-@media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px;padding:0 8px}}
+@media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px}}
 @media(prefers-reduced-motion:reduce){.ui-datetime-popover{animation:none}}
 /* @harness-shared-ui:end button-input-datetime */
 :is(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove):active:not(:disabled){opacity:.65}
@@ -924,7 +928,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * - 外层 .sidebar-search-control 承载统一 36px 外框（最小宽 60px）、10px/5px 边距变量（--search-pad-x）与 1px 单圈内描边焦点，与 .new-chat 等高防跳动；
  * - 清除按钮改为全高独立 Flex 交互容器（padding-right: var(--search-pad-x)，热区宽度不低于 32px），不再用绝对定位或缩窄热区拼接右距；
  * - 内部清除图标固定 16px 图形规格且不承担布局职责，桌面/窄屏自动同步切换 10px/5px 边距。 */
-.sidebar-search-control{--search-pad-x:10px;position:relative;display:flex;align-items:center;width:100%;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
+.sidebar-search-control{--search-pad-x:var(--ui-control-pad-x,10px);position:relative;display:flex;align-items:center;width:100%;min-width:60px;height:36px;min-height:36px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text)}
 .sidebar-search-control[hidden]{display:none}
 @media(hover:hover) and (pointer:fine){.sidebar-search-control:hover:not(:has(>.search:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
 .sidebar-search-control:has(>.search:disabled){opacity:.45;cursor:not-allowed}
@@ -941,12 +945,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .sidebar-search-clear:hover{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
 .sidebar-search-clear:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .sidebar-search-clear .ui-icon{width:16px;height:16px}
-@media(max-width:760px){.sidebar-search-control{--search-pad-x:5px}}
 .new-chat{display:flex;align-items:center;height:36px;min-height:36px;padding:0 8px;font-size:var(--control-font-size-md)}
 /* @harness-shared-ui:start select */
 /* 表单型 Select 外框默认样式（width:100%、固定高度档位、边框、内边距与展开内描边）仅作用于显式声明尺寸档位（--sm/--md/--lg，供代理管理器等标准表单复用）的触发器，
  * 禁止套用到未声明档位的裸 .select-trigger，避免影响 Harness 中无边框自适应的专用入口（新建会话项目/实例胶囊、输入区权限按钮等）。 */
-:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg){--select-height:36px;--select-pad-x:10px;width:100%;min-width:60px;max-width:100%;height:var(--select-height);padding:0 var(--select-pad-x);border:1px solid var(--line);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.2;cursor:pointer;touch-action:manipulation}
+:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg){--select-height:36px;--select-pad-x:var(--ui-control-pad-x,10px);gap:var(--ui-select-gap,8px);width:var(--select-responsive-width,var(--select-width,100%));min-width:60px;max-width:100%;height:var(--select-height);padding:0 var(--select-pad-x);border:1px solid var(--line);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.2;cursor:pointer;touch-action:manipulation}
 :where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):disabled{opacity:.45;cursor:not-allowed}
 @media(hover:hover) and (pointer:fine){:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 :where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):is(:focus-visible,[aria-expanded=true]){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover));transition-property:background-color,opacity}
@@ -1266,12 +1269,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
   #project-select.new-chat-project-select{max-width:100%;min-height:30px}
   .project-picker-popup,.backend-picker-popup{max-width:calc(100vw - 16px)}
 }
-/* 用户要求颜色值可直接编辑，只有色块按钮打开取色器；两者作为同一组排列，不能嵌套可交互输入框。 */
+/* 用户要求颜色值可直接编辑，只有色块按钮打开取色器；两者作为同一组排列，不能嵌套可交互输入框。
+ * HEX 输入框桌面端与其他设置页定宽 Input 统一为 120px，并接入 360px～760px 连续线性收缩（120px→90px）。 */
 /* 窄屏换行时色块和 HEX 保持一组，仍与其他设置控件右对齐。 */
 .appearance-color-control{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;margin-inline-start:auto}
 .color-swatch{display:grid;place-items:center;flex:0 0 32px;width:32px;min-width:32px;height:32px;padding:7px;border:1px solid var(--line);border-radius:999px;background:transparent}
 .color-swatch:hover{background:var(--hover)}
-.appearance-color-control>.appearance-color-value{flex:0 1 90px;width:90px;min-width:72px;height:32px;padding:6px 8px;border-radius:8px}
+.appearance-color-control>.appearance-color-value{flex:0 1 var(--settings-input-width,calc(120 * var(--ui-narrow-unit,1px)));width:var(--settings-input-width,calc(120 * var(--ui-narrow-unit,1px)));min-width:var(--settings-control-min-width,60px);height:var(--settings-control-height,36px);padding:0 var(--settings-control-padding,var(--ui-control-pad-x,10px));border-radius:8px}
 .appearance-color-dot{display:block;width:15px;height:15px;flex:0 0 15px;border:1px solid color-mix(in srgb,var(--text) 12%,transparent);border-radius:50%;background:var(--swatch)}
 .appearance-color-picker.ui-popup{display:flex;flex-direction:column;gap:12px;padding:12px;overflow:auto;border-radius:14px}
 .appearance-color-plane{position:relative;flex:0 0 auto;aspect-ratio:1.25;width:100%;border-radius:7px;background:linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,transparent),hsl(var(--color-hue) 100% 50%);touch-action:none;cursor:crosshair;outline-offset:3px}
@@ -2444,19 +2448,17 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 .appearance-hint{margin:8px 0 16px;color:var(--text-secondary);font-size:.85714rem;line-height:1.6;overflow-wrap:anywhere}
 .appearance-number{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
-.appearance-number>input{width:100px;padding:7px 9px}
 .appearance-number>input[aria-invalid=true]{border-color:var(--danger)}
 /* 用户要求缓存与压缩数值项（上下文大小、自动压缩阈值）右侧并排展示“对应 CLI 实际数值 + 输入框”；PC 单行靠右对齐，手机折行避免挤压说明；输入框内部数值保持公共组件默认左对齐，不右贴单位。 */
 .instance-setting-number-control{gap:10px;max-width:65%;min-width:0;justify-content:flex-end}
 .instance-setting-cli-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums}
-.instance-setting-unit-input{--ui-input-width:100px}
-.instance-setting-unit-input.is-wide{--ui-input-width:120px}
+.instance-setting-unit-input,.instance-setting-unit-input.is-wide{--ui-input-width:120px;--ui-input-responsive-width:calc(120 * var(--ui-narrow-unit,1px))}
 /* 用户要求「手动压缩模型」增加独立开关（默认关闭）并与 [模型 Select] [策略菜单按钮] 同行排列；PC 靠右齐排，手机首行标题+开关、次行占满。 */
 .instance-setting-compaction-model-row>.appearance-field-copy{flex:1 1 auto;min-width:0}
 .instance-setting-compaction-model-control{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;max-width:65%;min-width:0;flex-shrink:0}
 .instance-setting-compaction-model-switch{flex-shrink:0}
 .appearance-screen .select-trigger.instance-setting-mode-trigger{width:auto;min-width:max-content;max-width:none;flex-shrink:0}
-.appearance-screen .select-trigger.instance-setting-compaction-model-select{width:var(--settings-model-width);min-width:120px;max-width:100%;flex:0 1 var(--settings-model-width)}
+.appearance-screen .select-trigger.instance-setting-compaction-model-select{width:var(--settings-model-width);min-width:calc(120 * var(--ui-narrow-unit,1px));max-width:100%;flex:0 1 var(--settings-model-width)}
 .appearance-theme-button{display:inline-flex;align-items:center;justify-content:center;width:auto;gap:5px;padding:0 6px;font-size:var(--control-font-size-sm)}
 .appearance-font-family{width:max-content;min-width:min(140px,100%);max-width:100%;padding:5px 10px;border-radius:999px}
 .appearance-section-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:24px}
@@ -2504,7 +2506,6 @@ body{font-weight:var(--ui-font-weight,400)}
   #appearance-instructions-page .instruction-footer{align-items:flex-start;flex-wrap:wrap}
   #appearance-instructions-page .instruction-save-hint{flex-basis:100%}
   #appearance-instructions-page .instruction-footer>.appearance-action-buttons{margin-left:auto}
-  .appearance-number>input{width:82px}
   .appearance-environment{align-items:flex-start;flex-direction:column;gap:6px}
   .appearance-section-heading{align-items:flex-start;flex-direction:column}
 }
@@ -2617,7 +2618,7 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 用户要求 Skills 与 MCP 搜索框统一为 240px；窄屏按剩余空间收缩，输入有内容时显示清除按钮。
  * 遵循 DESIGN.md 第 12.1 / 56.1 条：外层 Flex 边框容器承载 36px 外框、10px/5px 边距与 1px 内描边，
  * 右侧清除按钮为全高独立交互区（热区宽不低于 32px），图标固定 16px 图形规格不承担布局职责。 */
-.appearance-screen .instance-settings-search-control{display:flex;align-items:center;width:240px;min-width:var(--settings-control-min-width,60px);max-width:100%;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);margin:0 0 12px auto;border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--settings-control-bg,var(--composer-bg));color:var(--text)}
+.appearance-screen .instance-settings-search-control{display:flex;align-items:center;width:calc(240 * var(--ui-narrow-unit,1px));min-width:var(--settings-control-min-width,60px);max-width:100%;height:var(--settings-control-height,36px);min-height:var(--settings-control-height,36px);margin:0 0 12px auto;border:1px solid var(--line);border-radius:var(--settings-control-radius,var(--radius-control));background:var(--settings-control-bg,var(--composer-bg));color:var(--text)}
 @media(hover:hover) and (pointer:fine){.appearance-screen .instance-settings-search-control:hover:not(:has(>.instance-settings-search:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .instance-settings-search-control:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .appearance-screen .instance-settings-search-control>.instance-settings-search{flex:1 1 auto;min-width:0;width:100%;height:100%;min-height:0;padding:0 var(--settings-control-padding,10px);border:0;border-radius:0;background:transparent;color:inherit;outline:none;box-shadow:none}
@@ -2842,17 +2843,19 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 
 /* 用户要求设置页遵循 DESIGN.md 与 Codex App 视觉层级：普通控件统一 36px 外框、8px 圆角及 --control-font-size-md（92.86% 取整，与下拉菜单同档）；
- * 输入默认 100px，Select 默认 120px，指定的字体、主题、模型、思考深度和实例选择器使用固定档位。
+ * 表单行内全部定宽 Input 桌面端统一为 120px（Select 默认 120px，指定的字体、主题、模型、思考深度和实例选择器保留各自档位，顶部列表搜索框保留 240px）；
+ * 全部定宽控件与水平内边距/间距均在 360px～760px 视口区间按 --ui-narrow-unit（100%→75%）与 --ui-control-pad-x（10px→5px）连续线性收缩。
  * 导航、开关、滑块、主题缩略图、行内提示文字按钮和菜单选项保留专用样式。 */
 :is(.appearance-screen,.prompt-optimization-settings,.settings-prompt-dialog){
   --settings-control-height:36px;
   --settings-control-radius:8px;
-  --settings-control-padding:10px;
-  --settings-control-min-width:80px;
-  --settings-select-gap:8px;
-  --settings-model-width:240px;
-  --settings-effort-width:100px;
-  --settings-instance-width:200px
+  --settings-control-padding:var(--ui-control-pad-x,10px);
+  --settings-control-min-width:calc(80 * var(--ui-narrow-unit,1px));
+  --settings-select-gap:var(--ui-select-gap,8px);
+  --settings-input-width:calc(120 * var(--ui-narrow-unit,1px));
+  --settings-model-width:calc(240 * var(--ui-narrow-unit,1px));
+  --settings-effort-width:calc(100 * var(--ui-narrow-unit,1px));
+  --settings-instance-width:calc(200 * var(--ui-narrow-unit,1px))
 }
 .appearance-screen :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search),.select-trigger){
   box-sizing:border-box;
@@ -2863,12 +2866,11 @@ body{font-weight:var(--ui-font-weight,400)}
   font-size:var(--control-font-size-md);line-height:1.4;background:var(--settings-control-bg,var(--composer-bg))
 }
 .appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input){
-  width:var(--settings-input-width,100px)
+  width:var(--settings-input-width,calc(120 * var(--ui-narrow-unit,1px)))
 }
-.appearance-screen input[type=number][placeholder]{--settings-input-width:160px}
 /* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/单位后缀输入框由外层 Flex 边框容器承载边框与焦点，内部输入保持无边框弹性排版。 */
 .appearance-screen .instance-api-settings-page .instance-api-input{width:100%;min-width:0}
-.appearance-screen .ui-input-unit{--ui-input-height:var(--settings-control-height);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
+.appearance-screen .ui-input-unit{--ui-input-height:var(--settings-control-height);--ui-input-width:120px;--ui-input-responsive-width:var(--settings-input-width);--ui-input-pad-x:var(--settings-control-padding);border-radius:var(--settings-control-radius);background:var(--settings-control-bg,var(--composer-bg))}
 @media(hover:hover) and (pointer:fine){.appearance-screen .ui-input-unit:hover:not(:has(>.ui-input-unit-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}}
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
@@ -2891,7 +2893,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-screen .instance-api-settings-page .instance-api-secret-wrap>.instance-api-input:disabled{opacity:1}
 .appearance-screen .select-trigger{
   display:inline-flex;justify-content:space-between;gap:var(--settings-select-gap);
-  width:var(--settings-select-width,120px);flex-shrink:1
+  width:var(--settings-select-width,calc(120 * var(--ui-narrow-unit,1px)));flex-shrink:1
 }
 .appearance-screen .select-trigger>.select-label{
   flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap
@@ -2899,8 +2901,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-screen .select-trigger>.ui-icon{flex-shrink:0}
 .appearance-screen .select-trigger[aria-expanded=true]:not(:disabled){--settings-control-bg:var(--composer-hover)}
 .appearance-screen .select-trigger:active:not(:disabled){--settings-control-bg:var(--settings-control-active)}
-.appearance-screen .appearance-font-family{width:120px}
-.appearance-screen .select-trigger:where(#appearance-preset){width:140px}
+.appearance-screen .appearance-font-family{width:calc(120 * var(--ui-narrow-unit,1px))}
+.appearance-screen .select-trigger:where(#appearance-preset){width:calc(140 * var(--ui-narrow-unit,1px))}
 .appearance-screen .select-trigger:where(#conversation-naming-model),
 .appearance-screen .select-trigger.instance-model-visibility-trigger{
   width:var(--settings-model-width)
@@ -2951,13 +2953,9 @@ body{font-weight:var(--ui-font-weight,400)}
   }
 }
 @media(max-width:760px){
-  :is(.appearance-screen,.prompt-optimization-settings,.settings-prompt-dialog){
-    --settings-control-min-width:60px;--settings-control-padding:5px;--settings-select-gap:4px
-  }
-  .appearance-screen input[type=number]:not([placeholder]){--settings-input-width:80px}
-  .appearance-screen input[type=number][placeholder]{--settings-input-width:120px}
-  /* 手机端（<=760px）须置于设置页通用 240px/200px/160px 控件宽度规则之后，避免被后置通用规则覆盖：
-   * 「显示模型」改为说明在上、多选触发器占满整行宽度；行内普通 Select 维持 58% 上限；带单位数字输入框保持 68px/82px。 */
+  /* 手机端（<=760px）须置于设置页通用控件宽度规则之后，避免被后置通用规则覆盖：
+   * 控件定宽与水平内边距已由 --ui-narrow-unit（100%→75%）与 --ui-control-pad-x（10px→5px）在 360px～760px 连续线性收缩；
+   * 此处仅处理窄屏结构重排：「显示模型」改为说明在上、多选触发器占满整行；「手动压缩模型」改为两行；行内普通 Select 维持 58% 上限保护左侧标题。 */
   .appearance-screen .instance-settings-content .appearance-card .instance-model-visibility-row{
     flex-direction:column;align-items:stretch;gap:8px
   }
@@ -2984,8 +2982,6 @@ body{font-weight:var(--ui-font-weight,400)}
   .appearance-screen .instance-settings-content .appearance-field:not(.instance-model-visibility-row)>.select-trigger{
     max-width:58%;flex-shrink:1
   }
-  .appearance-screen .ui-input-unit{--ui-input-mobile-width:80px}
-  .appearance-screen .ui-input-unit.is-wide,.appearance-screen .ui-input-unit.conversation-naming-number--wide{--ui-input-mobile-width:100px}
 }
 .appearance-screen{--settings-control-active:color-mix(in srgb,var(--composer-hover),var(--text) 6%)}
 

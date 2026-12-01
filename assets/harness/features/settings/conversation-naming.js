@@ -83,11 +83,11 @@ export function mountConversationNaming(page) {
   targetSelectors.append(instances, models);
   row("命名实例与模型", "所有会话共用，不改变原会话的模型。",
     targetSelectors, "div").classList.add("conversation-naming-target-row");
-  // 用户要求设置页带单位数字框统一接入公共 ui/input.js 内嵌后缀组件；百万级字符数采用 120px 宽档，其余采用 100px 标准档。
+  // 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。
   const unitControl = (input, unit, wide = false) => createUnitInput({
     input,
     unit,
-    width: wide ? 120 : 100,
+    width: 120,
     className: wide ? "conversation-naming-number conversation-naming-number--wide" : "conversation-naming-number",
   }).wrap;
   row(namingLabels.maxTitleChars, "", unitControl(length, "字符"));

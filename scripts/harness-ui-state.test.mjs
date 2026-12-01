@@ -25046,14 +25046,14 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.ok(indexHtml.includes('<link rel="modulepreload" href="/ui/button.js">'));
   assert.match(indexHtml, /id="initial-cache-retry"[^>]*ui-button/);
 
-  // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、内边距、图标间距、1px 内描边与锁宽 Loading
-  assert.match(css, /\.ui-button\{[^}]*--ui-button-height:36px;[^}]*--ui-button-pad-x:10px;[^}]*gap:5px;[^}]*width:max-content;min-width:calc\(var\(--ui-button-height\) \* 1\.5\);[^}]*line-height:1\.2;/);
+  // 2. style.css .ui-button 严格满足 DESIGN.md 普通 Button 尺寸、最小宽（1.5×高）、图标与文字等大（1em）、连续线性窄屏内边距、图标间距、1px 内描边与锁宽 Loading
+  assert.match(css, /\.ui-button\{[^}]*--ui-button-height:36px;[^}]*--ui-button-pad-x:var\(--ui-control-pad-x,10px\);[^}]*gap:5px;[^}]*width:max-content;min-width:calc\(var\(--ui-button-height\) \* 1\.5\);[^}]*line-height:1\.2;/);
   assert.match(css, /\.ui-button>\.ui-icon,\.ui-button-content>\.ui-icon(?:,\.ui-button>svg,\.ui-button-content>svg)?\{[^}]*flex:0 0 1em;width:1em;height:1em\}/);
   assert.match(css, /\.ui-button--sm\{--ui-button-height:32px;font-size:var\(--control-font-size-sm\)\}/);
   assert.match(css, /\.ui-button--md\{--ui-button-height:36px;font-size:var\(--control-font-size-md\)\}/);
   assert.match(css, /\.ui-button--lg\{--ui-button-height:40px;font-size:var\(--control-font-size-lg\)\}/);
   assert.match(css, /\.ui-button--compact\{--ui-button-pad-x:5px\}/);
-  assert.match(css, /@media\(max-width:760px\)\{\.ui-button\{--ui-button-pad-x:5px\}\}/);
+  assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
   assert.match(css, /\.ui-button:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-content\{visibility:hidden\}/);
   assert.match(css, /\.ui-button\[aria-busy=true\]>\.ui-button-spinner\{display:inline-block;/);
@@ -25082,18 +25082,18 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(shellJs, /<button id="send" class="send-button"/);
 });
 
-test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、10px/5px 边距、1px 内描边与等高防跳动", async () => {
+test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.sidebar-search-control\{--search-pad-x:10px;[^}]*min-width:60px;height:36px;min-height:36px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
+  assert.match(css, /\.sidebar-search-control\{--search-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;height:36px;min-height:36px;border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);/);
   assert.match(css, /\.sidebar-search-control:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.sidebar-search-control>\.search\{flex:1 1 auto;[^}]*padding:0 var\(--search-pad-x\);border:0;/);
   assert.match(css, /\.sidebar-search-clear\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:auto;min-width:32px;height:100%;padding:0 var\(--search-pad-x\) 0 8px;/);
-  assert.match(css, /@media\(max-width:760px\)\{\.sidebar-search-control\{--search-pad-x:5px\}\}/);
+  assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
   assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
-  assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:10px;[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
+  assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
   assert.match(css, /\.ui-datetime-trigger:focus-visible,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-datetime-trigger\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
-  assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-trigger\{--ui-datetime-pad-x:5px\}\}/);
+  assert.match(css, /\.ui-datetime-trigger--compact\{--ui-datetime-pad-x:5px\}/);
 });
 
 test("Antigravity 实例开放本地转录只读子智能体：仅在后台声明 subagents 能力时启用菜单与正文卡片，侧边保持禁用", () => {
@@ -25483,7 +25483,7 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.match(css, /\.ui-datetime-popover\[popover\]:not\(:popover-open\)\{display:none\}/);
   assert.match(css, /\.ui-datetime-presets\{width:118px;/);
   assert.match(css, /\.ui-datetime-content\{width:326px;/);
-  assert.match(css, /\.ui-datetime-time-select\{width:80px;height:32px;min-height:32px;/);
+  assert.match(css, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;height:32px;min-height:32px;/);
   assert.match(css, /\.ui-datetime-footer\{display:flex;align-items:center;justify-content:space-between;/);
   assert.match(css, /@media\(max-width:760px\)\{\.ui-datetime-body\{flex-direction:column\}/);
 });
@@ -25588,6 +25588,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
     assert.match(created.wrap.className, /\bui-input-unit\b/);
     assert.match(created.wrap.className, /\bui-input-unit--md\b/);
     assert.equal(created.wrap.style.vars["--ui-input-width"], "100px");
+    assert.equal(created.wrap.style.vars["--ui-input-responsive-width"], "calc(100 * var(--ui-narrow-unit, 1px))");
     assert.equal(created.input.type, "number");
     assert.equal(created.input.value, "85");
     assert.equal(created.suffix.textContent, "%");
@@ -25625,12 +25626,12 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.doesNotMatch(namingJs, /appearance-number conversation-naming-number/, "会话命名页不再使用旧的外置单位包装");
   assert.match(instanceJs, /createUnitInput\(/, "会话实例设置带单位数字框统一调用 createUnitInput");
 
-  // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、桌面 100/120px 与窄屏 80/100px 联动
-  assert.match(css, /\.ui-input-unit\{--ui-input-height:36px;--ui-input-width:100px;--ui-input-pad-x:10px;/);
+  // 4. CSS 契约：单圈 1px 内描边、隐藏原生数字微调箭头、公共默认 100px 与设置页统一 120px 连续线性收缩联动
+  assert.match(css, /\.ui-input-unit\{--ui-input-height:36px;--ui-input-width:100px;--ui-input-responsive-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\);--ui-input-pad-x:var\(--ui-control-pad-x,10px\);/);
   assert.match(css, /\.ui-input-unit:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-input-unit:has\(>\.ui-input-unit-field\[aria-invalid=true\]\):focus-within\{outline-color:var\(--danger\);border-color:transparent\}/);
   assert.match(css, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,/);
-  assert.match(css, /\.appearance-screen \.ui-input-unit\{--ui-input-mobile-width:80px\}/);
+  assert.match(css, /\.appearance-screen \.ui-input-unit\{[^}]*--ui-input-width:120px;--ui-input-responsive-width:var\(--settings-input-width\);/);
 });
 
 test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）及代理管理器全面复用与旧组件废弃契约", async () => {
@@ -25913,4 +25914,22 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(styleCss, /\.ui-input-unit>\.ui-input-unit-field\{[^}]*text-align:left;/);
   assert.doesNotMatch(styleCss, /\.instance-setting-unit-input>\.ui-input-unit-field\{[^}]*text-align:right/);
   assert.doesNotMatch(styleCss, /\.conversation-naming-number>\.ui-input-unit-field\{[^}]*text-align:right/);
+
+  // 8. 回归保护：统一 360px～760px 连续线性窄屏收缩算法覆盖全部公共组件，且设置页表单定宽 Input 统一为桌面 120px（搜索框保留 240px）
+  const designMd = await readFile(new URL("../DESIGN.md", import.meta.url), "utf8");
+  assert.match(designMd, /\|\s*宽度\s*\|\s*`80px`、`100px`、`120px`、`160px`、`200px`、`240px`、自定义\s*\|\s*`100px`\s*\|/, "DESIGN.md 普通 Input 未指定默认值保持 100px 不变");
+  assert.match(styleCss, /--ui-narrow-unit:calc\(0\.75px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 1600\)/);
+  assert.match(styleCss, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
+  assert.match(styleCss, /--ui-control-gap-tight:calc\(4px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 200\)/);
+  assert.match(styleCss, /--ui-select-gap:calc\(4px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 100\)/);
+  assert.match(styleCss, /--settings-input-width:calc\(120 \* var\(--ui-narrow-unit,1px\)\)/);
+  assert.match(styleCss, /--settings-model-width:calc\(240 \* var\(--ui-narrow-unit,1px\)\)/);
+  assert.match(styleCss, /--settings-instance-width:calc\(200 \* var\(--ui-narrow-unit,1px\)\)/);
+  assert.match(styleCss, /--settings-effort-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\)/);
+  assert.match(styleCss, /\.appearance-color-control>\.appearance-color-value\{flex:0 1 var\(--settings-input-width,calc\(120 \* var\(--ui-narrow-unit,1px\)\)\);/);
+  assert.match(styleCss, /\.appearance-screen \.instance-settings-search-control\{[^}]*width:calc\(240 \* var\(--ui-narrow-unit,1px\)\);/);
+  assert.doesNotMatch(styleCss, /\.appearance-screen input\[type=number\]\[placeholder\]\{--settings-input-width:160px\}/);
+  assert.match(styleCss, /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*--select-pad-x:var\(--ui-control-pad-x,10px\);gap:var\(--ui-select-gap,8px\);/);
+  assert.match(styleCss, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;/);
+  assert.match(bridgeCss, /\.session-date-picker-host \.ui-datetime-trigger\s*\{\s*min-width:\s*min\(100%,\s*calc\(240 \* var\(--ui-narrow-unit,\s*1px\)\)\);/);
 });

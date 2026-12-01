@@ -502,13 +502,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         box.append(preview);
       }
       if (unit) {
-        // 用户要求设置页带单位数字框统一接入公共 ui/input.js 内嵌后缀组件：
-        // 大整数单位（如 TK）采用 120px 宽档（手机 100px），百分比等短数值采用 100px 标准档（手机 80px）。
+        // 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。
         const wide = option.max > 999;
         const unitField = createUnitInput({
           input,
           unit,
-          width: wide ? 120 : 100,
+          width: 120,
           className: wide ? "instance-setting-unit-input is-wide" : "instance-setting-unit-input",
           unitClassName: "instance-setting-unit",
         });

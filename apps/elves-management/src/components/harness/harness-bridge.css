@@ -154,15 +154,9 @@
   width: 100%;
 }
 
-/* 会话筛选日期范围触发器在桌面端保留清晰最小宽度，窄屏自动随列宽收窄。 */
+/* 会话筛选日期范围触发器接入统一 360px～760px 连续线性收缩（240px→180px），并受容器宽度上限保护。 */
 .session-date-picker-host .ui-datetime-trigger {
-  min-width: 240px;
-}
-
-@media (max-width: 760px) {
-  .session-date-picker-host .ui-datetime-trigger {
-    min-width: 0;
-  }
+  min-width: min(100%, calc(240 * var(--ui-narrow-unit, 1px)));
 }
 
 /* 代理管理页指针模式下避免点击按钮或输入框后残留多余外圈，同时保留 .ui-input / .ui-datetime-trigger 的内描边焦点。 */
