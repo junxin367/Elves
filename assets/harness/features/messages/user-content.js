@@ -187,12 +187,16 @@ export async function markVisibleThreadRead(id = selectedId, { opened = false } 
       throw error;
     }
     if (session?.device.id !== deviceId) return;
+    const hadThreadUnread = thread?.id === id && thread.hasUnreadTurn === true;
     if (selectedId === id && thread?.id === id && readVersion === messageVersion)
       thread.hasUnreadTurn = false;
     sessionMenu?.markSideThreadRead(id);
-    markSidebarThreadReadLocally(id);
+    const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
     syncSideThreadUnread();
-    renderSidebar();
+    // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读（或侧边嵌入页同步外层）时重绘侧栏。
+    if (sidebarUnreadChanged !== false || hadThreadUnread
+        || document.documentElement?.dataset?.workspaceSidePanel === "true")
+      renderSidebar();
     // 侧边正文与外层标签分属独立页面；已读回执成功后强制通知 iframe 状态，
     // 让外层标签和父会话菜单立即清除蓝点，不等待下一次列表刷新。
     if (document.documentElement?.dataset?.workspaceSidePanel === "true"

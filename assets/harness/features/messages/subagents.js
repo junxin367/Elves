@@ -135,13 +135,19 @@ export function createSubagentIcon(name) {
 export function renderSubagentItem(item, previous, running = false) {
   const node = previous || element("article");
   const name = subagentName(item), presentation = subagentPresentation(item, running);
-  node.className = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}`;
-  node.dataset.status = presentation.state;
-  const icon = createSubagentIcon(name);
-  const state = element("span", "subagent-state");
-  state.textContent = presentation.label;
-  node.replaceChildren(icon, element("strong", "subagent-title", name), state);
-  node.setAttribute("aria-label", `${name}，${presentation.label}`);
+  const nextClass = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}`;
+  if (node.className !== nextClass) node.className = nextClass;
+  if (node.dataset.status !== presentation.state) node.dataset.status = presentation.state;
+  const viewSig = JSON.stringify([name, presentation.state, presentation.label]);
+  // 流式重绘正文期间卡片名称与状态未变化时不重建图标与文案子节点，保持原位节点稳定。
+  if (node.dataset.subagentViewSig !== viewSig) {
+    node.dataset.subagentViewSig = viewSig;
+    const icon = createSubagentIcon(name);
+    const state = element("span", "subagent-state");
+    state.textContent = presentation.label;
+    node.replaceChildren(icon, element("strong", "subagent-title", name), state);
+    node.setAttribute("aria-label", `${name}，${presentation.label}`);
+  }
   if (presentation.active) node.setAttribute("role", "status"); else node.removeAttribute("role");
   const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== selectedId);
   const disabled = !subagentsEnabled();

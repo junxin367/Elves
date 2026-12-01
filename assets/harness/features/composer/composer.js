@@ -20,6 +20,7 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, fitPopup, renderPopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
+import { composerTooltips } from "../../ui/tooltip.js";
 import {
   applyQueuedSendResult, closeComposerMenus, loadModels, loadSidebar, mutate, reloadThread,
   renderGoalStatus, renderQueueArea, renderQueuedEditRecoveryControls,
@@ -388,7 +389,7 @@ export function updateComposer({ followEnd = false } = {}) {
     && (!isAntigravity() || option.value !== "compact")
     && (!isClaude() || !["compact", "goal"].includes(option.value) || claudeCommandSupported(option.value)));
   add.disabled = add.menuOptions.every(option => option.disabled);
-  if (activePopup?.trigger === add) renderPopup();
+  if (activePopup?.trigger === add) renderPopup({ skipUnchanged: true });
   // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。
   if (typeof canAutoInlineStagedImages !== "undefined" && canAutoInlineStagedImages
       && typeof inlineStagedComposerImages === "function")
@@ -488,16 +489,28 @@ export function updateComposer({ followEnd = false } = {}) {
   const model = currentModel(), effort = currentEffort();
   const name = model?.displayName || currentModelId()
     || (modelsPromise || selectedId && !thread ? "正在读取模型…" : "模型信息暂不可用");
-  $("#model-button").replaceChildren(element("span", "model-name", name));
-  if (effort) $("#model-button").append(document.createTextNode(" "), element("span", "model-effort", effortLabels[effort] || effort));
-  $("#model-button").title = modelLoadError || `模型：${name}${effort ? ` · 思考深度：${effortLabels[effort] || effort}` : ""}`;
   const modelChange = claudePendingSetting("model"), effortChange = claudePendingSetting("effort");
   const nativeChange = !selectedModel && modelChange || !selectedEffort && effortChange;
-  if (nativeChange) {
-    const state = nativeChange.state === "confirmation" ? "待确认"
-      : nativeChange.state === "confirming" ? "确认中" : "待生效";
-    $("#model-button").append(document.createTextNode(" "), element("span", "model-effort muted", state));
-    $("#model-button").title += ` · ${state}，原生确认后生效`;
+  const nativeChangeState = nativeChange
+    ? (nativeChange.state === "confirmation" ? "待确认"
+      : nativeChange.state === "confirming" ? "确认中" : "待生效")
+    : "";
+  const modelButton = $("#model-button");
+  const effortText = effort ? effortLabels[effort] || effort : "";
+  const modelViewSig = JSON.stringify([name, effortText, nativeChangeState]);
+  // 展示内容未变时不重建 #model-button 子节点，避免流式 updateComposer 期间无谓重建 DOM 及干扰悬停提示。
+  if (modelButton.dataset?.modelViewSig !== modelViewSig) {
+    if (modelButton.dataset) modelButton.dataset.modelViewSig = modelViewSig;
+    modelButton.replaceChildren(element("span", "model-name", name));
+    if (effortText) modelButton.append(document.createTextNode(" "), element("span", "model-effort", effortText));
+    if (nativeChangeState) modelButton.append(document.createTextNode(" "), element("span", "model-effort muted", nativeChangeState));
+  }
+  const modelTitle = (modelLoadError || `模型：${name}${effortText ? ` · 思考深度：${effortText}` : ""}`)
+    + (nativeChangeState ? ` · ${nativeChangeState}，原生确认后生效` : "");
+  if (modelButton.dataset?.modelTitle !== modelTitle) {
+    if (modelButton.dataset) modelButton.dataset.modelTitle = modelTitle;
+    modelButton.title = modelTitle;
+    if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(modelButton, modelTitle);
   }
   syncRelatedModelDisplay();
   updateContextUsage();
@@ -506,8 +519,12 @@ export function updateComposer({ followEnd = false } = {}) {
   if ($("#skill-menu") && !$("#skill-menu").hidden) renderSkillMenu();
   if (threadReadOnly()) closeComposerMenus({ keepContextUsage: !threadOwnedElsewhere() });
   refitComposerMenus();
-  $("#pending-area").replaceChildren();
-  if (!sessionTypeEnabled) $("#pending-area").append(element("div", "pending-banner",
+  const pendingArea = $("#pending-area");
+  // 先在暂存节点组装待处理横幅并对比结构与业务对象签名；内容未变时不调用 pendingArea.replaceChildren()，
+  // 避免打字或流式输出期间反复销毁“核对删除结果 / 查回执 / 恢复”等横幅按钮引发 hover 闪烁。
+  const pendingStage = element("div");
+  if (pendingArea) pendingArea._pendingStage = pendingStage;
+  if (!sessionTypeEnabled) ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner",
     "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。"));
   const deletion = threadDeletions.get(threadDeletionKey(selectedId));
   if (deletion && !["confirming", "deleted"].includes(deletion.state) && pendingFeedbackReady(deletion)) {
@@ -520,13 +537,13 @@ export function updateComposer({ followEnd = false } = {}) {
       });
       box.append(check);
     }
-    $("#pending-area").append(box);
+    ($("#pending-area")._pendingStage || $("#pending-area")).append(box);
   }
-  if (unsupportedProjectless && !threadReadOnly()) $("#pending-area").append(element("div", "pending-banner",
+  if (unsupportedProjectless && !threadReadOnly()) ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner",
     "当前运行的服务尚不支持无项目会话；更新程序后可直接发送，或先选择已有项目。"));
   if (goalMode && goalReason && !busy && !pending && !threadReadOnly())
-    $("#pending-area").append(element("div", "pending-banner goal-composer-note", goalReason));
-  renderClaudeControlNotices($("#pending-area"));
+    ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner goal-composer-note", goalReason));
+  renderClaudeControlNotices($("#pending-area")._pendingStage || $("#pending-area"));
   if (pending && (!sending || pending.payload !== sending.payload) && receiptInView(pending)
       && (pending.invalid || pending.deviceId && pending.deviceId !== session.device.id
         || !pending.agySending && pendingFeedbackReady(pending))) {
@@ -593,12 +610,36 @@ export function updateComposer({ followEnd = false } = {}) {
           updateComposer();
         },
       }));
-    $("#pending-area").append(box);
+    ($("#pending-area")._pendingStage || $("#pending-area")).append(box);
   }
-  renderFailedInputRecovery($("#pending-area"));
-  renderGoalComposerRecovery($("#pending-area"));
-  renderRelatedOperationStatus($("#pending-area"));
-  renderCompactionBanner($("#pending-area"), selectedId, compaction);
+  renderFailedInputRecovery(pendingStage);
+  renderGoalComposerRecovery(pendingStage);
+  renderRelatedOperationStatus(pendingStage);
+  renderCompactionBanner(pendingStage, selectedId, compaction);
+  if (pendingArea) delete pendingArea._pendingStage;
+  const summarizePendingTree = node => [
+    node.tagName || node.tag || "", node.className || "", node.textContent || "",
+    node.disabled === true, node.hidden === true, node.title || "",
+    typeof node.getAttribute === "function" ? node.getAttribute("aria-label") || "" : "",
+    ...(node.children ? [...node.children].map(summarizePendingTree) : [])
+  ];
+  const pendingStageChildren = [...(pendingStage.children || [])];
+  const pendingSignature = pendingStageChildren.length
+    ? JSON.stringify([
+        selectedId || "", connected, deletion?.id || "", deletion?.state || "",
+        pending?.id || "", pending?.receiptState || "", pending?.action || "",
+        compaction?.id || "", compaction?.state || "",
+        pendingStageChildren.map(summarizePendingTree)
+      ])
+    : "";
+  if (pendingArea) {
+    const currentSignature = pendingArea.dataset?.pendingSignature ?? "";
+    const currentCount = pendingArea.children ? pendingArea.children.length : (pendingArea.childElementCount || 0);
+    if (pendingSignature !== currentSignature || (pendingSignature && currentCount === 0) || (!pendingSignature && currentCount > 0)) {
+      if (pendingArea.dataset) pendingArea.dataset.pendingSignature = pendingSignature;
+      pendingArea.replaceChildren(...pendingStageChildren);
+    }
+  }
   if (historyInitialized && selectedId) scheduleMessages();
   updateMessageEditor();
   syncPendingFeedbackTimer();

@@ -110,15 +110,20 @@ export function bindSidebarRowMenu(container, menu) {
   });
 }
 export function filterSideThreadSidebar(value) {
-  if (!value) return;
+  if (!value) return false;
   const sideIds = new Set(value.sideThreadIds || []);
   for (const [id, view] of relatedThreadViews)
     if (normalizeRelatedView(view, id)?.kind === "side") sideIds.add(id);
   value.sideThreadIds = [...sideIds];
-  const keep = item => !sideIds.has(item.id);
+  let removed = false;
+  const keep = item => {
+    if (sideIds.has(item.id)) { removed = true; return false; }
+    return true;
+  };
   value.recent = value.recent.filter(keep);
   value.pinnedThreads = value.pinnedThreads.filter(keep);
   for (const project of value.projects) project.threads = project.threads.filter(keep);
+  return removed;
 }
 export function restoreSidebarPreferences() {
   const scope = privateInputScope(session);

@@ -26296,3 +26296,983 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
 
   mounted.dispose();
 });
+
+test("切会话冗余侧栏重绘收敛：审批、定时摘要、已读与侧边过滤无实质变化时不触发 renderSidebar，真实变化仍触发", async () => {
+  const sidebarCalls = [];
+  const makeNode = (tag = "div") => {
+    const node = {
+      tag, children: [], hidden: false, style: {}, dataset: {}, attributes: new Map(),
+      classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      removeAttribute(k) { this.attributes.delete(k); },
+      get childElementCount() { return this.children.length; },
+      get offsetHeight() { return 0; }
+    };
+    return node;
+  };
+  const approvalsRoot = makeNode("div");
+  const controls = new Map([["#approval-area", approvalsRoot]]);
+  let scheduledReply = { ok: true, revision: 0, summary: { count: 0, nextSendAtMs: null }, messages: [] };
+  const threadA = { id: "thread-a", requests: [], hasUnreadTurn: false, scheduledMessageSummary: null, scheduledMessageRevision: -1 };
+  const threadB = { id: "thread-b", requests: [], hasUnreadTurn: false, scheduledMessageSummary: null, scheduledMessageRevision: -1 };
+  const context = rawVm.createContext({
+    Set, Map, JSON, Array, Object, Number, String, Promise, Date, AbortController,
+    nativeConnectionVersion: 1, selectionVersion: 1, messageVersion: 1,
+    $: sel => controls.get(sel),
+    element: makeNode,
+    button: (text, _label, onclick) => Object.assign(makeNode("button"), { textContent: text, onclick }),
+    document: { hidden: false, documentElement: { dataset: {} }, body: { style: { setProperty() {} } }, activeElement: null },
+    session: { device: { id: "dev-1", createdAtMs: 1 }, readOnly: false, capabilities: { scheduledMessages: true } },
+    connected: true, creating: false, pageLeaving: false, selectedId: "thread-a", thread: threadA,
+    historyInitialized: true, historyError: null, transcriptChecking: false, followMessages: true,
+    sidebar: {
+      recent: [{ id: "thread-a", hasUnreadTurn: false }, { id: "thread-b", hasUnreadTurn: false }],
+      pinnedThreads: [], projects: [], recentPriorityIds: []
+    },
+    hiddenSideThreadIds: new Set(["side-only"]),
+    relatedViews: new Map(),
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    normalizeRelatedView: view => view,
+    rememberRelatedView: (id, kind, parentThreadId, name, extra) => context.relatedThreadViews.set(id, {
+      threadId: id, kind, parentThreadId, name, ...(extra || {})
+    }),
+    sessionTools: null,
+    approvalSignature: null,
+    approvalResizeObserver: null,
+    approvalReplies: new Map(),
+    questionReplyReceipts: new Map(),
+    approvalsAllowed: () => true,
+    blockingRequestState: () => ({ epoch: 0, sourceVersion: 0 }),
+    pendingFeedbackReady: () => false,
+    scheduledRequest: null, scheduledReadScope: null, scheduledMessages: [],
+    scheduledLoadedThread: null, scheduledLoadedScope: null,
+    readMarkRequests: new Map(), sidebarReadRefreshSuppressions: new Set(),
+    setTimeout: () => 1,
+    setApprovalSignature(v) { context.approvalSignature = v; },
+    privateInputScope: s => s?.device?.id || null,
+    syncWorkspaceSidePanelState() {},
+    syncSideThreadUnread() {},
+    sessionMenu: { markSideThreadRead() {} },
+    isActiveThread: () => true,
+    threadActionReadOnly: () => false,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    mutate: async () => ({ ok: true }),
+    api: async path => path === "/api/read/scheduledMessages" ? structuredClone(scheduledReply) : { ok: true },
+    renderScheduledMessages() {},
+    updateComposer() {},
+    isRelatedView: () => false,
+    isCurrentView: () => true,
+    relatedMenuTarget: () => null,
+    activeWorkspaceSidePanel: () => false,
+    updateSidebarThread(id, cb) {
+      for (const item of context.sidebar.recent) if (item.id === id) cb(item);
+    },
+    renderSidebar: () => sidebarCalls.push(context.selectedId),
+    renderAsyncQuestion() {},
+    isVisible: () => true,
+    notice() {},
+    threadReadOnly: () => false,
+    approvalBusy: new Set(),
+    observeApprovalCommands() {},
+    retireNativeSideThreads() {},
+    syncSessionMenu() {},
+    workspaceTools: null,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  rawVm.runInContext([
+    sourceSection("function markSidebarThreadReadLocally(", "function sidebarAttentionState("),
+    sourceSection("function filterSideThreadSidebar(", "function restoreSidebarPreferences("),
+    sourceSection("function renderApprovals() {", "  approvalResizeObserver?.disconnect();") + "\n}",
+    sourceSection("function scheduledScope() {", "function editingSupported()"),
+    sourceSection("function scheduledMessagesSupported() {", "function inputValueMs("),
+    sourceSection("function retireScheduledMessageRead(", "function renderScheduledMessages("),
+    sourceSection("async function markVisibleThreadRead("),
+    sourceSection("function adoptRelatedMenu(", "async function retireNativeSideThreads("),
+  ].join("\n"), context);
+
+  // 1) renderApprovals：首次无签名初始化触发一次；切到另一个无待审会话时不触发冗余侧栏刷新；有审批请求变化时立即触发。
+  context.renderApprovals();
+  assert.equal(sidebarCalls.length, 1, "首次 renderApprovals 应同步一次侧栏");
+  sidebarCalls.length = 0;
+  context.selectedId = "thread-b"; context.thread = threadB;
+  context.renderApprovals();
+  assert.equal(sidebarCalls.length, 0, "在两个无审批会话间切换不得冗余触发 renderSidebar");
+  threadB.requests = [{ id: "req-1", method: "item/commandExecution/requestApproval", params: { command: "ls" } }];
+  context.renderApprovals();
+  assert.equal(sidebarCalls.length, 1, "出现待处理审批请求时应触发 renderSidebar");
+  threadB.requests = [];
+  sidebarCalls.length = 0;
+  context.renderApprovals();
+  assert.equal(sidebarCalls.length, 1, "审批请求清空时应触发 renderSidebar");
+
+  // 2) reloadScheduledMessages：空摘要与本地 null 等价时不触发 renderSidebar；摘要实际变化时触发，再次同值不触发。
+  sidebarCalls.length = 0;
+  await context.reloadScheduledMessages("thread-b");
+  assert.equal(sidebarCalls.length, 0, "空定时摘要 revision 0→0 不得触发冗余 renderSidebar");
+  scheduledReply = { ok: true, revision: 1, summary: { count: 1, nextSendAtMs: Date.now() + 60_000 }, items: [{ id: "sm-1" }] };
+  await context.reloadScheduledMessages("thread-b");
+  assert.equal(sidebarCalls.length, 1, "定时摘要变为 count=1 时应触发 renderSidebar");
+  sidebarCalls.length = 0;
+  await context.reloadScheduledMessages("thread-b");
+  assert.equal(sidebarCalls.length, 0, "相同定时摘要重复读取不得触发 renderSidebar");
+
+  // 3) markVisibleThreadRead：已读会话不触发 renderSidebar，真正存在未读标记时才触发。
+  sidebarCalls.length = 0;
+  await context.markVisibleThreadRead("thread-b");
+  assert.equal(sidebarCalls.length, 0, "切入已读会话不得触发冗余 renderSidebar");
+  context.sidebar.recent[1].hasUnreadTurn = true;
+  await context.markVisibleThreadRead("thread-b");
+  assert.equal(sidebarCalls.length, 1, "切入未读会话应立即触发 renderSidebar 清除蓝点");
+
+  // 4) adoptRelatedMenu：侧栏中无侧边会话需过滤时不触发 renderSidebar，发现侧边残留时触发。
+  sidebarCalls.length = 0;
+  context.adoptRelatedMenu({ threadId: "thread-b", subagents: [], completedSubagents: [], sideThreads: [{ id: "side-1", title: "侧边" }] });
+  assert.equal(sidebarCalls.length, 0, "侧栏无待过滤侧边行时不得触发冗余 renderSidebar");
+  context.sidebar.recent.push({ id: "side-1", title: "侧边" });
+  context.adoptRelatedMenu({ threadId: "thread-b", subagents: [], completedSubagents: [], sideThreads: [{ id: "side-1", title: "侧边" }] });
+  assert.equal(sidebarCalls.length, 1, "侧栏存在应隐藏的侧边行时应触发 renderSidebar");
+});
+
+test("侧栏原位节点复用：切换选中会话与后台刷新不重建 .thread-row 与 .row-menu-button，不重复绑定菜单事件", () => {
+  const disk = storage();
+  let document, context;
+  let bindCalls = 0;
+  class StrictNode {
+    constructor(tag, className = "", text = "") {
+      Object.assign(this, {
+        tag, tagName: tag.toUpperCase(), className, ownText: text ?? "", children: [],
+        attributes: new Map(), dataset: {}, style: {}, disabled: false, hidden: false,
+        isConnected: true, scrollTop: 0, parentElement: null, parentNode: null,
+        replaceCount: 0, detachCount: 0
+      });
+      this.classList = {
+        contains: name => this.className.split(/\s+/).includes(name),
+        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove: (...names) => { this.className = this.className.split(/\s+/).filter(n => n && !names.includes(n)).join(" "); },
+        toggle: (name, on) => (on ?? !this.classList.contains(name)) ? this.classList.add(name) : this.classList.remove(name),
+      };
+    }
+    get textContent() { return this.ownText + this.children.map(c => c.textContent).join(""); }
+    set textContent(v) { this.ownText = v ?? ""; this.children = []; }
+    append(...items) {
+      for (const child of items) {
+        if (child.parentElement && child.parentElement !== this) child.parentElement.removeChild(child);
+        child.parentElement = child.parentNode = this;
+        this.children.push(child);
+      }
+    }
+    insertBefore(child, ref) {
+      if (child.parentElement) {
+        const oldIdx = child.parentElement.children.indexOf(child);
+        if (oldIdx >= 0) child.parentElement.children.splice(oldIdx, 1);
+      }
+      child.parentElement = child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentElement = child.parentNode = null;
+        child.detachCount += 1;
+      }
+      return child;
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    replaceChildren(...items) {
+      this.replaceCount += 1;
+      for (const c of [...this.children]) this.removeChild(c);
+      this.ownText = "";
+      this.append(...items);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    contains(node) { return this === node || this.children.some(c => c.contains(node)); }
+    matches(selector) {
+      if (selector === "*") return true;
+      if (selector.startsWith(".")) return selector.slice(1).split(".").every(n => this.classList.contains(n));
+      if (selector.startsWith("#")) return this.id === selector.slice(1);
+      return this.tag === selector;
+    }
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; }
+    querySelectorAll(selector) {
+      const out = [];
+      for (const c of this.children) {
+        if (selector.split(",").some(p => c.matches(p.trim()))) out.push(c);
+        out.push(...c.querySelectorAll(selector));
+      }
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    focus() { document.activeElement = this; }
+    getBoundingClientRect() { return { left: 200, top: 60, right: 228, bottom: 88, width: 28, height: 28 }; }
+  }
+  const element = (tag, className, text) => new StrictNode(tag, className, text);
+  const root = element("div", "sidebar-content"); root.id = "sidebar-content";
+  const controls = new Map([
+    ["#sidebar-content", root],
+    ["#sidebar-view-toggle", element("button")],
+    ["#project-select", element("select")],
+  ]);
+  document = {
+    body: element("body"),
+    getElementById: id => [document.body, ...document.body.querySelectorAll("*")].find(n => n.id === id) || null
+  };
+  document.body.append(root); document.activeElement = document.body;
+  const now = Date.now();
+  const t1 = { id: "t1", title: "会话一", backend: "codex", instanceId: "codex:local", projectId: "p1", createdAt: now - 5000, updatedAt: now - 1000 };
+  const t2 = { id: "t2", title: "会话二", backend: "codex", instanceId: "codex:local", projectId: "p1", createdAt: now - 4000, updatedAt: now - 2000 };
+  const p1 = { id: "p1", name: "项目一", cwd: "E:/repo", pinned: false, threads: [t1, t2] };
+  context = vm.createContext({
+    document, element, Date, Set, Map, JSON, selectedId: "t1", thread: { id: "t1" }, sidebarBusy: false,
+    session: { device: { id: "device-a", createdAtMs: 1 }, readOnly: false },
+    sidebar: {
+      recent: [t1, t2], pinnedThreads: [], projects: [p1],
+      recentPriorityIds: [], recentPriorityClearableIds: [],
+      preferences: { mode: "project", chats: "updated_at", pinned: "manual", projects: "manual" }
+    },
+    sidebarFilters: { mode: null, chats: null, pinned: null, projects: null, showPinned: false },
+    sidebarPreferenceScope: '["device-a",1]',
+    sidebarPreferenceStore: createSidebarPreferenceStore({ storage: disk }), connected: true,
+    privateInputScope: value => value?.device ? JSON.stringify([value.device.id, value.device.createdAtMs]) : null,
+    $: selector => controls.get(selector),
+    icon: name => { const n = element("span", "ui-icon"); n.dataset.icon = name; return n; },
+    button: (text, label, action, className) => {
+      const n = element("button", className, text);
+      n.title = label; n.setAttribute("aria-label", label); n.onclick = action; return n;
+    },
+    renderSessionFilter() {}, syncSideThreadUnread() {}, syncClientUnreadBadge() {}, filterDeletedSidebar() {},
+    filterSideThreadSidebar() {}, setSelectOptions() {}, changeCreationProject() {}, newChatProjectOptions: () => [],
+    restoreSidebarPreferences() {}, appearance: { projectThreadLimit: 10 }, search: "",
+    sessionTypeVisible: () => true, projectTypeVisible: () => true, collapsed: new Set(),
+    collapsedSidebarSections: new Set(), projectVisibleThreadCounts: new Map(), recentLimit: 40,
+    threadDeletions: new Map(), threadDeletionKey: id => `dev:${id}`, threadDeletionChecks: new Set(),
+    threadDeletionConflict: () => false, independentThreadWindowAvailable: () => false, threadOpenInMenu: () => [],
+    threadMenuOptions: () => [{ value: "rename", label: "重命名" }],
+    projectMenuOptions: () => [{ value: "newChat", label: "在此项目新建会话" }],
+    bindSidebarRowMenu: () => { bindCalls += 1; },
+    rowMenu: (id, label, options) => Object.assign(element("button", "row-menu-button"), { id, title: label, menuOptions: options }),
+    priorityClearRequest: null, enabledInstanceIds: () => ["codex:local"], loadSidebar: async () => {},
+    activePopup: null, fitPopup() {}, renderPopup() {}, closePopup() {}, togglePopup() {}, openPopup() {},
+    claudeThreadId: () => false, antigravityThreadId: () => false, threadReadOnly: () => false,
+    selectThread: async () => {}, startNewChat() {}, changeSidebar() {}, notice() {},
+    markVisibleThreadRead() {}, syncWorkspaceSidePanelState() {},
+  });
+  vm.runInContext([
+    sidebarPreferenceSource,
+    sourceSection("function sidebarThreadActive(", "function clientUnreadThreadCount("),
+    sourceSection("function sidebarTimestamp(", "function markSidebarThreadReadLocally("),
+    sourceSection("function scheduledTimeLabel("),
+    sourceSection("function sidebarAttentionState("),
+    sourceSection("function captureSidebarPopup(", "function renderSidebar("),
+    sourceSection("function renderSidebar("),
+  ].join("\n"), context);
+
+  context.renderSidebar();
+  const row1 = root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t1");
+  const row2 = root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t2");
+  const menu1 = row1.querySelector(".row-menu-button");
+  const menu2 = row2.querySelector(".row-menu-button");
+  const projectHeader = root.querySelector(".project-header");
+  const initialBinds = bindCalls;
+  assert.equal(root.replaceCount, 0, "完整 DOM diff 下侧栏根容器不得调用 replaceChildren");
+  assert.equal(row1.classList.contains("selected"), true);
+  assert.equal(row2.classList.contains("selected"), false);
+
+  // 连续切换选中会话并更新标题/未读态：所有行与“…”更多按钮必须保持原 DOM 节点且从未卸载。
+  for (const nextId of ["t2", "t1", "t2"]) {
+    context.selectedId = nextId;
+    context.thread = { id: nextId };
+    t1.title = nextId === "t2" ? "会话一（已改名）" : "会话一";
+    t1.hasUnreadTurn = nextId === "t2";
+    context.renderSidebar();
+  }
+  assert.equal(root.replaceCount, 0, "切会话与更新期间不得调用 root.replaceChildren");
+  assert.equal(root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t1"), row1);
+  assert.equal(root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t2"), row2);
+  assert.equal(row1.querySelector(".row-menu-button"), menu1, "t1 的“…”按钮须保持同一 DOM 节点");
+  assert.equal(row2.querySelector(".row-menu-button"), menu2, "t2 的“…”按钮须保持同一 DOM 节点");
+  assert.equal(root.querySelector(".project-header"), projectHeader, "项目头须保持同一 DOM 节点");
+  assert.equal(row1.detachCount, 0); assert.equal(row2.detachCount, 0);
+  assert.equal(menu1.detachCount, 0); assert.equal(menu2.detachCount, 0);
+  assert.equal(bindCalls, initialBinds, "原位复用行和项目头时不得重复绑定右键/长按事件");
+  assert.equal(row1.classList.contains("selected"), false);
+  assert.equal(row2.classList.contains("selected"), true);
+  assert.equal(row1.querySelector(".thread-label").textContent, "会话一（已改名）");
+  assert.equal(row1.querySelector(".thread-state").classList.contains("unread"), true);
+});
+
+test("通用弹层 skipUnchanged 与模型按钮签名守卫：无变化刷新原位保留按钮节点并更新回调与 tooltip", async () => {
+  const h = sessionFilterPopupHarness();
+  const invoked = [];
+  h.trigger.menuOptions = [
+    { value: "one", label: "定时发送", description: "未设置", action: () => invoked.push("v1") },
+    { value: "two", label: "压缩", action: () => invoked.push("compact-v1") },
+  ];
+  h.context.openPopup(h.trigger);
+  const popup = h.context.activePopup;
+  const firstBtn = popup.list.querySelectorAll("button")[0];
+  let listReplaces = 0;
+  const origReplace = popup.list.replaceChildren.bind(popup.list);
+  popup.list.replaceChildren = (...args) => { listReplaces += 1; return origReplace(...args); };
+
+  // 仅更新动作闭包、文案/状态不变时，skipUnchanged 跳过整表重建并保留按钮节点，点击执行新版回调。
+  h.trigger.menuOptions = [
+    { value: "one", label: "定时发送", description: "未设置", action: () => invoked.push("v2") },
+    { value: "two", label: "压缩", action: () => invoked.push("compact-v2") },
+  ];
+  h.context.renderPopup({ skipUnchanged: true });
+  assert.equal(listReplaces, 0, "选项内容签名未变时 skipUnchanged 不得重建弹层按钮");
+  assert.equal(popup.list.querySelectorAll("button")[0], firstBtn, "按钮须保持同一 DOM 节点");
+  firstBtn.click();
+  assert.deepEqual(invoked, ["v2"], "复用按钮后应执行最新 action 回调而非旧闭包");
+
+  // 重新打开并真正变更说明文字时，skipUnchanged 必须重建反映最新文案。
+  h.context.openPopup(h.trigger);
+  const popup2 = h.context.activePopup;
+  let listReplaces2 = 0;
+  const origReplace2 = popup2.list.replaceChildren.bind(popup2.list);
+  popup2.list.replaceChildren = (...args) => { listReplaces2 += 1; return origReplace2(...args); };
+  h.trigger.menuOptions = [
+    { value: "one", label: "定时发送", description: "今天 18:00", action: () => invoked.push("v3") },
+    { value: "two", label: "压缩", action: () => invoked.push("compact-v3") },
+  ];
+  h.context.renderPopup({ skipUnchanged: true });
+  assert.equal(listReplaces2, 1, "文案变化后应重建弹层列表");
+  const deepText = node => [node.textContent || "", ...(node.children || []).map(deepText)].join(" ");
+  assert.match(deepText(popup2.list.querySelectorAll("button")[0]), /今天 18:00/);
+
+  // 核对 composer.js 中“＋”弹层后台刷新与 #model-button 签名守卫及 tooltip 同步契约。
+  const composerSource = await readFile(new URL("../assets/harness/features/composer/composer.js", import.meta.url), "utf8");
+  assert.match(composerSource, /renderPopup\(\{\s*skipUnchanged:\s*true\s*\}\)/);
+  assert.match(composerSource, /modelButton\.dataset\?\.modelViewSig\s*!==\s*modelViewSig/);
+  assert.match(composerSource, /composerTooltips\?\.update\?\.\(modelButton,\s*modelTitle\)/);
+});
+
+test("会话菜单原位 DOM diff：支持完整节点操作时跨断点、子智能体变化与后台任务增删不卸载固定工具与未变任务按钮", async () => {
+  function makeStrictNode(tag = "div", className = "", text = "") {
+    const attrs = new Map(), classes = new Set(String(className).split(/\s+/).filter(Boolean));
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(), className, textContent: text, children: [], hidden: false, disabled: false,
+      dataset: {}, style: {}, scrollTop: 0, isConnected: true, tabIndex: 0,
+      parentElement: null, parentNode: null, replaceCount: 0, detachCount: 0,
+      classList: {
+        add: (...v) => v.forEach(x => classes.add(x)),
+        remove: (...v) => v.forEach(x => classes.delete(x)),
+        toggle: (x, on) => (on ?? !classes.has(x)) ? classes.add(x) : classes.delete(x),
+        contains: x => classes.has(x)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      hasAttribute: k => attrs.has(k),
+      removeAttribute: k => attrs.delete(k),
+      addEventListener: (k, fn) => { if (!listeners.has(k)) listeners.set(k, []); listeners.get(k).push(fn); },
+      removeEventListener() {},
+      dispatchClick() { for (const fn of listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} }); },
+      append(...xs) {
+        for (const x of xs.filter(Boolean)) {
+          if (x.parentElement && x.parentElement !== this) x.parentElement.removeChild(x);
+          x.parentElement = x.parentNode = this;
+          this.children.push(x);
+        }
+      },
+      insertBefore(x, ref) {
+        if (x.parentElement) {
+          const old = x.parentElement.children.indexOf(x);
+          if (old >= 0) x.parentElement.children.splice(old, 1);
+        }
+        x.parentElement = x.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, x);
+        else this.children.push(x);
+        return x;
+      },
+      removeChild(x) {
+        const i = this.children.indexOf(x);
+        if (i >= 0) {
+          this.children.splice(i, 1);
+          x.parentElement = x.parentNode = null;
+          x.detachCount += 1;
+        }
+        return x;
+      },
+      remove() { this.parentElement?.removeChild(this); },
+      replaceChildren(...xs) {
+        this.replaceCount += 1;
+        for (const c of [...this.children]) this.removeChild(c);
+        this.append(...xs);
+      },
+      contains(target) { return this === target || this.children.some(c => c.contains?.(target)); },
+      closest: () => null, focus() {},
+      getBoundingClientRect: () => ({ left: 800, top: 10, right: 836, bottom: 46, width: 36, height: 36 }),
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : null;
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (cls && (c.classList?.contains(cls) || String(c.className || "").split(/\s+/).includes(cls))) return c;
+            const found = walk(c); if (found) return found;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      querySelectorAll() { return []; },
+      get childElementCount() { return this.children.length; }
+    };
+    return node;
+  }
+  const windowListeners = new Map(), openedTasks = [];
+  let mobile = false, tickNow = 1_000_000;
+  let loadReply = { ok: true, threadId: "thread-1", subagentsComplete: true, subagents: [], completedSubagentCount: 0, sideThreads: [] };
+  let bgItems = [{ id: "task-a", name: "构建 A", icon: "terminal", elapsedMs: 1000 }];
+  const body = makeStrictNode("body"), trigger = makeStrictNode("button");
+  const context = rawVm.createContext({
+    Date: class extends Date { static now() { return tickNow; } },
+    document: { createElement: makeStrictNode, body, hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {} },
+    window: {
+      innerWidth: 1280, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!windowListeners.has(k)) windowListeners.set(k, []); windowListeners.get(k).push(fn); },
+      removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {}
+    },
+    navigator: { platform: "Win32" },
+    matchMedia: () => ({ matches: mobile }),
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    menuHorizontalLeft: () => 0, icon: name => Object.assign(makeStrictNode("span"), { iconName: name }),
+    formatDurationMs: () => "1s",
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: items => items.length || null,
+    normalizeBackgroundTasks: items => items || [],
+    updateSessionMenuAria() {}
+  });
+  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), context);
+  const api = context.mountSessionMenu({
+    trigger,
+    getContext: () => ({
+      deviceId: "dev", cacheScope: "scope", threadId: "thread-1", connected: true,
+      subagentsEnabled: true, sideThreadsEnabled: false, relatedScope: "dev:1"
+    }),
+    getBackgroundTasks: () => ({ scope: "dev:thread-1", connected: true, items: bgItems, summary: "" }),
+    load: async () => structuredClone(loadReply),
+    openChanges() {}, openFiles() {}, openBrowser() {},
+    openTask: item => openedTasks.push(item),
+  });
+  await api.open();
+  const menuNode = body.children[0].children[0];
+  const toolsGroup = menuNode.children[0];
+  const changesBtn = toolsGroup.children[0];
+  const filesBtn = toolsGroup.children[1];
+  const taskABtn = menuNode.querySelector(".session-related-menu-background-list").children[0];
+  const replacesAfterOpen = menuNode.replaceCount;
+
+  // 1) 跨断点切到手机端再切回 PC：browser 按钮动态增删，但 changes/files 与 toolsGroup 不卸载。
+  mobile = true;
+  for (const fn of windowListeners.get("resize") || []) fn();
+  assert.equal(toolsGroup.children.length, 3);
+  mobile = false;
+  for (const fn of windowListeners.get("resize") || []) fn();
+  assert.equal(toolsGroup.children.length, 2);
+
+  // 2) 子智能体变化触发菜单重绘，且后台任务新增 task-b 并改名 task-a 再移除 task-b。
+  loadReply = {
+    ok: true, threadId: "thread-1", subagentsComplete: true,
+    subagents: [{ id: "sub-1", name: "研究助手", status: "active", elapsedMs: 2000 }],
+    completedSubagentCount: 0, sideThreads: []
+  };
+  tickNow += 3000;
+  await api.refresh({ background: true });
+  bgItems = [
+    { id: "task-a", name: "构建 A（阶段 2）", icon: "terminal", elapsedMs: 4000 },
+    { id: "task-b", name: "测试 B", icon: "terminal", elapsedMs: 500 },
+  ];
+  api.updateContext();
+  bgItems = [{ id: "task-a", name: "构建 A（阶段 3）", icon: "terminal", elapsedMs: 6000 }];
+  api.updateContext();
+
+  assert.equal(menuNode.replaceCount, replacesAfterOpen, "所有局部更新均不应触发 menuNode.replaceChildren");
+  assert.equal(menuNode.children[0], toolsGroup);
+  assert.equal(toolsGroup.children[0], changesBtn);
+  assert.equal(toolsGroup.children[1], filesBtn);
+  assert.equal(toolsGroup.detachCount, 0);
+  assert.equal(changesBtn.detachCount, 0);
+  assert.equal(filesBtn.detachCount, 0);
+  const bgList = menuNode.querySelector(".session-related-menu-background-list");
+  assert.equal(bgList.children.length, 1);
+  assert.equal(bgList.children[0], taskABtn, "未结束的后台任务按钮须原位复用");
+  assert.equal(taskABtn.detachCount, 0);
+  taskABtn.dispatchClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(openedTasks)), [{ id: "task-a", name: "构建 A（阶段 3）" }], "复用后台任务按钮应读取最新任务数据");
+  api.dispose();
+});
+
+test("文件树、变更列表与远程设备列表原位复用防闪烁：目录同内容不重绘、后台轮询不禁用刷新按钮且撤销按钮保持原位", async () => {
+  function makeStrictNode(tag = "div", className = "", text = "") {
+    const attrs = new Map(), listeners = new Map();
+    const classes = new Set(String(className).split(/\s+/).filter(Boolean));
+    return {
+      tag, tagName: tag.toUpperCase(), className, textContent: text, children: [],
+      dataset: {}, style: { setProperty() {} }, hidden: false, disabled: false, inert: false,
+      value: "", scrollTop: 0, isConnected: true, parentElement: null, parentNode: null,
+      replaceCount: 0, detachCount: 0,
+      classList: {
+        add: (...v) => v.forEach(x => classes.add(x)),
+        remove: (...v) => v.forEach(x => classes.delete(x)),
+        toggle: (x, on) => (on ?? !classes.has(x)) ? classes.add(x) : classes.delete(x),
+        contains: x => classes.has(x)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      removeAttribute: k => attrs.delete(k),
+      addEventListener: (k, fn) => { if (!listeners.has(k)) listeners.set(k, []); listeners.get(k).push(fn); },
+      removeEventListener() {},
+      append(...xs) {
+        for (const x of xs.filter(Boolean)) {
+          if (x.parentElement && x.parentElement !== this) x.parentElement.removeChild(x);
+          x.parentElement = x.parentNode = this;
+          this.children.push(x);
+        }
+      },
+      insertBefore(x, ref) {
+        if (x.parentElement) {
+          const old = x.parentElement.children.indexOf(x);
+          if (old >= 0) x.parentElement.children.splice(old, 1);
+        }
+        x.parentElement = x.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, x);
+        else this.children.push(x);
+        return x;
+      },
+      removeChild(x) {
+        const i = this.children.indexOf(x);
+        if (i >= 0) {
+          this.children.splice(i, 1);
+          x.parentElement = x.parentNode = null;
+          x.detachCount += 1;
+        }
+        return x;
+      },
+      remove() { this.parentElement?.removeChild(this); },
+      replaceChildren(...xs) {
+        this.replaceCount += 1;
+        for (const c of [...this.children]) this.removeChild(c);
+        this.append(...xs);
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of this.children) {
+          if (sel === ".session-tools-file[aria-expanded='true']"
+              && c.classList.contains("session-tools-file") && c.getAttribute("aria-expanded") === "true") out.push(c);
+          out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      querySelector() { return null; },
+      getBoundingClientRect: () => ({ top: 0, bottom: 20, left: 0, right: 100 }),
+      focus() {},
+    };
+  }
+
+  // 1) session-files.js：同内容全新 JSON 跳过重建；展开目录原位复用根项兄弟节点。
+  const list = makeStrictNode("div", "session-tools-file-list");
+  const search = makeStrictNode("input");
+  const rootFiles = [
+    { name: "src", path: "src", kind: "directory" },
+    { name: "README.md", path: "README.md", kind: "file", size: 512 },
+  ];
+  const srcChildren = [{ name: "main.js", path: "src/main.js", kind: "file", size: 256 }];
+  const filesCtx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Array, Object,
+    node: makeStrictNode, list, search, expanded: new Set(), renderedFile: "",
+    listResponse: { root: "E:/repo", files: rootFiles },
+    searchMatches: null,
+    responses: new Map([["files:src:", { root: "E:/repo", files: srcChildren }]]),
+    pendingDirectories: new Map(),
+    control: (_label, action, className) => Object.assign(makeStrictNode("button", className), { click: action }),
+    sortedFiles: items => items || [],
+    fileTwisty: () => makeStrictNode("span"), fileIcon: () => makeStrictNode("span"),
+    createWorkspaceRepository: () => null, bytesLabel: size => `${size} B`,
+    toggleDirectory() {}, openFile() {}, loadDirectoryChildren() {}, getContext: () => ({ threadId: "t1" }),
+    onFileContextMenu: null, embedded: null,
+  });
+  rawVm.runInContext(
+    sessionFiles.slice(sessionFiles.indexOf("export function displayWorkspacePath("),
+      sessionFiles.indexOf("export function workspaceBranchLabel(")).replace(/^export /gm, "")
+    + "\n" + sessionFiles.slice(sessionFiles.indexOf("const parentPath ="), sessionFiles.indexOf("const revisionValid ="))
+    + "\n" + sessionFiles.slice(sessionFiles.indexOf("  let listDataSignature ="), sessionFiles.indexOf("  function toggleDirectory(")),
+    filesCtx
+  );
+  filesCtx.renderDirectory();
+  const dirBtn = list.children[0], readmeBtn = list.children[1];
+  assert.equal(list.replaceCount, 0);
+  // 再次渲染同内容列表：按钮完全复用且不卸载。
+  filesCtx.listResponse = structuredClone(filesCtx.listResponse);
+  filesCtx.renderDirectory();
+  assert.equal(list.children[0], dirBtn);
+  assert.equal(list.children[1], readmeBtn);
+  assert.equal(dirBtn.detachCount, 0);
+  assert.equal(readmeBtn.detachCount, 0);
+  // 展开 src 目录：仅在 src 下方插入 src/main.js，README.md 保持原 DOM 节点不卸载。
+  filesCtx.expanded.add("src");
+  filesCtx.renderDirectory();
+  assert.equal(list.children.length, 3);
+  assert.equal(list.children[0], dirBtn);
+  assert.equal(list.children[2], readmeBtn, "展开其他目录时兄弟文件按钮须保持原节点");
+  assert.equal(readmeBtn.detachCount, 0);
+  assert.match(sessionFiles, /nextSignature\s*!==\s*listDataSignature/, "openDirectory 按内容签名判变");
+
+  // 2) session-tools.js：后台轮询 refreshLive 不禁用刷新按钮，手动刷新才禁用；renderFiles 原位复用未变文件按钮。
+  const refreshListButton = makeStrictNode("button");
+  const refreshDetailButton = makeStrictNode("button");
+  const busyStates = [];
+  let pendingResolve = null;
+  const toolsLiveCtx = rawVm.createContext({
+    Set, Map, JSON, Promise, setTimeout: fn => { pendingResolve = fn; return 1; }, clearTimeout() {},
+    liveTimer: null, liveRunning: false, livePending: false, liveFresh: false, liveManual: false, liveVersion: 1,
+    liveInterval: 5000, project: { id: "p1", list: { files: [] } }, detailVisible: false, selectedFile: null,
+    refreshListButton, refreshDetailButton,
+    liveActive: () => true, readingSelection: () => false,
+    refreshChanges: async () => {
+      busyStates.push({ listDisabled: refreshListButton.disabled, detailDisabled: refreshDetailButton.disabled });
+      return true;
+    },
+    setDetailNotice() {}, changesStatus: { textContent: "" },
+  });
+  rawVm.runInContext(
+    sessionTools.slice(sessionTools.indexOf("  function scheduleLive("), sessionTools.indexOf("  function resumeLive(")),
+    toolsLiveCtx
+  );
+  // 后台自动轮询：请求期间两个刷新按钮均不得被禁用。
+  toolsLiveCtx.scheduleLive(0, false);
+  await toolsLiveCtx.refreshLive();
+  assert.deepEqual(busyStates[0], { listDisabled: false, detailDisabled: false }, "后台轮询不得禁用刷新按钮");
+  // 用户手动点击刷新：请求期间禁用，结束后恢复。
+  toolsLiveCtx.scheduleLive(0, true, true);
+  await toolsLiveCtx.refreshLive();
+  assert.deepEqual(busyStates[1], { listDisabled: true, detailDisabled: true }, "手动刷新期间应禁用刷新按钮");
+  assert.equal(refreshListButton.disabled, false);
+  assert.equal(refreshDetailButton.disabled, false);
+
+  // renderFiles 原位复用未变文件按钮，同时更新 _changeFile 引用。
+  const clickedChanges = [];
+  const fileList = makeStrictNode("div");
+  const p = {
+    number: 1, rendered: "", listView: makeStrictNode("div"), buttons: new Map(), groups: new Map(),
+    ui: { query: "", scrollTop: 0, collapsed: {} }, searchCollapsed: new Set(),
+    list: {
+      revision: "rev-1", root: "E:/repo",
+      files: [{ path: "src/a.js", status: "M", section: "unstaged", repository: "" }]
+    }
+  };
+  const toolsRenderCtx = rawVm.createContext({
+    Set, Map, JSON, String, Array, Object,
+    node: makeStrictNode, fileList, project: p, displayedProject: p, disposed: false,
+    document: { activeElement: null }, navigationOwner: "nav-1",
+    sections: [["unstaged", "未暂存"], ["staged", "已暂存"]],
+    groupKey: (repo, sec) => `${repo}:${sec}`,
+    detailKey: f => JSON.stringify([f.repository || "", f.section || "", f.path]),
+    displayedPath: f => f.path,
+    displayWorkspacePath: s => s || "", displayWorkspaceName: s => s || "",
+    createWorkspaceBranch: () => makeStrictNode("span"),
+    statusLabel: s => s,
+    control: (_text, label, action, className) => {
+      const b = makeStrictNode("button", className); b.title = label; b.setAttribute("aria-label", label); b.click = action; return b;
+    },
+    embedded: { onOpenChange: file => clickedChanges.push(file) },
+    onFileContextMenu: null, ownsProject: () => true, getContext: () => ({}),
+    attachList() {}, markViewChanged() {},
+  });
+  rawVm.runInContext(
+    sessionTools.slice(sessionTools.indexOf("  function applyFold("), sessionTools.indexOf("  function setDetailNotice(")),
+    toolsRenderCtx
+  );
+  toolsRenderCtx.renderFiles(p);
+  const keyA = JSON.stringify(["", "unstaged", "src/a.js"]);
+  const btnA = p.buttons.get(keyA);
+  assert.ok(btnA);
+  // revision 变为 rev-2，新增 src/b.js 且为 src/a.js 换上新对象引用：src/a.js 按钮保持原 DOM 节点且点击拿到新对象。
+  const updatedFileA = { path: "src/a.js", status: "M", section: "unstaged", repository: "", tag: "v2" };
+  p.list = {
+    revision: "rev-2", root: "E:/repo",
+    files: [updatedFileA, { path: "src/b.js", status: "A", section: "unstaged", repository: "" }]
+  };
+  toolsRenderCtx.renderFiles(p);
+  assert.equal(p.buttons.get(keyA), btnA, "未变化文件的按钮在 revision 更新后须原位复用");
+  assert.equal(btnA.detachCount, 0);
+  btnA.click();
+  assert.equal(clickedChanges[0].tag, "v2", "复用按钮点击应读取最新 _changeFile 数据");
+
+  // 3) remote-access.js：设备列表多次轮询原位复用设备行与撤销按钮并同步最新设备对象。
+  const remoteSource = await readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8");
+  const startIdx = remoteSource.indexOf("    // 设备列表：");
+  const endIdx = remoteSource.indexOf("    updatePolling();");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "定位 remote-access.js 设备列表渲染块");
+  const devicesList = makeStrictNode("div", "remote-access-devices");
+  const revoked = [];
+  const remoteCtx = rawVm.createContext({
+    Set, Map, Array, Date, devicesList, busy: false,
+    element: makeStrictNode, icon: () => makeStrictNode("span"),
+    formatDateTime: ms => `T${ms}`,
+    createButton: ({ label, accessibleLabel, className, disabled, onClick }) => {
+      const b = makeStrictNode("button", className, label);
+      b.setAttribute("aria-label", accessibleLabel); b.disabled = disabled; b.click = onClick; return b;
+    },
+    revokeDevice: dev => revoked.push(dev),
+    status: { devices: [
+      { id: "d1", name: "手机 A", expiresAtMs: 1000, lastSeenAtMs: 100 },
+      { id: "d2", name: "平板 B", expiresAtMs: 1000, lastSeenAtMs: 200 },
+    ] },
+  });
+  const renderDevicesFn = rawVm.runInContext(`(function renderDevices() {\n${remoteSource.slice(startIdx, endIdx)}\n})`, remoteCtx);
+  renderDevicesFn();
+  const rowD1 = devicesList.children[0];
+  const revokeD1 = rowD1.children[2];
+  assert.equal(devicesList.replaceCount, 0);
+  // 轮询更新 d1 名称/时间并移除 d2：d1 行与撤销按钮保持同一 DOM 节点、不卸载，点击撤销传最新设备对象。
+  remoteCtx.status = { devices: [{ id: "d1", name: "手机 A（新）", expiresAtMs: 1000, lastSeenAtMs: 999 }] };
+  renderDevicesFn();
+  assert.equal(devicesList.replaceCount, 0);
+  assert.equal(devicesList.children.length, 1);
+  assert.equal(devicesList.children[0], rowD1);
+  assert.equal(rowD1.children[2], revokeD1, "已授权设备的撤销按钮在轮询期间须原位复用");
+  assert.equal(rowD1.detachCount, 0);
+  assert.equal(revokeD1.detachCount, 0);
+  assert.equal(revokeD1.getAttribute("aria-label"), "撤销 手机 A（新） 授权");
+  revokeD1.click();
+  assert.equal(revoked[0].lastSeenAtMs, 999);
+});
+
+test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步：renderSidebar 不翻转 disabled，skipUnchanged 同步已展开二级子菜单", () => {
+  // 1) 侧栏 .row-menu-button 的禁用态须与 composer.js 一致：只读非占用会话直接为 disabled=true，占用态保持可用。
+  const h = recentSidebarHarness();
+  let ownedElsewhere = false;
+  h.context.threadOwnedElsewhere = () => ownedElsewhere;
+  h.context.threadReadOnly = () => true;
+  h.context.connected = true;
+  h.context.sidebarBusy = false;
+  h.context.renderSidebar();
+  const rowMenuBtn = h.root.querySelector(".row-menu-button");
+  assert.ok(rowMenuBtn, "存在侧栏行菜单按钮");
+  assert.equal(rowMenuBtn.disabled, true, "只读且非外部占用会话下，侧栏渲染直接禁用行菜单，避免与 updateComposer 交替翻转闪烁");
+  ownedElsewhere = true;
+  h.context.renderSidebar();
+  assert.equal(rowMenuBtn.disabled, false, "仅因外部占用只读时保留侧栏行菜单可用");
+
+  // 2) 通用弹层 skipUnchanged：父项未变时保持父按钮与子按钮原位并更新子按钮回调；静态子菜单内容变化时自动刷新子菜单。
+  const ph = sessionFilterPopupHarness();
+  const calls = [];
+  ph.trigger.menuOptions = [{
+    value: "copy", label: "复制", submenuKey: "copy-key",
+    submenu: [{ value: "id", label: "复制会话 ID", action: () => calls.push("sub-v1") }]
+  }];
+  ph.context.openPopup(ph.trigger);
+  const popup = ph.context.activePopup;
+  const parentBtn = popup.list.querySelector("button");
+  popup.node.onkeydown({ target: parentBtn, key: "ArrowRight", preventDefault() {}, stopPropagation() {} });
+  const submenu = popup.submenu;
+  const subBtn = submenu.list.querySelector("button");
+  let parentReplaces = 0, subReplaces = 0;
+  const origParentReplace = popup.list.replaceChildren.bind(popup.list);
+  const origSubReplace = submenu.list.replaceChildren.bind(submenu.list);
+  popup.list.replaceChildren = (...a) => { parentReplaces += 1; return origParentReplace(...a); };
+  submenu.list.replaceChildren = (...a) => { subReplaces += 1; return origSubReplace(...a); };
+
+  // 同文案、换新回调闭包：父子按钮均原位保留不重建，点击子按钮执行新版回调。
+  ph.trigger.menuOptions = [{
+    value: "copy", label: "复制", submenuKey: "copy-key",
+    submenu: [{ value: "id", label: "复制会话 ID", action: () => calls.push("sub-v2") }]
+  }];
+  ph.context.renderPopup({ skipUnchanged: true });
+  assert.equal(parentReplaces, 0, "父项未变时不重建父菜单");
+  assert.equal(subReplaces, 0, "静态子菜单内容未变时不重建子菜单");
+  assert.equal(popup.list.querySelector("button"), parentBtn);
+  assert.equal(submenu.list.querySelector("button"), subBtn);
+  // 子菜单文案实际变化时：父菜单仍不重建，但已展开的二级子菜单必须刷新反映最新项。
+  ph.trigger.menuOptions = [{
+    value: "copy", label: "复制", submenuKey: "copy-key",
+    submenu: [
+      { value: "id", label: "复制会话 ID（新版）", action: () => calls.push("sub-v3") },
+      { value: "cwd", label: "复制工作目录", action: () => calls.push("cwd") }
+    ]
+  }];
+  ph.context.renderPopup({ skipUnchanged: true });
+  assert.equal(parentReplaces, 0, "子菜单变化时父项本身仍保持原位不闪烁");
+  assert.equal(subReplaces, 1, "静态子菜单内容变化时必须刷新已展开子菜单");
+  assert.equal(submenu.list.querySelectorAll("button").length, 2);
+  submenu.list.querySelectorAll("button")[0].click();
+  assert.deepEqual(calls, ["sub-v3"]);
+});
+
+test("流式与后台重读边界防闪烁：定时消息保菜单原位更新、任务清单/子智能体/模型标签无变化不重建、定时任务后台静默原位刷新", async () => {
+  function makeStrictNode(tag = "div", className = "", text = "") {
+    const attrs = new Map(), classes = new Set(String(className).split(/\s+/).filter(Boolean));
+    return {
+      tag, tagName: tag.toUpperCase(), className, ownText: text ?? "", children: [],
+      dataset: {}, style: {}, hidden: false, disabled: false, open: false, isConnected: true,
+      parentElement: null, parentNode: null, replaceCount: 0, detachCount: 0,
+      get textContent() { return this.ownText + this.children.map(c => c.textContent).join(""); },
+      set textContent(v) { this.ownText = v ?? ""; this.children = []; },
+      classList: {
+        add: (...v) => v.forEach(x => classes.add(x)),
+        remove: (...v) => v.forEach(x => classes.delete(x)),
+        toggle: (x, on) => (on ?? !classes.has(x)) ? classes.add(x) : classes.delete(x),
+        contains: x => classes.has(x),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.has(k) ? attrs.get(k) : null,
+      removeAttribute: k => attrs.delete(k),
+      addEventListener() {}, removeEventListener() {},
+      append(...xs) {
+        for (const x of xs.filter(Boolean)) {
+          if (x.parentElement && x.parentElement !== this) x.parentElement.removeChild(x);
+          x.parentElement = x.parentNode = this;
+          this.children.push(x);
+        }
+      },
+      insertBefore(x, ref) {
+        if (x.parentElement) {
+          const old = x.parentElement.children.indexOf(x);
+          if (old >= 0) x.parentElement.children.splice(old, 1);
+        }
+        x.parentElement = x.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, x);
+        else this.children.push(x);
+        return x;
+      },
+      removeChild(x) {
+        const i = this.children.indexOf(x);
+        if (i >= 0) {
+          this.children.splice(i, 1);
+          x.parentElement = x.parentNode = null;
+          x.detachCount += 1;
+        }
+        return x;
+      },
+      remove() { this.parentElement?.removeChild(this); },
+      replaceChildren(...xs) {
+        this.replaceCount += 1;
+        for (const c of [...this.children]) this.removeChild(c);
+        this.ownText = "";
+        this.append(...xs);
+      },
+      contains(target) { return this === target || this.children.some(c => c.contains?.(target)); },
+    };
+  }
+
+  // 1) renderScheduledMessages：后台重读返回同内容新数组不关菜单也不重建行/按钮，状态更新时原位复用按钮。
+  const scheduledRoot = makeStrictNode("div");
+  let popupClosed = 0, popupRenders = 0;
+  const edited = [];
+  const schedCtx = rawVm.createContext({
+    Set, Map, WeakMap, JSON, Array, Object, String, Number, Date,
+    $: sel => sel === "#scheduled-area" ? scheduledRoot : null,
+    element: makeStrictNode,
+    button: (text, label, onclick, className) => Object.assign(makeStrictNode("button", className, text), { title: label, onclick }),
+    icon: () => makeStrictNode("span", "ui-icon"),
+    scheduledDialog: null, dialogScope: "", selectedId: "t1", connected: true,
+    busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
+    composerAttachmentsLoading: () => false, threadReadOnly: () => false,
+    scheduledScope: () => "dev:t1", scheduledLoadedThread: "t1", scheduledLoadedScope: "dev:t1",
+    scheduledMessages: [{ id: "m1", status: "scheduled", sendAtMs: 1700000000000, prompt: "早安", canCancel: true }],
+    noScheduledMessages: [], renderedByRoot: new WeakMap(),
+    statusLabels: { scheduled: "", running: "执行中", failed: "失败" },
+    scheduledTimeLabel: ms => `T${ms}`, editBlock: () => "",
+    activePopup: null,
+    closePopup: () => { popupClosed += 1; schedCtx.activePopup = null; },
+    renderPopup: () => { popupRenders += 1; },
+    togglePopup() {}, openPopup() {},
+    openScheduledMessageEditor: m => edited.push(m),
+    cancelScheduledMessage() {},
+  });
+  rawVm.runInContext(sourceSection("function renderScheduledMessages("), schedCtx);
+  schedCtx.renderScheduledMessages();
+  const row1 = scheduledRoot.children[0], menuBtn1 = row1.children[2];
+  schedCtx.activePopup = { trigger: menuBtn1 };
+  // 后台重读返回全新数组但内容等价：不得关闭菜单或销毁节点，且点击编辑读到最新对象。
+  schedCtx.scheduledMessages = [{ id: "m1", status: "scheduled", sendAtMs: 1700000000000, prompt: "早安", canCancel: true, rev: 2 }];
+  schedCtx.renderScheduledMessages();
+  assert.equal(popupClosed, 0, "后台重读相同定时消息列表不得关闭已打开的操作菜单");
+  assert.equal(scheduledRoot.children[0], row1);
+  assert.equal(row1.children[2], menuBtn1);
+  assert.equal(row1.detachCount, 0);
+  menuBtn1.menuOptions[0].action();
+  assert.equal(edited[0].rev, 2, "同内容跳过重建后仍须同步最新消息对象");
+  // 文案变化但仍为同一条消息：原位更新行与按钮，不卸载且不关闭菜单。
+  schedCtx.scheduledMessages = [{ id: "m1", status: "running", sendAtMs: 1700000000000, prompt: "早安（已更新）", canCancel: false }];
+  schedCtx.renderScheduledMessages();
+  assert.equal(popupClosed, 0);
+  assert.equal(scheduledRoot.children[0], row1);
+  assert.equal(row1.children[2], menuBtn1);
+  assert.equal(menuBtn1.detachCount, 0);
+  assert.ok(popupRenders >= 2);
+
+  // 2) renderTurnPlan：相同 plan 重复调用（流式输出重渲染）不重复触发 list.replaceChildren()。
+  const planCtx = rawVm.createContext({
+    Map, JSON, Array, Object, selectedId: "t1",
+    element: makeStrictNode, icon: () => makeStrictNode("span", "ui-icon"),
+    turnPlanExpansion: new Map(), turnPlanNodes: new Map(),
+  });
+  rawVm.runInContext(sourceSection("function renderTurnPlanTitle(", "function legacySentDisplayTurn("), planCtx);
+  const samplePlan = [{ step: "步骤一", status: "inProgress" }, { step: "步骤二", status: "pending" }];
+  const planBlock = planCtx.renderTurnPlan(samplePlan, "turn-1", "turn-1");
+  const planList = planBlock.children[1];
+  assert.equal(planList.replaceCount, 1);
+  planCtx.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
+  planCtx.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
+  assert.equal(planList.replaceCount, 1, "计划内容未变化时不得重复重建任务列表节点");
+  planCtx.renderTurnPlan([{ step: "步骤一", status: "completed" }, { step: "步骤二", status: "inProgress" }], "turn-1", "turn-1");
+  assert.equal(planList.replaceCount, 2, "计划内容实际更新时应正常刷新");
+
+  // 3) renderSubagentItem 与 syncRelatedModelDisplay：无变化重复调用不触发 replaceChildren()。
+  const subCtx = rawVm.createContext({
+    JSON, Array, String, Object, selectedId: "parent-1", relatedSessionView: null,
+    element: makeStrictNode, subagentsEnabled: () => true, validRelatedThreadId: () => true,
+    subagentName: item => item.name, subagentPresentation: () => ({ state: "running", label: "运行中", active: true, failed: false }),
+    subagentThreadIds: item => [item.id], openRelatedThread: async () => {}, notice() {},
+  });
+  rawVm.runInContext(
+    sourceSection("function subagentIcon(", "function renderSubagentItem(") + "\n" + sourceSection("function renderSubagentItem("),
+    subCtx
+  );
+  const card = subCtx.renderSubagentItem({ id: "sub-1", name: "分析员" }, null, true);
+  assert.equal(card.replaceCount, 1);
+  subCtx.renderSubagentItem({ id: "sub-1", name: "分析员" }, card, true);
+  assert.equal(card.replaceCount, 1, "子智能体名称与状态未变时不重建卡片子节点");
+
+  const modelBadge = makeStrictNode("div");
+  const tdCtx = rawVm.createContext({
+    JSON, String, $: sel => sel === "#related-session-model" ? modelBadge : null,
+    element: makeStrictNode, selectedId: "sub-1", relatedSessionView: { kind: "subagent", threadId: "sub-1" },
+    normalizeRelatedView: v => v, transcriptModelName: m => m, effortLabels: { high: "高" },
+    currentThreadDisplay: () => ({ viewKind: "subagent", model: "gpt-5.4", reasoningEffort: "high" }),
+  });
+  rawVm.runInContext(sourceSection("function syncRelatedModelDisplay(", "function renderOutcomeMarker("), tdCtx);
+  tdCtx.syncRelatedModelDisplay();
+  assert.equal(modelBadge.replaceCount, 1);
+  tdCtx.syncRelatedModelDisplay();
+  assert.equal(modelBadge.replaceCount, 1, "顶栏关联模型未变化时不重建子节点");
+
+  // 4) 核对 scheduled-tasks.js 后台静默原位复用、composer.js #pending-area 签名守卫与 session-tools.js 仓库缓存清理契约。
+  const [scheduledTasksSrc, composerSrc, toolsSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(scheduledTasksSrc, /async function refreshTasks\(\{\s*background\s*=\s*false\s*\}\s*=\s*\{\}\)/);
+  assert.match(scheduledTasksSrc, /const refreshOnEvent\s*=\s*\(\)\s*=>\s*void refreshTasks\(\{\s*background:\s*true\s*\}\)/);
+  assert.match(scheduledTasksSrc, /const taskNodes\s*=\s*new Map\(\)/);
+  assert.match(composerSrc, /pendingArea\.dataset\.pendingSignature\s*=\s*pendingSignature/);
+  assert.match(toolsSrc, /renderedSymbolMarkup\s*!==\s*nextSymbolMarkup/);
+  assert.match(toolsSrc, /p\.repos\?\.clear\(\)/);
+});

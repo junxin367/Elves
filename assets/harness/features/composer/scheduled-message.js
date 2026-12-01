@@ -6,7 +6,7 @@ import {
 } from "../../ui/datetime.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
 import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
@@ -377,10 +377,15 @@ export async function reloadScheduledMessages(threadId = selectedId, { onlyIfNee
           renderScheduledMessages();
           if (thread?.id === threadId && Number.isSafeInteger(result.revision)
               && result.revision >= (thread.scheduledMessageRevision ?? -1)) {
-            // 定时摘要更新后立即同步侧边标签；旧读取不能复活已撤回或已派发的时钟。
+            // 定时摘要更新后立即同步侧边标签；无定时消息时 null 与 { count: 0 } 视觉等价，未变不重复触发侧栏重绘。
+            const normalizeSummary = value => (value && Number(value.count) > 0)
+              ? { count: Number(value.count), nextSendAtMs: value.nextSendAtMs ?? null }
+              : null;
+            const summaryChanged = JSON.stringify(normalizeSummary(thread.scheduledMessageSummary))
+              !== JSON.stringify(normalizeSummary(result.summary));
             thread.scheduledMessageSummary = result.summary;
             thread.scheduledMessageRevision = result.revision;
-            renderSidebar();
+            if (summaryChanged) renderSidebar();
           }
         } catch (error) {
           if (!current()) return;
@@ -403,47 +408,112 @@ export function renderScheduledMessages() {
     ? scheduledMessages : noScheduledMessages;
   const readOnly = threadReadOnly(), locked = !!(busy || stopping || pending || editingMessage || editingQueuedMessage
     || composerAttachmentsLoading()), previous = renderedByRoot.get(root);
-  if (previous && previous.current === current && previous.selectedId === selectedId
-      && previous.connected === connected && previous.readOnly === readOnly && previous.locked === locked) return;
-  renderedByRoot.set(root, { current, selectedId, connected, readOnly, locked });
+  const scope = scheduledScope();
+  const signature = JSON.stringify([
+    scope, selectedId, connected, readOnly, locked,
+    current.map(message => [
+      message.id || "", message.status || "scheduled", message.sendAtMs ?? null,
+      message.prompt || "", message.lastError || "", message.canCancel !== false, editBlock(message) || ""
+    ])
+  ]);
+  const rowsCache = root._scheduledRows || (root._scheduledRows = new Map());
+  // 后台重读返回相同内容的新数组时，原位保留卡片与“…”菜单按钮并同步最新回调，不关闭已打开的菜单。
+  if (previous && previous.signature === signature && root.hidden === !current.length) {
+    for (const message of current) {
+      const entry = rowsCache.get(message.id || "");
+      if (!entry) continue;
+      entry.message = message;
+      const blocked = editBlock(message);
+      entry.menu.menuOptions = [
+        { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
+          action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
+        { label: "删除", value: "remove", icon: "trash",
+          disabled: message.canCancel === false || message.status === "running",
+          action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
+      ];
+      if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
+    }
+    return;
+  }
+  renderedByRoot.set(root, { current, selectedId, connected, readOnly, locked, signature });
   root.hidden = !current.length;
-  if (activePopup?.trigger?.dataset.scheduledMessageMenu) closePopup();
-  root.replaceChildren();
+  const openMenuId = activePopup?.trigger?.dataset.scheduledMessageMenu || "";
+  const activeIds = new Set(current.map(message => message.id || ""));
+  if (openMenuId && (!current.length || !activeIds.has(openMenuId))) closePopup();
+  const desired = [];
+  const seen = new Set();
   for (const message of current) {
-    const row = element("div", "scheduled-message");
-    row.dataset.messageId = message.id || "";
-    row.dataset.status = message.status || "scheduled";
-    row.setAttribute("role", "listitem");
-    const glyph = icon("recent");
-    glyph.classList.add("scheduled-message-icon");
-    const copy = element("div", "scheduled-message-copy");
-    const heading = element("div", "scheduled-message-heading-line");
-    heading.append(element("strong", "", `定时发送 · ${scheduledTimeLabel(message.sendAtMs)}`));
-    if (statusLabels[message.status])
-      heading.append(element("span", "scheduled-message-status", statusLabels[message.status]));
-    copy.append(heading, element("p", "scheduled-message-text", message.prompt || "定时消息"));
-    if (message.lastError) copy.append(element("small", "scheduled-message-reason", message.lastError));
-    // 用户要求与排队消息一致：更多图标展开“编辑 / 删除”，不再把删除作为单击入口。
-    const menu = button("", "定时消息操作", () => togglePopup(menu), "queued-menu-button scheduled-message-menu");
-    menu.append(icon("more"));
-    menu.dataset.scheduledMessageMenu = message.id;
-    menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-expanded", "false");
-    menu.popupClassName = "queued-message-popup";
-    menu.disabled = !connected || readOnly;
-    const scope = scheduledScope(), blocked = editBlock(message);
-    menu.menuOptions = [
+    const key = message.id || "";
+    const canReuse = !!key && !seen.has(key);
+    if (canReuse) seen.add(key);
+    let entry = canReuse ? rowsCache.get(key) : null;
+    const headingTitle = `定时发送 · ${scheduledTimeLabel(message.sendAtMs)}`;
+    const statusText = statusLabels[message.status] || "";
+    const promptText = message.prompt || "定时消息";
+    const errorText = message.lastError || "";
+    const blocked = editBlock(message);
+    if (!entry) {
+      const row = element("div", "scheduled-message");
+      row.setAttribute("role", "listitem");
+      const glyph = icon("recent");
+      glyph.classList.add("scheduled-message-icon");
+      const copy = element("div", "scheduled-message-copy");
+      const heading = element("div", "scheduled-message-heading-line");
+      const titleNode = element("strong", "", headingTitle);
+      const statusNode = element("span", "scheduled-message-status", statusText);
+      const textNode = element("p", "scheduled-message-text", promptText);
+      const reasonNode = element("small", "scheduled-message-reason", errorText);
+      heading.append(titleNode, ...(statusText ? [statusNode] : []));
+      copy.append(heading, textNode, ...(errorText ? [reasonNode] : []));
+      // 用户要求与排队消息一致：更多图标展开“编辑 / 删除”，不再把删除作为单击入口。
+      const menu = button("", "定时消息操作", () => togglePopup(menu), "queued-menu-button scheduled-message-menu");
+      menu.append(icon("more"));
+      menu.setAttribute("aria-haspopup", "menu"); menu.setAttribute("aria-expanded", "false");
+      menu.popupClassName = "queued-message-popup";
+      menu.onkeydown = event => {
+        if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+          event.preventDefault(); openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
+        }
+      };
+      row.append(glyph, copy, menu);
+      entry = { row, copy, heading, titleNode, statusNode, textNode, reasonNode, menu, message };
+      if (canReuse) rowsCache.set(key, entry);
+    } else {
+      entry.message = message;
+      if (entry.titleNode.textContent !== headingTitle) entry.titleNode.textContent = headingTitle;
+      if (statusText) {
+        if (entry.statusNode.textContent !== statusText) entry.statusNode.textContent = statusText;
+        if (!entry.heading.contains?.(entry.statusNode)) entry.heading.append(entry.statusNode);
+      } else entry.statusNode.remove?.();
+      if (entry.textNode.textContent !== promptText) entry.textNode.textContent = promptText;
+      if (errorText) {
+        if (entry.reasonNode.textContent !== errorText) entry.reasonNode.textContent = errorText;
+        if (!entry.copy.contains?.(entry.reasonNode)) entry.copy.append(entry.reasonNode);
+      } else entry.reasonNode.remove?.();
+    }
+    entry.row.dataset.messageId = key;
+    entry.row.dataset.status = message.status || "scheduled";
+    entry.menu.dataset.scheduledMessageMenu = key;
+    entry.menu.disabled = !connected || readOnly;
+    entry.menu.menuOptions = [
       { label: "编辑", icon: "edit", disabled: !!blocked, description: blocked,
-        action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(message); } },
+        action: () => { if (scope === scheduledScope()) void openScheduledMessageEditor(entry.message); } },
       { label: "删除", value: "remove", icon: "trash",
         disabled: message.canCancel === false || message.status === "running",
-        action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(message); } }
+        action: () => { if (scope === scheduledScope()) void cancelScheduledMessage(entry.message); } }
     ];
-    menu.onkeydown = event => {
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault(); openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
-      }
-    };
-    row.append(glyph, copy, menu);
-    root.append(row);
+    if (activePopup?.trigger === entry.menu && typeof renderPopup === "function") renderPopup({ skipUnchanged: true });
+    desired.push(entry.row);
+  }
+  for (const key of rowsCache.keys()) if (!seen.has(key)) rowsCache.delete(key);
+  if (typeof root.insertBefore === "function" && typeof root.removeChild === "function") {
+    const keep = new Set(desired);
+    for (const child of [...root.children]) if (!keep.has(child)) root.removeChild(child);
+    for (let index = 0; index < desired.length; index++) {
+      const next = desired[index], currentNode = root.children[index] || null;
+      if (currentNode !== next) root.insertBefore(next, currentNode);
+    }
+  } else {
+    root.replaceChildren(...desired);
   }
 }

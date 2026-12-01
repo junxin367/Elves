@@ -406,56 +406,122 @@ export function mountScheduledTasksPage(root) {
     }
   }
 
+  const taskNodes = new Map();
   function renderTasks() {
-    list.replaceChildren();
     if (!tasks.length) {
+      taskNodes.clear();
       const empty = element("div", "scheduled-empty");
       empty.append(icon("recent"), element("strong", "", "暂无定时任务"),
         element("span", "muted", "新建任务后会显示在这里。"));
-      list.append(empty);
+      list.replaceChildren(empty);
       return;
     }
+    // 按任务 id 原位复用定时任务行与操作按钮，后台事件刷新时不销毁正在悬停的按钮节点。
+    const desired = [];
+    const seen = new Set();
     for (const task of tasks) {
-      const row = element("article", `scheduled-row ${task.status === "error" ? "has-error" : ""}`);
-      const copy = element("div", "scheduled-row-copy");
-      const rowTitle = element("div", "scheduled-row-title");
-      rowTitle.append(element("strong", "", task.name), element("span", `scheduled-status status-${task.status}`, statusLabel(task)));
-      const meta = element("div", "scheduled-row-meta");
-      meta.append(
-        element("span", "", `${instanceLabel(task.instanceId)} · ${task.model}`),
-        element("span", "", scheduleLabel(task))
-      );
-      const prompt = element("p", "scheduled-row-prompt", task.prompt.trim());
-      copy.append(rowTitle, meta, prompt);
-      if (task.lastError) copy.append(element("small", "error-text scheduled-row-error", task.lastError));
-      const controls = element("div", "scheduled-row-actions");
-      const run = button("", "立即运行", () => void runTask(task), "icon-button");
-      run.append(icon("play"));
-      const toggle = button("", task.enabled ? "暂停任务" : "启用任务", () => void setTaskEnabled(task), "icon-button");
-      toggle.append(icon(task.enabled ? "pause" : "play"));
-      const edit = button("", "编辑任务", () => openEditor(task), "icon-button");
-      edit.append(icon("edit"));
-      const remove = button("", "删除任务", () => void deleteTask(task), "icon-button danger");
-      remove.append(icon("trash"));
-      controls.append(run, toggle, edit, remove);
-      row.append(copy, controls);
-      list.append(row);
+      const key = String(task.id || "");
+      const canReuse = !!key && !seen.has(key);
+      if (canReuse) seen.add(key);
+      let entry = canReuse ? taskNodes.get(key) : null;
+      const rowClass = `scheduled-row ${task.status === "error" ? "has-error" : ""}`;
+      const statusClass = `scheduled-status status-${task.status}`;
+      const statusText = statusLabel(task);
+      const instanceMeta = `${instanceLabel(task.instanceId)} · ${task.model}`;
+      const scheduleMeta = scheduleLabel(task);
+      const promptText = task.prompt.trim();
+      const errorText = task.lastError || "";
+      const toggleLabel = task.enabled ? "暂停任务" : "启用任务";
+      const toggleIconName = task.enabled ? "pause" : "play";
+      if (!entry) {
+        const current = { task };
+        const row = element("article", rowClass);
+        const copy = element("div", "scheduled-row-copy");
+        const rowTitle = element("div", "scheduled-row-title");
+        const nameNode = element("strong", "", task.name);
+        const statusNode = element("span", statusClass, statusText);
+        rowTitle.append(nameNode, statusNode);
+        const meta = element("div", "scheduled-row-meta");
+        const instanceNode = element("span", "", instanceMeta);
+        const scheduleNode = element("span", "", scheduleMeta);
+        meta.append(instanceNode, scheduleNode);
+        const promptNode = element("p", "scheduled-row-prompt", promptText);
+        const errorNode = element("small", "error-text scheduled-row-error", errorText);
+        copy.append(rowTitle, meta, promptNode, ...(errorText ? [errorNode] : []));
+        const controls = element("div", "scheduled-row-actions");
+        const run = button("", "立即运行", () => void runTask(current.task), "icon-button");
+        run.append(icon("play"));
+        const toggle = button("", toggleLabel, () => void setTaskEnabled(current.task), "icon-button");
+        toggle.append(icon(toggleIconName));
+        const edit = button("", "编辑任务", () => openEditor(current.task), "icon-button");
+        edit.append(icon("edit"));
+        const remove = button("", "删除任务", () => void deleteTask(current.task), "icon-button danger");
+        remove.append(icon("trash"));
+        controls.append(run, toggle, edit, remove);
+        row.append(copy, controls);
+        entry = {
+          row, copy, nameNode, statusNode, instanceNode, scheduleNode, promptNode, errorNode,
+          toggle, toggleIconName, current
+        };
+        if (canReuse) taskNodes.set(key, entry);
+      } else {
+        entry.current.task = task;
+        if (entry.row.className !== rowClass) entry.row.className = rowClass;
+        if (entry.nameNode.textContent !== task.name) entry.nameNode.textContent = task.name;
+        if (entry.statusNode.className !== statusClass) entry.statusNode.className = statusClass;
+        if (entry.statusNode.textContent !== statusText) entry.statusNode.textContent = statusText;
+        if (entry.instanceNode.textContent !== instanceMeta) entry.instanceNode.textContent = instanceMeta;
+        if (entry.scheduleNode.textContent !== scheduleMeta) entry.scheduleNode.textContent = scheduleMeta;
+        if (entry.promptNode.textContent !== promptText) entry.promptNode.textContent = promptText;
+        if (errorText) {
+          if (entry.errorNode.textContent !== errorText) entry.errorNode.textContent = errorText;
+          if (!entry.copy.contains?.(entry.errorNode)) entry.copy.append(entry.errorNode);
+        } else entry.errorNode.remove?.();
+        if (entry.toggle.title !== toggleLabel) entry.toggle.title = toggleLabel;
+        if (entry.toggle.getAttribute("aria-label") !== toggleLabel) entry.toggle.setAttribute("aria-label", toggleLabel);
+        if (entry.toggleIconName !== toggleIconName) {
+          entry.toggle.replaceChildren(icon(toggleIconName));
+          entry.toggleIconName = toggleIconName;
+        }
+      }
+      desired.push(entry.row);
+    }
+    for (const key of taskNodes.keys()) if (!seen.has(key)) taskNodes.delete(key);
+    if (typeof list.insertBefore === "function" && typeof list.removeChild === "function") {
+      const keep = new Set(desired);
+      for (const child of [...list.children]) if (!keep.has(child)) list.removeChild(child);
+      for (let index = 0; index < desired.length; index++) {
+        const next = desired[index], currentNode = list.children[index] || null;
+        if (currentNode !== next) list.insertBefore(next, currentNode);
+      }
+    } else {
+      list.replaceChildren(...desired);
     }
   }
 
-  async function refreshTasks() {
+  async function refreshTasks({ background = false } = {}) {
     if (disposed) return;
-    refresh.disabled = true;
-    list.replaceChildren(element("div", "scheduled-loading", "正在读取定时任务…"));
+    // 后台事件触发刷新且已有任务列表时保留原 DOM，不闪白为“正在读取”占位也不反复禁用刷新按钮。
+    const silent = background && tasks.length > 0;
+    if (!silent) {
+      refresh.disabled = true;
+      taskNodes.clear();
+      list.replaceChildren(element("div", "scheduled-loading", "正在读取定时任务…"));
+    }
     try {
       const result = await api("/api/read/scheduledTasks", {});
       if (disposed) return;
       tasks = Array.isArray(result?.tasks) ? result.tasks : [];
       renderTasks();
     } catch (error) {
-      list.replaceChildren(element("div", "scheduled-error", error.message));
+      if (!silent) {
+        taskNodes.clear();
+        list.replaceChildren(element("div", "scheduled-error", error.message));
+      } else {
+        notice(error.message, true);
+      }
     } finally {
-      refresh.disabled = false;
+      if (!silent) refresh.disabled = false;
     }
   }
 
@@ -463,7 +529,7 @@ export function mountScheduledTasksPage(root) {
     try {
       await action("/api/action/runScheduledTask", { taskId: task.id });
       notice(`已开始运行「${task.name}」`);
-      await refreshTasks();
+      await refreshTasks({ background: true });
     } catch (error) {
       notice(error.message, true);
     }
@@ -472,7 +538,7 @@ export function mountScheduledTasksPage(root) {
   async function setTaskEnabled(task) {
     try {
       await action("/api/action/toggleScheduledTask", { taskId: task.id, enabled: !task.enabled });
-      await refreshTasks();
+      await refreshTasks({ background: true });
     } catch (error) {
       notice(error.message, true);
     }
@@ -482,7 +548,7 @@ export function mountScheduledTasksPage(root) {
     if (!await confirmAction("删除定时任务", `将删除「${task.name}」，不会删除已经创建的会话。`, "删除", true)) return;
     try {
       await action("/api/action/deleteScheduledTask", { taskId: task.id });
-      await refreshTasks();
+      await refreshTasks({ background: true });
     } catch (error) {
       notice(error.message, true);
     }
@@ -497,7 +563,7 @@ export function mountScheduledTasksPage(root) {
     .catch(error => {
       if (!disposed) list.replaceChildren(element("div", "scheduled-error", error.message));
     });
-  const refreshOnEvent = () => void refreshTasks();
+  const refreshOnEvent = () => void refreshTasks({ background: true });
   window.addEventListener("codex-elves-scheduled-tasks-changed", refreshOnEvent);
 
   return () => {

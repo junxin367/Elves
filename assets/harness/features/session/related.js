@@ -400,8 +400,8 @@ export function adoptRelatedMenu(result) {
     sessionTools?.updateThreadTitle?.(item.id, item.title, "related");
     sessionTools?.updateThreadStatus?.(item.id, item);
   }
-  filterSideThreadSidebar(sidebar);
-  renderSidebar();
+  // 仅当侧栏快照中实际过滤掉侧边会话行时才重绘侧栏，避免会话菜单常驻展开时切会话额外重建侧栏。
+  if (filterSideThreadSidebar(sidebar) !== false) renderSidebar();
 }
 export async function retireNativeSideThreads(ids, { notify = true, reason = "closed" } = {}) {
   const closed = new Set(ids.filter(validRelatedThreadId));

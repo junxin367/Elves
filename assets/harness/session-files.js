@@ -728,6 +728,7 @@ export function mountSessionFiles({
     listing.location.set(""); content.location.set("");
     expanded = new Set(); pendingDirectories.clear(); searchMatches = null; search.value = "";
     currentDirectory = renderedFile = ""; list.replaceChildren(); body.replaceChildren();
+    list._treeNodes?.clear(); listDataSignature = "";
   }
   function retain(key, value) {
     responses.delete(key); responses.set(key, value);
@@ -785,7 +786,7 @@ export function mountSessionFiles({
     } catch (error) {
       if (current() && error.code === 401 && !error.secondaryChannel) {
         releasePreview?.(); releasePreview = null;
-        responses.clear(); views.clear(); body.replaceChildren(); list.replaceChildren(); onUnauthorized?.();
+        responses.clear(); views.clear(); body.replaceChildren(); list.replaceChildren(); list._treeNodes?.clear(); listDataSignature = ""; onUnauthorized?.();
       }
       if (current() && [403, 404, 409, 422].includes(error.code)) responses.delete(key);
       if (controller.signal.reason?.name === "TimeoutError") throw new Error("读取超时，请检查远程连接后重试。");
@@ -837,14 +838,23 @@ export function mountSessionFiles({
       return;
     }
     const cached = responses.get(`files:${path}:`);
-    listResponse = cached || null; renderDirectory(); list.scrollTop = listView.scroll || 0;
+    listResponse = cached || null;
+    listDataSignature = cached ? JSON.stringify(cached) : "";
+    renderDirectory(); list.scrollTop = listView.scroll || 0;
     if (!cached) message(listStatus, "正在读取目录…");
     listing.location.set(cached?.root ? `${cached.root}${path ? `/${path}` : ""}` : path || "当前会话工作目录", cached?.git);
     try {
       const value = await read(path, "files", listController, "");
       if (disposed || epoch !== listEpoch || route?.kind !== "list" || currentDirectory !== path) return;
       const scroll = list.scrollTop;
-      if (value !== listResponse) { listResponse = value; renderDirectory(); list.scrollTop = scroll; }
+      const nextSignature = JSON.stringify(value);
+      // 后端每次返回全新 JSON 对象；按内容签名判变而非引用比较，目录未变时不重建文件树避免 hover 闪烁。
+      if (nextSignature !== listDataSignature) {
+        listResponse = value; listDataSignature = nextSignature;
+        renderDirectory(); list.scrollTop = scroll;
+      } else {
+        listResponse = value;
+      }
       // 重新进入文件页也须核对已展开子目录；根目录未变化不能代表子仓库分支未变化。
       for (const row of list.querySelectorAll(".session-tools-file[aria-expanded='true']"))
         void loadDirectoryChildren(row.dataset.path);
@@ -853,59 +863,105 @@ export function mountSessionFiles({
     } catch (error) {
       if (epoch !== listEpoch || error.name === "AbortError") return;
       if ([401, 403, 404, 409, 422].includes(error.code)) {
-        listResponse = null; list.replaceChildren(); listing.location.set("");
+        listResponse = null; listDataSignature = ""; list._treeNodes?.clear(); list.replaceChildren(); listing.location.set("");
       }
       message(listStatus, `${listResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
       listStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }));
     }
   }
-  function renderDirectory() {
-    list.replaceChildren();
-    const query = search.value.trim().toLocaleLowerCase();
-    if (query) {
-      for (const file of searchMatches || []) renderTreeRow(file, 0, true);
-    } else {
-      for (const file of sortedFiles(listResponse?.files)) renderTreeRow(file, 0, false);
+  let listDataSignature = "";
+  function reconcileListChildren(desired) {
+    if (typeof list.insertBefore !== "function" || typeof list.removeChild !== "function") {
+      list.replaceChildren(...desired);
+      return;
     }
-    if (query && searchMatches && !searchMatches.length) list.append(node("p", "session-tools-empty", "没有匹配的文件。"));
-    if (!query && listResponse?.files.length && !list.childElementCount) list.append(node("p", "session-tools-empty", "此目录为空。"));
+    const keep = new Set(desired);
+    for (const child of [...list.children]) if (!keep.has(child)) list.removeChild(child);
+    for (let index = 0; index < desired.length; index++) {
+      const next = desired[index], current = list.children[index] || null;
+      if (current !== next) list.insertBefore(next, current);
+    }
   }
-  function renderTreeRow(file, depth, searchResult) {
+  function renderDirectory() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const desired = [];
+    const seenKeys = new Set();
+    if (query) {
+      for (const file of searchMatches || []) renderTreeRow(file, 0, true, desired, seenKeys);
+    } else {
+      for (const file of sortedFiles(listResponse?.files)) renderTreeRow(file, 0, false, desired, seenKeys);
+    }
+    if (query && searchMatches && !searchMatches.length) desired.push(node("p", "session-tools-empty", "没有匹配的文件。"));
+    if (!query && listResponse?.files.length && !desired.length) desired.push(node("p", "session-tools-empty", "此目录为空。"));
+    const treeNodes = list._treeNodes;
+    if (treeNodes) for (const key of treeNodes.keys()) if (!seenKeys.has(key)) treeNodes.delete(key);
+    reconcileListChildren(desired);
+  }
+  function renderTreeRow(file, depth, searchResult, desired = null, seenKeys = null) {
+    const treeNodes = list._treeNodes || (list._treeNodes = new Map());
     const isFolder = file.kind === "directory";
     const isExpanded = expanded.has(file.path);
-    const button = control("", () => isFolder ? toggleDirectory(file.path)
-      : embedded?.onOpenFile ? embedded.onOpenFile(file.path) : void openFile(file.path), "session-tools-file");
-    button.title = displayWorkspacePath(file.path); button.disabled = file.kind === "unsupported";
-    // 用户要求“文件”中的文件右键可独立预览；目录与不支持项仍保持原来的交互。
-    if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
-      const openFileMenu = event => onFileContextMenu(event, { kind: "file", path: file.path }, { ...getContext() });
-      button.addEventListener("contextmenu", openFileMenu);
-      button.addEventListener("keydown", event => {
-        if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openFileMenu(event);
-      });
+    const selected = !isFolder && renderedFile === file.path;
+    const key = `${searchResult ? "search" : "tree"}:${file.path}:${isFolder ? "d" : "f"}`;
+    const rowSig = JSON.stringify([
+      file.path, file.name, file.kind, file.size ?? null, depth, isExpanded, searchResult,
+      isFolder ? file.repository ?? null : null
+    ]);
+    let entry = seenKeys && seenKeys.has(key) ? null : (desired ? treeNodes.get(key) : null);
+    seenKeys?.add(key);
+    let created = false;
+    // 刷新目录或展开/收起其他子目录时，按文件路径原位复用未变化的文件树按钮，避免打断悬停态。
+    if (!entry) {
+      created = true;
+      const state = { file };
+      const button = control("", () => state.file.kind === "directory" ? toggleDirectory(state.file.path)
+        : embedded?.onOpenFile ? embedded.onOpenFile(state.file.path) : void openFile(state.file.path), "session-tools-file");
+      // 用户要求“文件”中的文件右键可独立预览；目录与不支持项仍保持原来的交互。
+      if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
+        const openFileMenu = event => onFileContextMenu(event, { kind: "file", path: state.file.path }, { ...getContext() });
+        button.addEventListener("contextmenu", openFileMenu);
+        button.addEventListener("keydown", event => {
+          if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openFileMenu(event);
+        });
+      }
+      entry = { button, state, sig: "" };
+      if (desired) treeNodes.set(key, entry);
     }
-    button.style.setProperty("--file-depth", String(depth));
-    button.dataset.path = file.path;
-    button.dataset.depth = String(depth);
-    button.setAttribute("role", "treeitem");
-    button.setAttribute("aria-level", String(depth + 1));
-    button.setAttribute("aria-selected", String(!isFolder && renderedFile === file.path));
-    if (isFolder) button.setAttribute("aria-expanded", String(isExpanded));
-    button.classList.toggle("session-files-selected", !isFolder && renderedFile === file.path);
-    button.append(fileTwisty(isFolder, isExpanded), fileIcon(file.path, isFolder, isExpanded));
-    const copy = node("span", "session-tools-file-copy");
-    copy.append(node("strong", "session-tools-file-name", displayWorkspaceName(file.name)));
-    if (searchResult) copy.append(node("span", "session-tools-file-directory", displayWorkspacePath(parentPath(file.path)) || "项目根目录"));
-    const repository = isFolder ? createWorkspaceRepository(file.repository) : null;
-    button.append(copy, repository || node("span", "session-files-metadata",
-      isFolder ? "文件夹" : file.kind === "unsupported" ? "不支持预览" : bytesLabel(file.size)));
-    list.append(button);
+    entry.state.file = file;
+    const { button } = entry;
+    if (entry.sig !== rowSig) {
+      entry.sig = rowSig;
+      button.title = displayWorkspacePath(file.path);
+      button.disabled = file.kind === "unsupported";
+      button.style.setProperty("--file-depth", String(depth));
+      button.dataset.path = file.path;
+      button.dataset.depth = String(depth);
+      button.setAttribute("role", "treeitem");
+      button.setAttribute("aria-level", String(depth + 1));
+      if (isFolder) button.setAttribute("aria-expanded", String(isExpanded));
+      else if (typeof button.removeAttribute === "function") button.removeAttribute("aria-expanded");
+      const copy = node("span", "session-tools-file-copy");
+      copy.append(node("strong", "session-tools-file-name", displayWorkspaceName(file.name)));
+      if (searchResult) copy.append(node("span", "session-tools-file-directory", displayWorkspacePath(parentPath(file.path)) || "项目根目录"));
+      const repository = isFolder ? createWorkspaceRepository(file.repository) : null;
+      const parts = [fileTwisty(isFolder, isExpanded), fileIcon(file.path, isFolder, isExpanded),
+        copy, repository || node("span", "session-files-metadata",
+          isFolder ? "文件夹" : file.kind === "unsupported" ? "不支持预览" : bytesLabel(file.size))];
+      if (created || typeof button.replaceChildren !== "function") button.append(...parts);
+      else button.replaceChildren(...parts);
+    }
+    button.setAttribute("aria-selected", String(selected));
+    button.classList.toggle("session-files-selected", selected);
+    if (desired) desired.push(button);
+    else list.append(button);
     if (isFolder && isExpanded && !searchResult) {
       const children = sortedFiles(responses.get(`files:${file.path}:`)?.files);
-      for (const child of children) renderTreeRow(child, depth + 1, false);
+      for (const child of children) renderTreeRow(child, depth + 1, false, desired, seenKeys);
       if (!responses.has(`files:${file.path}:`) && !pendingDirectories.has(file.path)) {
         const loading = node("p", "session-files-tree-status", "正在读取目录…");
-        loading.style.setProperty("--file-depth", String(depth + 1)); list.append(loading);
+        loading.style.setProperty("--file-depth", String(depth + 1));
+        if (desired) desired.push(loading);
+        else list.append(loading);
         void loadDirectoryChildren(file.path);
       }
     }

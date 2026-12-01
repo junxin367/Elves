@@ -412,6 +412,7 @@ export function mountSessionTools(options) {
     // 用户要求普通文件标签与文件树同形同色；文件导航、变更、任务与会话状态仍使用各自图标。
     if (item.kind === "file") applyWorkspaceFileIcon(symbol, item.path, { tab: true });
     const originalSymbol = symbol.innerHTML;
+    let renderedSymbolMarkup = originalSymbol;
     let threadRunning = item.running === true, threadUnread = item.unread === true;
     let presentation = sessionStatusPresentation(item);
     let scheduledSummary = item.scheduledMessageSummary, scheduledRevision = item.scheduledMessageRevision ?? -1;
@@ -439,7 +440,11 @@ export function mountSessionTools(options) {
         }
       }
       // 用户确认标签共用九种状态优先级；保留等待类型未知的兼容状态，低优先级信息不因显示被清除。
-      symbol.innerHTML = presentation.icon ? icon(presentation.icon).innerHTML : originalSymbol;
+      const nextSymbolMarkup = presentation.icon ? icon(presentation.icon).innerHTML : originalSymbol;
+      if (renderedSymbolMarkup !== nextSymbolMarkup) {
+        renderedSymbolMarkup = nextSymbolMarkup;
+        symbol.innerHTML = nextSymbolMarkup;
+      }
       for (const name of ["occupied", "waiting", "approval", "reply", "error", "background", "scheduled", "unread"])
         symbol.classList.toggle(name, presentation.state === name);
       symbol.classList.toggle("spinner", presentation.state === "active");
@@ -926,7 +931,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   let project = null, displayedProject = null, detailRecord = null, authorized = true, projectSequence = 0;
   let legacyChangesUntil = 0;
   let visible = !embedded, online = getContext()?.connected !== false, suspended = false;
-  let liveTimer = null, liveRunning = false, livePending = false, liveFresh = false, liveVersion = 0;
+  let liveTimer = null, liveRunning = false, livePending = false, liveFresh = false, liveManual = false, liveVersion = 0;
   let liveInterval = 5000, watchId = "", deferredList = null, deferredDetail = null;
   const projects = new Map(), cacheReads = new Set(), cacheMutations = new Map();
   const controllers = new Set(), inertState = new Map();
@@ -953,7 +958,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     onClick: requestBack
   });
   // 用户要求第一阶段补充手动刷新；两页只增加同一个刷新动作，不增加审阅或 Git 写操作。
-  const refreshListButton = control("", "刷新变更", () => scheduleLive(0, true), "icon-button session-tools-refresh");
+  const refreshListButton = control("", "刷新变更", () => scheduleLive(0, true, true), "icon-button session-tools-refresh");
   refreshListButton.append(icon("retry"));
   headingCopy.append(pageTitle, rootLocation.element);
   heading.append(headingCopy, refreshListButton, backToConversation);
@@ -983,7 +988,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     className: "session-tools-back",
     onClick: requestBack
   });
-  const refreshDetailButton = control("", "刷新当前差异", () => scheduleLive(0, true), "icon-button session-tools-refresh");
+  const refreshDetailButton = control("", "刷新当前差异", () => scheduleLive(0, true, true), "icon-button session-tools-refresh");
   refreshDetailButton.append(icon("retry"));
   detailHeading.append(detailHeadingCopy, refreshDetailButton, backToFiles);
   const detail = node("div", "session-tools-detail");
@@ -1038,8 +1043,8 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     changesController = null; detailController = null; changesBusy = false;
     deferredList = null; deferredDetail = null;
   }
-  function scheduleLive(delay = 350, fresh = false) {
-    livePending = true; liveFresh ||= fresh;
+  function scheduleLive(delay = 350, fresh = false, manual = false) {
+    livePending = true; liveFresh ||= fresh; liveManual ||= manual;
     if (!liveActive() || liveRunning) return;
     clearTimeout(liveTimer);
     liveTimer = setTimeout(() => { liveTimer = null; void refreshLive(); }, delay);
@@ -1056,10 +1061,13 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (!liveActive() || liveRunning) return;
     // 正在选中文字时保留原 DOM；选区结束后再更新，不打断复制和阅读。
     if (readingSelection()) { scheduleLive(liveInterval); return; }
-    const version = liveVersion, p = project, fresh = liveFresh;
-    livePending = false; liveFresh = false; liveRunning = true;
-    for (const button of [refreshListButton, refreshDetailButton]) {
-      button.disabled = true; button.setAttribute("aria-busy", "true");
+    const version = liveVersion, p = project, fresh = liveFresh, manual = liveManual;
+    livePending = false; liveFresh = false; liveManual = false; liveRunning = true;
+    // 仅用户主动点击刷新时禁用刷新按钮并提示忙碌；后台 5s/15s 静默轮询不反复禁用按钮，避免触发 150ms 透明度周期暗闪。
+    if (manual) {
+      for (const button of [refreshListButton, refreshDetailButton]) {
+        button.disabled = true; button.setAttribute("aria-busy", "true");
+      }
     }
     try {
       const updated = await refreshChanges({ fresh });
@@ -1071,8 +1079,10 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
         await loadDetail(selectedFile, { recordHistory: false, background: true, fresh });
     } finally {
       liveRunning = false;
-      for (const button of [refreshListButton, refreshDetailButton]) {
-        button.disabled = false; button.removeAttribute("aria-busy");
+      if (manual) {
+        for (const button of [refreshListButton, refreshDetailButton]) {
+          button.disabled = false; button.removeAttribute("aria-busy");
+        }
       }
       if (liveActive()) scheduleLive(livePending ? 350 : liveInterval);
     }
@@ -1305,7 +1315,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   }
   function evictProject(p) {
     persistList(p); clearTimeout(p.saveTimer); projects.delete(p.key);
-    p.details.clear(); p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear();
+    p.details.clear(); p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
     p.list = null; p.listBytes = 0;
   }
   function trimMemory() {
@@ -1385,7 +1395,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     p.uiReady = true; p.uiRead = null;
     forgetDetails(p, message); p.list = null; p.listBytes = 0; p.rendered = "";
     clearTimeout(p.saveTimer); p.saveTimer = null;
-    p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear();
+    p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
     mutation(p, "workspace-list", p.id, "remove");
     if (project === p) {
       files = []; changesLoaded = false; fileTriggers.clear();
@@ -1423,7 +1433,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (oldScope !== undefined && oldScope !== value.cacheScope) {
       for (const p of projects.values()) {
         clearTimeout(p.saveTimer);
-        p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear();
+        p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
         for (const record of p.details.values()) { record.view = null; record.stats = null; }
         p.details.clear();
       }
@@ -1578,6 +1588,18 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     const expanded = p.ui.query.trim() ? !p.searchCollapsed.has(section) : !p.ui.collapsed[section];
     group.toggle.setAttribute("aria-expanded", String(expanded)); group.body.hidden = !expanded;
   }
+  function reconcileDomChildren(parent, desired) {
+    if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
+      parent.replaceChildren(...desired);
+      return;
+    }
+    const keep = new Set(desired);
+    for (const child of [...parent.children]) if (!keep.has(child)) parent.removeChild(child);
+    for (let index = 0; index < desired.length; index++) {
+      const next = desired[index], current = parent.children[index] || null;
+      if (current !== next) parent.insertBefore(next, current);
+    }
+  }
   function renderFiles(p = project, restoreScroll = false) {
     if (!p) return;
     const query = p.ui.query.trim().toLocaleLowerCase();
@@ -1591,82 +1613,134 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     const anchor = !restoreScroll && project === p ? [...p.buttons].find(([, button]) =>
       button.getBoundingClientRect().bottom > fileList.getBoundingClientRect().top) : null;
     const anchorOffset = anchor ? anchor[1].getBoundingClientRect().top - fileList.getBoundingClientRect().top : 0;
-    p.rendered = signature; p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear();
+    const previousButtons = new Map(p.buttons);
+    const previousGroups = new Map(p.groups);
+    const previousRepos = p.repos || (p.repos = new Map());
+    p.rendered = signature; p.buttons.clear(); p.groups.clear();
     const source = p.list?.files || [];
     const visible = source.filter(file => !query
       || `${displayedPath(file)} ${displayWorkspacePath(file.oldPath)} ${file.path} ${file.oldPath || ""}`.toLocaleLowerCase().includes(query));
-    if (source.length && !visible.length) p.listView.append(node("p", "session-tools-empty", "没有匹配的变更文件。"));
+    const listChildren = [];
+    if (source.length && !visible.length) listChildren.push(node("p", "session-tools-empty", "没有匹配的变更文件。"));
     const repositories = p.list?.repositories || [{ path: "", root: p.list?.root || "" }];
+    const nextRepos = new Map();
     for (const repository of repositories) {
       const repositoryFiles = visible.filter(file => (file.repository || "") === repository.path);
       if (!repositoryFiles.length && !repository.error) continue;
-      let host = p.listView;
-      if (repositories.length > 1 || repository.path || repository.error) {
-        host = node("section", "session-tools-repository");
-        const heading = node("h2", "session-tools-repository-heading");
-        heading.append(node("span", "session-tools-repository-label",
-          `${displayWorkspaceName(repository.path || repository.root.split(/[\\/]/).filter(Boolean).at(-1)) || "当前仓库"} · ${repositoryFiles.length}`),
-        createWorkspaceBranch(repository.git));
-        heading.title = displayWorkspacePath(repository.root);
-        host.append(heading);
-        if (repository.error) host.append(node("p", "session-tools-status error-text", repository.error));
-        else if (repository.truncated) host.append(node("p", "session-tools-warning", "此仓库仅显示部分变更。"));
-        p.listView.append(host);
+      const useRepoSection = repositories.length > 1 || repository.path || repository.error;
+      const repoKey = `${repository.path || ""}\u0000${repository.root || ""}`;
+      let repoEntry = useRepoSection ? previousRepos.get(repoKey) : null;
+      const repoChildren = [];
+      if (useRepoSection) {
+        const repoSig = JSON.stringify([repository.path || "", repository.root || "", repositoryFiles.length,
+          repository.git || null, repository.error || "", !!repository.truncated]);
+        if (!repoEntry) {
+          repoEntry = { section: node("section", "session-tools-repository"), headerNodes: [], headerSig: "" };
+        }
+        if (repoEntry.headerSig !== repoSig) {
+          repoEntry.headerSig = repoSig;
+          const heading = node("h2", "session-tools-repository-heading");
+          heading.append(node("span", "session-tools-repository-label",
+            `${displayWorkspaceName(repository.path || repository.root.split(/[\\/]/).filter(Boolean).at(-1)) || "当前仓库"} · ${repositoryFiles.length}`),
+            createWorkspaceBranch(repository.git));
+          heading.title = displayWorkspacePath(repository.root);
+          repoEntry.headerNodes = [heading];
+          if (repository.error) repoEntry.headerNodes.push(node("p", "session-tools-status error-text", repository.error));
+          else if (repository.truncated) repoEntry.headerNodes.push(node("p", "session-tools-warning", "此仓库仅显示部分变更。"));
+        }
+        repoChildren.push(...repoEntry.headerNodes);
+        nextRepos.set(repoKey, repoEntry);
       }
       for (const [section, label] of sections) {
         const key = groupKey(repository.path, section);
         const entries = repositoryFiles.filter(file => file.section === section);
         if (!entries.length) continue;
-        const group = node("section", "session-tools-file-group"), title = node("h3");
-        const body = node("div", "session-tools-file-group-body");
-        body.id = `session-tools-group-${navigationOwner}-${p.number}-${p.groups.size}`;
-        const toggle = control("", `${label} · ${entries.length}`, () => {
-          if (project !== p || disposed) return;
-          if (p.ui.query.trim()) {
-            if (p.searchCollapsed.has(key)) p.searchCollapsed.delete(key);
-            else p.searchCollapsed.add(key);
-          } else p.ui.collapsed[key] = !p.ui.collapsed[key];
-          applyFold(p, key); p.ui.scrollTop = fileList.scrollTop; markViewChanged(p);
-        }, "session-tools-group-toggle");
-        toggle.setAttribute("aria-controls", body.id);
-        const chevron = node("span", "session-tools-group-chevron", "›"); chevron.setAttribute("aria-hidden", "true");
-        toggle.append(chevron, node("span", "session-tools-group-label", `${label} · ${entries.length}`));
-        title.append(toggle); group.append(title, body); p.groups.set(key, { toggle, body });
-        applyFold(p, key);
-        for (const file of entries) {
-          const button = control("", `${label}：${displayedPath(file)}`, () => {
-            if (embedded?.onOpenChange) embedded.onOpenChange(file, p.list);
-            else void loadDetail(file);
-          }, "session-tools-file");
-          // 差异窗口须保留仓库及暂存分区，不能把多仓库同名文件或已删除文件替换成工作区文件预览。
-          if (typeof onFileContextMenu === "function") {
-            const openChangeMenu = event => {
-              if (ownsProject(p)) onFileContextMenu(event, { kind: "change", path: file.path,
-                section: file.section, repository: file.repository || "" }, { ...getContext() });
-            };
-            button.addEventListener("contextmenu", openChangeMenu);
-            button.addEventListener("keydown", event => {
-              if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openChangeMenu(event);
-            });
-          }
-          const parts = fileParts(file), copy = node("span", "session-tools-file-copy");
-          const directory = file.oldPath ? `${parts.directory} · 原路径：${displayWorkspacePath(file.oldPath)}` : parts.directory;
-          copy.append(node("strong", "session-tools-file-name", parts.name), node("span", "session-tools-file-directory", directory));
-          copy.title = file.oldPath ? `${displayWorkspacePath(file.oldPath)} → ${displayedPath(file)}` : displayedPath(file);
-          const badge = node("span", "session-tools-file-status", statusLabel(file.status)); badge.setAttribute("data-status", file.status);
-          button.append(node("span", "session-tools-file-icon", "▤"), copy, badge, node("span", "session-tools-file-chevron", "›"));
-          p.buttons.set(detailKey(file), button); body.append(button);
+        let groupEntry = previousGroups.get(key);
+        const headingText = `${label} · ${entries.length}`;
+        if (!groupEntry?.group) {
+          const group = node("section", "session-tools-file-group"), title = node("h3");
+          const body = node("div", "session-tools-file-group-body");
+          body.id = `session-tools-group-${navigationOwner}-${p.number}-${p.groups.size}`;
+          const toggle = control("", headingText, () => {
+            if (project !== p || disposed) return;
+            if (p.ui.query.trim()) {
+              if (p.searchCollapsed.has(key)) p.searchCollapsed.delete(key);
+              else p.searchCollapsed.add(key);
+            } else p.ui.collapsed[key] = !p.ui.collapsed[key];
+            applyFold(p, key); p.ui.scrollTop = fileList.scrollTop; markViewChanged(p);
+          }, "session-tools-group-toggle");
+          toggle.setAttribute("aria-controls", body.id);
+          const chevron = node("span", "session-tools-group-chevron", "›"); chevron.setAttribute("aria-hidden", "true");
+          const labelSpan = node("span", "session-tools-group-label", headingText);
+          toggle.append(chevron, labelSpan);
+          title.append(toggle); group.append(title, body);
+          groupEntry = { group, toggle, labelSpan, body };
+        } else {
+          if (groupEntry.labelSpan && groupEntry.labelSpan.textContent !== headingText)
+            groupEntry.labelSpan.textContent = headingText;
+          if (groupEntry.toggle.title !== headingText) groupEntry.toggle.title = headingText;
+          if (groupEntry.toggle.getAttribute("aria-label") !== headingText)
+            groupEntry.toggle.setAttribute("aria-label", headingText);
         }
-        host.append(group);
+        p.groups.set(key, groupEntry);
+        applyFold(p, key);
+        const bodyChildren = [];
+        for (const file of entries) {
+          const fileKey = detailKey(file);
+          const fileSig = JSON.stringify([label, file.path, file.oldPath || "", file.status || "", file.section || "", file.repository || ""]);
+          let button = previousButtons.get(fileKey);
+          // 单个文件变动触发 revision 更新时，按 fileKey 原位复用未变动文件按钮，消除其他文件上的 hover 高亮闪烁。
+          if (!button) {
+            button = control("", `${label}：${displayedPath(file)}`, () => {
+              const currentFile = button._changeFile || file;
+              if (embedded?.onOpenChange) embedded.onOpenChange(currentFile, p.list);
+              else void loadDetail(currentFile);
+            }, "session-tools-file");
+            // 差异窗口须保留仓库及暂存分区，不能把多仓库同名文件或已删除文件替换成工作区文件预览。
+            if (typeof onFileContextMenu === "function") {
+              const openChangeMenu = event => {
+                const currentFile = button._changeFile || file;
+                if (ownsProject(p)) onFileContextMenu(event, { kind: "change", path: currentFile.path,
+                  section: currentFile.section, repository: currentFile.repository || "" }, { ...getContext() });
+              };
+              button.addEventListener("contextmenu", openChangeMenu);
+              button.addEventListener("keydown", event => {
+                if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openChangeMenu(event);
+              });
+            }
+          }
+          button._changeFile = file;
+          if (button._changeFileSig !== fileSig) {
+            button._changeFileSig = fileSig;
+            const accessible = `${label}：${displayedPath(file)}`;
+            button.title = accessible; button.setAttribute("aria-label", accessible);
+            const parts = fileParts(file), copy = node("span", "session-tools-file-copy");
+            const directory = file.oldPath ? `${parts.directory} · 原路径：${displayWorkspacePath(file.oldPath)}` : parts.directory;
+            copy.append(node("strong", "session-tools-file-name", parts.name), node("span", "session-tools-file-directory", directory));
+            copy.title = file.oldPath ? `${displayWorkspacePath(file.oldPath)} → ${displayedPath(file)}` : displayedPath(file);
+            const badge = node("span", "session-tools-file-status", statusLabel(file.status)); badge.setAttribute("data-status", file.status);
+            button.replaceChildren(node("span", "session-tools-file-icon", "▤"), copy, badge, node("span", "session-tools-file-chevron", "›"));
+          }
+          p.buttons.set(fileKey, button); bodyChildren.push(button);
+        }
+        reconcileDomChildren(groupEntry.body, bodyChildren);
+        if (useRepoSection) repoChildren.push(groupEntry.group);
+        else listChildren.push(groupEntry.group);
+      }
+      if (useRepoSection) {
+        reconcileDomChildren(repoEntry.section, repoChildren);
+        listChildren.push(repoEntry.section);
       }
     }
+    p.repos = nextRepos;
+    reconcileDomChildren(p.listView, listChildren);
     p.ui.scrollTop = scrollTop;
     if (project === p) {
       attachList(p);
       if (anchor && p.buttons.has(anchor[0]))
         fileList.scrollTop += p.buttons.get(anchor[0]).getBoundingClientRect().top - fileList.getBoundingClientRect().top - anchorOffset;
       p.ui.scrollTop = fileList.scrollTop;
-      if (focused) p.buttons.get(focused)?.focus({ preventScroll: true });
+      if (focused && document.activeElement !== p.buttons.get(focused)) p.buttons.get(focused)?.focus({ preventScroll: true });
     }
   }
   function fileParts(file) {
@@ -2151,7 +2225,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       for (const finish of [...cacheReads]) finish(null);
       for (const p of projects.values()) {
         clearTimeout(p.saveTimer);
-        p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear();
+        p.listView.replaceChildren(); p.buttons.clear(); p.groups.clear(); p.repos?.clear();
         for (const record of p.details.values()) { record.view = null; record.stats = null; }
         p.details.clear();
       }

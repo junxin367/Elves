@@ -14,7 +14,7 @@ import { newChatProjectOptions } from "../composer/creation-state.js";
 import { changeCreationProject } from "../composer/new-chat.js";
 import { startNewChat } from "../conversation/selection.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
-import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadOwnedElsewhere, threadReadOnly } from "../session/capabilities.js";
 import { foregroundReadGeneration, initialAuthenticationRequired } from "../session/connection-state.js";
 import { enabledInstanceIds } from "../session/instances.js";
 import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
@@ -24,7 +24,7 @@ import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
 import {
   bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, independentThreadWindowAvailable,
   openIndependentThreadWindow, renameSidebarThread, restoreSidebarPreferences, rowMenu,
-  setRecentPinnedVisible, sidebarFilters
+  setRecentPinnedVisible, sidebarBusy, sidebarFilters
 } from "./actions.js";
 import { filterDeletedSidebar, threadDeletionChecks, threadDeletionKey, threadDeletions } from "./deletion-state.js";
 import { projectTypeVisible, renderSessionFilter, sessionTypeVisible } from "./filters.js";
@@ -249,17 +249,22 @@ function restoreSidebarPopup(state) {
   const { popup } = state, trigger = document.getElementById(state.id);
   if (!trigger || trigger.disabled) { closePopup(); return; }
   // 用户要求右键菜单不能因侧栏刷新再次弹出，也不能沿用刷新前的屏幕坐标；
-  // 保留同一弹层节点，仅换绑同会话的新行，并按行内偏移计算当前锚点。
-  popup.trigger.setAttribute("aria-expanded", "false");
-  popup.trigger.removeAttribute("aria-controls");
-  popup.trigger = trigger;
+  // 侧栏原位复用同一触发按钮时直接保留原绑定并跳过无变化菜单重建，换绑新行时按行内偏移重算锚点。
+  const sameTrigger = popup.trigger === trigger;
+  if (!sameTrigger) {
+    popup.trigger.setAttribute("aria-expanded", "false");
+    popup.trigger.removeAttribute("aria-controls");
+    popup.trigger = trigger;
+  }
   if (state.position) {
     const box = trigger.getBoundingClientRect();
     popup.position = { x: box.left + state.position.x, y: box.top + state.position.y };
   }
-  trigger.setAttribute("aria-expanded", "true");
-  trigger.setAttribute("aria-controls", popup.node.id);
-  renderPopup();
+  if (!sameTrigger) {
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-controls", popup.node.id);
+  }
+  renderPopup(sameTrigger ? { skipUnchanged: true } : undefined);
 }
 
 async function clearRecentPriority(ids, scope, { single = false } = {}) {
@@ -316,7 +321,67 @@ export function renderSidebar() {
   const focusId = root.contains(document.activeElement) ? document.activeElement.id : null;
   const focusedThread = document.activeElement.closest(".thread-row")?.dataset.threadId;
   const focusedMenu = document.activeElement.classList.contains("row-menu-button");
-  root.replaceChildren();
+  // 用户反馈切换会话或悬停侧栏时会话行与“…”更多按钮反复闪烁：
+  // 侧栏按稳定键原位复用分组、项目头、会话行及 .row-menu-button 节点，仅同步有变化的属性与位置，
+  // 禁止无差别 root.replaceChildren() 销毁重建触发全局 button 的 150ms 透明度/背景过渡。
+  const reconcileDomChildren = (parent, desired) => {
+    if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
+      parent.replaceChildren(...desired);
+      return;
+    }
+    const keep = new Set(desired);
+    for (const child of [...parent.children]) {
+      if (!keep.has(child)) parent.removeChild(child);
+    }
+    for (let index = 0; index < desired.length; index++) {
+      const next = desired[index];
+      const current = parent.children[index] || null;
+      if (current !== next) parent.insertBefore(next, current);
+    }
+  };
+  const domCache = root._sidebarDomCache || (root._sidebarDomCache = {
+    sections: new Map(),
+    projects: new Map(),
+    rows: new Map(),
+    priorityControls: null,
+    loadMores: new Map(),
+    empties: new Map(),
+  });
+  const usedSections = new Set(), usedProjects = new Set(), usedRows = new Set();
+  const usedLoadMores = new Set(), usedEmpties = new Set();
+  const rootChildren = [];
+  // 与 composer.js 中 .row-menu-button 的禁用条件保持完全一致，防止只读会话下侧栏刷新与 updateComposer 交替翻转 disabled 触发 150ms 闪烁。
+  const menuDisabled = !!session?.readOnly
+    || (typeof threadReadOnly === "function" && threadReadOnly()
+      && !(typeof threadOwnedElsewhere === "function" && threadOwnedElsewhere()))
+    || (typeof sidebarBusy === "boolean" && sidebarBusy) || !connected;
+  const reuseLoadMore = (key, label, className, action) => {
+    usedLoadMores.add(key);
+    let node = domCache.loadMores.get(key);
+    if (!node) {
+      node = button(label, label, action, className);
+      domCache.loadMores.set(key, node);
+    } else {
+      if (node.textContent !== label) node.textContent = label;
+      if (node.title !== label) node.title = label;
+      if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
+      if (node.className !== className) node.className = className;
+      node.onclick = action;
+    }
+    return node;
+  };
+  const reuseEmpty = (key, tag, className, text) => {
+    usedEmpties.add(key);
+    let node = domCache.empties.get(key);
+    if (!node || node.tagName?.toLowerCase() !== tag && node.tag !== tag) {
+      node = element(tag, className, text);
+      domCache.empties.set(key, node);
+    } else {
+      if (node.className !== className) node.className = className;
+      if (node.textContent !== text) node.textContent = text;
+    }
+    return node;
+  };
   // 用户要求按会话实例筛选所有分组，并与实例开关取交集；保留原快照和未读状态。
   const typeMatches = item => sessionTypeVisible(item);
   const preferences = {
@@ -357,98 +422,182 @@ export function renderSidebar() {
     || String(item.cwd || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop()
     || "未分配项目";
   function row(item, scope = "recent", recentView = false, removeFromPriority = null) {
-    const container = element("div", `thread-row${recentView ? " thread-row-recent" : ""}${selectedId === item.id ? " selected" : ""}`);
-    container.dataset.threadId = item.id;
-    const title = button(item.title, item.title, () => void openThread(item).catch(error => notice(error.message, true)), "thread-link");
-    title.id = domId("thread", `${scope}:${item.id}`);
-    let titleLine = title;
-    if (recentView) {
-      // 用户要求最近会话图标只占标题行；项目名与标题行同起点，不因图标预留额外一列。
-      titleLine = element("span", "thread-label-line");
-      titleLine.append(element("span", "thread-label", item.title));
-      const copy = element("span", "thread-copy");
-      copy.append(titleLine, element("span", "thread-project", threadProjectName(item)));
-      title.replaceChildren(copy);
-    } else title.replaceChildren(element("span", "thread-label", item.title));
-    if (selectedId === item.id) title.setAttribute("aria-current", "page");
-    const attention = attentionFor(item);
+    const rowKey = `${scope}:${item.id}`;
+    const canReuse = !usedRows.has(rowKey);
+    if (canReuse) usedRows.add(rowKey);
+    const readOnly = !!session.readOnly;
+    let entry = canReuse ? domCache.rows.get(rowKey) : null;
+    if (entry && entry.readOnly !== readOnly) entry = null;
+    const nextRowClass = `thread-row${recentView ? " thread-row-recent" : ""}${selectedId === item.id ? " selected" : ""}`;
     // 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；
     // 最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。
     const backend = item.backend === "claude" || claudeThreadId(item.id) ? "claude"
       : item.backend === "antigravity" || antigravityThreadId(item.id) ? "antigravity" : "codex";
-    const mark = icon(backend);
-    mark.classList.add("session-type-icon", `${backend}-session-icon`);
-    mark.title = backend === "claude" ? "Claude" : backend === "antigravity" ? "Antigravity" : "Codex";
-    titleLine.prepend(mark);
-    container.append(title);
+    const projectName = recentView ? threadProjectName(item) : "";
+    if (!entry) {
+      const container = element("div", nextRowClass);
+      container.dataset.threadId = item.id;
+      const title = button(item.title, item.title, () => void openThread(item).catch(error => notice(error.message, true)), "thread-link");
+      title.id = domId("thread", rowKey);
+      entry = {
+        container, title, readOnly, recentView: null, backend: null,
+        labelSpan: null, projectSpan: null, state: null, stateSig: "idle", menu: null
+      };
+      if (canReuse) domCache.rows.set(rowKey, entry);
+    } else {
+      if (entry.container.className !== nextRowClass) entry.container.className = nextRowClass;
+      entry.container.dataset.threadId = item.id;
+      entry.title.onclick = () => void openThread(item).catch(error => notice(error.message, true));
+      if (entry.title.getAttribute("aria-label") !== item.title) entry.title.setAttribute("aria-label", item.title);
+    }
+    const { container, title } = entry;
+    if (entry.recentView !== recentView || entry.backend !== backend) {
+      const labelSpan = element("span", "thread-label", item.title);
+      const mark = icon(backend);
+      mark.classList.add("session-type-icon", `${backend}-session-icon`);
+      mark.title = backend === "claude" ? "Claude" : backend === "antigravity" ? "Antigravity" : "Codex";
+      if (recentView) {
+        // 用户要求最近会话图标只占标题行；项目名与标题行同起点，不因图标预留额外一列。
+        const titleLine = element("span", "thread-label-line");
+        titleLine.append(mark, labelSpan);
+        const projectSpan = element("span", "thread-project", projectName);
+        const copy = element("span", "thread-copy");
+        copy.append(titleLine, projectSpan);
+        title.replaceChildren(copy);
+        entry.projectSpan = projectSpan;
+      } else {
+        title.replaceChildren(mark, labelSpan);
+        entry.projectSpan = null;
+      }
+      entry.labelSpan = labelSpan;
+      entry.recentView = recentView;
+      entry.backend = backend;
+    } else {
+      if (entry.labelSpan && entry.labelSpan.textContent !== item.title) entry.labelSpan.textContent = item.title;
+      if (entry.projectSpan && entry.projectSpan.textContent !== projectName) entry.projectSpan.textContent = projectName;
+    }
+    if (selectedId === item.id) {
+      if (title.getAttribute("aria-current") !== "page") title.setAttribute("aria-current", "page");
+    } else if (title.getAttribute("aria-current") != null) {
+      title.removeAttribute("aria-current");
+    }
+    const attention = attentionFor(item);
+    let nextTitleTooltip = item.title;
     if (attention !== "idle") {
       const active = attention === "active";
       // 用户确认审批用文本加勾、回复用三点气泡；等待分组继续保护请求，具体图形和颜色按统一展示状态区分。
       const presentation = sessionStatusPresentation(attentionItemFor(item));
-      const state = presentation.icon ? icon(presentation.icon)
-        : element("span", `thread-state${active ? " active" : " unread"}`);
-      state.classList.add("thread-state", attention, presentation.state);
-      state.title = presentation.label;
-      state.removeAttribute("aria-hidden");
-      state.setAttribute("role", "img"); state.setAttribute("aria-label", state.title);
+      const nextStateSig = JSON.stringify([attention, presentation.icon || "", presentation.state || "", presentation.label || ""]);
+      if (entry.stateSig !== nextStateSig || !entry.state) {
+        const state = presentation.icon ? icon(presentation.icon)
+          : element("span", `thread-state${active ? " active" : " unread"}`);
+        state.classList.add("thread-state", attention, presentation.state);
+        state.title = presentation.label;
+        state.removeAttribute("aria-hidden");
+        state.setAttribute("role", "img"); state.setAttribute("aria-label", state.title);
+        entry.state = state;
+        entry.stateSig = nextStateSig;
+      }
       // 状态位悬停会让出给“…”按钮；等待类型和定时时间同步到标题提示，鼠标仍可查看。
-      if (["occupied", "waiting", "background", "scheduled"].includes(attention)) title.title = `${item.title} · ${state.title}`;
-      container.append(state);
+      if (["occupied", "waiting", "background", "scheduled"].includes(attention))
+        nextTitleTooltip = `${item.title} · ${presentation.label}`;
+    } else {
+      entry.state = null;
+      entry.stateSig = "idle";
     }
-    if (!session.readOnly) {
+    if (title.title !== nextTitleTooltip) title.title = nextTitleTooltip;
+    if (!readOnly) {
       const pinned = pinnedIds.has(item.id) || item.pinned;
       const deletion = threadDeletions.get(threadDeletionKey(item.id));
       const deleting = deletion && deletion.state !== "confirming";
-      const menu = rowMenu(domId("thread-menu", `${scope}:${item.id}`), `${item.title} 的会话菜单`,
-        threadMenuOptions(item, {
-          pinned, deletion, deleting, independentWindow: independentThreadWindowAvailable(),
-          openIn: threadOpenInMenu(item, {
-            isAvailable: () => !threadDeletions.has(threadDeletionKey(item.id))
-          }),
-          removeFromPriority,
-          deletionCheckPending: threadDeletionChecks.has(threadDeletionKey(item.id)),
-          deletionConflict: threadDeletionConflict(item.id),
-          openWindow: () => openIndependentThreadWindow(item),
-          togglePinned: () => changeSidebar({ threadId: item.id, pinned: !pinned }),
-          rename: () => renameSidebarThread(item),
-          deleteThread: () => deleting ? checkThreadDeletion(deletion) : deleteSidebarThread(item)
-        }));
-      menu.popupClassName = "thread-row-popup";
-      // 与 Codex 参考菜单一致保留图标列和子菜单箭头；宽度与 style.css 中的紧凑会话菜单同步核对。
-      menu.popupWidth = 224;
-      container.append(menu);
-      bindSidebarRowMenu(container, menu);
+      const menuLabel = `${item.title} 的会话菜单`;
+      const options = threadMenuOptions(item, {
+        pinned, deletion, deleting, independentWindow: independentThreadWindowAvailable(),
+        openIn: threadOpenInMenu(item, {
+          isAvailable: () => !threadDeletions.has(threadDeletionKey(item.id))
+        }),
+        removeFromPriority,
+        deletionCheckPending: threadDeletionChecks.has(threadDeletionKey(item.id)),
+        deletionConflict: threadDeletionConflict(item.id),
+        openWindow: () => openIndependentThreadWindow(item),
+        togglePinned: () => changeSidebar({ threadId: item.id, pinned: !pinned }),
+        rename: () => renameSidebarThread(item),
+        deleteThread: () => deleting ? checkThreadDeletion(deletion) : deleteSidebarThread(item)
+      });
+      if (!entry.menu) {
+        const menu = rowMenu(domId("thread-menu", rowKey), menuLabel, options);
+        menu.popupClassName = "thread-row-popup";
+        // 与 Codex 参考菜单一致保留图标列和子菜单箭头；宽度与 style.css 中的紧凑会话菜单同步核对。
+        menu.popupWidth = 224;
+        menu.disabled = menuDisabled;
+        entry.menu = menu;
+        bindSidebarRowMenu(container, menu);
+      } else {
+        entry.menu.menuOptions = options;
+        if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
+        if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
+        entry.menu.disabled = menuDisabled;
+      }
+    } else {
+      entry.menu = null;
     }
+    const rowChildren = [title];
+    if (entry.state) rowChildren.push(entry.state);
+    if (entry.menu) rowChildren.push(entry.menu);
+    reconcileDomChildren(container, rowChildren);
     return container;
   }
   function appendSection(key, label, children, action = null, { keepEmpty = false } = {}) {
     if (!children.length && !keepEmpty) return;
+    usedSections.add(key);
     const bodyId = domId("sidebar-section", key);
     const expanded = !!search || !collapsedSidebarSections.has(key);
-    const heading = element("div", `section-label${key === "list:priority" ? " priority-section-label" : ""}`);
-    const toggle = button("", `${label}分组`, () => {
+    const headingClass = `section-label${key === "list:priority" ? " priority-section-label" : ""}`;
+    let entry = domCache.sections.get(key);
+    const toggleAction = () => {
       if (search) return;
       collapsedSidebarSections.has(key) ? collapsedSidebarSections.delete(key) : collapsedSidebarSections.add(key);
       renderSidebar();
-    }, "section-toggle");
-    toggle.id = `${bodyId}-toggle`;
-    toggle.setAttribute("aria-expanded", String(expanded));
-    toggle.setAttribute("aria-controls", bodyId);
-    toggle.append(element("span", "section-label-text", label), icon("chevron"));
-    heading.append(toggle);
-    if (action) heading.append(action);
-    const body = element("div", "sidebar-section-body");
-    body.id = bodyId; body.hidden = !expanded; body.append(...children);
-    root.append(heading, body);
+    };
+    if (!entry) {
+      const heading = element("div", headingClass);
+      const toggle = button("", `${label}分组`, toggleAction, "section-toggle");
+      toggle.id = `${bodyId}-toggle`;
+      toggle.setAttribute("aria-controls", bodyId);
+      const labelSpan = element("span", "section-label-text", label);
+      toggle.append(labelSpan, icon("chevron"));
+      const body = element("div", "sidebar-section-body");
+      body.id = bodyId;
+      entry = { heading, toggle, labelSpan, body };
+      domCache.sections.set(key, entry);
+    } else {
+      if (entry.heading.className !== headingClass) entry.heading.className = headingClass;
+      entry.toggle.onclick = toggleAction;
+      if (entry.labelSpan.textContent !== label) entry.labelSpan.textContent = label;
+      const toggleLabel = `${label}分组`;
+      if (entry.toggle.title !== toggleLabel) entry.toggle.title = toggleLabel;
+      if (entry.toggle.getAttribute("aria-label") !== toggleLabel) entry.toggle.setAttribute("aria-label", toggleLabel);
+    }
+    if (entry.toggle.getAttribute("aria-expanded") !== String(expanded))
+      entry.toggle.setAttribute("aria-expanded", String(expanded));
+    reconcileDomChildren(entry.heading, action ? [entry.toggle, action] : [entry.toggle]);
+    entry.body.hidden = !expanded;
+    reconcileDomChildren(entry.body, children);
+    rootChildren.push(entry.heading, entry.body);
   }
   function projectGroup(project) {
     if (!projectTypeVisible(project)) return null;
     const available = sortThreads(project.threads.filter(item => !pinnedIds.has(item.id) && typeMatches(item)), preferences.projects);
     const items = searchMatches(project) && search ? available : available.filter(matches);
     if (search && !searchMatches(project) && !items.length) return null;
-    const group = element("div", "project-group");
-    const header = element("div", "project-header");
-    const projectTitle = button("", project.name, () => {
+    const projectKey = String(project.id);
+    const canReuse = !usedProjects.has(projectKey);
+    if (canReuse) usedProjects.add(projectKey);
+    const readOnly = !!session.readOnly;
+    let entry = canReuse ? domCache.projects.get(projectKey) : null;
+    if (entry && entry.readOnly !== readOnly) entry = null;
+    const projectExpanded = !!search || !collapsed.has(project.id);
+    const toggleProject = () => {
       if (search) return;
       if (collapsed.has(project.id)) collapsed.delete(project.id);
       else {
@@ -456,45 +605,79 @@ export function renderSidebar() {
         projectVisibleThreadCounts.delete(project.id);
       }
       renderSidebar();
-    }, "project-title");
-    projectTitle.id = domId("project", project.id);
-    const projectExpanded = !!search || !collapsed.has(project.id);
-    projectTitle.setAttribute("aria-expanded", String(projectExpanded));
-    projectTitle.append(icon(projectExpanded ? "folder" : "folderClosed"), element("span", "project-label", project.name));
-    projectTitle.title = project.cwd || project.name;
-    header.append(projectTitle);
-    if (!session.readOnly) {
-      const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
-      const projectMenu = rowMenu(domId("project-menu", project.id), `${project.name} 的项目菜单`,
-        typeof projectMenuOptions === "function"
-          ? projectMenuOptions(project, {
-              openInExplorer,
-              startChat: () => startNewChat(project.id),
-              togglePinned: () => changeSidebar({ projectId: project.id, pinned: !project.pinned })
-            })
-          : [
-              { value: "newChat", label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
-              { value: "pin", label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin",
-                action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
-            ]);
-      projectMenu.popupClassName = "thread-row-popup";
-      projectMenu.popupAutoWidth = true;
-      header.append(projectMenu);
-      // 项目行右键、触屏长按、ContextMenu/Shift+F10 与“…”按钮共用同一项目菜单。
-      bindSidebarRowMenu(header, projectMenu);
+    };
+    const nextProjectTitle = project.cwd || project.name;
+    if (!entry) {
+      const group = element("div", "project-group");
+      const header = element("div", "project-header");
+      const projectTitle = button("", project.name, toggleProject, "project-title");
+      projectTitle.id = domId("project", project.id);
+      const folderIcon = icon(projectExpanded ? "folder" : "folderClosed");
+      const labelSpan = element("span", "project-label", project.name);
+      projectTitle.append(folderIcon, labelSpan);
+      projectTitle.title = nextProjectTitle;
+      entry = { group, header, projectTitle, folderIcon, labelSpan, expanded: projectExpanded, readOnly, menu: null };
+      if (canReuse) domCache.projects.set(projectKey, entry);
+    } else {
+      entry.projectTitle.onclick = toggleProject;
+      if (entry.labelSpan.textContent !== project.name) entry.labelSpan.textContent = project.name;
+      if (entry.projectTitle.getAttribute("aria-label") !== project.name)
+        entry.projectTitle.setAttribute("aria-label", project.name);
+      if (entry.projectTitle.title !== nextProjectTitle) entry.projectTitle.title = nextProjectTitle;
+      if (entry.expanded !== projectExpanded) {
+        entry.folderIcon = icon(projectExpanded ? "folder" : "folderClosed");
+        entry.projectTitle.replaceChildren(entry.folderIcon, entry.labelSpan);
+        entry.expanded = projectExpanded;
+      }
     }
-    group.append(header);
+    if (entry.projectTitle.getAttribute("aria-expanded") !== String(projectExpanded))
+      entry.projectTitle.setAttribute("aria-expanded", String(projectExpanded));
+    if (!readOnly) {
+      const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
+      const menuLabel = `${project.name} 的项目菜单`;
+      const options = typeof projectMenuOptions === "function"
+        ? projectMenuOptions(project, {
+            openInExplorer,
+            startChat: () => startNewChat(project.id),
+            togglePinned: () => changeSidebar({ projectId: project.id, pinned: !project.pinned })
+          })
+        : [
+            { value: "newChat", label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
+            { value: "pin", label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin",
+              action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
+          ];
+      const { header } = entry;
+      if (!entry.menu) {
+        const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, options);
+        projectMenu.popupClassName = "thread-row-popup";
+        projectMenu.popupAutoWidth = true;
+        projectMenu.disabled = menuDisabled;
+        entry.menu = projectMenu;
+        // 项目行右键、触屏长按、ContextMenu/Shift+F10 与“…”按钮共用同一项目菜单。
+        bindSidebarRowMenu(header, projectMenu);
+      } else {
+        entry.menu.menuOptions = options;
+        if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
+        if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
+        entry.menu.disabled = menuDisabled;
+      }
+    } else {
+      entry.menu = null;
+    }
+    reconcileDomChildren(entry.header, entry.menu ? [entry.projectTitle, entry.menu] : [entry.projectTitle]);
+    const groupChildren = [entry.header];
     if (projectExpanded) {
       const visible = search ? items : items.slice(0, projectVisibleThreadCounts.get(project.id) ?? projectThreadLimit);
-      visible.forEach(item => group.append(row(item, project.id)));
-      if (visible.length < items.length) group.append(button("查看更多", "查看更多", () => {
+      visible.forEach(item => groupChildren.push(row(item, project.id)));
+      if (visible.length < items.length) groupChildren.push(reuseLoadMore(`project:${projectKey}`, "查看更多", "load-more project-load-more", () => {
         projectVisibleThreadCounts.set(project.id, Math.min(items.length, visible.length + projectThreadLimit));
         renderSidebar();
-      }, "load-more project-load-more"));
-      if (!items.length) group.append(element("small", "empty-project",
+      }));
+      if (!items.length) groupChildren.push(reuseEmpty(`project:${projectKey}`, "small", "empty-project",
         project.threads.some(typeMatches) ? "会话已移至置顶区" : project.threads.length ? "没有符合实例筛选的会话" : "暂无会话"));
     }
-    return group;
+    reconcileDomChildren(entry.group, groupChildren);
+    return entry.group;
   }
   if (preferences.mode === "project") {
     const pinnedChildren = sortThreads(sidebar.pinnedThreads.filter(matches), preferences.pinned)
@@ -527,33 +710,41 @@ export function renderSidebar() {
       // 后台图标只改变显示，不替代服务端的优先事项清除资格，也不因图标自动改变名单。
       && knownClearable.has(item.id) && ["idle", "scheduled", "background"].includes(sidebarAttentionState({
         ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
-    const actions = element("span", "priority-section-actions");
     const scope = privateInputScope(session);
     const clearing = !!scope && priorityClearRequest?.scope === scope;
-    if (priority.some(item => clearIds.has(item.id))) {
-      const clear = button("", clearing ? "正在清除已读会话" : "清除已读会话",
-        () => clearRecentPriority([...clearIds], scope), "priority-clear-button");
+    if (!domCache.priorityControls) {
+      const actions = element("span", "priority-section-actions");
+      const clear = button("", "清除已读会话", () => {}, "priority-clear-button");
       clear.id = "clear-recent-priority";
-      clear.disabled = clearing || !scope || !connected || session.readOnly;
-      clear.append(icon("eraser")); actions.append(clear);
+      clear.append(icon("eraser"));
+      const options = button("", "优先事项设置", () => togglePopup(options), "icon-button priority-options-button");
+      options.id = "recent-priority-options";
+      options.setAttribute("aria-haspopup", "menu"); options.setAttribute("aria-expanded", "false");
+      options.append(icon("slidersHorizontal"));
+      options.popupWidth = 160;
+      options.onkeydown = event => {
+        if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+          event.preventDefault(); openPopup(options, { edge: event.key === "ArrowUp" ? "last" : "first" });
+        }
+      };
+      domCache.priorityControls = { actions, clear, options };
     }
-    const options = button("", "优先事项设置", () => togglePopup(options), "icon-button priority-options-button");
-    options.id = "recent-priority-options";
-    options.setAttribute("aria-haspopup", "menu"); options.setAttribute("aria-expanded", "false");
-    options.append(icon("slidersHorizontal"));
+    const { actions, clear, options } = domCache.priorityControls;
+    const showClear = priority.some(item => clearIds.has(item.id));
+    if (showClear) {
+      const clearLabel = clearing ? "正在清除已读会话" : "清除已读会话";
+      if (clear.title !== clearLabel) clear.title = clearLabel;
+      if (clear.getAttribute("aria-label") !== clearLabel) clear.setAttribute("aria-label", clearLabel);
+      clear.onclick = () => clearRecentPriority([...clearIds], scope);
+      clear.disabled = clearing || !scope || !connected || session.readOnly;
+    }
     options.menuOptions = recentPriorityMenuOptions(preferences.showPinned, () => {
       if (!scope || scope !== privateInputScope(session)) return;
       setRecentPinnedVisible(!preferences.showPinned);
     });
-    options.popupWidth = 160;
-    options.onkeydown = event => {
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault(); openPopup(options, { edge: event.key === "ArrowUp" ? "last" : "first" });
-      }
-    };
     // 用户要求设置图标固定在最右侧，清除已读在其左侧；空优先事项也保留标题和入口。
     // 内部分组键沿用 list:priority，改名不清除已有折叠及优先事项状态。
-    actions.append(options);
+    reconcileDomChildren(actions, showClear ? [clear, options] : [options]);
     // 用户要求仅“优先事项”分组内的会话右键菜单在“删除会话”上方提供“移出分组”且带分割线，
     // 口径与顶部“清除已读会话”一致：仅空闲且已读时允许移出，否则置灰禁用。
     const priorityRemoveFor = item => {
@@ -584,25 +775,33 @@ export function renderSidebar() {
       const children = group.items.map(item => row(item, "recent", true));
       if (group.key === "history") {
         if (visible.length < dated.length)
-          children.push(button("显示更多会话", "显示更多会话", () => { setRecentLimit(recentLimit + (40)); renderSidebar(); }, "load-more"));
+          children.push(reuseLoadMore("recent:show-more", "显示更多会话", "load-more", () => { setRecentLimit(recentLimit + (40)); renderSidebar(); }));
         else if (sidebar.nextCursor)
-          children.push(button("加载更多会话", "加载更多会话", () => {
+          children.push(reuseLoadMore("recent:load-more", "加载更多会话", "load-more", () => {
             void loadSidebar(sidebar.nextCursor).catch(error => notice(error.message, true));
-          }, "load-more"));
+          }));
       }
       appendSection(`list:${group.key}`, group.label, children);
     }
   }
-  if (preferences.mode === "project" && sidebar.nextCursor) root.append(button("加载更多会话", "加载更多会话", () => {
+  if (preferences.mode === "project" && sidebar.nextCursor) rootChildren.push(reuseLoadMore("project:load-more", "加载更多会话", "load-more", () => {
     void loadSidebar(sidebar.nextCursor).catch(error => notice(error.message, true));
-  }, "load-more"));
-  if (!root.querySelector(".thread-row, .project-group"))
-    root.append(element("p", "empty-project", search ? "没有匹配的会话或项目" : "暂无最近会话"));
+  }));
+  reconcileDomChildren(root, rootChildren);
+  if (!root.querySelector(".thread-row, .project-group")) {
+    const empty = reuseEmpty("root:empty", "p", "empty-project", search ? "没有匹配的会话或项目" : "暂无最近会话");
+    reconcileDomChildren(root, [...rootChildren, empty]);
+  }
+  for (const key of domCache.sections.keys()) if (!usedSections.has(key)) domCache.sections.delete(key);
+  for (const key of domCache.projects.keys()) if (!usedProjects.has(key)) domCache.projects.delete(key);
+  for (const key of domCache.rows.keys()) if (!usedRows.has(key)) domCache.rows.delete(key);
+  for (const key of domCache.loadMores.keys()) if (!usedLoadMores.has(key)) domCache.loadMores.delete(key);
+  for (const key of domCache.empties.keys()) if (!usedEmpties.has(key)) domCache.empties.delete(key);
   setSelectOptions($("#project-select"), newChatProjectOptions(sidebar.projects));
   changeCreationProject();
-  root.scrollTop = scrollTop;
+  if (root.scrollTop !== scrollTop) root.scrollTop = scrollTop;
   if (popupState) restoreSidebarPopup(popupState);
-  else if (focusId) {
+  else if (focusId && !root.contains(document.activeElement)) {
     const restored = document.getElementById(focusId) || [...root.querySelectorAll(".thread-row")]
       .find(item => item.dataset.threadId === focusedThread)?.querySelector(focusedMenu ? ".row-menu-button" : ".thread-link");
     restored?.focus({ preventScroll: true });

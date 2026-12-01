@@ -174,20 +174,56 @@ function syncPopupSearch(popup) {
   }
   return restoreFocus;
 }
-export function renderPopup() {
+export function renderPopup({ skipUnchanged = false } = {}) {
   if (!activePopup) return;
   const searchFocusRemoved = syncPopupSearch(activePopup);
   const { trigger, list, query, submenu } = activePopup;
-  const listScroll = list.scrollTop, optionsScroll = list.querySelector(".popup-options")?.scrollTop;
-  const restoreFocus = searchFocusRemoved || list.contains(document.activeElement);
-  const focused = restoreFocus ? document.activeElement.dataset.value : null;
   const choices = (trigger.selectOptions || trigger.menuOptions).filter(option =>
     option.footer || !query || `${option.label} ${option.description || ""} ${option.searchText || ""}`.toLowerCase().includes(query.trim().toLowerCase()));
   const custom = trigger.selectCustomOption?.(query);
   if (custom && !trigger.selectOptions.some(option => option.value === custom.value)) choices.push(custom);
-  activePopup.choices = choices;
-  list.replaceChildren();
   const hasFooter = choices.some(option => option.footer);
+  const renderSignature = JSON.stringify([
+    !!activePopup.input, query, trigger.value ?? null, trigger.popupEmptyText || "", hasFooter,
+    choices.map(option => [
+      option.value ?? option.label, option.label || "", option.accessibleLabel ?? null,
+      option.description || "", option.descriptionPlacement || "below", option.icon || "",
+      option.iconKey ?? null, typeof option.renderIcon === "function", option.disabled === true,
+      option.danger === true, option.separatorBefore === true, option.footer === true,
+      option.checkable === true, option.selected === true, option.checkmark ?? null,
+      !!option.submenu, option.submenuKey ?? null
+    ])
+  ]);
+  // 后台刷新（如输入区“+”菜单随 updateComposer 同步、侧栏右键菜单随侧栏刷新）在选项未变化时原位保留按钮节点，
+  // 同步最新回调引用但不调用 list.replaceChildren()，避免鼠标 hover 高亮重放 150ms 过渡闪烁。
+  if (skipUnchanged && activePopup.renderSignature === renderSignature
+      && Array.isArray(activePopup.choiceNodes) && activePopup.choiceNodes.length === choices.length
+      && activePopup.choiceNodes.every(node => list.contains(node))) {
+    activePopup.choices = choices;
+    choices.forEach((option, index) => {
+      const node = activePopup.choiceNodes[index];
+      node._popupOption = option;
+      if (submenu && submenu.value === node.dataset.value) {
+        if (node.disabled || submenu.key !== option.submenuKey || !option.submenu) closePopupSubmenu();
+        else {
+          submenu.source = node; submenu.option = option;
+          // 父项保持原位时，若当前已展开静态数组子菜单，同步核对子菜单内容签名并原位更新。
+          if (Array.isArray(option.submenu)) renderPopupSubmenu(activePopup, submenu, option.submenu, { skipUnchanged: true });
+        }
+      }
+    });
+    if (submenu && activePopup.submenu === submenu && !list.contains(submenu.source)) closePopupSubmenu();
+    fitPopup();
+    return;
+  }
+  const listScroll = list.scrollTop, optionsScroll = list.querySelector(".popup-options")?.scrollTop;
+  const restoreFocus = searchFocusRemoved || list.contains(document.activeElement);
+  const focused = restoreFocus ? document.activeElement.dataset.value : null;
+  activePopup.choices = choices;
+  activePopup.renderSignature = renderSignature;
+  const choiceNodes = [];
+  activePopup.choiceNodes = choiceNodes;
+  list.replaceChildren();
   list.classList.toggle("has-footer", hasFooter);
   const options = hasFooter ? element("div", "popup-options") : list;
   if (hasFooter) list.append(options);
@@ -198,35 +234,41 @@ export function renderPopup() {
     if (option.separatorBefore) {
       (option.footer ? list : options).append(createMenuSeparator("popup-separator"));
     }
-    const node = createMenuItem({
+    let node;
+    node = createMenuItem({
       ...option, selected: trigger.selectOptions ? trigger.value === option.value : option.checkable ? !!option.selected : null,
       role: trigger.selectOptions ? "option" : option.checkable ? "menuitemcheckbox" : "menuitem",
       submenu: !!option.submenu, labelClassName: "popup-option-label",
       className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
       action: () => {
+        const current = node._popupOption || option;
         if (trigger.disabled || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
-        if (option.submenu) { openPopupSubmenu(node, option, true); return; }
+        if (current.submenu) { openPopupSubmenu(node, current, true); return; }
         // 实例多选菜单允许连续选择；旧菜单节点的迟到点击不能覆盖重绘后的选择状态。
-        if (trigger.selectOptions || !option.keepOpen) closePopup(true);
+        if (trigger.selectOptions || !current.keepOpen) closePopup(true);
         if (trigger.selectOptions) {
-          commitSelection(trigger, option.value);
-        } else void option.action();
+          commitSelection(trigger, current.value);
+        } else void current.action();
       }
     });
+    node._popupOption = option;
+    choiceNodes.push(node);
     node.tabIndex = -1;
     node.onfocus = () => {
       if (!activePopup) return;
-      activePopup.index = choices.indexOf(option);
+      activePopup.index = activePopup.choices.indexOf(node._popupOption || option);
       if (activePopup.submenu && activePopup.submenu.value !== node.dataset.value) closePopupSubmenu();
     };
     node.dataset.value = option.value ?? option.label;
     node.onpointerenter = event => {
+      const current = node._popupOption || option;
       if (event.pointerType === "touch" || node.disabled || activePopup?.trigger !== trigger) return;
       clearTimeout(activePopup.submenuTimer);
       // 子菜单稍延后展开，允许指针从父项斜向移入子菜单，避免掠过其他父项时立即切走。
       activePopup.submenuTimer = setTimeout(() => {
         if (activePopup?.trigger !== trigger || !list.contains(node)) return;
-        if (option.submenu) openPopupSubmenu(node, option);
+        const latest = node._popupOption || current;
+        if (latest.submenu) openPopupSubmenu(node, latest);
         else if (activePopup.submenu) closePopupSubmenu();
       }, 120);
     };
@@ -396,20 +438,41 @@ async function loadPopupSubmenu(popup, submenu) {
   }
 }
 
-function renderPopupSubmenu(popup, submenu, choices) {
+function renderPopupSubmenu(popup, submenu, choices, { skipUnchanged = false } = {}) {
   if (activePopup !== popup || popup.submenu !== submenu) return;
+  const subSignature = JSON.stringify(choices.map(option => [
+    option.value ?? option.label, option.label || "", option.accessibleLabel ?? null,
+    option.description || "", option.descriptionPlacement || "below", option.icon || "",
+    option.iconKey ?? null, typeof option.renderIcon === "function", option.disabled === true,
+    option.danger === true, option.keepOpen === true
+  ]));
+  // 父菜单后台同步时，子菜单内容未变则保留按钮节点并更新最新回调，避免悬停子菜单项闪烁。
+  if (skipUnchanged && submenu.renderSignature === subSignature
+      && Array.isArray(submenu.choiceNodes) && submenu.choiceNodes.length === choices.length
+      && submenu.choiceNodes.every(node => submenu.list.contains(node))) {
+    choices.forEach((option, index) => { submenu.choiceNodes[index]._popupSubOption = option; });
+    fitPopupSubmenu();
+    return;
+  }
   const scrollTop = submenu.list.scrollTop;
   const focused = submenu.list.contains(document.activeElement) ? document.activeElement.dataset.value : null;
+  submenu.renderSignature = subSignature;
+  const choiceNodes = [];
+  submenu.choiceNodes = choiceNodes;
   submenu.list.replaceChildren();
   if (!choices.length) submenu.list.append(createMenuEmpty("暂无可用选项", "popover-empty"));
   for (const option of choices) {
-    const node = createMenuItem({ ...option, labelClassName: "popup-option-label",
+    let node;
+    node = createMenuItem({ ...option, labelClassName: "popup-option-label",
       className: `popup-option${option.danger ? " popup-option-danger" : ""}`, action: () => {
+        const current = node._popupSubOption || option;
         if (activePopup !== popup || popup.submenu !== submenu || node.disabled || !submenu.list.contains(node)) return;
-        if (!option.keepOpen) closePopup(true);
-        void option.action?.();
+        if (!current.keepOpen) closePopup(true);
+        void current.action?.();
       }
     });
+    node._popupSubOption = option;
+    choiceNodes.push(node);
     node.tabIndex = -1;
     node.dataset.value = option.value ?? option.label; node.setAttribute("role", "menuitem");
     submenu.list.append(node);

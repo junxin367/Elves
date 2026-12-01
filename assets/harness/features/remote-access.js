@@ -1482,29 +1482,71 @@ export function mountRemoteAccessPage(root) {
     generateKeyButton.disabled = busy;
     saveKeyButton.disabled = busy || !keyDirty || !keyValue.trim();
 
-    // 设备列表
+    // 设备列表：每 5s/500ms 轮询刷新时按设备 id 原位复用行与“撤销”按钮，避免销毁重建引发 hover 闪烁。
     const devices = Array.isArray(status?.devices) ? status.devices : [];
-    devicesList.replaceChildren();
+    const deviceNodes = devicesList._deviceNodes || (devicesList._deviceNodes = new Map());
     if (!devices.length) {
-      devicesList.append(element("p", "remote-access-hint", "尚无已授权设备。"));
+      deviceNodes.clear();
+      const empty = devicesList.children.length === 1
+        && devicesList.children[0].classList?.contains("remote-access-hint")
+        ? devicesList.children[0] : null;
+      if (!empty || empty.textContent !== "尚无已授权设备。")
+        devicesList.replaceChildren(element("p", "remote-access-hint", "尚无已授权设备。"));
     } else {
       const oneYearLater = Date.now() + 365 * 24 * 3600 * 1000;
-      for (const device of devices) {
-        const row = element("div", "remote-access-device");
-        const deviceIcon = icon("smartphone");
-        const info = element("div", "remote-access-device-info");
+      const desiredRows = [];
+      const seenKeys = new Set();
+      for (let index = 0; index < devices.length; index++) {
+        const device = devices[index];
+        const key = device.id || `idx:${index}:${device.name || ""}`;
+        seenKeys.add(key);
+        const name = device.name || "未命名设备";
         const expiryText = device.expiresAtMs > oneYearLater ? "长期有效" : formatDateTime(device.expiresAtMs);
-        info.append(
-          element("strong", "", device.name || "未命名设备"),
-          element("small", "", `到期：${expiryText} · 最近访问：${formatDateTime(device.lastSeenAtMs)}`)
-        );
-        const revokeButton = createButton({
-          label: "撤销", accessibleLabel: `撤销 ${device.name || "设备"} 授权`, icon: "trash",
-          variant: "text", size: "sm", className: "remote-device-revoke",
-          disabled: busy, onClick: () => void revokeDevice(device),
-        });
-        row.append(deviceIcon, info, revokeButton);
-        devicesList.append(row);
+        const metaText = `到期：${expiryText} · 最近访问：${formatDateTime(device.lastSeenAtMs)}`;
+        const revokeLabel = `撤销 ${device.name || "设备"} 授权`;
+        let entry = deviceNodes.get(key);
+        if (!entry) {
+          const row = element("div", "remote-access-device");
+          const deviceIcon = icon("smartphone");
+          const info = element("div", "remote-access-device-info");
+          const nameNode = element("strong", "", name);
+          const metaNode = element("small", "", metaText);
+          info.append(nameNode, metaNode);
+          const current = { device };
+          const revokeButton = createButton({
+            label: "撤销", accessibleLabel: revokeLabel, icon: "trash",
+            variant: "text", size: "sm", className: "remote-device-revoke",
+            disabled: busy, onClick: () => void revokeDevice(current.device),
+          });
+          row.append(deviceIcon, info, revokeButton);
+          entry = { row, nameNode, metaNode, revokeButton, current };
+          deviceNodes.set(key, entry);
+        } else {
+          entry.current.device = device;
+          if (entry.nameNode.textContent !== name) entry.nameNode.textContent = name;
+          if (entry.metaNode.textContent !== metaText) entry.metaNode.textContent = metaText;
+          if (entry.revokeButton.getAttribute("aria-label") !== revokeLabel)
+            entry.revokeButton.setAttribute("aria-label", revokeLabel);
+          entry.revokeButton.disabled = busy;
+        }
+        desiredRows.push(entry.row);
+      }
+      for (const [key, entry] of deviceNodes) {
+        if (!seenKeys.has(key)) {
+          if (typeof devicesList.removeChild === "function" && devicesList.children.includes(entry.row)) devicesList.removeChild(entry.row);
+          else entry.row.remove?.();
+          deviceNodes.delete(key);
+        }
+      }
+      if (typeof devicesList.insertBefore === "function" && typeof devicesList.removeChild === "function") {
+        const keep = new Set(desiredRows);
+        for (const child of [...devicesList.children]) if (!keep.has(child)) devicesList.removeChild(child);
+        for (let index = 0; index < desiredRows.length; index++) {
+          const next = desiredRows[index], current = devicesList.children[index] || null;
+          if (current !== next) devicesList.insertBefore(next, current);
+        }
+      } else {
+        devicesList.replaceChildren(...desiredRows);
       }
     }
 

@@ -221,25 +221,34 @@ export function sidebarRecentDateGroups(items, now = Date.now()) {
   return [...groups, history];
 }
 export function markSidebarThreadReadLocally(id, value = sidebar) {
-  if (!value || typeof id !== "string" || !id) return;
+  if (!value || typeof id !== "string" || !id) return false;
+  let changed = false;
   const parents = new Set((value.unreadSideThreads || [])
     .filter(item => item.id === id).map(item => item.parentThreadId));
-  if (Array.isArray(value.unreadSideThreads))
+  if (Array.isArray(value.unreadSideThreads)) {
+    const before = value.unreadSideThreads.length;
     value.unreadSideThreads = value.unreadSideThreads.filter(item => item.id !== id);
+    if (value.unreadSideThreads.length !== before) changed = true;
+  }
   const update = item => {
     // 用户要求读完侧边后消除所属主会话的蓝点；同一父会话还有其它未读侧边时继续保留。
-    if (item && parents.has(item.id) && item.sideThreadAttention)
-      item.sideThreadAttention = { ...item.sideThreadAttention,
-        unread: value.unreadSideThreads.some(side => side.parentThreadId === item.id) };
+    if (item && parents.has(item.id) && item.sideThreadAttention) {
+      const nextUnread = value.unreadSideThreads.some(side => side.parentThreadId === item.id);
+      if (item.sideThreadAttention.unread !== nextUnread) changed = true;
+      item.sideThreadAttention = { ...item.sideThreadAttention, unread: nextUnread };
+    }
     if (!item || item.id !== id) return;
+    if (item.hasUnreadTurn === true) changed = true;
     item.hasUnreadTurn = false;
     if (item.priority?.attentionState === "unread") {
+      changed = true;
       item.priority = { ...item.priority, attentionState: item.priority.active === true ? "active" : "idle" };
     }
   };
   value.recent.forEach(update);
   value.pinnedThreads.forEach(update);
   value.projects.forEach(project => project.threads.forEach(update));
+  return changed;
 }
 export function sidebarAttentionState(item) {
   return sessionAttentionState(item);

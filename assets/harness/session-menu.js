@@ -129,6 +129,13 @@ export function mountSessionMenu({
       times.length = 0; mutationButtons.clear();
       if (opened) close(false, authorizationChanged);
       menu.replaceChildren();
+      const domCache = menu._sessionMenuCache;
+      if (domCache) {
+        domCache.toolsGroup = null; domCache.toolButtons.clear();
+        domCache.backgroundList = null; domCache.backgroundCountNode = null; domCache.backgroundRows.clear();
+      }
+      if (typeof backgroundGroup !== "undefined") backgroundGroup = null;
+      if (typeof backgroundTimes !== "undefined") backgroundTimes.length = 0;
       if (menu.dataset) delete menu.dataset.renderSignature;
     }
     context = next;
@@ -339,41 +346,105 @@ export function mountSessionMenu({
     if (opened && renderChanges && changed) renderBackgroundTasks();
     else if (opened) updateBackgroundTimes();
   }
-  function renderBackgroundTasks() {
-    backgroundGroup?.remove(); backgroundGroup = null; backgroundTimes.length = 0;
+  function renderBackgroundTasks({ attach = true } = {}) {
+    backgroundTimes.length = 0;
+    const domCache = menu._sessionMenuCache || (menu._sessionMenuCache = {
+      toolsGroup: null, toolButtons: new Map(),
+      backgroundList: null, backgroundCountNode: null, backgroundRows: new Map()
+    });
     // 没有运行任务时隐藏整个分组。点真实任务直接看详情；旧数量摘要没有任务身份，不作为按钮。
-    if (!backgroundItems.length) { if (opened) fit(); return; }
-    const group = section("后台任务");
-    backgroundGroup = group;
-    group.classList.add("session-related-menu-background");
-    const count = backgroundTaskCount(backgroundItems);
-    if (count != null) group.querySelector(".session-related-menu-group-header")
-      .append(element("span", "session-related-menu-background-count", String(count)));
-    const list = element("div", "session-related-menu-background-list");
-    list.setAttribute("role", "list"); list.setAttribute("aria-label", "后台任务");
-    for (const item of backgroundItems) {
-      const interactive=typeof openTask==="function" && Array.isArray(backgroundSource);
-      const row = element(interactive?"button":"div", "session-related-menu-item session-related-menu-background-task");
-      if(interactive){
-        const expected=backgroundScope;row.type="button";row.tabIndex=-1;row.setAttribute("role","menuitem");
-        row.dataset.menuKey=`task:${item.id}`;
-        row.addEventListener("click",event=>{
-          event.preventDefault();event.stopPropagation();syncBackgroundTasks();
-          if(!row.isConnected||expected!==backgroundScope||!backgroundItems.some(r=>r.id===item.id))return;
-          openTask({id:item.id,name:item.name});
-        });
-      }else row.setAttribute("role", "listitem");
-      row.append(icon(item.icon));
-      const name = element("span", "session-related-menu-name", item.name);
-      name.title = item.name;
-      const time = element("span", "session-related-menu-time");
-      time.title = finiteTime(item.elapsedMs) ? "执行时间" : "未获取到任务开始时间";
-      row.append(name, time); list.append(row); backgroundTimes.push({ node: time, id: item.id });
+    if (!backgroundItems.length) {
+      backgroundGroup?.remove();
+      backgroundGroup = null;
+      domCache.backgroundList = null; domCache.backgroundCountNode = null; domCache.backgroundRows.clear();
+      if (attach && opened) fit();
+      return null;
     }
-    group.append(list);
-    menu.insertBefore(group, menu.children[1] || null);
-    updateBackgroundTimes();
-    if (opened) fit();
+    if (!backgroundGroup) {
+      backgroundGroup = section("后台任务", null, null);
+      backgroundGroup.classList.add("session-related-menu-background");
+      domCache.backgroundList = element("div", "session-related-menu-background-list");
+      domCache.backgroundList.setAttribute("role", "list"); domCache.backgroundList.setAttribute("aria-label", "后台任务");
+      backgroundGroup.append(domCache.backgroundList);
+    }
+    const backgroundList = domCache.backgroundList;
+    const backgroundRows = domCache.backgroundRows;
+    const count = backgroundTaskCount(backgroundItems);
+    const header = backgroundGroup.querySelector(".session-related-menu-group-header");
+    if (count != null) {
+      if (!domCache.backgroundCountNode) domCache.backgroundCountNode = element("span", "session-related-menu-background-count", String(count));
+      else if (domCache.backgroundCountNode.textContent !== String(count)) domCache.backgroundCountNode.textContent = String(count);
+      if (header && !header.contains(domCache.backgroundCountNode)) header.append(domCache.backgroundCountNode);
+    } else if (domCache.backgroundCountNode) {
+      domCache.backgroundCountNode.remove(); domCache.backgroundCountNode = null;
+    }
+    // 后台任务列表增删时按任务 id 原位复用未变化的行按钮，避免悬停其他后台任务时 hover 高亮闪烁。
+    const interactive = typeof openTask === "function" && Array.isArray(backgroundSource);
+    const desiredRows = [];
+    const seenKeys = new Set();
+    for (const item of backgroundItems) {
+      const rowKey = `${interactive ? "btn" : "div"}:${backgroundScope}:${item.id}`;
+      seenKeys.add(rowKey);
+      let entry = backgroundRows.get(rowKey);
+      if (!entry) {
+        const row = element(interactive ? "button" : "div", "session-related-menu-item session-related-menu-background-task");
+        const state = { item };
+        if (interactive) {
+          const expected = backgroundScope;
+          row.type = "button"; row.tabIndex = -1; row.setAttribute("role", "menuitem");
+          row.dataset.menuKey = `task:${item.id}`;
+          row.addEventListener("click", event => {
+            event.preventDefault(); event.stopPropagation(); syncBackgroundTasks();
+            const current = state.item;
+            if (!row.isConnected || expected !== backgroundScope || !backgroundItems.some(r => r.id === current.id)) return;
+            openTask({ id: current.id, name: current.name });
+          });
+        } else row.setAttribute("role", "listitem");
+        const iconNode = icon(item.icon);
+        const name = element("span", "session-related-menu-name", item.name);
+        name.title = item.name;
+        const time = element("span", "session-related-menu-time");
+        time.title = finiteTime(item.elapsedMs) ? "执行时间" : "未获取到任务开始时间";
+        row.append(iconNode, name, time);
+        entry = { row, iconNode, iconName: item.icon, name, time, state };
+        backgroundRows.set(rowKey, entry);
+      } else {
+        entry.state.item = item;
+        if (entry.iconName !== item.icon) {
+          const nextIcon = icon(item.icon);
+          entry.row.replaceChildren(nextIcon, entry.name, entry.time);
+          entry.iconNode = nextIcon; entry.iconName = item.icon;
+        }
+        if (entry.name.textContent !== item.name) entry.name.textContent = item.name;
+        if (entry.name.title !== item.name) entry.name.title = item.name;
+        const nextTimeTitle = finiteTime(item.elapsedMs) ? "执行时间" : "未获取到任务开始时间";
+        if (entry.time.title !== nextTimeTitle) entry.time.title = nextTimeTitle;
+      }
+      desiredRows.push(entry.row);
+      backgroundTimes.push({ node: entry.time, id: item.id });
+    }
+    for (const key of backgroundRows.keys()) if (!seenKeys.has(key)) backgroundRows.delete(key);
+    if (typeof backgroundList.insertBefore === "function" && typeof backgroundList.removeChild === "function") {
+      const keep = new Set(desiredRows);
+      for (const child of [...backgroundList.children]) if (!keep.has(child)) backgroundList.removeChild(child);
+      for (let index = 0; index < desiredRows.length; index++) {
+        const next = desiredRows[index], current = backgroundList.children[index] || null;
+        if (current !== next) backgroundList.insertBefore(next, current);
+      }
+    } else {
+      backgroundList.replaceChildren(...desiredRows);
+    }
+    if (attach) {
+      if (backgroundGroup.parentElement !== menu) {
+        if (typeof menu.insertBefore === "function") menu.insertBefore(backgroundGroup, menu.children[1] || null);
+        else menu.append(backgroundGroup);
+      }
+      updateBackgroundTimes();
+      if (opened) fit();
+    } else {
+      updateBackgroundTimes();
+    }
+    return backgroundGroup;
   }
   function invoke(callback, args, expected, mutation = false, onSuccess, { keepMenu = false } = {}) {
     if (!owns(expected) || mutation && !canMutate(context) || typeof callback !== "function") return;
@@ -400,7 +471,7 @@ export function mountSessionMenu({
     if (item) bindSideThread(node, item, expected);
     return node;
   }
-  function section(label, action = null) {
+  function section(label, action = null, target = menu) {
     const group = element("section", "session-related-menu-group");
     group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
     const heading = element("div", "session-related-menu-heading", label);
@@ -409,7 +480,8 @@ export function mountSessionMenu({
     header.append(heading);
     if (action) header.append(action);
     group.append(header);
-    menu.append(group);
+    if (Array.isArray(target)) target.push(group);
+    else if (target) target.append(group);
     return group;
   }
   function menuButtons(root = menu) {
@@ -442,30 +514,55 @@ export function mountSessionMenu({
     const previousKey = menu.contains(document.activeElement) ? document.activeElement.dataset.menuKey : null;
     // 手机转为 PC 布局时，浏览器入口会移除；原焦点回到相邻的文件入口，避免键盘焦点落到页面外。
     const focusedKey = previousKey === "browser" && desktop() ? "files" : previousKey;
-    cancelPress(); hideContext(); times.length = 0; mutationButtons.clear(); menu.replaceChildren();
+    cancelPress(); hideContext(); times.length = 0; mutationButtons.clear();
     if (menu.dataset) menu.dataset.renderSignature = renderSignature;
-    backgroundGroup = null; backgroundTimes.length = 0;
     syncBackgroundTasks(false);
-    const tools = element("div", "session-related-menu-group");
-    menu.append(tools);
-    layer.classList.toggle("session-menu-pinned", pinned());
-    const changes = itemButton("变更", openChanges, []);
-    changes.dataset.menuKey = "changes"; tools.append(changes);
-    const files = itemButton("文件", openFiles, []);
-    files.dataset.menuKey = "files"; tools.append(files);
+    // 顶部固定工具按钮组（变更/文件/浏览器/任务记录）按 menuKey 原位复用，
+    // 即使下方子智能体或侧边列表变化触发重绘，也不会销毁正在悬停的固定入口按钮。
+    const reconcileChildren = (parent, desired) => {
+      if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
+        parent.replaceChildren(...desired);
+        return;
+      }
+      const keep = new Set(desired);
+      for (const child of [...parent.children]) if (!keep.has(child)) parent.removeChild(child);
+      for (let index = 0; index < desired.length; index++) {
+        const next = desired[index], current = parent.children[index] || null;
+        if (current !== next) parent.insertBefore(next, current);
+      }
+    };
+    const domCache = menu._sessionMenuCache || (menu._sessionMenuCache = {
+      toolsGroup: null, toolButtons: new Map(),
+      backgroundList: null, backgroundCountNode: null, backgroundRows: new Map()
+    });
+    if (!domCache.toolsGroup) domCache.toolsGroup = element("div", "session-related-menu-group");
+    const toolsGroup = domCache.toolsGroup;
+    const reuseTool = (key, label, callback) => {
+      let node = domCache.toolButtons.get(key);
+      if (!node) {
+        node = itemButton(label, callback, []);
+        node.dataset.menuKey = key;
+        domCache.toolButtons.set(key, node);
+      }
+      return node;
+    };
+    const desiredTools = [
+      reuseTool("changes", "变更", openChanges),
+      reuseTool("files", "文件", openFiles),
+    ];
     // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。
-    if (!desktop()) {
-      const browser = itemButton("浏览器", openBrowser, []);
-      browser.dataset.menuKey = "browser"; tools.append(browser);
-    }
+    if (!desktop()) desiredTools.push(reuseTool("browser", "浏览器", openBrowser));
     // 用户要求窄屏会话菜单的“任务记录”紧随“浏览器”，并保留原有会话与能力条件。
-    if(!desktop() && typeof openTaskRecords==="function" && context?.threadId && context.taskRecordsAvailable!==false){
-      const records=itemButton("任务记录",openTaskRecords,[]);records.dataset.menuKey="task-records";tools.append(records);
-    }
-    renderBackgroundTasks();
+    if (!desktop() && typeof openTaskRecords === "function" && context?.threadId && context.taskRecordsAvailable !== false)
+      desiredTools.push(reuseTool("task-records", "任务记录", openTaskRecords));
+    reconcileChildren(toolsGroup, desiredTools);
+    const menuChildren = [toolsGroup];
+    layer.classList.toggle("session-menu-pinned", pinned());
+    const bgGroup = renderBackgroundTasks({ attach: false });
+    if (bgGroup) menuChildren.push(bgGroup);
     // 旧后台未声明独立能力时继续置灰；新后台的子智能体和侧边会话分别受控，不展示禁用能力的旧缓存。
     if (context?.subagentsEnabled === false && context?.sideThreadsEnabled === false) {
-      const subagents = section("子智能体");
+      const subagents = section("子智能体", null, menuChildren);
       subagents.classList.add("session-related-menu-disabled");
       subagents.setAttribute("aria-disabled", "true");
       const create = itemButton("新建侧边会话", null, []);
@@ -473,10 +570,12 @@ export function mountSessionMenu({
       create.classList.add("session-related-menu-heading-action");
       create.setAttribute("aria-label", "新建侧边会话");
       create.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-      const sides = section("侧边会话", create);
+      const sides = section("侧边会话", create, menuChildren);
       sides.classList.add("session-related-menu-disabled");
       sides.setAttribute("aria-disabled", "true");
-      if (focusedKey) menuButtons().find(node => node.dataset.menuKey === focusedKey)?.focus();
+      reconcileChildren(menu, menuChildren);
+      if (focusedKey && !menu.contains(document.activeElement))
+        menuButtons().find(node => node.dataset.menuKey === focusedKey)?.focus();
       if (opened) fit();
       menu.scrollTop = scrollTop;
       return;
@@ -489,7 +588,7 @@ export function mountSessionMenu({
     toggleSubagents.dataset.menuKey = "toggle-subagents";
     toggleSubagents.disabled = !entry;
     toggleSubagents.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8.5 7 7 7-7"/></svg>';
-    const subagents = section("子智能体", toggleSubagents);
+    const subagents = section("子智能体", toggleSubagents, menuChildren);
     const subagentHeader = subagents.querySelector(".session-related-menu-group-header");
     subagentHeader.classList.add("session-related-menu-collapsible-header");
     const subagentContents = element("div", "session-related-menu-subagents");
@@ -562,7 +661,7 @@ export function mountSessionMenu({
       subagentContents.append(status);
     }
     } else {
-      const disabled = section("子智能体");
+      const disabled = section("子智能体", null, menuChildren);
       disabled.classList.add("session-related-menu-disabled");
       disabled.setAttribute("aria-disabled", "true");
     }
@@ -577,7 +676,7 @@ export function mountSessionMenu({
       create.setAttribute("aria-keyshortcuts", mac ? "Meta+Alt+S" : "Control+Alt+S");
     }
     create.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-    const sides = section("侧边会话", create);
+    const sides = section("侧边会话", create, menuChildren);
     // 只展示当前运行方式明确支持的侧边会话；旧后台或切换模式后的旧缓存不能开放写操作。
     if (context?.sideThreadsEnabled === false) {
       sides.classList.add("session-related-menu-disabled");
@@ -613,10 +712,11 @@ export function mountSessionMenu({
     else if (!context.connected) status = data ? "当前离线，显示上次记录" : "当前离线，连接后读取相关会话";
     if (status) {
       const note = element("p", "session-related-menu-status", status);
-      note.setAttribute("role", "status"); menu.append(note);
+      note.setAttribute("role", "status"); menuChildren.push(note);
     }
+    reconcileChildren(menu, menuChildren);
     updatePermissions(); updateTimes();
-    if (focusedKey) {
+    if (focusedKey && !menu.contains(document.activeElement)) {
       menuButtons().find(node => node.dataset.menuKey === focusedKey)?.focus();
     }
     if (opened) fit();

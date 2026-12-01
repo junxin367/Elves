@@ -109,10 +109,16 @@ export function renderApprovals() {
     [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === thread?.id)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
   if (signature === approvalSignature) return;
+  const hadSignature = approvalSignature !== null;
   setApprovalSignature(signature);
+  // 切换普通无审批会话时 thread?.id 会先置空再变为新会话；仅当待处理请求归属或内容实际变化（或首次渲染）时
+  // 才同步主侧栏，避免单次切换会话额外触发两次无意义的侧栏重绘。
+  const sidebarRequestsSignature = JSON.stringify([session?.device.id, requests.length ? thread?.id : null, requests]);
+  const sidebarNeedsUpdate = !hadSignature || root._approvalSidebarSignature !== sidebarRequestsSignature;
+  root._approvalSidebarSignature = sidebarRequestsSignature;
   // AGY 表单出现和消失时立即更新引导按钮，不能等下一条队列或正文事件才禁用/恢复。
   if (thread?.backend === "antigravity") renderQueueArea();
-  renderSidebar();
+  if (sidebarNeedsUpdate) renderSidebar();
   approvalResizeObserver?.disconnect(); setApprovalResizeObserver(null);
   const previousCards = new Map([...root.children].filter(card => card.remoteRequestSignature)
     .map(card => [card.remoteRequestSignature, card]));

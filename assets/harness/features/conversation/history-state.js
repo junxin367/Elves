@@ -76,9 +76,13 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId) {
   if (!Array.isArray(plan) || !plan.length) return null;
   const key = `${selectedId || ""}:${expansionId || turnId || ""}`;
   const existing = turnPlanNodes.get(key);
+  const planSignature = JSON.stringify(plan.map(step => [step.status || "", step.step || ""]));
   const block = existing?.block || element("details", "turn-plan-block");
   // 用户要求所有实例的任务列表默认保持收起状态；仅在用户主动展开并记录为 true 时保持展开。
-  block.open = turnPlanExpansion.get(key) === true;
+  const nextOpen = turnPlanExpansion.get(key) === true;
+  if (block.open !== nextOpen) block.open = nextOpen;
+  // 流式输出期间高频重渲染正文时，任务列表内容未变则跳过重建标题图标与明细节点，避免悬停/滚动闪烁。
+  if (existing && existing.planSignature === planSignature) return block;
   const title = existing?.title || element("summary", "turn-plan-title");
   title.textContent = renderTurnPlanTitle(plan).textContent;
   title.title = "展开或收起任务清单";
@@ -86,7 +90,8 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId) {
   chevron.classList.add("turn-plan-chevron");
   title.append(chevron);
   const list = existing?.list || element("ul", "turn-plan");
-  const view = existing || { block, title, list, scrollTop: 0, followLatest: true, restorePending: false };
+  const view = existing || { block, title, list, scrollTop: 0, followLatest: true, restorePending: false, planSignature: "" };
+  view.planSignature = planSignature;
   if (!existing) {
     block.append(title, list);
     // 用户要求默认看到底部待办；切换会话会让离线节点的 scrollTop 归零，因此独立保存位置，

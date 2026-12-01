@@ -31,14 +31,21 @@ export function syncRelatedModelDisplay(value = currentThreadDisplay()) {
   const effort = subagent && typeof value?.reasoningEffort === "string" ? value.reasoningEffort.trim() : "";
   node.hidden = !model;
   if (!model) {
-    node.replaceChildren(); node.removeAttribute("title"); node.removeAttribute("aria-label");
+    if (node.dataset?.relatedModelSig !== "") {
+      if (node.dataset) node.dataset.relatedModelSig = "";
+      node.replaceChildren(); node.removeAttribute("title"); node.removeAttribute("aria-label");
+    }
     return;
   }
   const name = transcriptModelName(model), effortLabel = effortLabels[effort] || effort;
-  node.replaceChildren(element("span", "related-session-model-name", name));
-  if (effortLabel) node.append(element("span", "related-session-model-effort", effortLabel));
   const description = `模型：${model}${name === model ? "" : `（${name}）`}`
     + `${effortLabel ? ` · 推理等级：${effortLabel}` : ""}`;
+  const sig = JSON.stringify([name, effortLabel, description]);
+  // 流式 updateComposer 期间顶栏关联模型未变化时不重建子节点，避免干扰原生悬停提示。
+  if (node.dataset?.relatedModelSig === sig) return;
+  if (node.dataset) node.dataset.relatedModelSig = sig;
+  node.replaceChildren(element("span", "related-session-model-name", name));
+  if (effortLabel) node.append(element("span", "related-session-model-effort", effortLabel));
   node.title = description; node.setAttribute("aria-label", description);
 }
 export function renderOutcomeMarker(value = thread) {
