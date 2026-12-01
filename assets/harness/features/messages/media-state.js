@@ -11,12 +11,13 @@ import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
+import { activePopup, closePopup } from "../../ui/popup.js";
 import { enableImagePreviewZoom } from "../../ui/image-zoom.js";
 import { pageLeaving, selectedId, selectionVersion, session, turns } from "../../core/state.js";
 import { followMessages, renderedItems } from "../conversation/history-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { rememberTransientHistory } from "../session/related.js";
-import { composerScroll } from "../shell-state.js";
+import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
 
 export const messageImageMediaReads = new WeakMap(), messageImageRefreshes = new Map();
 export let messageImageReadSequence = 0;
@@ -25,20 +26,22 @@ export let markdownRenderVersion = 0;
 export function setMarkdownRenderVersion(value) { return markdownRenderVersion = value; }
 let mermaidScanPending = false;
 export function openImagePreview(link, image) {
-  const source = link.getAttribute("href") || image.originalImageSource || image.getAttribute("src") || "";
+  const source = link?.getAttribute?.("href") || image?.originalImageSource || image?.getAttribute?.("src") || "";
   const remoteSource = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(source);
   const desktopSource = source.startsWith("/api/desktop/input-files/") && desktopImagePattern.test(source);
+  // 工作区文件图片使用同源受权 /api/workspace/media/<64hex>，不经远程媒体第二线路，直接复用本组件整页预览。
+  const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source);
   const inlineSource = safeInlineImageSource(source, { allowSvg: true });
-  if (!remoteSource && !desktopSource && !inlineSource) return;
-  // 用户要求 PC 侧边图片与主会话一样覆盖 Elves 可视区域，本机暂存原图也必须转交主页面。
+  if (!remoteSource && !desktopSource && !workspaceSource && !inlineSource) return;
+  // 用户要求 PC 侧边图片与主会话一样覆盖 Elves 可视区域，本机暂存原图与工作区受权图片也必须转交主页面。
   // 只传已校验的原图地址；主页面继续核对来源 iframe，图片读取保留本机设备授权校验。
-  if (requestWorkspaceMediaPreview({ kind: "image", source: remoteSource || desktopSource ? source : inlineSource, name: image.alt || "图片" })) return;
+  if (requestWorkspaceMediaPreview({ kind: "image", source: remoteSource || desktopSource || workspaceSource ? source : inlineSource, name: image?.alt || "图片" })) return;
   $("#image-preview-dialog")?.close();
   rememberTransientHistory();
   const trigger = link;
   const dialog = element("dialog", "image-preview-dialog media-preview-loading");
   dialog.id = "image-preview-dialog";
-  dialog.setAttribute("aria-label", image.alt || "图片预览");
+  dialog.setAttribute("aria-label", image?.alt || "图片预览");
   dialog.setAttribute("aria-busy", "true");
   const panel = element("figure", "image-preview-panel");
   const close = button("", "关闭图片预览", () => dialog.close(), "image-preview-close");
@@ -59,7 +62,7 @@ export function openImagePreview(link, image) {
   viewport.setAttribute("role", "group");
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
   viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
-  const caption = element("figcaption", "image-preview-caption", image.alt || "图片");
+  const caption = element("figcaption", "image-preview-caption", image?.alt || "图片");
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   let disposeZoom = null, presenting = false, loadingTimer = null;
   preview.draggable = false;
@@ -83,39 +86,52 @@ export function openImagePreview(link, image) {
     focusControl(close);
     loading.remove();
   };
-  const present = async () => {
-    if (presenting || !dialog.open || !preview.complete || !preview.naturalWidth || !preview.naturalHeight) return;
+  const showUnavailable = () => {
+    presenting = true;
+    disposeZoom?.(); disposeZoom = null;
+    viewport.textContent = "图片不可用，请关闭后重试";
+    viewport.classList.add("image-preview-unavailable");
+    caption.textContent = `图片不可用：${image?.alt || "附件"}`;
+    finishLoading();
+  };
+  const present = async ({ fromLoad = false } = {}) => {
+    if (presenting || !dialog.open || !preview.complete) return;
+    if (!preview.naturalWidth || !preview.naturalHeight) {
+      // 无自然尺寸的图片（如无显式宽高且无 viewBox 的 SVG）加载后进入不可预览错误态，避免弹窗永久卡在加载中。
+      if (fromLoad) showUnavailable();
+      return;
+    }
     presenting = true;
     try { await preview.decode(); } catch {}
     if (!dialog.open) return;
+    if (!preview.naturalWidth || !preview.naturalHeight) {
+      showUnavailable();
+      return;
+    }
     layout.resize();
     initializeZoom();
     finishLoading();
   };
-  preview.onload = present;
+  preview.onload = () => void present({ fromLoad: true });
   if (remoteSource) preview.crossOrigin = "anonymous";
   preview.originalImageSource = source;
-  preview.alt = image.alt || "图片预览"; preview.src = desktopSource ? source : remoteMediaUrl(remoteSource ? source : inlineSource);
-  bindImageContextMenu(preview, preview, { host: document.body });
-  preview.onerror = () => {
-    disposeZoom?.();
-    viewport.textContent = "图片不可用，请关闭后重试";
-    viewport.classList.add("image-preview-unavailable");
-    caption.textContent = `图片不可用：${image.alt || "附件"}`;
-    finishLoading();
-  };
+  preview.alt = image?.alt || "图片预览"; preview.src = desktopSource || workspaceSource ? source : remoteMediaUrl(remoteSource ? source : inlineSource);
+  // 模态 dialog 会把外部节点置为 inert，右键弹层不能挂到 document.body；留空 host 由 popup.js 挂入当前 dialog 并走 popover top-layer，兼顾可点击与不被裁剪。
+  bindImageContextMenu(preview, preview);
+  preview.onerror = showUnavailable;
   viewport.append(preview);
   panel.append(close, viewport, caption); dialog.append(panel, loading); document.body.append(dialog);
   const disposeDismiss = bindMediaPreviewDismiss(dialog, preview, viewport);
   dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
   dialog.onclose = () => {
+    if (activePopup && (activePopup.trigger === preview || dialog.contains(activePopup.node))) closePopup();
     clearTimeout(loadingTimer);
     disposeDismiss();
     layout.dispose();
     disposeZoom?.();
     dialog.remove();
     document.body.classList.toggle("modal-open", !!document.querySelector("dialog[open]"));
-    if (trigger.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
+    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
   };
   document.body.classList.add("modal-open");
   dialog.showModal();
@@ -171,10 +187,19 @@ export function scheduleMermaidBlocks() {
     if (!root?.isConnected) return;
     renderMermaidBlocks(root, () => {
       if (version === selectionVersion && root === $("#messages") && root.isConnected
-          && followMessages && !composerScroll?.collapsed) root.scrollTop = root.scrollHeight;
+          && followMessages && !composerScroll?.collapsed) {
+        const beforeTop = root.scrollTop;
+        root.scrollTop = root.scrollHeight;
+        if (Math.abs(root.scrollTop - beforeTop) >= 0.5)
+          messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+      }
     }, change => {
       if (version === selectionVersion && root === $("#messages") && root.isConnected)
-        withStableMessageLayout(root, change, { follow: followMessages && !composerScroll?.collapsed });
+        withStableMessageLayout(root, change, {
+          follow: followMessages && !composerScroll?.collapsed,
+          // Mermaid 异步渲染改写 #messages.scrollTop 时通知 widthAnchor 刷新抑制窗口，避免拖拽调宽期间误解除锚点锁定。
+          onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+        });
     });
   });
 }

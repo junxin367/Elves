@@ -1,11 +1,14 @@
-// 文件标签与聊天图片共用缩放手势；以各自容器宽高适配，小图不自动放大。
+// 图片预览弹窗缩放手势：以弹窗视口可用宽高完整适配，小图不自动放大。
 export function enableImagePreviewZoom(viewport, image, containsPoint = () => true) {
   const pointers = new Map();
-  const fittedScale = () => Math.min(1, viewport.clientWidth / image.naturalWidth, viewport.clientHeight / image.naturalHeight);
+  // 以实际布局盒尺寸为准（无显式宽高的 SVG 在绝对定位下 offsetWidth 可能大于 naturalWidth），确保默认完整显示在视口内。
+  const baseWidth = () => image.offsetWidth || image.naturalWidth;
+  const baseHeight = () => image.offsetHeight || image.naturalHeight;
+  const fittedScale = () => Math.min(1, viewport.clientWidth / baseWidth(), viewport.clientHeight / baseHeight());
   let minScale = fittedScale(), scale = minScale, x = 0, y = 0;
   const render = () => {
-    const limitX = Math.max(0, (image.naturalWidth * scale - viewport.clientWidth) / 2);
-    const limitY = Math.max(0, (image.naturalHeight * scale - viewport.clientHeight) / 2);
+    const limitX = Math.max(0, (baseWidth() * scale - viewport.clientWidth) / 2);
+    const limitY = Math.max(0, (baseHeight() * scale - viewport.clientHeight) / 2);
     x = Math.max(-limitX, Math.min(limitX, x));
     y = Math.max(-limitY, Math.min(limitY, y));
     image.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${scale})`;

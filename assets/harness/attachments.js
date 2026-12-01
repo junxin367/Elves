@@ -181,11 +181,14 @@ export function mediaPreviewContainsPoint(media, viewport, clientX, clientY) {
 export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   const pointers = new Set();
   let pressed = null;
-  const background = event => !event.target.closest?.("button,input,select,textarea,a,.image-preview-caption,.video-preview-controls,.video-preview-status,.media-preview-loading-label")
+  // 右键弹层（.ui-popup）挂在 dialog 内部以避开模态 inert；点击菜单自身不视为背景，且菜单展开时首次空白点击仅关闭菜单不连带关闭预览。
+  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.video-preview-status,.media-preview-loading-label")
     && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
+  const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup")
+    || (typeof document !== "undefined" && document.getElementById?.("active-popup")));
   const down = event => {
     pointers.add(event.pointerId);
-    pressed = pointers.size === 1 && event.isPrimary !== false && event.button === 0 && background(event)
+    pressed = pointers.size === 1 && event.isPrimary !== false && event.button === 0 && !popupOpen() && background(event)
       ? { id: event.pointerId, x: event.clientX, y: event.clientY, released: false } : null;
   };
   const move = event => {
@@ -215,8 +218,8 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
 }
 
 export function openVideoPreview(trigger, source, poster, name, prepareAccess = () => {}, fileAccess = null) {
-  // 工作区视频有独立的项目/设备授权：只用受控同源路径，不能借正文媒体凭据或转交其他会话的标识。
-  if (fileAccess ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || poster != null
+  // 工作区视频有独立的项目/设备授权：只用受控同源路径（及可选同源封面），不能借正文媒体凭据或转交其他会话的标识。
+  if (fileAccess ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || (poster != null && poster !== `${source}/poster`)
     : !remoteVideoPattern.test(source) || poster !== `${source}/poster`) return;
   if (!fileAccess && requestWorkspaceMediaPreview({ kind: "video", source, poster, name })) return;
   const sourceRoutes = () => fileAccess ? [source] : remoteMediaCandidates(source);
@@ -239,7 +242,9 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   video.preload = "none";
   video.playsInline = true;
   video.crossOrigin = "anonymous";
-  const initialPoster = fileAccess ? null : remoteMediaCandidates(poster)[0];
+  video.disablePictureInPicture = true;
+  video.disableRemotePlayback = true;
+  const initialPoster = fileAccess ? (poster || null) : remoteMediaCandidates(poster)[0];
   if (initialPoster) video.poster = initialPoster;
   // 弹窗打开时仍然没有 src。只有下方播放按钮的点击事件可以设置 src。
   const controls = document.createElement("div");
@@ -270,8 +275,9 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   title.textContent = name;
   const cover = new Image();
   const thumbnail = trigger?.querySelector(".message-video-poster");
-  let playbackDimensions = null;
-  // 确认稿保留整页居中的预览壳，画面和控件单独等比适配。先用封面比例（未知时 16:9），不为测量提前加载视频。
+  let playbackDimensions = fileAccess?.dimensions?.width > 0 && fileAccess?.dimensions?.height > 0
+    ? { width: fileAccess.dimensions.width, height: fileAccess.dimensions.height } : null;
+  // 确认稿保留整页居中的预览壳，画面和控件单独等比适配。先用页内已确认尺寸或封面比例（未知时 16:9），不为测量提前加载视频。
   const layout = fitMediaPreview(dialog, panel, video, () => {
     if (playbackDimensions) return playbackDimensions;
     const image = cover.naturalWidth && cover.naturalHeight ? cover : thumbnail;
@@ -455,7 +461,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
   const stop = () => {
     if (closed) return;
-    fileAccess?.onStop?.(video.ended ? 0 : video.currentTime);
+    fileAccess?.onStop?.(video.ended ? 0 : (pendingSeek ?? video.currentTime));
     closed = true;
     wantsPlayback = false;
     ++attempt;
@@ -498,8 +504,20 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   dialog.showModal();
   layout.resize();
   play.focus();
-  // 文件面板的“播放视频”已是用户点击；正文封面仍需在弹窗中再点播放。
-  if (fileAccess) play.click();
+  // 文件面板点击弹窗全屏已是用户手势：正在播放或从头打开时立即续播，页内处于暂停进度时加载对应静帧避免意外出声；正文封面仍需在弹窗中再点播放。
+  if (fileAccess) {
+    if (fileAccess.autoplay === false) {
+      const selectedSource = sourceRoutes()[0];
+      if (selectedSource) {
+        candidates = [...new Set(sourceRoutes())];
+        attempted.add(selectedSource);
+        video.preload = "metadata";
+        video.src = selectedSource;
+        video.load();
+        sync();
+      }
+    } else play.click();
+  }
   return { close: () => { if (dialog.open) { stop(); dialog.close(); } } };
 }
 

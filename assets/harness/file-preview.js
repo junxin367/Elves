@@ -1,6 +1,5 @@
-import { mediaPreviewContainsPoint } from "./attachments.js";
 import { createButton } from "./ui/button.js";
-import { enableImagePreviewZoom } from "./ui/image-zoom.js";
+import { icon } from "./ui/icons.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 // 工作区预览只接受服务端声明的结构；本页不提供原文件下载，也不把远程路径当作宿主机命令。
 const tag = (name, text = "") => Object.assign(document.createElement(name), { textContent: text });
@@ -82,6 +81,7 @@ export function renderTextWindow(v, body, toolbar, load, line) {
 }
 
 const resourcePattern=/^\/api\/workspace\/media\/[a-f0-9]{64}$/u;
+const posterPattern=/^\/api\/workspace\/media\/[a-f0-9]{64}\/poster$/u;
 export const validResource=v=>typeof v.resource==="string" && resourcePattern.test(v.resource);
 const rasterData=s=>typeof s==="string" && s.length<=12*1024*1024 && /^data:image\/(?:webp|png|jpeg);base64,[a-zA-Z0-9+/=]+$/u.test(s);
 export function validFormat(v) {
@@ -143,34 +143,42 @@ export function renderUnavailableFile(v, body, { legacyLargeFile = false } = {})
   copy.append(tag("h2", "暂不支持预览此文件"), description);
   state.append(illustration, copy); body.append(state);
 }
-export function mountPicture(v, body, invalidate = () => {}) {
+export function mountPicture(v, body, invalidate = () => {}, openPreview = null) {
   const img = tag("img"); img.alt = v.path; img.className = "file-page-picture";
   if (v.kind === "pdfPage") { img.src = v.dataUrl; body.append(img); return () => img.removeAttribute("src"); }
-  // 用户要求本机与远程都直接在文件标签看图；打开文件即读取已授权原图，取消中转按钮和放大弹窗。
+  // 用户要求文件页内图片仅作静态完整展示、禁止页内滚动与滚轮缩放；点击图片后复用现有图片预览弹窗（#image-preview-dialog），
+  // PC 端弹窗覆盖整个 Harness 可视区域并完整展示图片，右键继续保留“复制图片”。
   const stage = tag("div"); stage.className = "file-preview-stage";
-  const viewport = tag("div"); viewport.className = "file-image-viewport image-preview-viewport";
-  viewport.tabIndex = 0; viewport.setAttribute("role", "group");
-  viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
-  viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
-  img.className = "image-preview-image"; img.draggable = false; img.decoding = "async";
+  const viewport = tag("div"); viewport.className = "file-image-viewport";
+  const trigger = tag("button"); trigger.type = "button"; trigger.className = "file-image-trigger";
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.setAttribute("aria-label", v.path ? `放大查看图片：${v.path}` : "放大查看图片");
+  trigger.title = v.path ? `点击查看图片：${v.path}` : "点击查看图片";
+  img.className = "file-image-preview"; img.draggable = false; img.decoding = "async";
   img.originalImageSource = v.resource;
   const status = tag("p"); status.className = "file-preview-status"; status.setAttribute("role", "status");
   const controller = new AbortController();
-  let retired = false, disposeZoom = null, attempt = 0;
+  let retired = false, ready = false, attempt = 0, activePreview = null;
+  const closePreview = () => { activePreview?.close?.(); activePreview = null; };
   const load = () => {
-    ++attempt; disposeZoom?.(); disposeZoom = null;
+    ++attempt; ready = false; closePreview();
     viewport.hidden = true; status.hidden = false; status.textContent = "正在加载图片…";
-    img.classList.remove("image-preview-ready"); img.src = v.resource;
+    img.style.removeProperty("--file-image-width"); img.style.removeProperty("--file-image-ratio");
+    img.src = v.resource;
   };
   img.onload = () => {
     if (retired) return;
-    if (!img.naturalWidth || !img.naturalHeight) { status.textContent = "无法确认图片尺寸，请重新打开文件。"; return; }
-    status.hidden = true; viewport.hidden = false;
-    disposeZoom?.(); disposeZoom = enableImagePreviewZoom(viewport, img, mediaPreviewContainsPoint);
-    img.classList.add("image-preview-ready");
+    if (!img.naturalWidth || !img.naturalHeight) {
+      ready = false; status.textContent = "无法确认图片尺寸，请重新打开文件。"; return;
+    }
+    ready = true; status.hidden = true; viewport.hidden = false;
+    // 写入自然宽高与纵横比，配合 CSS 100cqw/100cqh 让无显式宽高的 SVG 不塌陷为 0、大图完整适配且小图不放大。
+    img.style.setProperty("--file-image-width", `${img.naturalWidth}px`);
+    img.style.setProperty("--file-image-ratio", String(img.naturalWidth / img.naturalHeight));
   };
   img.onerror = async () => {
     if (retired) return;
+    ready = false; closePreview();
     const current = attempt;
     if (validResource(v)) {
       try {
@@ -183,61 +191,222 @@ export function mountPicture(v, body, invalidate = () => {}) {
     viewport.hidden = true; status.hidden = false; status.textContent = "图片载入失败，请检查线路后重试。";
     status.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: load }));
   };
-  bindImageContextMenu(viewport, img);
-  viewport.append(img); stage.append(viewport, status); body.append(stage); load();
-  return () => {
-    retired = true; controller.abort(); disposeZoom?.();
+  trigger.addEventListener("click", event => {
+    if (retired || !ready || !openPreview) return;
+    event.preventDefault(); event.stopPropagation();
+    closePreview();
+    activePreview = openPreview(trigger, img) || null;
+  });
+  bindImageContextMenu(trigger, img);
+  trigger.append(img); viewport.append(trigger); stage.append(viewport, status); body.append(stage); load();
+  const dispose = () => {
+    retired = true; ready = false; controller.abort(); closePreview();
     img.onload = img.onerror = null; img.removeAttribute("src");
   };
+  dispose.closePreview = closePreview;
+  return dispose;
 }
 export function renderArchive(v,body) {
   const list=tag("dl");list.className="file-archive-list";
   for(const item of v.items){list.append(tag("dt",item.name),tag("dd",item.directory?"目录":`${item.size.toLocaleString()} B`));}
   if(!v.count)list.append(tag("dt","空压缩包"));body.append(list);
 }
-export function mountFileMedia(v, body, view, invalidate) {
+export function mountFileMedia(v, body, view, invalidate, openVideoPreview = null) {
   const video = v.mime.startsWith("video/");
+  const posterUrl = video && typeof v.poster === "string" && posterPattern.test(v.poster)
+    && v.poster === `${v.resource}/poster` ? v.poster : "";
   const stage = tag("div"); stage.className = "file-preview-stage";
   const viewport = tag("div"); viewport.className = "file-media-viewport";
   const media = tag(video ? "video" : "audio");
-  // 用户要求播放器直接位于文件标签内，按标签剩余宽高适配；不弹窗、不自动播放，也不预取媒体正文。
+  // 用户要求文件内视频：1) 读取视频真实尺寸按真实比例（竖屏/横屏等）显示，不再默认写死横屏；
+  // 2) 未播放时展示真实封面（优先服务端缩略图，不可用时自动降级解码首帧）并始终显示居中播放按钮；
+  // 3) 保留页内直接播放与统一轻量底部控制栏，右下角唯一全屏按钮直连 #video-preview-dialog（不覆盖整个 Harness）。
   media.className = video ? "file-video-player" : "file-audio-player";
-  media.controls = true; media.preload = "none"; media.playsInline = true; media.tabIndex = 0;
+  media.controls = !video; media.preload = "none"; media.playsInline = true; media.tabIndex = 0;
   media.setAttribute("aria-label", `${video ? "视频" : "音频"}：${v.path}`);
   media.disablePictureInPicture = true; media.disableRemotePlayback = true;
-  media.setAttribute("controlsList", "nodownload noremoteplayback");
+  media.setAttribute("controlsList", video ? "nodownload noremoteplayback nofullscreen" : "nodownload noremoteplayback");
   media.addEventListener("contextmenu", event => event.preventDefault());
+  const formatTime = value => {
+    const seconds = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  };
+  const box = video ? tag("div") : null;
+  let posterImg = null, overlayPlay = null, controlsBar = null, playButton = null, progress = null, timeLabel = null, muteButton = null, expand = null;
+  let seeking = false, seekReleaseTimer = null;
+  const clearSeekReleaseTimer = () => { clearTimeout(seekReleaseTimer); seekReleaseTimer = null; };
+  if (box) {
+    box.className = "file-video-box";
+    posterImg = tag("img");
+    posterImg.className = "file-video-poster";
+    posterImg.alt = "";
+    posterImg.draggable = false;
+    posterImg.decoding = "async";
+    posterImg.hidden = true;
+    overlayPlay = tag("button");
+    overlayPlay.type = "button";
+    overlayPlay.className = "file-video-overlay-play";
+    overlayPlay.setAttribute("aria-label", "播放视频");
+    overlayPlay.title = "播放视频";
+    overlayPlay.append(icon("play"));
+    controlsBar = tag("div");
+    controlsBar.className = "file-video-controls";
+    playButton = tag("button");
+    playButton.type = "button";
+    playButton.className = "file-video-btn file-video-play";
+    playButton.setAttribute("aria-label", "播放视频");
+    playButton.title = "播放视频";
+    playButton.append(icon("play"));
+    progress = tag("input");
+    progress.type = "range";
+    progress.className = "file-video-progress";
+    progress.min = "0"; progress.max = "1"; progress.step = "0.1"; progress.value = "0";
+    progress.disabled = true;
+    progress.setAttribute("aria-label", "视频播放进度");
+    timeLabel = tag("span", "0:00 / 0:00");
+    timeLabel.className = "file-video-time";
+    muteButton = tag("button");
+    muteButton.type = "button";
+    muteButton.className = "file-video-btn file-video-mute";
+    muteButton.setAttribute("aria-label", "静音");
+    muteButton.title = "静音";
+    muteButton.append(icon("volume"));
+    controlsBar.append(playButton, progress, timeLabel, muteButton);
+    if (typeof openVideoPreview === "function") {
+      expand = tag("button");
+      expand.type = "button";
+      expand.className = "file-video-btn file-video-expand";
+      expand.setAttribute("aria-haspopup", "dialog");
+      expand.setAttribute("aria-label", v.path ? `在弹窗中全屏查看视频：${v.path}` : "在弹窗中全屏查看视频");
+      expand.title = "全屏查看";
+      expand.append(icon("fullscreen"));
+      controlsBar.append(expand);
+    }
+  }
   const status = tag("p"); status.className = "file-preview-status";
   status.setAttribute("role", "status"); status.hidden = true;
-  let retired = false, suspended = true, probe = null, attempt = 0, waitingTimer = null;
-  let mediaWidth = 16, mediaHeight = 9;
+  let retired = false, suspended = true, probe = null, attempt = 0, waitingTimer = null, activePreview = null;
+  let mediaWidth = 16, mediaHeight = 9, knownDimensions = false;
+  if (video && Number.isFinite(v.width) && v.width > 0 && Number.isFinite(v.height) && v.height > 0) {
+    mediaWidth = v.width; mediaHeight = v.height; knownDimensions = true;
+    view.mediaWidth = mediaWidth; view.mediaHeight = mediaHeight;
+  } else if (video && view.mediaVersion === v.fileVersion && view.mediaWidth > 0 && view.mediaHeight > 0) {
+    mediaWidth = view.mediaWidth; mediaHeight = view.mediaHeight; knownDimensions = true;
+  }
+  const knownDuration = video && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+  let posterLoaded = false, posterFailed = false, hasStartedPlayback = false;
+  let previewRequested = false, previewSeekPending = false, previewFrameAtZero = false;
+  const closePreview = () => { activePreview?.close?.(); activePreview = null; };
+  const requestMetadataPreview = () => {
+    if (!video || retired || suspended || previewRequested || !visible()) return;
+    previewRequested = true;
+    media.preload = "metadata";
+    if (media.readyState === 0 && media.paused && media.src) {
+      media.load();
+    }
+  };
+  const syncControls = () => {
+    if (!video || !controlsBar) return;
+    const playing = !media.paused && !media.ended;
+    const liveDuration = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
+    const duration = liveDuration || knownDuration;
+    const rawCurrent = previewFrameAtZero ? 0 : (Number.isFinite(media.currentTime) && media.currentTime > 0 ? media.currentTime : 0);
+    // 视频尚未解码出有效帧（readyState < 2）前保留已记录进度展示，避免全屏回写后进度条与时间归零。
+    const remembered = (!hasStartedPlayback || media.readyState < 2) && view.mediaVersion === v.fileVersion
+      && Number.isFinite(view.mediaTime) && view.mediaTime > 0 ? view.mediaTime : 0;
+    const current = rawCurrent || remembered;
+    box.classList.toggle("is-playing", playing);
+    // 封面在未开播或尚未渲染真实视频帧（readyState < 2）时展示；居中播放按钮在未播放（封面、暂停、播完）且未拖动进度时始终展示。
+    const showPoster = posterLoaded && !playing && (!hasStartedPlayback || media.readyState < 2)
+      && !seeking && !(media.readyState >= 2 && rawCurrent > 0);
+    posterImg.hidden = !showPoster;
+    overlayPlay.hidden = playing || seeking;
+    playButton.replaceChildren(icon(playing ? "pause" : "play"));
+    const playText = playing ? "暂停视频" : media.ended ? "重播视频" : "播放视频";
+    playButton.setAttribute("aria-label", playText);
+    playButton.title = playText;
+    overlayPlay.setAttribute("aria-label", playText);
+    overlayPlay.title = playText;
+    progress.max = String(duration || 1);
+    progress.disabled = !liveDuration;
+    if (!seeking) progress.value = String(duration ? Math.min(current, duration) : 0);
+    // 拖动进度条期间使用当前拖动位置展示计时与无障碍读数，防止 input 或播放中的 timeupdate 立即覆写回旧时间。
+    const displayedCurrent = seeking && Number.isFinite(Number(progress.value)) ? Number(progress.value) : current;
+    progress.setAttribute("aria-valuetext", `${formatTime(displayedCurrent)} / ${formatTime(duration)}`);
+    timeLabel.textContent = `${formatTime(displayedCurrent)} / ${formatTime(duration)}`;
+    const muted = media.muted === true || media.volume === 0;
+    muteButton.replaceChildren(icon(muted ? "volumeOff" : "volume"));
+    const muteText = muted ? "取消静音" : "静音";
+    muteButton.setAttribute("aria-label", muteText);
+    muteButton.title = muteText;
+  };
   const resize = () => {
     if (!video || retired || !viewport.clientWidth || !viewport.clientHeight) return;
-    // 未播放时按 16:9 预留播放器；得到真实尺寸后按面板宽高取较小缩放比，控件与实际画面同宽高。
-    // 隐藏会卸载媒体源；保留已确认比例，切回暂停的竖屏视频时不跳回横屏占位。
-    if (media.videoWidth > 0 && media.videoHeight > 0) { mediaWidth = media.videoWidth; mediaHeight = media.videoHeight; }
-    const scale = Math.min(viewport.clientWidth / mediaWidth, viewport.clientHeight / mediaHeight);
-    media.style.width = `${mediaWidth * scale}px`; media.style.height = `${mediaHeight * scale}px`;
+    // 优先使用服务端探测或视频真实宽高按容器取较小缩放比，使竖屏/横屏/方屏均按原比例显示且不裁剪；
+    // 隐藏卸载媒体源后保留已确认比例，切回时不回跳默认横屏占位。
+    if (media.videoWidth > 0 && media.videoHeight > 0) {
+      mediaWidth = media.videoWidth; mediaHeight = media.videoHeight; knownDimensions = true;
+      view.mediaWidth = mediaWidth; view.mediaHeight = mediaHeight;
+    }
+    // 四周保留 12px 安全留白，与 .file-image-viewport 保持一致且不依赖 clientWidth 扣除 padding。
+    const availW = Math.max(1, viewport.clientWidth - 24), availH = Math.max(1, viewport.clientHeight - 24);
+    const scale = Math.min(availW / mediaWidth, availH / mediaHeight);
+    box.style.width = `${mediaWidth * scale}px`; box.style.height = `${mediaHeight * scale}px`;
   };
   const resizeObserver = new ResizeObserver(resize);
   const visible = () => !document.hidden && body.isConnected && !body.closest("[hidden],[inert]");
   const remember = () => {
-    if (!media.readyState || !Number.isFinite(media.currentTime)) return;
+    if (previewFrameAtZero || previewSeekPending || !media.readyState || !Number.isFinite(media.currentTime)) return;
     view.mediaTime = media.ended ? 0 : media.currentTime; view.mediaVersion = v.fileVersion;
   };
   const clearWaiting = () => { clearTimeout(waitingTimer); waitingTimer = null; };
   const unload = () => {
-    ++attempt; probe?.abort(); clearWaiting(); remember(); suspended = true;
+    closePreview();
+    ++attempt; probe?.abort(); clearWaiting(); clearSeekReleaseTimer(); remember(); suspended = true;
+    seeking = false;
+    hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
     media.pause(); media.removeAttribute("src"); media.load();
+    syncControls();
   };
   const load = () => {
     if (retired || !visible() || !validResource(v) || !suspended) return;
     ++attempt; suspended = false; status.hidden = true; status.replaceChildren();
-    // preload=none 保留播放器自身的播放控件，直到用户播放才读取这个已授权同源资源。
+    clearSeekReleaseTimer(); seeking = false;
+    hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
+    media.preload = "none";
     media.src = v.resource;
+    if (video) {
+      if (posterUrl && !posterLoaded && !posterFailed) posterImg.src = posterUrl;
+      // 未提供封面/封面获取失败、未知尺寸或已有历史观看进度时，降级读取容器元数据并定位静帧（不自动播放）。
+      const hasSavedTime = view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0;
+      if (!posterUrl || posterFailed || !knownDimensions || hasSavedTime) requestMetadataPreview();
+    }
+    syncControls();
+  };
+  const togglePlay = () => {
+    if (!video || retired) return;
+    if (suspended) load();
+    if (!media.paused && !media.ended) {
+      media.pause();
+      syncControls();
+      return;
+    }
+    if (media.ended || previewFrameAtZero) {
+      previewFrameAtZero = false;
+      previewSeekPending = false;
+      if (media.readyState >= 1) media.currentTime = 0;
+    }
+    hasStartedPlayback = true;
+    status.hidden = true;
+    void media.play().catch(error => {
+      if (!retired && !suspended && !media.error && error.name !== "AbortError")
+        failure("请点击播放器中的播放按钮继续。");
+    });
+    syncControls();
   };
   const retry = () => {
     unload(); load();
+    hasStartedPlayback = true;
     if (!suspended) void media.play().catch(error => {
       if (!retired && !suspended && !media.error && error.name !== "AbortError")
         failure("请点击播放器中的播放按钮继续。");
@@ -247,15 +416,184 @@ export function mountFileMedia(v, body, view, invalidate) {
     clearWaiting(); status.textContent = reason; status.hidden = false;
     status.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: retry }));
   };
+  const probeMediaFailure = async code => {
+    let reason = code === 4 ? "当前设备不支持这种媒体格式或编码。"
+      : code === 3 ? "媒体解码失败，可能已损坏或编码不受支持。" : "播放中断，请检查线路后重试。";
+    const current = ++attempt;
+    probe?.abort(); probe = new AbortController();
+    try {
+      const check = await fetch(v.resource, { method: "HEAD", credentials: "same-origin", cache: "no-store",
+        redirect: "error", signal: probe.signal });
+      if (retired || current !== attempt) return null;
+      if ([401, 403, 404, 409, 410].includes(check.status)) { unload(); invalidate(check.status); return null; }
+      if (check.status === 429) reason = "当前设备的播放请求过多，请暂停其他媒体后重试。";
+    } catch { if (retired || current !== attempt) return null; }
+    return reason;
+  };
+  const openPopup = () => {
+    if (!video || retired || !validResource(v) || typeof openVideoPreview !== "function") return;
+    const wasPlaying = !media.paused && !media.ended;
+    // 播完态（media.ended）归零从头重播，避免弹窗停在尾帧暂停并在关闭时把尾帧时间回写污染已清零的进度。
+    const currentPos = media.ended ? 0
+      : !previewFrameAtZero && Number.isFinite(media.currentTime) && media.currentTime > 0
+        ? media.currentTime
+        : (view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0 ? view.mediaTime : 0);
+    const dimensions = media.videoWidth > 0 && media.videoHeight > 0
+      ? { width: media.videoWidth, height: media.videoHeight }
+      : (knownDimensions ? { width: mediaWidth, height: mediaHeight } : null);
+    // 打开视频弹窗前暂停页内播放并同步当前位置，避免页内与弹窗双声道同时播放。
+    media.pause(); clearWaiting(); remember(); closePreview(); syncControls();
+    // 仅在服务端封面已加载成功时透传 posterUrl，避免封面失败后打开全屏再次触发无效请求。
+    activePreview = openVideoPreview(expand || media, v.resource, posterLoaded ? posterUrl : null, v.path || "视频", {
+      position: currentPos,
+      dimensions,
+      autoplay: wasPlaying || currentPos === 0,
+      onStop(time) {
+        if (retired) return;
+        const nextTime = Number.isFinite(time) && time > 0 ? time : 0;
+        view.mediaTime = nextTime; view.mediaVersion = v.fileVersion;
+        if (nextTime > 0) {
+          previewFrameAtZero = false;
+          previewSeekPending = false;
+          // 仅在页内视频已解码出可用帧（readyState >= 2）后再标记已开播，避免未解码前隐藏封面变纯黑屏或屏蔽 remembered 进度。
+          if (media.readyState >= 2) hasStartedPlayback = true;
+        }
+        if (!suspended && media.readyState >= 1) {
+          media.currentTime = Math.min(nextTime, Number.isFinite(media.duration) ? media.duration : nextTime);
+        } else if (nextTime > 0 && !suspended && visible() && media.readyState < 1) {
+          // 仅在标签仍可见且页内尚未加载元数据时触发静帧解码，避免切走隐藏标签时引发短暂多余的 media.load()。
+          requestMetadataPreview();
+        }
+        syncControls();
+      },
+      onFailure: code => probeMediaFailure(code).then(reason => reason || ""),
+      onClose() { activePreview = null; syncControls(); }
+    }) || null;
+  };
+  if (video) {
+    posterImg.onload = () => {
+      if (retired) return;
+      if (!posterImg.naturalWidth || !posterImg.naturalHeight) {
+        posterLoaded = false; posterFailed = true; posterImg.hidden = true;
+        requestMetadataPreview();
+        syncControls();
+        return;
+      }
+      posterLoaded = true; posterFailed = false;
+      if (!knownDimensions) {
+        mediaWidth = posterImg.naturalWidth; mediaHeight = posterImg.naturalHeight; knownDimensions = true;
+        view.mediaWidth = mediaWidth; view.mediaHeight = mediaHeight;
+        resize();
+      }
+      syncControls();
+    };
+    posterImg.onerror = () => {
+      if (retired) return;
+      posterLoaded = false; posterFailed = true; posterImg.hidden = true;
+      requestMetadataPreview();
+      syncControls();
+    };
+    overlayPlay.addEventListener("click", event => { event.preventDefault(); event.stopPropagation(); togglePlay(); });
+    playButton.addEventListener("click", event => { event.preventDefault(); event.stopPropagation(); togglePlay(); });
+    media.addEventListener("click", event => { event.preventDefault(); togglePlay(); });
+    muteButton.addEventListener("click", event => {
+      event.preventDefault(); event.stopPropagation();
+      media.muted = !media.muted;
+      syncControls();
+    });
+    const cancelSeek = () => {
+      clearSeekReleaseTimer();
+      if (!seeking) return;
+      seeking = false;
+      syncControls();
+    };
+    progress.addEventListener("input", () => {
+      clearSeekReleaseTimer();
+      seeking = true;
+      syncControls();
+    });
+    progress.addEventListener("change", () => {
+      clearSeekReleaseTimer();
+      seeking = false;
+      if (!progress.disabled && Number.isFinite(Number(progress.value))) {
+        previewFrameAtZero = false;
+        previewSeekPending = false;
+        if (media.readyState >= 2) hasStartedPlayback = true;
+        media.currentTime = Number(progress.value);
+        remember();
+      }
+      syncControls();
+    });
+    // 进度条拖回原值松手时不触发 change；延后一个宏任务调用 cancelSeek 避免 Chromium 在 change 前覆写 progress.value。
+    progress.addEventListener("pointerup", () => {
+      if (!seeking) return;
+      clearSeekReleaseTimer();
+      seekReleaseTimer = setTimeout(cancelSeek, 0);
+    });
+    progress.addEventListener("pointercancel", cancelSeek);
+    progress.addEventListener("blur", cancelSeek);
+    media.addEventListener("keydown", event => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === " " || event.key === "Enter") { event.preventDefault(); togglePlay(); }
+      else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        const duration = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0;
+        if (!duration) return;
+        event.preventDefault();
+        previewFrameAtZero = false; previewSeekPending = false; hasStartedPlayback = true;
+        media.currentTime = Math.max(0, Math.min(duration, (media.currentTime || 0) + (event.key === "ArrowRight" ? 5 : -5)));
+        remember(); syncControls();
+      } else if (event.key === "m" || event.key === "M") {
+        event.preventDefault(); media.muted = !media.muted; syncControls();
+      }
+    });
+    expand?.addEventListener("click", event => {
+      event.preventDefault(); event.stopPropagation();
+      openPopup();
+    });
+  }
+  const onFullscreenChange = () => {
+    if (retired || document.fullscreenElement !== media) return;
+    void document.exitFullscreen?.().catch(() => {});
+    openPopup();
+  };
+  const onWebkitFullscreen = () => {
+    if (retired) return;
+    media.webkitExitFullscreen?.();
+    openPopup();
+  };
+  if (video) {
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    media.addEventListener("webkitbeginfullscreen", onWebkitFullscreen);
+  }
   media.addEventListener("loadedmetadata", () => {
     if (retired || suspended) return;
     resize();
-    if (view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0)
+    if (view.mediaVersion === v.fileVersion && Number.isFinite(view.mediaTime) && view.mediaTime > 0) {
+      previewFrameAtZero = false; previewSeekPending = false;
       media.currentTime = Math.min(view.mediaTime, Number.isFinite(media.duration) ? media.duration : view.mediaTime);
+    } else if (video && !posterLoaded && !hasStartedPlayback && media.paused && media.readyState < 2
+        && Number.isFinite(media.duration) && media.duration > 0) {
+      // 无独立封面时请求解码第一帧作为静态封面，不触发播放也不写入用户观看进度。
+      previewSeekPending = true;
+      previewFrameAtZero = true;
+      media.currentTime = Math.min(0.05, media.duration / 10);
+    }
+    syncControls();
+  });
+  media.addEventListener("loadeddata", syncControls);
+  media.addEventListener("durationchange", syncControls);
+  media.addEventListener("volumechange", syncControls);
+  media.addEventListener("seeked", () => {
+    if (previewSeekPending) previewSeekPending = false;
+    syncControls();
   });
   media.addEventListener("play", () => {
     if (!visible()) { unload(); return; }
+    hasStartedPlayback = true;
+    previewFrameAtZero = false;
+    previewSeekPending = false;
     status.hidden = true;
+    syncControls();
   });
   media.addEventListener("waiting", () => {
     if (retired || suspended || media.paused) return;
@@ -265,28 +603,23 @@ export function mountFileMedia(v, body, view, invalidate) {
       if (!retired && !suspended && !media.paused) failure("播放暂时中断，请检查线路后重试。");
     }, 15_000);
   });
-  media.addEventListener("playing", () => { clearWaiting(); status.hidden = true; });
-  media.addEventListener("pause", () => { clearWaiting(); remember(); });
-  media.addEventListener("timeupdate", remember);
-  media.addEventListener("ended", () => { view.mediaTime = 0; });
+  media.addEventListener("playing", () => { clearWaiting(); status.hidden = true; syncControls(); });
+  media.addEventListener("pause", () => { clearWaiting(); remember(); syncControls(); });
+  media.addEventListener("timeupdate", () => { remember(); syncControls(); });
+  media.addEventListener("ended", () => { view.mediaTime = 0; syncControls(); });
   media.addEventListener("error", async () => {
     if (retired || suspended) return;
     remember(); clearWaiting();
-    const current = ++attempt;
-    probe?.abort(); probe = new AbortController();
-    let reason = media.error?.code === 4 ? "当前设备不支持这种媒体格式或编码。"
-      : media.error?.code === 3 ? "媒体解码失败，可能已损坏或编码不受支持。" : "播放中断，请检查线路后重试。";
-    try {
-      const check = await fetch(v.resource, { method: "HEAD", credentials: "same-origin", cache: "no-store",
-        redirect: "error", signal: probe.signal });
-      if (retired || current !== attempt) return;
-      if ([401, 403, 404, 409, 410].includes(check.status)) { unload(); invalidate(check.status); return; }
-      if (check.status === 429) reason = "当前设备的播放请求过多，请暂停其他媒体后重试。";
-    } catch { if (retired || current !== attempt) return; }
-    failure(reason);
+    const reason = await probeMediaFailure(media.error?.code);
+    if (reason) failure(reason);
+    syncControls();
   });
-  viewport.append(media); stage.append(viewport, status); body.append(stage);
-  resizeObserver.observe(viewport); resize();
+  if (box) {
+    box.append(media, posterImg, overlayPlay, controlsBar);
+    viewport.append(box);
+  } else viewport.append(media);
+  stage.append(viewport, status); body.append(stage);
+  resizeObserver.observe(viewport); resize(); syncControls();
   const visibility = () => {
     if (retired) return;
     if (visible()) load();
@@ -296,8 +629,16 @@ export function mountFileMedia(v, body, view, invalidate) {
   for (let element = body; element; element = element.parentElement)
     watcher.observe(element, { attributes: true, attributeFilter: ["hidden", "inert", "class"] });
   document.addEventListener("visibilitychange", visibility); visibility();
-  return () => {
-    retired = true; watcher.disconnect(); resizeObserver.disconnect();
-    document.removeEventListener("visibilitychange", visibility); unload();
+  const dispose = () => {
+    retired = true; clearSeekReleaseTimer(); closePreview(); watcher.disconnect(); resizeObserver.disconnect();
+    document.removeEventListener("visibilitychange", visibility);
+    if (video) {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      media.removeEventListener("webkitbeginfullscreen", onWebkitFullscreen);
+      if (posterImg) { posterImg.onload = posterImg.onerror = null; posterImg.removeAttribute("src"); }
+    }
+    unload();
   };
+  dispose.closePreview = closePreview;
+  return dispose;
 }

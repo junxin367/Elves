@@ -31,7 +31,7 @@ import {
   remoteImagesMediaVersion, scheduleMermaidBlocks, setMarkdownRenderVersion,
   setMessageImageReadSequence
 } from "./media-state.js";
-import { composerScroll, sessionTools } from "../shell-state.js";
+import { composerScroll, messagesWidthAnchor, sessionTools } from "../shell-state.js";
 
 async function refreshMessageImageAsset(owner) {
   if (!currentMessageImageOwner(owner)) return null;
@@ -101,7 +101,11 @@ function bindMessageImages(node, mediaVersion = 0) {
     const updateLayout = change => {
       const root = $("#messages");
       if (root?.isConnected && image.isConnected && root.contains(image))
-        withStableMessageLayout(root, change, { follow: followMessages && !composerScroll?.collapsed });
+        withStableMessageLayout(root, change, {
+          follow: followMessages && !composerScroll?.collapsed,
+          // 图片落定改写 #messages.scrollTop 时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
+          onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+        });
       else change();
     };
     image.onload = () => updateLayout(() => settleMessageImage(image));
@@ -176,7 +180,12 @@ export function messageImage(asset, label, inlineSource, previous) {
   image.alt = caption; image.loading = "lazy"; image.decoding = "async";
   loadAttachmentThumbnail(image, source);
   link.append(image);
-  if (desktopUrl) link.onclick = () => openImagePreview(link, image);
+  if (desktopUrl) {
+    // 本机暂存原图缩略图同样支持右键“复制图片”，与普通消息图片及放大预览保持一致。
+    bindImageContextMenu(link, image);
+    link.title = image.alt ? `预览图片：${image.alt}` : "预览图片";
+    link.onclick = () => openImagePreview(link, image);
+  }
   else bindMessageImages(link, mediaVersion);
   return link;
 }
@@ -253,10 +262,15 @@ function refreshMarkdown() {
       if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
   };
   if (root?.isConnected)
-    withStableMessageLayout(root, refresh, { follow: followMessages && !composerScroll?.collapsed });
+    withStableMessageLayout(root, refresh, {
+      follow: followMessages && !composerScroll?.collapsed,
+      onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+    });
   else refresh();
   if (root) {
     setHistoryScrollTop(root.scrollTop);
+    // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
+    if (!followMessages) messagesWidthAnchor?.scheduleRefresh();
     updateScrollControl(); scheduleHistoryLoad();
     scheduleMermaidBlocks();
   }

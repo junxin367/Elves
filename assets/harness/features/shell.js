@@ -2,9 +2,10 @@
 
 import {
   handleComposerImagePaste, handleComposerLocalPaste, handleComposerLocalPasteShortcut,
-  mountComposerAttachments, openVideoPreview
+  mountComposerAttachments, openVideoPreview, pasteComposerFromContextMenu
 } from "../attachments.js";
 import { prepareRemoteTunnelAccess, remoteChannelRoutes, requestRemote } from "../channels.js";
+import { createWidthScrollAnchor } from "../markdown.js";
 import { permissionOptions } from "../permissions.js";
 import { isAndroidContainer, openAndroidBrowser, postPlatformMessage } from "../platform.js";
 import { createWorkspaceBranch } from "../session-files.js";
@@ -93,9 +94,10 @@ import { workspaceSidePanel } from "./session/side-panel.js";
 import { relatedMenuCache, scheduleReadingPosition, workspaceViewCache } from "./session/thread-cache.js";
 import {
   announceAppReady, closeMobileSidebar, composerScroll, desktopSidebarOpen, messagesResizeObserver,
-  sessionMenu, sessionTools, setCloseMobileSidebar, setComposerScroll, setDesktopSidebarOpen,
-  setMessagesResizeObserver, setSessionMenu, setSessionTools, setSidebarLayoutCleanup,
-  setSyncRelatedSidebarLayout, setTaskPlanScroll, setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, taskPlanScroll, workspaceOpenIn
+  messagesWidthAnchor, sessionMenu, sessionTools, setCloseMobileSidebar, setComposerScroll,
+  setDesktopSidebarOpen, setMessagesResizeObserver, setMessagesWidthAnchor, setSessionMenu,
+  setSessionTools, setSidebarLayoutCleanup, setSyncRelatedSidebarLayout, setTaskPlanScroll,
+  setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, taskPlanScroll, workspaceOpenIn
 } from "./shell-state.js";
 import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
@@ -116,6 +118,7 @@ export function shell() {
   setSearch("");
   composerScroll?.dispose(); setComposerScroll(null);
   taskPlanScroll?.dispose(); setTaskPlanScroll(null);
+  messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null);
   sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); setCloseMobileSidebar(() => {});
   app.innerHTML = `<div class="workspace">
     <div class="sidebar-backdrop"></div>
@@ -225,12 +228,28 @@ export function shell() {
     }
   };
   $("#messages").append(welcomeNode());
+  const widthAnchor = createWidthScrollAnchor({
+    getRoot: () => $("#messages"),
+    isFollowing: () => followMessages && !composerScroll?.collapsed,
+    onAdjust: root => {
+      setHistoryScrollTop(root.scrollTop);
+      updateScrollControl();
+    }
+  });
+  setMessagesWidthAnchor(widthAnchor);
   $("#messages").onscroll = () => {
     const messages = $("#messages");
+    // 宽度变化触发的锚点回补会引发一次程序滚动事件；跳过本次判底与加载更早历史，避免误改 followMessages 或误触发已读。
+    if (widthAnchor.consumeProgrammaticScroll(messages)) {
+      setHistoryScrollTop(messages.scrollTop);
+      updateScrollControl();
+      return;
+    }
     const wasFollowing = followMessages;
     const scrollingUp = messages.scrollTop < historyScrollTop;
     setHistoryScrollTop(messages.scrollTop);
     setFollowMessages(!composerScroll?.collapsed && messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100);
+    widthAnchor.onUserScroll();
     updateScrollControl();
     scheduleHistoryLoad(scrollingUp);
     scheduleReadingPosition();
@@ -241,7 +260,11 @@ export function shell() {
     const messages = $("#messages");
     composerScroll?.expand();
     $(".composer-input").getAnimations().forEach(animation => animation.finish());
-    setFollowMessages(true); messages.scrollTop = messages.scrollHeight;
+    setFollowMessages(true);
+    widthAnchor.invalidate();
+    const beforeTop = messages.scrollTop;
+    messages.scrollTop = messages.scrollHeight;
+    widthAnchor.noteProgrammaticScroll(messages, beforeTop);
     updateScrollControl();
     if (!isActiveThread())
       void markVisibleThreadRead().catch(error => notice(error.message, true));
@@ -250,7 +273,14 @@ export function shell() {
   setMessagesResizeObserver(new ResizeObserver(() => {
     resizeEditorInput(editingMessage?.input);
     const messages = $("#messages");
-    if (messages && followMessages) messages.scrollTop = messages.scrollHeight;
+    // 窗口拉伸等被动宽度变化由 widthAnchor 保持原阅读正文；仅高度变化（如编辑框增高）时维持原贴底行为。
+    const widthAdjusted = widthAnchor.handleResize();
+    if (!widthAdjusted && messages && followMessages) {
+      const beforeTop = messages.scrollTop;
+      messages.scrollTop = messages.scrollHeight;
+      // 二次贴底修正会产生异步 scroll 事件，传入变更前 scrollTop 仅在发生位移时武装抑制窗口，避免无位移误压 80ms 滚动。
+      widthAnchor.noteProgrammaticScroll(messages, beforeTop);
+    }
     fitApprovalArea();
     fitContextUsageTip();
     fitClaudeUsageTip();
@@ -343,9 +373,16 @@ export function shell() {
     if (opening) {
       renderSidebar();
     }
-    if (compactSidebarMedia.matches) workspace.classList.toggle("sidebar-open", open);
-    else setDesktopSidebarOpen(open);
-    syncSidebarLayout();
+    if (compactSidebarMedia.matches) {
+      workspace.classList.toggle("sidebar-open", open);
+      syncSidebarLayout();
+    } else {
+      // 桌面端展开/收起侧边栏同样会改变主会话宽度，与右侧标签面板共用阅读位置锚定。
+      widthAnchor.preserve(() => {
+        setDesktopSidebarOpen(open);
+        syncSidebarLayout();
+      });
+    }
     sidebarBackdropPress = null;
     if (opening && compactSidebarMedia.matches) sidebarBackdropReadyAt = performance.now() + sidebarBackdropGuardMs;
     if (focus) focusSidebarControl();
@@ -411,20 +448,13 @@ export function shell() {
     $("#new-chat").hidden = open;
     searchToggle.setAttribute("aria-expanded", String(open));
     searchToggle.setAttribute("aria-pressed", String(open));
-    if (open) { updateSidebarSearchClear(); searchInput.focus({ preventScroll: true }); }
+    if (open) { sidebarSearch.sync(); searchInput.focus({ preventScroll: true }); }
     else {
-      searchInput.value = ""; updateSidebarSearchClear(); setSearch(""); renderSidebar();
+      searchInput.value = ""; sidebarSearch.sync(); setSearch(""); renderSidebar();
       searchToggle.focus({ preventScroll: true });
     }
   };
   searchToggle.onclick = () => setSidebarSearchOpen(searchControl.hidden);
-  searchInput.oninput = event => {
-    updateSidebarSearchClear(); setSearch(event.target.value.trim().toLowerCase()); renderSidebar();
-  };
-  searchClear.onclick = () => {
-    searchInput.value = ""; updateSidebarSearchClear(); setSearch(""); renderSidebar();
-    searchInput.focus({ preventScroll: true });
-  };
   searchInput.onkeydown = event => {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault(); event.stopPropagation(); setSidebarSearchOpen(false);
@@ -470,6 +500,9 @@ export function shell() {
   setSessionTools(mountSessionTools({
     workspace: $(".workspace"), trigger: $("#open-session-tools"),
     sidePanel: workspaceSidePanel,
+    preserveHostWidth: change => widthAnchor.preserve(change),
+    beginHostWidthDrag: () => widthAnchor.beginDrag(),
+    endHostWidthDrag: () => widthAnchor.endDrag(),
     onFileContextMenu: openWorkspaceFileContextMenu,
     createSideThread: createDesktopSideThread,
     readTasks:(action,payload,signal)=>api(`/api/read/${action}`,payload,null,signal),
@@ -498,7 +531,7 @@ export function shell() {
       sessionMenu?.updateSideThreadState(threadId, snapshot);
     },
     openImagePreview,
-    openVideoPreview: (trigger, source, poster, name) => openVideoPreview(trigger, source, poster, name, prepareRemoteTunnelAccess),
+    openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, prepareRemoteTunnelAccess, fileAccess),
     copyText
   }));
   setSessionMenu(mountSessionMenu({
@@ -651,9 +684,13 @@ export function shell() {
     $("#prompt").setRangeText(text, $("#prompt").selectionStart, $("#prompt").selectionEnd, "end");
     handlePromptInput(event, { preserveCanonical: true });
   };
+  $("#prompt").handleContextMenuPaste = async () => {
+    if (threadReadOnly()) return { handled: true };
+    return await pasteComposerFromContextMenu();
+  };
   $("#prompt").oninput = event => {
     handlePromptInput(event, {
-      preserveCanonical: ["insertParagraph", "insertLineBreak"].includes(event.inputType)
+      preserveCanonical: ["insertParagraph", "insertLineBreak", "insertFromPaste", "deleteByCut"].includes(event.inputType)
     });
     // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
     warmSessionOnInput();

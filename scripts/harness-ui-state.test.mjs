@@ -18853,14 +18853,14 @@ test("任务列表所有实例默认收起，用户展开/收起状态按轮次�
   turnB.open = true; turnB.listeners.toggle();
   assert.equal(context.renderTurnPlan(plan, "turn-b", "turn-b").open, true, "已展开轮次保持展开");
   assert.equal(context.renderTurnPlan(plan, "turn-c", "turn-c").open, false, "其他轮次仍默认收起");
-  // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端溢出显示细滚动条且紧随内容宽度
+  // CSS 契约：按自身内容宽度占位（fit-content + max-width:100%），PC 端展开态最小 350px 且右侧增加 50px 空白并显示细滚动条
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.turn-plan-block\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表块按内容宽度占位");
   assert.match(css, /\.turn-plan-block>summary\{[^}]*width:fit-content[^}]*max-width:100%/, "任务列表标题行按内容宽度占位");
   assert.match(css, /\.turn-plan-block>\.turn-plan\{[^}]*width:fit-content[^}]*max-width:100%[^}]*max-height:120px[^}]*overflow-y:auto/,
     "任务列表明细按内容宽度占位并保留 120px 内部滚动");
-  assert.match(css, /@media\(hover:hover\) and \(pointer:fine\)\{\.turn-plan-block>\.turn-plan\{[^}]*padding-inline-end:12px[^}]*scrollbar-width:thin[^}]*scrollbar-gutter:stable/,
-    "PC 端内容溢出时在内容宽度边缘显示细滚动条并预留滚动槽与右侧留白");
+  assert.match(css, /@media\(hover:hover\) and \(pointer:fine\)\{[\s\S]*?\.turn-plan-block\[open\]\{min-width:min\(350px,100%\)\}[\s\S]*?\.turn-plan-block>\.turn-plan\{[^}]*min-width:100%[^}]*padding-inline-end:50px[^}]*scrollbar-width:thin[^}]*scrollbar-gutter:stable/,
+    "PC 端展开态最小宽 350px（不超会话区 100%），明细右侧预留 50px 空白并显示细滚动条与稳定滚动槽");
   assert.doesNotMatch(css, /^\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}/m,
     "不能在全局隐藏 webkit 滚动条导致 PC 端无滚动条");
   assert.match(css, /@media\(hover:none\),\(pointer:coarse\)\{\.turn-plan-block>\.turn-plan::-webkit-scrollbar\{display:none\}\}/,
@@ -26724,6 +26724,121 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   mounted.dispose();
 });
 
+test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收起标签、拖拽调宽与窗口缩放保持历史阅读位置且不误触发 onscroll", async () => {
+  const markdownSource = await readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8");
+  const start = markdownSource.indexOf("export function createWidthScrollAnchor(");
+  const end = markdownSource.indexOf("\nexport function prepareMessageImage(", start);
+  const vmContext = rawVm.createContext({
+    setTimeout, clearTimeout,
+    captureReadingAnchor: () => null,
+    restoreReadingAnchor: () => false,
+  });
+  rawVm.runInContext(markdownSource.slice(start, end).replace(/^export /gm, ""), vmContext);
+  const { createWidthScrollAnchor } = vmContext;
+  // 模拟一个主会话消息容器：宽度越窄，目标段落的相对高度增长越多（模拟换行撑高）。
+  let following = false, captureCalls = 0, adjustCalls = 0;
+  const paragraphTopAtWidth = width => Math.round(1200 * (960 / width));
+  const root = {
+    isConnected: true, clientWidth: 960, clientHeight: 600,
+    scrollTop: 1180, scrollHeight: 4000,
+    getBoundingClientRect: () => ({ top: 52, bottom: 652, left: 0, width: root.clientWidth, height: 600 })
+  };
+  const visibleParagraphTop = () => paragraphTopAtWidth(root.clientWidth) - root.scrollTop;
+  const anchorCtrl = createWidthScrollAnchor({
+    getRoot: () => root,
+    isFollowing: () => following,
+    onAdjust: () => { adjustCalls += 1; },
+    capture: () => {
+      captureCalls += 1;
+      return { id: `anchor-${captureCalls}`, screenOffset: visibleParagraphTop() };
+    },
+    restore: (node, anchor) => {
+      const delta = visibleParagraphTop() - anchor.screenOffset;
+      if (Math.abs(delta) >= 0.5) node.scrollTop += delta;
+      return true;
+    }
+  });
+
+  // 1. 打开右侧标签页（主会话 960px → 480px，含嵌套 preserve 重入）：同帧补偿 scrollTop，目标段落仍停在原视口偏移 20px
+  const initialScreenOffset = visibleParagraphTop();
+  assert.equal(initialScreenOffset, 20);
+  anchorCtrl.preserve(() => {
+    root.clientWidth = 480;
+    root.scrollHeight = 7200;
+    // 模拟 syncLayout 内部嵌套调用 resize()，不得重采已漂移后的锚点
+    anchorCtrl.preserve(() => {
+      root.clientWidth = 480;
+    });
+  });
+  assert.equal(captureCalls, 1, "嵌套 preserve 只应在外层变更前采样一次");
+  assert.equal(visibleParagraphTop(), initialScreenOffset, "打开标签页后原阅读段落应停在原视觉位置");
+  assert.equal(root.scrollTop, 2380);
+  assert.equal(adjustCalls, 1);
+  assert.equal(anchorCtrl.consumeProgrammaticScroll(root), true, "紧随其后的程序滚动事件应被识别并屏蔽");
+  assert.equal(anchorCtrl.consumeProgrammaticScroll(root), false, "屏蔽只生效一次，后续真实滚动正常处理");
+
+  // 2. 连续拖拽分隔线调宽（480 → 640 → 800 → 600）：全过程锁定单个基准锚点，不逐帧重采
+  anchorCtrl.beginDrag();
+  const capturesAfterBegin = captureCalls;
+  for (const nextWidth of [640, 800, 600]) {
+    anchorCtrl.preserve(() => { root.clientWidth = nextWidth; });
+    assert.equal(visibleParagraphTop(), initialScreenOffset, `拖拽到 ${nextWidth}px 时仍对齐同一基准段落`);
+  }
+  assert.equal(captureCalls, capturesAfterBegin, "连续拖拽期间不得重复采样，避免累积漂移");
+  anchorCtrl.endDrag();
+
+  // 3. 关闭右侧标签页（600 → 960）：段落回退到原高度，scrollTop 同步回退至 1180
+  anchorCtrl.preserve(() => { root.clientWidth = 960; root.scrollHeight = 4000; });
+  assert.equal(root.scrollTop, 1180);
+  assert.equal(visibleParagraphTop(), initialScreenOffset);
+  assert.equal(anchorCtrl.consumeProgrammaticScroll(root), true);
+
+  // 4. 外部窗口缩放（ResizeObserver 触发 handleResize）：宽变化按缓存锚点恢复，仅高度变化不动历史阅读位置
+  root.clientHeight = 520;
+  assert.equal(anchorCtrl.handleResize(), false, "仅高度变化（如编辑框增高）不应误触发宽度锚定");
+  assert.equal(root.scrollTop, 1180);
+  root.clientWidth = 720;
+  assert.equal(anchorCtrl.handleResize(), true, "外部宽度变化应按缓存锚点回补");
+  assert.equal(visibleParagraphTop(), initialScreenOffset);
+
+  // 5. 用户拖拽期间手动滚动滚轮：立即解除锁定锚点，不再抢回旧位置
+  anchorCtrl.beginDrag();
+  root.scrollTop += 300;
+  assert.equal(anchorCtrl.consumeProgrammaticScroll(root), false, "用户大幅滚动不应被误判为程序补偿");
+  anchorCtrl.onUserScroll();
+  const afterUserScrollOffset = visibleParagraphTop();
+  anchorCtrl.preserve(() => { root.clientWidth = 600; });
+  assert.equal(visibleParagraphTop(), afterUserScrollOffset, "用户手动滚动后应改按新阅读位置锚定");
+
+  // 6. 贴底跟随态：宽度变化直接保持贴底
+  following = true;
+  anchorCtrl.onUserScroll();
+  root.scrollHeight = 8500;
+  anchorCtrl.preserve(() => { root.clientWidth = 480; });
+  assert.equal(root.scrollTop, 8500, "贴底跟随态宽度变化应继续贴底");
+
+  anchorCtrl.dispose();
+});
+
+test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖标签开关、分隔线拖拽、侧栏切换与窗口缩放", async () => {
+  const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  const toolsSource = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
+  const markdownSource = await readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8");
+  assert.match(markdownSource, /export function captureReadingAnchor\(/);
+  assert.match(markdownSource, /export function restoreReadingAnchor\(/);
+  assert.match(markdownSource, /export function createWidthScrollAnchor\(/);
+  assert.match(shellSource, /createWidthScrollAnchor\(\{[\s\S]*getRoot:\s*\(\)\s*=>\s*\$\("#messages"\)/);
+  assert.match(shellSource, /widthAnchor\.consumeProgrammaticScroll\(messages\)/);
+  assert.match(shellSource, /widthAnchor\.handleResize\(\)/);
+  assert.match(shellSource, /preserveHostWidth:\s*change\s*=>\s*widthAnchor\.preserve\(change\)/);
+  assert.match(shellSource, /beginHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.beginDrag\(\)/);
+  assert.match(shellSource, /endHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.endDrag\(\)/);
+  assert.match(toolsSource, /function resize\([^)]*\)\s*\{\s*\/\/[^\n]*\n\s*return preserveHostWidth\(\(\)\s*=>\s*\{/);
+  assert.match(toolsSource, /function syncLayout\(\)\s*\{[\s\S]*?preserveHostWidth\(\(\)\s*=>\s*\{/);
+  assert.match(toolsSource, /beginHostWidthDrag\(\);/);
+  assert.match(toolsSource, /endHostWidthDrag\(\);/);
+});
+
 test("切会话冗余侧栏重绘收敛：审批、定时摘要、已读与侧边过滤无实质变化时不触发 renderSidebar，真实变化仍触发", async () => {
   const sidebarCalls = [];
   const makeNode = (tag = "div") => {
@@ -27810,6 +27925,298 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header :is\(#thread-title,#thread-path\)\{display:none!important\}/);
 });
 
+test("图片放大预览右键菜单宿主与交互隔离：模态 dialog 内弹层不挂到外部避免 inert，菜单展开时点空白先关菜单且弹窗关闭同步清理弹层", async () => {
+  // 1) popup.js 架构防线：触发器位于已打开的模态 dialog 内时，即使外部误传 document.body 作为 host，弹层仍挂载在 dialog 内部。
+  const h = sessionFilterPopupHarness();
+  const dialog = h.element("dialog");
+  dialog.open = true;
+  const img = h.element("img");
+  img.menuOptions = [{ value: "copyImage", label: "复制图片", icon: "copy", action() {} }];
+  dialog.append(img);
+  img.closest = selector => selector.includes("dialog") ? dialog : null;
+  h.context.document.body.append(dialog);
+  h.context.openPopup(img, { position: { x: 100, y: 100 }, focus: false, host: h.context.document.body });
+  const popup = h.context.activePopup;
+  assert.ok(popup, "弹层应正常打开");
+  assert.equal(dialog.contains(popup.node), true, "模态 dialog 内触发的弹层必须挂载在 dialog 子树内，防止被浏览器置为 inert");
+  h.context.closePopup();
+
+  // 2) attachments.js bindMediaPreviewDismiss：右键菜单展开期间点击菜单外空白不得误关预览，菜单关闭后再点空白才关闭。
+  const attachmentsSrc = await readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8");
+  let closed = 0, popupVisible = true;
+  const listeners = new Map();
+  const dialogNode = {
+    addEventListener: (k, fn) => listeners.set(k, fn),
+    removeEventListener() {},
+    close() { closed += 1; },
+    querySelector: sel => popupVisible && sel.includes("ui-popup") ? { id: "active-popup" } : null,
+  };
+  const mediaNode = {
+    naturalWidth: 100, naturalHeight: 100,
+    getBoundingClientRect: () => ({ left: 100, top: 100, width: 100, height: 100, right: 200, bottom: 200 })
+  };
+  const dismissCtx = rawVm.createContext({
+    Set, Math, Object,
+    document: { getElementById: id => popupVisible && id === "active-popup" ? { id } : null },
+    getComputedStyle: () => ({ objectFit: "contain" }),
+  });
+  rawVm.runInContext(
+    attachmentsSrc.slice(attachmentsSrc.indexOf("export function mediaPreviewContainsPoint("),
+      attachmentsSrc.indexOf("export function openVideoPreview(")).replace(/^export /gm, ""),
+    dismissCtx
+  );
+  const dispose = dismissCtx.bindMediaPreviewDismiss(dialogNode, mediaNode, mediaNode);
+  const clickOutside = () => {
+    const ev = { pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 10,
+      target: { closest: () => null }, preventDefault() {}, stopPropagation() {} };
+    listeners.get("pointerdown")(ev);
+    listeners.get("pointerup")(ev);
+    listeners.get("click")(ev);
+  };
+  clickOutside();
+  assert.equal(closed, 0, "右键菜单展开时点击背景空白只能关闭菜单，不得连带关闭图片预览");
+  popupVisible = false;
+  // 点在 .ui-popup 容器边距上同样不得关闭预览
+  const evPopup = { pointerId: 2, isPrimary: true, button: 0, clientX: 10, clientY: 10,
+    target: { closest: sel => sel.includes(".ui-popup") ? {} : null }, preventDefault() {}, stopPropagation() {} };
+  listeners.get("pointerdown")(evPopup);
+  listeners.get("pointerup")(evPopup);
+  listeners.get("click")(evPopup);
+  assert.equal(closed, 0, "点击右键菜单容器本身不得关闭图片预览");
+  clickOutside();
+  assert.equal(closed, 1, "右键菜单关闭后再次点击背景空白应正常关闭图片预览");
+  dispose();
+
+  // 3) 关键入口与顶层提示契约核对
+  const [mediaStateSrc, mediaSrc, previewSrc, noticeSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/notice.js", import.meta.url), "utf8"),
+  ]);
+  assert.doesNotMatch(mediaStateSrc, /bindImageContextMenu\(preview,\s*preview,\s*\{\s*host:\s*document\.body\s*\}\)/,
+    "图片预览 dialog 内禁止将右键菜单挂到 document.body");
+  assert.match(mediaStateSrc, /bindImageContextMenu\(preview,\s*preview\)/);
+  assert.match(mediaStateSrc, /if\s*\(activePopup\s*&&\s*\(activePopup\.trigger\s*===\s*preview\s*\|\|\s*dialog\.contains\(activePopup\.node\)\)\)\s*closePopup\(\)/);
+  assert.match(mediaSrc, /if\s*\(desktopUrl\)\s*\{[\s\S]*?bindImageContextMenu\(link,\s*image\)/);
+  assert.match(previewSrc, /bindImageContextMenu\(picture,\s*picture\)/);
+  assert.match(previewSrc, /event\.key\s*===\s*"Escape"\s*&&\s*activePopup/);
+  assert.match(noticeSrc, /document\.querySelector\?\.\("dialog\[open\]"\)[\s\S]*?node\.hidePopover\(\);[\s\S]*?node\.showPopover\(\);/);
+});
+
+test("图片复制剪贴板：内联 data: PNG/SVG 绕过 fetch 避免 CSP 阻断并转为 PNG，同源图片走同步 Promise 写入与降级重试", async () => {
+  const clipboardSrc = await readFile(new URL("../assets/harness/ui/clipboard.js", import.meta.url), "utf8");
+  const notices = [], fetches = [], writes = [], loadedImgSrcs = [];
+  let createBitmapCalls = 0, failPromiseItem = false;
+  class FakeClipboardItem {
+    constructor(data) { this.data = data; }
+  }
+  class FakeImage {
+    set src(value) {
+      loadedImgSrcs.push(value);
+      this.naturalWidth = 24; this.naturalHeight = 24;
+      queueMicrotask(() => this.onload?.());
+    }
+  }
+  const fakeCanvas = () => ({
+    width: 0, height: 0,
+    getContext: () => ({ drawImage() {} }),
+    toBlob: (cb, type) => cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type }))
+  });
+  const ctx = rawVm.createContext({
+    Blob, Uint8Array, Promise, Error, String, Object, Array, atob, btoa, decodeURIComponent,
+    Image: FakeImage,
+    ClipboardItem: FakeClipboardItem,
+    document: { createElement: tag => tag === "canvas" ? fakeCanvas() : {} },
+    navigator: {
+      clipboard: {
+        write: async items => {
+          const raw = items[0].data["image/png"];
+          if (failPromiseItem && typeof raw?.then === "function") throw new TypeError("Promise unsupported");
+          const resolved = await raw;
+          writes.push({ wasPromise: typeof raw?.then === "function", type: resolved.type, size: resolved.size });
+        }
+      }
+    },
+    fetch: async url => {
+      fetches.push(url);
+      if (url.startsWith("data:")) throw new TypeError("Refused by CSP connect-src");
+      return { ok: true, status: 200, blob: async () => new Blob([new Uint8Array([255, 216, 255])], { type: "image/jpeg" }) };
+    },
+    createImageBitmap: async () => {
+      createBitmapCalls += 1;
+      return { width: 32, height: 32, close() {} };
+    },
+    remoteMediaCandidates: url => [url],
+    notice: (msg, err) => notices.push({ msg, err: !!err }),
+  });
+  rawVm.runInContext(clipboardSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), ctx);
+
+  // 1) 内联 data:image/png：直接内存解码，零 fetch 调用，同步传入 Promise 保活用户手势。
+  const pngData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  assert.equal(await ctx.copyImage({ originalImageSource: pngData }), true);
+  assert.equal(fetches.length, 0, "data: PNG 不得走 fetch 避免被 CSP connect-src 拦截");
+  assert.equal(writes[0].wasPromise, true);
+  assert.equal(writes[0].type, "image/png");
+  assert.equal(notices.at(-1).msg, "图片已复制");
+
+  // 2) 内联 data:image/svg+xml（含非 base64 URL 编码形式）：零 fetch，跳过 createImageBitmap，走 data: Image + canvas 转 PNG。
+  const svgEncoded = "data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'16'%20height%3D'16'%2F%3E";
+  assert.equal(await ctx.copyImage({ originalImageSource: svgEncoded }), true);
+  assert.equal(fetches.length, 0, "data: SVG 不得走 fetch");
+  assert.equal(createBitmapCalls, 0, "SVG 不得调用会抛解码错的 createImageBitmap");
+  assert.equal(loadedImgSrcs[0], svgEncoded, "SVG 须直接以 data: URL 载入 Image 以满足 img-src CSP");
+  assert.equal(writes[1].type, "image/png");
+
+  // 3) 同源 /api/images/... JPEG + 老环境不支持 ClipboardItem Promise：降级为 resolved Blob 写入并成功转 PNG。
+  failPromiseItem = true;
+  assert.equal(await ctx.copyImage({ originalImageSource: "/api/images/aaaaaaaaaaaaaaaaaaaaaaaa" }), true);
+  assert.deepEqual(fetches, ["/api/images/aaaaaaaaaaaaaaaaaaaaaaaa"]);
+  assert.equal(createBitmapCalls, 1);
+  assert.equal(writes[2].wasPromise, false, "不支持 Promise 形式的 ClipboardItem 时应回退为 Blob 写入");
+  assert.equal(writes[2].type, "image/png");
+  assert.equal(notices.at(-1).msg, "图片已复制");
+});
+
+test("文件图片内容区仅静态完整展示且不可滚动，点击后调用现有图片预览弹窗并按标签生命周期收口", async () => {
+  const [filePreviewSrc, sessionFilesSrc, mediaStateSrc, workspacePreviewSrc, imageZoomSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/image-zoom.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) file-preview.js mountPicture：不绑定页内缩放，未加载完成前点击不弹窗，加载后写入尺寸变量、支持右键复制与点击弹窗，支持仅关弹窗与彻底释放。
+  const contextMenus = [], opened = [];
+  let previewCloseCount = 0;
+  const makeNode = tagName => {
+    const attrs = new Map(), props = new Map(), listeners = new Map();
+    return {
+      tagName: tagName.toUpperCase(),
+      children: [],
+      hidden: false,
+      className: "",
+      textContent: "",
+      style: {
+        setProperty(k, v) { props.set(k, v); },
+        getPropertyValue(k) { return props.get(k) || ""; },
+        removeProperty(k) { props.delete(k); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") delete this.src; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      append(...items) { this.children.push(...items); },
+      listeners,
+    };
+  };
+  const body = makeNode("div");
+  const ctx = rawVm.createContext({
+    AbortController,
+    document: { createElement: makeNode, createTextNode: text => ({ text }) },
+    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+    bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
+    fetch: async () => ({ status: 200 }),
+  });
+  rawVm.runInContext(
+    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
+    ctx
+  );
+  const resource = `/api/workspace/media/${"b".repeat(64)}`;
+  const dispose = ctx.mountPicture(
+    { kind: "picture", path: "docs/demo/wide.png", resource },
+    body,
+    () => {},
+    (trigger, image) => {
+      opened.push({ trigger, image });
+      return { close() { previewCloseCount += 1; } };
+    }
+  );
+  const stage = body.children[0];
+  const viewport = stage.children[0];
+  const trigger = viewport.children[0];
+  const img = trigger.children[0];
+  assert.equal(stage.className, "file-preview-stage");
+  assert.equal(viewport.className, "file-image-viewport", "文件图片容器不得再挂 .image-preview-viewport 页内缩放壳");
+  assert.equal(viewport.listeners.has("wheel"), false, "文件图片容器不得绑定滚轮缩放监听");
+  assert.equal(trigger.tagName, "BUTTON");
+  assert.equal(trigger.className, "file-image-trigger");
+  assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
+  assert.equal(img.className, "file-image-preview");
+  assert.equal(img.originalImageSource, resource);
+  assert.equal(viewport.hidden, true, "加载完成前隐藏图片容器");
+  assert.equal(contextMenus.length, 1);
+  assert.equal(contextMenus[0].trigger, trigger);
+  assert.equal(contextMenus[0].image, img);
+
+  // 未加载完成时点击不得打开弹窗
+  trigger.dispatch("click");
+  assert.equal(opened.length, 0);
+
+  // 图片加载完成后展示并写入尺寸变量，点击打开现有图片预览弹窗
+  img.naturalWidth = 2400;
+  img.naturalHeight = 1200;
+  img.onload();
+  assert.equal(viewport.hidden, false);
+  assert.equal(img.style.getPropertyValue("--file-image-width"), "2400px");
+  assert.equal(img.style.getPropertyValue("--file-image-ratio"), "2");
+  trigger.dispatch("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].trigger, trigger);
+  assert.equal(opened[0].image.originalImageSource, resource);
+  assert.equal(opened[0].image.alt, "docs/demo/wide.png");
+
+  // 标签隐藏时仅关闭弹窗，保留已加载图片；彻底释放时再次清理并移除 src
+  dispose.closePreview();
+  assert.equal(previewCloseCount, 1);
+  assert.equal(img.src, resource, "隐藏标签关闭弹窗时不得卸载原文件图片");
+  trigger.dispatch("click");
+  assert.equal(opened.length, 2);
+  dispose();
+  assert.equal(previewCloseCount, 2);
+  assert.equal(img.src, undefined);
+
+  // 2) ui/image-zoom.js：无显式宽高的 SVG 在绝对定位下 offsetWidth > naturalWidth 时，须按实际布局尺寸缩放以完整显示在视口内。
+  const zoomViewport = {
+    clientWidth: 1106, clientHeight: 479,
+    classList: { toggle() {} },
+    addEventListener() {}, removeEventListener() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1106, height: 479 }),
+  };
+  const svgImage = { naturalWidth: 150, naturalHeight: 150, offsetWidth: 553, offsetHeight: 553, style: {} };
+  const zoomCtx = rawVm.createContext({
+    Map, Math,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  rawVm.runInContext(imageZoomSrc.replace(/^export /gm, ""), zoomCtx);
+  const disposeZoom = zoomCtx.enableImagePreviewZoom(zoomViewport, svgImage);
+  const match = svgImage.style.transform.match(/scale\(([^)]+)\)/);
+  assert.ok(match, "弹窗缩放应写入 scale 变换");
+  assert.ok(Math.abs(Number(match[1]) - (479 / 553)) < 1e-4, "无显式宽高的 SVG 必须按 offsetHeight 完整缩放到视口高度内");
+  disposeZoom();
+
+  // 3) 跨文件接线与样式契约核对
+  assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/, "file-preview.js 不再启用页内缩放");
+  assert.match(sessionFilesSrc, /mountPicture\(value,\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
+  assert.match(sessionFilesSrc, /mountPicture\(\{\s*\.\.\.value,\s*resource:\s*source\s*\},\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
+  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*releasePreview\?\.closePreview\?\.\(\);\s*\}/);
+  assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
+  assert.match(mediaStateSrc, /preview\.src\s*=\s*desktopSource\s*\|\|\s*workspaceSource\s*\?\s*source/);
+  assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
+  assert.match(workspacePreviewSrc, /enableImagePreviewZoom\(viewport,\s*picture,\s*mediaPreviewContainsPoint\)/);
+  assert.match(styleCss, /\.session-files-content\.session-files-media-content\{display:flex;overflow:hidden\}/);
+  assert.match(styleCss, /\.file-image-viewport\{[^}]*overflow:hidden[^}]*container-type:size/);
+  assert.match(styleCss, /\.file-image-preview\{[^}]*100cqw[^}]*100cqh/);
+  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/);
+});
 
 test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输入框接管、二级自适应子菜单与全站收口契约", async () => {
   const [

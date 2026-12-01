@@ -1,8 +1,13 @@
 import { activateRemoteChannels, clearRemoteChannels, requestRemote } from "./channels.js";
-import { safeInlineImageSource, fitMediaPreview, bindMediaPreviewDismiss } from "./attachments.js";
+import { safeInlineImageSource, fitMediaPreview, bindMediaPreviewDismiss, mediaPreviewContainsPoint, openVideoPreview } from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
 import { mountWorkspacePreview } from "./session-tools.js";
 import { createButton } from "./ui/button.js";
+import { icon } from "./ui/icons.js";
+import { enableImagePreviewZoom } from "./ui/image-zoom.js";
+import { bindImageContextMenu } from "./ui/media-menu.js";
+import { activePopup, closePopup } from "./ui/popup.js";
+import { installTextContextMenu } from "./ui/text-context-menu.js";
 
 const appearanceKey = "codex-elves-preview-appearance";
 const colorTokens = new Set(["bg", "text", "accent", "on-accent", "muted", "side", "code", "hover", "line",
@@ -75,21 +80,70 @@ function applyAppearance() {
 }
 
 function previewImage(link, image) {
-  const source = safeInlineImageSource(image.originalImageSource || link.getAttribute("href") || image.src, { allowSvg: true });
+  const raw = link?.getAttribute?.("href") || image?.originalImageSource || image?.getAttribute?.("src") || image?.src || "";
+  const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(raw);
+  const source = workspaceSource ? raw : safeInlineImageSource(raw, { allowSvg: true });
   if (!source) return;
+  document.querySelector("#image-preview-dialog")?.close();
   const dialog = document.createElement("dialog"); dialog.className = "image-preview-dialog";
   dialog.id = "image-preview-dialog";
-  dialog.setAttribute("aria-label", image.alt || "图片预览");
+  dialog.setAttribute("aria-label", image?.alt || "图片预览");
   const panel = document.createElement("figure"); panel.className = "image-preview-panel";
   const close = document.createElement("button"); close.type = "button"; close.className = "image-preview-close";
-  close.textContent = "×"; close.setAttribute("aria-label", "关闭图片预览"); close.onclick = () => dialog.close();
-  const viewport = document.createElement("div"); viewport.className = "standalone-preview-image";
-  const picture = document.createElement("img"); picture.className = "image-preview-image"; picture.alt = image.alt || "";
-  viewport.append(picture); panel.append(close, viewport); dialog.append(panel); document.body.append(dialog);
+  close.append(icon("close")); close.setAttribute("aria-label", "关闭图片预览"); close.onclick = () => dialog.close();
+  // 独立文件预览窗与主页面共用 .image-preview-viewport 与 enableImagePreviewZoom，完整适配整个窗口可视区并支持缩放查看。
+  const viewport = document.createElement("div"); viewport.className = "image-preview-viewport";
+  viewport.tabIndex = 0; viewport.setAttribute("role", "group");
+  viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
+  viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
+  const picture = document.createElement("img"); picture.className = "image-preview-image"; picture.alt = image?.alt || "图片预览";
+  picture.draggable = false; picture.decoding = "async";
+  picture.originalImageSource = source;
+  const caption = document.createElement("figcaption"); caption.className = "image-preview-caption";
+  caption.textContent = image?.alt || "图片";
+  bindImageContextMenu(picture, picture);
+  viewport.append(picture); panel.append(close, viewport, caption); dialog.append(panel); document.body.append(dialog);
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   const disposeDismiss = bindMediaPreviewDismiss(dialog, picture, viewport);
-  dialog.onclose = () => { disposeDismiss(); layout.dispose(); dialog.remove(); };
-  picture.onload = () => layout.resize(); picture.src = source; dialog.showModal(); layout.resize(); close.focus();
+  let disposeZoom = null, presenting = false;
+  const showUnavailable = () => {
+    presenting = true;
+    disposeZoom?.(); disposeZoom = null;
+    viewport.textContent = "图片不可用，请关闭后重试";
+    viewport.classList.add("image-preview-unavailable");
+    caption.textContent = `图片不可用：${image?.alt || "附件"}`;
+  };
+  const present = async ({ fromLoad = false } = {}) => {
+    if (presenting || !dialog.open || !picture.complete) return;
+    if (!picture.naturalWidth || !picture.naturalHeight) {
+      // 无自然尺寸的图片（如无显式宽高且无 viewBox 的 SVG）加载后进入错误态，避免弹窗长期空白。
+      if (fromLoad) showUnavailable();
+      return;
+    }
+    presenting = true;
+    try { await picture.decode(); } catch {}
+    if (!dialog.open) return;
+    if (!picture.naturalWidth || !picture.naturalHeight) {
+      showUnavailable();
+      return;
+    }
+    layout.resize();
+    if (!disposeZoom) {
+      disposeZoom = enableImagePreviewZoom(viewport, picture, mediaPreviewContainsPoint);
+      picture.classList.add("image-preview-ready");
+    }
+  };
+  picture.onload = () => void present({ fromLoad: true });
+  picture.onerror = showUnavailable;
+  dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
+  dialog.onclose = () => {
+    if (activePopup && (activePopup.trigger === picture || dialog.contains(activePopup.node))) closePopup();
+    disposeDismiss(); layout.dispose(); disposeZoom?.(); dialog.remove();
+    if (link?.isConnected && document.activeElement === document.body) link.focus({ preventScroll: true });
+  };
+  picture.src = source; dialog.showModal(); layout.resize(); close.focus({ preventScroll: true });
+  void present();
+  return { close: () => { if (dialog.open) dialog.close(); } };
 }
 
 async function copyPreviewText(text) {
@@ -155,6 +209,7 @@ function startPreviewPage() {
         readOnly: !!session.readOnly, ...(target.threadId ? { threadId: target.threadId } : { creating: true, projectId: target.projectId }) };
       // 此页仅执行现有文件读取接口，不启动会话、轮询聊天、恢复输入回执或复制主窗口草稿。
       renderer = mountWorkspacePreview({ workspace: host, getContext: () => context, openImagePreview: previewImage,
+        openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
         onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),
         copyText: copyPreviewText }, target);
       document.title = `${target.path.split(/[\\/]/).at(-1)}${target.kind === "change" ? " · 变更" : ""} · Elves`;
@@ -162,7 +217,20 @@ function startPreviewPage() {
       if (version === generation) showError(controller.signal.aborted ? "读取超时，请检查网络后重试。" : error.message);
     } finally { clearTimeout(timeout); }
   }
-  window.addEventListener("pagehide", () => { ++generation; request?.abort(); renderer?.dispose(); renderer = null; clearRemoteChannels(); });
+  // 独立文件预览窗口未挂载主页面 global-input.js，补充统一文本右键菜单及点击外部、Esc 收起弹层。
+  installTextContextMenu();
+  document.addEventListener("pointerdown", event => {
+    if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
+  });
+  // 捕获阶段优先拦截 Escape 收起右键/下拉弹层并阻断同层后续监听，避免输入框右键菜单按 Esc 先清空搜索词或销毁编辑态；
+  // 展开二级子菜单且事件落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，与 global-input.js 保持一致。
+  document.addEventListener("keydown", event => {
+    if (!event.isComposing && event.key === "Escape" && activePopup) {
+      if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
+      event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closePopup(true);
+    }
+  }, true);
+  window.addEventListener("pagehide", () => { closePopup(); ++generation; request?.abort(); renderer?.dispose(); renderer = null; clearRemoteChannels(); });
   window.addEventListener("pageshow", event => { if (event.persisted) void load(); });
   window.addEventListener("storage", event => { if (event.key === appearanceKey) applyAppearance(); });
   applyAppearance(); void load();

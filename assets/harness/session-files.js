@@ -625,7 +625,7 @@ export function mountPreviewControlsScroll({ body, controls, isActive = () => tr
 }
 
 export function mountSessionFiles({
-  workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, copyText,
+  workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText,
   onFileContextMenu,
   embedded = null, isAvailable = () => true, request = requestRemote
 }) {
@@ -702,7 +702,9 @@ export function mountSessionFiles({
   const body = node("div", "session-tools-detail session-files-content");
   content.screen.append(contentControls, fileStatus, body);
   const controlsScroll = mountPreviewControlsScroll({
-    body, controls: contentControls, isActive: () => !disposed && route?.kind === "file" && !content.screen.inert
+    body, controls: contentControls,
+    isActive: () => !disposed && route?.kind === "file" && !content.screen.inert
+      && !["picture", "image", "media"].includes(contentResponse?.kind)
   });
   function message(element, text = "", failed = false) {
     element.textContent = text; element.hidden = !text; element.classList.toggle("error-text", failed);
@@ -727,6 +729,7 @@ export function mountSessionFiles({
     // The conversation may already show another thread when this runs. Do not
     // restore the previous thread's scroll position or reactivate its pages.
     returnView = null;
+    releasePreview?.(); releasePreview = null;
     hideAll(true); ++listEpoch; ++fileEpoch;
     navigationOwner = Math.random().toString(36).slice(2);
     for (const controller of controllers) controller.abort();
@@ -802,7 +805,8 @@ export function mountSessionFiles({
     } finally { clearTimeout(timer); controllers.delete(controller); }
   }
   function prepare(next, recordHistory) {
-    updateContext(); beforeOpen?.(); saveView(); clearTimeout(exitTimer);
+    // 切换列表或另一文件前先关闭当前预览弹窗，确保非嵌入式模式切页/后退时先回写最新播放进度再保存视图。
+    updateContext(); beforeOpen?.(); releasePreview?.closePreview?.(); saveView(); clearTimeout(exitTimer);
     if (!route) {
       const messages = workspace.querySelector("#messages");
       returnView = { messages, scroll: messages?.scrollTop || 0, key: contextKey };
@@ -1033,14 +1037,18 @@ export function mountSessionFiles({
     // 只有本目标的已确认预览可在复核期间显示，不能因更换设备或实例借用其他标签的片段。
     contentResponse = responses.get(`file:${path}:`) || null; renderedFile = path;
     content.location.set(contentResponse ? `${contentResponse.root}/${contentResponse.path}` : path, contentResponse?.git);
-    renderContent(); body.scrollTop = saved?.scroll || 0;
+    renderContent();
+    if (!["picture", "image", "media"].includes(contentResponse?.kind)) body.scrollTop = saved?.scroll || 0;
     if (!contentResponse) message(fileStatus, "正在读取文件…");
     const epoch = ++fileEpoch; fileController?.abort(); fileController = new AbortController();
     try {
       const value = await read(path, "file", fileController);
       if (disposed || epoch !== fileEpoch || route?.kind !== "file" || route.path !== path) return;
       const scroll = body.scrollTop;
-      if (value !== contentResponse) { contentResponse = value; renderContent(); body.scrollTop = scroll; }
+      if (value !== contentResponse) {
+        contentResponse = value; renderContent();
+        if (!["picture", "image", "media"].includes(value?.kind)) body.scrollTop = scroll;
+      }
       content.location.set(`${value.root}/${value.path}`, value.git);
       // 与 renderContent 的缺省分支一致：异步读取完成后不能再把同一原因补回顶部，造成重复提示。
       if (!["unsupported", "binary"].includes(value.kind))
@@ -1080,8 +1088,10 @@ export function mountSessionFiles({
     const value = contentResponse;
     const unavailable = ["unsupported", "binary"].includes(value?.kind);
     body.classList.toggle("session-files-unavailable-content", unavailable);
-    // 用户要求媒体直接占用文件标签剩余区域；按容器宽高适配，不借用全窗口弹窗的 vw/vh 上限。
-    body.classList.toggle("session-files-media-content", ["picture", "image", "media"].includes(value?.kind));
+    // 用户要求文件图片仅在内容区静态完整展示、不允许滚动；音视频继续直接占用剩余区域，切入媒体文件时清零遗留滚动偏移。
+    const isMediaContent = ["picture", "image", "media"].includes(value?.kind);
+    body.classList.toggle("session-files-media-content", isMediaContent);
+    if (isMediaContent) { body.scrollTop = 0; body.scrollLeft = 0; }
     const isSpreadsheet = value?.kind === "spreadsheet", compact = richView.layout !== "original";
     contentControls.classList.toggle("session-files-spreadsheet-controls", isSpreadsheet);
     contentControls.hidden = !value;
@@ -1094,7 +1104,8 @@ export function mountSessionFiles({
     modeButton.title = sourceMode ? "切换到预览" : "切换到源码";
     wrapButton.setAttribute("aria-pressed", String(isSpreadsheet ? richView.wrap === true : wrap));
     if (!value) return;
-    metadata.textContent = [bytesLabel(value.size), value.format].filter(Boolean).join(" · ");
+    metadata.textContent = [bytesLabel(value.size), value.format,
+      value.width > 0 && value.height > 0 ? `${value.width}×${value.height}` : ""].filter(Boolean).join(" · ");
     message(fileStatus, unavailable ? "" : value.message);
     const invalidatePreview = status => {
       if (contentResponse !== value) return;
@@ -1110,9 +1121,9 @@ export function mountSessionFiles({
     } else if (value.kind === "archive") {
       renderArchive(value,body);
     } else if (value.kind === "picture" || value.kind === "pdfPage") {
-      releasePreview=mountPicture(value,body,invalidatePreview);
+      releasePreview = mountPicture(value, body, invalidatePreview, openImagePreview);
     } else if (value.kind === "media") {
-      releasePreview=mountFileMedia(value,body,richView,invalidatePreview);
+      releasePreview = mountFileMedia(value, body, richView, invalidatePreview, openVideoPreview);
     } else if (value.kind === "textWindow") {
       releasePreview = renderTextWindow(value,body,richRange,readWindow,route?.line);
     } else if (["spreadsheet", "document"].includes(value.kind)) {
@@ -1174,8 +1185,8 @@ export function mountSessionFiles({
         message(fileStatus, "图片预览数据无效，请刷新后重试。", true);
         return;
       }
-      // 安全 SVG 与旧服务返回的图片也使用页内查看器，不因响应格式而恢复中转弹窗。
-      releasePreview = mountPicture({ ...value, resource: source }, body, invalidatePreview);
+      // 安全 SVG 与旧服务返回的图片也统一在内容区静态展示，点击后走同一现有图片预览弹窗。
+      releasePreview = mountPicture({ ...value, resource: source }, body, invalidatePreview, openImagePreview);
     }
   }
   async function readWindow(options) {
@@ -1213,7 +1224,8 @@ export function mountSessionFiles({
     if (!embedded && returning && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
   function hideAll(immediate = false) {
-    saveView(); route = null; ++fileEpoch; ++listEpoch;
+    // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
+    releasePreview?.closePreview?.(); saveView(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
     for (const screen of screens) hide(screen);
     clearTimeout(exitTimer);
@@ -1222,8 +1234,8 @@ export function mountSessionFiles({
   function back() {
     if (!route || disposed) return;
     if (embedded) { embedded.onClose(); return; }
-    const image = document.querySelector("#image-preview-dialog[open]");
-    if (image) { image.close(); return; }
+    const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
+    if (preview) { preview.close(); return; }
     saveView();
     if (history.state?.[historyKey]?.owner === navigationOwner) history.back();
     else hideAll();
@@ -1287,11 +1299,14 @@ export function mountSessionFiles({
   updateContext();
   return {
     open: () => openDirectory(currentDirectory), openFile, updateContext, close: () => hideAll(true),
+    // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，但保留已加载的图片标签状态。
+    setVisible(value) { if (!value) releasePreview?.closePreview?.(); },
     dispose() {
       if (disposed) return;
       diagramThemeObserver?.disconnect();
       controlsScroll.dispose();
       searchControl.dispose();
+      releasePreview?.(); releasePreview = null;
       hideAll(true); disposed = true;
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);

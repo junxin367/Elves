@@ -124,7 +124,12 @@ function responseBytes(value) {
   return typeof TextEncoder === "function" ? new TextEncoder().encode(serialized).length : serialized.length * 2;
 }
 export function mountSessionTools(options) {
-  const { workspace, trigger, getContext, beforeOpen } = options;
+  const {
+    workspace, trigger, getContext, beforeOpen,
+    preserveHostWidth = change => change(),
+    beginHostWidthDrag = () => {},
+    endHostWidthDrag = () => {}
+  } = options;
   const desktopMedia = window.matchMedia("(min-width:761px)");
   const desktop = () => desktopMedia.matches && !isAndroidContainer() && !options.sidePanel;
   const contexts = new Map();
@@ -198,47 +203,53 @@ export function mountSessionTools(options) {
     return { minimum, maximum: Math.max(minimum, Math.floor(available - 360)) };
   }
   function resize(width = currentContext?.width ?? preferredWidth, persist = false) {
-    const { minimum, maximum } = widthBounds();
-    const next = Math.round(Math.max(minimum, Math.min(maximum, width)));
-    workspace.style.setProperty("--workspace-reader-width", `${next}px`);
-    separator.setAttribute("aria-valuemin", String(minimum));
-    separator.setAttribute("aria-valuemax", String(maximum));
-    separator.setAttribute("aria-valuenow", String(next));
-    separator.setAttribute("aria-valuetext", `${next} 像素`);
-    if (persist) {
-      preferredWidth = next;
-      if (currentContext) currentContext.width = next;
-      try { localStorage.setItem(widthKey, String(next)); } catch {}
-    }
-    return next;
+    // 调整右侧标签面板宽度会同步改变主会话可用宽度；通过宿主回调在改宽前后保持历史阅读位置不漂移。
+    return preserveHostWidth(() => {
+      const { minimum, maximum } = widthBounds();
+      const next = Math.round(Math.max(minimum, Math.min(maximum, width)));
+      workspace.style.setProperty("--workspace-reader-width", `${next}px`);
+      separator.setAttribute("aria-valuemin", String(minimum));
+      separator.setAttribute("aria-valuemax", String(maximum));
+      separator.setAttribute("aria-valuenow", String(next));
+      separator.setAttribute("aria-valuetext", `${next} 像素`);
+      if (persist) {
+        preferredWidth = next;
+        if (currentContext) currentContext.width = next;
+        try { localStorage.setItem(widthKey, String(next)); } catch {}
+      }
+      return next;
+    });
   }
   function syncLayout() {
     // 用户要求 PC 按会话恢复标签及阅读状态；旧 DOM/iframe 留在原位置，只隐藏，避免移动 iframe 导致重新加载。
-    if (!dock.hidden && displayedContext) displayedContext.scrollLeft = tablist.scrollLeft;
-    const visible = desktop() && currentContext?.expanded === true;
-    const tabs = currentContext?.tabs;
-    if (!visible) closePanelPopup();
-    dock.hidden = !visible; dock.inert = !visible;
-    views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
-    workspace.classList.toggle("workspace-reader-open", visible);
-    toggle.hidden = !desktop();
-    toggle.title = visible ? "隐藏标签页" : "打开标签页";
-    toggle.setAttribute("aria-label", toggle.title);
-    toggle.setAttribute("aria-expanded", String(visible));
-    // 用户要求开关固定在窗口右上角：展开时移到标签栏最右侧，收起时回到会话菜单右侧。
-    // 两处右内边距均为 24px，按钮均为 32px；需与 style.css 的标签栏和会话页头同步保持坐标。
-    if (visible) {
-      if (toggle.parentElement !== toolbar) toolbar.append(toggle);
-    } else if (toggle.parentElement !== trigger.parentElement) trigger.after(toggle);
-    for (const context of contexts.values()) for (const record of context.tabs.values()) {
-      const selected = context === currentContext && record.key === context.active;
-      record.tab.hidden = context !== currentContext;
-      record.view.hidden = !selected; record.view.inert = !selected;
-      record.renderer.setVisible?.(visible && selected);
-    }
-    displayedContext = currentContext;
-    if (visible) { mobile?.hide(); resize(); tablist.scrollLeft = currentContext.scrollLeft; }
-    else finishDrag(false);
+    // 面板展开/隐藏会改变主会话宽度，外层统一包裹 preserveHostWidth，使主会话滚动条同帧对齐原阅读正文。
+    preserveHostWidth(() => {
+      if (!dock.hidden && displayedContext) displayedContext.scrollLeft = tablist.scrollLeft;
+      const visible = desktop() && currentContext?.expanded === true;
+      const tabs = currentContext?.tabs;
+      if (!visible) closePanelPopup();
+      dock.hidden = !visible; dock.inert = !visible;
+      views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
+      workspace.classList.toggle("workspace-reader-open", visible);
+      toggle.hidden = !desktop();
+      toggle.title = visible ? "隐藏标签页" : "打开标签页";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", String(visible));
+      // 用户要求开关固定在窗口右上角：展开时移到标签栏最右侧，收起时回到会话菜单右侧。
+      // 两处右内边距均为 24px，按钮均为 32px；需与 style.css 的标签栏和会话页头同步保持坐标。
+      if (visible) {
+        if (toggle.parentElement !== toolbar) toolbar.append(toggle);
+      } else if (toggle.parentElement !== trigger.parentElement) trigger.after(toggle);
+      for (const context of contexts.values()) for (const record of context.tabs.values()) {
+        const selected = context === currentContext && record.key === context.active;
+        record.tab.hidden = context !== currentContext;
+        record.view.hidden = !selected; record.view.inert = !selected;
+        record.renderer.setVisible?.(visible && selected);
+      }
+      displayedContext = currentContext;
+      if (visible) { mobile?.hide(); resize(); tablist.scrollLeft = currentContext.scrollLeft; }
+      else finishDrag(false);
+    });
   }
   function closePanelPopup(target = null) {
     const popupTrigger = activePopup?.trigger;
@@ -483,7 +494,8 @@ export function mountSessionTools(options) {
       if (index < 0) return;
       tab.workspaceReaderTabMenu = owner;
       tab.popupClassName = "workspace-reader-tab-popup thread-row-popup";
-      tab.popupWidth = 172;
+      // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH），随文案自适应撑开。
+      tab.popupWidth = 112;
       tab.popupAutoWidth = true;
       tab.setAttribute("aria-label", `${labelNode.textContent || label}标签页操作`);
       tab.menuOptions = [
@@ -689,11 +701,17 @@ export function mountSessionTools(options) {
     const previous = drag; drag = null;
     workspace.classList.remove("workspace-reader-resizing");
     if (separator.hasPointerCapture?.(previous.pointer)) separator.releasePointerCapture(previous.pointer);
-    resize(persist ? previous.current : currentContext?.width ?? preferredWidth, persist);
+    try {
+      resize(persist ? previous.current : currentContext?.width ?? preferredWidth, persist);
+    } finally {
+      endHostWidthDrag();
+    }
   }
   separator.addEventListener("pointerdown", event => {
     if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
+    // 拖拽开始时锁定单个基准锚点，连续 pointermove 期间始终对齐该锚点，避免逐帧重采造成累积漂移。
+    beginHostWidthDrag();
     const width = resize();
     drag = { pointer: event.pointerId, x: event.clientX, width, current: width };
     separator.setPointerCapture(event.pointerId);
@@ -794,6 +812,7 @@ export function mountSessionTools(options) {
     close: () => desktop() ? hidePanel() : mobileTasks ? mobileTasks.back() : mobile?.close(),
     dispose() {
       if (disposed) return;
+      finishDrag(false); endHostWidthDrag();
       mobileTasks?.dispose();mobileTasks=null;stopRequests.clear();clearContexts(); mobile?.dispose(); disposed = true;
       observer?.disconnect(); desktopMedia.removeEventListener("change", syncLayout);
       toggle.remove(); dock.remove(); workspace.classList.remove("workspace-reader-open", "workspace-reader-resizing");
@@ -874,6 +893,7 @@ function mountWorkspaceSideThread(workspace, item, createSideThread, updateThrea
     else if (visible && event.data?.type === "codex-elves-create-side-thread") createSideThread?.();
     else if (visible && event.data?.type === "codex-elves-workspace-media-preview"
         && ["image", "video"].includes(event.data.kind) && typeof event.data.source === "string"
+        && event.data.source.trim().length > 0
         && typeof event.data.name === "string"
         && (event.data.kind !== "video" || typeof event.data.poster === "string")) {
       // 用户要求资源覆盖整页而非 iframe；同源、来源窗口及标签归属均核验，原预览器继续校验实际资源。
@@ -923,8 +943,9 @@ export function mountWorkspacePreview(options, target) {
   return { dispose: () => renderer.dispose(), refresh: open };
 }
 
-function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, copyText, cache, onFileContextMenu, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
-  let projectFiles = null;
+function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText, cache, onFileContextMenu, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
+  let projectFiles = null, activeImagePreview = null;
+  const closeImagePreview = () => { activeImagePreview?.close?.(); activeImagePreview = null; };
   let disposed = false, opened = false, activePage = "changes", detailVisible = false, contextKey = "";
   let changesEpoch = 0, detailEpoch = 0, changesController = null, detailController = null;
   let files = [], selectedFile = null, changesLoaded = false, changesBusy = false;
@@ -1412,6 +1433,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   }
   function forgetAuthorization() {
     stopLive();
+    closeImagePreview();
     authorized = false; ++changesEpoch; ++detailEpoch;
     changesController?.abort(); detailController?.abort(); changesBusy = false;
     for (const finish of [...cacheReads]) finish(null);
@@ -1431,7 +1453,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     const value = currentContext(), identity = targetIdentity(value);
     const key = JSON.stringify([value.deviceId, value.cacheScope, identity]);
     if (key === contextKey) return;
-    stopLive(); watchId = ""; liveInterval = 5000;
+    stopLive(); closeImagePreview(); watchId = ""; liveInterval = 5000;
     saveCurrentView(true);
     if (detailVisible) hideDetail({ focus: false });
     ++changesEpoch; ++detailEpoch; changesController?.abort(); detailController?.abort();
@@ -1972,7 +1994,8 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
         link.append(image);
         link.addEventListener("click", event => {
           event.preventDefault(); event.stopPropagation();
-          openImagePreview?.(link, image);
+          closeImagePreview();
+          activeImagePreview = openImagePreview?.(link, image) || null;
         });
         image.addEventListener("error", () => {
           link.replaceWith(node("p", "session-tools-status error-text", "图片无法解码，请刷新后重试。"));
@@ -2093,7 +2116,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (disposed || !detailVisible) return;
     saveCurrentView();
     detailVisible = false; ++detailEpoch; detailController?.abort(); detailController = null;
-    document.querySelector("#image-preview-dialog")?.close();
+    closeImagePreview();
     detailPanel.inert = true;
     detailPanel.classList.remove("session-tools-visible");
     clearTimeout(detailExitTimer);
@@ -2173,7 +2196,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   for (let parent = workspace; parent; parent = parent.parentElement)
     visibilityObserver?.observe(parent, { attributes: true, attributeFilter: ["hidden", "inert", "data-workspace-side-panel-visible"] });
   if (!embedded) projectFiles = mountSessionFiles({
-    workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, copyText,
+    workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText,
     request: transport, isAvailable, onFileContextMenu
   });
   updateContext();
@@ -2183,7 +2206,8 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     setVisible(value) {
       if (visible === value) return;
       visible = value;
-      if (value) scheduleLive(0, true); else stopLive();
+      if (value) scheduleLive(0, true);
+      else { stopLive(); closeImagePreview(); }
     },
     setConnection(value) {
       if (online === value) return;
@@ -2221,6 +2245,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     dispose() {
       if (disposed) return;
       stopLive();
+      closeImagePreview();
       visibilityObserver?.disconnect();
       detailControlsScroll.dispose();
       projectFiles?.dispose();

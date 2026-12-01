@@ -53,7 +53,7 @@ import {
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
 import { currentThreadDisplay, readScope } from "../session/thread-cache.js";
-import { composerScroll } from "../shell-state.js";
+import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
 
 function isRateLimitTurnError(error) {
   const text = JSON.stringify(error ?? "").toLowerCase();
@@ -345,7 +345,9 @@ export function renderMessages(keepScroll = true) {
       root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
     else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
   }
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
   setHistoryScrollTop(root.scrollTop);
+  if (!followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
   updateScrollControl();
   scheduleHistoryLoad();
 }
@@ -385,11 +387,14 @@ export function restoreTranscript(id) {
   renderMessages();
   const root = $("#messages");
   if (root) {
+    const beforeTop = root.scrollTop;
     root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
     const anchor = cached.anchor && renderedItems.get(cached.anchor.key)?.node;
     if (!cached.followMessages && anchor?.isConnected)
       root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
+    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
     setHistoryScrollTop(root.scrollTop);
+    if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
   }
   return cached;
 }

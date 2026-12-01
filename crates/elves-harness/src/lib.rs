@@ -4079,6 +4079,10 @@ fn scoped_router(
         .route("/api/workspace/file", post(workspace::file))
         .route("/api/workspace/preview", post(workspace::preview::read))
         .route("/api/workspace/media/{id}", get(workspace::preview::media::content))
+        .route(
+            "/api/workspace/media/{id}/poster",
+            get(workspace::preview::media::poster),
+        )
         .route("/api/workspace/open-browser", post(workspace::open_browser))
         .route("/api/workspace/open-in-targets", post(open_in::targets))
         .route("/api/workspace/open-in", post(open_in::open))

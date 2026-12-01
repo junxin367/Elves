@@ -87,7 +87,7 @@ import {
   persistentThreadDisplayAllowed, readScope, rememberReadingPosition, threadEphemeralState
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
-import { closeMobileSidebar, sessionMenu, sessionTools } from "../shell-state.js";
+import { closeMobileSidebar, messagesWidthAnchor, sessionMenu, sessionTools } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 import { applyThreadDeletion } from "../sidebar/thread-deletion.js";
 
@@ -107,6 +107,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   closePopup();
   if (selectedId || creating) { rememberDraft(); rememberTranscript({ retainView: true }); }
   resetMessages();
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
   setSelectValue($("#project-select"), project);
   setSelectionVersion(selectionVersion + 1); setCreating(true); setSelectedId(null); setThread(null); setHistoryCursor(null); setHistoryInitialized(false); turns.clear(); transcriptEvents.clear();
@@ -213,6 +214,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (!returningToParent && nextRelatedView?.kind !== "side") sessionMenu?.close();
   clearTimeout(relatedMenuTimer); setRelatedMenuTimer(null);
   resetMessages();
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setPendingSteer(null);
   setEditingQueuedMessage(null);
   const version = setSelectionVersion(selectionVersion + 1);
@@ -372,6 +374,7 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   cancelMessageEdit({ focus: false });
   if (!clearHash) { rememberDraft(); rememberTranscript({ retainView: true }); }
   resetMessages();
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
   setSelectionVersion(selectionVersion + 1); setThreadReadVersion(threadReadVersion + 1); setSelectionToken(randomId());
   setSelectedId(null); setThread(null); setCreating(false); setHistoryCursor(null); setHistoryInitialized(false); turns.clear(); transcriptEvents.clear(); setNotifiedTokenUsage(null);

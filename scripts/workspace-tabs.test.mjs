@@ -795,7 +795,8 @@ async function imagePreviewHarness({ sidePanel = false, visible = true, onPost }
 }
 
 const stagedPreviewImage = "/api/desktop/input-files/00000000-0000-4000-8000-000000000001/0/image";
-const previewImageSources = ["/api/images/abcdefghijklmnopqrst", stagedPreviewImage,
+const workspacePreviewImage = `/api/workspace/media/${"a".repeat(64)}`;
+const previewImageSources = ["/api/images/abcdefghijklmnopqrst", stagedPreviewImage, workspacePreviewImage,
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42kAAAAASUVORK5CYII="];
 
 test("侧边本机原图、普通图片和内联图片均转交主页面，原地址与关闭归属保持", async () => {
@@ -838,6 +839,8 @@ test("侧边图片转交保留地址校验，外部地址、越界暂存地址�
   const child = await imagePreviewHarness({ sidePanel: true });
   for (const source of ["https://other.example/image.png", stagedPreviewImage.replace("/0/", "/16/"),
     "/api/desktop/input-files/../../private/image", `${stagedPreviewImage}?path=other`,
+    `/api/workspace/media/${"a".repeat(63)}`, `/api/workspace/media/${"A".repeat(64)}`,
+    `${workspacePreviewImage}?download=1`, "/api/workspace/media/../secret",
     `data:image/svg+xml;base64,${Buffer.from('<svg><script>alert(1)</script></svg>').toString("base64")}`]) {
     child.open(source);
   }
@@ -1193,9 +1196,15 @@ function taskHarness({ detail = true, mobile = false } = {}) {
     }
     get textContent() { return this.text + this.children.map(node => node.textContent).join(""); }
     set textContent(value) { this.text = String(value); this.children = []; this.writes = (this.writes || 0) + 1; }
-    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
-    replaceChildren(...nodes) { this.textContent = ""; this.append(...nodes); }
-    remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); }
+    append(...nodes) { for (const node of nodes) { node.remove(); node.parent = this; this.children.push(node); this.mounts = (this.mounts || 0) + 1; } }
+    insertBefore(node, reference) {
+      node.remove(); node.parent = this; this.mounts = (this.mounts || 0) + 1;
+      const index = reference ? this.children.indexOf(reference) : -1;
+      if (index >= 0) this.children.splice(index, 0, node);
+      else this.children.push(node);
+    }
+    replaceChildren(...nodes) { this.replaces = (this.replaces || 0) + 1; this.textContent = ""; this.append(...nodes); }
+    remove() { if (this.parent) { this.parent.children = this.parent.children.filter(node => node !== this); this.parent = null; } }
     setAttribute(key, value) { this.attributes.set(key, String(value)); }
     getAttribute(key) { return this.attributes.get(key) ?? null; }
     removeAttribute(key) { this.attributes.delete(key); }
@@ -1219,8 +1228,8 @@ function taskHarness({ detail = true, mobile = false } = {}) {
   vm.runInContext([buttonSource, taskViewSource]
     .map(src => src.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""))
     .join("\n"), context);
-  const host = node("main"), pending = new Map();
-  const h = { host, timers, listeners, windowListeners, copies, reads, stops, pending, document,
+  const host = node("main"), pending = new Map(), opened = [];
+  const h = { host, timers, listeners, windowListeners, copies, reads, stops, opened, pending, document,
     identity: { deviceId: "device", cacheScope: "scope-a", connectionVersion: 1, threadId: "thread-a", connected: true },
     row: { id: "task-a", name: "验证后台任务的原生命令", status: detail ? "running" : "completed", canStop: true, token: "run-a",
       command: "node ./scripts/example.mjs\n--mode sample", outputKind: "live", output: "第一行\n第二行\n", outputTruncated: true,
@@ -1230,7 +1239,7 @@ function taskHarness({ detail = true, mobile = false } = {}) {
     stopper: () => ({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }) };
   const options = { item: detail ? { kind: "task", taskId: "task-a", title: h.row.name } : { kind: "records" },
     getContext: () => h.identity, read: async (...args) => { reads.push(args); return h.reader(...args); },
-    stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask() {} };
+    stop: async args => { stops.push(args); return h.stopper(args); }, pending, openTask: task => opened.push(task) };
   h.page = mobile ? context.mountMobileTaskView(host, options) : context.mountTaskView(host, options);
   const flatten = root => [root, ...root.children.flatMap(flatten)];
   h.all = className => flatten(host).filter(node => node.classList.contains(className));
@@ -1435,6 +1444,82 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
   assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
   h.page.back(); assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
   assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
+});
+
+test("任务记录切回可见、只读态变化、失败恢复及增量轮询均原位复用按钮节点，避免 hover 高亮重复闪烁", async () => {
+  const h = taskHarness({ detail: false });
+  const rowA = { id: "task-a", name: "node --test a.mjs", status: "completed", elapsedMs: 12000, completedAtMs: Date.UTC(2026, 11, 1, 5, 50, 0), exitCode: 0 };
+  const rowB = { id: "task-b", name: "node --test b.mjs", status: "failed", elapsedMs: 33000, completedAtMs: Date.UTC(2026, 11, 1, 5, 54, 0), exitCode: 1 };
+  let rows = [rowB, rowA];
+  h.reader = () => ({ ok: true, threadId: "thread-a", records: rows.map(r => ({ ...r })) });
+
+  // 1. 首次打开记录列表：加载前提示“正在读取…”，完成后渲染两行记录
+  await h.start();
+  const body = h.find("task-view-body");
+  const note = h.find("task-view-note");
+  const [btnB, btnA] = h.all("task-record");
+  assert.equal(h.all("task-record").length, 2);
+  assert.equal(note.hidden, true);
+  const mountsAfterInitial = body.mounts;
+  const replacesAfterInitial = body.replaces || 0;
+
+  // 2. 切回可见（隐藏后重新显示同一会话的任务记录）：不闪现“正在读取…”，数据未变时不重建或重插节点
+  let resolveReopen;
+  h.reader = () => new Promise(resolve => { resolveReopen = resolve; });
+  h.page.setVisible(false);
+  h.page.setVisible(true);
+  assert.equal(note.hidden, true, "已有记录切回可见时不得先闪出“正在读取…”顶动布局");
+  assert.equal(note.textContent, "");
+  resolveReopen({ ok: true, threadId: "thread-a", records: rows.map(r => ({ ...r })) });
+  await settleTask();
+  assert.equal(h.all("task-record")[0], btnB, "相同记录切回可见后原位保留按钮节点");
+  assert.equal(h.all("task-record")[1], btnA);
+  assert.equal(body.mounts, mountsAfterInitial, "数据未变不得重复插入既有节点");
+  assert.equal(body.replaces || 0, replacesAfterInitial);
+
+  // 3. 记录列表纯只读：外部占用等原因引起 readOnly 翻转时，不触发无意义重读或节点重建
+  const readsBeforeReadOnly = h.reads.length;
+  h.identity.readOnly = true;
+  await h.update();
+  assert.equal(h.reads.length, readsBeforeReadOnly, "记录列表不应因 readOnly 变化重复拉取与重建");
+  assert.equal(h.all("task-record")[0], btnB);
+  assert.equal(h.all("task-record")[1], btnA);
+
+  // 4. 偶发读取失败后恢复且数据未变：展示后清除错误提示，但全程保留原按钮节点
+  h.reader = () => { throw new Error("AGY 会话历史已变化，请重新读取任务记录"); };
+  await h.refresh();
+  assert.equal(note.hidden, false);
+  assert.match(note.textContent, /会话历史已变化/);
+  assert.equal(h.all("task-record")[0], btnB);
+  h.reader = () => ({ ok: true, threadId: "thread-a", records: rows.map(r => ({ ...r })) });
+  await h.refresh();
+  assert.equal(note.hidden, true, "恢复成功后应清除旧错误提示");
+  assert.equal(h.all("task-record")[0], btnB, "失败恢复且记录未变时原位保留既有按钮");
+  assert.equal(h.all("task-record")[1], btnA);
+  assert.equal(body.mounts, mountsAfterInitial);
+
+  // 5. 轮询头部新增记录且其中一条原记录标题更新：未变化的 btnA 原位不动，btnB 保留原按钮并更新标题与点击名称，新记录插到首位
+  const rowC = { id: "task-c", name: "git push origin main", status: "completed", elapsedMs: 17000, completedAtMs: Date.UTC(2026, 11, 1, 5, 58, 0), exitCode: 0 };
+  const rowBUpdated = { ...rowB, name: "node --test b-renamed.mjs" };
+  rows = [rowC, rowBUpdated, rowA];
+  await h.refresh();
+  const listAfterAppend = h.all("task-record");
+  assert.equal(listAfterAppend.length, 3);
+  assert.equal(listAfterAppend[0].title, "git push origin main");
+  assert.equal(listAfterAppend[1], btnB, "内容变更的行仍应原位保留按钮节点");
+  assert.equal(listAfterAppend[2], btnA, "未变化的既有行应原位保留按钮节点");
+  assert.equal(body.mounts, mountsAfterInitial + 1, "头部新增一条记录时仅插入 1 个新按钮，不重插后续已有按钮");
+  btnB.emit("click");
+  assert.deepEqual({ ...h.opened.at(-1) }, { id: "task-b", name: "node --test b-renamed.mjs" });
+
+  // 6. 切换授权/连接代次（identity 变化）时仍彻底清理旧节点，不跨上下文复用
+  h.identity.connectionVersion = 2;
+  await h.update();
+  const listAfterReconnect = h.all("task-record");
+  assert.equal(listAfterReconnect.length, 3);
+  assert.notEqual(listAfterReconnect[1], btnB, "连接代次变化时须清理并重建节点，防止跨代次残留");
+  assert.notEqual(listAfterReconnect[2], btnA);
+  h.page.dispose();
 });
 
 test("新标签入口原位替换、记录按会话复用，失效标签不能借用当前身份",()=>{
@@ -1822,4 +1907,454 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   h.toggle.emit("click");
   assert.equal(h.popup(), null, "隐藏右侧标签面板时自动关闭面板内的文件右键菜单");
   h.api.dispose();
+});
+
+test("任务记录列表项保持固定高度，超长或多行标题单行省略且完整命令保留在提示中", async () => {
+  const h = taskHarness({ detail: false });
+  const multiLineCommand = "Write-Output 'line1'\nGet-ChildItem -Path 'E:\\\\code\\\\very-long-path'\nFormat-Table -AutoSize";
+  h.row = {
+    id: "task-long",
+    name: multiLineCommand,
+    status: "cancelled",
+    elapsedMs: 37000,
+    completedAtMs: Date.UTC(2026, 11, 1, 4, 51, 56),
+  };
+  await h.start();
+
+  const recordBtn = h.find("task-record");
+  const titleWrap = h.find("task-record-title");
+  const nameNode = h.find("task-record-name");
+  assert.ok(recordBtn, "应渲染 .task-record 列表项");
+  assert.ok(titleWrap, "应渲染 .task-record-title 标题行");
+  assert.ok(nameNode, "标题文本应挂载 .task-record-name 以便单行省略");
+  assert.equal(nameNode.textContent, multiLineCommand);
+  assert.equal(recordBtn.title, multiLineCommand, "完整命令保留在 title 提示中");
+  assert.equal(recordBtn.getAttribute("aria-label"), multiLineCommand);
+  h.page.dispose();
+
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.task-record\{--task-record-height:calc\(var\(--menu-font-size\) \* 1\.4 \+ var\(--menu-description-font-size\) \* 1\.5 \+ 26px\);[^}]*height:var\(--task-record-height\);min-height:var\(--task-record-height\);max-height:var\(--task-record-height\);[^}]*overflow:hidden\}/,
+    "任务记录项应使用固定高度并裁切溢出，避免被多行命令撑高"
+  );
+  assert.match(
+    css,
+    /\.task-record-title\{width:100%;min-width:0;line-height:1\.4\}/,
+    "标题行应受父容器宽度约束并允许 flex 子项收缩"
+  );
+  assert.match(
+    css,
+    /\.task-record-name\{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/,
+    "超长或多行标题应单行省略截断"
+  );
+  assert.match(
+    css,
+    /\.task-record \.task-facts\{min-width:0;margin:0;margin-inline-start:22px;flex-wrap:nowrap;line-height:1\.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis\}/,
+    "元信息行应保持单行不折行，避免窄屏换行撑破固定高度"
+  );
+});
+
+test("文件页图片仅静态完整展示且禁止滚动，点击复用现有弹窗并在 PC 整屏展示，来源标签切换或关闭同步收起弹窗", async () => {
+  const [
+    filePreviewSrc,
+    sessionFilesSrc,
+    sessionToolsSrc,
+    mediaStateSrc,
+    workspacePreviewSrc,
+    imageZoomSrc,
+    styleCss,
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/image-zoom.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) mountPicture 行为验证：静态容器无滚轮缩放，支持 picture（/api/workspace/media/）与 image（安全 SVG），
+  //    加载前禁止点击弹窗，加载后写入尺寸变量并可点击触发既有弹窗、右键保留复制，closePreview 仅关弹窗不卸载图片。
+  const contextMenus = [], opened = [];
+  let closedCount = 0;
+  const makeNode = tagName => {
+    const attrs = new Map(), props = new Map(), listeners = new Map();
+    return {
+      tagName: tagName.toUpperCase(),
+      children: [],
+      hidden: false,
+      className: "",
+      classList: { toggle() {}, add() {}, remove() {} },
+      textContent: "",
+      style: {
+        setProperty(k, v) { props.set(k, v); },
+        getPropertyValue(k) { return props.get(k) || ""; },
+        removeProperty(k) { props.delete(k); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") delete this.src; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      append(...items) { this.children.push(...items); },
+      listeners,
+    };
+  };
+  const ctx = vm.createContext({
+    AbortController,
+    document: { createElement: makeNode, createTextNode: text => ({ text }) },
+    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+    bindImageContextMenu: (trigger, image) => contextMenus.push({ trigger, image }),
+    fetch: async () => ({ status: 200 }),
+  });
+  vm.runInContext(
+    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
+    ctx
+  );
+
+  for (const sample of [
+    { kind: "picture", path: "docs/wide.png", resource: `/api/workspace/media/${"c".repeat(64)}`, w: 2400, h: 1200 },
+    { kind: "image", path: "assets/logo.svg", resource: "data:image/svg+xml;base64,PHN2Zy8+", w: 150, h: 150 },
+  ]) {
+    const body = makeNode("div");
+    const openBefore = opened.length, closeBefore = closedCount;
+    const dispose = ctx.mountPicture(sample, body, () => {}, (trigger, image) => {
+      opened.push({ trigger, image });
+      return { close() { closedCount += 1; } };
+    });
+    const stage = body.children[0], viewport = stage.children[0], trigger = viewport.children[0], img = trigger.children[0];
+    assert.equal(viewport.className, "file-image-viewport");
+    assert.equal(viewport.listeners.has("wheel"), false, "文件图片区不得绑定滚轮缩放/滚动");
+    assert.equal(trigger.tagName, "BUTTON");
+    assert.equal(trigger.className, "file-image-trigger");
+    assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
+    assert.equal(img.className, "file-image-preview");
+    assert.equal(img.originalImageSource, sample.resource);
+    trigger.dispatch("click");
+    assert.equal(opened.length, openBefore, "加载完成前点击不得打开弹窗");
+    img.naturalWidth = sample.w;
+    img.naturalHeight = sample.h;
+    img.onload();
+    assert.equal(viewport.hidden, false);
+    assert.equal(img.style.getPropertyValue("--file-image-width"), `${sample.w}px`);
+    assert.equal(img.style.getPropertyValue("--file-image-ratio"), String(sample.w / sample.h));
+    trigger.dispatch("click");
+    assert.equal(opened.length, openBefore + 1);
+    assert.equal(opened.at(-1).image.originalImageSource, sample.resource);
+    dispose.closePreview();
+    assert.equal(closedCount, closeBefore + 1);
+    assert.equal(img.src, sample.resource, "切换或隐藏标签关弹窗时不得卸载文件页已加载图片");
+    dispose();
+    assert.equal(img.src, undefined);
+  }
+  assert.equal(contextMenus.length, 2, "两类文件图片均保留右键复制菜单");
+
+  // 2) enableImagePreviewZoom：PC 端弹窗可视区内按实际布局盒尺寸完整等比适配（含大图、小图不放大与无显式宽高 SVG）。
+  const zoomCtx = vm.createContext({
+    Map, Math,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  });
+  vm.runInContext(imageZoomSrc.replace(/^export /gm, ""), zoomCtx);
+  const makeViewport = (w, h) => ({
+    clientWidth: w, clientHeight: h,
+    classList: { toggle() {} },
+    addEventListener() {}, removeEventListener() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: w, height: h }),
+  });
+  for (const [label, imgSpec, expectedScale] of [
+    ["超大宽图完整适配", { naturalWidth: 3840, naturalHeight: 2160, offsetWidth: 3840, offsetHeight: 2160 }, 640 / 2160],
+    ["小图不主动放大", { naturalWidth: 96, naturalHeight: 96, offsetWidth: 96, offsetHeight: 96 }, 1],
+    ["无显式宽高 SVG 按布局盒完整适配", { naturalWidth: 150, naturalHeight: 150, offsetWidth: 640, offsetHeight: 640 }, 640 / 640],
+    ["超高 SVG 按视口高度完整适配", { naturalWidth: 100, naturalHeight: 200, offsetWidth: 640, offsetHeight: 1280 }, 640 / 1280],
+  ]) {
+    const img = { ...imgSpec, style: {} };
+    const disposeZoom = zoomCtx.enableImagePreviewZoom(makeViewport(1280, 640), img);
+    const scaleMatch = img.style.transform.match(/scale\(([^)]+)\)/);
+    assert.ok(scaleMatch, `${label}应写入 scale`);
+    assert.ok(Math.abs(Number(scaleMatch[1]) - expectedScale) < 1e-4, `${label}缩放比例应准确`);
+    disposeZoom();
+  }
+
+  // 3) 跨模块接线、滚动归零与 PC 弹窗整屏样式契约
+  assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/);
+  assert.match(sessionFilesSrc, /const isMediaContent = \["picture", "image", "media"\]\.includes\(value\?\.kind\);[\s\S]*if \(isMediaContent\) \{ body\.scrollTop = 0; body\.scrollLeft = 0; \}/);
+  assert.match(sessionFilesSrc, /!\["picture", "image", "media"\]\.includes\(contentResponse\?\.kind\)/);
+  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*releasePreview\?\.closePreview\?\.\(\);\s*\}/);
+  assert.match(sessionToolsSrc, /const closeImagePreview = \(\) => \{ activeImagePreview\?\.close\?\.\(\); activeImagePreview = null; \};/);
+  assert.match(sessionToolsSrc, /activeImagePreview = openImagePreview\?\.\(link, image\) \|\| null;/);
+  assert.match(sessionToolsSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);
+  assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
+  assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);
+  assert.match(styleCss, /\.session-files-content\.session-files-media-content\{display:flex;overflow:hidden\}/);
+  assert.match(styleCss, /\.file-image-viewport\{[^}]*overflow:hidden[^}]*container-type:size/);
+  assert.match(styleCss, /\.file-image-preview\{[^}]*100cqw[^}]*100cqh/);
+  assert.match(styleCss, /\.image-preview-dialog\{[^}]*width:90vw;max-width:90vw;max-height:var\(--popup-max-height\)/);
+  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/);
+});
+
+test("文件页视频保留页内直接播放，禁用原生全屏并在点击全屏时复用视频弹窗组件同步进度", async () => {
+  const [
+    filePreviewSrc,
+    attachmentsSrc,
+    sessionFilesSrc,
+    sessionToolsSrc,
+    shellSrc,
+    workspacePreviewSrc,
+    iconsSrc,
+    styleCss,
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  const docListeners = new Map();
+  let exitFullscreenCalls = 0, fullscreenElement = null;
+  const makeNode = tagName => {
+    const attrs = new Map(), listeners = new Map();
+    const node = {
+      tagName: tagName.toUpperCase(),
+      children: [],
+      hidden: false,
+      isConnected: true,
+      parentElement: null,
+      className: "",
+      classList: { toggle() {}, add() {}, remove() {} },
+      textContent: "",
+      style: {},
+      clientWidth: 480,
+      clientHeight: 624,
+      paused: true,
+      ended: false,
+      readyState: 0,
+      currentTime: 0,
+      duration: NaN,
+      videoWidth: 0,
+      videoHeight: 0,
+      naturalWidth: 0,
+      naturalHeight: 0,
+      pauseCalls: 0,
+      loadCalls: 0,
+      pause() { this.paused = true; this.pauseCalls += 1; },
+      load() { this.loadCalls += 1; },
+      play: async () => { node.paused = false; node.dispatch("play"); },
+      closest: () => null,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : (k === "src" && this.src ? this.src : null); },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") delete this.src; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === "object") item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      listeners,
+    };
+    return node;
+  };
+  const document = {
+    hidden: false,
+    get fullscreenElement() { return fullscreenElement; },
+    exitFullscreen: async () => { exitFullscreenCalls += 1; fullscreenElement = null; },
+    createElement: makeNode,
+    createTextNode: text => ({ text }),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+  };
+  const ctx = vm.createContext({
+    AbortController, setTimeout, clearTimeout,
+    document,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+    bindImageContextMenu() {},
+    fetch: async () => ({ status: 200 }),
+  });
+  vm.runInContext(
+    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
+    ctx
+  );
+
+  // 1) 竖屏视频（带真实尺寸/时长/封面）：打开即按 9:16 竖屏显示，展示封面和居中播放按钮，不默认横屏，点击全屏复用弹窗并传递封面与尺寸
+  const body = makeNode("div");
+  const view = {};
+  const opened = [];
+  let previewClosed = 0;
+  const resource = `/api/workspace/media/${"d".repeat(64)}`;
+  const posterResource = `${resource}/poster`;
+  const disposeVideo = ctx.mountFileMedia(
+    {
+      kind: "media", mime: "video/mp4", path: "demos/vertical.mp4",
+      resource, poster: posterResource, width: 1080, height: 1920, duration: 28, fileVersion: "v1"
+    },
+    body,
+    view,
+    () => {},
+    (trigger, src, poster, name, fileAccess) => {
+      opened.push({ trigger, src, poster, name, fileAccess });
+      return { close() { previewClosed += 1; } };
+    }
+  );
+  const stage = body.children[0], viewport = stage.children[0], box = viewport.children[0];
+  const video = box.children[0], posterImg = box.children[1], overlayPlay = box.children[2], controlsBar = box.children[3];
+  const playBtn = controlsBar.children[0], progress = controlsBar.children[1], timeLabel = controlsBar.children[2], muteBtn = controlsBar.children[3], expand = controlsBar.children[4];
+  assert.equal(box.className, "file-video-box");
+  assert.equal(parseFloat(box.style.width), 337.5, "1080×1920 竖屏视频在 480×624 视口（扣 24px 留白）应立即按 9:16 竖屏显示");
+  assert.equal(parseFloat(box.style.height), 600);
+  assert.equal(video.tagName, "VIDEO");
+  assert.equal(video.controls, false, "文件内视频改用统一自绘轻量控制栏，避免 Chromium 残留禁用态原生全屏图标");
+  assert.equal(video.preload, "none", "已拿到真实尺寸与封面时，未点击播放前不预读整段视频正文");
+  assert.equal(video.getAttribute("controlsList"), "nodownload noremoteplayback nofullscreen", "须禁用原生全屏避免覆盖 Harness");
+  assert.equal(posterImg.tagName, "IMG");
+  assert.equal(posterImg.className, "file-video-poster");
+  assert.equal(posterImg.src, posterResource);
+  posterImg.naturalWidth = 405;
+  posterImg.naturalHeight = 720;
+  posterImg.onload();
+  assert.equal(posterImg.hidden, false, "未开播前应展示视频封面");
+  assert.equal(overlayPlay.className, "file-video-overlay-play");
+  assert.equal(overlayPlay.hidden, false, "封面状态下居中播放按钮必须显示");
+  assert.equal(controlsBar.className, "file-video-controls");
+  assert.equal(playBtn.className, "file-video-btn file-video-play");
+  assert.equal(progress.className, "file-video-progress");
+  assert.equal(timeLabel.className, "file-video-time");
+  assert.equal(timeLabel.textContent, "0:00 / 0:28", "未开播时底栏应立即展示服务端探测到的真实时长");
+  assert.equal(muteBtn.className, "file-video-btn file-video-mute");
+  assert.equal(expand.tagName, "BUTTON");
+  assert.equal(expand.className, "file-video-btn file-video-expand");
+  assert.equal(expand.getAttribute("aria-haspopup"), "dialog");
+  assert.equal(expand.children[0].iconName, "fullscreen");
+
+  // 点击居中播放按钮可直接开始页内播放，播放中隐藏封面与居中按钮；暂停后重新展示居中播放按钮
+  overlayPlay.dispatch("click");
+  assert.equal(video.paused, false, "点击居中播放按钮应直接开始播放");
+  assert.equal(posterImg.hidden, true, "播放中应隐藏静态封面");
+  assert.equal(overlayPlay.hidden, true, "播放中应隐藏居中播放按钮");
+  muteBtn.dispatch("click");
+  assert.equal(video.muted, true, "点击页内静音按钮应切换静音态");
+
+  // 模拟正在页内播放到 12.5s（1080×1920），点击右下角全屏按钮转交视频弹窗
+  video.readyState = 2;
+  video.duration = 28;
+  video.paused = false;
+  video.currentTime = 12.5;
+  video.videoWidth = 1080;
+  video.videoHeight = 1920;
+  expand.dispatch("click");
+  assert.equal(video.paused, true, "打开视频弹窗前应暂停页内播放器，防止双声道播放");
+  assert.equal(overlayPlay.hidden, false, "暂停后居中播放按钮应恢复可见");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].src, resource);
+  assert.equal(opened[0].poster, posterResource, "打开弹窗时应透传同源封面地址");
+  assert.equal(opened[0].name, "demos/vertical.mp4");
+  assert.equal(opened[0].fileAccess.position, 12.5);
+  assert.deepEqual({ ...opened[0].fileAccess.dimensions }, { width: 1080, height: 1920 });
+  assert.equal(opened[0].fileAccess.autoplay, true, "页内正在播放时弹窗应自动续播");
+
+  // 弹窗播放至 21s 后关闭，进度回写页内播放器与视图状态
+  opened[0].fileAccess.onStop(21);
+  opened[0].fileAccess.onClose();
+  assert.equal(view.mediaTime, 21);
+  assert.equal(video.currentTime, 21);
+
+  // 页内处于暂停态（21s）再次点全屏：弹窗不应强行出声（autoplay: false）
+  expand.dispatch("click");
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1].fileAccess.position, 21);
+  assert.equal(opened[1].fileAccess.autoplay, false, "页内暂停在非零进度时，弹窗放大不应意外出声");
+
+  // 兜底拦截原生全屏事件：立即退出系统全屏并改由弹窗打开
+  fullscreenElement = video;
+  for (const fn of docListeners.get("fullscreenchange") || []) fn();
+  assert.equal(exitFullscreenCalls, 1);
+  assert.equal(opened.length, 3);
+
+  // 切换标签仅关闭弹窗；彻底释放清理监听
+  disposeVideo.closePreview();
+  assert.ok(previewClosed >= 1);
+  disposeVideo();
+  assert.equal(docListeners.get("fullscreenchange")?.size || 0, 0, "释放后应移除 fullscreenchange 监听");
+
+  // 2) 无封面/无预探测尺寸降级：自动切到 preload=metadata，收到真实尺寸后按竖屏重排并解码首帧，同时保持居中播放按钮与 0:00 计时
+  const fallbackBody = makeNode("div");
+  const fallbackView = {};
+  const disposeFallback = ctx.mountFileMedia(
+    { kind: "media", mime: "video/webm", path: "demos/fallback-portrait.webm", resource, fileVersion: "v2" },
+    fallbackBody,
+    fallbackView,
+    () => {},
+    () => {}
+  );
+  const fbBox = fallbackBody.children[0].children[0].children[0];
+  const fbVideo = fbBox.children[0], fbOverlay = fbBox.children[2], fbTime = fbBox.children[3].children[2];
+  assert.equal(fbVideo.preload, "metadata", "无封面/无尺寸信息时应自动降级读取视频元数据以确定真实比例与首帧");
+  fbVideo.videoWidth = 720;
+  fbVideo.videoHeight = 1280;
+  fbVideo.duration = 15;
+  fbVideo.readyState = 1;
+  fbVideo.dispatch("loadedmetadata");
+  assert.equal(parseFloat(fbBox.style.width), 337.5, "元数据返回 720×1280 后应立即按竖屏重算尺寸");
+  assert.equal(parseFloat(fbBox.style.height), 600);
+  assert.equal(fbVideo.currentTime, 0.05, "无独立封面时应请求解码首帧作为静态封面");
+  fbVideo.readyState = 2;
+  fbVideo.dispatch("seeked");
+  assert.equal(fbOverlay.hidden, false, "解码首帧静态封面后居中播放按钮仍须保持可见");
+  assert.equal(fbTime.textContent, "0:00 / 0:15", "首帧预览跳转不应污染展示计时");
+  assert.equal(fallbackView.mediaTime, undefined, "首帧预览跳转不应记作用户已观看进度");
+  disposeFallback();
+
+  // 3) 音频文件保持原状：保留原生 controls，不加 nofullscreen 也不挂载视频全屏按钮
+  const audioBody = makeNode("div");
+  const disposeAudio = ctx.mountFileMedia(
+    { kind: "media", mime: "audio/mpeg", path: "demos/voice.mp3", resource, fileVersion: "v1" },
+    audioBody,
+    {},
+    () => {},
+    () => {}
+  );
+  const audio = audioBody.children[0].children[0].children[0];
+  assert.equal(audio.tagName, "AUDIO");
+  assert.equal(audio.controls, true);
+  assert.equal(audio.getAttribute("controlsList"), "nodownload noremoteplayback");
+  disposeAudio();
+
+  // 4) 跨模块透传、图标与样式契约核对
+  assert.match(iconsSrc, /fullscreen:\s*'<path /);
+  assert.match(iconsSrc, /volume:\s*'<path /);
+  assert.match(iconsSrc, /volumeOff:\s*'<path /);
+  assert.match(attachmentsSrc, /fileAccess\?\.dimensions\?\.width > 0 && fileAccess\?\.dimensions\?\.height > 0/);
+  assert.match(attachmentsSrc, /fileAccess\.autoplay === false/);
+  assert.match(attachmentsSrc, /pendingSeek \?\? video\.currentTime/);
+  assert.match(shellSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)\s*=>\s*openVideoPreview\(trigger,\s*source,\s*poster,\s*name,\s*prepareRemoteTunnelAccess,\s*fileAccess\)/);
+  assert.match(sessionFilesSrc, /mountFileMedia\(value,\s*body,\s*richView,\s*invalidatePreview,\s*openVideoPreview\)/);
+  assert.match(sessionToolsSrc, /openImagePreview,\s*openVideoPreview,\s*copyText/);
+  assert.match(workspacePreviewSrc, /openVideoPreview:\s*\(trigger,\s*source,\s*poster,\s*name,\s*fileAccess\s*=\s*null\)/);
+  assert.match(styleCss, /\.file-video-box\{position:relative;/);
+  assert.match(styleCss, /\.file-video-poster\{position:absolute;inset:0;/);
+  assert.match(styleCss, /\.file-video-overlay-play\[hidden\]\{display:none\}/);
+  assert.match(styleCss, /\.file-video-controls\{position:absolute;inset:auto 0 0 0;/);
 });

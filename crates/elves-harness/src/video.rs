@@ -377,8 +377,25 @@ fn local_thumbnail(_path: &FsPath) -> Option<LoadedImage> {
     None
 }
 
+#[cfg(not(windows))]
+pub(crate) fn local_thumbnail_sized(_path: &FsPath, _max_edge: i32) -> Option<LoadedImage> {
+    None
+}
+
 #[cfg(windows)]
 fn local_thumbnail(path: &FsPath) -> Option<LoadedImage> {
+    local_thumbnail_sized(path, 256)
+}
+
+#[cfg(windows)]
+pub(crate) fn local_thumbnail_sized(path: &FsPath, max_edge: i32) -> Option<LoadedImage> {
+    let target = max_edge.clamp(64, 1024);
+    extract_windows_thumbnail(path, target)
+        .or_else(|| (target > 256).then(|| extract_windows_thumbnail(path, 256)).flatten())
+}
+
+#[cfg(windows)]
+fn extract_windows_thumbnail(path: &FsPath, max_edge: i32) -> Option<LoadedImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::*;
@@ -426,7 +443,13 @@ fn local_thumbnail(path: &FsPath) -> Option<LoadedImage> {
             SHCreateItemFromParsingName(PCWSTR(shell_path.as_ptr()), None).ok()?;
         let bitmap = BitmapGuard(
             factory
-                .GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_THUMBNAILONLY)
+                .GetImage(
+                    SIZE {
+                        cx: max_edge,
+                        cy: max_edge,
+                    },
+                    SIIGBF_THUMBNAILONLY,
+                )
                 .ok()?,
         );
         let mut info = BITMAP::default();
@@ -442,7 +465,8 @@ fn local_thumbnail(path: &FsPath) -> Option<LoadedImage> {
             u32::try_from(info.bmWidth).ok()?,
             u32::try_from(info.bmHeight).ok()?,
         );
-        if width == 0 || height == 0 || width > 512 || height > 512 {
+        let max_dim = (max_edge.max(512) as u32).min(1024);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return None;
         }
         let dc = DcGuard(CreateCompatibleDC(None));

@@ -63,21 +63,35 @@ export function mountSessionMenu({
     .map(name => [name, trigger.getAttribute(name)]));
   const layer = element("div", "session-related-menu-layer");
   const menu = element("div", "session-related-menu");
-  const actionMenu = element("div", "session-related-menu session-related-menu-context");
-  const renameAction = element("button", "session-related-menu-item", "重命名");
-  const closeAction = element("button", "session-related-menu-item session-related-menu-danger", "关闭会话");
+  // 方案 B 收口：侧边会话右键并入公共 .ui-menu.thread-row-popup 视觉体系，复用公共菜单项 DOM 结构、图标列与危险语义色。
+  const actionMenu = element("div", "ui-menu session-related-menu session-related-menu-context thread-row-popup");
+  const actionList = element("div", "menu-group popup-list");
+  const contextActionButton = (label, iconName, danger = false) => {
+    const node = element("button", `menu-item popup-option${danger ? " menu-item-danger popup-option-danger session-related-menu-danger" : ""}`);
+    node.type = "button";
+    node.tabIndex = -1;
+    node.setAttribute("role", "menuitem");
+    node.setAttribute("aria-label", label);
+    const glyph = icon(iconName);
+    glyph.classList?.add("menu-icon");
+    const labelWrap = element("span", "menu-item-label popup-option-label");
+    labelWrap.append(element("span", "menu-item-name", label));
+    node.append(glyph, labelWrap);
+    return node;
+  };
+  const renameAction = contextActionButton("重命名", "edit", false);
+  const closeAction = contextActionButton("关闭会话", "closeCircle", true);
   const id = `session-related-menu-${++menuSequence}`;
   layer.hidden = true;
   menu.id = id; menu.tabIndex = -1;
   menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "会话菜单");
-  actionMenu.hidden = true; actionMenu.setAttribute("role", "menu");
-  actionMenu.setAttribute("aria-label", "侧边会话操作");
-  for (const action of [renameAction, closeAction]) {
-    action.type = "button"; action.tabIndex = -1; action.setAttribute("role", "menuitem");
-  }
+  actionMenu.hidden = true; actionMenu.setAttribute("aria-label", "侧边会话操作");
+  actionList.setAttribute("role", "menu"); actionList.setAttribute("aria-label", "侧边会话操作");
   // 侧边复用同一重命名弹窗，旧命名保护通过显式“恢复自动命名”解除，不在读取列表时自动清除。
   renameAction.hidden = typeof renameSideThread !== "function";
-  actionMenu.append(renameAction, closeAction); layer.append(menu, actionMenu);
+  actionList.append(renameAction, closeAction);
+  actionMenu.append(actionList);
+  layer.append(menu, actionMenu);
   trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", id);
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches;
@@ -798,7 +812,11 @@ export function mountSessionMenu({
       const source = contextSource.getBoundingClientRect();
       const x = contextPosition ? source.left + contextPosition.x : source.right;
       const y = contextPosition ? source.top + contextPosition.y : source.bottom;
-      actionMenu.style.width = `${Math.min(180, view.width - padding * 2)}px`;
+      const availableActionWidth = Math.max(0, view.width - padding * 2);
+      // 方案 B 收口：侧边会话右键改为 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）起按内容紧凑自适应，不再固定 180px。
+      actionMenu.style.width = "max-content";
+      actionMenu.style.minWidth = `${Math.min(112, availableActionWidth)}px`;
+      actionMenu.style.maxWidth = `${availableActionWidth}px`;
       const rect = actionMenu.getBoundingClientRect();
       // 右键/长按继续以实际点击坐标定位；键盘打开的按钮菜单沿用统一的左右展开规则。
       actionMenu.style.left = `${contextPosition

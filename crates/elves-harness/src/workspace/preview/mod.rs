@@ -99,7 +99,19 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
                 .ok_or_else(|| ApiError::new(422, "表格不是可识别的文本编码"))?;
             text::window(&mut file, size, enc, &ext, w)?
         } else if let Some(mime) = media::mime(&ext, &prefix) {
-            json!({"kind":"media","mime":mime})
+            let mut value = json!({"kind":"media","mime":mime});
+            // 用户要求文件打开视频时读取视频真实信息并按真实宽高比例显示（而非默认横屏 16:9）；
+            // 仅按容器元数据偏移解析尺寸与时长，不读取整段视频正文。
+            if mime.starts_with("video/")
+                && let Some(meta) = media::probe_video_metadata(&mut file, size, mime)
+            {
+                value["width"] = json!(meta.width);
+                value["height"] = json!(meta.height);
+                if let Some(duration) = meta.duration {
+                    value["duration"] = json!(duration);
+                }
+            }
+            value
         } else if media::extension(&ext) {
             json!({"kind":"unsupported","message":"音视频格式无法识别或文件已损坏"})
         } else if let Some(value) = formats::inspect(&mut file, size, &ext, &prefix, w, desktop)? {
@@ -230,6 +242,13 @@ pub(crate) async fn read(
         if matches!(value["kind"].as_str(), Some("media" | "picture")) {
             let id = media::register(&state, &auth, &base, scope, &value)?;
             value["resource"] = json!(format!("/api/workspace/media/{id}"));
+            if value["kind"] == "media"
+                && value["mime"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("video/"))
+            {
+                value["poster"] = json!(format!("/api/workspace/media/{id}/poster"));
+            }
         }
         value["git"] = branch_metadata(&branch_dir, &auth).await;
         Ok::<_, ApiError>(value)

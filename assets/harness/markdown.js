@@ -125,8 +125,9 @@ function anchorContext(node, offset, scope) {
   };
 }
 
-function readingAnchor(root) {
+function readingAnchor(root, { includeContext = true } = {}) {
   const box = root.getBoundingClientRect();
+  if (!box.height || !box.width) return null;
   const notice = root.querySelector(":scope > .transcript-checking-notice")?.getBoundingClientRect();
   const top = Math.max(box.top, notice?.bottom || box.top), bottom = box.bottom;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -163,7 +164,7 @@ function readingAnchor(root) {
     const scope = node.parentElement.closest(".markdown") || node.parentElement.closest("[data-key],.turn") || node.parentElement;
     return {
       node, offset, scope, top: rect.top - box.top,
-      ...anchorContext(node, offset, scope),
+      ...(includeContext ? anchorContext(node, offset, scope) : {}),
       scopeTop: scope.getBoundingClientRect().top - box.top
     };
   }
@@ -218,22 +219,194 @@ function replacementCharacter(anchor) {
   return null;
 }
 
-export function withStableMessageLayout(root, change, { follow = false } = {}) {
+export function captureReadingAnchor(root, { includeContext = false } = {}) {
+  if (!root?.isConnected || !(root.clientHeight > 0)) return null;
+  return readingAnchor(root, { includeContext });
+}
+
+export function restoreReadingAnchor(root, anchor) {
+  if (!root?.isConnected || !anchor?.scope?.isConnected || !root.contains(anchor.scope)) return false;
+  const character = !anchor.node ? null : anchor.node.isConnected && root.contains(anchor.node)
+    ? anchor : anchor.source != null ? replacementCharacter(anchor) : null;
+  const rect = character ? characterRect(character.node, character.offset) : null;
+  const delta = (rect ? rect.top : anchor.scope.getBoundingClientRect().top)
+    - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
+  if (!Number.isFinite(delta)) return false;
+  if (Math.abs(delta) >= 0.5) root.scrollTop += delta;
+  return true;
+}
+
+export function withStableMessageLayout(root, change, { follow = false, onScrollChange = null } = {}) {
   if (!root?.isConnected) return change();
-  const anchor = follow ? null : readingAnchor(root);
+  const beforeTop = root.scrollTop;
+  const anchor = follow ? null : readingAnchor(root, { includeContext: true });
   try { return change(); }
   finally {
     if (root.isConnected) {
       if (follow) root.scrollTop = root.scrollHeight;
-      else if (anchor?.scope?.isConnected && root.contains(anchor.scope)) {
-        const character = !anchor.node ? null : anchor.node.isConnected && root.contains(anchor.node)
-          ? anchor : replacementCharacter(anchor);
-        const rect = character ? characterRect(character.node, character.offset) : null;
-        root.scrollTop += (rect ? rect.top : anchor.scope.getBoundingClientRect().top)
-          - root.getBoundingClientRect().top - (rect ? anchor.top : anchor.scopeTop);
-      }
+      else if (anchor) restoreReadingAnchor(root, anchor);
+      if (Math.abs(root.scrollTop - beforeTop) >= 0.5) onScrollChange?.(root, beforeTop);
     }
   }
+}
+
+// 用户要求 PC 端主会话在打开/隐藏右侧标签页、拖拽调宽或窗口缩放导致宽度变化时，
+// 保持用户此前正在阅读的内容不跑偏；需同时避开 .messages 的 overflow-anchor:none 与程序改 scrollTop 引发的 onscroll 误判。
+export function createWidthScrollAnchor({
+  getRoot, isFollowing, onAdjust,
+  capture = captureReadingAnchor, restore = restoreReadingAnchor
+} = {}) {
+  let lastWidth = 0, lastScrollTop = null, pinnedAnchor = null, pinnedFollow = null, cachedAnchor = null;
+  let preserveDepth = 0, refreshFrame = null, suppressScroll = null;
+  const readScrollTop = root => (root && Number.isFinite(root.scrollTop) ? root.scrollTop : null);
+  const cancelRefresh = () => {
+    if (refreshFrame == null) return;
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(refreshFrame);
+    else clearTimeout(refreshFrame);
+    refreshFrame = null;
+  };
+  const clearSuppression = () => {
+    if (!suppressScroll) return;
+    clearTimeout(suppressScroll.timer);
+    suppressScroll = null;
+  };
+  const armSuppression = (root, beforeTop) => {
+    if (!root || !Number.isFinite(beforeTop) || Math.abs(root.scrollTop - beforeTop) < 0.5) return;
+    clearSuppression();
+    suppressScroll = {
+      top: root.scrollTop,
+      timer: setTimeout(() => { suppressScroll = null; }, 80)
+    };
+  };
+  const apply = (root, anchor, follow, beforeTop = readScrollTop(root)) => {
+    // 以宽度变化前的 scrollTop 作为基准，确保容器变宽触发浏览器同步 clamp 时同样武装 suppressScroll。
+    const baseline = Number.isFinite(beforeTop) ? beforeTop : root.scrollTop;
+    if (follow) root.scrollTop = root.scrollHeight;
+    else if (anchor) restore(root, anchor);
+    armSuppression(root, baseline);
+    lastScrollTop = readScrollTop(root);
+    onAdjust?.(root);
+  };
+  const refreshNow = () => {
+    refreshFrame = null;
+    const root = getRoot?.();
+    if (!root?.isConnected || !(root.clientHeight > 0)) return;
+    if (root.clientWidth > 0) lastWidth = root.clientWidth;
+    lastScrollTop = readScrollTop(root);
+    if (isFollowing?.()) { cachedAnchor = null; return; }
+    cachedAnchor = capture(root, { includeContext: false });
+  };
+  const scheduleRefresh = () => {
+    if (pinnedAnchor || refreshFrame != null) return;
+    if (typeof requestAnimationFrame === "function") refreshFrame = requestAnimationFrame(refreshNow);
+    else refreshFrame = setTimeout(refreshNow, 0);
+  };
+  return {
+    preserve(change) {
+      if (preserveDepth > 0) return change();
+      const root = getRoot?.();
+      if (!root?.isConnected || !(root.clientHeight > 0)) return change();
+      const beforeWidth = root.clientWidth;
+      // 在执行布局变更前记录 scrollTop，捕获变宽重排自动 clamp 造成的异步 scroll 事件。
+      const beforeTop = root.scrollTop;
+      const follow = pinnedFollow != null ? pinnedFollow : !!isFollowing?.();
+      const anchor = follow ? null : (pinnedAnchor || capture(root, { includeContext: false }) || cachedAnchor);
+      preserveDepth++;
+      try { return change(); }
+      finally {
+        preserveDepth--;
+        if (root.isConnected && root.clientHeight > 0) {
+          const afterWidth = root.clientWidth;
+          if (afterWidth > 0) lastWidth = afterWidth;
+          if (beforeWidth > 0 && afterWidth > 0 && Math.abs(afterWidth - beforeWidth) >= 1) {
+            apply(root, anchor, follow, beforeTop);
+            if (!follow && anchor && !pinnedAnchor) cachedAnchor = anchor;
+          } else {
+            lastScrollTop = readScrollTop(root);
+          }
+        }
+      }
+    },
+    beginDrag() {
+      const root = getRoot?.();
+      cancelRefresh();
+      if (!root?.isConnected || !(root.clientHeight > 0)) { pinnedAnchor = null; pinnedFollow = null; return; }
+      if (root.clientWidth > 0) lastWidth = root.clientWidth;
+      lastScrollTop = readScrollTop(root);
+      pinnedFollow = !!isFollowing?.();
+      pinnedAnchor = pinnedFollow ? null : (capture(root, { includeContext: false }) || cachedAnchor);
+    },
+    endDrag() {
+      const retained = pinnedAnchor;
+      pinnedAnchor = null; pinnedFollow = null;
+      if (retained) cachedAnchor = retained;
+    },
+    handleResize() {
+      const root = getRoot?.();
+      if (!root?.isConnected || !(root.clientHeight > 0)) return false;
+      const width = root.clientWidth;
+      if (!(width > 0)) return false;
+      // ResizeObserver 触发时浏览器可能已完成重排 clamp，以已跟踪的稳定 lastScrollTop 作为位移基准。
+      const beforeTop = Number.isFinite(lastScrollTop) ? lastScrollTop : root.scrollTop;
+      const widthChanged = lastWidth > 0 && Math.abs(width - lastWidth) >= 1;
+      lastWidth = width;
+      if (!widthChanged) {
+        lastScrollTop = readScrollTop(root);
+        if (!isFollowing?.() && !cachedAnchor && !pinnedAnchor)
+          cachedAnchor = capture(root, { includeContext: false });
+        return false;
+      }
+      const follow = pinnedFollow != null ? pinnedFollow : !!isFollowing?.();
+      const anchor = follow ? null : (pinnedAnchor || cachedAnchor);
+      apply(root, anchor, follow, beforeTop);
+      return true;
+    },
+    // 供外部程序化滚动（图片/Mermaid 布局稳定、Markdown 重渲、高度变化二次贴底）同步刷新抑制窗口与基准位置，避免拖拽调宽期间误解除锚点锁定。
+    noteProgrammaticScroll(target = getRoot?.(), beforeTop = null) {
+      const root = target || getRoot?.();
+      if (!root?.isConnected) return;
+      const top = readScrollTop(root);
+      if (top == null) return;
+      if (Number.isFinite(beforeTop) && Math.abs(top - beforeTop) < 0.5) {
+        lastScrollTop = top;
+        return;
+      }
+      clearSuppression();
+      suppressScroll = {
+        top,
+        timer: setTimeout(() => { suppressScroll = null; }, 80)
+      };
+      lastScrollTop = top;
+    },
+    consumeProgrammaticScroll(root) {
+      if (!suppressScroll || !root) return false;
+      const matched = Math.abs(root.scrollTop - suppressScroll.top) <= 1.5;
+      clearSuppression();
+      if (matched) lastScrollTop = readScrollTop(root);
+      return matched;
+    },
+    onUserScroll() {
+      pinnedAnchor = null; pinnedFollow = null;
+      clearSuppression();
+      const root = getRoot?.();
+      if (root?.isConnected) lastScrollTop = readScrollTop(root);
+      if (isFollowing?.()) { cachedAnchor = null; cancelRefresh(); }
+      else scheduleRefresh();
+    },
+    scheduleRefresh,
+    invalidate() {
+      pinnedAnchor = null; pinnedFollow = null; cachedAnchor = null;
+      cancelRefresh(); clearSuppression();
+      const root = getRoot?.();
+      lastWidth = root?.isConnected && root.clientWidth > 0 ? root.clientWidth : 0;
+      lastScrollTop = root?.isConnected ? readScrollTop(root) : null;
+    },
+    dispose() {
+      pinnedAnchor = null; pinnedFollow = null; cachedAnchor = null;
+      lastWidth = 0; lastScrollTop = null; preserveDepth = 0;
+      cancelRefresh(); clearSuppression();
+    }
+  };
 }
 
 export function prepareMessageImage(image) {
@@ -274,8 +447,9 @@ function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptio
       action: () => openBrowser(path, line) }
   ];
   link.popupClassName = "local-file-reference-popup thread-row-popup";
-  // 240px 为“在 File Explorer 打开”及左右图标预留空间，子菜单继续沿用 Open in 的 178px。
-  link.popupWidth = 240;
+  // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）并按内容自适应：
+  // 本机含“在 File Explorer 打开”自然撑开容纳，远程端仅 3 项不再被 240px 下限空拉；打开方式子菜单沿用 178px。
+  link.popupWidth = 112;
   link.popupAutoWidth = true;
   const label = link.querySelector(".message-file-label")?.textContent.trim();
   link.setAttribute("aria-label", `文件引用操作：${label ? `${label}（${path}）` : path}`);

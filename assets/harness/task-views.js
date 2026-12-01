@@ -168,15 +168,17 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   const detail=isDetail?mountTaskDetail(section,note,()=>void stopOne(),owned):null;
   if(!isDetail){const heading=element("div","task-view-heading");heading.append(element("h2","","任务记录"));section.append(heading,note,body);}
   host.append(section);note.hidden=true;
-  let visible=false,disposed=false,controller=null,timer=null,epoch=0,latest=null,signature=null,inFlight=false;
+  let visible=false,disposed=false,controller=null,timer=null,epoch=0,latest=null,signature=null,inFlight=false,hasRecords=false;
   let liveOutput=null,lastScope=null,lastIdentity=null,readFailed=false,readReason="",stopFailure="";
+  const recordNodes=new Map();
   const scope=()=>{const c=getContext();return JSON.stringify([c.deviceId,c.cacheScope,c.threadId,c.connectionVersion]);};
   function owned(){return !disposed && visible && !document.hidden && getContext().threadId===id;}
   function writable(){const c=getContext();return owned()&&scope()===lastIdentity&&c.connected===true&&!c.readOnly&&!readFailed&&!readReason&&typeof stop==="function"&&latest?.status==="running"&&!latest.stopRequested&&latest?.canStop===true&&!!latest?.token;}
   function key(){return JSON.stringify([id,task,latest?.token]);}
-  function noteText(s){note.textContent=s||"";note.hidden=!s;}
+  function noteText(s){const text=s||"";if(note.textContent!==text)note.textContent=text;note.hidden=!text;}
   function schedule(ms){clearTimeout(timer);if(owned())timer=setTimeout(refresh,ms);}
-  function message(text){body.replaceChildren(element("p","task-view-note",text));}
+  function clearRecords(){recordNodes.clear();body.replaceChildren();}
+  function message(text){recordNodes.clear();body.replaceChildren(element("p","task-view-note",text));}
   function paint(row){
     const state=pending.get(key());
     // 原始输出与摘要独立；实时读取失败或任务刚结束时保留最后成功读到的输出，绝不把它标成最终 stdout。
@@ -191,17 +193,70 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     detail?.paint(row,{state,canStop:writable(),output,caption,cut:hasOutput?row.outputTruncated===true:liveOutput?.truncated===true});
   }
   function unavailable(reason){
-    readFailed=true;signature=null;readReason=reason;
-    if(latest){if(!ended(latest.status))latest={...latest,status:"unknown",canStop:false,outputKind:"recent"};paint(latest);}
-    else noteText(reason);
+    readFailed=true;readReason=reason;
+    if(isDetail){
+      signature=null;
+      if(latest){if(!ended(latest.status))latest={...latest,status:"unknown",canStop:false,outputKind:"recent"};paint(latest);}
+      else noteText(reason);
+    }else{
+      // 记录列表读取失败时保留已展示节点与签名，恢复成功且数据未变时不重建按钮，避免 hover 闪烁。
+      noteText(reason);
+    }
+  }
+  function updateRecordButton(entry,r){
+    const label=title(r);
+    entry.name=label;
+    entry.button.title=label;
+    entry.button.setAttribute("aria-label",label);
+    // 用户要求任务记录列表固定等高、标题超出省略不全部展开：.task-record-name 负责单行截断，完整命令仍保留在 title / aria-label 与任务详情页。
+    const line=element("span","task-record-title");
+    line.append(icon("terminal"),element("span","task-record-name",label));
+    entry.button.replaceChildren(line,facts(r,null,false));
   }
   function records(rows,reason) {
-    body.replaceChildren();noteText(reason);
-    if(!rows.length){if(!reason)message("暂无已确认的结束记录");return;}
+    noteText(reason);
+    if(!rows.length){
+      recordNodes.clear();
+      if(!reason){
+        const emptyNote=body.children.length===1 && body.children[0].classList?.contains("task-view-note")?body.children[0]:null;
+        if(!emptyNote || emptyNote.textContent!=="暂无已确认的结束记录")message("暂无已确认的结束记录");
+      }else if(body.children.length){
+        body.replaceChildren();
+      }
+      return;
+    }
+    const nextIds=new Set(rows.map(r=>r.id));
+    for(const [recordId,entry] of recordNodes){
+      if(!nextIds.has(recordId)){entry.button.remove();recordNodes.delete(recordId);}
+    }
+    for(const child of [...body.children]){
+      if(!child.classList?.contains("task-record"))child.remove();
+    }
+    // 用户反馈任务记录 hover 高亮重复闪 2 次：按原生任务 id 原位复用 .task-record 按钮，
+    // 内容与位置未变的节点不销毁也不重插 DOM，避免打断悬停态并重放按钮 150ms 背景过渡。
+    const seen=new Set();
+    let position=0;
     for(const r of rows){
-      const b=button("",title(r),()=>{if(owned())openTask({id:r.id,name:title(r)});},"task-record");
-      const line=element("span","task-record-title");line.append(icon("terminal"),element("span","",title(r)));
-      b.append(line,facts(r,null,false));body.append(b);
+      if(seen.has(r.id))continue;
+      seen.add(r.id);
+      const rowSig=JSON.stringify([r.status,title(r),elapsedTime(r),r.completedAtMs,r.exitCode]);
+      let entry=recordNodes.get(r.id);
+      if(!entry){
+        const nextEntry={name:title(r),rowSig,button:null};
+        nextEntry.button=button("",nextEntry.name,()=>{if(owned())openTask({id:r.id,name:nextEntry.name});},"task-record");
+        updateRecordButton(nextEntry,r);
+        recordNodes.set(r.id,nextEntry);
+        entry=nextEntry;
+      }else if(entry.rowSig!==rowSig){
+        entry.rowSig=rowSig;
+        updateRecordButton(entry,r);
+      }
+      const current=body.children[position];
+      if(current!==entry.button){
+        if(current)body.insertBefore(entry.button,current);
+        else body.append(entry.button);
+      }
+      position+=1;
     }
   }
   async function refresh(){
@@ -210,7 +265,8 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     if(getContext().connected===false){unavailable("连接已断开，任务状态待核对");return;}
     if(!id || typeof read!=="function"){noteText("当前会话无法读取后台任务");return;}
     const seq=++epoch,identity=scope();const abort=controller=new AbortController();inFlight=true;
-    if(!latest && signature===null)noteText("正在读取…");
+    // 已有记录列表时切回或静默刷新不再闪出“正在读取…”，避免列表下推再弹回导致光标下 hover 二次闪烁。
+    if(isDetail ? !latest && signature===null : !hasRecords && signature===null)noteText("正在读取…");
     try{
       const r=await read(isDetail?"backgroundTaskDetail":"backgroundTaskRecords",{threadId:id,...(task?{taskId:task}:{})},abort.signal);
       if(!owned()||epoch!==seq||scope()!==identity)return;
@@ -218,7 +274,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
           ||!isDetail&&(!Array.isArray(r.records)||r.records.some(x=>!x?.id||!ended(x.status))))throw Error("后台任务响应身份或内容无效");
       if(r.supported===false){
         // 旧 Codex 终端记录缺少转后台证据；刷新或升级后清除页面旧结果和停止入口，不删除原会话历史。
-        latest=null;liveOutput=null;signature=null;readFailed=true;stopFailure="";detail?.clear();body.replaceChildren();
+        latest=null;liveOutput=null;hasRecords=false;signature=null;readFailed=true;stopFailure="";detail?.clear();clearRecords();
         noteText(r.reason || "当前实例不支持后台任务");return;
       }
       if(isDetail){
@@ -232,8 +288,11 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
         if(signature!==sig){signature=sig;paint(row);}
         if(!ended(row.status)||row.outputPending)schedule(row.outputPending?1000:row.status==="running"?2000:4500);
       }else{
+        readFailed=false;readReason=r.reason || "";
         const sig=JSON.stringify([r.records,r.reason]);
         if(sig!==signature){signature=sig;records(r.records,r.reason);}
+        else noteText(r.reason);
+        hasRecords=true;
         schedule(6000);
       }
     }catch(error){
@@ -261,10 +320,14 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   function pause(){++epoch;controller?.abort();controller=null;inFlight=false;clearTimeout(timer);timer=null;}
   function updateContext(){
     const s=scope(),c=getContext();
-    const next=JSON.stringify([s,c.connected,c.readOnly]);
+    // 记录列表为纯只读视图，不依赖 c.readOnly；同一会话与连接代次切回可见或重连恢复时保留签名和既有行节点，
+    // 避免反复清空 signature 引发“正在读取…”闪现与整批重建。切换会话或连接代次时仍彻底清理旧数据。
+    const next=isDetail?JSON.stringify([s,c.connected,c.readOnly]):JSON.stringify([s,c.connected]);
     if(lastScope!==next){
-      lastScope=next;pause();readFailed=true;signature=null;
-      if(lastIdentity!==null && lastIdentity!==s){liveOutput=null;latest=null;stopFailure="";readReason="";detail?.clear();body.replaceChildren();noteText("");}
+      const identityChanged=lastIdentity!==null && lastIdentity!==s;
+      lastScope=next;pause();readFailed=true;
+      if(isDetail || identityChanged)signature=null;
+      if(identityChanged){liveOutput=null;latest=null;hasRecords=false;stopFailure="";readReason="";detail?.clear();clearRecords();noteText("");}
       lastIdentity=s;if(latest)paint(latest);if(owned())void refresh();
     }
   }

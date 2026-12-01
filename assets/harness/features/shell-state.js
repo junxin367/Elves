@@ -8,6 +8,8 @@ export function announceAppReady() {
 }
 export let messagesResizeObserver = null;
 export function setMessagesResizeObserver(value) { return messagesResizeObserver = value; }
+export let messagesWidthAnchor = null;
+export function setMessagesWidthAnchor(value) { return messagesWidthAnchor = value; }
 export let composerScroll = null;
 export function setComposerScroll(value) { return composerScroll = value; }
 export let taskPlanScroll = null;
