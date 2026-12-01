@@ -54,8 +54,12 @@ function claudeUsageCurrentModelGroup() {
   return /^(?:claude-|gpt-|o1|o3|o4)/.test(model) ? "thirdParty" : "gemini";
 }
 function claudeUsageGroups(value) {
-  return value?.source === "antigravity-native-usage" && Array.isArray(value.groups)
-    ? value.groups.filter(group => group && typeof group.id === "string" && group.id) : [];
+  if (value?.source !== "antigravity-native-usage" || !Array.isArray(value.groups)) return [];
+  // 用户要求 AGY 额度弹窗分组按钮固定为左 Gemini、右 Claude · GPT（前端同步排序，兼容已持久化的旧顺序缓存）。
+  const rank = id => id === "gemini" ? 0 : id === "thirdParty" ? 1 : 2;
+  return value.groups
+    .filter(group => group && typeof group.id === "string" && group.id)
+    .sort((a, b) => rank(a.id) - rank(b.id));
 }
 function claudeUsageResolveGroup(value, preferred = "") {
   const groups = claudeUsageGroups(value);

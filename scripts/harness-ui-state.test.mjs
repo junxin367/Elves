@@ -22889,6 +22889,12 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
       hostLocal: true,
       groups: [
         {
+          id: "thirdParty",
+          label: "Claude · GPT",
+          fiveHour: { usedPercentage: 0, resetsAt: null },
+          sevenDay: { usedPercentage: 0, resetsAt: null }
+        },
+        {
           id: "gemini",
           label: "Gemini",
           fiveHour: {
@@ -22906,12 +22912,6 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
             }
           },
           sevenDay: { usedPercentage: 29.81, resetsAt: sevenDayReset }
-        },
-        {
-          id: "thirdParty",
-          label: "Claude · GPT",
-          fiveHour: { usedPercentage: 0, resetsAt: null },
-          sevenDay: { usedPercentage: 0, resetsAt: null }
         }
       ]
     }
@@ -22940,6 +22940,11 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   const tabs = tipNode.children[1];
   assert.equal(tabs.className, "claude-usage-groups");
   assert.equal(tabs.children.length, 2);
+  assert.deepEqual(
+    Array.from(tabs.children, tab => tab.textContent),
+    ["Gemini", "Claude · GPT"],
+    "即使上游或旧缓存按 thirdParty 在前返回，弹层分组按钮仍须固定为左 Gemini、右 Claude · GPT"
+  );
   const firstSectionStats = tipNode.children[2].children[2].children[0];
   assert.equal(firstSectionStats.children[0].children[1].textContent, "$3.25");
   assert.equal(firstSectionStats.children[0].children[3].textContent, "1.6M");

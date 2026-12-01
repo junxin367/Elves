@@ -836,6 +836,12 @@ pub(crate) fn normalize_cli_usage(
     if groups.is_empty() {
         return Value::Null;
     }
+    // 用户要求 AGY 额度弹窗分组按钮固定为左 Gemini、右 Claude · GPT（避免 BTreeMap 按字典序将 3p 排在 gemini 前）。
+    groups.sort_by_key(|g| match g["id"].as_str() {
+        Some("gemini") => 0u8,
+        Some("thirdParty") => 1u8,
+        _ => 2u8,
+    });
     let primary = groups
         .iter()
         .find(|g| g["id"] == "gemini")
@@ -1937,8 +1943,10 @@ while ($true) {
         }}), 123456, false);
         let groups = tui["groups"].as_array().unwrap();
         assert_eq!(groups.len(), 2, "积分余额不能冒充 5h/7d 额度");
-        let gemini = groups.iter().find(|g|g["id"]=="gemini").unwrap();
-        let third_party = groups.iter().find(|g|g["id"]=="thirdParty").unwrap();
+        assert_eq!(groups[0]["id"], "gemini", "TUI 分组顺序必须固定为左 Gemini");
+        assert_eq!(groups[1]["id"], "thirdParty", "TUI 分组顺序必须固定为右 Claude · GPT");
+        let gemini = &groups[0];
+        let third_party = &groups[1];
         assert_eq!(gemini["fiveHour"]["usedPercentage"],75.0);
         assert_eq!(gemini["sevenDay"]["usedPercentage"],100.0);
         assert_eq!(third_party["fiveHour"]["usedPercentage"],0.0);
