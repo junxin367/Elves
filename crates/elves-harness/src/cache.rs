@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-// 用户要求多端共享 60 秒刷新与失败退避；AGY 自动读取复用所属实例的后台 TUI。
+// 用户要求多端共享 60 秒正常刷新周期；瞬时查询失败按短退避（15 秒，手动展开 5 秒后允许重试）快速恢复，
+// 避免偶发失败后长时间停更。AGY 自动读取复用所属实例的后台 TUI。
 pub(crate) const QUOTA_REFRESH: Duration = Duration::from_secs(60);
+pub(crate) const QUOTA_FAILURE_RETRY: Duration = Duration::from_secs(15);
+pub(crate) const QUOTA_MANUAL_FAILURE_RETRY: Duration = Duration::from_secs(5);
 // 账号与版本标签属于低频变化的多端统一持久数据，仅在显式退出/换号/切 API/配置变更时失效；
 // 若期间未通过会话、目录探测等自然路径触发更新，则按 24 小时周期在后台静默复核，复核期间继续展示已有数据。
 pub(crate) const ACCOUNT_PROFILE_REVALIDATE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -87,7 +90,12 @@ pub(crate) fn failure(kind: &str, message: impl Into<String>) -> Value {
     serde_json::json!({"kind":kind,"message":message.into()})
 }
 
-pub(crate) fn usage_status(usage: &Value, failure: &Value, refreshing: bool) -> Value {
+pub(crate) fn usage_status_with_retry(
+    usage: &Value,
+    failure: &Value,
+    refreshing: bool,
+    retry_after_ms: Option<u64>,
+) -> Value {
     let historical = usage["historical"] == true
         || usage["observedAtMs"]
             .as_u64()
@@ -98,8 +106,12 @@ pub(crate) fn usage_status(usage: &Value, failure: &Value, refreshing: bool) -> 
                 .iter()
                 .any(|group| crate::quota_snapshot::historical(group, crate::now_ms()))
         });
-    serde_json::json!({"state":if !usage.is_object() {"empty"} else if historical {"historical"} else {"fresh"},
-        "observedAtMs":usage["observedAtMs"],"refreshing":refreshing,"error":failure})
+    let mut status = serde_json::json!({"state":if !usage.is_object() {"empty"} else if historical {"historical"} else {"fresh"},
+        "observedAtMs":usage["observedAtMs"],"refreshing":refreshing,"error":failure});
+    if let Some(ms) = retry_after_ms.filter(|&ms| ms > 0) {
+        status["retryAfterMs"] = serde_json::json!(ms);
+    }
+    status
 }
 
 // 用户要求优化服务读取：只合并只读请求，写入及派发前校验始终直读。

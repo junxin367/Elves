@@ -352,6 +352,7 @@ impl Antigravity {
     }
 
     /// 只读返回该 Antigravity 实例的登录展示邮箱与订阅等级标签，不触发认证或上游探测。
+    #[cfg(test)]
     pub async fn cached_account_profile(
         &self,
         config: &EnvConfig,
@@ -422,6 +423,13 @@ impl Antigravity {
                             .and_then(|record| identity_from_account_record(&record, &cfg))
                             .map(|mut restored| {
                                 restored.desktop = desktop.clone();
+                                if previous
+                                    .as_ref()
+                                    .is_some_and(|prev| prev.email != restored.email)
+                                {
+                                    // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
+                                    restored.changed_at = now_ms();
+                                }
                                 restored
                             })
                     });
@@ -439,6 +447,8 @@ impl Antigravity {
             })
             .await
             .unwrap_or_else(|_| (Identity::new(config, None), false, None, None));
+        let prev_scope_before_observe = account.scope.clone();
+        let was_signed_out = account.signed_out;
         let updated = if let Some((scope, who, tier, logout)) = observation
             && scope == account.scope
         {
@@ -485,6 +495,12 @@ impl Antigravity {
             }
         }
         let binding = crate::quota_snapshot::binding("antigravity", config);
+        if account.signed_out && !was_signed_out && !prev_scope_before_observe.is_empty() {
+            // 显式退出时 account.scope 已切换为新 UUID，须按退出前原 scope 清除 SQLite 持久化额度快照，
+            // 且不影响同实例其他历史账号的快照。
+            self.quota_snapshots
+                .clear_scope(&binding, &prev_scope_before_observe);
+        }
         self.quota_snapshots.bind(
             &binding,
             &account.scope,

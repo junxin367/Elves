@@ -68,11 +68,21 @@ fn pair(v: &Value, at: u64) -> bool {
                     || reset(&b["resetsAt"]).is_some_and(|n| n > 0 && n as u64 > at))
         })
 }
+pub(crate) fn window_active(window: &Value, now: u64) -> bool {
+    reset(&window["resetsAt"]).is_some_and(|t| t > now as i64)
+}
+// 只要 5h 或 7d 任一窗口尚未到重置时间即存在活跃窗口；
+// 不能用 expired() 取反，否则 5h 过期而 7d 仍活跃时会误冻结 7d 本地消耗统计。
+pub(crate) fn has_active_window(record: &Value, now: u64) -> bool {
+    WINDOWS.iter().any(|k| window_active(&record[*k], now))
+}
+pub(crate) fn expired(record: &Value, now: u64) -> bool {
+    WINDOWS
+        .iter()
+        .any(|k| reset(&record[*k]["resetsAt"]).is_some_and(|t| t <= now as i64))
+}
 pub(crate) fn historical(record: &Value, now: u64) -> bool {
-    record["historical"] == true
-        || WINDOWS
-            .iter()
-            .any(|k| reset(&record[*k]["resetsAt"]).is_some_and(|t| t <= now as i64))
+    record["historical"] == true || expired(record, now)
 }
 fn expected_metrics_source(backend: &str) -> &'static str {
     if backend == "antigravity-native-usage" {
@@ -513,14 +523,9 @@ impl Snapshots {
         e.usage.clone()
     }
     /// 只读读取本实例指定账号的持久化额度记录，不修改内存槽位或磁盘。
+    #[cfg(test)]
     pub(crate) fn persisted_record_for_scope(&self, id: &str, scope: &str) -> Option<Value> {
         self.disk(id, scope).ok().flatten()
-    }
-
-    pub(crate) fn has_group(v: &Value, group: &str) -> bool {
-        v["groups"]
-            .as_array()
-            .is_some_and(|g| g.iter().any(|x| x["id"] == group))
     }
 }
 
@@ -790,5 +795,35 @@ mod tests {
         let after_tier = store.publish(id, scope_a, &upgraded, false);
         assert!(after_tier["fiveHour"]["lastForecast"].is_null());
         assert!(store.bind(id, scope_b, true).is_null());
+    }
+
+    #[test]
+    fn has_active_window_stays_true_when_five_hour_expired_or_historical_but_seven_day_active() {
+        let now = crate::now_ms();
+        let partial_expired = json!({
+            "historical": true,
+            "fiveHour": {"usedPercentage": 40.0, "resetsAt": now - 60_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now + 86_400_000}
+        });
+        assert!(expired(&partial_expired, now));
+        assert!(historical(&partial_expired, now));
+        assert!(
+            has_active_window(&partial_expired, now),
+            "5h 已过期且 historical=true 时，只要 7d 仍未过重置时间即应判定存在活跃窗口"
+        );
+        assert!(!window_active(&partial_expired["fiveHour"], now));
+        assert!(window_active(&partial_expired["sevenDay"], now));
+
+        let all_expired = json!({
+            "fiveHour": {"usedPercentage": 40.0, "resetsAt": now - 60_000},
+            "sevenDay": {"usedPercentage": 20.0, "resetsAt": now}
+        });
+        assert!(!has_active_window(&all_expired, now));
+
+        let unstarted = json!({
+            "fiveHour": {"usedPercentage": 0.0, "resetsAt": null},
+            "sevenDay": {"usedPercentage": 0.0, "resetsAt": null}
+        });
+        assert!(!has_active_window(&unstarted, now));
     }
 }

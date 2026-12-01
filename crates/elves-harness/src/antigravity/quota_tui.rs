@@ -60,29 +60,110 @@ impl Monitor {
 
 impl Pool {
     pub(super) async fn read(&self, config: &EnvConfig, scope: &str) -> anyhow::Result<Value> {
-        ensure!(!self.closed.load(Ordering::Acquire), "AGY 额度监控已关闭");
-        let (reply, result) = oneshot::channel();
-        {
-            let mut monitors = self.monitors.lock().await;
+        const MAX_RETRIES: u8 = 2;
+        let key = config.instance_id();
+        let mut retries = 0u8;
+        loop {
             ensure!(!self.closed.load(Ordering::Acquire), "AGY 额度监控已关闭");
-            let key = config.instance_id();
-            let replace = monitors.get(&key).is_some_and(|m| {
-                m.config != *config || m.scope != scope || !m.alive.load(Ordering::Acquire)
-            });
-            // 账号或 CLI 配置改变时先回收旧进程，旧回调不能被新账号复用。
-            if replace && let Some(old) = monitors.remove(&key) {
+            // 账号、CLI 配置变化或任意监控已失活时，先统一移出并释放全局锁再逐一等待其退出，
+            // 既避免阻塞其他实例，也避免在锁内 retain 时静默 detach 正在收尾的工作线程。
+            let stale = {
+                let mut monitors = self.monitors.lock().await;
+                ensure!(!self.closed.load(Ordering::Acquire), "AGY 额度监控已关闭");
+                let stale_keys: Vec<String> = monitors
+                    .iter()
+                    .filter(|(k, m)| {
+                        !m.alive.load(Ordering::Acquire)
+                            || (k.as_str() == key.as_str()
+                                && (m.config != *config || m.scope != scope))
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                stale_keys
+                    .into_iter()
+                    .filter_map(|k| monitors.remove(&k))
+                    .collect::<Vec<_>>()
+            };
+            for monitor in &stale {
+                monitor.stop.store(true, Ordering::Release);
+                let _ = monitor.sender.send(Request::Stop);
+            }
+            for old in stale {
                 old.close().await;
             }
-            monitors.retain(|_, m| m.alive.load(Ordering::Acquire));
-            if !monitors.contains_key(&key) {
-                monitors.insert(key.clone(), start(config.clone(), scope.to_owned())?);
+            let (reply, result) = oneshot::channel();
+            let (monitor_alive, send_res) = {
+                let mut monitors = self.monitors.lock().await;
+                ensure!(!self.closed.load(Ordering::Acquire), "AGY 额度监控已关闭");
+                if let Some(existing) = monitors.get(&key) {
+                    let identity_changed = existing.config != *config || existing.scope != scope;
+                    let dead = !existing.alive.load(Ordering::Acquire);
+                    if identity_changed || dead {
+                        // 不在第二段锁内直接 retain/detach；走有界重试回到第一段锁安全移出并在锁外 close/join。
+                        if retries < MAX_RETRIES {
+                            retries += 1;
+                            continue;
+                        }
+                        if identity_changed {
+                            bail!("AGY 额度监控身份已变更，下一次刷新将重新启动");
+                        }
+                        bail!("AGY 额度监控已退出，下一次刷新将重新启动");
+                    }
+                } else {
+                    monitors.insert(key.clone(), start(config.clone(), scope.to_owned())?);
+                }
+                let monitor = &monitors[&key];
+                (
+                    monitor.alive.clone(),
+                    monitor.sender.send(Request::Read(reply)),
+                )
+            };
+            if send_res.is_err() {
+                let dead = {
+                    let mut monitors = self.monitors.lock().await;
+                    if monitors
+                        .get(&key)
+                        .is_some_and(|m| Arc::ptr_eq(&m.alive, &monitor_alive))
+                    {
+                        monitors.remove(&key)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dead) = dead {
+                    dead.close().await;
+                }
+                // 遇监控刚退出导致的 send 失败时，安全重建一次 monitor。
+                if retries < MAX_RETRIES && !self.closed.load(Ordering::Acquire) {
+                    retries += 1;
+                    continue;
+                }
+                bail!("AGY 额度监控已退出，下一次刷新将重新启动");
             }
-            monitors[&key]
-                .sender
-                .send(Request::Read(reply))
-                .map_err(|_| anyhow::anyhow!("AGY 额度监控已退出，下一次刷新将重新启动"))?;
+            match result.await {
+                Ok(outcome) => return outcome,
+                Err(_) if retries < MAX_RETRIES && !self.closed.load(Ordering::Acquire) => {
+                    // 临界窗口内工作线程因空闲超时退出导致未执行即断开通道时，释放锁外清理并重建一次。
+                    let dead = {
+                        let mut monitors = self.monitors.lock().await;
+                        if monitors
+                            .get(&key)
+                            .is_some_and(|m| Arc::ptr_eq(&m.alive, &monitor_alive))
+                        {
+                            monitors.remove(&key)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(dead) = dead {
+                        dead.close().await;
+                    }
+                    retries += 1;
+                    continue;
+                }
+                Err(err) => return Err(err).context("AGY 额度监控未返回结果"),
+            }
         }
-        result.await.context("AGY 额度监控未返回结果")?
     }
 
     pub(super) async fn close(&self) {
@@ -108,6 +189,7 @@ fn start(config: EnvConfig, scope: String) -> anyhow::Result<Monitor> {
         .name("agy-quota-tui".into())
         .spawn(move || {
             let _runtime = runtime.enter();
+            let alive_flag = worker_alive.clone();
             let _alive = WorkerAlive(worker_alive);
             let mut terminal = None;
             while let Ok(Request::Read(reply)) = receiver.recv_timeout(IDLE_TIMEOUT) {
@@ -121,11 +203,19 @@ fn start(config: EnvConfig, scope: String) -> anyhow::Result<Monitor> {
                     terminal.as_mut().unwrap().query(&worker_stop)
                 })();
                 let failed = result.is_err();
+                if failed {
+                    // 失败退出前先将 alive 置为 false 再回传结果，避免紧随其后的请求向即将退出的通道投递任务。
+                    alive_flag.store(false, Ordering::Release);
+                }
                 let _ = reply.send(result);
                 if failed {
                     break;
                 }
             }
+            // 跳出循环（含空闲超时或收到停止）后立即标记失活并关闭接收端，再销毁终端（WSL 清理可耗时 2 秒），
+            // 消除销毁窗口期内新请求向已停止消费的通道投递导致丢请求的竞态。
+            alive_flag.store(false, Ordering::Release);
+            drop(receiver);
             drop(terminal);
         })?;
     Ok(Monitor {
@@ -161,6 +251,306 @@ mod tests {
                 "{field} must stop this terminal"
             );
         }
+    }
+
+    #[test]
+    fn panel_title_detector_handles_plain_and_ansi_split_output() {
+        assert!(contains_panel_title(b"header Models & Quota footer"));
+        assert!(contains_panel_title(
+            b"\x1b[1;37mModels\x1b[0m \x1b[38;5;244m&\x1b[0m \x1b]0;title\x07Quota"
+        ));
+        // ConPTY 差分渲染常用光标位移 CSI（C/H/f/G）替代空格，不得因拼成 "Models&Quota" 误判失败。
+        assert!(contains_panel_title(
+            b"\x1b[1;37mModels\x1b[1C&\x1b[1CQuota\x1b[0m"
+        ));
+        assert!(contains_panel_title(
+            b"Models\x1b[2;10H&\x1b[2;12HQuota"
+        ));
+        assert!(contains_panel_title(
+            b"Models\x1b[10G&\x1b[12GQuota"
+        ));
+        assert!(contains_panel_title(
+            b"Models\x1b[3;8f & \x1b[3;12fQuota"
+        ));
+        assert!(!contains_panel_title(b"\x1b[31mOther Panel\x1b[0m"));
+        assert!(!contains_panel_title(b"Models Quota"));
+    }
+
+    #[test]
+    fn wsl_temp_dir_cleanup_guard_tracks_wsl_path_and_disarms_on_success() {
+        let dir = tempfile::Builder::new()
+            .prefix("elves-agy-quota-")
+            .tempdir()
+            .unwrap();
+        let local_cfg = EnvConfig::default();
+        let local_guard = WslTempDirCleanup::new(&local_cfg, dir.path());
+        assert!(local_guard.linux_directory.is_none());
+
+        let wsl_cfg = EnvConfig {
+            distribution: "Ubuntu".into(),
+            user: "dev".into(),
+            executable: "/usr/local/bin/agy".into(),
+        };
+        let mut wsl_guard = WslTempDirCleanup::new(&wsl_cfg, dir.path());
+        assert_eq!(
+            wsl_guard.linux_directory.as_deref(),
+            wsl_temp_directory(dir.path()).as_deref()
+        );
+        wsl_guard.disarm();
+        assert!(wsl_guard.linux_directory.is_none());
+    }
+
+    #[tokio::test]
+    async fn pool_read_releases_lock_before_closing_old_monitor_and_rebuilds_on_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EnvConfig {
+            executable: dir
+                .path()
+                .join("missing-agy-for-pool-test.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let pool = Arc::new(Pool::default());
+
+        // 1. 放入一个关闭耗时 150ms 的旧监控（scope = "old"）；触发替换为 "new" 时，
+        //    Pool::read 必须先释放 monitors 全局锁再等待旧监控退出，不能阻塞其他实例访问锁。
+        let (tx, rx) = mpsc::channel::<Request>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (closing_tx, closing_rx) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = rx.recv();
+            let _ = closing_tx.send(());
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        pool.monitors.lock().await.insert(
+            cfg.instance_id(),
+            Monitor {
+                config: cfg.clone(),
+                scope: "old".into(),
+                sender: tx,
+                stop,
+                alive,
+                thread: Some(thread),
+            },
+        );
+        let reader = {
+            let pool = pool.clone();
+            let cfg = cfg.clone();
+            tokio::spawn(async move { pool.read(&cfg, "new").await })
+        };
+        closing_rx.await.unwrap();
+        // 旧监控仍在 150ms 退出等待期间，全局 monitors 锁必须已经释放，可立即获取。
+        let lock_res = tokio::time::timeout(Duration::from_millis(50), pool.monitors.lock()).await;
+        assert!(
+            lock_res.is_ok(),
+            "old.close().await 期间不得持有 self.monitors 全局锁"
+        );
+        drop(lock_res);
+        // 重建后的新监控指向不存在的可执行文件，会返回启动错误（而非通道断开错）。
+        let err = reader.await.unwrap().unwrap_err();
+        assert!(
+            !err.to_string().contains("未返回结果"),
+            "替换旧监控后应启动新监控并返回实际错误: {err:#}"
+        );
+
+        // 2. 模拟临界窗口：监控 alive 仍为 true，但接收端在未回传结果前断开（触发 RecvError），
+        //    Pool::read 必须清理旧监控并安全重建一次。
+        let (tx2, rx2) = mpsc::channel::<Request>();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let alive2 = Arc::new(AtomicBool::new(true));
+        let alive2_worker = alive2.clone();
+        let thread2 = std::thread::spawn(move || {
+            let req = rx2.recv();
+            alive2_worker.store(false, Ordering::Release);
+            drop(req); // 模拟未执行即退出导致 oneshot::RecvError
+            drop(rx2);
+        });
+        pool.monitors.lock().await.insert(
+            cfg.instance_id(),
+            Monitor {
+                config: cfg.clone(),
+                scope: "rebuild".into(),
+                sender: tx2,
+                stop: stop2,
+                alive: alive2,
+                thread: Some(thread2),
+            },
+        );
+        let rebuilt_err = pool.read(&cfg, "rebuild").await.unwrap_err();
+        assert!(
+            rebuilt_err.to_string().contains("无法启动 AGY 后台 TUI"),
+            "首次 RecvError 后应安全重建一次 monitor 并尝试启动终端: {rebuilt_err:#}"
+        );
+
+        // 3. 模拟临界窗口：监控 alive 仍为 true 但 receiver 已提前关闭（触发 send 失败），
+        //    Pool::read 必须移除死 monitor 并安全重建一次。
+        let (tx3, rx3) = mpsc::channel::<Request>();
+        drop(rx3);
+        pool.monitors.lock().await.insert(
+            cfg.instance_id(),
+            Monitor {
+                config: cfg.clone(),
+                scope: "send-rebuild".into(),
+                sender: tx3,
+                stop: Arc::new(AtomicBool::new(false)),
+                alive: Arc::new(AtomicBool::new(true)),
+                thread: None,
+            },
+        );
+        let send_rebuilt_err = pool.read(&cfg, "send-rebuild").await.unwrap_err();
+        assert!(
+            send_rebuilt_err.to_string().contains("无法启动 AGY 后台 TUI"),
+            "首次 send 失败后应安全重建一次 monitor 并尝试启动终端: {send_rebuilt_err:#}"
+        );
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn pool_read_closes_dead_monitors_outside_lock_without_detaching() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EnvConfig {
+            executable: dir
+                .path()
+                .join("missing-agy-for-pool-dead-test.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let pool = Arc::new(Pool::default());
+
+        // 1. 放入另一个实例的已失活监控（alive=false）且其工作线程仍在收尾，以及本实例存活监控；
+        //    Pool::read 必须在释放全局锁后完整 join 回收该失活监控，而不能在锁内 retain 静默 detach。
+        let (other_tx, other_rx) = mpsc::channel::<Request>();
+        let other_finished = Arc::new(AtomicBool::new(false));
+        let other_finished_worker = other_finished.clone();
+        let (other_closing_tx, other_closing_rx) = oneshot::channel();
+        let other_thread = std::thread::spawn(move || {
+            let _ = other_rx.recv();
+            let _ = other_closing_tx.send(());
+            std::thread::sleep(Duration::from_millis(120));
+            other_finished_worker.store(true, Ordering::Release);
+        });
+
+        let (ok_tx, ok_rx) = mpsc::channel::<Request>();
+        let ok_alive = Arc::new(AtomicBool::new(true));
+        let ok_stop = Arc::new(AtomicBool::new(false));
+        let ok_thread = std::thread::spawn(move || {
+            while let Ok(Request::Read(reply)) = ok_rx.recv() {
+                let _ = reply.send(Ok(json!({"ok": true})));
+            }
+        });
+
+        {
+            let mut monitors = pool.monitors.lock().await;
+            monitors.insert(
+                "other-dead-instance".into(),
+                Monitor {
+                    config: cfg.clone(),
+                    scope: "other".into(),
+                    sender: other_tx,
+                    stop: Arc::new(AtomicBool::new(true)),
+                    alive: Arc::new(AtomicBool::new(false)),
+                    thread: Some(other_thread),
+                },
+            );
+            monitors.insert(
+                cfg.instance_id(),
+                Monitor {
+                    config: cfg.clone(),
+                    scope: "ok".into(),
+                    sender: ok_tx,
+                    stop: ok_stop,
+                    alive: ok_alive,
+                    thread: Some(ok_thread),
+                },
+            );
+        }
+
+        let reader = {
+            let pool = pool.clone();
+            let cfg = cfg.clone();
+            tokio::spawn(async move { pool.read(&cfg, "ok").await })
+        };
+        other_closing_rx.await.unwrap();
+        // 失活监控仍在锁外 join 等待期间，全局 monitors 锁必须已释放。
+        let lock_res = tokio::time::timeout(Duration::from_millis(40), pool.monitors.lock()).await;
+        assert!(
+            lock_res.is_ok(),
+            "锁外回收失活监控期间不得持有 self.monitors 全局锁"
+        );
+        drop(lock_res);
+
+        let value = reader.await.unwrap().unwrap();
+        assert_eq!(value, json!({"ok": true}));
+        assert!(
+            other_finished.load(Ordering::Acquire),
+            "失活监控的工作线程必须被 close().await 完整 join，不得静默 detach"
+        );
+        assert!(!pool.monitors.lock().await.contains_key("other-dead-instance"));
+        if let Some(old_ok) = pool.monitors.lock().await.remove(&cfg.instance_id()) {
+            old_ok.close().await;
+        }
+
+        // 2. 模拟两段锁之间本 key 监控变为 !alive：第一段锁回收另一失活监控期间将目标监控标为 !alive，
+        //    第二段锁不得 detach，必须走有界重试回到第一段锁安全 close/join 旧线程后再重建。
+        let target_alive = Arc::new(AtomicBool::new(true));
+        let target_old_finished = Arc::new(AtomicBool::new(false));
+        let target_old_finished_worker = target_old_finished.clone();
+        let (target_tx, target_rx) = mpsc::channel::<Request>();
+        let target_thread = std::thread::spawn(move || {
+            let _ = target_rx.recv();
+            std::thread::sleep(Duration::from_millis(60));
+            target_old_finished_worker.store(true, Ordering::Release);
+        });
+
+        let (trigger_tx, trigger_rx) = mpsc::channel::<Request>();
+        let flip_alive = target_alive.clone();
+        let trigger_thread = std::thread::spawn(move || {
+            let _ = trigger_rx.recv();
+            // 在第一段锁释放后的 close().await 阶段把目标 key 翻为 !alive，迫使第二段锁命中 dead 分支。
+            flip_alive.store(false, Ordering::Release);
+        });
+
+        {
+            let mut monitors = pool.monitors.lock().await;
+            monitors.insert(
+                "flip-trigger".into(),
+                Monitor {
+                    config: cfg.clone(),
+                    scope: "trigger".into(),
+                    sender: trigger_tx,
+                    stop: Arc::new(AtomicBool::new(true)),
+                    alive: Arc::new(AtomicBool::new(false)),
+                    thread: Some(trigger_thread),
+                },
+            );
+            monitors.insert(
+                cfg.instance_id(),
+                Monitor {
+                    config: cfg.clone(),
+                    scope: "target".into(),
+                    sender: target_tx,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    alive: target_alive,
+                    thread: Some(target_thread),
+                },
+            );
+        }
+
+        let err = pool.read(&cfg, "target").await.unwrap_err();
+        assert!(
+            target_old_finished.load(Ordering::Acquire),
+            "第二段锁发现本 key 失活后必须回到第一段锁安全 join 旧线程再重建"
+        );
+        assert!(
+            err.to_string().contains("无法启动 AGY 后台 TUI"),
+            "安全关闭旧监控后应重建新监控并返回实际启动错误: {err:#}"
+        );
+
+        pool.close().await;
     }
 }
 
@@ -227,6 +617,84 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
     Ok(cmd)
 }
 
+struct WslTempDirCleanup<'a> {
+    config: &'a EnvConfig,
+    linux_directory: Option<String>,
+}
+
+impl<'a> WslTempDirCleanup<'a> {
+    fn new(config: &'a EnvConfig, directory: &Path) -> Self {
+        Self {
+            config,
+            linux_directory: (!config.is_local())
+                .then(|| wsl_temp_directory(directory))
+                .flatten(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.linux_directory = None;
+    }
+}
+
+impl Drop for WslTempDirCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.linux_directory.as_deref() {
+            cleanup_wsl_dir_path(self.config, path);
+        }
+    }
+}
+
+fn wsl_temp_directory(directory: &Path) -> Option<String> {
+    let name = directory.file_name()?.to_string_lossy();
+    (!name.is_empty()).then(|| format!("/tmp/{name}"))
+}
+
+fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<Vec<u8>> {
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command.args([
+        "--distribution",
+        &config.distribution,
+        "--user",
+        &config.user,
+        "--cd",
+        "~",
+        "--exec",
+        "/bin/bash",
+        "-lc",
+        "exec \"$@\"",
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "--",
+        path,
+    ]);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let output = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), command.output()).await })
+        .ok()?
+        .ok()?;
+    (output.status.success() && output.stdout.len() <= MAX_OUTPUT + 256).then_some(output.stdout)
+}
+
+fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
+    if config.is_local() || path.is_empty() {
+        return;
+    }
+    // 仅清理此监控生成的回调与临时替换文件，不递归删除，不触碰用户的原生配置或会话。
+    let _ = run_wsl_file_command(
+        config,
+        r#"rm -f -- "$1/status.json" "$1"/status.json.*; rmdir -- "$1""#,
+        path,
+    );
+}
+
 struct Terminal {
     config: EnvConfig,
     child: Box<dyn Child + Send + Sync>,
@@ -264,12 +732,19 @@ impl Terminal {
             .spawn_command(command(config, directory.path())?)
             .context("无法启动 AGY 后台 TUI")?;
         drop(pair.slave);
+        // 子进程启动后 WSL 侧可能已创建 /tmp/elves-agy-quota-* 目录；若后续附着作业或起线程失败，
+        // 通过 RAII guard 在 Err 返回路径自动清理该 WSL 临时目录，成功构造 Terminal 后 disarm。
+        let mut wsl_cleanup = WslTempDirCleanup::new(config, directory.path());
         #[cfg(windows)]
         let job = match ProcessJob::attach(child.as_raw_handle()) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                // 读线程尚未启动时先关闭 reader/writer 管道句柄，避免 Windows ConPTY ClosePseudoConsole 挂死。
+                drop(reader);
+                drop(writer);
+                drop(pair.master);
                 return Err(error);
             }
         };
@@ -303,11 +778,17 @@ impl Terminal {
         let reader = match pump {
             Ok(reader) => reader,
             Err(error) => {
+                #[cfg(windows)]
+                job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
+                // 读线程创建失败时先关闭 writer 管道句柄，避免 Windows ConPTY ClosePseudoConsole 挂死。
+                drop(writer);
+                drop(pair.master);
                 return Err(error.into());
             }
         };
+        wsl_cleanup.disarm();
         Ok(Self {
             config: config.clone(),
             child,
@@ -330,45 +811,11 @@ impl Terminal {
     }
 
     fn wsl_directory(&self) -> String {
-        format!(
-            "/tmp/{}",
-            self.directory.path().file_name().unwrap().to_string_lossy()
-        )
+        wsl_temp_directory(self.directory.path()).unwrap_or_default()
     }
 
     fn wsl_file_command(&self, script: &str, path: &str) -> Option<Vec<u8>> {
-        let mut command = crate::process::hidden_tokio_command("wsl.exe");
-        command.args([
-            "--distribution",
-            &self.config.distribution,
-            "--user",
-            &self.config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "exec \"$@\"",
-            "--",
-            "/bin/sh",
-            "-c",
-            script,
-            "--",
-            path,
-        ]);
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let output = tokio::runtime::Handle::current()
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(2), command.output()).await
-            })
-            .ok()?
-            .ok()?;
-        (output.status.success() && output.stdout.len() <= MAX_OUTPUT + 256)
-            .then_some(output.stdout)
+        run_wsl_file_command(&self.config, script, path)
     }
 
     fn snapshot(&self) -> Option<(Vec<u8>, Value, String)> {
@@ -430,8 +877,21 @@ impl Terminal {
     fn query(&mut self, stop: &AtomicBool) -> anyhow::Result<Value> {
         let deadline = Instant::now() + QUERY_TIMEOUT;
         if !self.ready {
+            let mut last_agent_state = String::new();
+            let mut saw_snapshot = false;
             loop {
                 if Instant::now() >= deadline {
+                    let output_bytes = self.output.lock().unwrap().len();
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_tui_timeout",
+                        json!({
+                            "instanceId": self.config.instance_id(),
+                            "phase": "init",
+                            "snapshotPresent": saw_snapshot,
+                            "agentState": last_agent_state,
+                            "outputBytes": output_bytes,
+                        }),
+                    );
                     // 初始化状态不是已退出证据，不能因尚未返回邮箱而清除已有账号和额度。
                     bail!(
                         "AGY TUI 初始化超时，未获得同一实例的登录账号及额度；请在所属实例 CLI 核对登录与网络"
@@ -439,6 +899,10 @@ impl Terminal {
                 }
                 self.check(stop, deadline)?;
                 if let Some((_, value, _)) = self.snapshot() {
+                    saw_snapshot = true;
+                    if let Some(state) = value["agent_state"].as_str() {
+                        last_agent_state = state.to_owned();
+                    }
                     // 已登录 CLI 启动也会短暂经过 authenticating，必须等原生认证结束，
                     // 不能把初始化中的空邮箱误判为退出并清除原账号快照。
                     if value["agent_state"] == "idle" {
@@ -466,27 +930,50 @@ impl Terminal {
         let mut last = Vec::new();
         let mut changed = Instant::now();
         let mut panel_at = None;
+        let mut snapshot_present = false;
+        let mut modified_changed = false;
+        let mut quota_non_empty = false;
         loop {
+            if Instant::now() >= deadline {
+                let output_bytes = self.output.lock().unwrap().len();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_tui_timeout",
+                    json!({
+                        "instanceId": self.config.instance_id(),
+                        "phase": "query",
+                        "panelSeen": panel_at.is_some(),
+                        "snapshotPresent": snapshot_present,
+                        "modifiedChanged": modified_changed,
+                        "quotaNonEmpty": quota_non_empty,
+                        "stableMs": changed.elapsed().as_millis() as u64,
+                        "outputBytes": output_bytes,
+                    }),
+                );
+                bail!("AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执");
+            }
             self.check(stop, deadline)?;
-            if panel_at.is_none()
-                && String::from_utf8_lossy(&self.output.lock().unwrap()).contains("Models & Quota")
-            {
+            if panel_at.is_none() && contains_panel_title(&self.output.lock().unwrap()) {
                 panel_at = Some(Instant::now());
             }
             if let Some((bytes, value, modified)) = self.snapshot() {
+                snapshot_present = true;
                 validate_idle_session(&value)?;
                 if bytes != last {
                     last = bytes;
                     changed = Instant::now();
                 }
+                modified_changed = Some(modified) != previous;
+                quota_non_empty = value["quota"].as_object().is_some_and(|q| !q.is_empty());
                 // 输入变化也会触发旧额度回调；必须等本次 /usage 面板完成且回调稳定后再发布。
                 // 这里只用终端标题确认命令完成，额度数值全部来自官方 JSON，绝不解析进度条或屏幕百分比。
-                if Some(modified) != previous
+                if modified_changed
                     && panel_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
                     && changed.elapsed() >= Duration::from_millis(500)
-                    && value["quota"].as_object().is_some_and(|q| !q.is_empty())
+                    && quota_non_empty
                 {
                     validate_snapshot(&value)?;
+                    // 每次读取完成后主动关闭 /usage 面板，避免残留至下一次查询干扰输入状态。
+                    let _ = self.send(b"\x1b");
                     return Ok(value);
                 }
             }
@@ -497,6 +984,60 @@ impl Terminal {
             }));
         }
     }
+}
+
+fn contains_panel_title(bytes: &[u8]) -> bool {
+    let raw = String::from_utf8_lossy(bytes);
+    if raw.contains("Models & Quota") {
+        return true;
+    }
+    // Windows ConPTY 差分输出可能在标题字符间插入 ANSI 转义序列，或用光标位移 CSI（C/H/f/G 等）替代空格；
+    // 剥离 CSI/OSC 时对光标位移终结符补空格，并同时按去空白规范化串兜底匹配，避免误触发 30 秒超时。
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            if matches!(
+                                c,
+                                'C' | 'H' | 'f' | 'G' | 'a' | 'd' | 'e' | 'E' | 'F' | 'A' | 'B'
+                                    | 'D' | 'X'
+                            ) {
+                                plain.push(' ');
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        plain.push(ch);
+    }
+    if plain.contains("Models & Quota") {
+        return true;
+    }
+    let compact: String = plain.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("Models&Quota")
 }
 
 fn validate_idle_session(value: &Value) -> anyhow::Result<()> {
@@ -544,11 +1085,7 @@ impl Drop for Terminal {
             let _ = reader.join();
         }
         if !self.config.is_local() {
-            // 仅清理此监控生成的回调与临时替换文件，不递归删除，不触碰用户的原生配置或会话。
-            let _ = self.wsl_file_command(
-                r#"rm -f -- "$1/status.json" "$1"/status.json.*; rmdir -- "$1""#,
-                &self.wsl_directory(),
-            );
+            cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
         }
     }
 }

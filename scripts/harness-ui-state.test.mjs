@@ -2953,22 +2953,149 @@ function claudeUsageHarness({ animate = false, reducedMotion = false } = {}) {
   return { context, trigger, timers, requests, nodes, visibility, notices, animations, usage, advance: milliseconds => { tick += milliseconds; } };
 }
 
-test("额度缓存失败说明保留原记录、去重通知，恢复与换实例后不复用旧错误", () => {
-  const h = claudeUsageHarness(), state = { value: h.usage(), key: "claude:wsl:a" };
-  h.context.claudeUsageState = state;
-  const result = { cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" } } };
+test("额度查询失败收敛为静默保留原记录，不弹全局通知、不在弹窗显示报错并尊重服务端退避时长", async () => {
+  const h = claudeUsageHarness(), flush = () => new Promise(resolve => setImmediate(resolve));
+  h.context.mountClaudeUsage();
+  h.context.syncClaudeUsage();
+  h.requests[0].resolve({ ok: true, backend: "claude", instanceId: h.context.instance, usage: h.usage() });
+  await flush();
+  h.trigger.onclick();
+  const state = h.context.claudeUsageState;
+  const result = { cacheStatus: { error: { kind: "query_failed", message: "目标 CLI 查询超时" }, retryAfterMs: 15000 } };
   h.context.receiveUsageStatus(state, result);
-  h.context.receiveUsageStatus(state, result);
-  assert.equal(h.notices.length, 1);
-  assert.equal(h.notices[0].owner(), true);
+  h.context.renderClaudeUsage();
+  assert.equal(h.notices.length, 0, "额度异常不得弹出全局错误通知");
   assert.equal(state.value.fiveHour.usedPercentage, 24);
   assert.equal(state.value.observedAtMs, h.usage().observedAtMs);
+  assert.equal(state.retryAfterMs, 15000, "应解析服务端回传的剩余退避时长");
+  assert.equal(h.context.claudeUsageRefreshDelay(state), 15000);
+  const tipTexts = h.nodes.at(-1).children.map(node => node.textContent || "").join("\n");
+  assert.doesNotMatch(tipTexts, /额度信息异常/, "额度弹窗内不得渲染异常提示文案");
   h.context.receiveUsageStatus(state, { cacheStatus: { error: null } });
   assert.equal(state.failure, null);
-  h.context.receiveUsageStatus(state, result);
-  assert.equal(h.notices.length, 2);
-  h.context.claudeUsageState = { key: "claude:wsl:b" };
-  assert.equal(h.notices[0].owner(), false);
+  assert.equal(state.retryAfterMs, null);
+  assert.equal(h.context.claudeUsageRefreshDelay(state), 60000);
+});
+
+test("AGY 额度后台异步刷新按 5 秒复查、失败退避期点击不顺延重试且在途点击补读本地明细", async () => {
+  const h = claudeUsageHarness(), c = h.context, flush = () => new Promise(resolve => setImmediate(resolve));
+  c.instance = "antigravity:local";
+  c.isClaude = () => false;
+  c.isAntigravity = () => true;
+  c.session.capabilities.antigravityUsage = true;
+  c.thread = { id: "antigravity-session", backend: "antigravity", instanceId: "antigravity:local", model: "gemini-4-neon" };
+  c.selectedId = "antigravity-session";
+  c.selectedModel = "gemini-4-neon";
+  const makeAgyUsage = (used5h, historical = false) => ({
+    source: "antigravity-native-usage",
+    observedAtMs: c.Date.now(),
+    hostLocal: true,
+    historical,
+    accountEmail: "agy.user@example.com",
+    subscriptionType: "Google AI Ultra",
+    groups: [
+      {
+        id: "gemini",
+        label: "Gemini",
+        observedAtMs: c.Date.now(),
+        historical,
+        fiveHour: { usedPercentage: used5h, resetsAt: new Date(c.Date.now() + 7200000).toISOString() },
+        sevenDay: { usedPercentage: 23, resetsAt: new Date(c.Date.now() + 500000000).toISOString() },
+      },
+    ],
+    fiveHour: { usedPercentage: used5h, resetsAt: new Date(c.Date.now() + 7200000).toISOString() },
+    sevenDay: { usedPercentage: 23, resetsAt: new Date(c.Date.now() + 500000000).toISOString() },
+  });
+  c.mountClaudeUsage();
+  c.syncClaudeUsage();
+  const initialUsage = makeAgyUsage(87, false);
+  h.requests[0].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: initialUsage, refreshing: false, cacheStatus: { state: "fresh", error: null, retryAfterMs: 60000 },
+  });
+  await flush();
+
+  // 1) 到期后台轮询在途时点开弹窗：先不重复发并发请求；待在途普通轮询返回 refreshing=true 后立即补发一次 includeLocal 读取。
+  h.advance(60005);
+  c.syncClaudeUsage();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].payload.includeLocal, undefined);
+  h.trigger.onclick();
+  assert.equal(h.requests.length, 2, "在途期间不重复发起并发请求");
+  h.requests[1].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: initialUsage, refreshing: true, cacheStatus: { state: "fresh", refreshing: true, error: null },
+  });
+  await flush();
+  assert.equal(h.requests.length, 3, "弹窗保持打开时应立即补发一次 includeLocal 刷新本地消耗");
+  assert.equal(h.requests[2].payload.includeLocal, true);
+  assert.equal(h.requests[2].payload.manualRefresh, undefined, "健康态点开不带 manualRefresh");
+
+  // 2) 服务端返回后台超时失败（retryAfterMs=15000）：静默保留原记录、无 Toast、无弹窗报错文案，按 15 秒调度重试。
+  h.requests[2].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: { ...initialUsage, historical: true, groups: initialUsage.groups.map(g => ({ ...g, historical: true })) },
+    refreshing: false,
+    cacheStatus: {
+      state: "historical",
+      refreshing: false,
+      retryAfterMs: 15000,
+      error: { kind: "query_failed", message: "AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执" },
+    },
+  });
+  await flush();
+  assert.equal(h.notices.length, 0, "AGY 超时不弹出全局报错通知");
+  assert.doesNotMatch(h.nodes.at(-1).children.map(n => n.textContent || "").join("\n"), /额度信息异常/);
+  assert.equal([...h.timers.values()].at(-1).delay, 15005, "瞬时失败按服务端 15 秒退避调度");
+
+  // 3) 失败后第 3 秒用户重新点开弹窗：携带 manualRefresh，服务端仍命中退避并回传 retryAfterMs=12000，前端不顺延到 60 秒。
+  h.advance(3000);
+  h.trigger.onclick(); // 关闭
+  h.trigger.onclick(); // 重新打开
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[3].payload.manualRefresh, true, "失败后手动点开应携带 manualRefresh 以便服务端在最小防抖后重试");
+  h.requests[3].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: { ...initialUsage, historical: true, groups: initialUsage.groups.map(g => ({ ...g, historical: true })) },
+    refreshing: false,
+    cacheStatus: {
+      state: "historical",
+      refreshing: false,
+      retryAfterMs: 12000,
+      error: { kind: "query_failed", message: "AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执" },
+    },
+  });
+  await flush();
+  assert.equal(h.notices.length, 0);
+  assert.equal([...h.timers.values()].at(-1).delay, 12005, "退避期内手动点击必须按服务端剩余 12 秒调度，不能顺延回 60 秒");
+
+  // 4) 12 秒后自动重试：服务端立即返回 refreshing=true -> 前端按 5 秒复查并拿到最新数据。
+  h.advance(12005);
+  c.syncClaudeUsage();
+  assert.equal(h.requests.length, 5);
+  h.requests[4].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: initialUsage, refreshing: true, cacheStatus: { state: "fresh", refreshing: true, error: null },
+  });
+  await flush();
+  assert.equal([...h.timers.values()].at(-1).delay, 5005, "AGY 后台刷新中应按 5 秒短复查");
+  h.advance(5005);
+  c.syncClaudeUsage();
+  assert.equal(h.requests.length, 6);
+  const freshUsage = makeAgyUsage(100, false);
+  h.requests[5].resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", accountScope: "agy-s1",
+    profile: { accountEmail: "agy.user@example.com", subscriptionType: "Google AI Ultra" },
+    usage: freshUsage, refreshing: false, cacheStatus: { state: "fresh", refreshing: false, error: null, retryAfterMs: 58000 },
+  });
+  await flush();
+  assert.equal(usageBarPercent(h.trigger, "5h"), "0%", "后台刷新完成后应及时更新到最新百分比");
+  assert.equal(c.claudeUsageState.failure, null);
 });
 
 test("Claude 额度区分缺失、真实 0%、非法和过期窗口，秒数与 ISO 重置时间一致", () => {
@@ -3507,7 +3634,8 @@ test("Claude 订阅等级按效果图紧随标题，缺失和非法值不渲染�
     assert.equal(header.children[0].textContent, "账号信息");
     assert.equal(header.children.length, label ? 2 : 1);
     if (label) {
-      assert.equal(header.children[1].className, "claude-usage-subscription");
+      assert.ok(header.children[1].className.includes("claude-usage-subscription"));
+      assert.ok(header.children[1].className.includes("ui-badge"));
       assert.equal(header.children[1].textContent, label);
       assert.equal(header.children[1].attributes["aria-label"], `订阅等级：${label}`);
     }
@@ -3524,8 +3652,10 @@ test("Claude 额度弹窗顶部显示当前实例的登录邮箱", async () => {
   await new Promise(resolve => setImmediate(resolve));
   h.trigger.onclick();
   const header = h.nodes[0].children[0];
-  assert.deepEqual(header.children.map(node => node.className),
-    ["claude-usage-title-text", "claude-usage-account-toggle", "claude-usage-subscription"]);
+  assert.equal(header.children[0].className, "claude-usage-title-text");
+  assert.equal(header.children[1].className, "claude-usage-account-toggle");
+  assert.ok(header.children[2].className.includes("claude-usage-subscription"));
+  assert.ok(header.children[2].className.includes("ui-badge"));
   assert.equal(header.children[0].textContent, "sar***@meiguoup.com");
   assert.equal(header.children[0].title, "sar***@meiguoup.com");
   assert.match(h.trigger.attributes["aria-label"], /登录账号 sar\*\*\*@meiguoup\.com/);
@@ -3616,10 +3746,14 @@ test("Claude 额度刷新期间与失败后保留有效缓存，并按原采集�
   h.requests[1].reject(new Error("临时网络失败")); await flush();
   assert.equal(h.trigger.hidden, false, "网络失败不能清空仍有效的百分比");
   assert.equal(h.context.claudeUsageState.details.value.fiveHour.usedTokens, 684200);
-  assert.equal(h.requests.length, 2, "历史额度不发起新的窗口预测");
+  assert.equal(h.requests.length, 3, "未过重置时间的活跃窗口允许继续刷新本地消耗统计");
+  assert.equal(h.requests[2].payload.includeLocal, true);
+  h.requests[2].reject(new Error("本地统计临时失败")); await flush();
   assert.equal(h.context.claudeUsageState.details.value.fiveHour.usedTokens, 684200, "详情失败不覆盖有效数字");
   h.trigger.onclick(); h.trigger.onclick();
-  assert.equal(h.requests.length, 2, "失败后重复开关仍按一分钟退避");
+  assert.equal(h.requests.length, 4, "失败后手动展开允许透传 manualRefresh 触发服务端 5 秒防抖重试");
+  assert.equal(h.requests[3].payload.manualRefresh, true);
+  h.requests[3].reject(new Error("仍处于退避")); await flush();
   h.advance(89000);
   h.context.claudeUsageState.checkedAt = h.context.Date.now();
   h.context.scheduleClaudeUsageUpdate();
@@ -23074,7 +23208,11 @@ test("Antigravity 权限模式、无限制警示色、会话身份与图标品�
 });
 
 test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
-  const source = await readFile(new URL("../assets/harness/features/composer/claude-usage.js", import.meta.url), "utf8");
+  const [badgeSource, segmentedSource, source] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/claude-usage.js", import.meta.url), "utf8"),
+  ]);
   const requests = [], nodes = [];
   const makeNode = (tag, className = "", text = "") => ({
     tag, className, textContent: String(text), hidden: false, dataset: {}, attributes: {}, style: {}, children: [], isConnected: true,
@@ -23119,9 +23257,10 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
     sessionInstanceEnabled: () => true,
     currentThreadDisplay: () => ({ id: "antigravity-demo-1", model: context.selectedModel }),
   });
-  const body = source
+  const strip = code => code
     .replace(/^import[\s\S]*?;\s*$/gm, "")
     .replace(/\bexport\s+(?=(?:let|const|function)\b)/g, "");
+  const body = [badgeSource, segmentedSource, source].map(strip).join("\n");
   rawVm.runInContext(body + "\nthis.mount = mountClaudeUsage; this.sync = syncClaudeUsage;", context);
   context.mount();
   context.sync();
@@ -23248,7 +23387,8 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   assert.equal(titleRow.children[0].textContent, "demo.user@example.com");
 
   const tabs = tipNode.children[1];
-  assert.equal(tabs.className, "claude-usage-groups");
+  assert.ok(tabs.className.includes("claude-usage-groups"));
+  assert.ok(tabs.className.includes("ui-segmented"));
   assert.equal(tabs.children.length, 2);
   assert.deepEqual(
     Array.from(tabs.children, tab => tab.textContent),

@@ -21,6 +21,8 @@ use super::acp::EnvConfig;
 use super::{Antigravity, local_store, now_ms, quota_identity::Identity};
 
 const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
+const FAILURE_RETRY: Duration = crate::cache::QUOTA_FAILURE_RETRY;
+const MANUAL_FAILURE_RETRY: Duration = crate::cache::QUOTA_MANUAL_FAILURE_RETRY;
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const TIER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
@@ -91,26 +93,97 @@ impl Antigravity {
         config: EnvConfig,
         allow_probe: bool,
         include_local: bool,
-        _manual_refresh: bool,
+        manual_refresh: bool,
         _bootstrap_group: Option<&str>,
     ) -> anyhow::Result<Value> {
         config.validate()?;
         let initial = self.quota_identity(&config).await;
         let request_scope = initial.scope.clone();
         let binding = crate::quota_snapshot::binding("antigravity", &config);
-        // 用户要求去掉 AGY 手动查询限制：已授权页面可自动采集；同实例锁和 60 秒缓存合并多端请求。
+        let instance = config.instance_id();
+        let mut refreshing = false;
+        // 用户要求 AGY 额度查询与 Claude 对齐采用“缓存优先 + 后台异步刷新”，避免 TUI 30 秒超时阻塞弹窗或轮询；
+        // 单次失败按短退避（15 秒，手动展开 5 秒后允许重试）快速恢复，并回传 retryAfterMs 防止前端点击顺延退避。
         let owner = if allow_probe && self.is_accepting() {
-            let (service, cfg, request_owner) = (self.clone(), config.clone(), initial.clone());
-            tokio::spawn(
-                async move { service.read_quota_account_usage(&cfg, &request_owner).await },
-            )
-            .await?;
-            self.quota_identities
-                .lock()
-                .await
-                .get(&config.instance_id())
-                .cloned()
-                .unwrap_or(initial)
+            let lock = self.lock(&format!("quota-usage:{instance}")).await;
+            match lock.try_lock_owned() {
+                Ok(guard) => {
+                    // 持锁后再复核最新身份、完整快照与缓存新鲜度，消除锁前读缓存的 TOCTOU 竞态。
+                    let latest_owner = self
+                        .quota_identities
+                        .lock()
+                        .await
+                        .get(&instance)
+                        .filter(|identity| identity.scope != initial.scope)
+                        .cloned()
+                        .unwrap_or(initial);
+                    let cached_usage = self.quota_snapshots.get(&binding, &latest_owner.scope);
+                    let (fresh, has_prior_failure) = {
+                        let cache = self.quota_usage_cache.lock().await;
+                        let entry = cache.get(&instance);
+                        let (fresh, _) = cached_quota_usage(
+                            entry,
+                            &config,
+                            &latest_owner.scope,
+                            manual_refresh,
+                        );
+                        let prior_failure = entry.is_some_and(|e| {
+                            e.config == config
+                                && e.scope == latest_owner.scope
+                                && !e.failure.is_null()
+                        });
+                        (fresh, prior_failure)
+                    };
+                    if fresh {
+                        drop(guard);
+                        crate::cache::hit(crate::cache::Kind::AntigravityQuota);
+                        latest_owner
+                    } else if cached_usage.is_object() || has_prior_failure {
+                        // 已有完整快照，或首次无快照但已有失败记录时，统一转入后台异步刷新并立即返回 refreshing: true，
+                        // 避免首次失败后每 15 秒轮询同步阻塞 HTTP 连接长达 30 秒。
+                        refreshing = true;
+                        let (service, cfg, request_owner) =
+                            (self.clone(), config.clone(), latest_owner.clone());
+                        tokio::spawn(async move {
+                            let _ = service
+                                .read_quota_account_usage_locked(
+                                    guard,
+                                    &cfg,
+                                    &request_owner,
+                                    manual_refresh,
+                                )
+                                .await;
+                        });
+                        latest_owner
+                    } else {
+                        // 首次无完整快照且尚无失败记录时同步等待一次读取，避免首次展示空等。
+                        let (service, cfg, request_owner) =
+                            (self.clone(), config.clone(), latest_owner.clone());
+                        tokio::spawn(async move {
+                            service
+                                .read_quota_account_usage_locked(
+                                    guard,
+                                    &cfg,
+                                    &request_owner,
+                                    manual_refresh,
+                                )
+                                .await
+                        })
+                        .await?;
+                        self.quota_identities
+                            .lock()
+                            .await
+                            .get(&instance)
+                            .cloned()
+                            .unwrap_or(latest_owner)
+                    }
+                }
+                Err(_) => {
+                    // 已有其他请求或后台刷新持锁在途时统一立即返回 refreshing: true，不阻塞 HTTP 连接。
+                    refreshing = true;
+                    initial
+                }
+            }
         } else {
             initial
         };
@@ -143,15 +216,25 @@ impl Antigravity {
             usage["accountEmail"] = profile["accountEmail"].clone();
             usage["subscriptionType"] = profile["subscriptionType"].clone();
         }
-        let failure = self.quota_usage_cache.lock().await.get(&config.instance_id())
-            .filter(|entry| entry.config == config && entry.scope == current.scope)
-            .map(|entry| entry.failure.clone()).unwrap_or(Value::Null);
+        let (failure, retry_after) = {
+            let cache = self.quota_usage_cache.lock().await;
+            cache
+                .get(&instance)
+                .filter(|entry| entry.config == config && entry.scope == current.scope)
+                .map(|entry| {
+                    let retry = (!refreshing).then(|| quota_retry_after_ms(entry)).flatten();
+                    (entry.failure.clone(), retry)
+                })
+                .unwrap_or((Value::Null, None))
+        };
         let storage_error = self.quota_snapshots.error(&binding);
         let failure = if failure.is_null() { &storage_error } else { &failure };
-        let cache_status = crate::cache::usage_status(&usage, failure, false);
+        let cache_status =
+            crate::cache::usage_status_with_retry(&usage, failure, refreshing, retry_after);
         Ok(
-            json!({"ok":true,"backend":"antigravity","instanceId":config.instance_id(),
-            "accountScope":current.scope,"profile":profile,"usage":usage,"cacheStatus":cache_status,
+            json!({"ok":true,"backend":"antigravity","instanceId":instance,
+            "accountScope":current.scope,"profile":profile,"usage":usage,"refreshing":refreshing,
+            "cacheStatus":cache_status,
             "bootstrapChanged":current.scope!=request_scope && !current.signed_out && usage.is_null()}),
         )
     }
@@ -306,9 +389,31 @@ impl Antigravity {
         config: &EnvConfig,
         owner: &Identity,
     ) -> Value {
+        self.read_quota_account_usage_with_mode(config, owner, false)
+            .await
+    }
+
+    async fn read_quota_account_usage_with_mode(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        owner: &Identity,
+        manual_refresh: bool,
+    ) -> Value {
         let instance = config.instance_id();
         let lock = self.lock(&format!("quota-usage:{instance}")).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
+        self.read_quota_account_usage_locked(guard, config, owner, manual_refresh)
+            .await
+    }
+
+    async fn read_quota_account_usage_locked(
+        self: &Arc<Self>,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+        config: &EnvConfig,
+        owner: &Identity,
+        manual_refresh: bool,
+    ) -> Value {
+        let instance = config.instance_id();
         let scope = &owner.scope;
         if self
             .quota_identities
@@ -323,6 +428,7 @@ impl Antigravity {
             self.quota_usage_cache.lock().await.get(&instance),
             config,
             scope,
+            manual_refresh,
         );
         if fresh {
             crate::cache::hit(crate::cache::Kind::AntigravityQuota);
@@ -412,10 +518,19 @@ impl Antigravity {
             }
             Err(e) => {
                 crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                let unauthenticated = e
+                    .downcast_ref::<super::ApiError>()
+                    .is_some_and(|e| e.code == 401);
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_query_failed",
+                    json!({
+                        "instanceId": instance,
+                        "unauthenticated": unauthenticated,
+                        "error": format!("{e:#}"),
+                    }),
+                );
                 failure = crate::cache::failure("query_failed", format!("{e:#}"));
-                if e.downcast_ref::<super::ApiError>()
-                    .is_some_and(|e| e.code == 401)
-                {
+                if unauthenticated {
                     let out = self
                         .update_quota_identity(config, Some((scope, None, None, true)))
                         .await;
@@ -471,15 +586,8 @@ impl Antigravity {
         let instance = config.instance_id();
         let scope = &owner.scope;
         // AGY 转录未逐调用标注账号；跨越已知换号/退出时间的窗口不拿旧账号消耗推算新账号额度。
-        let specs: Vec<_> = local_windows(usage, owner.changed_at)
-            .into_iter()
-            .filter(|s| {
-                usage["groups"]
-                    .as_array()
-                    .and_then(|gs| gs.iter().find(|g| g["id"] == s.group_id))
-                    .is_some_and(|g| !crate::quota_snapshot::historical(g, now_ms()))
-            })
-            .collect();
+        // 仅跳过已过重置时间的过期窗口；TUI 瞬时超时导致的 historical=true 不应冻结当前活跃窗口的本地消耗统计。
+        let specs = active_local_window_specs(usage, owner.changed_at, now_ms());
         let windows_sig = serialize_window_specs(&specs);
         if specs.is_empty() {
             return Value::Null;
@@ -547,7 +655,11 @@ impl Antigravity {
         owner: &Identity,
         usage: &Value,
     ) -> Option<Value> {
-        let specs = local_windows(usage, owner.changed_at);
+        // 与 local_quota_usage 共用活跃窗口过滤，确保单窗口过期时两处 windows_sig 一致，避免缓存恒未命中。
+        let specs = active_local_window_specs(usage, owner.changed_at, now_ms());
+        if specs.is_empty() {
+            return None;
+        }
         let windows_sig = serialize_window_specs(&specs);
         let cache = self.local_quota_cache.lock().await;
         let cached = cache.get(&config.instance_id())?;
@@ -862,14 +974,38 @@ pub(crate) fn normalize_cli_usage(
     result
 }
 
+fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Duration {
+    if cached.failure.is_null() {
+        return USAGE_REFRESH;
+    }
+    if manual_refresh {
+        return MANUAL_FAILURE_RETRY;
+    }
+    if cached.failure["kind"].as_str() == Some("unauthenticated") {
+        USAGE_REFRESH
+    } else {
+        FAILURE_RETRY
+    }
+}
+
+fn quota_retry_after_ms(cached: &CachedQuotaUsage) -> Option<u64> {
+    let cooldown = quota_cache_cooldown(cached, false);
+    cooldown
+        .checked_sub(cached.checked.elapsed())
+        .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
+        .filter(|&ms| ms > 0)
+}
+
 fn cached_quota_usage(
     cached: Option<&CachedQuotaUsage>,
     config: &EnvConfig,
     scope: &str,
+    manual_refresh: bool,
 ) -> (bool, Value) {
     let cached = cached.filter(|c| c.config == *config && c.scope == scope);
-    let recent = cached.is_some_and(|c| c.checked.elapsed() < USAGE_REFRESH);
-    // 完整额度观测长期保留，不因超过 72 小时自动丢弃；60 秒刷新周期仍由 recent 控制。
+    let recent =
+        cached.is_some_and(|c| c.checked.elapsed() < quota_cache_cooldown(c, manual_refresh));
+    // 完整额度观测长期保留，不因超过 72 小时自动丢弃；正常刷新按 60 秒、瞬时失败按短退避重试。
     let retained = cached.and_then(|c| c.retained.as_ref());
     (recent, retained.cloned().unwrap_or(Value::Null))
 }
@@ -916,6 +1052,17 @@ fn local_windows(usage: &Value, changed_at: u64) -> Vec<ActiveWindowSpec> {
     collect_active_windows(usage)
         .into_iter()
         .filter(|w| w.start_ms >= changed_at)
+        .collect()
+}
+
+fn active_local_window_specs(
+    usage: &Value,
+    changed_at: u64,
+    now: u64,
+) -> Vec<ActiveWindowSpec> {
+    local_windows(usage, changed_at)
+        .into_iter()
+        .filter(|s| s.end_ms > now)
         .collect()
 }
 
@@ -1691,33 +1838,87 @@ while ($true) {
         let cfg = EnvConfig { executable:cli.to_string_lossy().into_owned(), ..Default::default() };
         let service = Antigravity::new(root).unwrap();
         let query = || service.subscription_usage(cfg.clone(),true,false,false);
-        let (a,b) = tokio::join!(query(),query());
-        let first = a.unwrap();
-        assert_eq!(first,b.unwrap());
+        let wait_settled = || {
+            let service = service.clone();
+            let cfg = cfg.clone();
+            async move {
+                for _ in 0..80 {
+                    let res = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+                    if res["refreshing"] != true {
+                        return res;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("AGY 后台异步刷新未在预期时间内完成")
+            }
+        };
+        let (a, b) = tokio::join!(query(), query());
+        let results = [a.unwrap(), b.unwrap()];
+        let first = results
+            .iter()
+            .find(|r| r["refreshing"] == false && r["usage"].is_object())
+            .cloned()
+            .expect("首次并发请求中应由持锁方同步拿到完整额度");
+        let second_concurrent = results
+            .iter()
+            .find(|r| r["refreshing"] == true)
+            .or_else(|| results.get(1))
+            .unwrap();
+        assert!(first["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
+        if second_concurrent["refreshing"] == true {
+            assert!(
+                second_concurrent["cacheStatus"]["retryAfterMs"].is_null(),
+                "已有首次查询持锁在途时并发请求应立即返回 refreshing=true 而不阻塞"
+            );
+        } else {
+            assert_eq!(second_concurrent["usage"]["fiveHour"]["usedPercentage"], 25.0);
+        }
         assert_eq!(first["usage"]["fiveHour"]["usedPercentage"],25.0);
         assert_eq!(first["usage"]["accountEmail"],"first@example.test");
         assert_eq!(first["usage"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(first["profile"]["subscriptionType"],"Google AI Ultra");
+        assert_eq!(first["refreshing"], false);
         assert_eq!(count("calls.txt"),1,"自动并发请求只采集一次");
         assert_eq!(count("acp-calls.txt"),1,"缺少 plan_tier 时通过 ACP 补齐一次订阅等级");
-        query().await.unwrap();
+        let cached_hit = query().await.unwrap();
+        assert_eq!(cached_hit["refreshing"], false);
+        assert!(cached_hit["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
         assert_eq!(count("calls.txt"),1);
         assert_eq!(count("acp-calls.txt"),1);
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
-        let refreshed = query().await.unwrap();
+        let kick = query().await.unwrap();
+        assert_eq!(kick["refreshing"], true, "已有完整缓存到期时应立即返回旧值并转入后台异步刷新");
+        assert_eq!(kick["usage"]["observedAtMs"], first["usage"]["observedAtMs"]);
+        let refreshed = wait_settled().await;
         assert_eq!(refreshed["usage"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(count("calls.txt"),2);
         assert_eq!(count("starts.txt"),1,"到期自动查询复用同一 TUI");
         assert_eq!(count("acp-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         std::fs::write(&reply,"error").unwrap();
-        let failed = query().await.unwrap();
+        let kick_fail = query().await.unwrap();
+        assert_eq!(kick_fail["refreshing"], true);
+        let failed = wait_settled().await;
         assert!(failed["cacheStatus"]["error"]["message"].as_str().unwrap().contains("statusLine"));
+        assert!(
+            failed["cacheStatus"]["retryAfterMs"]
+                .as_u64()
+                .is_some_and(|ms| ms > 0 && ms <= FAILURE_RETRY.as_millis() as u64),
+            "瞬时失败应按短退避（<= 15 秒）回传剩余退避时间: {failed}"
+        );
         assert_eq!(failed["usage"]["observedAtMs"],refreshed["usage"]["observedAtMs"]);
         let attempts=count("calls.txt");
         assert_eq!(query().await.unwrap()["usage"]["observedAtMs"],failed["usage"]["observedAtMs"]);
-        assert_eq!(count("calls.txt"),attempts,"失败按 60 秒退避");
+        assert_eq!(count("calls.txt"),attempts,"瞬时失败退避期内自动轮询不重复采集");
+        // 验证手动展开在超过 5 秒最小防抖后允许立即重试并恢复正常数据。
         std::fs::write(&reply,valid.to_string()).unwrap();
+        service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
+            Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1);
+        let manual_kick = service.subscription_usage(cfg.clone(), true, false, true).await.unwrap();
+        assert_eq!(manual_kick["refreshing"], true, "失败超过 5 秒后手动点击应立即启动后台重试");
+        let recovered = wait_settled().await;
+        assert!(recovered["cacheStatus"]["error"].is_null(), "重试成功后应清除失败状态: {recovered}");
+        assert!(count("calls.txt") > attempts, "手动重试应触发新一轮真实 TUI 采集");
         let old = service.quota_identity(&cfg).await;
         set_user("second@example.test");
         set_tier("Google AI Pro");
@@ -1736,17 +1937,48 @@ while ($true) {
         assert!(third["usage"]["subscriptionType"].is_null());
         assert_eq!(count("acp-calls.txt"),3);
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
-        let third_again = query().await.unwrap();
+        let _ = query().await.unwrap();
+        let third_again = wait_settled().await;
         assert_eq!(third_again["usage"]["accountEmail"],"third@example.test");
         assert_eq!(count("acp-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let mut signed_out = valid.clone();
         signed_out["status"] = json!("ERROR");
         std::fs::write(&reply,signed_out.to_string()).unwrap();
-        let out=query().await.unwrap();
+        let _ = query().await.unwrap();
+        let out = wait_settled().await;
         assert!(out["profile"]["accountEmail"].is_null() && out["profile"]["subscriptionType"].is_null() && out["usage"].is_null());
         assert_eq!(out["cacheStatus"]["error"]["kind"],"unauthenticated");
         service.release().await;
+    }
+
+    #[test]
+    fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauthenticated() {
+        let cfg = EnvConfig::default();
+        let entry = |age: Duration, failure: Value| CachedQuotaUsage {
+            config: cfg.clone(),
+            scope: "s1".into(),
+            checked: Instant::now() - age,
+            retained: None,
+            failure,
+            tier_probe: None,
+        };
+        let healthy = entry(Duration::from_secs(20), Value::Null);
+        assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", false).0);
+        assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", true).0, "健康缓存不受手动点击影响");
+        assert!(quota_retry_after_ms(&healthy).is_some_and(|ms| ms > 30_000 && ms <= 41_000));
+
+        let transient = entry(Duration::from_secs(8), crate::cache::failure("query_failed", "timeout"));
+        assert!(cached_quota_usage(Some(&transient), &cfg, "s1", false).0, "瞬时失败 8 秒时仍在 15 秒自动退避内");
+        assert!(!cached_quota_usage(Some(&transient), &cfg, "s1", true).0, "瞬时失败超过 5 秒后手动点击允许立即重试");
+        assert!(quota_retry_after_ms(&transient).is_some_and(|ms| ms > 0 && ms <= 8_000));
+
+        let transient_expired = entry(Duration::from_secs(16), crate::cache::failure("query_failed", "timeout"));
+        assert!(!cached_quota_usage(Some(&transient_expired), &cfg, "s1", false).0, "瞬时失败超过 15 秒自动恢复重试");
+
+        let unauth = entry(Duration::from_secs(20), crate::cache::failure("unauthenticated", "401"));
+        assert!(cached_quota_usage(Some(&unauth), &cfg, "s1", false).0, "未登录仍保持 60 秒自动退避");
+        assert!(!cached_quota_usage(Some(&unauth), &cfg, "s1", true).0, "未登录超过 5 秒后手动点击允许复核");
     }
 
     #[cfg(windows)]
@@ -2013,5 +2245,322 @@ while ($true) {
             metrics["thirdParty:fiveHour"].get("usedCostUsd").is_none(),
             "缺少公开模型价格时保留真实 Token 统计且不伪造金额"
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_after_failure_or_inflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = EnvConfig {
+            executable: root
+                .join("missing-agy-for-test.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+        let initial = service.quota_identity(&cfg).await;
+        let instance = cfg.instance_id();
+
+        // 1. 已有其他请求持锁在途时（即使尚无完整快照），立即返回 refreshing=true，不阻塞等待锁。
+        let lock = service.lock(&format!("quota-usage:{instance}")).await;
+        let held = lock.clone().lock_owned().await;
+        let inflight = tokio::time::timeout(
+            Duration::from_millis(500),
+            service.subscription_usage(cfg.clone(), true, false, false),
+        )
+        .await
+        .expect("已有请求持锁在途时不得阻塞")
+        .unwrap();
+        assert_eq!(inflight["refreshing"], true);
+        assert!(inflight["usage"].is_null());
+        assert!(inflight["cacheStatus"]["retryAfterMs"].is_null());
+
+        // 2. 持锁期间写入新鲜缓存后释放锁：后续调用在锁内复核应直接命中，不误设 refreshing=true。
+        let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+        let fresh_usage = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now_ms(),
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 10.0, "resetsAt": null},
+                "sevenDay": {"usedPercentage": 5.0, "resetsAt": null}
+            }]
+        });
+        service
+            .quota_snapshots
+            .publish(&binding, &initial.scope, &fresh_usage, false);
+        service.quota_usage_cache.lock().await.insert(
+            instance.clone(),
+            CachedQuotaUsage {
+                config: cfg.clone(),
+                scope: initial.scope.clone(),
+                checked: Instant::now(),
+                retained: Some(fresh_usage),
+                failure: Value::Null,
+                tier_probe: None,
+            },
+        );
+        drop(held);
+        let hit = service
+            .subscription_usage(cfg.clone(), true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(hit["refreshing"], false);
+        assert_eq!(hit["usage"]["groups"][0]["fiveHour"]["usedPercentage"], 10.0);
+
+        // 3. 首次无完整快照且已有过往失败记录、退避到期后：走后台异步刷新返回 refreshing=true，不同步阻塞。
+        service.quota_snapshots.clear(&binding, &initial.scope);
+        service.quota_usage_cache.lock().await.insert(
+            instance.clone(),
+            CachedQuotaUsage {
+                config: cfg.clone(),
+                scope: initial.scope.clone(),
+                checked: Instant::now() - FAILURE_RETRY - Duration::from_secs(1),
+                retained: None,
+                failure: crate::cache::failure("query_failed", "tui timeout"),
+                tier_probe: None,
+            },
+        );
+        let async_retry = tokio::time::timeout(
+            Duration::from_millis(500),
+            service.subscription_usage(cfg.clone(), true, false, false),
+        )
+        .await
+        .expect("首次无快照且已有失败记录时应转入后台异步刷新而不阻塞")
+        .unwrap();
+        assert_eq!(async_retry["refreshing"], true);
+        assert!(async_retry["usage"].is_null());
+
+        service.release().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refreshes_changed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(app.parent().unwrap()).unwrap();
+        let set_user = |who: &str| {
+            std::fs::write(
+                &app,
+                json!({"agy.onboarding.lastLoginUsername": who}).to_string(),
+            )
+            .unwrap();
+        };
+        let cfg = EnvConfig {
+            executable: root
+                .join("missing-agy-for-test.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+        let service = Antigravity::new(root).unwrap();
+
+        // 1. 账号 A 登录并写入 SQLite 持久化完整额度快照。
+        set_user("alice@example.test");
+        let id_a = service.quota_identity(&cfg).await;
+        let id_a = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    &id_a.scope,
+                    Some("alice@example.test".to_owned()),
+                    Some("Google AI Pro"),
+                    false,
+                )),
+            )
+            .await;
+        let scope_a = id_a.scope.clone();
+        let old_changed_at_a = id_a.changed_at;
+        let now = now_ms();
+        let snap_a = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 20.0, "resetsAt": null},
+                "sevenDay": {"usedPercentage": 10.0, "resetsAt": null}
+            }]
+        });
+        service.quota_snapshots.publish(&binding, &scope_a, &snap_a, false);
+        assert!(
+            service
+                .quota_snapshots
+                .persisted_record_for_scope(&binding, &scope_a)
+                .is_some(),
+            "账号 A 快照应已持久化到 SQLite"
+        );
+
+        // 2. 切到账号 B 并写入账号 B 的快照，保证同实例两账号共存。
+        set_user("bob@example.test");
+        let id_b = service.quota_identity(&cfg).await;
+        let id_b = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    &id_b.scope,
+                    Some("bob@example.test".to_owned()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        let scope_b = id_b.scope.clone();
+        assert_ne!(scope_a, scope_b);
+        service.quota_snapshots.publish(&binding, &scope_b, &snap_a, false);
+        assert!(
+            service
+                .quota_snapshots
+                .persisted_record_for_scope(&binding, &scope_b)
+                .is_some()
+        );
+
+        // 3. 切回历史账号 A（经 switched_to_stored）：必须更新 restored.changed_at 并持久化，
+        //    确保切换前账号 B 产生的本地窗口被 local_windows 过滤掉。
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let before_switch_back = now_ms();
+        set_user("alice@example.test");
+        let back_to_a = service.quota_identity(&cfg).await;
+        assert_eq!(back_to_a.email.as_deref(), Some("alice@example.test"));
+        assert_eq!(back_to_a.scope, scope_a);
+        assert!(
+            back_to_a.changed_at >= before_switch_back && back_to_a.changed_at > old_changed_at_a,
+            "多账号切回历史账号时必须刷新 changed_at: old={old_changed_at_a}, new={}",
+            back_to_a.changed_at
+        );
+        let persisted_a =
+            crate::account_profile::read_active_account(root, &cfg.instance_id())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            persisted_a.metadata["changedAt"].as_u64(),
+            Some(back_to_a.changed_at),
+            "刷新后的 changed_at 必须持久化到 SQLite"
+        );
+        // 跨越切换时刻的旧 5h 窗口起点早于 back_to_a.changed_at，必须被 local_windows 过滤，防跨账号混算。
+        let cross_window_end = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (back_to_a.changed_at + 4 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let cross_usage = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": back_to_a.changed_at,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 30.0, "resetsAt": cross_window_end},
+                "sevenDay": {"usedPercentage": 10.0, "resetsAt": null}
+            }]
+        });
+        assert!(
+            local_windows(&cross_usage, back_to_a.changed_at).is_empty(),
+            "跨越切回时刻的窗口不得使用本地转录推算"
+        );
+
+        // 4. 账号 A 显式登出：必须清除原 scope_a 的 SQLite 持久化额度快照，同时保留账号 B 的快照。
+        let logged_out = service
+            .update_quota_identity(&cfg, Some((&back_to_a.scope, None, None, true)))
+            .await;
+        assert!(logged_out.signed_out);
+        assert_ne!(logged_out.scope, scope_a);
+        assert!(
+            service
+                .quota_snapshots
+                .persisted_record_for_scope(&binding, &scope_a)
+                .is_none(),
+            "显式登出必须清除退出前原账号的 SQLite 持久化额度快照"
+        );
+        assert!(
+            service
+                .quota_snapshots
+                .persisted_record_for_scope(&binding, &scope_b)
+                .is_some(),
+            "显式登出账号 A 不得误删同实例账号 B 的持久化快照"
+        );
+
+        service.release().await;
+    }
+
+    #[tokio::test]
+    async fn local_quota_cache_hits_when_five_hour_expired_and_seven_day_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg = EnvConfig {
+            executable: root
+                .join("missing-agy-for-local-cache-test.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+        let mut owner = service.quota_identity(&cfg).await;
+        let now = now_ms();
+        owner.changed_at = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
+        let five_expired = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now - 60_000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let seven_active = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 3 * 24 * 60 * 60 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let usage = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now - 6 * 60 * 60 * 1000,
+            "historical": true,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 80.0, "resetsAt": five_expired},
+                "sevenDay": {"usedPercentage": 25.0, "resetsAt": seven_active}
+            }]
+        });
+
+        assert_eq!(local_windows(&usage, owner.changed_at).len(), 2);
+        let active_specs = active_local_window_specs(&usage, owner.changed_at, now);
+        assert_eq!(active_specs.len(), 1);
+        assert_eq!(active_specs[0].window_key, "sevenDay");
+
+        let metrics = json!({
+            "gemini:sevenDay": {
+                "source": "antigravity-local-transcript",
+                "usedTokens": 12345,
+                "usedCostUsd": 0.42
+            }
+        });
+        service.local_quota_cache.lock().await.insert(
+            cfg.instance_id(),
+            CachedLocalQuotaMetrics {
+                config: cfg.clone(),
+                scope: owner.scope.clone(),
+                checked: Instant::now(),
+                windows: serialize_window_specs(&active_specs),
+                retained: Some((now, metrics.clone())),
+            },
+        );
+
+        assert_eq!(
+            service.cached_local_quota_usage(&cfg, &owner, &usage).await,
+            Some(metrics.clone()),
+            "5h 已过期、7d 仍活跃时 cached_local_quota_usage 必须命中活跃窗口签名缓存"
+        );
+        assert_eq!(
+            service.local_quota_usage(&cfg, &owner, &usage, true).await,
+            metrics,
+            "60 秒内再次调用 local_quota_usage 必须命中缓存而不触发重扫"
+        );
+        assert_eq!(
+            service.local_quota_usage(&cfg, &owner, &usage, false).await,
+            metrics
+        );
+        assert!(
+            !crate::public_prices::requested(root),
+            "命中本地窗口缓存时不得请求公开价格表"
+        );
+
+        service.release().await;
     }
 }

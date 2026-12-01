@@ -3,10 +3,11 @@
 // - Antigravity 实例经目标环境后台官方 TUI 的 /usage 与 statusLine JSON 自动读取 Gemini 与 Claude/GPT 分组额度，
 //   结合所属实例的 AGY 账号和订阅等级缓存及本地转录统计展示底部 `5h xx% 7d xx%` 及 320px 弹层。
 
+import { createBadge } from "../../ui/badge.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
-import { notice } from "../../ui/notice.js";
+import { createSegmented } from "../../ui/segmented.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { connected, creating, pageLeaving, selectedId, session, sidebar, thread } from "../../core/state.js";
 import {
@@ -71,22 +72,25 @@ function claudeUsageResolveGroup(value, preferred = "") {
 // 用户要求打开 Claude 会话时底部额度先显示缓存、数据又要及时刷新：每 60 秒读取一次，电脑端距上次读取超过 60 秒即经 CLI 重新读取；
 // 完整额度记录长期保留，不推迟原生查询；72 小时用于资料有效期及陈旧标记，不清空最后一对窗口。
 const claudeUsageRefreshMs = 60000, claudeUsageFollowUpMs = 5000, claudeUsageMaxAgeMs = 72 * 60 * 60 * 1000;
-// 用户要求取消 AGY 手动查询限制：当前可见实例每 60 秒自动刷新，服务端复用同一后台 TUI；
-// 点击仍可核对账号并按需读取本地明细，页面隐藏或实例切换时停止旧页面请求，不影响 Claude 的刷新方式。
+// 用户要求取消 AGY 手动查询限制：当前可见实例每 60 秒自动刷新，服务端缓存优先并在后台刷新复用同一 TUI；
+// 点击仍可核对账号并按需读取本地明细；当服务端回传剩余退避时间 retryAfterMs 时严格按该时长调度，避免手动点击顺延退避。
 function claudeUsageRefreshDelay(state) {
-  return state?.refreshing ? claudeUsageFollowUpMs : claudeUsageRefreshMs;
+  if (state?.refreshing) return claudeUsageFollowUpMs;
+  if (typeof state?.retryAfterMs === "number" && Number.isFinite(state.retryAfterMs) && state.retryAfterMs > 0) {
+    return Math.max(1000, Math.min(claudeUsageRefreshMs, state.retryAfterMs));
+  }
+  return claudeUsageRefreshMs;
 }
 const claudeUsageCache = new Map();
 function receiveUsageStatus(state, result) {
-  // 用户要求缓存读取失败说明实际原因，同时保留完整旧记录；同一实例相同失败不随轮询重复提示。
+  // 用户明确要求收敛 Claude 与 Antigravity 额度查询异常提示：单次查不到时静默保留已有完整记录并等待下周期更新，
+  // 不弹全局错误通知，也不在额度弹窗内渲染报错文案，避免打断正常使用；失败详情改由服务端写入诊断日志。
   const failure = result?.cacheStatus?.error;
   state.failure = typeof failure?.message === "string" && failure.message
     ? { kind: failure.kind, message: failure.message } : null;
-  const key = state.failure ? `${state.failure.kind || ""}:${state.failure.message}` : "";
-  if (key && key !== state.failureNoticeKey) {
-    notice(`额度信息异常：${state.failure.message}`, true, () => claudeUsageState === state);
-  }
-  state.failureNoticeKey = key;
+  const retryAfterMs = result?.cacheStatus?.retryAfterMs;
+  state.retryAfterMs = typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+    ? Math.max(1000, Math.min(claudeUsageRefreshMs, Math.ceil(retryAfterMs))) : null;
 }
 function rememberClaudeUsage(state = claudeUsageState) {
   const owner = privateInputScope(session);
@@ -102,9 +106,10 @@ function rememberClaudeUsage(state = claudeUsageState) {
     // 用户要求打开时先显示缓存；仅在内存中按授权和实例保存最近有效数据，切会话/前后台不丢失。
     claudeUsageCache.set(state.key, { owner, value: state.value, checkedAt: state.checkedAt,
       accountScope: state.accountScope, profile: state.profile, profileCheckedAt: state.profileCheckedAt,
-      refreshing: state.refreshing === true, details: state.details, detailsRead: state.detailsRead,
+      refreshing: state.refreshing === true, retryAfterMs: state.retryAfterMs ?? null,
+      details: state.details, detailsRead: state.detailsRead,
       lastForecasts: state.lastForecasts || null,
-      failure: state.failure, failureNoticeKey: state.failureNoticeKey });
+      failure: state.failure });
     // 网页内存最多保留 16 个实例；淘汰网页副本不删除 Harness 的完整磁盘记录。
     while (claudeUsageCache.size > 16) claudeUsageCache.delete(claudeUsageCache.keys().next().value);
   }
@@ -469,13 +474,16 @@ function syncClaudeUsageMetricItem(tip, view, slot, data, estimated, localLabel,
 function loadClaudeUsageDetails() {
   const state = claudeUsageState, context = claudeUsageContext();
   if (state?.backend === "antigravity") return; // AGY 在同一次打开请求中返回本地明细；Claude 仍按需分开读取。
-  if (!state?.tip || state.key !== context?.key || !context.canRead || state.detailsPending || state.pending
-      || claudeUsageWindows(state.value)[0]?.historical) return;
-  const allWindows = claudeUsageAllWindows(state.value);
+  if (!state?.tip || state.key !== context?.key || !context.canRead || state.detailsPending || state.pending) return;
+  const now = Date.now();
+  const allWindows = claudeUsageAllWindows(state.value, now);
+  // 单次查询失败或 5h 窗口过期会令整对窗口标记 historical=true；只要任一窗口尚未到重置时间，
+  // 仍应允许展开弹窗按需读取该活跃窗口的本地消耗统计，仅在所有窗口均无未过期的活跃重置时间时才跳过。
+  if (!allWindows.some(window => window.resetAt != null && window.resetAt > now)) return;
   const resettableWindows = allWindows.filter(window => window.resetAt != null);
   const signature = claudeUsageSignature(resettableWindows);
   if (!resettableWindows.length || state.detailsRead?.signature === signature
-      && Date.now() - state.detailsRead.checkedAt < claudeUsageRefreshMs) return;
+      && now - state.detailsRead.checkedAt < claudeUsageRefreshMs) return;
   const tip = state.tip, controller = new AbortController();
   state.detailsPending = true; state.detailsController = controller;
   // 用户要求仅展开时扫描本地日志；关闭、切换授权/实例后丢弃迟到结果，详情失败不影响百分比。
@@ -514,6 +522,7 @@ export function closeClaudeUsageTip() {
   const tip = claudeUsageState?.tip;
   if (!tip) return;
   claudeUsageState.tip = null;
+  claudeUsageState.pendingLocalRefresh = false;
   claudeUsageState.detailsController?.abort();
   claudeUsageState.detailsController = null; claudeUsageState.detailsPending = false;
   disposeClaudeUsageNumbers(tip);
@@ -526,7 +535,7 @@ function pauseClaudeUsage(state) {
   clearTimeout(state.timer);
   state.controller?.abort(); state.detailsController?.abort();
   state.timer = state.controller = state.detailsController = null;
-  state.pending = state.detailsPending = false;
+  state.pending = state.pendingIncludedLocal = state.pendingLocalRefresh = state.detailsPending = false;
 }
 export function resetClaudeUsage({ clearCache = false, hideTrigger = true } = {}) {
   if (clearCache) claudeUsageCache.clear();
@@ -580,8 +589,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     tip.views = null;
   }
   tip.renderedGroup = activeGroupId;
-  const failureMessage = claudeUsageState.failure?.message || "";
-  const layoutKey = JSON.stringify([account, subscription.label, subscription.type || "", failureMessage,
+  const layoutKey = JSON.stringify([account, subscription.label, subscription.type || "",
     groups.map(group => [group.id, group.label || group.name || group.id, group.description || ""]),
     activeGroupId, windows.map(window => window.detailKey || window.key)]);
   const localLabel = isAntigravityUsage ? "仅此实例本地原生转录日志" : "仅此 WSL 本地原生日志";
@@ -664,35 +672,39 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
   if (reveal) title.append(reveal);
   // 用户确认缺少等级时直接不显示，不添加未知标签、占位或说明，也不使用效果图里的示例等级补齐。
   if (subscription.label) {
-    const badge = element("span", "claude-usage-subscription", subscription.label);
-    badge.title = isAntigravityUsage
-      ? `所属 Antigravity 实例官方返回的订阅等级：${subscription.label}`
-      : `所属 WSL Claude CLI 返回的订阅类型：${subscription.type}`;
-    badge.setAttribute("aria-label", `订阅等级：${subscription.label}`); title.append(badge);
+    const badge = createBadge({
+      label: subscription.label,
+      size: "sm",
+      variant: "neutral",
+      className: "claude-usage-subscription",
+      title: isAntigravityUsage
+        ? `所属 Antigravity 实例官方返回的订阅等级：${subscription.label}`
+        : `所属 WSL Claude CLI 返回的订阅类型：${subscription.type}`,
+      ariaLabel: `订阅等级：${subscription.label}`,
+    });
+    title.append(badge);
   }
   const content = [title];
-  if (failureMessage) {
-    content.push(element("div", "muted", `额度信息异常：${failureMessage}`));
-  }
-  // 用户要求额度底栏与详情弹窗均不展示“上次记录”文案及对应历史时间行；历史状态仅保留在内部状态与读屏标签中。
+  // 用户要求收敛 Claude 与 Antigravity 额度异常提示：不在弹窗内插入“额度信息异常：...”报错行，也不展示“上次记录”文案行，
+  // 瞬时查询失败时静默沿用已有完整数据，待下周期刷新自动更新；历史状态仅保留在内部状态与读屏标签中。
   if (groups.length > 1 && activeGroup) {
-    const tabs = element("div", "claude-usage-groups");
-    tabs.setAttribute("role", "tablist");
-    tabs.setAttribute("aria-label", "模型额度分组");
-    for (const group of groups) {
-      const selected = group.id === activeGroup.id;
-      const tab = element("button", "claude-usage-group-tab", group.label || group.name || group.id);
-      tab.type = "button";
-      tab.setAttribute("role", "tab");
-      tab.setAttribute("aria-selected", selected ? "true" : "false");
-      if (group.description) tab.title = group.description;
-      tab.onclick = () => {
+    const { root: tabs } = createSegmented({
+      size: "sm",
+      value: activeGroup.id,
+      ariaLabel: "模型额度分组",
+      className: "claude-usage-groups",
+      itemClassName: "claude-usage-group-tab",
+      options: groups.map(group => ({
+        value: group.id,
+        label: group.label || group.name || group.id,
+        title: group.description || "",
+      })),
+      onChange: nextGroup => {
         if (claudeUsageState?.tip !== tip) return;
-        tip.selectedGroup = group.id;
+        tip.selectedGroup = nextGroup;
         renderClaudeUsageTip(defaultOrBarWindows);
-      };
-      tabs.append(tab);
-    }
+      },
+    });
     content.push(tabs);
   }
   const views = new Map();
@@ -785,8 +797,9 @@ export function syncClaudeUsage({ manual = false } = {}) {
     const cached = claudeUsageCache.get(context.key);
     claudeUsageState = { key: context.key, owner: context.owner, backend: context.backend, value: cached?.value || null,
       accountScope: cached?.accountScope, profile: cached?.profile, profileCheckedAt: cached?.profileCheckedAt,
-      failure: cached?.failure, failureNoticeKey: cached?.failureNoticeKey,
-      checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true, pending: false, controller: null, timer: null, tip: null,
+      failure: cached?.failure, retryAfterMs: cached?.retryAfterMs ?? null,
+      checkedAt: cached?.checkedAt || 0, refreshing: cached?.refreshing === true,
+      pending: false, pendingIncludedLocal: false, pendingLocalRefresh: false, controller: null, timer: null, tip: null,
       details: cached?.details || null, detailsRead: cached?.detailsRead || null, lastForecasts: cached?.lastForecasts || null,
       detailsPending: false, detailsController: null };
   }
@@ -796,25 +809,43 @@ export function syncClaudeUsage({ manual = false } = {}) {
   if (!context.canRead) { scheduleClaudeUsageUpdate(); return; }
   // 即使浏览器还记得一分钟内的值，也要在点击时核对账号；后台在锁内决定是否需要运行 /usage。
   const antigravity = context.backend === "antigravity";
-  const mayRead = antigravity && manual || Date.now() - state.checkedAt >= claudeUsageRefreshDelay(state);
+  const manualFailureRetry = manual && !!state.failure;
+  const mayRead = antigravity && manual || manualFailureRetry || Date.now() - state.checkedAt >= claudeUsageRefreshDelay(state);
+  if (antigravity && manual && state.pending && !state.pendingIncludedLocal) {
+    // 后台普通轮询在途时用户主动点开弹窗，待该请求返回后补发一次 includeLocal 读取，避免本次展开漏刷本地明细。
+    state.pendingLocalRefresh = true;
+  }
   if (mayRead && !state.pending) {
+    const includeLocal = antigravity && (manual || !!state.tip);
     state.pending = true;
+    state.pendingIncludedLocal = includeLocal;
+    if (includeLocal) state.pendingLocalRefresh = false;
     const controller = new AbortController();
     state.controller = controller;
     // 用户要求额度按账号所属实例显示；授权或实例切换后丢弃迟到响应，后台页不轮询。
-    void api("/api/read/claudeUsage", antigravity ? { ...context.payload,
-      ...(manual || state.tip ? { includeLocal: true } : {}) } : context.payload,
+    // Claude 与 AGY 在上次失败后用户主动展开时均携带 manualRefresh，让服务端在 5 秒最小防抖后触发重试，不影响正常 60 秒轮询。
+    const requestPayload = {
+      ...context.payload,
+      ...(includeLocal ? { includeLocal: true } : {}),
+      ...(manualFailureRetry ? { manualRefresh: true } : {}),
+    };
+    void api("/api/read/claudeUsage", requestPayload,
       undefined, controller.signal, { resourcePriority: "background" })
       .then(result => {
         if (claudeUsageState !== state || state.controller !== controller || controller.signal.aborted) return;
         if (result?.ok !== true || result.backend !== context.backend || result.instanceId !== context.instanceId)
           throw new Error("额度响应无效");
-        // 电脑端先返回保留结果并在后台经 CLI 刷新时按 5 秒复查，新结果到达后恢复 60 秒周期。
-        state.refreshing = result.refreshing === true;
+        // 电脑端先返回保留结果并在后台经 CLI/TUI 刷新时按 5 秒复查，新结果到达后恢复正常周期或按服务端退避调度。
+        state.refreshing = result.refreshing === true || result.cacheStatus?.refreshing === true;
         const value = result.usage, windows = claudeUsageAllWindows(value);
         const nextEmail = claudeUsageAccount(result.profile || value), previousEmail = claudeUsageAccount(state.profile || state.value);
         const tierChanged = claudeUsageSubscriptionChanged(state.profile || state.value, result.profile || value);
-        if (result.invalidate === true || (Object.hasOwn(result, "accountScope") && state.accountScope !== result.accountScope)
+        // 规范化非空 accountScope：未要求 invalidate 时，null / "" / 纯空白或省略均视为未确认身份，绝不误判换号清空已有快照与预测。
+        const incomingScope = typeof result.accountScope === "string" && result.accountScope.trim()
+          ? result.accountScope.trim()
+          : null;
+        if (result.invalidate === true
+            || (incomingScope !== null && state.accountScope !== incomingScope)
             || (previousEmail && nextEmail && nextEmail !== previousEmail)) {
           state.value = null; state.details = null; state.detailsRead = null; state.lastForecasts = null; state.profile = null;
           state.detailsController?.abort(); state.detailsController = null; state.detailsPending = false;
@@ -822,7 +853,11 @@ export function syncClaudeUsage({ manual = false } = {}) {
         } else if (tierChanged) {
           state.lastForecasts = null;
         }
-        state.accountScope = result.accountScope;
+        if (result.invalidate === true) {
+          state.accountScope = incomingScope;
+        } else if (incomingScope !== null) {
+          state.accountScope = incomingScope;
+        }
         receiveUsageStatus(state, result);
         if (antigravity) {
           const profile = result.profile || value;
@@ -897,9 +932,14 @@ export function syncClaudeUsage({ manual = false } = {}) {
       })
       .finally(() => {
         if (claudeUsageState !== state || state.controller !== controller) return;
-        state.checkedAt = Date.now(); state.pending = false; state.controller = null;
+        state.checkedAt = Date.now(); state.pending = false; state.pendingIncludedLocal = false; state.controller = null;
         rememberClaudeUsage(state);
-        renderClaudeUsage(); loadClaudeUsageDetails(); scheduleClaudeUsageUpdate();
+        renderClaudeUsage();
+        const needLocalFollowUp = antigravity && state.pendingLocalRefresh && !!state.tip
+          && claudeUsageDisplayWindows(state).length > 0;
+        state.pendingLocalRefresh = false;
+        if (needLocalFollowUp) { syncClaudeUsage({ manual: true }); return; }
+        loadClaudeUsageDetails(); scheduleClaudeUsageUpdate();
       });
   }
   loadClaudeUsageDetails();

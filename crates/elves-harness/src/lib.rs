@@ -2255,9 +2255,15 @@ impl HarnessController {
                     .unwrap_or_else(|e| e.into_inner())
                     .read_only;
             // 用户要求只能经会话所属 WSL 的 Claude 读取额度；已有会话始终使用保存的实例身份。
+            let manual_refresh = payload["manualRefresh"] == true;
             return if claude_thread {
                 self.claude
-                    .session_subscription_usage(thread_id.unwrap(), allow_probe, include_local)
+                    .session_subscription_usage_with_mode(
+                        thread_id.unwrap(),
+                        allow_probe,
+                        include_local,
+                        manual_refresh,
+                    )
                     .await
             } else if requested == Some("claude") {
                 let config = if let Some(id) = &instance_id {
@@ -2266,7 +2272,7 @@ impl HarnessController {
                     self.claude.config()?
                 };
                 self.claude
-                    .subscription_usage(config, allow_probe, include_local)
+                    .subscription_usage_with_mode(config, allow_probe, include_local, manual_refresh)
                     .await
             } else if antigravity_thread {
                 // 用户要求 AGY 自动查询：所属实例后台 TUI 负责采集，服务端按账号合并 60 秒内的请求。
@@ -2275,7 +2281,7 @@ impl HarnessController {
                         thread_id.unwrap(),
                         allow_probe,
                         include_local,
-                        payload["manualRefresh"] == true,
+                        manual_refresh,
                         payload["bootstrapGroup"].as_str(),
                     )
                     .await
@@ -2291,7 +2297,7 @@ impl HarnessController {
                         config,
                         allow_probe,
                         include_local,
-                        payload["manualRefresh"] == true,
+                        manual_refresh,
                         payload["bootstrapGroup"].as_str(),
                     )
                     .await
