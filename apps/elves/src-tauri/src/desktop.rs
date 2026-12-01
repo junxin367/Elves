@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use anyhow::Context;
@@ -54,6 +54,64 @@ struct SharedWebviewEnvironment(
 unsafe impl Send for SharedWebviewEnvironment {}
 unsafe impl Sync for SharedWebviewEnvironment {}
 
+const LIFECYCLE_RUNNING: u8 = 0;
+const LIFECYCLE_QUITTING: u8 = 1;
+const LIFECYCLE_INSTALLER_CLOSING: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallerCloseTransition {
+    Start,
+    AlreadyClosing,
+    BlockedByQuit,
+}
+
+/// 桌面客户端退出生命周期状态机：严格互斥常规退出（`quit_app`）与安装器先关客户端退出
+/// （`begin_installer_client_close`），并支持解绑失败回滚与重复安装消息幂等响应。
+struct LifecycleState(AtomicU8);
+
+impl LifecycleState {
+    const fn new() -> Self {
+        Self(AtomicU8::new(LIFECYCLE_RUNNING))
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.0.load(Ordering::Acquire) != LIFECYCLE_RUNNING
+    }
+
+    fn begin_quit(&self) -> bool {
+        self.0
+            .compare_exchange(
+                LIFECYCLE_RUNNING,
+                LIFECYCLE_QUITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn begin_installer_close(&self) -> InstallerCloseTransition {
+        match self.0.compare_exchange(
+            LIFECYCLE_RUNNING,
+            LIFECYCLE_INSTALLER_CLOSING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => InstallerCloseTransition::Start,
+            Err(LIFECYCLE_INSTALLER_CLOSING) => InstallerCloseTransition::AlreadyClosing,
+            Err(_) => InstallerCloseTransition::BlockedByQuit,
+        }
+    }
+
+    fn rollback_installer_close(&self) {
+        let _ = self.0.compare_exchange(
+            LIFECYCLE_INSTALLER_CLOSING,
+            LIFECYCLE_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 struct ClientState {
     directory: PathBuf,
     settings: Mutex<Settings>,
@@ -62,7 +120,7 @@ struct ClientState {
     // 独立会话窗口沿用主窗口环境及登录 profile。独立窗口无响应的实测根因是原生顶栏跨线程创建，
     // 见 client_open_session_window 的主线程说明，不能只靠共享环境规避。
     webview_environment: Mutex<Option<SharedWebviewEnvironment>>,
-    exiting: AtomicBool,
+    lifecycle: LifecycleState,
     starting: AtomicBool,
     startup_error: Mutex<Option<String>>,
     navigation_id: AtomicU64,
@@ -213,7 +271,7 @@ async fn client_recover_authentication(
     let source = webview.url().map_err(|error| error.to_string())?;
     let window = webview.window();
     // 用户要求独立客户端免密：只有原生已绑定的本机会话页能恢复自己的 Cookie，不能指定地址或取得凭据。
-    if state.exiting.load(Ordering::Acquire)
+    if state.lifecycle.is_exiting()
         || webview.label() != content_label(window.label())
         || !allows_service_url(&state, window.label(), &source)
         || !matches!(source.path(), "/" | "/side-thread")
@@ -261,7 +319,7 @@ async fn open_workspace(app: tauri::AppHandle) -> Result<(), String> {
 async fn authorize_workspace(app: &tauri::AppHandle) -> Result<Url, String> {
     let state = app.state::<ClientState>();
     let mut identity = state.desktop_identity.lock().await;
-    if state.exiting.load(Ordering::Acquire) {
+    if state.lifecycle.is_exiting() {
         return Err("Elves 正在退出。".into());
     }
     // 用户要求直接进入 Elves：只启动本机 Harness，不读取远程地址、不打开远程开关、不要求访问密钥。
@@ -703,6 +761,9 @@ fn client_unread_badge(
 }
 
 fn show_window(app: &tauri::AppHandle) {
+    if app.state::<ClientState>().lifecycle.is_exiting() {
+        return;
+    }
     if let Some(window) = app.get_window(WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -718,6 +779,9 @@ fn show_window(app: &tauri::AppHandle) {
 }
 
 fn show_startup_page(app: &tauri::AppHandle) {
+    if app.state::<ClientState>().lifecycle.is_exiting() {
+        return;
+    }
     if let Some(view) = app.get_webview(CONTENT_LABEL) {
         if let Ok(url) = Url::parse("http://tauri.localhost/index.html") {
             let _ = view.navigate(url);
@@ -1025,7 +1089,7 @@ pub(crate) fn popup_app_menu(
     let state = app.state::<ClientState>();
     let menu = if file {
         let ready = !state.starting.load(Ordering::Acquire)
-            && !state.exiting.load(Ordering::Acquire)
+            && !state.lifecycle.is_exiting()
             && !state.adding_folder.load(Ordering::Acquire)
             && state.home.lock().unwrap().is_some();
         // 用户要求文件菜单使用“打开文件夹”作为入口名称；内部命令仍沿用既有 ID，
@@ -1113,7 +1177,7 @@ async fn native_message(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let state = target.state::<ClientState>();
-        if state.exiting.load(Ordering::Acquire) {
+        if state.lifecycle.is_exiting() {
             let _ = sender.send(false);
             return;
         }
@@ -1141,7 +1205,7 @@ async fn native_message(
 
 fn add_folder(app: &tauri::AppHandle) {
     let state = app.state::<ClientState>();
-    if state.exiting.load(Ordering::Acquire)
+    if state.lifecycle.is_exiting()
         || state.home.lock().unwrap().is_none()
         || state.adding_folder.swap(true, Ordering::AcqRel)
     {
@@ -1293,19 +1357,181 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
             });
     builder = builder.owner_raw(parent.hwnd()?);
     let window = builder.build()?;
+    // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单，与主窗口保持一致。
+    if let Err(error) = window.with_webview(|webview| unsafe {
+        match webview.controller().CoreWebView2() {
+            Ok(core) => {
+                if let Err(error) = register_context_menu(&core) {
+                    eprintln!("屏蔽关于窗口原生右键菜单失败：{error}");
+                }
+            }
+            Err(error) => eprintln!("读取关于窗口 WebView2 核心实例失败：{error}"),
+        }
+    }) {
+        eprintln!("注册关于窗口右键菜单策略失败：{error}");
+    }
     center_about_window(&window, &parent)?;
     window.show()?;
     window.set_focus()
 }
 
-fn quit_app(app: &tauri::AppHandle) {
-    let state = app.state::<ClientState>();
-    if state.exiting.swap(true, Ordering::SeqCst) {
-        return;
+/// 隐藏并关闭客户端窗口前，先向本进程拥有的顶层模态对话框（如原生 MessageBox、文件选择器）
+/// 投递 `WM_CLOSE`，解除模态消息循环阻塞，防止退出卡顿或延迟。
+fn close_owned_modal_dialogs() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    unsafe extern "system" fn close_modal_proc(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        let target_pid = lparam as u32;
+        let mut window_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+            if window_pid == target_pid && !GetWindow(hwnd, GW_OWNER).is_null() {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
     }
+
+    let current_pid = std::process::id();
+    unsafe {
+        let _ = EnumWindows(Some(close_modal_proc), current_pid as LPARAM);
+    }
+}
+
+/// 在停止 Harness 服务端前先关闭模态弹窗、记住主窗口位置、隐藏/关闭全部客户端窗口并移除托盘图标，
+/// 避免后端停服期间客户端界面先变成“连接失败”。
+fn hide_and_close_client_windows(app: &tauri::AppHandle) {
+    close_owned_modal_dialogs();
     if let Some(window) = app.get_window(WINDOW_LABEL) {
         remember_window(&window, true);
+        let _ = window.hide();
     }
+    for (label, window) in app.windows() {
+        if label != WINDOW_LABEL {
+            let _ = window.hide();
+            let _ = window.close();
+        }
+    }
+    for (label, window) in app.webview_windows() {
+        if label != WINDOW_LABEL {
+            let _ = window.hide();
+            let _ = window.close();
+        }
+    }
+    let _ = app.remove_tray_by_id("elves");
+}
+
+const INSTALLER_CLOSE_SUBCLASS_ID: usize = 0x454C_5653;
+
+struct InstallerCloseHook {
+    app: tauri::AppHandle,
+    message: u32,
+}
+
+/// 响应安装/卸载程序发来的 `Elves.InstallerCloseClient` 消息：
+/// 用户要求（2026-12-01）先关闭 Harness 客户端再关闭服务端，避免客户端变成连接失败。
+/// 与 `quit_app` 通过原子生命周期状态严格互斥；必须先成功解除 `OWNED_SERVICE_JOB` 的
+/// `KILL_ON_JOB_CLOSE` 绑定，再隐藏/关闭窗口、移除托盘并安排退出。
+/// 若解绑失败则回滚状态并保持 UI 完整可用（返回 false），避免退化为无头僵尸进程；
+/// 重复收到关闭指令时幂等返回 true，不再重复写盘或安排退出。
+fn begin_installer_client_close(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<ClientState>();
+    match state.lifecycle.begin_installer_close() {
+        InstallerCloseTransition::AlreadyClosing => return true,
+        InstallerCloseTransition::BlockedByQuit => return false,
+        InstallerCloseTransition::Start => {}
+    }
+    if !elves_harness::detach_owned_service_job() {
+        state.lifecycle.rollback_installer_close();
+        return false;
+    }
+    hide_and_close_client_windows(app);
+    let exit_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 先让 SendMessageTimeoutW 收到确认值，再退出客户端进程。
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        exit_app.exit(0);
+    });
+    true
+}
+
+unsafe extern "system" fn installer_close_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    id: usize,
+    reference: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+
+    let hook = reference as *mut InstallerCloseHook;
+    if message == WM_NCDESTROY {
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(installer_close_subclass_proc), id);
+            if !hook.is_null() {
+                drop(Box::from_raw(hook));
+            }
+            return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+    }
+    if !hook.is_null() {
+        let hook_ref = unsafe { &*hook };
+        // 同时校验消息魔数与状态目录中的短期随机关闭令牌（有效 10 秒），
+        // 防止其他本地进程仅凭公开常量触发客户端解绑退出。
+        if message == hook_ref.message
+            && wparam == elves_core::windows_integration::INSTALLER_CLOSE_CLIENT_MAGIC
+            && elves_core::windows_integration::verify_installer_close_token(lparam)
+        {
+            if begin_installer_client_close(&hook_ref.app) {
+                return elves_core::windows_integration::INSTALLER_CLOSE_CLIENT_ACK;
+            }
+            return 0;
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn install_installer_close_hook(
+    window: &tauri::Window,
+    app: tauri::AppHandle,
+) -> tauri::Result<()> {
+    let Some(message) = elves_core::windows_integration::installer_close_client_message_id() else {
+        return Ok(());
+    };
+    let hwnd = window.hwnd()?.0 as windows_sys::Win32::Foundation::HWND;
+    let hook = Box::into_raw(Box::new(InstallerCloseHook { app, message }));
+    let installed = unsafe {
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(
+            hwnd,
+            Some(installer_close_subclass_proc),
+            INSTALLER_CLOSE_SUBCLASS_ID,
+            hook as usize,
+        )
+    };
+    if installed == 0 {
+        unsafe {
+            drop(Box::from_raw(hook));
+        }
+        return Err(tauri::Error::Anyhow(anyhow::anyhow!(
+            "无法注册安装关停窗口钩子：{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn quit_app(app: &tauri::AppHandle) {
+    let state = app.state::<ClientState>();
+    if !state.lifecycle.begin_quit() {
+        return;
+    }
+    // 先关闭并隐藏所有客户端窗口再停止服务端，避免退出等待期间客户端界面先变成连接失败。
+    hide_and_close_client_windows(app);
     if elves_harness::owns_service() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1455,66 +1681,81 @@ unsafe fn register_context_menu(
     use windows::core::Interface;
 
     unsafe {
-        // 用户要求保留原有功能按钮及网页自定义右键菜单，不能全局关闭 WebView2 的菜单事件。
-        core.Settings()?.SetAreDefaultContextMenusEnabled(true)?;
+        let settings = core.Settings()?;
+        // 用户选定方案 B 统一右键/复制菜单：保留 WebView2 默认菜单事件派发以便网页 DOM contextmenu 正常触发，
+        // 但彻底屏蔽 WebView2 原生系统右键菜单（不再放行原生 copy），由前端 HTML 弹层统一承接正文选区、输入框及各业务右键菜单。
+        // 若较旧的 WebView2 Runtime 不支持 ICoreWebView2_11，回退关闭默认右键菜单避免露出原生系统菜单。
+        match core.cast::<ICoreWebView2_11>() {
+            Ok(core11) => {
+                settings.SetAreDefaultContextMenusEnabled(true)?;
+                let mut token = 0;
+                if let Err(error) = core11.add_ContextMenuRequested(
+                    &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        args.SetHandled(true)?;
+                        Ok(())
+                    })),
+                    &mut token,
+                ) {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(_) => settings.SetAreDefaultContextMenusEnabled(false),
+        }
+    }
+}
+
+unsafe fn register_clipboard_read_permission(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    app: tauri::AppHandle,
+    window_label: String,
+) -> windows::core::Result<()> {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2PermissionRequestedEventArgs3,
+        },
+        PermissionRequestedEventHandler, take_pwstr,
+    };
+    use windows::core::Interface;
+
+    unsafe {
         let mut token = 0;
-        core.cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
-            &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+        core.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                // 只筛选此次原生弹窗；读取或筛选失败也不放出默认项，不改全局开关或拦截网页事件。
-                args.SetHandled(true)?;
-                if let Err(error) = retain_context_menu_copy(&args) {
-                    eprintln!("筛选原生右键菜单失败：{error}");
+                let mut kind = Default::default();
+                args.PermissionKind(&mut kind)?;
+                if kind != COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+                    return Ok(());
+                }
+                // 禁止将单次剪贴板放行/拒绝结果持久化到 WebView2 Profile，
+                // 防止后续同源非用户主动脚本绕过校验静默读取剪贴板。
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                    let _ = args3.SetSavesInProfile(false);
+                }
+                let mut user_initiated = Default::default();
+                args.IsUserInitiated(&mut user_initiated)?;
+                let mut uri = Default::default();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                // 仅允许受信任本机 Harness 来源在用户主动交互（如右键点击 HTML“粘贴”）时读取剪贴板，
+                // 非用户主动或非受信任来源必须显式 DENY，防止回落为系统级权限对话框或越权读取。
+                let allowed = user_initiated.as_bool()
+                    && Url::parse(&uri).is_ok_and(|url| {
+                        allows_service_url(&app.state::<ClientState>(), &window_label, &url)
+                    });
+                if allowed {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                } else {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
                 }
                 Ok(())
             })),
             &mut token,
         )
-    }
-}
-
-unsafe fn retain_context_menu_copy(
-    args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ContextMenuRequestedEventArgs,
-) -> windows::core::Result<()> {
-    use webview2_com::{
-        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, take_pwstr,
-    };
-
-    unsafe {
-        let mut selection = Default::default();
-        args.ContextMenuTarget()?.HasSelection(&mut selection)?;
-        // 用户指定空白处不展示浏览器操作，选中文字后仅保留原生“复制”；快捷键及网页菜单不受此筛选影响。
-        if !selection.as_bool() {
-            return Ok(());
-        }
-        let items = args.MenuItems()?;
-        let mut count = 0;
-        items.Count(&mut count)?;
-        let mut retained = false;
-        // 倒序移除，防止索引移动漏掉“打印”“复制突出显示链接”“更多工具”等项及分隔线。
-        for index in (0..count).rev() {
-            let item = items.GetValueAtIndex(index)?;
-            let mut name = Default::default();
-            item.Name(&mut name)?;
-            let name = take_pwstr(name);
-            let mut kind = Default::default();
-            item.Kind(&mut kind)?;
-            let mut enabled = Default::default();
-            item.IsEnabled(&mut enabled)?;
-            // Name 是不随界面语言变化的原生命令标识，不能用中文标题或命令 ID 猜测“复制”。
-            if name == "copy"
-                && kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND
-                && enabled.as_bool()
-            {
-                retained = true;
-            } else {
-                items.RemoveValueAtIndex(index)?;
-            }
-        }
-        if retained {
-            args.SetHandled(false)?;
-        }
-        Ok(())
     }
 }
 
@@ -1622,14 +1863,25 @@ fn create_client_window(
         tauri::LogicalPosition::new(0.0, app_bar::HEIGHT),
         tauri::LogicalSize::new(1280.0, 860.0 - app_bar::HEIGHT),
     )?;
-    // 主窗口、独立会话窗口及其中 iframe 共用原生菜单筛选；保留网页按钮与自定义菜单，只开放选中文字的“复制”。
-    content.with_webview(|webview| unsafe {
-        if let Err(error) = webview
-            .controller()
-            .CoreWebView2()
-            .and_then(|core| register_context_menu(&core))
-        {
-            eprintln!("设置原生右键菜单筛选失败：{error}");
+    // 主窗口、独立会话窗口、文件预览窗口及其中 iframe 彻底屏蔽原生系统右键菜单，改由前端统一 HTML 菜单承接；
+    // 同步对受信任本机来源的用户主动剪贴板读取放行，避免点击 HTML“粘贴”弹出系统权限对话框。
+    let permission_app = app.clone();
+    let permission_window = label.to_owned();
+    content.with_webview(move |webview| unsafe {
+        match webview.controller().CoreWebView2() {
+            Ok(core) => {
+                if let Err(error) = register_context_menu(&core) {
+                    eprintln!("屏蔽原生右键菜单失败：{error}");
+                }
+                if let Err(error) = register_clipboard_read_permission(
+                    &core,
+                    permission_app.clone(),
+                    permission_window.clone(),
+                ) {
+                    eprintln!("配置本机剪贴板读取权限失败：{error}");
+                }
+            }
+            Err(error) => eprintln!("读取 WebView2 核心实例失败：{error}"),
         }
     })?;
     install_navigation_recovery(&content, cache.clone())?;
@@ -1661,7 +1913,7 @@ fn create_client_window(
         }
         WindowEvent::CloseRequested { api, .. } if main => {
             let app = event_window.app_handle();
-            if !app.state::<ClientState>().exiting.load(Ordering::SeqCst) {
+            if !app.state::<ClientState>().lifecycle.is_exiting() {
                 // 主窗口关闭继续收进托盘；独立窗口关闭只销毁自身，不停止后台会话，也不改主窗口位置。
                 api.prevent_close();
                 remember_window(&event_window, true);
@@ -1731,7 +1983,7 @@ pub fn run() -> anyhow::Result<()> {
                 settings: Mutex::new(settings.clone()),
                 home: Mutex::new(None),
                 webview_environment: Mutex::new(None),
-                exiting: AtomicBool::new(false),
+                lifecycle: LifecycleState::new(),
                 starting: AtomicBool::new(false),
                 startup_error: Mutex::new(None),
                 navigation_id: AtomicU64::new(0),
@@ -1747,6 +1999,7 @@ pub fn run() -> anyhow::Result<()> {
             // Windows Tauri 本地资源默认 Origin；先完成原生缓存接管，再打开内置启动页并准备本机 Harness。
             let home = Url::parse("http://tauri.localhost/index.html")?;
             let window = create_client_window(app.handle(), WINDOW_LABEL, home, cache, None, true)?;
+            install_installer_close_hook(&window, app.handle().clone())?;
             // 用户要求独立程序不显示“连接”“窗口”菜单栏；连接恢复、刷新和退出统一保留在托盘。
             install_tray(app)?;
             restore_window(&window, &settings)?;
@@ -1893,6 +2146,33 @@ mod tests {
         assert_eq!(
             restore_geometry(&state, &[(0, 0, 1920, 1080, 1.0)], 1.0).position,
             None
+        );
+    }
+
+    #[test]
+    fn lifecycle_state_enforces_mutual_exclusion_idempotency_and_rollback() {
+        let state = LifecycleState::new();
+        assert!(!state.is_exiting());
+
+        // 安装器关闭与常规退出严格互斥；解绑失败可安全回滚回运行态。
+        assert_eq!(state.begin_installer_close(), InstallerCloseTransition::Start);
+        assert!(state.is_exiting());
+        assert!(!state.begin_quit());
+        assert_eq!(
+            state.begin_installer_close(),
+            InstallerCloseTransition::AlreadyClosing
+        );
+
+        state.rollback_installer_close();
+        assert!(!state.is_exiting());
+
+        // 常规退出一旦开始，安装器关闭不能抢占。
+        assert!(state.begin_quit());
+        assert!(state.is_exiting());
+        assert!(!state.begin_quit());
+        assert_eq!(
+            state.begin_installer_close(),
+            InstallerCloseTransition::BlockedByQuit
         );
     }
 }

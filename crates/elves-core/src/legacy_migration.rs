@@ -104,11 +104,27 @@ pub struct LegacyDataSources {
 }
 
 impl LegacyDataSources {
+    /// 发现当前实际使用者的旧版数据来源：
+    /// 提权安装（含异账户 UAC）时，`paths::legacy_*` 会优先使用安装器透传的
+    /// `ELVES_USER_PROFILE` 与 `ELVES_USER_LOCALAPPDATA`，避免读错管理员账号 Profile 并写死跳过标记。
     pub fn discover_default() -> Self {
         Self {
             state_dir: crate::paths::legacy_app_state_dir(),
             desktop_candidates: crate::paths::legacy_desktop_data_candidates(),
             cli_dir: crate::paths::legacy_cli_home_dir(),
+        }
+    }
+
+    pub fn from_user_dirs(
+        user_profile: Option<&Path>,
+        user_local_app_data: Option<&Path>,
+    ) -> Self {
+        Self {
+            state_dir: user_profile.map(|home| home.join(crate::paths::LEGACY_APP_STATE_DIR)),
+            desktop_candidates: crate::paths::legacy_desktop_data_candidates_from(
+                user_local_app_data,
+            ),
+            cli_dir: user_profile.map(|home| home.join(crate::paths::LEGACY_CLI_HOME_DIR)),
         }
     }
 }
@@ -1384,6 +1400,97 @@ mod tests {
         assert!(
             active_code.contains("--migrate-legacy-data"),
             "Elves.nsi 安装阶段必须触发旧版数据识别与同步（--migrate-legacy-data）"
+        );
+        assert!(
+            active_code.contains("--stop-clients"),
+            "Elves.nsi 必须先执行 --stop-clients 关闭客户端，再停服务端"
+        );
+        for (section_name, start_marker) in [
+            ("Install", r#"Section "Install""#),
+            ("Uninstall", r#"Section "Uninstall""#),
+        ] {
+            let section_start = active_code
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("Elves.nsi 缺少 {section_name} 节"));
+            let section_body = &active_code[section_start..];
+            let section_end = section_body
+                .find("SectionEnd")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 SectionEnd"));
+            let section = &section_body[..section_end];
+            let stop_clients = section
+                .find("!insertmacro StopClients")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 StopClients"));
+            let prepare_shutdown = section
+                .find("!insertmacro PrepareShutdown")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 PrepareShutdown"));
+            let stop_elves = section
+                .find("!insertmacro StopElves")
+                .unwrap_or_else(|| panic!("Elves.nsi {section_name} 节缺少 StopElves"));
+            assert!(
+                stop_clients < prepare_shutdown && prepare_shutdown < stop_elves,
+                "Elves.nsi {section_name} 节必须按 StopClients -> PrepareShutdown -> StopElves 顺序执行"
+            );
+        }
+        assert!(
+            active_code.contains("ShellExecuteExW")
+                && active_code.contains("WaitForSingleObject")
+                && active_code.contains("GetExitCodeProcess")
+                && active_code.contains("/ELVES_CTX=")
+                && active_code.contains("ELVES_USER_PROFILE")
+                && active_code.contains("ELVES_USER_LOCALAPPDATA")
+                && active_code.contains("ELVES_STATE_DIR"),
+            "Elves.nsi 必须通过临时 INI 上下文 + ShellExecuteExW 提权并透传原用户目录与真实退出码"
+        );
+        assert!(
+            active_code.contains("HKLM")
+                && active_code.contains("GetFileAttributesW")
+                && active_code.contains("CreateFileW")
+                && active_code.contains("--launch-unelevated")
+                && active_code.contains("--stop-remaining-elves")
+                && active_code.contains("ELEVATION_REQUIRED_EXIT_CODE"),
+            "Elves.nsi 必须包含机器级注册表区分、Win32 可写探测、按需提权 740 处理、降权启动与会话级进程清理"
+        );
+    }
+
+    #[test]
+    fn cross_account_uac_sources_resolve_original_user_profile_instead_of_admin() {
+        let temp = tempfile::tempdir().unwrap();
+        let original_profile = temp.path().join("users").join("alice");
+        let original_local = original_profile.join("AppData").join("Local");
+        let target_state = original_profile.join(".elves");
+
+        let legacy_state = original_profile.join(crate::paths::LEGACY_APP_STATE_DIR);
+        let legacy_desktop = original_local.join("com.codexelves.remote");
+        let legacy_cli = original_profile.join(crate::paths::LEGACY_CLI_HOME_DIR);
+
+        fs::create_dir_all(&legacy_state).unwrap();
+        fs::create_dir_all(&legacy_desktop).unwrap();
+        fs::create_dir_all(&legacy_cli).unwrap();
+        fs::write(legacy_state.join("settings.json"), r#"{"user":"alice"}"#).unwrap();
+        fs::write(legacy_desktop.join("settings.json"), r#"{"window":{"width":1360}}"#).unwrap();
+        fs::write(legacy_cli.join("config.toml"), "model = \"gpt-5\"").unwrap();
+
+        let sources = LegacyDataSources::from_user_dirs(
+            Some(&original_profile),
+            Some(&original_local),
+        );
+        let report = migrate_legacy_data_at(&sources, &target_state).unwrap();
+
+        assert!(!report.has_failures());
+        assert_eq!(report.state.outcome, ScopeOutcome::Migrated);
+        assert_eq!(report.desktop.outcome, ScopeOutcome::Migrated);
+        assert_eq!(report.cli.outcome, ScopeOutcome::Migrated);
+        assert_eq!(
+            fs::read_to_string(target_state.join("settings.json")).unwrap(),
+            r#"{"user":"alice"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target_state.join("desktop/settings.json")).unwrap(),
+            r#"{"window":{"width":1360}}"#
+        );
+        assert_eq!(
+            fs::read_to_string(target_state.join("cli/config.toml")).unwrap(),
+            "model = \"gpt-5\""
         );
     }
 

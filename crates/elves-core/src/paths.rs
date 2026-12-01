@@ -1,11 +1,16 @@
 use fs2::FileExt;
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const APP_STATE_DIR: &str = ".elves";
 pub const LEGACY_APP_STATE_DIR: &str = ".codex-session-delete";
 pub const LEGACY_CLI_HOME_DIR: &str = ".codex-elves-cli";
+/// 安装器按需提权（含异账户 UAC）时透传原交互用户主目录，不视为隔离重定向。
+pub const USER_PROFILE_ENV: &str = "ELVES_USER_PROFILE";
+/// 安装器按需提权（含异账户 UAC）时透传原交互用户 LocalAppData 目录，用于旧版桌面数据迁移。
+pub const USER_LOCALAPPDATA_ENV: &str = "ELVES_USER_LOCALAPPDATA";
 const DESKTOP_DATA_SUBDIR: &str = "desktop";
 const CLI_HOME_SUBDIR: &str = "cli";
 const SETTINGS_FILE: &str = "settings.json";
@@ -16,23 +21,75 @@ const MIGRATIONS_DIR: &str = "migrations";
 const SESSION_BACKUP_CLEANUP_MARKER: &str = "session-backups-v1.done";
 const SESSION_BACKUP_CLEANUP_LOCK: &str = "session-backups-v1.lock";
 
+fn non_empty_abs_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    let value = value.filter(|raw| !raw.is_empty())?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn resolve_user_home_dir_with(
+    user_profile_env: Option<&OsStr>,
+    fallback_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    non_empty_abs_path(user_profile_env).or(fallback_home)
+}
+
+fn resolve_app_state_dir_with(
+    explicit_state_dir_env: Option<&OsStr>,
+    user_profile_env: Option<&OsStr>,
+    fallback_home: Option<PathBuf>,
+) -> PathBuf {
+    // 显式设置 `ELVES_STATE_DIR` 时仍优先用于隔离开发与验收；仅在非空时生效。
+    if let Some(directory) = explicit_state_dir_env.filter(|raw| !raw.is_empty()) {
+        let directory = PathBuf::from(directory);
+        assert!(directory.is_absolute(), "ELVES_STATE_DIR 必须是绝对路径");
+        return directory;
+    }
+    // 未显式隔离时优先使用安装器提权透传的 `ELVES_USER_PROFILE`，避免异账户 UAC 误读管理员 Profile，
+    // 且保持 `state_dir_redirected() == false` 以确保旧目录服务端优雅关停仍正常执行。
+    if let Some(home_dir) = resolve_user_home_dir_with(user_profile_env, fallback_home) {
+        return home_dir.join(APP_STATE_DIR);
+    }
+    PathBuf::from(APP_STATE_DIR)
+}
+
+fn resolve_legacy_desktop_candidates_with(
+    user_local_app_data_env: Option<&OsStr>,
+    local_app_data_env: Option<&OsStr>,
+    fallback_local: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let local = non_empty_abs_path(user_local_app_data_env)
+        .or_else(|| non_empty_abs_path(local_app_data_env))
+        .or(fallback_local);
+    legacy_desktop_data_candidates_from(local.as_deref())
+}
+
+fn is_state_dir_redirected_with(test_override: bool, explicit_state_dir_env: Option<&OsStr>) -> bool {
+    test_override || explicit_state_dir_env.is_some_and(|raw| !raw.is_empty())
+}
+
+fn effective_user_home_dir() -> Option<PathBuf> {
+    let user_profile = std::env::var_os(USER_PROFILE_ENV);
+    resolve_user_home_dir_with(
+        user_profile.as_deref(),
+        directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()),
+    )
+}
+
 pub fn default_app_state_dir() -> PathBuf {
     if let Some(path) = app_state_dir_for_tests() {
         return path;
     }
     // 用户要求将 Elves 共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves` 下，
     // 不再直接读写旧版 CodexElves 目录；旧数据仅在安装包阶段单向同步，保留旧目录不变。
-    // 显式设置 `ELVES_STATE_DIR` 时仍优先用于隔离开发与验收。
-    if let Some(directory) = std::env::var_os("ELVES_STATE_DIR") {
-        let directory = PathBuf::from(directory);
-        assert!(directory.is_absolute(), "ELVES_STATE_DIR 必须是绝对路径");
-        return directory;
-    }
-    if let Some(home_dir) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
-        return home_dir.join(APP_STATE_DIR);
-    }
-
-    PathBuf::from(APP_STATE_DIR)
+    let explicit_state_dir = std::env::var_os("ELVES_STATE_DIR");
+    let user_profile = std::env::var_os(USER_PROFILE_ENV);
+    let fallback_home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    resolve_app_state_dir_with(
+        explicit_state_dir.as_deref(),
+        user_profile.as_deref(),
+        fallback_home,
+    )
 }
 
 /// 桌面客户端默认数据目录（`~/.elves/desktop`），存放窗口配置与 WebView2 缓存。
@@ -47,18 +104,20 @@ pub fn default_cli_home_dir() -> PathBuf {
 }
 
 /// 旧版共享状态目录（`~/.codex-session-delete`），仅用于安装包阶段识别并单向同步旧数据。
+/// 提权安装时优先基于 `ELVES_USER_PROFILE` 解析原交互用户目录，防止异账户 UAC 读错管理员目录。
 pub fn legacy_app_state_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(LEGACY_APP_STATE_DIR))
+    effective_user_home_dir().map(|home| home.join(LEGACY_APP_STATE_DIR))
 }
 
 /// 旧版 CLI Wrapper 目录（`~/.codex-elves-cli`），仅用于安装包阶段识别并单向同步旧数据。
+/// 提权安装时优先基于 `ELVES_USER_PROFILE` 解析原交互用户目录。
 pub fn legacy_cli_home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(LEGACY_CLI_HOME_DIR))
+    effective_user_home_dir().map(|home| home.join(LEGACY_CLI_HOME_DIR))
 }
 
 /// 旧版桌面客户端本地数据候选目录，按既有使用优先级排列：
 /// 先检查更名后曾使用的 `%LOCALAPPDATA%\com.elves.app`，再检查旧版 `%LOCALAPPDATA%\com.codexelves.remote`。
-pub fn legacy_desktop_data_candidates_from(local_app_data: Option<&std::path::Path>) -> Vec<PathBuf> {
+pub fn legacy_desktop_data_candidates_from(local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let Some(base) = local_app_data else {
         return Vec::new();
     };
@@ -66,10 +125,15 @@ pub fn legacy_desktop_data_candidates_from(local_app_data: Option<&std::path::Pa
 }
 
 pub fn legacy_desktop_data_candidates() -> Vec<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf()));
-    legacy_desktop_data_candidates_from(local.as_deref())
+    let user_local = std::env::var_os(USER_LOCALAPPDATA_ENV);
+    let local = std::env::var_os("LOCALAPPDATA");
+    let fallback_local =
+        directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf());
+    resolve_legacy_desktop_candidates_with(
+        user_local.as_deref(),
+        local.as_deref(),
+        fallback_local,
+    )
 }
 
 pub fn default_settings_path() -> PathBuf {
@@ -204,11 +268,17 @@ fn app_state_dir_for_tests() -> Option<PathBuf> {
         .and_then(|path| path.clone())
 }
 
-/// 默认状态目录是否已被显式改向（测试覆盖或 `ELVES_STATE_DIR`）。
+/// 默认状态目录是否已被显式隔离改向（测试覆盖或显式 `ELVES_STATE_DIR`）。
 /// 诊断日志用它区分“测试自己指定了落点”和“测试没指定、会落进用户真实目录”；
 /// 安装器关停检查也据此区分隔离目录与真实用户目录。
+/// 注意：安装器提权透传的 `ELVES_USER_PROFILE` / `ELVES_USER_LOCALAPPDATA` 仅标识原交互用户目录，
+/// 不属于显式隔离改向，此处必须继续返回 `false`，避免升级时跳过旧目录服务端优雅关停。
 pub fn state_dir_redirected() -> bool {
-    app_state_dir_for_tests().is_some() || std::env::var_os("ELVES_STATE_DIR").is_some()
+    let explicit_state_dir = std::env::var_os("ELVES_STATE_DIR");
+    is_state_dir_redirected_with(
+        app_state_dir_for_tests().is_some(),
+        explicit_state_dir.as_deref(),
+    )
 }
 
 pub fn set_app_state_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
@@ -328,5 +398,65 @@ mod tests {
         );
         assert!(!obsolete.exists());
         assert!(!obsolete_session_backup_cleanup_needed_at(&app_state_dir));
+    }
+
+    #[test]
+    fn elevated_user_profile_env_resolves_real_user_dirs_without_marking_redirected() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_home = temp.path().join("users").join("standard-user");
+        let admin_home = temp.path().join("users").join("admin-user");
+        let real_local = real_home.join("AppData").join("Local");
+        let admin_local = admin_home.join("AppData").join("Local");
+
+        // 仅透传 ELVES_USER_PROFILE / ELVES_USER_LOCALAPPDATA 时，状态目录与旧目录均归属真实用户，
+        // 且不触发 state_dir_redirected，确保旧版升级仍检查原用户旧目录服务。
+        assert_eq!(
+            resolve_app_state_dir_with(None, Some(real_home.as_os_str()), Some(admin_home.clone())),
+            real_home.join(APP_STATE_DIR)
+        );
+        assert!(!is_state_dir_redirected_with(false, None));
+        assert!(!is_state_dir_redirected_with(false, Some(OsStr::new(""))));
+
+        assert_eq!(
+            resolve_user_home_dir_with(Some(real_home.as_os_str()), Some(admin_home.clone())),
+            Some(real_home.clone())
+        );
+        assert_eq!(
+            resolve_legacy_desktop_candidates_with(
+                Some(real_local.as_os_str()),
+                Some(admin_local.as_os_str()),
+                Some(admin_local.clone()),
+            ),
+            vec![
+                real_local.join("com.elves.app"),
+                real_local.join("com.codexelves.remote"),
+            ]
+        );
+
+        // 相对路径或空串不可覆盖默认主目录。
+        assert_eq!(
+            resolve_app_state_dir_with(
+                Some(OsStr::new("")),
+                Some(OsStr::new("relative-profile")),
+                Some(admin_home.clone())
+            ),
+            admin_home.join(APP_STATE_DIR)
+        );
+
+        // 显式设置 ELVES_STATE_DIR 时优先使用隔离目录并标记为 redirected。
+        let isolated = temp.path().join("isolated-state");
+        assert_eq!(
+            resolve_app_state_dir_with(
+                Some(isolated.as_os_str()),
+                Some(real_home.as_os_str()),
+                Some(admin_home)
+            ),
+            isolated
+        );
+        assert!(is_state_dir_redirected_with(
+            false,
+            Some(isolated.as_os_str())
+        ));
+        assert!(is_state_dir_redirected_with(true, None));
     }
 }

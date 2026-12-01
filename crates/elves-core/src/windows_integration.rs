@@ -1,16 +1,30 @@
 #[cfg(windows)]
+use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
 use std::iter::once;
 #[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use anyhow::Context;
 #[cfg(windows)]
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH};
+use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM,
+    MAX_PATH, WAIT_OBJECT_0, WPARAM,
+};
+#[cfg(windows)]
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+};
 #[cfg(windows)]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -27,22 +41,39 @@ use windows::Win32::System::Registry::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    TerminateProcess,
+    CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
+    LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
 };
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
-#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
-    SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, EnumWindows, GetShellWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
+    SW_RESTORE, SW_SHOWMINNOACTIVE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, WM_CLOSE,
 };
 #[cfg(windows)]
-use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::core::{HRESULT, Interface, PCWSTR, PWSTR};
+
+/// 安装/卸载程序通知运行中的 Elves 桌面客户端先关闭界面并解除后台服务 Job 绑定后再退出的专用消息。
+/// 用户要求（2026-12-01）：安装程序必须先关闭 Harness 客户端，再关闭服务端，避免服务端先退出导致客户端显示连接失败；
+/// 旧版客户端不认识此注册消息，会安全忽略返回 0，不会像单实例参数那样把托盘窗口重新弹到前台。
+pub const INSTALLER_CLOSE_CLIENT_MESSAGE: &str = "Elves.InstallerCloseClient";
+pub const INSTALLER_CLOSE_CLIENT_MAGIC: usize = 0x454C_5653;
+pub const INSTALLER_CLOSE_CLIENT_ACK: isize = 0x454C_5653;
+/// 安装/卸载阶段检测到需要管理员权限才能关闭运行中的高权限 Elves 客户端时，
+/// `--stop-clients` 返回此退出码（对应 Win32 `ERROR_ELEVATION_REQUIRED = 740`）。
+pub const INSTALLER_ELEVATION_REQUIRED_EXIT_CODE: i32 = 740;
+/// 安装器关闭客户端时写入用户状态目录的短期随机鉴权令牌文件（有效 10 秒，用完即清理）。
+pub const INSTALLER_CLOSE_TOKEN_FILE: &str = "installer-close.token";
+pub const INSTALLER_CLOSE_TOKEN_TTL_MS: u64 = 10_000;
+const INSTALLER_CLOSE_TOKEN_CLOCK_SKEW_MS: u64 = 2_000;
+const INSTALLER_CLOSE_TOKEN_MAX_BYTES: u64 = 1024;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -435,21 +466,916 @@ fn tcp_listener_table(address_family: u32) -> anyhow::Result<Vec<u32>> {
 }
 
 #[cfg(windows)]
-pub fn terminate_process(process_id: u32) -> bool {
-    let Ok(handle) = (unsafe {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessAccessStatus {
+    Accessible,
+    AccessDenied,
+    Exited,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessCommandLineStatus {
+    Ok(String),
+    AccessDenied,
+    Unavailable,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallerCloseRequestStatus {
+    Acknowledged,
+    AccessDenied,
+    NotHandled,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RemainingElvesCleanupReport {
+    pub terminated_pids: Vec<u32>,
+    pub still_running_pids: Vec<u32>,
+    pub skipped_other_session_pids: Vec<u32>,
+    pub access_denied_pids: Vec<u32>,
+}
+
+#[cfg(windows)]
+fn is_win32_error(
+    error: &windows::core::Error,
+    expected: windows::Win32::Foundation::WIN32_ERROR,
+) -> bool {
+    error.code() == HRESULT::from_win32(expected.0)
+}
+
+#[cfg(windows)]
+fn process_session_id_via_kernel32(process_id: u32) -> Option<u32> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> BOOL;
+    }
+    let mut session_id = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(process_id, &mut session_id) };
+    ok.as_bool().then_some(session_id)
+}
+
+#[cfg(windows)]
+fn parse_system_process_sessions(
+    bytes: &[u8],
+    header_size: usize,
+    read_header: impl Fn(*const u8) -> (u32, usize, u32),
+) -> HashMap<u32, u32> {
+    let mut sessions = HashMap::new();
+    let mut offset = 0usize;
+    while offset
+        .checked_add(header_size)
+        .is_some_and(|end| end <= bytes.len())
+    {
+        let (next_entry_offset, raw_pid, session_id) =
+            read_header(unsafe { bytes.as_ptr().add(offset) });
+        if let Ok(pid) = u32::try_from(raw_pid) {
+            sessions.insert(pid, session_id);
+        }
+        if next_entry_offset == 0 {
+            break;
+        }
+        let Some(next_offset) = offset.checked_add(next_entry_offset as usize) else {
+            break;
+        };
+        if next_offset <= offset || next_offset >= bytes.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+    sessions
+}
+
+/// 经 `NtQuerySystemInformation(SystemProcessInformation)` 一次性构建全系统 `pid -> session_id` 映射表。
+/// 该内核查询无需 `OpenProcess`，即使目标进程属于其他用户会话或高权限账户，也能稳定获取真实 `SessionId`，
+/// 避免 `ProcessIdToSessionId` 因跨用户返回 `ERROR_ACCESS_DENIED` 导致会话过滤被绕过。
+#[cfg(windows)]
+pub fn enumerate_process_sessions() -> HashMap<u32, u32> {
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    /// 与 Windows SDK `SYSTEM_PROCESS_INFORMATION` 头部（至 `SessionId`）完全一致的布局。
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct SystemProcessInformationHeader {
+        next_entry_offset: u32,
+        number_of_threads: u32,
+        reserved1: [u8; 48],
+        image_name: UnicodeString,
+        base_priority: i32,
+        unique_process_id: HANDLE,
+        reserved2: *mut core::ffi::c_void,
+        handle_count: u32,
+        session_id: u32,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut core::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643; // 0x80000005
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820; // 0xC0000004
+    const STATUS_BUFFER_TOO_SMALL: i32 = -1_073_741_789; // 0xC0000023
+    const INITIAL_BUFFER_BYTES: usize = 256 * 1024;
+    const GROWTH_MARGIN_BYTES: usize = 64 * 1024;
+    const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+    let mut byte_capacity = INITIAL_BUFFER_BYTES;
+    for _ in 0..8 {
+        let word_len = byte_capacity.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; word_len];
+        let buf_bytes = word_len * std::mem::size_of::<u64>();
+        let Ok(buf_bytes_u32) = u32::try_from(buf_bytes) else {
+            return HashMap::new();
+        };
+        let mut return_length: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                storage.as_mut_ptr().cast(),
+                buf_bytes_u32,
+                &mut return_length,
+            )
+        };
+        if status >= 0 {
+            let valid_bytes = if return_length > 0 && (return_length as usize) <= buf_bytes {
+                return_length as usize
+            } else {
+                buf_bytes
+            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), valid_bytes) };
+            return parse_system_process_sessions(
+                bytes,
+                std::mem::size_of::<SystemProcessInformationHeader>(),
+                |entry_ptr| unsafe {
+                    let header = std::ptr::read_unaligned(
+                        entry_ptr.cast::<SystemProcessInformationHeader>(),
+                    );
+                    (
+                        header.next_entry_offset,
+                        header.unique_process_id.0 as usize,
+                        header.session_id,
+                    )
+                },
+            );
+        }
+        if matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+        ) {
+            let needed = (return_length as usize)
+                .saturating_add(GROWTH_MARGIN_BYTES)
+                .max(byte_capacity.saturating_mul(2));
+            if needed > MAX_BUFFER_BYTES {
+                return HashMap::new();
+            }
+            byte_capacity = needed;
+            continue;
+        }
+        return HashMap::new();
+    }
+    HashMap::new()
+}
+
+/// 解析目标进程的 Windows 会话 ID：优先使用 `enumerate_process_sessions()` 返回的内核映射表，
+/// 仅在映射缺失时以 `ProcessIdToSessionId` 兜底。
+#[cfg(windows)]
+pub fn resolve_process_session_id(
+    process_id: u32,
+    sessions: &HashMap<u32, u32>,
+) -> Option<u32> {
+    sessions
+        .get(&process_id)
+        .copied()
+        .or_else(|| process_session_id_via_kernel32(process_id))
+}
+
+#[cfg(windows)]
+pub fn current_session_id() -> Option<u32> {
+    let current_pid = std::process::id();
+    process_session_id_via_kernel32(current_pid)
+        .or_else(|| enumerate_process_sessions().get(&current_pid).copied())
+}
+
+#[cfg(windows)]
+pub fn process_session_id(process_id: u32) -> Option<u32> {
+    let sessions = enumerate_process_sessions();
+    resolve_process_session_id(process_id, &sessions)
+}
+
+/// 检查当前进程是否具备终止目标进程的权限；用于普通权限安装器在停服前识别高权限运行的
+/// `elves.exe` / `elves-manager.exe`（`ERROR_ACCESS_DENIED`），从而触发按需 UAC 提权。
+#[cfg(windows)]
+pub fn can_terminate_process(process_id: u32) -> ProcessAccessStatus {
+    match unsafe { OpenProcess(PROCESS_TERMINATE, false, process_id) } {
+        Ok(handle) if !handle.is_invalid() => {
+            let _guard = HandleGuard(handle);
+            ProcessAccessStatus::Accessible
+        }
+        Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
+            ProcessAccessStatus::AccessDenied
+        }
+        _ => ProcessAccessStatus::Exited,
+    }
+}
+
+#[cfg(windows)]
+pub fn terminate_process_status(process_id: u32) -> ProcessAccessStatus {
+    let handle = match unsafe {
         OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
             process_id,
         )
-    }) else {
-        return false;
+    } {
+        Ok(handle) if !handle.is_invalid() => handle,
+        Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
+            return ProcessAccessStatus::AccessDenied;
+        }
+        _ => return ProcessAccessStatus::Exited,
+    };
+    let _guard = HandleGuard(handle);
+    match unsafe { TerminateProcess(handle, 0) } {
+        Ok(()) => ProcessAccessStatus::Accessible,
+        Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
+            ProcessAccessStatus::AccessDenied
+        }
+        Err(_) => ProcessAccessStatus::Exited,
+    }
+}
+
+#[cfg(windows)]
+pub fn terminate_process(process_id: u32) -> bool {
+    terminate_process_status(process_id) == ProcessAccessStatus::Accessible
+}
+
+#[cfg(windows)]
+pub fn wait_for_process_exit(process_id: u32, timeout: Duration) -> bool {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process_id) }) else {
+        return !enumerate_processes()
+            .into_iter()
+            .any(|process| process.process_id == process_id);
     };
     if handle.is_invalid() {
-        return false;
+        return !enumerate_processes()
+            .into_iter()
+            .any(|process| process.process_id == process_id);
     }
     let _guard = HandleGuard(handle);
-    unsafe { TerminateProcess(handle, 0) }.is_ok()
+    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 }
+}
+
+/// 经 `NtQueryInformationProcess(ProcessCommandLineInformation)` 直接读取目标进程命令行，
+/// 仅需 `PROCESS_QUERY_LIMITED_INFORMATION`，不启动任何外部命令或控制台窗口；
+/// 额外区分 `ERROR_ACCESS_DENIED`，供安装器识别需要提权的高权限进程。
+#[cfg(windows)]
+pub fn query_process_command_line_status(process_id: u32) -> ProcessCommandLineStatus {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643; // 0x80000005
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820; // 0xC0000004
+    const STATUS_BUFFER_TOO_SMALL: i32 = -1_073_741_789; // 0xC0000023
+    const MAX_BUFFER_BYTES: usize = 1024 * 1024;
+
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) } {
+        Ok(handle) if !handle.is_invalid() => handle,
+        Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
+            return ProcessCommandLineStatus::AccessDenied;
+        }
+        _ => return ProcessCommandLineStatus::Unavailable,
+    };
+    let _guard = HandleGuard(handle);
+
+    let mut byte_capacity: usize = 1024;
+    for _ in 0..3 {
+        let word_len = byte_capacity.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; word_len];
+        let buf_bytes = word_len * std::mem::size_of::<u64>();
+        let Ok(buf_bytes_u32) = u32::try_from(buf_bytes) else {
+            return ProcessCommandLineStatus::Unavailable;
+        };
+        let mut return_length: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                storage.as_mut_ptr().cast(),
+                buf_bytes_u32,
+                &mut return_length,
+            )
+        };
+        if status >= 0 {
+            if buf_bytes < std::mem::size_of::<UnicodeString>() {
+                return ProcessCommandLineStatus::Unavailable;
+            }
+            let header = unsafe { &*storage.as_ptr().cast::<UnicodeString>() };
+            let length_bytes = header.length as usize;
+            if length_bytes == 0 {
+                return ProcessCommandLineStatus::Ok(String::new());
+            }
+            if length_bytes % 2 != 0 || header.buffer.is_null() {
+                return ProcessCommandLineStatus::Unavailable;
+            }
+            let buf_start = storage.as_ptr() as usize;
+            let Some(buf_end) = buf_start.checked_add(buf_bytes) else {
+                return ProcessCommandLineStatus::Unavailable;
+            };
+            let ptr = header.buffer as usize;
+            if ptr < buf_start
+                || ptr % std::mem::align_of::<u16>() != 0
+                || ptr.checked_add(length_bytes).is_none_or(|end| end > buf_end)
+            {
+                return ProcessCommandLineStatus::Unavailable;
+            }
+            let units = unsafe { std::slice::from_raw_parts(header.buffer, length_bytes / 2) };
+            return ProcessCommandLineStatus::Ok(String::from_utf16_lossy(units));
+        }
+        if matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+        ) {
+            let needed = (return_length as usize).max(byte_capacity.saturating_mul(2));
+            if needed > MAX_BUFFER_BYTES {
+                return ProcessCommandLineStatus::Unavailable;
+            }
+            byte_capacity = needed;
+            continue;
+        }
+        return ProcessCommandLineStatus::Unavailable;
+    }
+    ProcessCommandLineStatus::Unavailable
+}
+
+#[cfg(windows)]
+pub fn query_process_command_line(process_id: u32) -> Option<String> {
+    match query_process_command_line_status(process_id) {
+        ProcessCommandLineStatus::Ok(command_line) => Some(command_line),
+        ProcessCommandLineStatus::AccessDenied | ProcessCommandLineStatus::Unavailable => None,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallerCloseTokenRecord {
+    nonce: u32,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[cfg(windows)]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(windows)]
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn write_installer_close_token(path: &Path, avoid_nonce: Option<u32>) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        !is_reparse_or_symlink(path),
+        "安装关闭令牌路径不能是符号链接"
+    );
+    let uuid_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let raw_nonce = u32::from_le_bytes([
+        uuid_bytes[0],
+        uuid_bytes[1],
+        uuid_bytes[2],
+        uuid_bytes[3],
+    ]) & 0x7FFF_FFFF;
+    let mut nonce = if raw_nonce == 0 { 1 } else { raw_nonce };
+    if avoid_nonce == Some(nonce) {
+        nonce = if nonce == 0x7FFF_FFFF { 1 } else { nonce + 1 };
+    }
+    let created_at_ms = now_unix_ms();
+    let record = InstallerCloseTokenRecord {
+        nonce,
+        created_at_ms,
+        expires_at_ms: created_at_ms.saturating_add(INSTALLER_CLOSE_TOKEN_TTL_MS),
+    };
+    let bytes = serde_json::to_vec(&record)?;
+    crate::settings::atomic_write(path, &bytes)
+        .with_context(|| format!("写入安装关闭令牌失败：{}", path.display()))?;
+    Ok(nonce)
+}
+
+/// 安装器关闭客户端期间在用户状态目录维护的短期随机令牌（有效 10 秒，离开作用域自动删除）。
+/// 结合窗口消息魔数与状态目录私有权限，防止其他本地进程仅凭公开常量与魔数触发客户端解绑退出。
+#[cfg(windows)]
+pub struct InstallerCloseTokenGuard {
+    path: PathBuf,
+    nonce: u32,
+    created_at: Instant,
+}
+
+#[cfg(windows)]
+impl InstallerCloseTokenGuard {
+    pub fn create_default() -> anyhow::Result<Self> {
+        Self::create_in(&crate::paths::default_app_state_dir())
+    }
+
+    pub fn create_in(state_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(state_dir)
+            .with_context(|| format!("无法创建安装关闭令牌目录：{}", state_dir.display()))?;
+        let path = state_dir.join(INSTALLER_CLOSE_TOKEN_FILE);
+        let nonce = write_installer_close_token(&path, None)?;
+        Ok(Self {
+            path,
+            nonce,
+            created_at: Instant::now(),
+        })
+    }
+
+    /// 当距离 10 秒过期剩余时间不超过 `min_remaining` 时返回 `true`，提示调用方刷新令牌，
+    /// 避免依次关闭多个客户端时后序客户端遇到临近或已过期的令牌。
+    pub fn needs_refresh(&self, min_remaining: Duration) -> bool {
+        let ttl = Duration::from_millis(INSTALLER_CLOSE_TOKEN_TTL_MS);
+        let max_age = ttl.saturating_sub(min_remaining);
+        self.created_at.elapsed() >= max_age
+    }
+
+    /// 原子刷新令牌文件与随机 `nonce`，重新获得完整 10 秒有效期。
+    pub fn refresh(&mut self) -> anyhow::Result<u32> {
+        let nonce = write_installer_close_token(&self.path, Some(self.nonce))?;
+        self.nonce = nonce;
+        self.created_at = Instant::now();
+        Ok(nonce)
+    }
+
+    pub fn nonce(&self) -> u32 {
+        self.nonce
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstallerCloseTokenGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(windows)]
+fn verify_installer_close_record(
+    record: &InstallerCloseTokenRecord,
+    lparam: isize,
+    now_ms: u64,
+) -> bool {
+    let Ok(nonce) = u32::try_from(lparam) else {
+        return false;
+    };
+    if nonce == 0 || record.nonce != nonce {
+        return false;
+    }
+    if record.expires_at_ms < record.created_at_ms
+        || record.expires_at_ms - record.created_at_ms > INSTALLER_CLOSE_TOKEN_TTL_MS
+    {
+        return false;
+    }
+    now_ms <= record.expires_at_ms
+        && now_ms.saturating_add(INSTALLER_CLOSE_TOKEN_CLOCK_SKEW_MS) >= record.created_at_ms
+}
+
+/// 核验安装器关闭客户端消息携带的 `lparam` 随机令牌是否与状态目录中有效令牌匹配。
+#[cfg(windows)]
+pub fn verify_installer_close_token_in(state_dir: &Path, lparam: isize) -> bool {
+    let path = state_dir.join(INSTALLER_CLOSE_TOKEN_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file()
+        || is_reparse_or_symlink(&path)
+        || meta.len() > INSTALLER_CLOSE_TOKEN_MAX_BYTES
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<InstallerCloseTokenRecord>(&bytes) else {
+        return false;
+    };
+    verify_installer_close_record(&record, lparam, now_unix_ms())
+}
+
+#[cfg(windows)]
+pub fn verify_installer_close_token(lparam: isize) -> bool {
+    verify_installer_close_token_in(&crate::paths::default_app_state_dir(), lparam)
+}
+
+#[cfg(windows)]
+pub fn installer_close_client_message_id() -> Option<u32> {
+    let name = wide_null(INSTALLER_CLOSE_CLIENT_MESSAGE);
+    let id = unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) };
+    (id != 0).then_some(id)
+}
+
+#[cfg(windows)]
+pub fn enumerate_process_top_level_windows(process_id: u32) -> Vec<isize> {
+    let mut state = ProcessWindowsState {
+        process_id,
+        visible_only: false,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_process_windows_proc),
+            LPARAM((&mut state as *mut ProcessWindowsState) as isize),
+        );
+    }
+    state.windows
+}
+
+/// 向目标进程顶层窗口发送带短期随机令牌的安装关闭消息：
+/// 使用总时间预算（`Instant` deadline）而非按窗口串行满额等待，并对已超时的同一 UI 线程提前跳过；
+/// 遇到 UIPI 跨权限拒绝（`ERROR_ACCESS_DENIED`）时明确返回 `AccessDenied`。
+#[cfg(windows)]
+pub fn request_installer_client_close_with_token(
+    process_id: u32,
+    token_nonce: u32,
+    total_timeout_ms: u32,
+) -> InstallerCloseRequestStatus {
+    let Some(message) = installer_close_client_message_id() else {
+        return InstallerCloseRequestStatus::NotHandled;
+    };
+    let deadline = Instant::now() + Duration::from_millis(u64::from(total_timeout_ms));
+    let mut timed_out_threads = HashSet::<u32>::new();
+    let mut saw_access_denied = false;
+
+    for raw_hwnd in enumerate_process_top_level_windows(process_id) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        let thread_id = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if thread_id != 0 && timed_out_threads.contains(&thread_id) {
+            continue;
+        }
+        let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).max(1);
+        let mut reply: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(INSTALLER_CLOSE_CLIENT_MAGIC),
+                LPARAM(token_nonce as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                timeout_ms,
+                Some(&mut reply),
+            )
+        };
+        if ok.0 != 0 && reply == INSTALLER_CLOSE_CLIENT_ACK as usize {
+            return InstallerCloseRequestStatus::Acknowledged;
+        }
+        if ok.0 == 0 {
+            let last_error = unsafe { GetLastError() };
+            if last_error == ERROR_ACCESS_DENIED {
+                saw_access_denied = true;
+                break;
+            }
+            if last_error == ERROR_TIMEOUT && thread_id != 0 {
+                timed_out_threads.insert(thread_id);
+            }
+        }
+    }
+    if saw_access_denied {
+        InstallerCloseRequestStatus::AccessDenied
+    } else {
+        InstallerCloseRequestStatus::NotHandled
+    }
+}
+
+#[cfg(windows)]
+pub fn request_installer_client_close(process_id: u32, timeout_ms: u32) -> bool {
+    request_installer_client_close_with_token(process_id, 0, timeout_ms)
+        == InstallerCloseRequestStatus::Acknowledged
+}
+
+#[cfg(windows)]
+pub fn post_close_to_visible_process_windows_status(process_id: u32) -> (usize, bool) {
+    let mut state = ProcessWindowsState {
+        process_id,
+        visible_only: true,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_process_windows_proc),
+            LPARAM((&mut state as *mut ProcessWindowsState) as isize),
+        );
+    }
+    let mut posted = 0usize;
+    let mut access_denied = false;
+    for raw_hwnd in state.windows {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        match unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            Ok(()) => posted += 1,
+            Err(error) if is_win32_error(&error, ERROR_ACCESS_DENIED) => {
+                access_denied = true;
+            }
+            Err(_) => {}
+        }
+    }
+    (posted, access_denied)
+}
+
+#[cfg(windows)]
+pub fn post_close_to_visible_process_windows(process_id: u32) -> usize {
+    post_close_to_visible_process_windows_status(process_id).0
+}
+
+#[cfg(windows)]
+fn select_remaining_elves_pids(
+    current_process_id: u32,
+    current_session: Option<u32>,
+    processes: impl IntoIterator<Item = (u32, String, u32, Option<u32>)>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut targets = Vec::new();
+    let mut skipped_other_session = Vec::new();
+    for (pid, exe_file, thread_count, session_id) in processes {
+        if pid == current_process_id || thread_count == 0 {
+            continue;
+        }
+        let lower = exe_file.to_ascii_lowercase();
+        if lower != "elves.exe" && lower != "elves-manager.exe" {
+            continue;
+        }
+        if let (Some(current), Some(other)) = (current_session, session_id)
+            && current != other
+        {
+            skipped_other_session.push(pid);
+            continue;
+        }
+        targets.push(pid);
+    }
+    (targets, skipped_other_session)
+}
+
+/// 仅在当前 Windows 会话内精确终止残余的 `elves.exe` / `elves-manager.exe` 进程并等待退出释放句柄，
+/// 避免无条件跨会话 `taskkill /IM` 误杀其他登录用户会话，同时绝不触碰旧版 `codex-elves*.exe`。
+#[cfg(windows)]
+pub fn terminate_remaining_elves_in_current_session(
+    wait_timeout: Duration,
+) -> RemainingElvesCleanupReport {
+    let current_pid = std::process::id();
+    let snapshot = enumerate_processes();
+    let session_map = enumerate_process_sessions();
+    let current_session = resolve_process_session_id(current_pid, &session_map);
+    let processes = snapshot.into_iter().map(|process| {
+        let session = if process.process_id != current_pid && process.thread_count > 0 {
+            resolve_process_session_id(process.process_id, &session_map)
+        } else {
+            None
+        };
+        (
+            process.process_id,
+            process.exe_file,
+            process.thread_count,
+            session,
+        )
+    });
+    let (targets, skipped_other_session_pids) =
+        select_remaining_elves_pids(current_pid, current_session, processes);
+
+    let mut report = RemainingElvesCleanupReport {
+        skipped_other_session_pids,
+        ..RemainingElvesCleanupReport::default()
+    };
+    let mut waiting = Vec::new();
+    for pid in targets {
+        match terminate_process_status(pid) {
+            ProcessAccessStatus::Accessible => waiting.push(pid),
+            ProcessAccessStatus::AccessDenied => {
+                report.access_denied_pids.push(pid);
+                report.still_running_pids.push(pid);
+            }
+            ProcessAccessStatus::Exited => {
+                if !enumerate_processes()
+                    .into_iter()
+                    .any(|process| process.process_id == pid)
+                {
+                    report.terminated_pids.push(pid);
+                } else {
+                    waiting.push(pid);
+                }
+            }
+        }
+    }
+
+    let deadline = Instant::now() + wait_timeout;
+    for pid in waiting {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default();
+        if wait_for_process_exit(pid, remaining) {
+            report.terminated_pids.push(pid);
+        } else {
+            report.still_running_pids.push(pid);
+        }
+    }
+    report
+}
+
+/// 经由当前交互桌面 Shell（`explorer.exe`）令牌安全降权启动 `elves.exe`，
+/// 供提权后的 NSIS 完成页拉起普通用户权限客户端；
+/// 显式按目标用户令牌重建环境块，避免异账户 UAC 导致新客户端继承管理员环境变量。
+#[cfg(windows)]
+pub fn launch_unelevated(target: &Path) -> anyhow::Result<()> {
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateEnvironmentBlock(
+            lp_environment: *mut *mut core::ffi::c_void,
+            h_token: HANDLE,
+            b_inherit: BOOL,
+        ) -> BOOL;
+        fn DestroyEnvironmentBlock(lp_environment: *mut core::ffi::c_void) -> BOOL;
+    }
+
+    struct EnvBlockGuard(*mut core::ffi::c_void);
+    impl Drop for EnvBlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+
+    anyhow::ensure!(target.is_absolute(), "降权启动目标必须是绝对路径");
+    anyhow::ensure!(
+        !is_reparse_or_symlink(target) && target.is_file(),
+        "降权启动目标不是普通可执行文件：{}",
+        target.display()
+    );
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        file_name.eq_ignore_ascii_case("elves.exe"),
+        "仅允许降权启动 Elves 客户端可执行文件"
+    );
+
+    let shell_hwnd = unsafe { GetShellWindow() };
+    anyhow::ensure!(!shell_hwnd.0.is_null(), "未找到当前交互桌面 Shell 窗口");
+    let mut shell_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+    }
+    anyhow::ensure!(shell_pid != 0, "无法解析交互桌面 Shell 进程号");
+
+    let shell_process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, shell_pid) }
+        .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) })
+        .context("无法打开交互桌面 Shell 进程")?;
+    let _shell_process_guard = HandleGuard(shell_process);
+
+    let mut shell_token = HANDLE::default();
+    unsafe { OpenProcessToken(shell_process, TOKEN_DUPLICATE, &mut shell_token) }
+        .context("无法打开交互桌面 Shell 令牌")?;
+    let _shell_token_guard = HandleGuard(shell_token);
+
+    let mut primary_token = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            shell_token,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        )
+    }
+    .context("无法复制交互桌面主令牌")?;
+    let _primary_token_guard = HandleGuard(primary_token);
+
+    let mut env_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    if !unsafe { CreateEnvironmentBlock(&mut env_ptr, primary_token, BOOL(0)) }.as_bool()
+        || env_ptr.is_null()
+    {
+        let os_error = std::io::Error::last_os_error();
+        return Err(anyhow::anyhow!(
+            "为交互桌面用户令牌重建环境块失败，拒绝继承提权进程环境块：{os_error}"
+        ));
+    }
+    let env_guard = EnvBlockGuard(env_ptr);
+
+    let app_wide = wide_null(target.as_os_str());
+    let working_dir_wide = target.parent().map(|dir| wide_null(dir.as_os_str()));
+    let working_dir_ptr = working_dir_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+    let creation_flags = CREATE_UNICODE_ENVIRONMENT;
+    let env_opt = Some(env_guard.0.cast_const());
+
+    let launch_with = |logon_flags: CREATE_PROCESS_LOGON_FLAGS| -> windows::core::Result<u32> {
+        let mut cmdline = wide_null(format!("\"{}\"", target.display()));
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessWithTokenW(
+                primary_token,
+                logon_flags,
+                PCWSTR(app_wide.as_ptr()),
+                PWSTR(cmdline.as_mut_ptr()),
+                creation_flags,
+                env_opt,
+                working_dir_ptr,
+                &startup,
+                &mut info,
+            )?;
+        }
+        let pid = info.dwProcessId;
+        if !info.hThread.is_invalid() {
+            let _ = HandleGuard(info.hThread);
+        }
+        if !info.hProcess.is_invalid() {
+            let _ = HandleGuard(info.hProcess);
+        }
+        Ok(pid)
+    };
+
+    let launched_pid = launch_with(LOGON_WITH_PROFILE)
+        .or_else(|_| launch_with(CREATE_PROCESS_LOGON_FLAGS(0)))
+        .context("经桌面用户令牌降权启动 Elves 失败")?;
+    let _ = unsafe { AllowSetForegroundWindow(launched_pid) };
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn hide_visible_process_windows(process_id: u32) -> usize {
+    let mut state = ProcessWindowsState {
+        process_id,
+        visible_only: true,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_process_windows_proc),
+            LPARAM((&mut state as *mut ProcessWindowsState) as isize),
+        );
+    }
+    let mut hidden = 0usize;
+    for raw_hwnd in state.windows {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        hidden += 1;
+    }
+    hidden
 }
 
 #[cfg(windows)]
@@ -494,6 +1420,29 @@ fn query_process_image_path(process_id: u32) -> Option<PathBuf> {
         .ok()?;
     }
     Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
+}
+
+#[cfg(windows)]
+struct ProcessWindowsState {
+    process_id: u32,
+    visible_only: bool,
+    windows: Vec<isize>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn collect_process_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut ProcessWindowsState) };
+    if state.visible_only && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut window_process_id = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut window_process_id));
+    }
+    if window_process_id == state.process_id {
+        state.windows.push(hwnd.0 as isize);
+    }
+    BOOL(1)
 }
 
 #[cfg(windows)]
@@ -775,5 +1724,242 @@ mod tests {
                     process_id: std::process::id(),
                 })
         );
+    }
+
+    #[test]
+    fn query_process_command_line_reads_current_process_without_spawning_shell() {
+        let command_line = query_process_command_line(std::process::id()).unwrap();
+        assert!(!command_line.trim().is_empty());
+        let exe_name = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        assert!(
+            command_line.to_ascii_lowercase().contains(&exe_name),
+            "当前进程命令行应包含测试程序名：{command_line}"
+        );
+    }
+
+    #[test]
+    fn installer_close_client_message_id_is_stable_and_registered() {
+        let first = installer_close_client_message_id().unwrap();
+        let second = installer_close_client_message_id().unwrap();
+        assert_eq!(first, second);
+        assert!(first >= 0xC000);
+    }
+
+    #[test]
+    fn installer_close_token_guard_validates_nonce_ttl_and_cleans_up_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let token_path = temp.path().join(INSTALLER_CLOSE_TOKEN_FILE);
+
+        assert!(!verify_installer_close_token_in(temp.path(), 0));
+        assert!(!verify_installer_close_token_in(temp.path(), 12345));
+
+        let nonce = {
+            let guard = InstallerCloseTokenGuard::create_in(temp.path()).unwrap();
+            let nonce = guard.nonce();
+            assert!(nonce > 0);
+            assert!(token_path.is_file());
+            assert!(verify_installer_close_token_in(temp.path(), nonce as isize));
+            assert!(!verify_installer_close_token_in(temp.path(), 0));
+            assert!(!verify_installer_close_token_in(
+                temp.path(),
+                nonce.wrapping_add(1) as isize
+            ));
+            nonce
+        };
+
+        assert!(
+            !token_path.exists(),
+            "InstallerCloseTokenGuard 释放后必须立即清理短期令牌文件"
+        );
+        assert!(!verify_installer_close_token_in(temp.path(), nonce as isize));
+    }
+
+    #[test]
+    fn installer_close_token_record_rejects_expired_and_forged_ttl() {
+        let base = 1_700_000_000_000u64;
+        let valid = InstallerCloseTokenRecord {
+            nonce: 42,
+            created_at_ms: base,
+            expires_at_ms: base + INSTALLER_CLOSE_TOKEN_TTL_MS,
+        };
+        assert!(verify_installer_close_record(&valid, 42, base));
+        assert!(verify_installer_close_record(
+            &valid,
+            42,
+            base + INSTALLER_CLOSE_TOKEN_TTL_MS
+        ));
+        assert!(!verify_installer_close_record(
+            &valid,
+            42,
+            base + INSTALLER_CLOSE_TOKEN_TTL_MS + 1
+        ));
+        assert!(!verify_installer_close_record(&valid, 0, base));
+        assert!(!verify_installer_close_record(&valid, -1, base));
+        assert!(!verify_installer_close_record(&valid, 43, base));
+
+        // 拒绝篡改超长 TTL 的令牌记录。
+        let forged_ttl = InstallerCloseTokenRecord {
+            nonce: 42,
+            created_at_ms: base,
+            expires_at_ms: base + INSTALLER_CLOSE_TOKEN_TTL_MS + 1,
+        };
+        assert!(!verify_installer_close_record(&forged_ttl, 42, base));
+    }
+
+    #[test]
+    fn select_remaining_elves_pids_filters_by_current_session_and_ignores_codex_elves() {
+        let (targets, skipped_other_session) = select_remaining_elves_pids(
+            100,
+            Some(2),
+            [
+                (100, "elves.exe".into(), 4, Some(2)),
+                (101, "elves.exe".into(), 0, Some(2)),
+                (102, "codex-elves.exe".into(), 8, Some(2)),
+                (103, "elves.exe".into(), 10, Some(2)),
+                (104, "ELVES-MANAGER.EXE".into(), 6, Some(2)),
+                (105, "elves.exe".into(), 10, Some(3)),
+                (106, "elves-manager.exe".into(), 6, Some(1)),
+                (107, "elves.exe".into(), 5, None),
+            ],
+        );
+        assert_eq!(targets, vec![103, 104, 107]);
+        assert_eq!(skipped_other_session, vec![105, 106]);
+    }
+
+    #[test]
+    fn launch_unelevated_rejects_relative_or_non_elves_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let other_exe = temp.path().join("cmd.exe");
+        std::fs::write(&other_exe, b"dummy").unwrap();
+        assert!(launch_unelevated(Path::new("elves.exe")).is_err());
+        assert!(launch_unelevated(&other_exe).is_err());
+        assert!(launch_unelevated(&temp.path().join("elves.exe")).is_err());
+    }
+
+    #[test]
+    fn enumerate_process_sessions_matches_current_process_session_id() {
+        let current_pid = std::process::id();
+        let expected_session = process_session_id_via_kernel32(current_pid)
+            .expect("ProcessIdToSessionId 应返回当前进程会话 ID");
+        let sessions = enumerate_process_sessions();
+        assert!(
+            !sessions.is_empty(),
+            "NtQuerySystemInformation(SystemProcessInformation) 应返回非空进程会话映射"
+        );
+        assert_eq!(
+            sessions.get(&current_pid).copied(),
+            Some(expected_session),
+            "NtQuerySystemInformation 查出的当前进程 SessionId 应与 ProcessIdToSessionId 一致"
+        );
+        assert_eq!(
+            resolve_process_session_id(current_pid, &sessions),
+            Some(expected_session)
+        );
+        if let Some(&system_session) = sessions.get(&4) {
+            assert_eq!(system_session, 0, "Windows System (PID 4) 应位于 Session 0");
+        }
+
+        // 模拟跨用户进程：即使 ProcessIdToSessionId 无法打开目标进程，映射表仍能稳定返回真实 SessionId。
+        let synthetic_other_session_pid = u32::MAX - 1;
+        let synthetic_map = HashMap::from([(synthetic_other_session_pid, 9u32)]);
+        assert_eq!(
+            resolve_process_session_id(synthetic_other_session_pid, &synthetic_map),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn parse_system_process_sessions_handles_linked_entries_and_bounds() {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FakeEntry {
+            next_entry_offset: u32,
+            pid: u32,
+            session_id: u32,
+        }
+
+        let entry_size = std::mem::size_of::<FakeEntry>();
+        let entries = [
+            FakeEntry {
+                next_entry_offset: entry_size as u32,
+                pid: 100,
+                session_id: 1,
+            },
+            FakeEntry {
+                next_entry_offset: entry_size as u32,
+                pid: 200,
+                session_id: 2,
+            },
+            FakeEntry {
+                next_entry_offset: 0,
+                pid: 300,
+                session_id: 0,
+            },
+        ];
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                entries.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&entries),
+            )
+        };
+        let parsed = parse_system_process_sessions(bytes, entry_size, |ptr| unsafe {
+            let entry = std::ptr::read_unaligned(ptr.cast::<FakeEntry>());
+            (entry.next_entry_offset, entry.pid as usize, entry.session_id)
+        });
+        assert_eq!(parsed.get(&100), Some(&1));
+        assert_eq!(parsed.get(&200), Some(&2));
+        assert_eq!(parsed.get(&300), Some(&0));
+        assert_eq!(parsed.len(), 3);
+
+        // 截断或非法偏移时安全终止，不发生越界。
+        let bad = [FakeEntry {
+            next_entry_offset: u32::MAX,
+            pid: 400,
+            session_id: 3,
+        }];
+        let bad_bytes = unsafe {
+            std::slice::from_raw_parts(bad.as_ptr().cast::<u8>(), std::mem::size_of_val(&bad))
+        };
+        let parsed_bad = parse_system_process_sessions(bad_bytes, entry_size, |ptr| unsafe {
+            let entry = std::ptr::read_unaligned(ptr.cast::<FakeEntry>());
+            (entry.next_entry_offset, entry.pid as usize, entry.session_id)
+        });
+        assert_eq!(parsed_bad, HashMap::from([(400, 3)]));
+    }
+
+    #[test]
+    fn installer_close_token_guard_refresh_rotates_nonce_and_updates_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut guard = InstallerCloseTokenGuard::create_in(temp.path()).unwrap();
+        let initial_nonce = guard.nonce();
+        assert!(verify_installer_close_token_in(
+            temp.path(),
+            initial_nonce as isize
+        ));
+        assert!(
+            !guard.needs_refresh(Duration::from_secs(5)),
+            "刚创建的 10 秒令牌距离过期超过 5 秒，不应立刻刷新"
+        );
+        assert!(
+            guard.needs_refresh(Duration::from_millis(INSTALLER_CLOSE_TOKEN_TTL_MS)),
+            "当剩余时间阈值等于总 TTL 时应立即判定需要刷新"
+        );
+
+        let refreshed_nonce = guard.refresh().unwrap();
+        assert_ne!(refreshed_nonce, initial_nonce);
+        assert_eq!(guard.nonce(), refreshed_nonce);
+        assert!(verify_installer_close_token_in(
+            temp.path(),
+            refreshed_nonce as isize
+        ));
+        assert!(!verify_installer_close_token_in(
+            temp.path(),
+            initial_nonce as isize
+        ));
     }
 }

@@ -1,8 +1,83 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 提权安装完成页通过此入口以当前交互桌面 Shell 令牌安全降权启动普通用户权限的 Elves，
+    // 避免经 explorer.exe 启动受路径逗号、独立文件夹选项或异账户 UAC 环境变量污染影响。
+    if std::env::args().any(|arg| arg == "--launch-unelevated") {
+        #[cfg(windows)]
+        {
+            let result = (|| -> anyhow::Result<()> {
+                let target = optional_path_arg("--launch-unelevated")
+                    .ok_or_else(|| anyhow::anyhow!("缺少有效的绝对目标程序路径"))?;
+                elves_core::windows_integration::launch_unelevated(&target)
+            })();
+            if let Err(error) = result {
+                let detail = format!("{error:#}");
+                installer_output(&format!("降权启动 Elves 失败：{detail}"));
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "installer.launch_unelevated_failed",
+                    serde_json::json!({ "message": detail }),
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // 用户要求（2026-12-01）：安装和卸载必须先关闭 Harness 客户端与代理管理器，再关闭服务端，
+    // 避免服务端先停止导致仍打开的客户端界面变成连接失败；此入口不启动窗口、代理或 Harness 后台。
+    // 若检测到高权限运行中的 Elves 进程导致当前普通权限无法关闭，返回 740 触发 NSIS 按需提权。
+    if std::env::args().any(|arg| arg == "--stop-clients") {
+        let report = elves_harness::stop_clients_for_installer();
+        for line in report.summary_lines() {
+            installer_output(&line);
+        }
+        if report.elevation_required {
+            std::process::exit(elves_harness::ClientShutdownReport::ELEVATION_REQUIRED_EXIT_CODE);
+        }
+        return;
+    }
+    // 停服后仅清理当前 Windows 会话内残余的 Elves 与代理管理器进程并等待内核句柄释放，
+    // 替代无条件跨会话 taskkill /IM，绝不触碰其他登录会话进程及旧版 CodexElves。
+    if std::env::args().any(|arg| arg == "--stop-remaining-elves") {
+        #[cfg(windows)]
+        {
+            let report =
+                elves_core::windows_integration::terminate_remaining_elves_in_current_session(
+                    std::time::Duration::from_secs(5),
+                );
+            if !report.terminated_pids.is_empty() {
+                let ids = report
+                    .terminated_pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                installer_output(&format!("已清理当前会话中残余的 Elves 进程（PID {ids}）"));
+            }
+            if !report.still_running_pids.is_empty() {
+                let ids = report
+                    .still_running_pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                installer_output(&format!("以下残余进程未在等待时间内完全退出（PID {ids}）"));
+            }
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "installer.stop_remaining_elves",
+                serde_json::json!({
+                    "terminatedPids": report.terminated_pids,
+                    "stillRunningPids": report.still_running_pids,
+                    "skippedOtherSessionPids": report.skipped_other_session_pids,
+                    "accessDeniedPids": report.access_denied_pids,
+                }),
+            );
+        }
+        return;
+    }
     // 用户要求旧格式仅在安装阶段迁移；此入口不启动窗口、代理、CLI 或任何会话任务。
     if std::env::args().any(|arg| arg == "--install-harness-upgrade") {
+        let error_file = optional_path_arg("--error-file");
         let result = (|| -> anyhow::Result<_> {
             let arguments: Vec<_> = std::env::args_os().collect();
             let parameter = |name: &str| -> anyhow::Result<std::path::PathBuf> {
@@ -21,14 +96,31 @@ fn main() {
         })();
         match result {
             Ok(report) => {
-                installer_output("Harness 数据校验和程序升级已完成。");
-                installer_output(&format!("升级备份：{}", report.backup_directory.display()));
+                installer_output("Harness 数据校验与程序更新已完成。");
+                installer_output(&format!("数据备份位置：{}", report.backup_directory.display()));
                 for (kind, count) in report.imported_records {
                     installer_output(&format!("已核对 {kind}：{count} 条记录"));
                 }
             }
             Err(error) => {
-                installer_output(&format!("Harness 升级未完成：{error:#}"));
+                let detail = format!("{error:#}");
+                let log_path = elves_core::diagnostic_log::diagnostic_log_path();
+                installer_output("Harness 升级未完成，已完整保留旧版程序和全部用户数据。");
+                installer_output(&format!("失败原因：{detail}"));
+                installer_output(&format!("完整诊断日志：{}", log_path.display()));
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "installer.harness_upgrade_failed",
+                    serde_json::json!({ "message": detail }),
+                );
+                if let Some(path) = error_file.as_deref() {
+                    write_installer_error_file(
+                        path,
+                        &format!(
+                            "Elves 升级未能完成，已完整保留您的旧版程序和所有数据。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n诊断日志：\r\n{}\r\n\r\n请保留备份并根据上述原因处理后重试安装。",
+                            log_path.display()
+                        ),
+                    );
+                }
                 std::process::exit(1);
             }
         }
@@ -37,6 +129,7 @@ fn main() {
     // 用户要求在安装包阶段识别旧版目录并单向同步配置与数据到新版 `~/.elves` 目录，
     // 完整保留旧版 CodexElves 程序和目录；由 NSIS 调用此专用模式并按系统代码页输出安装日志。
     if std::env::args().any(|arg| arg == "--migrate-legacy-data") {
+        let error_file = optional_path_arg("--error-file");
         match elves_core::legacy_migration::migrate_default_legacy_data() {
             Ok(report) => {
                 for line in report.summary_lines() {
@@ -47,15 +140,33 @@ fn main() {
                     &report,
                 );
                 if report.has_failures() {
+                    if let Some(path) = error_file.as_deref() {
+                        let summary = report.summary_lines().join("\r\n");
+                        write_installer_error_file(
+                            path,
+                            &format!(
+                                "旧版配置与数据同步未完成，尚未替换已安装的 Elves 程序。\r\n\r\n同步详情：\r\n{summary}\r\n\r\n请处理后重新运行安装程序。"
+                            ),
+                        );
+                    }
                     std::process::exit(1);
                 }
             }
             Err(error) => {
-                installer_output(&format!("旧版数据同步失败：{error:#}"));
+                let detail = format!("{error:#}");
+                installer_output(&format!("旧版数据同步失败：{detail}"));
                 let _ = elves_core::diagnostic_log::append_diagnostic_log(
                     "installer.legacy_data_migration_failed",
-                    serde_json::json!({"message":format!("{error:#}")}),
+                    serde_json::json!({"message": detail}),
                 );
+                if let Some(path) = error_file.as_deref() {
+                    write_installer_error_file(
+                        path,
+                        &format!(
+                            "旧版配置与数据同步失败，尚未替换已安装的 Elves 程序。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n请处理后重新运行安装程序。"
+                        ),
+                    );
+                }
                 std::process::exit(1);
             }
         }
@@ -228,6 +339,24 @@ fn installer_output(line: &str) {
         return;
     }
     let _ = writeln!(stderr, "{line}");
+}
+
+fn optional_path_arg(name: &str) -> Option<std::path::PathBuf> {
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let index = arguments.iter().position(|arg| arg == name)?;
+    let value = arguments.get(index + 1)?;
+    let path = std::path::PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+/// 写出无 BOM 的 UTF-16LE 文本供 Unicode NSIS 安装器通过 `FileReadUTF16LE` 逐行读取并在失败弹窗中完整展示，
+/// 避免窄安装日志列表把关键失败原因截断。
+fn write_installer_error_file(path: &std::path::Path, text: &str) {
+    let mut bytes = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let _ = std::fs::write(path, bytes);
 }
 
 #[cfg(windows)]

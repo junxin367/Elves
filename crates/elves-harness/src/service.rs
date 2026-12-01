@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::process::Stdio;
@@ -20,9 +21,79 @@ const PROTOCOL_VERSION: u32 = 12;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
-static OWNED_SERVICE_JOB: OnceLock<Mutex<Option<std::os::windows::io::OwnedHandle>>> =
-    OnceLock::new();
+struct ProcessJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct OwnedServiceJobState {
+    job: Option<ProcessJob>,
+    /// 标记安装器已下发解绑指令：即使 `--harness-service` 仍处于启动窗口期，
+    /// 新创建的 Job 写入全局状态时也会立刻清除 `KILL_ON_JOB_CLOSE`，避免客户端退出时误杀服务端。
+    detached: bool,
+}
+
+#[cfg(windows)]
+impl OwnedServiceJobState {
+    fn owns(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn register(&mut self, job: ProcessJob) {
+        if self.detached {
+            if let Err(error) = clear_job_kill_on_close(&job) {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.detach_service_job_failed",
+                    json!({ "phase": "register_after_detach", "error": format!("{error:#}") }),
+                );
+                // 极罕见清除失败时保留 Job 句柄，避免立刻 drop 触发误杀。
+                self.job = Some(job);
+            } else {
+                drop(job);
+            }
+            return;
+        }
+        self.job = Some(job);
+    }
+
+    fn take_on_startup_failure(&mut self) -> Option<ProcessJob> {
+        if self.detached {
+            None
+        } else {
+            self.job.take()
+        }
+    }
+
+    fn detach(&mut self) -> bool {
+        let Some(job) = self.job.take() else {
+            self.detached = true;
+            return true;
+        };
+        match clear_job_kill_on_close(&job) {
+            Ok(()) => {
+                self.detached = true;
+                drop(job);
+                true
+            }
+            Err(error) => {
+                self.job = Some(job);
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.detach_service_job_failed",
+                    json!({ "error": format!("{error:#}") }),
+                );
+                false
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+static OWNED_SERVICE_JOB: OnceLock<Mutex<OwnedServiceJobState>> = OnceLock::new();
 static SERVICE_EXECUTABLE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+#[cfg(windows)]
+fn owned_service_job_slot() -> &'static Mutex<OwnedServiceJobState> {
+    OWNED_SERVICE_JOB.get_or_init(|| Mutex::new(OwnedServiceJobState::default()))
+}
 
 pub fn set_service_executable(path: std::path::PathBuf) {
     let _ = SERVICE_EXECUTABLE.set(path);
@@ -31,15 +102,537 @@ pub fn set_service_executable(path: std::path::PathBuf) {
 pub fn owns_service() -> bool {
     #[cfg(windows)]
     {
-        OWNED_SERVICE_JOB.get().is_some_and(|job| {
-            job.lock()
+        OWNED_SERVICE_JOB.get().is_some_and(|slot| {
+            slot.lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .is_some()
+                .owns()
         })
     }
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// 解除本客户端对 `--harness-service` 的 `KILL_ON_JOB_CLOSE` 强回收绑定。
+/// 用户要求（2026-12-01）：安装和卸载必须先关闭 Harness 客户端，再优雅关闭服务端，避免客户端界面先变成连接失败；
+/// 正常运行时客户端仍持有 `OWNED_SERVICE_JOB` 防止崩溃留孤儿，仅在收到安装器先关客户端指令时解除绑定后再退出客户端进程。
+pub fn detach_owned_service_job() -> bool {
+    #[cfg(windows)]
+    {
+        owned_service_job_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .detach()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientShutdownReport {
+    pub closed_managers: Vec<u32>,
+    pub closed_clients: Vec<u32>,
+    pub hidden_legacy_clients: Vec<u32>,
+    pub still_running_clients: Vec<u32>,
+    pub elevation_required: bool,
+    pub access_denied_pids: Vec<u32>,
+}
+
+impl ClientShutdownReport {
+    /// 当检测到高权限运行中的 `elves.exe` / `elves-manager.exe` 导致普通权限安装器无法关闭时，
+    /// `--stop-clients` 返回此退出码（对应 Win32 `ERROR_ELEVATION_REQUIRED = 740`），
+    /// 指示 NSIS 在停止服务端前触发按需 UAC 提权。
+    pub const ELEVATION_REQUIRED_EXIT_CODE: i32 = 740;
+
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.elevation_required || !self.access_denied_pids.is_empty() {
+            if self.access_denied_pids.is_empty() {
+                lines.push("检测到高权限运行中的 Elves 进程，需要管理员权限后才能继续安全关闭".to_owned());
+            } else {
+                lines.push(format!(
+                    "检测到高权限运行中的 Elves 进程（PID {}），需要管理员权限后才能继续安全关闭",
+                    join_pids(&self.access_denied_pids)
+                ));
+            }
+        }
+        if !self.closed_clients.is_empty() {
+            lines.push(format!(
+                "已先关闭 {} 个 Elves 客户端进程（PID {}）",
+                self.closed_clients.len(),
+                join_pids(&self.closed_clients)
+            ));
+        }
+        if !self.closed_managers.is_empty() {
+            lines.push(format!(
+                "已先关闭 {} 个代理管理器进程（PID {}）",
+                self.closed_managers.len(),
+                join_pids(&self.closed_managers)
+            ));
+        }
+        if !self.hidden_legacy_clients.is_empty() {
+            lines.push(format!(
+                "已先关闭旧版 Elves 客户端窗口（PID {}），待服务端停止后一并结束进程",
+                join_pids(&self.hidden_legacy_clients)
+            ));
+        }
+        if !self.still_running_clients.is_empty() {
+            lines.push(format!(
+                "以下客户端进程未在等待时间内退出（PID {}），将在停服后由安装程序兜底清理",
+                join_pids(&self.still_running_clients)
+            ));
+        }
+        if lines.is_empty() {
+            lines.push("未发现正在运行的 Elves 客户端窗口".to_owned());
+        }
+        lines
+    }
+}
+
+fn join_pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientProcessCandidate {
+    process_id: u32,
+    parent_process_id: u32,
+    exe_file: String,
+    command_line: Option<String>,
+    thread_count: u32,
+    access_denied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientShutdownTarget {
+    process_id: u32,
+    owns_live_harness_service: bool,
+    confirmed_non_service: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ClientShutdownPlan {
+    managers: Vec<u32>,
+    clients: Vec<ClientShutdownTarget>,
+    access_denied_pids: Vec<u32>,
+}
+
+const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
+    "--harness-service",
+    elves_core::local_proxy_service::PROXY_SERVICE_ARG,
+    "--prepare-shutdown",
+    "--install-harness-upgrade",
+    "--migrate-legacy-data",
+    "--stop-clients",
+    "--stop-remaining-elves",
+    "--launch-unelevated",
+];
+
+fn command_line_tokens(command_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in command_line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn command_line_has_flag(command_line: &str, flag: &str) -> bool {
+    command_line_tokens(command_line)
+        .iter()
+        .skip(1)
+        .any(|token| {
+            token == flag
+                || token
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+}
+
+/// 区分运行中的 Elves 客户端进程与后台服务进程（`--harness-service`、`--proxy-service`、安装 helper）。
+/// 绝不匹配 `codex-elves*.exe` 或其他无关程序；
+/// 同时排除由 `elves-manager.exe --proxy-service` 承载的独立代理服务进程，留待停服后统一清理；
+/// 追踪当前权限下因 `ERROR_ACCESS_DENIED` 无法访问或关闭的高权限进程，供安装器触发按需提权。
+fn classify_installer_client_targets(
+    current_process_id: u32,
+    known_harness_service_pids: &HashSet<u32>,
+    known_proxy_service_pids: &HashSet<u32>,
+    processes: impl IntoIterator<Item = ClientProcessCandidate>,
+) -> ClientShutdownPlan {
+    let candidates: Vec<_> = processes
+        .into_iter()
+        .filter(|process| {
+            process.process_id != current_process_id
+                && process.thread_count > 0
+                && ELVES_PROCESS_NAMES.contains(&process.exe_file.to_ascii_lowercase().as_str())
+        })
+        .collect();
+
+    let mut live_harness_service_parent_pids = HashSet::new();
+    let mut non_client_pids = HashSet::new();
+    let mut access_denied_pids = Vec::new();
+
+    for process in &candidates {
+        if process.access_denied {
+            access_denied_pids.push(process.process_id);
+        }
+        let is_manager = process.exe_file.eq_ignore_ascii_case("elves-manager.exe");
+        let is_elves = process.exe_file.eq_ignore_ascii_case("elves.exe");
+        if is_elves {
+            let is_harness_service = known_harness_service_pids.contains(&process.process_id)
+                || process
+                    .command_line
+                    .as_deref()
+                    .is_some_and(|cmd| command_line_has_flag(cmd, "--harness-service"));
+            if is_harness_service {
+                non_client_pids.insert(process.process_id);
+                if process.parent_process_id > 0 {
+                    live_harness_service_parent_pids.insert(process.parent_process_id);
+                }
+                continue;
+            }
+        }
+        if is_elves || is_manager {
+            let is_background_service = known_proxy_service_pids.contains(&process.process_id)
+                || process.command_line.as_deref().is_some_and(|cmd| {
+                    NON_CLIENT_ELVES_FLAGS
+                        .iter()
+                        .any(|flag| command_line_has_flag(cmd, flag))
+                });
+            if is_background_service {
+                non_client_pids.insert(process.process_id);
+            }
+        }
+    }
+
+    let mut plan = ClientShutdownPlan {
+        access_denied_pids,
+        ..ClientShutdownPlan::default()
+    };
+    for process in candidates {
+        if non_client_pids.contains(&process.process_id) {
+            continue;
+        }
+        if process.exe_file.eq_ignore_ascii_case("elves-manager.exe") {
+            plan.managers.push(process.process_id);
+        } else if process.exe_file.eq_ignore_ascii_case("elves.exe") {
+            plan.clients.push(ClientShutdownTarget {
+                process_id: process.process_id,
+                owns_live_harness_service: live_harness_service_parent_pids
+                    .contains(&process.process_id),
+                confirmed_non_service: process.command_line.is_some(),
+            });
+        }
+    }
+    plan
+}
+
+#[cfg(any(windows, test))]
+fn should_skip_other_session(current_session: Option<u32>, process_session: Option<u32>) -> bool {
+    matches!(
+        (current_session, process_session),
+        (Some(current), Some(other)) if current != other
+    )
+}
+
+#[cfg(windows)]
+const INSTALLER_CLOSE_TOKEN_MIN_REMAINING: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+fn ensure_fresh_installer_close_token(
+    directory: &Path,
+    slot: &mut Option<elves_core::windows_integration::InstallerCloseTokenGuard>,
+    min_remaining: Duration,
+) -> u32 {
+    use elves_core::windows_integration::InstallerCloseTokenGuard;
+
+    match slot.as_mut() {
+        Some(guard) if !guard.needs_refresh(min_remaining) => guard.nonce(),
+        Some(guard) => match guard.refresh() {
+            Ok(nonce) => nonce,
+            Err(error) => {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.installer_close_token_failed",
+                    json!({ "phase": "refresh", "error": format!("{error:#}") }),
+                );
+                guard.nonce()
+            }
+        },
+        None => match InstallerCloseTokenGuard::create_in(directory) {
+            Ok(guard) => {
+                let nonce = guard.nonce();
+                *slot = Some(guard);
+                nonce
+            }
+            Err(error) => {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.installer_close_token_failed",
+                    json!({ "phase": "create", "error": format!("{error:#}") }),
+                );
+                0
+            }
+        },
+    }
+}
+
+#[cfg(windows)]
+fn record_access_denied(report: &mut ClientShutdownReport, pid: u32) {
+    report.elevation_required = true;
+    if !report.access_denied_pids.contains(&pid) {
+        report.access_denied_pids.push(pid);
+    }
+}
+
+/// 安装或卸载阶段先关闭运行中的 Elves 桌面客户端与代理管理器，保留 `--harness-service` 给后续
+/// `--prepare-shutdown` 执行优雅停服，防止服务端先断开导致客户端页面显示连接失败。
+pub fn stop_clients_for_installer() -> ClientShutdownReport {
+    #[cfg(not(windows))]
+    {
+        ClientShutdownReport::default()
+    }
+    #[cfg(windows)]
+    {
+        use elves_core::windows_integration::{
+            InstallerCloseRequestStatus, ProcessAccessStatus, ProcessCommandLineStatus,
+        };
+
+        let directory = crate::paths::default_app_state_dir();
+        let mut known_harness_service_pids = HashSet::new();
+        if let Ok(Some(endpoint)) = load_endpoint_any(&directory) {
+            known_harness_service_pids.insert(endpoint.process_id);
+        }
+        if !elves_core::paths::state_dir_redirected()
+            && !elves_core::legacy_migration::legacy_state_migration_completed(&directory)
+            && let Some(legacy) = elves_core::paths::legacy_app_state_dir()
+            && let Ok(Some(endpoint)) = load_endpoint_any(&legacy)
+            && is_elves_executable_pid(endpoint.process_id)
+        {
+            known_harness_service_pids.insert(endpoint.process_id);
+        }
+        let mut known_proxy_service_pids = HashSet::new();
+        if let Some(proxy_state) = elves_core::local_proxy_service::read_runtime_state() {
+            known_proxy_service_pids.insert(proxy_state.process_id);
+        }
+
+        let current_pid = std::process::id();
+        let snapshot = elves_core::windows_integration::enumerate_processes();
+        let session_map = elves_core::windows_integration::enumerate_process_sessions();
+        let current_session =
+            elves_core::windows_integration::resolve_process_session_id(current_pid, &session_map);
+        let candidates = snapshot
+            .into_iter()
+            .filter_map(|process| {
+                if process.process_id == current_pid
+                    || process.thread_count == 0
+                    || !ELVES_PROCESS_NAMES.contains(&process.exe_file.to_ascii_lowercase().as_str())
+                {
+                    return None;
+                }
+                // 使用 NtQuerySystemInformation 提供的全系统会话映射精确跳过其他 Windows 登录会话进程，
+                // 避免 ProcessIdToSessionId 因跨用户 ERROR_ACCESS_DENIED 返回 None 而误触发 740 提权；
+                // 当前会话内的异账户高权限进程会话号与 current_session 一致，仍保留以触发 740。
+                let process_session = elves_core::windows_integration::resolve_process_session_id(
+                    process.process_id,
+                    &session_map,
+                );
+                if should_skip_other_session(current_session, process_session) {
+                    return None;
+                }
+                let mut access_denied = matches!(
+                    elves_core::windows_integration::can_terminate_process(process.process_id),
+                    ProcessAccessStatus::AccessDenied
+                );
+                let command_line = match elves_core::windows_integration::query_process_command_line_status(
+                    process.process_id,
+                ) {
+                    ProcessCommandLineStatus::Ok(cmd) => Some(cmd),
+                    ProcessCommandLineStatus::AccessDenied => {
+                        access_denied = true;
+                        None
+                    }
+                    ProcessCommandLineStatus::Unavailable => None,
+                };
+                Some(ClientProcessCandidate {
+                    process_id: process.process_id,
+                    parent_process_id: process.parent_process_id,
+                    exe_file: process.exe_file,
+                    command_line,
+                    thread_count: process.thread_count,
+                    access_denied,
+                })
+            });
+
+        let plan = classify_installer_client_targets(
+            current_pid,
+            &known_harness_service_pids,
+            &known_proxy_service_pids,
+            candidates,
+        );
+        let mut report = ClientShutdownReport::default();
+
+        // 预扫描即发现当前会话存在权限不足的高权限 Elves 进程时，直接上报需提权，
+        // 绝不在无法关闭高权限客户端的情况下提前停止服务端或关闭部分界面。
+        if !plan.access_denied_pids.is_empty() {
+            for pid in plan.access_denied_pids {
+                record_access_denied(&mut report, pid);
+            }
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "harness.installer_stop_clients",
+                json!({
+                    "elevationRequired": report.elevation_required,
+                    "accessDeniedPids": report.access_denied_pids,
+                }),
+            );
+            return report;
+        }
+
+        // 先关闭独立代理管理器窗口（已排除 `--proxy-service` 后台服务），避免后续停止代理或服务端时管理器界面出现异常断连。
+        for pid in plan.managers {
+            let (_, post_denied) =
+                elves_core::windows_integration::post_close_to_visible_process_windows_status(pid);
+            if post_denied {
+                record_access_denied(&mut report, pid);
+                continue;
+            }
+            if elves_core::windows_integration::wait_for_process_exit(pid, Duration::from_secs(2)) {
+                report.closed_managers.push(pid);
+                continue;
+            }
+            let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
+            if elves_core::windows_integration::terminate_process_status(pid)
+                == ProcessAccessStatus::AccessDenied
+            {
+                record_access_denied(&mut report, pid);
+                continue;
+            }
+            if elves_core::windows_integration::wait_for_process_exit(pid, Duration::from_secs(2)) {
+                report.closed_managers.push(pid);
+            } else {
+                report.still_running_clients.push(pid);
+            }
+        }
+
+        // 延迟到代理管理器退出后再按需创建 10 秒短期随机关闭令牌，并在处理多个客户端临近过期时自动刷新，
+        // 避免慢管理器退出或前序客户端等待导致令牌在发送给目标客户端前过期。
+        let mut close_token = None;
+
+        // 再关闭 Elves 桌面客户端：新版客户端核验魔数与短期随机令牌后会先解绑服务 Job、销毁窗口再自行退出；
+        // 旧版客户端如正持有存活 `--harness-service` 的 Job，仅先关闭/隐藏其可见窗口，避免强杀连带硬杀服务端。
+        for target in plan.clients {
+            let pid = target.process_id;
+            let token_nonce = ensure_fresh_installer_close_token(
+                &directory,
+                &mut close_token,
+                INSTALLER_CLOSE_TOKEN_MIN_REMAINING,
+            );
+            match elves_core::windows_integration::request_installer_client_close_with_token(
+                pid,
+                token_nonce,
+                3_000,
+            ) {
+                InstallerCloseRequestStatus::Acknowledged => {
+                    if elves_core::windows_integration::wait_for_process_exit(
+                        pid,
+                        Duration::from_secs(5),
+                    ) {
+                        report.closed_clients.push(pid);
+                        continue;
+                    }
+                    let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
+                    if elves_core::windows_integration::terminate_process_status(pid)
+                        == ProcessAccessStatus::AccessDenied
+                    {
+                        record_access_denied(&mut report, pid);
+                        continue;
+                    }
+                    if elves_core::windows_integration::wait_for_process_exit(
+                        pid,
+                        Duration::from_secs(2),
+                    ) {
+                        report.closed_clients.push(pid);
+                    } else {
+                        report.still_running_clients.push(pid);
+                    }
+                    continue;
+                }
+                InstallerCloseRequestStatus::AccessDenied => {
+                    record_access_denied(&mut report, pid);
+                    continue;
+                }
+                InstallerCloseRequestStatus::NotHandled => {}
+            }
+
+            let (posted, post_denied) =
+                elves_core::windows_integration::post_close_to_visible_process_windows_status(pid);
+            if post_denied {
+                record_access_denied(&mut report, pid);
+                continue;
+            }
+            if posted > 0 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
+
+            if target.owns_live_harness_service || !target.confirmed_non_service {
+                report.hidden_legacy_clients.push(pid);
+            } else {
+                if elves_core::windows_integration::terminate_process_status(pid)
+                    == ProcessAccessStatus::AccessDenied
+                {
+                    record_access_denied(&mut report, pid);
+                    continue;
+                }
+                if elves_core::windows_integration::wait_for_process_exit(
+                    pid,
+                    Duration::from_secs(2),
+                ) {
+                    report.closed_clients.push(pid);
+                } else {
+                    report.still_running_clients.push(pid);
+                }
+            }
+        }
+        drop(close_token);
+
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "harness.installer_stop_clients",
+            json!({
+                "closedClients": report.closed_clients,
+                "closedManagers": report.closed_managers,
+                "hiddenLegacyClients": report.hidden_legacy_clients,
+                "stillRunningClients": report.still_running_clients,
+                "elevationRequired": report.elevation_required,
+                "accessDeniedPids": report.access_denied_pids,
+            }),
+        );
+        report
     }
 }
 
@@ -413,9 +1006,35 @@ pub async fn ensure_running() -> anyhow::Result<()> {
         None
     };
     #[cfg(windows)]
-    let mut owned_job = if let Some(child) = child.as_mut() {
+    struct StartupOwnedJobGuard {
+        armed: bool,
+    }
+
+    #[cfg(windows)]
+    impl Drop for StartupOwnedJobGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let taken = owned_service_job_slot()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take_on_startup_failure();
+                drop(taken);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let mut startup_job_guard = if let Some(child) = child.as_mut() {
         match remote_service_job(child) {
-            Ok(job) => Some(job),
+            Ok(job) => {
+                // Job 创建后立即写入全局状态：若安装器已在启动窗口期触发解绑（detached == true），
+                // register 会立刻清除 KILL_ON_JOB_CLOSE，彻底消除启动期强杀服务端的竞态。
+                owned_service_job_slot()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .register(job);
+                Some(StartupOwnedJobGuard { armed: true })
+            }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -429,11 +1048,8 @@ pub async fn ensure_running() -> anyhow::Result<()> {
     while Instant::now() < deadline {
         if active_endpoint(&directory).await?.is_some() {
             #[cfg(windows)]
-            if let Some(job) = owned_job.take() {
-                *OWNED_SERVICE_JOB
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(job);
+            if let Some(guard) = startup_job_guard.as_mut() {
+                guard.armed = false;
             }
             return Ok(());
         }
@@ -708,9 +1324,7 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-fn remote_service_job(
-    child: &std::process::Child,
-) -> anyhow::Result<std::os::windows::io::OwnedHandle> {
+fn remote_service_job(child: &std::process::Child) -> anyhow::Result<ProcessJob> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
@@ -736,7 +1350,31 @@ fn remote_service_job(
         )?;
         AssignProcessToJobObject(handle, HANDLE(child.as_raw_handle()))?;
     }
-    Ok(job)
+    Ok(ProcessJob(job))
+}
+
+#[cfg(windows)]
+fn clear_job_kill_on_close(job: &ProcessJob) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // 清除 KILL_ON_JOB_CLOSE，允许客户端先退出，同时保留已运行的 `--harness-service` 给安装器优雅关停。
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    unsafe {
+        SetInformationJobObject(
+            HANDLE(job.0.as_raw_handle()),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+        .context("无法解除 Harness 后台生命周期绑定")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1286,5 +1924,287 @@ mod tests {
         assert!(acquire_service_lock(directory.path()).unwrap().is_some());
         assert!(std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok());
         assert!(std::net::TcpListener::bind(("127.0.0.1", endpoint.port)).is_ok());
+    }
+
+    #[test]
+    fn command_line_flag_detection_respects_quotes_and_token_boundaries() {
+        assert!(command_line_has_flag(
+            r#""C:\Program Files\Elves\elves.exe" --harness-service"#,
+            "--harness-service"
+        ));
+        assert!(command_line_has_flag(
+            r#""C:\Elves\elves.exe" --proxy-service --extra"#,
+            "--proxy-service"
+        ));
+        assert!(command_line_has_flag(
+            r#"elves.exe --shutdown-mode=uninstall --prepare-shutdown"#,
+            "--shutdown-mode"
+        ));
+        assert!(!command_line_has_flag(
+            r#""C:\Users\demo --harness-service\elves.exe""#,
+            "--harness-service"
+        ));
+        assert!(!command_line_has_flag(
+            r#""C:\Program Files\Elves\elves.exe" --harness-service-extra"#,
+            "--harness-service"
+        ));
+        assert!(!command_line_has_flag(
+            r#""C:\Program Files\Elves\elves.exe""#,
+            "--harness-service"
+        ));
+    }
+
+    #[test]
+    fn installer_client_classification_separates_clients_from_services_and_codex_elves() {
+        let candidate =
+            |pid, ppid, exe: &str, cmd: Option<&str>, threads, access_denied| ClientProcessCandidate {
+                process_id: pid,
+                parent_process_id: ppid,
+                exe_file: exe.to_owned(),
+                command_line: cmd.map(ToOwned::to_owned),
+                thread_count: threads,
+                access_denied,
+            };
+        let known_harness = HashSet::from([300]);
+        let known_proxy = HashSet::from([400, 502]);
+
+        let plan = classify_installer_client_targets(
+            100,
+            &known_harness,
+            &known_proxy,
+            [
+                // 当前安装 helper、无关进程、旧版 CodexElves 和无线程错误快照均不纳入关闭目标。
+                candidate(100, 1, "elves.exe", Some("elves.exe --stop-clients"), 4, false),
+                candidate(101, 1, "elves-shutdown-helper.exe", None, 4, false),
+                candidate(102, 1, "codex-elves.exe", Some("codex-elves.exe"), 8, false),
+                candidate(103, 1, "codex-elves-manager.exe", None, 6, false),
+                candidate(104, 1, "elves.exe", Some("elves.exe"), 0, false),
+                // 正常运行的客户端（其拉起了 300 号 --harness-service）。
+                candidate(200, 1, "ELVES.EXE", Some(r#""C:\Elves\elves.exe""#), 20, false),
+                // 另一个未拉起服务端的客户端进程。
+                candidate(201, 1, "elves.exe", Some(r#""C:\Elves\elves.exe""#), 10, false),
+                // 读不到命令行的未知 elves.exe，需保守标记 confirmed_non_service = false。
+                candidate(202, 1, "elves.exe", None, 5, false),
+                // 服务端、代理服务与其他安装 helper 绝不能当成客户端提前关闭。
+                candidate(
+                    300,
+                    200,
+                    "elves.exe",
+                    Some(r#""C:\Elves\elves.exe" --harness-service"#),
+                    12,
+                    false,
+                ),
+                candidate(
+                    301,
+                    200,
+                    "elves.exe",
+                    Some(r#""C:\Elves\elves.exe" --harness-service"#),
+                    8,
+                    false,
+                ),
+                candidate(400, 200, "elves.exe", None, 6, false),
+                candidate(
+                    401,
+                    200,
+                    "elves.exe",
+                    Some(r#""C:\Elves\elves.exe" --proxy-service"#),
+                    6,
+                    false,
+                ),
+                candidate(
+                    402,
+                    1,
+                    "elves.exe",
+                    Some(r#""C:\Elves\elves.exe" --prepare-shutdown"#),
+                    2,
+                    false,
+                ),
+                // 独立代理管理器窗口应关闭；但由 elves-manager.exe 承载的 --proxy-service 或已知代理服务须排除。
+                candidate(
+                    500,
+                    200,
+                    "elves-manager.exe",
+                    Some(r#""C:\Elves\elves-manager.exe""#),
+                    15,
+                    false,
+                ),
+                candidate(
+                    501,
+                    200,
+                    "elves-manager.exe",
+                    Some(r#""C:\Elves\elves-manager.exe" --proxy-service"#),
+                    6,
+                    false,
+                ),
+                candidate(502, 200, "elves-manager.exe", None, 6, false),
+                // 高权限运行中的客户端触发 access_denied，需记录供安装器按需提权。
+                candidate(600, 1, "elves.exe", None, 10, true),
+            ],
+        );
+
+        assert_eq!(plan.managers, vec![500]);
+        assert_eq!(plan.access_denied_pids, vec![600]);
+        assert_eq!(
+            plan.clients,
+            vec![
+                ClientShutdownTarget {
+                    process_id: 200,
+                    owns_live_harness_service: true,
+                    confirmed_non_service: true,
+                },
+                ClientShutdownTarget {
+                    process_id: 201,
+                    owns_live_harness_service: false,
+                    confirmed_non_service: true,
+                },
+                ClientShutdownTarget {
+                    process_id: 202,
+                    owns_live_harness_service: false,
+                    confirmed_non_service: false,
+                },
+                ClientShutdownTarget {
+                    process_id: 600,
+                    owns_live_harness_service: false,
+                    confirmed_non_service: false,
+                },
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detaching_service_job_keeps_child_alive_after_job_handle_closes() {
+        let mut child = elves_core::process::hidden_command("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = remote_service_job(&child).unwrap();
+        clear_job_kill_on_close(&job).unwrap();
+        drop(job);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "解除 KILL_ON_JOB_CLOSE 后关闭 Job 句柄不能误杀后台服务进程"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_service_job_state_detaches_immediately_when_registered_after_detach() {
+        let mut child = elves_core::process::hidden_command("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut state = OwnedServiceJobState::default();
+        // 模拟安装器在服务启动窗口期内先调用 detach，随后 ensure_running 才将刚创建的 Job 写入状态。
+        assert!(state.detach());
+        assert!(!state.owns());
+        let job = remote_service_job(&child).unwrap();
+        state.register(job);
+        assert!(!state.owns());
+        assert!(state.take_on_startup_failure().is_none());
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "启动窗口期先 detach 后 register 时必须立即清除 KILL_ON_JOB_CLOSE，不得强杀后台服务"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn client_shutdown_report_highlights_elevation_required() {
+        let report = ClientShutdownReport {
+            elevation_required: true,
+            access_denied_pids: vec![1234, 5678],
+            ..ClientShutdownReport::default()
+        };
+        let lines = report.summary_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("管理员权限") && line.contains("1234、5678"))
+        );
+        assert_eq!(ClientShutdownReport::ELEVATION_REQUIRED_EXIT_CODE, 740);
+    }
+
+    #[test]
+    fn other_windows_session_filter_skips_cross_session_and_keeps_same_session() {
+        assert!(should_skip_other_session(Some(1), Some(2)));
+        assert!(should_skip_other_session(Some(2), Some(0)));
+        assert!(!should_skip_other_session(Some(1), Some(1)));
+        assert!(!should_skip_other_session(Some(1), None));
+        assert!(!should_skip_other_session(None, Some(2)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_fresh_installer_close_token_creates_reuses_and_refreshes_near_expiry() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut slot = None;
+
+        let first = ensure_fresh_installer_close_token(
+            directory.path(),
+            &mut slot,
+            INSTALLER_CLOSE_TOKEN_MIN_REMAINING,
+        );
+        assert!(first > 0);
+        assert!(slot.is_some());
+        assert!(
+            elves_core::windows_integration::verify_installer_close_token_in(
+                directory.path(),
+                first as isize
+            )
+        );
+
+        // 未临近过期时直接复用原令牌。
+        let reused = ensure_fresh_installer_close_token(
+            directory.path(),
+            &mut slot,
+            INSTALLER_CLOSE_TOKEN_MIN_REMAINING,
+        );
+        assert_eq!(reused, first);
+
+        // 模拟临近过期（要求剩余时间 >= 全部 TTL）时触发自动刷新，替换旧 nonce。
+        let refreshed = ensure_fresh_installer_close_token(
+            directory.path(),
+            &mut slot,
+            Duration::from_millis(elves_core::windows_integration::INSTALLER_CLOSE_TOKEN_TTL_MS),
+        );
+        assert!(refreshed > 0);
+        assert_ne!(refreshed, first);
+        assert!(
+            elves_core::windows_integration::verify_installer_close_token_in(
+                directory.path(),
+                refreshed as isize
+            )
+        );
+        assert!(
+            !elves_core::windows_integration::verify_installer_close_token_in(
+                directory.path(),
+                first as isize
+            )
+        );
     }
 }

@@ -16,6 +16,61 @@ use crate::storage::{self, Domain};
 
 const MAX_JSON: u64 = 64 * 1024 * 1024;
 const DONE: &str = storage::COMPLETION_MARKER;
+/// 安装器刚结束残余 Elves 进程后，Windows 内核释放文件句柄与映像映射存在短暂窗口；
+/// 对共享/锁占用冲突按 3 秒总预算做指数退避重试，非占用类错误（如权限拒绝）立即失败。
+const TRANSIENT_CONFLICT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+const TRANSIENT_CONFLICT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+const TRANSIENT_CONFLICT_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn retry_on_transient_conflict<T, E, F, P>(
+    budget: std::time::Duration,
+    mut should_retry: P,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    P: FnMut(&E) -> bool,
+{
+    let deadline = std::time::Instant::now() + budget;
+    let mut delay = TRANSIENT_CONFLICT_INITIAL_DELAY;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if !should_retry(&error) {
+                    return Err(error);
+                }
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(delay.min(remaining));
+                delay = delay.saturating_mul(2).min(TRANSIENT_CONFLICT_MAX_DELAY);
+            }
+        }
+    }
+}
+
+fn is_transient_lock_conflict(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+#[cfg(windows)]
+fn is_transient_move_conflict(error: &windows::core::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+    };
+    use windows::core::HRESULT;
+
+    let code = error.code();
+    code == HRESULT::from_win32(ERROR_SHARING_VIOLATION.0)
+        || code == HRESULT::from_win32(ERROR_LOCK_VIOLATION.0)
+        || code == HRESULT::from_win32(ERROR_USER_MAPPED_FILE.0)
+}
 
 // 迁移不能像普通 Value 解析那样静默接受重复键，否则重复会话/请求身份会在校验前丢失。
 struct CheckedValue;
@@ -179,15 +234,24 @@ fn sync_parent(path: &Path) -> anyhow::Result<()> {
 fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
     ensure!(regular(source)?, "安装暂存文件缺失");
     let parent = target.parent().context("安装目标缺少父目录")?;
-    std::fs::create_dir_all(parent)?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
     let temp = parent.join(format!(".elves-upgrade-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> anyhow::Result<()> {
-        let mut from = File::open(source)?;
+        let mut from = File::open(source)
+            .with_context(|| format!("无法读取安装暂存文件 {}", source.display()))?;
         let mut to = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)?;
-        std::io::copy(&mut from, &mut to)?;
+            .open(&temp)
+            .with_context(|| {
+                format!(
+                    "无法写入目标目录 {}（请确认目录写入权限或关闭占用程序）",
+                    parent.display()
+                )
+            })?;
+        std::io::copy(&mut from, &mut to)
+            .with_context(|| format!("写入临时文件失败 {}", temp.display()))?;
         to.flush()?;
         to.sync_all()?;
         drop(to);
@@ -200,16 +264,27 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
             use windows::core::PCWSTR;
             let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
             let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(from.as_ptr()),
-                    PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            retry_on_transient_conflict(
+                TRANSIENT_CONFLICT_RETRY_BUDGET,
+                is_transient_move_conflict,
+                || unsafe {
+                    MoveFileExW(
+                        PCWSTR(from.as_ptr()),
+                        PCWSTR(to.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "无法替换目标文件 {}（请确认目录写入权限或文件未被占用）",
+                    target.display()
                 )
-            }?;
+            })?;
         }
         #[cfg(not(windows))]
-        std::fs::rename(&temp, target)?;
+        std::fs::rename(&temp, target)
+            .with_context(|| format!("无法替换目标文件 {}", target.display()))?;
         sync_parent(target)
     })();
     if result.is_err() {
@@ -227,8 +302,12 @@ fn lock(directory: &Path, name: &str) -> anyhow::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    file.try_lock_exclusive()
-        .with_context(|| format!("Harness 尚有使用者，不能开始安装迁移：{name}"))?;
+    retry_on_transient_conflict(
+        TRANSIENT_CONFLICT_RETRY_BUDGET,
+        is_transient_lock_conflict,
+        || file.try_lock_exclusive(),
+    )
+    .with_context(|| format!("Harness 尚有使用者，不能开始安装迁移：{name}"))?;
     Ok(file)
 }
 
@@ -1566,6 +1645,78 @@ mod tests {
                 staged: "a".into(),
             };
             assert!(pending.target(&operation).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn transient_conflict_retry_waits_for_lock_release_and_skips_non_conflict_errors() {
+        // 1. 共享/占用冲突重试并在短暂延迟后成功。
+        let mut attempts = 0usize;
+        let value = retry_on_transient_conflict(
+            std::time::Duration::from_millis(500),
+            is_transient_lock_conflict,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "temporarily locked",
+                    ))
+                } else {
+                    Ok("acquired")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(value, "acquired");
+        assert_eq!(attempts, 3);
+
+        // 2. 非冲突错误（例如权限拒绝）必须立即失败，不空等重试预算。
+        let mut denied_attempts = 0usize;
+        let denied = retry_on_transient_conflict(
+            std::time::Duration::from_secs(2),
+            is_transient_lock_conflict,
+            || -> Result<(), std::io::Error> {
+                denied_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            },
+        );
+        assert!(denied.is_err());
+        assert_eq!(denied_attempts, 1);
+
+        // 3. 真实独占锁在后台短暂释放后，lock() 能成功接管。
+        let directory = tempfile::tempdir().unwrap();
+        let holder = lock(directory.path(), "transient.lock").unwrap();
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        let acquired = lock(directory.path(), "transient.lock").unwrap();
+        drop(acquired);
+        release_thread.join().unwrap();
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+                ERROR_USER_MAPPED_FILE,
+            };
+            use windows::core::{Error as WinError, HRESULT};
+            assert!(is_transient_move_conflict(&WinError::from_hresult(
+                HRESULT::from_win32(ERROR_SHARING_VIOLATION.0)
+            )));
+            assert!(is_transient_move_conflict(&WinError::from_hresult(
+                HRESULT::from_win32(ERROR_LOCK_VIOLATION.0)
+            )));
+            assert!(is_transient_move_conflict(&WinError::from_hresult(
+                HRESULT::from_win32(ERROR_USER_MAPPED_FILE.0)
+            )));
+            assert!(!is_transient_move_conflict(&WinError::from_hresult(
+                HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+            )));
         }
     }
 }
