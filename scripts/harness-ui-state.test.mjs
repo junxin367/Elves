@@ -27283,3 +27283,109 @@ test("流式与后台重读边界防闪烁：定时消息保菜单原位更新�
   assert.match(toolsSrc, /renderedSymbolMarkup\s*!==\s*nextSymbolMarkup/);
   assert.match(toolsSrc, /p\.repos\?\.clear\(\)/);
 });
+
+test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AGY/Codex/Claude 统一）且不影响侧边会话与手机整页", async () => {
+  const makeNode = (tag = "div") => {
+    const classes = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(), hidden: false, disabled: false, textContent: "", title: "", dataset: {}, children: [],
+      classList: {
+        toggle(name, force) { if (force === undefined) classes.has(name) ? classes.delete(name) : classes.add(name); else if (force) classes.add(name); else classes.delete(name); },
+        add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, has(name) { return classes.has(name); },
+      },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      removeAttribute(name) { attrs.delete(name); },
+      replaceChildren(...items) { this.children = items; },
+      append(...items) { this.children.push(...items); },
+      querySelector() { return null; },
+    };
+    return node;
+  };
+  const element = (tag, className = "", text = "") => {
+    const n = makeNode(tag);
+    if (className) n.className = className;
+    if (text) n.textContent = text;
+    return n;
+  };
+  const nodes = new Map([
+    [".workspace", makeNode("div")], ["#open-sidebar", makeNode("button")], ["#connection-state", makeNode("button")],
+    ["#open-session-tools", makeNode("button")], ["#related-session-back", makeNode("button")],
+    ["#related-session-model", makeNode("span")], ["#related-session-readonly-badge", makeNode("span")],
+    ["#composer", makeNode("form")], ["#thread-ownership", makeNode("div")],
+    ["#side-thread-expired", makeNode("div")], ["#pending-area", makeNode("div")],
+  ]);
+  let display = null;
+  const ctx = vm.createContext({
+    JSON, String, Map, Set,
+    $: sel => nodes.get(sel) || null,
+    element,
+    session: { device: { id: "dev-1", createdAtMs: 1 }, readOnly: false },
+    selectedId: "", thread: null, relatedSessionView: null, relatedThreadViews: new Map(),
+    relatedBackPending: false, relatedExitTransition: null, workspaceSidePanel: true,
+    normalizeRelatedView: v => v, validRelatedThreadId: () => true,
+    rememberRelatedView: (id, kind, parent, name) => ({ threadId: id, kind, parentThreadId: parent, name }),
+    setRelatedSessionView(v) { this.relatedSessionView = v; },
+    syncSideThreadPresence() {}, sideThreadExpired: () => false, threadOwnedElsewhere: () => false,
+    syncSideThreadUnread() {}, sessionMenu: null, syncRelatedSidebarLayout: null, scheduleRelatedSessionCheck() {},
+    currentThreadDisplay: () => display,
+    transcriptModelName: id => id,
+    effortLabels: { high: "高", xhigh: "极高", max: "Max" },
+  });
+  vm.runInContext([
+    sourceSection("function syncRelatedModelDisplay(", "function renderOutcomeMarker("),
+    sourceSection("function syncRelatedSessionLayout()", "function finishRelatedSessionExit("),
+  ].join("\n"), ctx);
+
+  // 1) PC 右侧只读子代理（AGY / Codex / Claude 统一）：恢复只读标识与模型/思考深度
+  for (const sample of [
+    { id: "antigravity-agent-p__c", model: "gemini-4-neon", effort: "xhigh", label: "极高" },
+    { id: "codex-sub-1", model: "gpt-5.4", effort: "high", label: "高" },
+    { id: "claude-agent-p-1", model: "claude-opus-4-6", effort: "max", label: "Max" },
+  ]) {
+    ctx.workspaceSidePanel = true;
+    ctx.selectedId = sample.id;
+    ctx.thread = { id: sample.id, viewKind: "subagent", readOnly: true, parentThreadId: "parent-1", model: sample.model, reasoningEffort: sample.effort };
+    ctx.relatedSessionView = { threadId: sample.id, kind: "subagent", parentThreadId: "parent-1" };
+    display = ctx.thread;
+    ctx.syncRelatedSessionLayout();
+    assert.equal(nodes.get(".workspace").classList.has("related-session-readonly"), true, sample.id);
+    assert.equal(nodes.get("#related-session-readonly-badge").hidden, false, `${sample.id} 应显示只读标识`);
+    assert.equal(nodes.get("#related-session-model").hidden, false, `${sample.id} 应显示模型与思考深度`);
+    assert.equal(nodes.get("#related-session-model").children[0].textContent, sample.model);
+    assert.equal(nodes.get("#related-session-model").children[1].textContent, sample.label);
+  }
+
+  // 2) PC 右侧可写侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
+  ctx.workspaceSidePanel = true;
+  ctx.selectedId = "side-1";
+  ctx.thread = { id: "side-1", viewKind: "side", readOnly: false, parentThreadId: "parent-1", model: "gpt-5.4", reasoningEffort: "high" };
+  ctx.relatedSessionView = { threadId: "side-1", kind: "side", parentThreadId: "parent-1" };
+  display = ctx.thread;
+  ctx.syncRelatedSessionLayout();
+  assert.equal(nodes.get(".workspace").classList.has("related-session-readonly"), false);
+  assert.equal(nodes.get("#related-session-readonly-badge").hidden, true);
+  assert.equal(nodes.get("#related-session-model").hidden, true);
+
+  // 3) 手机/Android 整页关联子代理（workspaceSidePanel = false）：保留返回按钮与模型，不显示 PC 专用只读标识
+  ctx.workspaceSidePanel = false;
+  ctx.selectedId = "antigravity-agent-p__c";
+  ctx.thread = { id: "antigravity-agent-p__c", viewKind: "subagent", readOnly: true, parentThreadId: "parent-1", model: "gemini-4-neon", reasoningEffort: "xhigh" };
+  ctx.relatedSessionView = { threadId: "antigravity-agent-p__c", kind: "subagent", parentThreadId: "parent-1" };
+  display = ctx.thread;
+  ctx.syncRelatedSessionLayout();
+  assert.equal(nodes.get("#related-session-readonly-badge").hidden, true);
+  assert.equal(nodes.get("#related-session-back").hidden, false);
+  assert.equal(nodes.get("#related-session-model").hidden, false);
+
+  // 4) 核对 shell.js 与 style.css 方案 B 结构与样式契约
+  const [shellSrc, styleSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  assert.match(shellSrc, /id="related-session-readonly-badge"[^>]*>只读子智能体<\/span>/);
+  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.conversation-header\{display:none\}/);
+  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header\{display:flex;align-items:center;gap:8px;min-height:36px/);
+  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header :is\(#thread-title,#thread-path\)\{display:none!important\}/);
+});

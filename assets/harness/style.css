@@ -2101,6 +2101,19 @@ html[data-workspace-side-panel=true] .remote-shell>.main-navigation{display:none
 /* 仅 PC 侧边 iframe 穿透到父页面同一背景；手机关联整页仍保留原有不透明过渡底色。 */
 html[data-workspace-side-panel=true],html[data-workspace-side-panel=true] body,html[data-workspace-side-panel=true] .workspace.related-session-view>.conversation{background:transparent}
 html[data-workspace-side-panel=true] .conversation-header{display:none}
+/* 用户确认 PC 右侧只读子代理标签页采用 36px 极简单行元信息条（方案 B），覆盖 AGY / Codex / Claude 全部实例：
+   不重复外层标签已有的名称与工作路径，左侧按 1em 实例图标 + 模型/思考深度 + 异常标记排布，右侧固定显示“只读子智能体”；
+   可写侧边会话继续隐藏顶栏并保留底部模型选择器，手机/Android 整页关联子代理沿用原顶栏与返回按钮。 */
+.related-session-readonly-badge{display:none}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 14px;border-bottom:1px solid var(--line);background:transparent}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header .thread-heading,
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header .thread-title-line{display:contents}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header :is(#thread-title,#thread-path){display:none!important}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header #thread-backend-icon{order:1;flex:0 0 1rem;width:1rem;height:1rem}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header #related-session-model{order:2;flex:0 1 auto;justify-content:flex-start;max-width:none;font-size:var(--menu-search-font-size,.85714rem);color:var(--text-secondary)}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header #related-session-model .related-session-model-effort{color:var(--muted)}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header #thread-state{order:3;flex:0 0 auto}
+html[data-workspace-side-panel=true] .workspace.related-session-readonly .conversation-header .related-session-readonly-badge:not([hidden]){display:inline-flex;align-items:center;order:4;margin-inline-start:auto;flex:0 0 auto;font-size:var(--menu-description-font-size,.78571rem);line-height:1.3;white-space:nowrap}
 /* 用户要求独立窗口只去除左侧列表；完整标题、编辑区、会话菜单和右侧多标签保持普通页面行为。 */
 html[data-session-window=true] .workspace{--sidebar-layout-width:0px;grid-template-columns:minmax(0,1fr)}
 html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true] .sidebar-backdrop,html[data-session-window=true] #open-sidebar{display:none!important}

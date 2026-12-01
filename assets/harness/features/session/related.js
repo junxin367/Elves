@@ -89,6 +89,11 @@ export function syncRelatedSessionLayout() {
   sessionMenu?.setCovered?.(!!view || !!relatedExitTransition);
   const back = $("#related-session-back");
   if (back) { back.hidden = !view; back.disabled = relatedBackPending; }
+  // 用户确认 PC 右侧只读子代理标签页保留 36px 极简单行元信息条（方案 B），右侧显示只读标识；
+  // 手机/Android 整页关联子代理及可写侧边会话保持隐藏，不影响其原有顶栏布局。
+  const readonlyBadge = $("#related-session-readonly-badge");
+  if (readonlyBadge)
+    readonlyBadge.hidden = !(typeof workspaceSidePanel === "boolean" && workspaceSidePanel && view?.kind === "subagent");
   syncRelatedModelDisplay();
   const expired = sideThreadExpired();
   const composer = $("#composer");

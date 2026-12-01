@@ -13,7 +13,7 @@ import { sessionStatusPresentation } from "../../session-status.js";
 import { focusPromptEnd } from "../composer/prompt-editor.js";
 
 // 用户要求 PC 子会话参照侧边会话使用右侧标签内的独立页面；外层标签已提供名称，
-// 因此面板内隐藏整段顶部信息、主侧栏与返回入口，子智能体仍沿用原生只读限制。
+// 可写侧边会话隐藏整段顶部信息，只读子智能体保留 36px 极简单行元信息条（实例图标、模型/思考深度、只读标识）并继续隐藏标题、路径、主侧栏与返回入口。
 // 用户要求正文文件交给外层同级标签，不覆盖本面板或嵌套标签栏；手机普通关联会话页不使用此标记。
 export const workspaceSidePanel = location.pathname === "/side-thread";
 // 按页面地址标记独立会话窗口或 PC 侧边面板模式，样式据此隐藏侧栏等区域。
