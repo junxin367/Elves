@@ -87,7 +87,7 @@ export function renderItem(item, previous, inActivity = false, running = false) 
   }
   if (isSubagentItem(item)) return renderSubagentItem(item, previous, running);
   const questionReplies = claudeQuestionReplies(item);
-  if (questionReplies) return renderClaudeQuestionReply(questionReplies, previous);
+  if (questionReplies) return renderClaudeQuestionReply(questionReplies, previous, item.source);
   if (transcriptEventTypes.has(item.type)) return renderTranscriptEvent(item, previous);
   const reconnect = item.type === "error" && typeof item.message === "string"
     ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i) : null;

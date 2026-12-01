@@ -248,7 +248,7 @@ export function renderMessages(keepScroll = true) {
       if (isSubagentItem(item) && ["wait", "wait_agent"].includes(subagentTool(item))) continue;
       if (item.type === "reasoning" && !reasoningPreviewText(item) && !(turnRunning && item === turnItems.at(-1))) continue;
       if (["agentMessage", "plan"].includes(item.type) && !textContent(item).trim()) continue;
-      // 已回答的 Claude 提问是用户发出的回复，与用户消息一样在原位置单独显示，不并入折叠的工作分组。
+      // 已回答的 Claude 与 Antigravity 提问是用户发出的回复，与用户消息一样在原位置单独显示，不并入折叠的工作分组。
       if (item.type === "userMessage" || transcriptEventTypes.has(item.type) || claudeQuestionReplies(item)) {
         flushActivity(); content.push({ item });
       }

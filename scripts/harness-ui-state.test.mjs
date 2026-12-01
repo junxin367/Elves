@@ -19001,19 +19001,19 @@ test("Claude 实时问答等待不继续显示工具运行计时", () => {
 });
 
 test("Claude 实时多问复用问答输入，完整发送选项及自由回答，缺答时保留草稿", () => {
-  const make = (tag, textContent = "") => ({ tag, textContent, children: [], attributes: {},
+  const make = (tag, className = "", textContent = "") => ({ tag, className, textContent, children: [], attributes: {}, dataset: {}, disabled: false,
     append(...items) { this.children.push(...items); },
     setAttribute(key, value) { this.attributes[key] = value; } });
   const answers = [], notices = [], draft = new Map();
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
     requestThreadId: "claude-question",
     request: { params: { questions: [
-      { id: "branch", question: "选择分支？", options: [{ label: "test" }, { label: "pre-production" }] },
+      { id: "branch", header: "分支", question: "选择分支？", options: [{ label: "test", description: "测试环境" }, { label: "pre-production", description: "预发环境" }] },
       { id: "master", question: "主分支怎么处理？", options: [{ label: "master" }, { label: "跳过" }] },
     ] } },
     card: make("section"), actions: make("div"),
-    element: (tag, _className, text) => make(tag, text),
-    button: (text, _label, action) => Object.assign(make("button", text), { action }),
+    element: (tag, className, text) => make(tag, className, text),
+    button: (text, _label, action, className) => Object.assign(make("button", className, text), { action }),
     blockingApprovalDraft: () => draft, isClaude: () => true,
     reply: (action, value) => answers.push({ action, value }),
     notice: text => notices.push(text),
@@ -19021,13 +19021,18 @@ test("Claude 实时多问复用问答输入，完整发送选项及自由回答�
   const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput") {',
     '    } else if (request.method === "item/permissions/requestApproval") {');
   nodeVm.runInContext(`{${source.slice(source.indexOf("{") + 1)}}`, context);
-  const [first, second] = context.card.children, submit = context.actions.children[0];
-  first.children[0].children[1].action();
+  const [first, second] = context.card.children, submit = context.actions.children.at(-1);
+  // 题干头展示原生 header 分类标签，选项卡片展示原生 description 且不截断。
+  assert.equal(first.children[0].children[0].textContent, "分支");
+  const firstChoices = first.children[1];
+  const secondInput = second.children[2];
+  firstChoices.children[1].action();
+  assert.equal(firstChoices.children[1].attributes["aria-pressed"], "true");
   submit.action();
   assert.equal(answers.length, 0);
   assert.equal(notices[0], "请回答所有问题");
-  second.children[1].value = "保留 master，自定义回答";
-  second.children[1].oninput();
+  secondInput.value = "保留 master，自定义回答";
+  secondInput.oninput();
   submit.action();
   assert.equal(answers.length, 1);
   assert.equal(answers[0].action, "answer");
@@ -19054,13 +19059,16 @@ test("Claude 补齐多选显示不清除问答草稿，新问题和已提交状�
   assert.equal(context.blockingApprovalDraft("thread", request).get("q"), "A");
   request.params.nativeQuestion.state = "submitted";
   assert.notEqual(context.blockingApprovalIdentity("thread", request), identity);
+  assert.equal(context.blockingApprovalDraft("thread", request).get("q"), "A",
+    "Claude 问答进入 submitted 锁定态时必须原位保留用户已选草稿，不得清空成空白表单");
   request.params.nativeQuestion.state = "waiting";
   request.id = request.params.nativeQuestion.id = "native-question-two";
   assert.notEqual(context.blockingApprovalIdentity("thread", request), identity);
+  assert.equal(context.blockingApprovalDraft("thread", request).get("q"), undefined, "新问答不得串用旧草稿");
 });
 
-test("Antigravity 原生选项提问只显示选项，提交 optionId 并保留选择状态", () => {
-  const make = (tag, textContent = "") => ({ tag, textContent, children: [], attributes: {}, dataset: {},
+test("Antigravity 原生选项提问只显示选项并明示边界，提供取消按钮并提交 optionId", () => {
+  const make = (tag, className = "", textContent = "") => ({ tag, className, textContent, children: [], attributes: {}, dataset: {}, disabled: false,
     append(...items) { this.children.push(...items); },
     setAttribute(key, value) { this.attributes[key] = value; } });
   const answers = [], notices = [], draft = new Map();
@@ -19071,8 +19079,8 @@ test("Antigravity 原生选项提问只显示选项，提交 optionId 并保留�
       options: [{ value: "branch_main", label: "主分支" }, { value: "branch_dev", label: "开发分支" }],
     }] } },
     card: make("section"), actions: make("div"),
-    element: (tag, _className, text) => make(tag, text),
-    button: (text, _label, action) => Object.assign(make("button", text), { action }),
+    element: (tag, className, text) => make(tag, className, text),
+    button: (text, _label, action, className) => Object.assign(make("button", className, text), { action }),
     blockingApprovalDraft: () => draft, isClaude: () => false,
     reply: (action, value) => answers.push({ action, value }),
     notice: text => notices.push(text),
@@ -19080,8 +19088,12 @@ test("Antigravity 原生选项提问只显示选项，提交 optionId 并保留�
   const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput") {',
     '    } else if (request.method === "item/permissions/requestApproval") {');
   nodeVm.runInContext(`{${source.slice(source.indexOf("{") + 1)}}`, context);
-  const label = context.card.children[0], choices = label.children[0], submit = context.actions.children[0];
-  assert.equal(label.children.length, 1, "ACP 不接受自由文本，不显示输入框");
+  const field = context.card.children[0], choices = field.children[1], hint = field.children[2];
+  const [cancel, submit] = context.actions.children;
+  assert.equal(field.children.some(child => child.tag === "input" || child.tag === "textarea"), false, "ACP 不接受自由文本，不显示输入框");
+  assert.match(hint.textContent, /仅支持选择 Antigravity 提供的选项/);
+  assert.equal(cancel.textContent, "取消");
+  assert.equal(submit.textContent, "提交回答");
   submit.action();
   assert.equal(answers.length, 0);
   assert.equal(notices[0], "请回答所有问题");
@@ -19093,12 +19105,16 @@ test("Antigravity 原生选项提问只显示选项，提交 optionId 并保留�
   assert.deepEqual(JSON.parse(JSON.stringify(answers[0])), {
     action: "answer", value: { response: { answers: { interaction_1: { answers: ["branch_dev"] } } } },
   });
+  cancel.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(answers[1])), {
+    action: "answer", value: { response: { skip: true } },
+  });
 });
 
 function elicitationFormHarness(questions) {
   const nodes = [], answers = [], notices = [], draft = new Map();
   const element = (tag, className = "", textContent = "") => {
-    const node = { tag, className, textContent, children: [], attributes: {}, disabled: false,
+    const node = { tag, className, textContent, children: [], attributes: {}, dataset: {}, disabled: false,
       append(...items) { this.children.push(...items); },
       setAttribute(key, value) { this.attributes[key] = value; } };
     nodes.push(node); return node;
@@ -19120,38 +19136,162 @@ function elicitationFormHarness(questions) {
     const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {',
       '    } else if (request.method === "item/tool/requestUserInput") {');
     rawVm.runInContext(`{${source.slice(source.indexOf("{") + 1)}}`, context);
-    return { card: context.card, actions: context.actions };
+    const submit = context.actions.children.find(node => node.textContent === "提交回答");
+    const decline = context.actions.children.find(node => node.textContent === "拒绝回答");
+    const cancel = context.actions.children.find(node => node.textContent === "取消问答");
+    return { card: context.card, actions: context.actions, submit, decline, cancel };
   };
   return { context, nodes, answers, notices, draft, render };
 }
 
-test("AGY 表单按原始字段分题发送单选、多选和自由回答，重复渲染保留草稿", () => {
+test("AGY 表单按原始字段分题发送单选、多选和自由回答，统一右对齐按钮顺序并保留草稿", () => {
   const h = elicitationFormHarness([
     { id: "field-a", question: "分支", kind: "singleSelect", options: [{ value: "a", label: "主分支" }, { value: "b", label: "开发分支" }] },
     { id: "field-b", question: "验证", kind: "multiSelect", options: [{ value: "1", label: "编译,检查" }, { value: "2", label: "测试" }] },
     { id: "custom", question: "其他说明", kind: "string" },
     { id: "optional", question: "可留空", kind: "string" },
   ]);
-  let { card, actions } = h.render();
+  let { card, actions, submit, decline, cancel } = h.render();
+  assert.deepEqual(actions.children.map(node => node.textContent), ["取消问答", "拒绝回答", "提交回答"],
+    "底部操作区应按次操作在左、唯一主按钮在最右统一排序");
   assert.equal(h.draft.size, 0, "没有原生默认值时不得自动选择第一项");
   card.children[0].children[1].children[1].action();
   card.children[1].children[1].children[0].action();
   card.children[1].children[1].children[1].action();
   const free = card.children[2].children[1];
   free.value = "保留历史配置"; free.oninput();
-  ({ card, actions } = h.render());
+  ({ card, actions, submit, decline, cancel } = h.render());
   assert.equal(card.children[0].children[1].children[1].attributes["aria-pressed"], "true");
   assert.equal(card.children[1].children[1].children[0].attributes["aria-pressed"], "true");
   assert.equal(card.children[2].children[1].value, "保留历史配置");
-  actions.children[0].action();
+  submit.action();
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0])), { action: "answer", value: {
     response: { action: "accept", content: { "field-a": "b", "field-b": ["1", "2"], custom: "保留历史配置" } },
   } });
-  actions.children[1].action(); actions.children[2].action();
+  decline.action(); cancel.action();
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers.slice(1))), [
     { action: "answer", value: { response: { action: "decline" } } },
     { action: "answer", value: { response: { action: "cancel" } } },
   ]);
+});
+
+test("AGY 表单将紧邻的 qN_other 融合进对应题下方，单选互斥、多选共存且按原生键分别提交", () => {
+  const h = elicitationFormHarness([
+    { id: "q1", question: "构建范围", kind: "singleSelect", options: [
+      { value: "1", label: "(Recommended) 独立客户端 — 快速编译" },
+      { value: "2", label: "完整安装包" },
+    ] },
+    { id: "q1_other", question: "Other", kind: "string", required: false },
+    { id: "q2", question: "附加检查", kind: "multiSelect", options: [
+      { value: "1", label: "前端检查" },
+      { value: "2", label: "Rust 单测" },
+    ] },
+    { id: "q2_other", question: "Other", kind: "string", required: false },
+  ]);
+  const { card, submit } = h.render();
+  assert.equal(card.children.length, 2, "配对的 q1_other / q2_other 应内嵌在对应题下，不再渲染 4 个割裂区块");
+  const q1Choices = card.children[0].children[1], q1Other = card.children[0].children[2];
+  const q2Choices = card.children[1].children[1], q2Other = card.children[1].children[2];
+  q1Choices.children[0].action();
+  assert.equal(h.draft.get("q1"), "1");
+  q1Other.value = "只要便携版"; q1Other.oninput();
+  assert.equal(h.draft.get("q1"), undefined, "单选输入 Other 时自动取消上方选项");
+  assert.equal(q1Choices.children[0].attributes["aria-pressed"], "false");
+  q2Choices.children[0].action();
+  q2Other.value = "外加手机截图"; q2Other.oninput();
+  submit.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0])), {
+    action: "answer",
+    value: { response: { action: "accept", content: { q1_other: "只要便携版", q2: ["1"], q2_other: "外加手机截图" } } },
+  });
+});
+
+test("AGY 必填单选与 qN_other 保持共存不致校验死锁，且选项展示先去重再拆分说明并保留完整 aria-label", () => {
+  const h = elicitationFormHarness([
+    { id: "q1", question: "目标平台", kind: "singleSelect", required: true, options: [
+      { value: "1", label: "(Recommended) 独立客户端 — 快速编译", description: "(Recommended) 独立客户端 — 快速编译" },
+      { value: "2", label: "安装包 (Recommended)" },
+    ] },
+    { id: "q1_other", question: "Other", kind: "string", required: false },
+  ]);
+  const { card, submit } = h.render();
+  const q1Choices = card.children[0].children[1], q1Other = card.children[0].children[2];
+  assert.equal(card.children[0].attributes["aria-required"], "true");
+  const opt0 = q1Choices.children[0];
+  assert.equal(opt0.attributes["aria-label"], "独立客户端（推荐），快速编译");
+  assert.equal(q1Choices.children[1].attributes["aria-label"], "安装包（推荐）");
+  opt0.action();
+  q1Other.value = "附加签名"; q1Other.oninput();
+  assert.equal(h.draft.get("q1"), "1", "必填单选输入 Other 时绝不可清空已选必填项造成校验死锁");
+  submit.action();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { q1: "1", q1_other: "附加签名" });
+});
+
+test("Claude 多选含逗号选项重绘不串态、不污染自由输入框，空白问答与头信息正确归一化", async () => {
+  const make = (tag, className = "", textContent = "") => ({
+    tag, className, textContent, children: [], attributes: {}, dataset: {}, disabled: false, value: "",
+    append(...items) { this.children.push(...items); },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    addEventListener(type, fn) { if (type === "click") this.action = fn; },
+  });
+  const answers = [], notices = [], draft = new Map();
+  const renderOnce = () => {
+    const context = nodeVm.createContext({
+      requestThreadId: "claude-comma",
+      request: { params: { questions: [{
+        id: "stack", question: "技术栈？", multiSelect: true,
+        options: [{ label: "React, Vue", description: "双框架" }, { label: "Rust" }],
+      }] } },
+      card: make("section"), actions: make("div"),
+      element: make, notice: text => notices.push(text),
+      blockingApprovalDraft: () => draft, isClaude: () => true,
+      reply: (action, value) => answers.push({ action, value }),
+    });
+    const source = sourceSection('    } else if (request.method === "item/tool/requestUserInput") {',
+      '    } else if (request.method === "item/permissions/requestApproval") {');
+    nodeVm.runInContext(`{${source.slice(source.indexOf("{") + 1)}}`, context);
+    return context;
+  };
+  let ctx = renderOnce();
+  const choices = ctx.card.children[0].children[1];
+  const freeInput = ctx.card.children[0].children[2];
+  choices.children[0].action();
+  freeInput.value = "保留尾空格 "; freeInput.oninput();
+  // 重绘后含 ", " 的多选选项仍应保持选中，自由输入保留原样不被拆坏。
+  ctx = renderOnce();
+  assert.equal(ctx.card.children[0].children[1].children[0].attributes["aria-pressed"], "true");
+  assert.equal(ctx.card.children[0].children[2].value, "保留尾空格 ");
+  ctx.actions.children[0].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(answers[0].value)), {
+    response: { answers: { stack: { answers: ["React, Vue, 保留尾空格"] } } },
+  });
+
+  // 校验 style.css 兼容旧版 Android WebView：顶层 .is-checked / .is-disabled / .has-question-card 规则不得混写 :has(。
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const lines = css.split(/\r?\n/);
+  for (const token of [".has-question-card{", ".question-option.is-checked", ".question-option.is-disabled", ".question-option.is-checked .question-option-indicator"]) {
+    const matching = lines.filter(line => line.includes(token));
+    assert.ok(matching.length > 0, `缺少降级规则：${token}`);
+    assert.ok(matching.every(line => !line.includes(":has(")), `旧 WebView 降级规则不得与 :has() 混在同一顶层选择器：${matching.join(" | ")}`);
+  }
+
+  // 校验 question-reply.js 对空白回答归一化为 null 及 header 两端去空白匹配。
+  const qCtx = nodeVm.createContext({});
+  nodeVm.runInContext(sourceSection("function claudeQuestionReplies(", "function renderClaudeQuestionReply("), qCtx);
+  const blankOnly = qCtx.claudeQuestionReplies({
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: { questions: [{ header: " 构建 ", question: "  范围？ " }] },
+    questionAnswers: [{ question: "范围？", answer: "   " }],
+  });
+  assert.equal(blankOnly, null, "仅含空白回答时应归为未作答并回退工具卡片");
+  const trimmedHeader = qCtx.claudeQuestionReplies({
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: { questions: [{ header: " 构建 ", question: "  范围？ " }] },
+    questionAnswers: [{ question: " 范围？ ", answer: "0" }, { question: "补充？", answer: "  " }],
+  });
+  assert.equal(trimmedHeader[0].header, "构建");
+  assert.equal(trimmedHeader[0].answer, "0");
+  assert.equal(trimmedHeader[1].answer, null);
 });
 
 test("AGY 表单保留 false 和零默认值，校验必填和数字范围，省略空的可选答案", () => {
@@ -19162,21 +19302,21 @@ test("AGY 表单保留 false 和零默认值，校验必填和数字范围，省
     { id: "text", question: "描述", kind: "string", required: true, minLength: 2, maxLength: 4 },
     { id: "unused", question: "说明", kind: "string" },
   ]);
-  const { card, actions } = h.render();
+  const { card, submit } = h.render();
   assert.equal(h.draft.get("enabled"), false); assert.equal(h.draft.get("count"), 0);
-  actions.children[0].action();
+  submit.action();
   assert.equal(h.answers.length, 0); assert.match(h.notices[0], /描述/);
   const text = card.children[2].children[1];
   text.value = "中文"; text.oninput();
   const count = card.children[1].children[1];
   for (const invalid of ["1.5", "4", "Infinity", "0x1", "1e99", "invalid"]) {
-    count.value = invalid; count.oninput(); actions.children[0].action();
+    count.value = invalid; count.oninput(); submit.action();
     assert.equal(h.answers.length, 0, invalid);
   }
-  count.value = "0"; count.oninput(); actions.children[0].action();
+  count.value = "0"; count.oninput(); submit.action();
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { enabled: false, count: 0, text: "中文" });
   card.children[0].children[1].children[1].action();
-  h.render().actions.children[0].action();
+  h.render().submit.action();
   assert.equal(h.answers.length, 1, "取消显式默认值后不能通过重绘自动恢复选择");
 });
 
@@ -19186,12 +19326,12 @@ test("AGY 表单拒绝重复和未知多选值，保留原生特殊字段名", (
       options: [{ value: "1", label: "一" }, { value: "2", label: "二" }] },
     { id: "__proto__", question: "原生字段", kind: "string" },
   ]);
-  const { actions } = h.render();
+  const { submit } = h.render();
   for (const invalid of [[], ["1", "1"], ["unknown"], "1, 2"]) {
-    h.draft.set("many", invalid); actions.children[0].action(); assert.equal(h.answers.length, 0);
+    h.draft.set("many", invalid); submit.action(); assert.equal(h.answers.length, 0);
   }
   h.draft.set("many", ["1", "2"]); h.draft.set("__proto__", "原样回答");
-  actions.children[0].action();
+  submit.action();
   const content = JSON.parse(JSON.stringify(h.answers[0].value.response.content));
   assert.deepEqual(content.many, ["1", "2"]);
   assert.equal(Object.hasOwn(content, "__proto__"), true); assert.equal(content.__proto__, "原样回答");
@@ -19202,11 +19342,91 @@ test("AGY 表单按 schema 接受空字符串选项和无最小长度的显式�
     { id: "choice", question: "空值选项", kind: "singleSelect", required: true, options: [{ value: "", label: "不设置" }] },
     { id: "text", question: "允许空文本", kind: "string", required: true, default: "" },
   ]);
-  const { card, actions } = h.render();
-  actions.children[0].action(); assert.equal(h.answers.length, 0);
+  const { card, submit } = h.render();
+  submit.action(); assert.equal(h.answers.length, 0);
   card.children[0].children[1].children[0].action();
-  actions.children[0].action();
+  submit.action();
   assert.deepEqual(JSON.parse(JSON.stringify(h.answers[0].value.response.content)), { choice: "", text: "" });
+});
+
+test("Antigravity 问答回答复用独立用户气泡展示，全部跳过或未完成时回退工具卡片", () => {
+  const context = nodeVm.createContext({});
+  nodeVm.runInContext(sourceSection("function claudeQuestionReplies(", "function renderClaudeQuestionReply("), context);
+  const item = {
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: { questions: JSON.stringify([{ question: "选择构建范围？", header: "构建" }, { question: "补充备注？" }]) },
+    questionAnswers: [
+      { question: "选择构建范围？", answer: "仅编译独立客户端 EXE" },
+      { question: "补充备注？", answer: null },
+    ],
+  };
+  const replies = context.claudeQuestionReplies(item);
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].header, "构建");
+  assert.equal(replies[0].answer, "仅编译独立客户端 EXE");
+  assert.equal(replies[1].answer, null);
+  assert.equal(context.claudeQuestionReplies({
+    ...item, questionAnswers: [{ question: "选择构建范围？", answer: null }],
+  }), null, "全部跳过或未作答时不生成已回答用户气泡");
+  assert.equal(context.claudeQuestionReplies({ ...item, status: "inProgress" }), null);
+});
+
+test("Antigravity 问答实时事件按题干双向精准去重：不误删不同单题、原位替换保序且防反序双气泡", () => {
+  const turns = new Map();
+  const context = nodeVm.createContext({
+    selectedId: "main", thread: { id: "main", backend: "antigravity", status: { type: "active" } },
+    turns, turnVersions: new Map(), itemVersions: new Map(), turnFieldVersions: new Map(),
+    partialItems: new Set(), transcriptEventTypes: new Set(), sidebarReadRefreshSuppressions: new Set(),
+    recentPrioritySelectionSuppressions: new Set(),
+    eventVersion: 0, statusVersion: 0, messageVersion: 0, notifiedStatus: null, followMessages: true, sending: false,
+    setEventVersion: v => { context.eventVersion = v; },
+    setStatusVersion: v => { context.statusVersion = v; },
+    setMessageVersion: v => { context.messageVersion = v; },
+    setNotifiedStatus: v => { context.notifiedStatus = v; },
+    completedItem: item => item?.status === "completed",
+    threadDeleted: () => false, handleRemoteChannelEvent: () => false,
+    scheduleRelatedMenuRefresh() {}, rememberBackgroundThreadDisplay() {},
+    receiveCompactionLifecycle() {}, mergeTranscriptEvents() {},
+    clearThreadInlineError() {},
+    reconcileConfirmedInputOrder() {},
+    isSubagentItem: () => false,
+    mergeItemProjection: (previous, incoming) => ({ ...previous, ...incoming }),
+    enrichTurnTranscriptEvents: value => value,
+    applySidebarThreadOutcome: () => false,
+    normalizeTurnOutcome: turn => ({ turnId: turn?.id || null, status: turn?.status || "completed", kind: "completed", error: null }),
+    updateComposer() {}, scheduleReload() {}, markVisibleThreadRead: async () => {},
+    scheduleMessages() {}, rememberTranscript() {}, scheduleSidebarRefresh() {},
+  });
+  nodeVm.runInContext(sourceSection("function normalizeDi") + "\n" + sourceSection("function receive(event) {"), context);
+  const turn = { id: "t1", status: "inProgress", items: [
+    { id: "agy-question-reply-1", type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+      questionAnswers: [{ question: "选择方案？", answer: "方案 A" }] },
+    { id: "agy-msg-1", type: "agentMessage", text: "收到方案 A" },
+    { id: "agy-question-reply-2", type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+      questionAnswers: [{ question: "确认发布？", answer: "立即发布" }] },
+  ] };
+  turns.set("t1", turn);
+
+  // 1) 第二题原生完成到达：仅原位替换 reply-2，绝不误删同样为 1 题的 reply-1，且保持 reply-1 -> msg-1 -> tc-2 顺序。
+  context.receive({ method: "item/completed", params: { threadId: "main", turnId: "t1", item: {
+    id: "agy-tool-tc-2", type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+  } } });
+  assert.deepEqual(turn.items.map(i => i.id), ["agy-question-reply-1", "agy-msg-1", "agy-tool-tc-2"]);
+
+  // 2) 第一题原生完成乱序后到：跨过 msg-1 与 tc-2 原位替换 reply-1，维持气泡在模型回复之前不跳动。
+  context.receive({ method: "item/completed", params: { threadId: "main", turnId: "t1", item: {
+    id: "agy-tool-tc-1", type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    questionAnswers: [{ question: "选择方案？", answer: "方案 A" }],
+  } } });
+  assert.deepEqual(turn.items.map(i => i.id), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
+
+  // 3) 反序竞态：原生 tc-2 已在列表中，迟到的 agy-question-reply-late 被直接忽略不产生双气泡。
+  context.receive({ method: "item/completed", params: { threadId: "main", turnId: "t1", item: {
+    id: "agy-question-reply-late", type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    questionAnswers: [{ question: "确认发布？", answer: "立即发布" }],
+  } } });
+  assert.deepEqual(turn.items.map(i => i.id), ["agy-tool-tc-1", "agy-msg-1", "agy-tool-tc-2"]);
 });
 
 test("AGY 表单等待期间禁用引导并再次校验入口，保留队列编辑删除和排序", async () => {

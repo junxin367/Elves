@@ -487,11 +487,53 @@ pub(crate) fn apply_session_update(
                 .as_ref()
                 .and_then(|item| item["_agySubagentNativeId"].as_str())
                 .map(str::to_owned);
-            let projected = project_tool_call(&item_id, existing.as_ref(), update, now_ms);
-            if let Some(idx) = existing_idx {
-                items[idx] = projected.clone();
-            } else {
-                items.push(projected.clone());
+            let prev_has_question_answers = existing
+                .as_ref()
+                .and_then(|item| item.get("questionAnswers"))
+                .is_some_and(Value::is_array);
+            let mut projected = project_tool_call(&item_id, existing.as_ref(), update, now_ms);
+            let mut replaced_fallback_in_place = false;
+            if !prev_has_question_answers
+                && projected["type"] == "dynamicToolCall"
+                && projected["tool"] == "ask_question"
+                && projected["status"] == "completed"
+            {
+                // 若提交答复时曾插入过临时兜底项（agy-question-reply-*），原生 ask_question 完成到达后
+                // 仅按严格题干序列精准匹配并替换对应单条兜底项；绝不按题数盲删，避免误删同轮更早的其它问答。
+                if projected["questionAnswers"].is_array() {
+                    if let Some(fallback_idx) = find_matching_agy_question_fallback(items, &projected) {
+                        if existing_idx.is_none() {
+                            items[fallback_idx] = projected.clone();
+                            replaced_fallback_in_place = true;
+                        } else {
+                            items.remove(fallback_idx);
+                        }
+                    }
+                } else if existing_idx.is_none() {
+                    // 原生完成更新缺失或不可解析 rawOutput 时，按 arguments.questions 精准匹配并继承已确认答复，
+                    // 原位替换兜底项，避免同时残留空工具卡与兜底气泡。
+                    let arg_titles = extract_question_titles_from_args(&projected["arguments"]);
+                    if let Some(fallback_idx) =
+                        find_matching_agy_question_fallback_by_titles(items, &arg_titles)
+                    {
+                        if let Some(prev_answers) = items[fallback_idx]
+                            .get("questionAnswers")
+                            .filter(|val| val.is_array())
+                            .cloned()
+                        {
+                            projected["questionAnswers"] = prev_answers;
+                            items[fallback_idx] = projected.clone();
+                            replaced_fallback_in_place = true;
+                        }
+                    }
+                }
+            }
+            if !replaced_fallback_in_place {
+                if let Some(idx) = items.iter().position(|item| item["id"] == item_id) {
+                    items[idx] = projected.clone();
+                } else {
+                    items.push(projected.clone());
+                }
             }
             if projected["type"] == "collabAgentToolCall"
                 && projected["_agySubagentNativeId"].is_string()
@@ -1086,10 +1128,101 @@ fn project_tool_call(
     if !result_text.is_empty() {
         item["result"] = json!({ "text": result_text });
     }
+    let prev_confirmed_answers = existing
+        .and_then(|prev| prev.get("questionAnswers"))
+        .filter(|val| val.is_array())
+        .cloned();
+    let effective_ask_question = tool_name == "ask_question" || prev_confirmed_answers.is_some();
+    if effective_ask_question {
+        let ask_output_text = raw_output["output"]
+            .as_str()
+            .or_else(|| raw_output["text"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&result_text);
+        // 用户要求补齐 Antigravity 问答用户气泡：从原生 ask_question 完成输出解析结构化问答；
+        // 一旦条目已确认答复，即使后续收到 in_progress/pending 或工具名回退更新，也不得清空已确认的 questionAnswers 或回退已完成态。
+        if status == "completed"
+            && let Some(answers) =
+                super::elicitation::parse_ask_question_answers(&arguments, ask_output_text)
+        {
+            item["tool"] = json!("ask_question");
+            item["questionAnswers"] = json!(answers);
+        } else if let Some(prev_answers) = prev_confirmed_answers {
+            item["tool"] = json!("ask_question");
+            item["questionAnswers"] = prev_answers;
+            if status != "completed" {
+                item["status"] = json!("completed");
+                item["success"] = json!(true);
+            }
+        }
+    }
     if let Some(at) = completed_at {
         item["completedAtMs"] = json!(at);
     }
     item
+}
+
+pub(crate) fn extract_question_titles_from_args(args: &Value) -> Vec<String> {
+    let Some(raw) = args.get("questions") else {
+        return Vec::new();
+    };
+    let parsed: Vec<Value> = if let Some(arr) = raw.as_array() {
+        arr.clone()
+    } else if let Some(raw_str) = raw.as_str() {
+        serde_json::from_str::<Vec<Value>>(raw_str).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    parsed
+        .iter()
+        .filter_map(|q| q["question"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn extract_question_titles_from_answers(answers: &[Value]) -> Vec<String> {
+    answers
+        .iter()
+        .filter_map(|entry| {
+            entry["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn find_matching_agy_question_fallback_by_titles(
+    items: &[Value],
+    target_titles: &[String],
+) -> Option<usize> {
+    if target_titles.is_empty() {
+        return None;
+    }
+    for (idx, candidate) in items.iter().enumerate().rev() {
+        if !candidate["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("agy-question-reply-"))
+        {
+            continue;
+        }
+        let Some(answers) = candidate["questionAnswers"].as_array() else {
+            continue;
+        };
+        if extract_question_titles_from_answers(answers) == target_titles {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// 当原生 `ask_question` 工具完成并带 `questionAnswers` 到达时，按严格题干序列定位同轮中对应的单条
+/// `agy-question-reply-*` 临时兜底项索引；绝不凭题数盲删，避免误删同轮其它已确认问答，且支持乱序到达去重。
+fn find_matching_agy_question_fallback(items: &[Value], projected: &Value) -> Option<usize> {
+    let target_answers = projected["questionAnswers"].as_array()?;
+    let target_titles = extract_question_titles_from_answers(target_answers);
+    find_matching_agy_question_fallback_by_titles(items, &target_titles)
 }
 
 #[cfg(test)]
@@ -1192,6 +1325,73 @@ mod attachment_tests {
         assert_eq!(add["changes"][0]["path"], r"E:\code\repo\src\fresh.rs");
         assert_eq!(add["changes"][0]["kind"], "add");
         assert_eq!(add["changes"][0]["diff"], "fn a() {}\nfn b() {}\n");
+    }
+
+    #[test]
+    fn agy_ask_question_preserves_confirmed_answers_and_dedups_strictly_by_titles() {
+        let mut turn = json!({
+            "id": "turn-ask",
+            "status": "inProgress",
+            "items": [
+                {
+                    "id": "agy-question-reply-req1",
+                    "type": "dynamicToolCall",
+                    "source": "antigravity",
+                    "tool": "ask_question",
+                    "status": "completed",
+                    "questionAnswers": [{"question": "选择方案？", "answer": "方案 A"}]
+                },
+                {
+                    "id": "agy-question-reply-req2",
+                    "type": "dynamicToolCall",
+                    "source": "antigravity",
+                    "tool": "ask_question",
+                    "status": "completed",
+                    "questionAnswers": [{"question": "确认发布？", "answer": "立即发布"}]
+                }
+            ]
+        });
+
+        // 1) 第二题以无 rawOutput 的 completed 到达：仅按题干精准匹配 req2，继承答复并原位替换，不误删同样为 1 题的 req1。
+        apply_session_update(&mut turn, &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "name": "ask_question",
+            "title": "ask_question",
+            "status": "completed",
+            "rawInput": { "questions": [{"question": "确认发布？", "options": ["立即发布", "暂缓"]}] }
+        }), 200);
+        let items = turn["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "agy-question-reply-req1", "不同题干的更早问答气泡绝不可被误删");
+        assert_eq!(items[1]["id"], "agy-tool-tc-2");
+        assert_eq!(items[1]["questionAnswers"], json!([{"question": "确认发布？", "answer": "立即发布"}]));
+
+        // 2) 已确认气泡收到乱序 in_progress 或工具名变更更新时，不得丢失 questionAnswers 或回退为 inProgress。
+        apply_session_update(&mut turn, &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "name": "interaction_confirm",
+            "status": "in_progress"
+        }), 250);
+        assert_eq!(turn["items"][1]["status"], "completed");
+        assert_eq!(turn["items"][1]["tool"], "ask_question");
+        assert_eq!(turn["items"][1]["questionAnswers"], json!([{"question": "确认发布？", "answer": "立即发布"}]));
+
+        // 3) 第一题以 rawOutput 对象格式后到（乱序完成）：跨过 tc-2 精准原位替换 req1。
+        apply_session_update(&mut turn, &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "name": "ask_question",
+            "status": "completed",
+            "rawInput": { "questions": [{"question": "选择方案？", "options": ["方案 A", "方案 B"]}] },
+            "rawOutput": { "output": "A1: 1" }
+        }), 300);
+        let items_after = turn["items"].as_array().unwrap();
+        assert_eq!(items_after.len(), 2);
+        assert_eq!(items_after[0]["id"], "agy-tool-tc-1", "应保持原时间线位置原位替换兜底项");
+        assert_eq!(items_after[0]["questionAnswers"], json!([{"question": "选择方案？", "answer": "方案 A"}]));
+        assert_eq!(items_after[1]["id"], "agy-tool-tc-2");
     }
 
     #[test]

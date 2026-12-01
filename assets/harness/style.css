@@ -1890,38 +1890,63 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .approval-tool-details{margin:0 0 12px}
 .approval-tool-details>summary{cursor:pointer;color:var(--muted);font-size:.78571rem}
 .tool-approval-card .approval-actions{justify-content:flex-end}
-/* 用户要求参考原生问答缩小控件：选项由 40px 收至 32px，操作按钮为 28px，长选项和描述仍自然换行。 */
+/* 用户确认三实例问答弹窗（Codex 异步/同步、Claude 实时、Antigravity 表单与选项提问）视觉与交互统一对齐：
+   以 Codex 异步卡为基准，统一头部去噪与题数角标、纵向自然换行整行选项卡片（单选圆形编号 / 多选方形复选，根治普通单行按钮长选项左右爆框）、
+   内嵌自由回答框与 32px 等高右对齐页脚；保留 .is-checked/.is-disabled 类以兼容旧版 Android WebView。 */
 .approval-card.question-card{border-color:var(--line);padding:12px 14px;font-size:.85714rem}
 .question-card .question-label{gap:6px;margin:10px 0}
 .question-card .question-options button,.question-card .approval-actions button{min-height:32px;padding:0 var(--ui-button-pad-x,10px);border-radius:var(--radius-control);font-size:var(--control-font-size-sm);line-height:1.2}
-/* AGY 只接受原生选项；移除自由输入后仍须清楚显示已选项，复用问答控件及主题色。 */
-.question-options button[aria-pressed=true]{background:var(--hover);box-shadow:inset 0 0 0 1px var(--text)}
-.async-question-field{min-width:0;margin:10px 0;padding:0;border:0}
-.async-question-field legend{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
-.async-question-options{display:flex;flex-direction:column;gap:4px;margin-top:8px}
-.async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:32px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;cursor:pointer}
-.async-question-option:has(input:checked){border-color:var(--accent-text);background:var(--accent-soft)}
-.async-question-option:has(input:focus-visible){outline:2px solid var(--focus-ring);outline-offset:2px}
-.async-question-option:has(input:disabled){cursor:default;opacity:.6}
-.async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
-.async-question-option-number{display:grid;place-items:center;flex-shrink:0;width:18px;height:18px;border:1px solid var(--line);border-radius:50%;font-size:.71429rem}
+.question-card .approval-actions button{height:32px;min-height:32px}
+.question-options--list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
+.question-options--inline-pair{flex-direction:row;flex-wrap:nowrap}
+.question-options--inline-pair>.question-option{flex:1 1 0;min-width:0}
+.question-card .question-options .question-option,.question-option{position:relative;display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;max-width:100%;height:auto;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit;font-size:.85714rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;cursor:pointer;touch-action:manipulation;box-shadow:none}
+@media(hover:hover) and (pointer:fine){.question-card .question-options .question-option:hover:not(:disabled,.is-checked,[aria-pressed=true]),.question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]){background:var(--composer-hover,var(--hover))}}
+/* 禁止把 :has() 与 .is-checked/.is-disabled 混在同一顶层选择器列表，确保不支持 :has() 的旧版 Android WebView 完整生效。 */
+.question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked,.async-question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
+.async-question-option:has(input:checked){border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
+.question-card .question-options .question-option:focus-visible,.question-option:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.question-card .question-options .question-option:disabled,.question-option:disabled,.question-option.is-disabled,.async-question-option.is-disabled{cursor:not-allowed;opacity:.55}
+.async-question-option:has(input:disabled){cursor:not-allowed;opacity:.55}
+.question-option-indicator,.async-question-option-number{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:18px;height:18px;margin-top:1px;border:1px solid var(--line);border-radius:50%;background:var(--side);color:var(--muted);font-size:.71429rem;font-weight:600;line-height:1}
+.question-option-indicator--check{border-radius:5px;font-size:.78571rem}
+.question-option[aria-pressed=true] .question-option-indicator,.question-option.is-checked .question-option-indicator,.async-question-option.is-checked .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
 .async-question-option:has(input:checked) .async-question-option-number{border-color:var(--accent-solid);background:var(--accent-solid);color:var(--on-accent)}
-.async-question-option-copy{display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere;line-height:1.5}
-.async-question-option-copy small{font-size:.78571rem}
-/* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。 */
-.async-question-input{width:100%;min-height:34px;max-height:120px;resize:vertical;margin-top:6px;padding:5px 8px;font-size:inherit}
-/* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力。 */
-.elicitation-text-input{min-height:36px;padding:6px 10px;line-height:1.5}
-.async-question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:6px}
-.async-question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
-.async-question-status:empty{display:none}
-.async-question-form .approval-actions{justify-content:flex-end;flex-shrink:0;gap:6px}
+.question-option-copy,.async-question-option-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+.question-option-label{font-weight:500;color:var(--text)}
+.question-option-desc,.async-question-option-copy small{font-size:.78571rem;line-height:1.45}
+.question-rec-badge{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--green) 14%,transparent);color:var(--green);font-size:.71429rem;font-weight:600;line-height:1.45;vertical-align:1px}
+.question-limit-hint{margin:4px 0 0;font-size:.78571rem;line-height:1.5}
+.question-secret-wrap{width:100%}
+/* 兼容保留旧选择器防止外部引用回退，具体选中态已收口至 .question-option */
+.question-options button[aria-pressed=true]:not(.question-option){background:var(--hover);box-shadow:inset 0 0 0 1px var(--text)}
+.async-question-field{min-width:0;padding:0;border:0}
+.async-question-field.question-field{padding-top:10px;border-top:1px solid var(--line)}
+.async-question-form>.async-question-field.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
+.async-question-field legend{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.async-question-options{display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer}
+.async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+.async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
+/* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。
+   仅非 flex 异步题组（fieldset）需要额外 margin-top:6px，flex 容器 .question-label 已有 gap:6px 避免双重间距。 */
+.async-question-input,.question-other-input{width:100%;min-height:34px;max-height:120px;resize:vertical;padding:5px 9px;font-size:inherit;line-height:1.5}
+.async-question-field>.async-question-input{margin-top:6px}
+/* AGY 单行问答文本域沿用 36px 紧凑起高，与同行数字输入和单行问答卡片比例协调，同时保留拖拽多行扩展能力与 120px 拉高上限。 */
+.elicitation-text-input{min-height:36px;max-height:120px;padding:6px 10px;line-height:1.5}
+.async-question-footer,.question-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 10px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.async-question-status,.question-status{flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6;overflow-wrap:anywhere}
+.async-question-status:empty,.question-status:empty,.question-status[hidden]{display:none}
+.remote-approval-reply-status{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 10em;min-width:0;margin:0;font-size:.78571rem;line-height:1.6}
+.async-question-form .approval-actions,.question-actions{justify-content:flex-end;flex-shrink:0;max-width:100%;gap:6px}
 /* Claude 计划审批（用户要求网页能审阅计划后批准或提修改意见）：计划正文是 Markdown，改用界面字体与正常换行；
    正文自身最高 min(240px,26dvh) 内部滚动，让按钮尽量留在 35dvh 的审批区内；修改意见框沿用问答卡输入框的 34px/120px。 */
 .approval-description.approval-plan{max-height:min(240px,26dvh);margin:0 0 12px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;white-space:normal;font-family:inherit;font-size:.85714rem;line-height:1.7}
 .plan-feedback{display:block;width:100%;min-height:34px;max-height:120px;resize:vertical;margin:0 0 10px;padding:5px 8px;font-size:inherit;line-height:1.6}
 .conversation-header{padding-left:8px}
 #open-sidebar{display:grid;width:32px;height:32px;flex:0 0 32px;place-items:center;padding:0}
+/* 独立拆分 :has() 与降级类 .has-question-card，避免旧版 Android WebView（<105）因顶层选择器含 :has() 丢弃整条规则。 */
+.composer-anchor>.approval-area.has-question-card{max-height:min(55dvh,560px,var(--approval-available-height,55dvh))}
 @media(max-width:760px){.conversation{isolation:isolate}.conversation-header{padding-left:4px}#open-sidebar{width:36px;height:36px;flex-basis:36px}}
 .markdown-plain-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .markdown-deferred { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: .85714rem; color: var(--muted); }
@@ -1931,7 +1956,19 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .message-image.message-image-pending{position:absolute;top:0;left:0;width:1px;height:1px;max-width:1px;max-height:1px;border:0;opacity:0;pointer-events:none}
 .appearance-page-entry .ui-icon{transform:rotate(-90deg)}
 .appearance-subpage{animation:appearance-page-enter var(--duration-control) ease-out}
+.question-card-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.question-card-title{min-width:0;font-size:.92857rem;font-weight:600;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
+.question-count-pill{flex-shrink:0;padding:1px 7px;border-radius:999px;background:var(--hover);color:var(--muted);font-size:.78571rem;font-weight:500;line-height:1.5}
+.question-card-lead{margin:0 0 8px;font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .appearance-notifications-page{display:flex;flex-direction:column;gap:6px}
+.question-field{min-width:0;margin:10px 0 0;padding:10px 0 0;border:0;border-top:1px solid var(--line)}
+.question-card-header+.question-field,.question-card-lead+.question-field,.async-question-form>.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
+.question-field-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;line-height:1.5}
+.question-field-title{min-width:0;font-size:.85714rem;font-weight:500;line-height:1.55;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.question-field-desc{margin:0;font-size:.78571rem;line-height:1.5;overflow-wrap:anywhere}
+.question-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;background:var(--hover);color:var(--muted);font-size:.75rem;font-weight:600;line-height:1.4}
+.question-tag--multi{background:color-mix(in srgb,var(--info) 14%,transparent);color:var(--info)}
+.question-tag--required{background:color-mix(in srgb,var(--warning) 16%,transparent);color:var(--warning)}
 @keyframes appearance-page-enter{from{opacity:0;transform:translateX(6px)}to{opacity:1;transform:translateX(0)}}
 .appearance-notification-status{min-height:3em;margin:0 0 4px;color:var(--muted);font-size:calc(var(--font-size)*.82);line-height:1.5;overflow-wrap:anywhere}
 .appearance-notification-rows{display:flex;flex-direction:column;gap:4px}

@@ -545,6 +545,13 @@ fn parse_transcript_jsonl_internal(
     let mut subagent_observer = super::subagents::SubagentObserver::default();
     let mut origin = super::checkpoints::Origin::default();
     let mut checkpoints: Vec<super::checkpoints::Checkpoint> = Vec::new();
+    struct PendingAskBatch {
+        min_step: u64,
+        slots: Vec<Option<(usize, usize)>>,
+        cursor: usize,
+        last_consumed_step: Option<u64>,
+    }
+    let mut pending_ask_batch: Option<PendingAskBatch> = None;
 
     for (line_idx, raw) in text.lines().enumerate() {
         let trimmed = raw.trim();
@@ -555,6 +562,7 @@ fn parse_transcript_jsonl_internal(
             notices.interrupt();
             subagent_observer.interrupt();
             origin.invalidate_input();
+            pending_ask_batch = None;
             continue;
         };
         let step_index = entry["step_index"]
@@ -586,6 +594,7 @@ fn parse_transcript_jsonl_internal(
         notices.observe(native_id, &entry, &mut turns);
         match entry_type {
             "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
+                pending_ask_batch = None;
                 // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
                 let allow_truncated = super::subagents::entry_content_truncated(&entry);
                 if let Some((env_ts, sender, body)) = super::subagents::parse_system_message_envelope(
@@ -613,6 +622,7 @@ fn parse_transcript_jsonl_internal(
                 }
             }
             "USER_INPUT" => {
+                pending_ask_batch = None;
                 let raw_content = entry["content"].as_str().unwrap_or("");
                 let user_text = extract_user_request_text(raw_content);
                 // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
@@ -636,6 +646,7 @@ fn parse_transcript_jsonl_internal(
                 }));
             }
             "CHECKPOINT" => {
+                pending_ask_batch = None;
                 let Some(boundary) = boundary else { continue; };
                 if let super::checkpoints::Boundary::Automatic(cp) = boundary {
                     // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
@@ -684,6 +695,7 @@ fn parse_transcript_jsonl_internal(
                 }));
             }
             "PLANNER_RESPONSE" => {
+                pending_ask_batch = None;
                 if let Some(model_raw) = entry["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let (base, effort) = split_model_effort(model_raw);
                     last_model = base;
@@ -761,6 +773,7 @@ fn parse_transcript_jsonl_internal(
                         "items": [],
                     }));
                 }
+                let turn_idx = turns.len() - 1;
                 let turn = turns.last_mut().unwrap();
                 if ts_ms > 0 {
                     // PLANNER_RESPONSE.created_at 是请求开始时间，不能倒推首 Token 或实际完成时间。
@@ -825,6 +838,9 @@ fn parse_transcript_jsonl_internal(
                     let tool_calls_truncated = entry["truncated_fields"]
                         .as_array()
                         .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
+                    // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
+                    // 按原始顺序记录全部槽位，避免紧随的非问答工具 GENERIC 提前消费掉 ask_question。
+                    let mut batch_slots: Vec<Option<(usize, usize)>> = Vec::with_capacity(calls.len());
                     for (idx, call) in calls.iter().enumerate() {
                         if !tool_calls_truncated
                             && call["name"].as_str().map(str::trim) == Some("update_steps")
@@ -832,11 +848,27 @@ fn parse_transcript_jsonl_internal(
                         {
                             latest_plan = Some(super::projection::normalize_plan_entries(steps));
                         }
+                        let mut slot = None;
                         if let Some(item) =
                             project_local_tool_call(step_index, idx, call, tool_calls_truncated)
                         {
+                            let is_untruncated_ask = !tool_calls_truncated
+                                && item["type"] == "dynamicToolCall"
+                                && item["tool"] == "ask_question";
                             items.push(item);
+                            if is_untruncated_ask {
+                                slot = Some((turn_idx, items.len() - 1));
+                            }
                         }
+                        batch_slots.push(slot);
+                    }
+                    if batch_slots.iter().any(Option::is_some) {
+                        pending_ask_batch = Some(PendingAskBatch {
+                            min_step: step_index.saturating_add(1),
+                            slots: batch_slots,
+                            cursor: 0,
+                            last_consumed_step: None,
+                        });
                     }
                 }
                 if let Some(reply) = content {
@@ -852,6 +884,7 @@ fn parse_transcript_jsonl_internal(
                 }
             }
             "ERROR_MESSAGE" => {
+                pending_ask_batch = None;
                 // 用户要求历史错误也逐字保留；原生实际将错误写在 error 字段，部分记录使用 content。
                 // ERROR_MESSAGE.status=DONE 只说明该记录完成，后面仍可能重试成功，不能据此设置 turn.error / failed。
                 let mut texts = Vec::new();
@@ -896,7 +929,42 @@ fn parse_transcript_jsonl_internal(
                     items.push(item);
                 }
             }
+            "GENERIC" => {
+                // 用户要求补齐 Antigravity 问答回复气泡：紧随 PLANNER_RESPONSE 工具批次后的 GENERIC 终态记录
+                // 按同批槽位游标一一对应，仅在未截断的 DONE 记录命中 ask_question 槽位时回写 questionAnswers。
+                let status = entry["status"].as_str().unwrap_or("");
+                let is_terminal = matches!(status, "DONE" | "ERROR" | "CANCELLED" | "CANCELED");
+                if is_terminal
+                    && (source.is_empty() || source == "MODEL")
+                    && let Some(batch) = pending_ask_batch.as_mut()
+                    && step_index >= batch.min_step
+                    && batch.cursor < batch.slots.len()
+                    && batch.last_consumed_step != Some(step_index)
+                {
+                    let slot = batch.slots[batch.cursor];
+                    batch.cursor += 1;
+                    batch.last_consumed_step = Some(step_index);
+                    let exhausted = batch.cursor >= batch.slots.len();
+                    if status == "DONE"
+                        && !super::subagents::entry_content_truncated(&entry)
+                        && let Some((turn_idx, item_idx)) = slot
+                        && let Some(content) = entry["content"].as_str()
+                        && let Some(item) = turns
+                            .get_mut(turn_idx)
+                            .and_then(|t| t["items"].as_array_mut())
+                            .and_then(|items| items.get_mut(item_idx))
+                        && let Some(answers) =
+                            super::elicitation::parse_ask_question_answers(&item["arguments"], content)
+                    {
+                        item["questionAnswers"] = json!(answers);
+                    }
+                    if exhausted {
+                        pending_ask_batch = None;
+                    }
+                }
+            }
             _ if source == "USER" => {
+                pending_ask_batch = None;
                 let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
                 if !user_text.is_empty() {
                     turns.push(json!({
@@ -2254,5 +2322,190 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0], json!({ "step": "搜索文档", "status": "completed" }));
         assert_eq!(plan[1], json!({ "step": "实现改动", "status": "inProgress" }));
+    }
+
+    #[test]
+    fn local_transcript_projects_ask_question_answers_and_skips_unanswered_or_truncated() {
+        let questions_str = serde_json::to_string(&json!([
+            { "question": "构建范围？", "options": ["独立客户端 EXE", "完整安装包"] },
+            { "question": "是否推送？", "options": ["是", "否"] },
+        ]))
+        .unwrap();
+        let transcript = [
+            json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-01T10:00:00Z",
+                "content": "帮我构建",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-12-01T10:00:01Z",
+                "tool_calls": [{
+                    "name": "ask_question",
+                    "args": { "questions": questions_str },
+                }],
+            }),
+            json!({
+                "type": "GENERIC",
+                "step_index": 2,
+                "status": "DONE",
+                "created_at": "2026-12-01T10:00:20Z",
+                "content": "Created At: 2026-12-01T10:00:01+08:00\nCompleted At: 2026-12-01T10:00:20+08:00\nA1: 1\nA2: User Skipped",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 3,
+                "created_at": "2026-12-01T10:00:25Z",
+                "truncated_fields": ["tool_calls"],
+                "tool_calls": [{
+                    "name": "ask_question",
+                    "args": { "questions": "[{\"question\":\"截断" },
+                }],
+            }),
+            json!({
+                "type": "GENERIC",
+                "step_index": 4,
+                "status": "DONE",
+                "created_at": "2026-12-01T10:00:30Z",
+                "content": "Created At: 2026-12-01T10:00:25+08:00\nA1: 1",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&transcript, "sess-ask-question");
+        let items = parsed.turns[0]["items"].as_array().unwrap();
+        let ask_items: Vec<&Value> = items
+            .iter()
+            .filter(|it| it["type"] == "dynamicToolCall" && it["tool"] == "ask_question")
+            .collect();
+        assert_eq!(ask_items.len(), 2);
+        assert_eq!(
+            ask_items[0]["questionAnswers"],
+            json!([
+                { "question": "构建范围？", "answer": "独立客户端 EXE" },
+                { "question": "是否推送？", "answer": null },
+            ])
+        );
+        assert!(
+            ask_items[1].get("questionAnswers").is_none(),
+            "被截断的 ask_question 参数不得伪造结构化问答气泡"
+        );
+    }
+
+    #[test]
+    fn local_transcript_multi_tool_batch_and_truncated_generic_preserve_exact_ask_question_answers() {
+        let q_batch = serde_json::to_string(&json!([
+            { "question": "并行批处理测试？", "options": ["保留顺序", "跳过"] }
+        ])).unwrap();
+        let q_err = serde_json::to_string(&json!([
+            { "question": "失败的提问？", "options": ["是", "否"] }
+        ])).unwrap();
+        let q_trunc = serde_json::to_string(&json!([
+            { "question": "截断输出的提问？", "options": ["A", "B"] }
+        ])).unwrap();
+        let transcript = [
+            json!({
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "created_at": "2026-12-02T01:00:00Z",
+                "content": "多工具批次问答测试",
+            }),
+            // 同批并行 [update_steps, ask_question]：第一个 GENERIC 属于 update_steps，第二个才属于 ask_question。
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-12-02T01:00:01Z",
+                "tool_calls": [
+                    { "name": "update_steps", "args": { "steps": [{ "title": "收集意见", "status": "in_progress" }] } },
+                    { "name": "ask_question", "args": { "questions": q_batch } },
+                ],
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 2,
+                "status": "DONE",
+                "content": "OK",
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 3,
+                "status": "RUNNING",
+                "content": "",
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 3,
+                "status": "DONE",
+                "content": "Created At: 2026-12-02T01:00:02+08:00\nA1: 1",
+            }),
+            // 同批 [ask_question, read_file]：ask_question ERROR 后，后续 read_file 的 GENERIC(DONE) 不得误配为问答答案。
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 4,
+                "created_at": "2026-12-02T01:00:05Z",
+                "tool_calls": [
+                    { "name": "ask_question", "args": { "questions": q_err } },
+                    { "name": "read_file", "args": { "Path": "notes.txt" } },
+                ],
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 5,
+                "status": "ERROR",
+                "content": "cancelled",
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 6,
+                "status": "DONE",
+                "content": "A1: 1",
+            }),
+            // GENERIC.content 被截断时不生成残缺问答气泡。
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 7,
+                "created_at": "2026-12-02T01:00:10Z",
+                "tool_calls": [
+                    { "name": "ask_question", "args": { "questions": q_trunc } },
+                ],
+            }),
+            json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "step_index": 8,
+                "status": "DONE",
+                "truncated_fields": ["content"],
+                "content": "A1: 1",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&transcript, "sess-batch-ask");
+        let ask_items: Vec<&Value> = parsed.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["type"] == "dynamicToolCall" && it["tool"] == "ask_question")
+            .collect();
+        assert_eq!(ask_items.len(), 3);
+        assert_eq!(
+            ask_items[0]["questionAnswers"],
+            json!([{ "question": "并行批处理测试？", "answer": "保留顺序" }])
+        );
+        assert!(ask_items[1].get("questionAnswers").is_none(), "ask_question 失败后不得把同批 read_file 输出误配成答案");
+        assert!(ask_items[2].get("questionAnswers").is_none(), "GENERIC content 被截断时不得生成残缺气泡");
     }
 }

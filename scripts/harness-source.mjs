@@ -155,6 +155,18 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/segmented.js")}\nreturn { ${segmentedParts.join(", ")} };\n})()`, context);
       for (const name of segmentedParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    const elicitationParts = [
+      "toggleQuestionClass",
+      "splitQuestionOptionDisplay", "questionLeadText", "pairElicitationQuestions",
+      "effectiveQuestionCount", "appendQuestionHeader", "createQuestionFieldHead",
+      "syncQuestionOptionState", "createQuestionOptionRow",
+      "elicitationContent", "renderElicitationForm"
+    ];
+    const needsElicitation = elicitationParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
+    if (needsElicitation && inputParts.some(name => !Object.hasOwn(context, name))) {
+      const implementations = runInContext(`(() => {\n${moduleText("ui/input.js")}\nreturn { ${inputParts.join(", ")} };\n})()`, context);
+      for (const name of inputParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     const buttonParts = ["BUTTON_HEIGHTS", "BUTTON_MIN_WIDTHS", "BUTTON_SIZES", "BUTTON_VARIANTS",
       "createButton", "applyButton", "setButtonLabel", "setButtonLoading"];
     const dialogParts = ["bindDialogBackdropClose", "createModalDialog"];
@@ -165,9 +177,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "createDateTimePicker", "setDateTimeValue", "setDateTimeBounds", "setDateTimeInvalid", "setDateTimePresets",
       "openDateTimePicker", "closeDateTimePicker", "fitDateTimePicker", "isDateTimeOwnedPopup"];
     const needsDatetime = datetimeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
-    if (needsDatetime || needsDialog || needsStateBlock || buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+    if (needsElicitation || needsDatetime || needsDialog || needsStateBlock || buttonParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/button.js")}\nreturn { ${buttonParts.join(", ")} };\n})()`, context);
       for (const name of buttonParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    if (needsElicitation) {
+      const implementations = runInContext(`(() => {\n${moduleText("features/elicitation-form.js")}\nreturn { ${elicitationParts.join(", ")} };\n})()`, context);
+      for (const name of elicitationParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     if (needsDialog) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/dialog.js")}\nreturn { ${dialogParts.join(", ")} };\n})()`, context);

@@ -61,8 +61,24 @@ export function blockingApprovalIdentity(id, request) {
     params = { ...params, questions: params.questions.map(({ multiSelect, ...question }) => question) };
   return JSON.stringify([approvalReplyKey(id, request), params]);
 }
+export function blockingApprovalDraftKey(id, request) {
+  let params = request.params;
+  // 草稿键忽略 Claude nativeQuestion.state（waiting -> submitted），确保提交进入确认态时原位锁定保留用户已填答案不清空表单，
+  // 同时保持 blockingApprovalIdentity 的防重放契约不变。
+  if (params?.nativeQuestion) {
+    const { state: _state, ...nativeQuestion } = params.nativeQuestion;
+    params = {
+      ...params,
+      nativeQuestion,
+      ...(Array.isArray(params.questions)
+        ? { questions: params.questions.map(({ multiSelect, ...question }) => question) }
+        : {}),
+    };
+  }
+  return JSON.stringify([approvalReplyKey(id, request), params]);
+}
 export function blockingApprovalDraft(id, request) {
-  const key = blockingApprovalIdentity(id, request);
+  const key = blockingApprovalDraftKey(id, request);
   let record = approvalDrafts.get(key);
   if (!record) {
     record = { deviceId: session?.device.id, threadId: id, values: new Map() };
@@ -205,15 +221,27 @@ export function renderMcpToolApproval(card, view) {
 }
 export function updateBlockingApprovalControls(card, key) {
   card.remoteReplyStatus?.remove(); card.remoteReplyStatus = null;
+  const footerStatus = typeof card.querySelector === "function" ? card.querySelector(".question-footer > .question-status") : null;
+  if (footerStatus) footerStatus.hidden = false;
   const reply = approvalReplies.get(key), replyState = reply?.state;
+  const syncOptionDisabled = (control, disabled) => {
+    if (!String(control.className || "").includes("question-option")) return;
+    if (control.classList && typeof control.classList.toggle === "function") control.classList.toggle("is-disabled", Boolean(disabled));
+  };
   if (card.remoteLockedControls) {
-    for (const [control, disabled] of card.remoteLockedControls) control.disabled = disabled;
+    for (const [control, disabled] of card.remoteLockedControls) {
+      control.disabled = disabled;
+      syncOptionDisabled(control, disabled);
+    }
     card.remoteLockedControls = null;
   }
   if (!replyState) return;
   card.remoteLockedControls = new Map([...card.querySelectorAll("button,input,select,textarea")]
     .map(control => [control, control.disabled]));
-  for (const control of card.remoteLockedControls.keys()) control.disabled = true;
+  for (const control of card.remoteLockedControls.keys()) {
+    control.disabled = true;
+    syncOptionDisabled(control, true);
+  }
   if (!pendingFeedbackReady(reply)) return;
   const status = element("div", "remote-approval-reply-status");
   status.append(element("small", "muted", "正在确认操作结果。"));
@@ -224,5 +252,12 @@ export function updateBlockingApprovalControls(card, key) {
     });
     status.append(check);
   }
-  card.remoteReplyStatus = status; card.append(status);
+  card.remoteReplyStatus = status;
+  const footer = typeof card.querySelector === "function" ? card.querySelector(".question-footer") : null;
+  if (footer && typeof footer.insertBefore === "function") {
+    if (footerStatus) footerStatus.hidden = true;
+    footer.insertBefore(status, footer.firstChild || null);
+  } else {
+    card.append(status);
+  }
 }

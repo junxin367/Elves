@@ -35,8 +35,8 @@ use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
 
 const TURNS_DIR: &str = "antigravity-session-turns";
 // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
-// （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 5;
+// （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次，v6 补齐本地转录 ask_question 用户问答气泡投影与托管前缀回填）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 6;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -287,8 +287,9 @@ impl Conversation {
                 latest_external_at_ms,
             };
         }
-        // 只对受保护前缀回填统计、后台命令终态与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
+        // 只对受保护前缀回填统计、后台命令终态、历史 ask_question 问答气泡与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
         sync_turn_usage_from_transcript(&mut self.turns[..protected_len], &turns);
+        sync_turn_question_answers_from_transcript(&mut self.turns[..protected_len], &turns);
         task_notices::merge_managed(&mut self.turns[..protected_len], &turns);
         checkpoints::merge(&mut self.turns[..protected_len], checkpoints);
 
@@ -5066,6 +5067,12 @@ impl Antigravity {
                     };
                     self.queue_changed(id).await;
                     let mut snap = self.queue(id).await?;
+                let question_answers = match &pending.kind {
+                    PendingRequestKind::Form(form) => form.answers_summary(&reply),
+                    PendingRequestKind::Permission(mapped) => {
+                        elicitation::permission_question_answers(mapped, &reply)
+                    }
+                };
                     snap["messageId"] = json!(msg.id);
                     snap["confirmed"] = json!(true);
                     snap["deliveryState"] = json!("queued");
@@ -5076,6 +5083,131 @@ impl Antigravity {
             _ => Err(error(409, "此操作暂不支持 Antigravity 会话")),
         }
     }
+                if let Some(answers) = question_answers {
+                    // 用户要求补齐 Antigravity 问答回复气泡：答复被原生管道确认接收后，
+                    // 就地把已确认的结构化问答写入对应 ask_question 工具项（无匹配工具项时补写稳定已完成项）、
+                    // 持久化当前会话轮次到磁盘并清理内部字段后推送前端；若后台流已抢先写入匹配的原生气泡则直接复用避免竞态双气泡。
+                    let answer_titles = projection::extract_question_titles_from_answers(&answers);
+                    let mut emitted: Option<(String, Value)> = None;
+                    {
+                        let mut saved = self.saved.lock().await;
+                        if let Some(conv) = saved.conversations.get_mut(id) {
+                            let target_turn_idx = pending
+                                .turn_id
+                                .as_deref()
+                                .and_then(|tid| conv.turns.iter().rposition(|t| t["id"].as_str() == Some(tid)))
+                                .or_else(|| conv.turns.len().checked_sub(1));
+                            if let Some(t_idx) = target_turn_idx {
+                                let turn = &mut conv.turns[t_idx];
+                                let turn_id = turn["id"].as_str().unwrap_or("").to_owned();
+                                if !turn["items"].is_array() {
+                                    turn["items"] = json!([]);
+                                }
+                                let items = turn["items"].as_array_mut().unwrap();
+                                // 1) 竞态防护：若后台 handle_session_update 在本分支拿锁前已写入匹配的原生 ask_question 气泡，直接复用，绝不重复追加兜底项。
+                                let already_projected_native_idx = match &pending.kind {
+                                    PendingRequestKind::Permission(mapped) => {
+                                        let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
+                                        items.iter().rposition(|item| {
+                                            item["id"] == tool_item_id
+                                                && item.get("questionAnswers").is_some_and(Value::is_array)
+                                        })
+                                    }
+                                    PendingRequestKind::Form(_) => (!answer_titles.is_empty()).then(|| {
+                                        items.iter().rposition(|item| {
+                                            item["type"] == "dynamicToolCall"
+                                                && item["source"] == "antigravity"
+                                                && item["tool"] == "ask_question"
+                                                && !item["id"].as_str().is_some_and(|s| s.starts_with("agy-question-reply-"))
+                                                && item.get("questionAnswers").and_then(Value::as_array)
+                                                    .is_some_and(|existing| projection::extract_question_titles_from_answers(existing) == answer_titles)
+                                        })
+                                    }).flatten(),
+                                };
+                                let mut should_persist = false;
+                                let updated_item = if let Some(native_idx) = already_projected_native_idx {
+                                    items[native_idx].clone()
+                                } else {
+                                    // 2) 仅匹配当前进行中且未绑定答案的 ask_question（优先按题干精准匹配），防止覆写同轮已跳过/失败的旧问答。
+                                    let existing_idx = match &pending.kind {
+                                        PendingRequestKind::Permission(mapped) => {
+                                            let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
+                                            items.iter().rposition(|item| item["id"] == tool_item_id)
+                                        }
+                                        PendingRequestKind::Form(_) => {
+                                            let title_match = (!answer_titles.is_empty()).then(|| {
+                                                items.iter().rposition(|item| {
+                                                    item["type"] == "dynamicToolCall"
+                                                        && item["source"] == "antigravity"
+                                                        && item["tool"] == "ask_question"
+                                                        && item["status"] == "inProgress"
+                                                        && item.get("questionAnswers").is_none()
+                                                        && projection::extract_question_titles_from_args(&item["arguments"]) == answer_titles
+                                                })
+                                            }).flatten();
+                                            title_match.or_else(|| {
+                                                let open_unscoped: Vec<usize> = items
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, item)| {
+                                                        item["type"] == "dynamicToolCall"
+                                                            && item["source"] == "antigravity"
+                                                            && item["tool"] == "ask_question"
+                                                            && item["status"] == "inProgress"
+                                                            && item.get("questionAnswers").is_none()
+                                                            && projection::extract_question_titles_from_args(&item["arguments"]).is_empty()
+                                                    })
+                                                    .map(|(i, _)| i)
+                                                    .collect();
+                                                (open_unscoped.len() == 1).then(|| open_unscoped[0])
+                                            })
+                                        }
+                                    };
+                                    should_persist = true;
+                                    let completed_at = now_ms();
+                                    if let Some(item_idx) = existing_idx {
+                                        let item = &mut items[item_idx];
+                                        item["type"] = json!("dynamicToolCall");
+                                        item["source"] = json!("antigravity");
+                                        item["tool"] = json!("ask_question");
+                                        item["status"] = json!("completed");
+                                        item["success"] = json!(true);
+                                        if item.get("completedAtMs").is_none() {
+                                            item["completedAtMs"] = json!(completed_at);
+                                        }
+                                        item["questionAnswers"] = json!(answers);
+                                        item.clone()
+                                    } else {
+                                        let item = json!({
+                                            "id": format!("agy-question-reply-{req_id}"),
+                                            "type": "dynamicToolCall",
+                                            "source": "antigravity",
+                                            "tool": "ask_question",
+                                            "status": "completed",
+                                            "success": true,
+                                            "completedAtMs": completed_at,
+                                            "questionAnswers": answers,
+                                        });
+                                        items.push(item.clone());
+                                        item
+                                    }
+                                };
+                                if should_persist
+                                    && let Err(err) = self.persist_locked(&mut saved, Some(id)).await
+                                {
+                                    eprintln!("[elves-harness] antigravity questionAnswers 持久化失败 ({id}): {err}");
+                                }
+                                emitted = Some((turn_id, sanitize_emitted_item(updated_item)));
+                            }
+                        }
+                    }
+                    if let Some((turn_id, item)) = emitted {
+                        self.publish(json!({
+                            "method": "item/completed",
+                            "params": { "threadId": id, "turnId": turn_id, "item": item }
+                        }));
+                    }
+                }
 
     async fn change_metadata(
         &self,
@@ -6359,6 +6491,102 @@ mod tests {
             "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})];
         saved
     }
+/// 剥离推送给前端的 item 中的内部 ACP 投影字段，与 `displayed_turn` 保持一致。
+fn sanitize_emitted_item(mut item: Value) -> Value {
+    if let Some(obj) = item.as_object_mut() {
+        obj.remove("_acpKind");
+        obj.remove("_acpTitle");
+        obj.remove("_acpRawInput");
+        obj.remove("_acpRawOutput");
+        obj.remove("_acpDiffFromContent");
+        obj.remove("_agySubagentNativeId");
+    }
+    item
+}
+
+/// 对升级前已由 Elves 托管落盘的受保护前缀轮次做只增不删的 `questionAnswers` 回填：
+/// 按同轮用户消息文本与题干序列严格匹配，绝不覆盖已有 `questionAnswers`，也不新增伪造项。
+fn sync_turn_question_answers_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
+    let turn_user_text = |turn: &Value| -> String {
+        turn["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|i| i["type"] == "userMessage")
+            .and_then(|i| i["content"].as_array())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_owned()
+            })
+            .unwrap_or_default()
+    };
+    let mut parsed_cursor = 0usize;
+    for saved in saved_turns.iter_mut() {
+        let saved_user = turn_user_text(saved);
+        if saved_user.is_empty() {
+            continue;
+        }
+        let Some(offset) = parsed_turns[parsed_cursor..]
+            .iter()
+            .position(|pt| turn_user_text(pt) == saved_user)
+        else {
+            continue;
+        };
+        let parsed = &parsed_turns[parsed_cursor + offset];
+        parsed_cursor += offset + 1;
+        let native_answers: Vec<(Vec<String>, Value)> = parsed["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["type"] == "dynamicToolCall"
+                    && item["source"] == "antigravity"
+                    && item["tool"] == "ask_question"
+                    && item.get("questionAnswers").is_some_and(Value::is_array)
+            })
+            .filter_map(|item| {
+                let answers = item["questionAnswers"].as_array()?;
+                let titles = projection::extract_question_titles_from_answers(answers);
+                (!titles.is_empty()).then(|| (titles, item["questionAnswers"].clone()))
+            })
+            .collect();
+        if native_answers.is_empty() {
+            continue;
+        }
+        let Some(saved_items) = saved["items"].as_array_mut() else {
+            continue;
+        };
+        let mut used = vec![false; native_answers.len()];
+        for item in saved_items.iter_mut() {
+            if item["type"] != "dynamicToolCall"
+                || item["source"] != "antigravity"
+                || item["tool"] != "ask_question"
+                || item["status"] != "completed"
+                || item.get("questionAnswers").is_some_and(Value::is_array)
+            {
+                continue;
+            }
+            let item_titles = projection::extract_question_titles_from_args(&item["arguments"]);
+            if item_titles.is_empty() {
+                continue;
+            }
+            if let Some(match_idx) = native_answers
+                .iter()
+                .enumerate()
+                .position(|(i, (titles, _))| !used[i] && *titles == item_titles)
+            {
+                used[match_idx] = true;
+                item["questionAnswers"] = native_answers[match_idx].1.clone();
+            }
+        }
+    }
+}
+
 
     #[test]
     fn agy_discovery_reuses_edited_identity_without_reimporting_or_resetting_state() {
@@ -6973,6 +7201,223 @@ mod tests {
         assert_eq!(state["replies"][1]["error"]["code"], -32602);
         wait_elicitations(&ag, 0).await;
         rt.client.session_prompt("audit", vec![]).await.unwrap();
+    #[tokio::test]
+    async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_completion() {
+        let (dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        rt.client.initialize().await.unwrap();
+        let paired_frame = json!({
+            "jsonrpc": "2.0",
+            "id": "native-bubble-1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "audit",
+                "mode": "form",
+                "message": "The agent has 2 questions.",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "优先解决哪项体验问题？",
+                            "oneOf": [
+                                {"const": "1", "title": "统一弹窗样式"},
+                                {"const": "2", "title": "补齐回答气泡"}
+                            ]
+                        },
+                        "q1_other": { "type": "string", "title": "Other" },
+                        "q2": {
+                            "type": "array",
+                            "title": "需要覆盖哪些场景？",
+                            "items": {
+                                "anyOf": [
+                                    {"const": "1", "title": "实时问答"},
+                                    {"const": "2", "title": "历史记录"}
+                                ]
+                            }
+                        }
+                    },
+                    "required": ["q1", "q2"]
+                }
+            }
+        });
+        emit_elicitation(&rt, vec![paired_frame]).await;
+        wait_elicitations(&ag, 1).await;
+        let request = ag.requests.lock().await["antigravity-audit"].values().next().unwrap().view().clone();
+        let payload = json!({
+            "threadId": "antigravity-audit",
+            "requestId": request["id"],
+            "response": {
+                "action": "accept",
+                "content": { "q1": "2", "q1_other": "同时兼容手机端", "q2": ["1", "2"] }
+            }
+        });
+        ag.command("answer", &payload, &auth).await.unwrap();
+
+        let expected_answers = json!([
+            { "question": "优先解决哪项体验问题？", "answer": "补齐回答气泡, 同时兼容手机端" },
+            { "question": "需要覆盖哪些场景？", "answer": "实时问答, 历史记录" }
+        ]);
+        let completed_events: Vec<Value> = ag.published_events.lock().unwrap().iter()
+            .filter(|ev| ev["method"] == "item/completed" && ev["params"]["item"]["tool"] == "ask_question")
+            .cloned()
+            .collect();
+        assert_eq!(completed_events.len(), 1, "确认提交后应立即推送 ask_question 气泡完成事件");
+        assert_eq!(completed_events[0]["params"]["item"]["source"], "antigravity");
+        assert_eq!(completed_events[0]["params"]["item"]["questionAnswers"], expected_answers);
+        assert!(completed_events[0]["params"]["item"].get("_acpRawInput").is_none(), "推送项不得泄露内部 _acp* 字段");
+
+        // 重建服务读盘验证：确认答复气泡已实际落盘到 antigravity-session-turns/{id}.json，重启不丢失。
+        let reloaded = Antigravity::new(dir.path()).unwrap();
+        let disk_conv = reloaded.conversation("antigravity-audit").await.unwrap();
+        assert!(
+            disk_conv.turns[0]["items"].as_array().unwrap().iter().any(|item|
+                item["id"].as_str().is_some_and(|id| id.starts_with("agy-question-reply-"))
+                    && item["questionAnswers"] == expected_answers),
+            "确认答复后必须落盘 turns 防止重启丢失气泡"
+        );
+
+        // 随后原生 ask_question tool_call 完成到达时，应精准原位替换临时兜底项且无重复气泡。
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-ask-1",
+            "name": "ask_question",
+            "title": "ask_question",
+            "status": "completed",
+            "rawInput": {
+                "questions": serde_json::to_string(&json!([
+                    {"question": "优先解决哪项体验问题？", "options": ["统一弹窗样式", "补齐回答气泡"]},
+                    {"question": "需要覆盖哪些场景？", "options": ["实时问答", "历史记录"], "is_multi_select": true}
+                ])).unwrap()
+            },
+            "rawOutput": "A1: 补齐回答气泡, 同时兼容手机端\nA2: 1, 2"
+        })).await;
+
+        let conv_after = ag.conversation("antigravity-audit").await.unwrap();
+        let ask_items: Vec<&Value> = conv_after.turns[0]["items"].as_array().unwrap().iter()
+            .filter(|item| item["tool"] == "ask_question")
+            .collect();
+        assert_eq!(ask_items.len(), 1, "原生 ask_question 完成到达后不应残留临时兜底气泡");
+        assert_eq!(ask_items[0]["id"], "agy-tool-tc-ask-1");
+        assert_eq!(ask_items[0]["questionAnswers"], expected_answers);
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_answer_race_with_native_completion_avoids_duplicate_bubble() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        rt.client.initialize().await.unwrap();
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": "race-1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "audit",
+                "mode": "form",
+                "message": "请选择",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "竞态确认题？",
+                            "oneOf": [{"const": "1", "title": "保留原生"}]
+                        }
+                    },
+                    "required": ["q1"]
+                }
+            }
+        });
+        emit_elicitation(&rt, vec![frame]).await;
+        wait_elicitations(&ag, 1).await;
+        let request = ag.requests.lock().await["antigravity-audit"].values().next().unwrap().view().clone();
+
+        // 模拟后台 handle_session_update 在 command("answer") 拿 saved 锁前抢先落位原生已完成 ask_question。
+        ag.handle_session_update("antigravity-audit", &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-race-1",
+            "name": "ask_question",
+            "status": "completed",
+            "rawInput": { "questions": [{"question": "竞态确认题？", "options": ["保留原生"]}] },
+            "rawOutput": "A1: 1"
+        })).await;
+
+        ag.command("answer", &json!({
+            "threadId": "antigravity-audit",
+            "requestId": request["id"],
+            "response": { "action": "accept", "content": { "q1": "1" } }
+        }), &auth).await.unwrap();
+
+        let conv = ag.conversation("antigravity-audit").await.unwrap();
+        let ask_items: Vec<&Value> = conv.turns[0]["items"].as_array().unwrap().iter()
+            .filter(|item| item["tool"] == "ask_question")
+            .collect();
+        assert_eq!(ask_items.len(), 1, "后台先落位原生气泡后不得再追加 agy-question-reply-* 造成永久双气泡");
+        assert_eq!(ask_items[0]["id"], "agy-tool-tc-race-1");
+        rt.client.close().await;
+    }
+
+    #[test]
+    fn agy_sync_local_turns_backfills_managed_history_question_answers() {
+        let mut saved_turns = vec![json!({
+            "id": "agy-turn-1",
+            "status": "completed",
+            "items": [
+                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "旧托管会话提问" }] },
+                {
+                    "id": "agy-tool-old-1",
+                    "type": "dynamicToolCall",
+                    "source": "antigravity",
+                    "tool": "ask_question",
+                    "status": "completed",
+                    "arguments": { "questions": [{ "question": "升级前旧问题？", "options": ["方案一"] }] }
+                }
+            ]
+        })];
+        let parsed_turns = vec![json!({
+            "id": "agy-local-turn-0",
+            "status": "completed",
+            "items": [
+                { "id": "lu0", "type": "userMessage", "content": [{ "type": "text", "text": "旧托管会话提问" }] },
+                {
+                    "id": "agy-local-tool-1-0",
+                    "type": "dynamicToolCall",
+                    "source": "antigravity",
+                    "tool": "ask_question",
+                    "status": "completed",
+                    "questionAnswers": [{ "question": "升级前旧问题？", "answer": "方案一" }]
+                }
+            ]
+        })];
+        sync_turn_question_answers_from_transcript(&mut saved_turns, &parsed_turns);
+        assert_eq!(
+            saved_turns[0]["items"][1]["questionAnswers"],
+            json!([{ "question": "升级前旧问题？", "answer": "方案一" }]),
+            "升级后应为受保护历史托管轮次只增不删地回填 questionAnswers"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_elicitation_decline_and_cancel_do_not_create_question_reply_item() {
+        let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+        rt.client.initialize().await.unwrap();
+        for (idx, action) in ["decline", "cancel"].iter().enumerate() {
+            emit_elicitation(&rt, vec![elicitation_frame(json!(format!("skip-{idx}")))]).await;
+            wait_elicitations(&ag, 1).await;
+            let request = ag.requests.lock().await["antigravity-audit"].values().next().unwrap().view().clone();
+            ag.command("answer", &json!({
+                "threadId": "antigravity-audit",
+                "requestId": request["id"],
+                "response": { "action": action }
+            }), &auth).await.unwrap();
+        }
+        let conv = ag.conversation("antigravity-audit").await.unwrap();
+        let ask_items: Vec<&Value> = conv.turns[0]["items"].as_array().unwrap().iter()
+            .filter(|item| item["tool"] == "ask_question" || item.get("questionAnswers").is_some())
+            .collect();
+        assert!(ask_items.is_empty(), "拒绝或取消问答时不得伪造用户回答气泡");
+        rt.client.close().await;
+    }
+
         rt.client.close().await;
     }
 
@@ -9548,7 +9993,7 @@ mod tests {
             history_loaded: true,
             local_transcript_mtime_ms: 0,
             local_transcript_len: 0,
-            local_projection_version: 5,
+            local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
             observed_checkpoint_step: None,
             observed_usage_step: None,
             edit_history_head: "agy-head-0".into(),
@@ -9780,7 +10225,7 @@ mod tests {
                     history_loaded: true,
                     local_transcript_mtime_ms: 0,
                     local_transcript_len: 0,
-                    local_projection_version: 5,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
                     observed_checkpoint_step: None,
                     observed_usage_step: None,
                     edit_history_head: "agy-head-1".into(),
@@ -9895,7 +10340,7 @@ mod tests {
                     history_loaded: true,
                     local_transcript_mtime_ms: 0,
                     local_transcript_len: 0,
-                    local_projection_version: 5,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
                     observed_checkpoint_step: None,
                     observed_usage_step: None,
                     edit_history_head: "agy-head-1".into(),

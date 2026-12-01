@@ -556,6 +556,24 @@ export function receive(event) {
           void markVisibleThreadRead().catch(error => notice(error.message, true));
         }
       }
+        if (event.method === "turn/completed") {
+          // 轮次结束合并后，剔除已被同轮原生 ask_question（同题干序列）覆盖的临时 agy-question-reply-* 兜底项。
+          const nativeTitleKeys = new Set(
+            turn.items
+              .filter(entry => entry?.type === "dynamicToolCall" && entry?.source === "antigravity" && entry?.tool === "ask_question"
+                && Array.isArray(entry.questionAnswers) && typeof entry.id === "string" && !entry.id.startsWith("agy-question-reply-"))
+              .map(entry => JSON.stringify(entry.questionAnswers.map(a => String(a?.question || "").trim()).filter(Boolean)))
+              .filter(key => key !== "[]")
+          );
+          if (nativeTitleKeys.size) {
+            turn.items = turn.items.filter(entry => {
+              if (typeof entry?.id !== "string" || !entry.id.startsWith("agy-question-reply-") || !Array.isArray(entry.questionAnswers))
+                return true;
+              const key = JSON.stringify(entry.questionAnswers.map(a => String(a?.question || "").trim()).filter(Boolean));
+              return !nativeTitleKeys.has(key);
+            });
+          }
+        }
       if (params.item) {
         let index = turn.items.findIndex(item => item.id === params.item.id);
         if (index < 0 && params.item.type === "userMessage" && typeof params.item.clientId === "string")
@@ -571,7 +589,52 @@ export function receive(event) {
               && Number.isFinite(previous.completedAtMs) && Number.isFinite(item.completedAtMs)
               && previous.completedAtMs > item.completedAtMs)
             item = mergeItemProjection(item, previous);
-          if (index < 0) turn.items.push(item); else turn.items[index] = item;
+          // Antigravity 问答实时双向精准去重：仅按完整规范化题干序列匹配（绝不按题数盲删），
+          // 支持正序原位替换（保持时间线位置不跳动）、乱序完成与反序竞态（先原生后兜底时忽略多余兜底项）。
+          const isAgyAskWithAnswers = item.type === "dynamicToolCall" && item.source === "antigravity"
+            && item.tool === "ask_question" && Array.isArray(item.questionAnswers) && typeof item.id === "string";
+          const agyQuestionKey = entry => JSON.stringify(
+            (Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : [])
+              .map(answer => String(answer?.question || "").trim())
+              .filter(Boolean)
+          );
+          let skipInsertFallback = false;
+          if (isAgyAskWithAnswers && item.id.startsWith("agy-question-reply-")) {
+            const key = agyQuestionKey(item);
+            if (key !== "[]" && turn.items.some(candidate =>
+              candidate !== item && candidate?.type === "dynamicToolCall" && candidate?.source === "antigravity"
+              && candidate?.tool === "ask_question" && typeof candidate.id === "string"
+              && !candidate.id.startsWith("agy-question-reply-") && agyQuestionKey(candidate) === key
+            )) {
+              skipInsertFallback = true;
+            }
+          }
+          if (!skipInsertFallback) {
+            let replacedFallbackInPlace = false;
+            if (isAgyAskWithAnswers && !item.id.startsWith("agy-question-reply-")) {
+              const key = agyQuestionKey(item);
+              if (key !== "[]") {
+                for (let i = turn.items.length - 1; i >= 0; i--) {
+                  const candidate = turn.items[i];
+                  if (candidate === item) continue;
+                  if (typeof candidate?.id === "string" && candidate.id.startsWith("agy-question-reply-")
+                      && agyQuestionKey(candidate) === key) {
+                    if (index < 0) {
+                      turn.items[i] = item;
+                      replacedFallbackInPlace = true;
+                    } else {
+                      turn.items.splice(i, 1);
+                      if (i < index) index--;
+                    }
+                    break;
+                  }
+                }
+              }
+            }
+            if (!replacedFallbackInPlace) {
+              if (index < 0) turn.items.push(item); else turn.items[index] = item;
+            }
+          }
           // 兼容升级前已经按文案生成的旧重连条目，收到新状态时合并回同一轮次。
           if (item.type === "error" && typeof item.id === "string" && item.id.startsWith("native-retry-"))
             turn.items = normalizeDisplayedTurnItems(turn.items);
