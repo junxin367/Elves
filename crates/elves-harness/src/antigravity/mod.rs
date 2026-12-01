@@ -224,21 +224,86 @@ impl Conversation {
         value
     }
 
-    fn sync_local_turns(&mut self, turns: Vec<Value>, checkpoints: &[checkpoints::Checkpoint]) {
-        // Elves 已接续执行（含普通轮次 `agy-turn-` 或手动压缩轮次 `agy-compact-turn-`）后，
-        // 以已保存的真实轮次为准；避免刷新本地转录时覆盖手动 `/compact` 实测耗时与指定模型。
-        let has_managed_turn = self.turns.iter().any(|turn| {
-            turn["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("agy-turn-") || id.starts_with("agy-compact-turn-"))
-        });
-        if self.turns.is_empty() || self.discovered && !has_managed_turn {
+    fn sync_local_turns(
+        &mut self,
+        turns: Vec<Value>,
+        checkpoints: &[checkpoints::Checkpoint],
+    ) -> SyncLocalTurnsOutcome {
+        // 用户要求 Elves 托管会话在外部 CLI 接续执行后能同步最新对话，同时不能覆盖托管轮次
+        // 已保存的最终原生错误、已确认正文及手动 `/compact` 实测耗时与指定模型：
+        // - 空会话或尚未在 Elves 接续执行（无 `agy-turn-` / `agy-compact-turn-` 且无历史编辑继承）
+        //   的外部发现会话，仍整段采用本地转录；
+        // - 已托管或含继承历史的会话保留受保护前缀（至最后一个非 `agy-local-` 轮次），
+        //   仅对前缀回填用量/后台任务/检查点，再将转录尾部严格晚于前缀的外部轮次增量同步到末尾。
+        let has_managed_turn = self.turns.iter().any(is_managed_turn);
+        let has_inherited_turn = self.turns.iter().any(is_inherited_turn);
+        if self.turns.is_empty() || (self.discovered && !has_managed_turn && !has_inherited_turn) {
+            let tail_changed = self.turns != turns;
+            let latest_external_at_ms = latest_external_turns_ms(&turns);
             self.turns = turns;
-            self.edit_history_head = format!("agy-head-{}", self.turns.len());
-        } else {
-            sync_turn_usage_from_transcript(&mut self.turns, &turns);
-            task_notices::merge_managed(&mut self.turns, &turns);
-            checkpoints::merge(&mut self.turns, checkpoints);
+            if tail_changed {
+                self.edit_history_head = format!("agy-head-{}", self.turns.len());
+            }
+            return SyncLocalTurnsOutcome {
+                tail_changed,
+                latest_external_at_ms,
+            };
+        }
+        let protected_len = self
+            .turns
+            .iter()
+            .rposition(|turn| !is_local_turn(turn) || is_inherited_turn(turn))
+            .map_or(0, |idx| idx + 1);
+        if protected_len == 0 {
+            if turns.is_empty() {
+                return SyncLocalTurnsOutcome::default();
+            }
+            let tail_changed = self.turns != turns;
+            let latest_external_at_ms = latest_external_turns_ms(&turns);
+            self.turns = turns;
+            if tail_changed {
+                self.edit_history_head = format!("agy-head-{}", self.turns.len());
+            }
+            return SyncLocalTurnsOutcome {
+                tail_changed,
+                latest_external_at_ms,
+            };
+        }
+        // 只对受保护前缀回填统计、后台命令终态与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
+        sync_turn_usage_from_transcript(&mut self.turns[..protected_len], &turns);
+        task_notices::merge_managed(&mut self.turns[..protected_len], &turns);
+        checkpoints::merge(&mut self.turns[..protected_len], checkpoints);
+
+        let Some(tail_start) = find_external_tail_start(&self.turns[..protected_len], &turns)
+        else {
+            return SyncLocalTurnsOutcome::default();
+        };
+        let new_tail = &turns[tail_start..];
+        let existing_tail = &self.turns[protected_len..];
+        if new_tail.is_empty()
+            || new_tail.len() < existing_tail.len()
+            || existing_tail == new_tail
+        {
+            return SyncLocalTurnsOutcome::default();
+        }
+        let tail_ids_changed = existing_tail.len() != new_tail.len()
+            || existing_tail
+                .iter()
+                .zip(new_tail.iter())
+                .any(|(old, new)| old["id"] != new["id"]);
+        let latest_external_at_ms = latest_external_turns_ms(new_tail);
+        self.turns.truncate(protected_len);
+        self.turns.extend_from_slice(new_tail);
+        if tail_ids_changed {
+            let tail_suffix = new_tail
+                .last()
+                .and_then(|turn| turn["id"].as_str())
+                .unwrap_or("ext");
+            self.edit_history_head = format!("agy-head-{}-{tail_suffix}", self.turns.len());
+        }
+        SyncLocalTurnsOutcome {
+            tail_changed: true,
+            latest_external_at_ms,
         }
     }
 
@@ -939,11 +1004,11 @@ impl Antigravity {
         } else {
             normalized_cwd.clone()
         };
-        let updated_at = entry["updatedAt"]
+        let native_updated_at = entry["updatedAt"]
             .as_str()
             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-            .unwrap_or_else(now_ms);
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok());
+        let updated_at = native_updated_at.unwrap_or_else(now_ms);
         let project_id = Self::resolve_project_id_for_cwd(sidebar, &display_cwd);
 
         if let Some(existing) = saved.conversations.get_mut(&id) {
@@ -957,8 +1022,13 @@ impl Antigravity {
                 existing.project_id = project_id;
                 changed = true;
             }
-            if existing.discovered && updated_at > existing.updated_at {
-                existing.updated_at = updated_at;
+            // 用户要求 Elves 会话经外部命令行继续执行后同步更新：原生列表返回明确更晚的时间戳时，
+            // 空闲托管会话同样推进 `updated_at`（缺失原生时间时不借 `now_ms` 伪造排序跳动）。
+            if let Some(native_at) = native_updated_at
+                && (existing.discovered || !existing.active())
+                && native_at > existing.updated_at
+            {
+                existing.updated_at = native_at;
                 changed = true;
             }
             return changed;
@@ -1651,20 +1721,38 @@ impl Antigravity {
     }
 
     /// 优先直接读取本地 Antigravity JSONL 转录文件（毫秒级完成），避免打开历史会话时阻塞在 `agy acp session/load` 冷启动上。
-    async fn sync_local_transcript_if_available(&self, id: &str) {
+    /// 返回 `true` 表示本次同步实际新增或更新了外部轮次正文。
+    async fn sync_local_transcript_if_available(&self, id: &str) -> bool {
         let Ok(c) = self.conversation(id).await else {
-            return;
+            return false;
         };
         if c.active() || !local_store::valid_native_id(&c.native_id) {
-            return;
+            return false;
         }
         let Some(gemini_root) = self.resolve_gemini_root(&c.config).await else {
-            return;
+            return false;
         };
-        self.sync_local_transcript_from_root(id, c, gemini_root).await;
+        self.sync_local_transcript_from_root(id, c, gemini_root)
+            .await
     }
 
-    async fn sync_local_transcript_from_root(&self, id: &str, c: Conversation, gemini_root: PathBuf) {
+    /// 空闲会话发起新轮次或手动压缩前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间漏同步；
+    /// 若确有外部新轮次补入，立即通知前端刷新正文与侧栏时间。
+    async fn sync_local_transcript_before_write(&self, id: &str) {
+        if self.sync_local_transcript_if_available(id).await {
+            self.publish(json!({
+                "method": "remote/resync",
+                "params": { "threadId": id, "reason": "antigravity_external_turns_synced" }
+            }));
+        }
+    }
+
+    async fn sync_local_transcript_from_root(
+        &self,
+        id: &str,
+        c: Conversation,
+        gemini_root: PathBuf,
+    ) -> bool {
         let native_id = c.native_id.clone();
         let probe_root = gemini_root.clone();
         let probe_id = native_id.clone();
@@ -1675,16 +1763,18 @@ impl Antigravity {
         .ok()
         .flatten();
         let Some((_path, mtime_ms, file_len)) = found else {
-            return;
+            return false;
         };
-        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对检查点（v3 补算自动压缩耗时，v4 投影子智能体关联）。
-        const TRANSCRIPT_PROJECTION_VERSION: u8 = 4;
-        let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION || !c.history_loaded
+        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
+        // （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次）。
+        const TRANSCRIPT_PROJECTION_VERSION: u8 = 5;
+        let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION
+            || !c.history_loaded
             || c.turns.is_empty()
             || mtime_ms != c.local_transcript_mtime_ms
             || file_len != c.local_transcript_len;
         if !needs_read {
-            return;
+            return false;
         }
         let parsed = tokio::task::spawn_blocking(move || {
             local_store::read_local_transcript(&gemini_root, &native_id)
@@ -1693,40 +1783,74 @@ impl Antigravity {
         .ok()
         .flatten();
         let Some(parsed) = parsed else {
-            return;
+            return false;
         };
-        let mut saved = self.saved.lock().await;
-        if let Some(conv) = saved.conversations.get_mut(id)
-            && !conv.deleted
-            && !conv.active()
-            && conv.native_id == c.native_id
-            && conv.edit_history_head == c.edit_history_head
-            && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
-            && conv.local_transcript_len == c.local_transcript_len
-        {
-            conv.sync_local_turns(parsed.turns, &parsed.checkpoints);
-            if let Some(last) = parsed.checkpoints.last() {
-                conv.observed_checkpoint_step = Some(conv.observed_checkpoint_step.unwrap_or_default().max(last.signature()));
+        let (tail_changed, release_stale_runtime) = {
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved.conversations.get_mut(id)
+                && !conv.deleted
+                && !conv.active()
+                && conv.native_id == c.native_id
+                && conv.edit_history_head == c.edit_history_head
+                && conv.local_projection_version == c.local_projection_version
+                && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+                && conv.local_transcript_len == c.local_transcript_len
+            {
+                let outcome = conv.sync_local_turns(parsed.turns, &parsed.checkpoints);
+                if let Some(last) = parsed.checkpoints.last() {
+                    conv.observed_checkpoint_step = Some(
+                        conv.observed_checkpoint_step
+                            .unwrap_or_default()
+                            .max(last.signature()),
+                    );
+                }
+                conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+                conv.history_loaded = true;
+                conv.local_transcript_mtime_ms = parsed.mtime_ms;
+                conv.local_transcript_len = parsed.file_len;
+                if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
+                    conv.updated_at = outcome.latest_external_at_ms;
+                }
+                if conv.model.is_empty() && !parsed.model.is_empty() {
+                    conv.model = parsed.model;
+                }
+                if conv.effort.is_empty() && !parsed.effort.is_empty() {
+                    conv.effort = parsed.effort;
+                }
+                if !parsed.token_usage.is_null() {
+                    conv.token_usage = projection::merge_token_usage(
+                        &conv.token_usage,
+                        &parsed.token_usage,
+                        &conv.model,
+                    );
+                }
+                let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
+                let _ = self.persist_locked(&mut saved, Some(id)).await;
+                (outcome.tail_changed, release_idle)
+            } else {
+                (false, false)
             }
-            conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-            conv.history_loaded = true;
-            conv.local_transcript_mtime_ms = parsed.mtime_ms;
-            conv.local_transcript_len = parsed.file_len;
-            if conv.model.is_empty() && !parsed.model.is_empty() {
-                conv.model = parsed.model;
+        };
+        if release_stale_runtime {
+            // 外部 CLI 已推进磁盘轨迹时释放空闲中的旧 ACP 连接，避免下一次在 Elves 续聊复用过期内存上下文。
+            let stale = {
+                let saved = self.saved.lock().await;
+                let still_idle = saved
+                    .conversations
+                    .get(id)
+                    .is_some_and(|conv| !conv.deleted && !conv.active() && !conv.compacting());
+                if still_idle {
+                    self.runtimes.lock().await.remove(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(rt) = stale {
+                let _ = rt.client.session_close(&rt.native_session_id).await;
+                rt.client.close().await;
             }
-            if conv.effort.is_empty() && !parsed.effort.is_empty() {
-                conv.effort = parsed.effort;
-            }
-            if !parsed.token_usage.is_null() {
-                conv.token_usage = projection::merge_token_usage(
-                    &conv.token_usage,
-                    &parsed.token_usage,
-                    &conv.model,
-                );
-            }
-            let _ = self.persist_locked(&mut saved, Some(id)).await;
         }
+        tail_changed
     }
 
     /// 本地无可用转录时，在后台异步触发一次 ACP `session/load` 补齐历史与元数据，绝不阻塞 `detail`/`history` 响应。
@@ -2699,6 +2823,8 @@ impl Antigravity {
         if c.active() {
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
+        self.sync_local_transcript_before_write(thread_id).await;
+        c = self.conversation(thread_id).await?;
         let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
         // 确保原会话模型与残留的恢复状态先就位。
         Self::apply_acp_options(&runtime, &mut c, payload).await?;
@@ -3773,8 +3899,9 @@ impl Antigravity {
                 steering_dispatched = true;
                 return self.deliver_steering(id.to_owned(), runtime, msg.clone(), turn_id, position, blocks, proof).await;
             } else {
-                // 转录基线准备期间原任务可能刚结束；按最新空闲状态重新应用这条消息的模型和权限。
-                // 同一会话锁仍在，不能漏掉引导退回普通发送时的设置，也不能恢复已结束的旧轮次。
+                // 转录基线准备期间原任务可能刚结束；派发前同步可能存在的外部 CLI 新增轮次，
+                // 再按最新空闲状态重新应用这条消息的模型和权限，避免中间轮次被后续托管轮次越过。
+                self.sync_local_transcript_before_write(id).await;
                 let mut current = self.conversation(id).await?;
                 if let Some(mode) = msg.payload["permissionMode"].as_str() {
                     current.permission_mode = Some(mode.to_owned());
@@ -3882,7 +4009,7 @@ impl Antigravity {
                 Goal(String),
                 None,
             }
-            let (conv, next) = {
+            let next = {
                 let mut saved = self.saved.lock().await;
                 let Some(c) = saved
                     .conversations
@@ -3913,12 +4040,11 @@ impl Antigravity {
                 } else {
                     (NextDispatch::None, false)
                 };
-                let conv = c.clone();
                 if dirty && self.persist_locked(&mut saved, None).await.is_err() {
                     // 目标迭代保存失败时本次不进入原生准备；后续候选也受 storage_failed 保护。
                     continue;
                 }
-                (conv, next)
+                next
             };
             match next {
                 NextDispatch::Queue(msg) => {
@@ -3926,8 +4052,9 @@ impl Antigravity {
                 }
                 NextDispatch::Goal(prompt) => {
                     let result = async {
-                        let (runtime, _) = self.ensure_runtime(&conv, false, None).await?;
-                        let mut c = conv.clone();
+                        self.sync_local_transcript_before_write(&id).await;
+                        let mut c = self.conversation(&id).await?;
+                        let (runtime, _) = self.ensure_runtime(&c, false, None).await?;
                         Self::apply_acp_options(&runtime, &mut c, &json!({})).await?;
                         self.save_options(&c).await?;
                         let payload = json!({
@@ -4026,6 +4153,9 @@ impl Antigravity {
                     snap["queuedMessage"] = msg.view(false);
                     return Ok(snap);
                 }
+                // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
+                self.sync_local_transcript_before_write(id).await;
+                c = self.conversation(id).await?;
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -4177,6 +4307,9 @@ impl Antigravity {
                     "iterations": 1,
                     "source": "antigravity",
                 });
+                // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
+                self.sync_local_transcript_before_write(id).await;
+                c = self.conversation(id).await?;
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -4676,6 +4809,253 @@ fn exposed_permission_modes(raw: &[String]) -> Vec<String> {
         modes.push("bypassPermissions".into());
     }
     modes
+}
+
+#[derive(Default)]
+struct SyncLocalTurnsOutcome {
+    tail_changed: bool,
+    latest_external_at_ms: u64,
+}
+
+fn is_managed_turn(turn: &Value) -> bool {
+    turn["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("agy-turn-") || id.starts_with("agy-compact-turn-"))
+}
+
+fn is_local_turn(turn: &Value) -> bool {
+    turn["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("agy-local-"))
+}
+
+fn is_inherited_turn(turn: &Value) -> bool {
+    turn["_agyInheritedHistory"] == true
+}
+
+fn is_manual_compact_turn(turn: &Value) -> bool {
+    turn["id"].as_str().is_some_and(|id| {
+        id.starts_with("agy-compact-turn-") || id.starts_with("agy-local-compact-turn-")
+    }) || turn["items"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|i| i["type"] == "contextCompaction" && i["source"] == "manual")
+    })
+}
+
+fn turn_start_ms(turn: &Value) -> u64 {
+    turn["turnStartedAtMs"]
+        .as_u64()
+        .or_else(|| turn["startedAt"].as_u64())
+        .or_else(|| turn["createdAt"].as_u64())
+        .unwrap_or(0)
+}
+
+fn turn_end_ms(turn: &Value) -> u64 {
+    turn["turnCompletedAtMs"]
+        .as_u64()
+        .or_else(|| turn["completedAt"].as_u64())
+        .unwrap_or(0)
+}
+
+/// 仅提取轮次自身的真实时间水线（不含服务重启收尾时写入的 `item["completedAtMs"]`），
+/// 避免服务重启后时间晚于命令行续聊时间而误滤掉外部新轮次。
+fn prefix_turn_watermark_ms(turn: &Value) -> u64 {
+    let mut best = turn_start_ms(turn).max(turn_end_ms(turn));
+    for item in turn["items"].as_array().into_iter().flatten() {
+        if item["type"] == "userMessage"
+            && let Some(ts) = item["sentAtMs"].as_u64()
+        {
+            best = best.max(ts);
+        }
+        if item["type"] == "contextCompaction"
+            && let Some(ts) = item["recordedAtMs"].as_u64()
+        {
+            best = best.max(ts);
+        }
+    }
+    best
+}
+
+fn external_turn_latest_ms(turn: &Value) -> u64 {
+    let mut best = turn_start_ms(turn).max(turn_end_ms(turn));
+    for item in turn["items"].as_array().into_iter().flatten() {
+        for key in ["recordedAtMs", "backgroundEndedAtMs"] {
+            if let Some(ts) = item[key].as_u64() {
+                best = best.max(ts);
+            }
+        }
+    }
+    best
+}
+
+fn latest_external_turns_ms(turns: &[Value]) -> u64 {
+    turns
+        .iter()
+        .map(external_turn_latest_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+fn user_message_text(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn parsed_turn_user_text(turn: &Value) -> Option<String> {
+    turn["items"]
+        .as_array()?
+        .iter()
+        .find(|i| i["type"] == "userMessage")
+        .map(user_message_text)
+        .filter(|s| !s.is_empty())
+}
+
+fn parsed_turn_step_index(turn: &Value) -> Option<u64> {
+    let id = turn["id"].as_str()?;
+    id.strip_prefix("agy-local-turn-")
+        .or_else(|| id.strip_prefix("agy-local-compact-turn-"))
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// 在本地转录投影结果中定位受保护前缀某轮次对应的最后落盘位置：
+/// - 本地轮次直接按稳定 `id` 精确匹配；
+/// - 手动压缩轮次按起止时间窗口匹配 `agy-local-compact-turn-*`；
+/// - 托管普通轮次按倒序遍历所有 `userMessage`（覆盖首条及同轮引导消息），以归一化文本 + 时间窗口锚定，
+///   未命中时再回退至已验证的 `_acpUsage.lastStepIndex`。
+fn match_saved_turn_in_parsed(saved: &Value, parsed_turns: &[Value]) -> Option<usize> {
+    if is_local_turn(saved) {
+        return parsed_turns
+            .iter()
+            .rposition(|pt| pt["id"] == saved["id"]);
+    }
+    if is_manual_compact_turn(saved) {
+        let start = turn_start_ms(saved);
+        let end = turn_end_ms(saved).max(prefix_turn_watermark_ms(saved));
+        if start == 0 && end == 0 {
+            return None;
+        }
+        let base_start = if start > 0 { start } else { end };
+        // 原生 created_at 为秒级精度（向下取整到整秒），下界对齐整秒并各留 1~2 秒容差。
+        let win_start = (base_start / 1000 * 1000).saturating_sub(1_000);
+        let win_end = end.max(base_start).saturating_add(2_000);
+        return parsed_turns.iter().rposition(|pt| {
+            is_manual_compact_turn(pt) && {
+                let ts = turn_start_ms(pt);
+                ts > 0 && ts >= win_start && ts <= win_end
+            }
+        });
+    }
+    let turn_start = turn_start_ms(saved);
+    let turn_end = turn_end_ms(saved);
+    if let Some(items) = saved["items"].as_array() {
+        for item in items.iter().rev().filter(|i| i["type"] == "userMessage") {
+            let text = user_message_text(item);
+            if text.is_empty() {
+                continue;
+            }
+            let sent = item["sentAtMs"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .unwrap_or(turn_start);
+            let base_start = match (sent > 0, turn_start > 0) {
+                (true, true) => sent.min(turn_start),
+                (true, false) => sent,
+                (false, true) => turn_start,
+                (false, false) => 0,
+            };
+            if base_start == 0 && turn_end == 0 {
+                continue;
+            }
+            let anchor_start = if base_start > 0 { base_start } else { turn_end };
+            // 引导消息的 `sentAtMs` 为入队时间，实际落盘可在整个轮次结束前；
+            // 普通已结束轮次的上界贴近 `turn_end + 1s`，防止误吞紧随其后的外部同文输入。
+            let win_start = (anchor_start / 1000 * 1000).saturating_sub(1_000);
+            let win_end = if turn_end > 0 {
+                turn_end.max(sent).saturating_add(1_000)
+            } else {
+                sent.max(anchor_start).saturating_add(30_000)
+            };
+            if let Some(idx) = parsed_turns.iter().rposition(|pt| {
+                parsed_turn_user_text(pt).as_deref() == Some(text.as_str()) && {
+                    let ts = turn_start_ms(pt);
+                    ts > 0 && ts >= win_start && ts <= win_end
+                }
+            }) {
+                return Some(idx);
+            }
+        }
+    }
+    if let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
+        return parsed_turns
+            .iter()
+            .rposition(|pt| parsed_turn_step_index(pt).is_some_and(|step| step <= last_step));
+    }
+    None
+}
+
+/// 定位 `parsed_turns` 中严格晚于受保护前缀（`prefix`）的外部新增轮次起点：
+/// - 跳过 `_agyInheritedHistory`（编辑历史前的旧原生会话轮次，不属于当前转录文件）；
+/// - 优先从当前会话的最后一轮倒序寻找内容/步骤锚点；
+/// - 若最后一轮自身未落盘（如 429 拒绝或纯图片输入），必须结合前缀时间水线过滤，
+///   仅接纳严格晚于水线的轮次，防止重复追加历史或误追合成测试数据。
+fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value]) -> Option<usize> {
+    if parsed_turns.is_empty() {
+        return None;
+    }
+    let current: Vec<&Value> = prefix
+        .iter()
+        .filter(|turn| !is_inherited_turn(turn))
+        .collect();
+    if current.is_empty() {
+        return Some(0);
+    }
+    let watermark_ms = current
+        .iter()
+        .map(|turn| prefix_turn_watermark_ms(turn))
+        .max()
+        .unwrap_or(0);
+    for (rev_offset, saved) in current.iter().rev().enumerate() {
+        let Some(matched_idx) = match_saved_turn_in_parsed(saved, parsed_turns) else {
+            continue;
+        };
+        let mut start = matched_idx + 1;
+        if rev_offset == 0 {
+            if let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
+                while start < parsed_turns.len()
+                    && parsed_turn_step_index(&parsed_turns[start])
+                        .is_some_and(|step| step <= last_step)
+                {
+                    start += 1;
+                }
+            }
+            return Some(start);
+        }
+        if watermark_ms == 0 {
+            return None;
+        }
+        while start < parsed_turns.len() {
+            let ts = turn_start_ms(&parsed_turns[start]);
+            if ts > watermark_ms {
+                break;
+            }
+            start += 1;
+        }
+        return Some(start);
+    }
+    if watermark_ms == 0 {
+        return None;
+    }
+    parsed_turns
+        .iter()
+        .position(|pt| turn_start_ms(pt) > watermark_ms)
 }
 
 /// 按原生输入的文本和时间归属匹配统计，不以数组长度或“最后一轮”猜测所属轮次。
@@ -7154,5 +7534,329 @@ mod tests {
         ag.on_context_settings_changed("antigravity:local").await;
         assert!(!ag.runtimes.lock().await.contains_key("antigravity-audit"));
         rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_session_appends_and_updates_external_cli_turns_preserving_managed_prefix() {
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let id = "antigravity-audit";
+        let logs = dir
+            .path()
+            .join("antigravity-cli/brain/audit/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+
+        // 构造真实混合场景：第 1 轮含引导消息，第 2 轮重复同一文本且失败，第 3 轮普通完成，之后在外部 CLI 续聊 2 轮。
+        let rows_v1 = [
+            json!({"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T02:20:00Z","content":"<USER_REQUEST>\n安装程序优化\n</USER_REQUEST>"}),
+            json!({"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T02:20:05Z","model":"gemini-4-neon","content":"处理中"}),
+            json!({"step_index":12,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T02:30:05Z","content":"<USER_REQUEST>\n离线升级\n</USER_REQUEST>"}),
+            json!({"step_index":13,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T02:30:18Z","content":"<USER_REQUEST>\n离线升级\n</USER_REQUEST>"}),
+            json!({"step_index":14,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T02:36:23Z","content":"<USER_REQUEST>\n给我命令行\n</USER_REQUEST>"}),
+            json!({"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T02:36:52Z","model":"gemini-4-neon","content":"agy --resume audit"}),
+            json!({"step_index":20,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T02:38:05Z","content":"<USER_REQUEST>\n可以继续了\n</USER_REQUEST>"}),
+            json!({"step_index":21,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T02:38:10Z","model":"gemini-4-neon","content":"命令行第一步完成"}),
+            json!({"step_index":30,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:13:46Z","content":"<USER_REQUEST>\n完成了吗\n</USER_REQUEST>"}),
+            json!({"step_index":31,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:13:50Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":200,"output_tokens":50,"content":"已完成"}),
+        ];
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                rows_v1.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            ),
+        )
+        .unwrap();
+        let (_, mtime_v1, len_v1) = local_store::find_local_transcript_file(dir.path(), "audit").unwrap();
+
+        let ts = |s: &str| {
+            u64::try_from(chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis())
+                .unwrap()
+        };
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.discovered = false;
+            c.history_loaded = true;
+            // 模拟旧版 v4 已缓存当前文件的 mtime/len 但尚未补回外部轮次的状态，验证版本升级会自动回补。
+            c.local_projection_version = 4;
+            c.local_transcript_mtime_ms = mtime_v1;
+            c.local_transcript_len = len_v1;
+            c.updated_at = ts("2026-12-01T02:37:04Z");
+            c.edit_history_head = "agy-head-3".into();
+            c.turns = vec![
+                json!({
+                    "id": "agy-turn-1",
+                    "status": "interrupted",
+                    "turnStartedAtMs": ts("2026-12-01T02:20:00Z") + 200,
+                    "turnCompletedAtMs": ts("2026-12-01T02:30:10Z"),
+                    "items": [
+                        {"id":"agy-turn-1-user","type":"userMessage","sentAtMs":ts("2026-12-01T02:20:00Z") + 200,"content":[{"type":"text","text":"安装程序优化"}]},
+                        {"id":"agy-turn-1-steer-1","type":"userMessage","sentAtMs":ts("2026-12-01T02:28:00Z"),"content":[{"type":"text","text":"离线升级"}]}
+                    ]
+                }),
+                json!({
+                    "id": "agy-turn-2",
+                    "status": "failed",
+                    "turnStartedAtMs": ts("2026-12-01T02:30:18Z") + 500,
+                    "turnCompletedAtMs": ts("2026-12-01T02:32:59Z"),
+                    "error": {"source":"antigravity","nativeMessage":"ACP exited"},
+                    "items": [
+                        {"id":"agy-turn-2-user","type":"userMessage","sentAtMs":ts("2026-12-01T02:30:18Z") + 500,"content":[{"type":"text","text":"离线升级"}]}
+                    ]
+                }),
+                json!({
+                    "id": "agy-turn-3",
+                    "status": "completed",
+                    "turnStartedAtMs": ts("2026-12-01T02:36:22Z") + 900,
+                    "turnCompletedAtMs": ts("2026-12-01T02:37:04Z"),
+                    "items": [
+                        {"id":"agy-turn-3-user","type":"userMessage","sentAtMs":ts("2026-12-01T02:36:22Z") + 900,"content":[{"type":"text","text":"给我命令行"}]},
+                        {"id":"agy-turn-3-msg","type":"agentMessage","text":"agy --resume audit"}
+                    ]
+                }),
+            ];
+        }
+
+        assert!(ag.runtimes.lock().await.contains_key(id));
+        let c0 = ag.conversation(id).await.unwrap();
+        let synced = ag.sync_local_transcript_from_root(id, c0, dir.path().to_path_buf()).await;
+        assert!(synced, "v4 缓存升级到 v5 后必须触发重读并补回外部轮次");
+        assert!(
+            !ag.runtimes.lock().await.contains_key(id),
+            "外部新增轮次后应关闭旧的空闲 ACP runtime"
+        );
+        let c1 = ag.conversation(id).await.unwrap();
+        assert_eq!(c1.turns.len(), 5, "3 条托管轮次 + 2 条 CLI 新增轮次");
+        assert_eq!(c1.turns[0]["id"], "agy-turn-1");
+        assert_eq!(c1.turns[1]["id"], "agy-turn-2");
+        assert_eq!(c1.turns[1]["error"]["nativeMessage"], "ACP exited", "保留原有托管错误");
+        assert_eq!(c1.turns[2]["id"], "agy-turn-3");
+        assert_eq!(c1.turns[3]["id"], "agy-local-turn-20");
+        assert_eq!(c1.turns[4]["id"], "agy-local-turn-30");
+        assert_eq!(c1.updated_at, ts("2026-12-01T04:13:50Z"));
+        assert_ne!(c1.edit_history_head, "agy-head-3");
+
+        // 外部 CLI 在 step 30 继续补充回复并新增 step 40：尾部应就地更新并继续追加。
+        let mut rows_v2 = rows_v1.to_vec();
+        rows_v2.push(json!({"step_index":32,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:14:10Z","model":"gemini-4-neon","content":"补充说明"}));
+        rows_v2.push(json!({"step_index":40,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:15:00Z","content":"<USER_REQUEST>\n再查一次\n</USER_REQUEST>"}));
+        rows_v2.push(json!({"step_index":41,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:15:05Z","model":"gemini-4-neon","content":"核对完毕"}));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                rows_v2.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            ),
+        )
+        .unwrap();
+        let synced2 = ag.sync_local_transcript_from_root(id, c1, dir.path().to_path_buf()).await;
+        assert!(synced2);
+        let c2 = ag.conversation(id).await.unwrap();
+        assert_eq!(c2.turns.len(), 6);
+        assert_eq!(c2.turns[4]["id"], "agy-local-turn-30");
+        assert!(
+            c2.turns[4]["items"].as_array().unwrap().iter().any(|i| i["text"] == "补充说明"),
+            "尾部未完结的外部轮次应同步最新追加回复"
+        );
+        assert_eq!(c2.turns[5]["id"], "agy-local-turn-40");
+        assert_eq!(c2.updated_at, ts("2026-12-01T04:15:05Z"));
+
+        // 交替执行：回到 Elves 发托管轮 agy-turn-4，随后又去 CLI 续聊 step 60。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.turns.push(json!({
+                "id": "agy-turn-4",
+                "status": "completed",
+                "turnStartedAtMs": ts("2026-12-01T04:16:00Z"),
+                "turnCompletedAtMs": ts("2026-12-01T04:16:10Z"),
+                "items": [
+                    {"id":"agy-turn-4-user","type":"userMessage","sentAtMs":ts("2026-12-01T04:16:00Z"),"content":[{"type":"text","text":"Elves 接回"}]},
+                    {"id":"agy-turn-4-msg","type":"agentMessage","text":"已接回"}
+                ]
+            }));
+        }
+        let mut rows_v3 = rows_v2;
+        rows_v3.push(json!({"step_index":50,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:16:00Z","content":"<USER_REQUEST>\nElves 接回\n</USER_REQUEST>"}));
+        rows_v3.push(json!({"step_index":51,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:16:09Z","model":"gemini-4-neon","content":"已接回"}));
+        rows_v3.push(json!({"step_index":60,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:18:00Z","content":"<USER_REQUEST>\n又去命令行了\n</USER_REQUEST>"}));
+        rows_v3.push(json!({"step_index":61,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:18:06Z","model":"gemini-4-neon","content":"命令行再续"}));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                rows_v3.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            ),
+        )
+        .unwrap();
+        let c3_before = ag.conversation(id).await.unwrap();
+        assert!(ag.sync_local_transcript_from_root(id, c3_before, dir.path().to_path_buf()).await);
+        let c3 = ag.conversation(id).await.unwrap();
+        let ids: Vec<&str> = c3
+            .turns
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "agy-turn-1",
+                "agy-turn-2",
+                "agy-turn-3",
+                "agy-local-turn-20",
+                "agy-local-turn-30",
+                "agy-local-turn-40",
+                "agy-turn-4",
+                "agy-local-turn-60",
+            ]
+        );
+        rt.client.close().await;
+    }
+
+    #[test]
+    fn sync_local_turns_handles_manual_compact_unflushed_failure_and_inherited_history() {
+        let mk_conv = |turns: Vec<Value>, discovered: bool| Conversation {
+            backend: antigravity_backend(),
+            id: "antigravity-edge".into(),
+            native_id: "edge".into(),
+            project_id: Value::Null,
+            cwd: String::new(),
+            linux_cwd: String::new(),
+            config: EnvConfig::default(),
+            title: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: None,
+            permission_revision: 0,
+            available_modes: vec![],
+            created_at: 1_000,
+            updated_at: 1_000,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered,
+            history_loaded: true,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: 5,
+            observed_checkpoint_step: None,
+            edit_history_head: "agy-head-0".into(),
+            token_usage: Value::Null,
+            goal: Value::Null,
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            compaction: json!({"state":"idle"}),
+            compaction_model_restore: None,
+            turns,
+        };
+
+        // 1) 已发现会话含手动 /compact（带实测耗时与指定模型），之后在 CLI 续聊一轮。
+        let mut compact_conv = mk_conv(
+            vec![
+                json!({"id":"agy-local-turn-0","status":"completed","createdAt":10_000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"hi"}]}]}),
+                json!({"id":"agy-compact-turn-1","status":"completed","turnStartedAtMs":20_000,"turnCompletedAtMs":25_000,"items":[{
+                    "id":"c1","type":"contextCompaction","source":"manual","durationMs":5000,
+                    "compactionDurationSource":"observed","compactionModel":"gemini-4-flash","compactionModelSource":"specified"
+                }]}),
+            ],
+            true,
+        );
+        let parsed_after_compact = vec![
+            json!({"id":"agy-local-turn-0","status":"completed","createdAt":10_000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"hi"}]}]}),
+            json!({"id":"agy-local-compact-turn-3","status":"completed","createdAt":20_000,"turnStartedAtMs":20_000,"items":[{"id":"lc3","type":"contextCompaction","source":"manual"}]}),
+            json!({"id":"agy-local-turn-5","status":"completed","createdAt":30_000,"turnStartedAtMs":30_000,"completedAt":31_000,"items":[{"id":"u5","type":"userMessage","content":[{"type":"text","text":"CLI 续聊"}]}]}),
+        ];
+        let out = compact_conv.sync_local_turns(parsed_after_compact, &[]);
+        assert!(out.tail_changed);
+        assert_eq!(out.latest_external_at_ms, 31_000);
+        assert_eq!(compact_conv.turns.len(), 3);
+        assert_eq!(compact_conv.turns[1]["id"], "agy-compact-turn-1");
+        assert_eq!(compact_conv.turns[1]["items"][0]["durationMs"], 5000);
+        assert_eq!(compact_conv.turns[2]["id"], "agy-local-turn-5");
+
+        // 2) 末轮 429 拒绝未落盘（且带重启收尾写入的更晚 item.completedAtMs）：未续聊不重复追加，之后 CLI 续聊仅追加晚于水线的新轮。
+        let mut failed_conv = mk_conv(
+            vec![
+                json!({"id":"agy-turn-1","status":"completed","turnStartedAtMs":10_000,"turnCompletedAtMs":12_000,"items":[{"id":"u1","type":"userMessage","sentAtMs":10_000,"content":[{"type":"text","text":"第一轮"}]}]}),
+                json!({"id":"agy-turn-2","status":"failed","turnStartedAtMs":20_000,"turnCompletedAtMs":21_000,"error":{"nativeMessage":"RESOURCE_EXHAUSTED"},"items":[{"id":"tool","type":"commandExecution","completedAtMs":99_000}]}),
+            ],
+            false,
+        );
+        let only_old = vec![
+            json!({"id":"agy-local-turn-1","status":"completed","createdAt":10_000,"turnStartedAtMs":10_000,"items":[{"id":"u1","type":"userMessage","content":[{"type":"text","text":"第一轮"}]}]}),
+        ];
+        assert!(!failed_conv.sync_local_turns(only_old.clone(), &[]).tail_changed);
+        assert_eq!(failed_conv.turns.len(), 2);
+
+        let mut with_cli = only_old;
+        with_cli.push(json!({"id":"agy-local-turn-8","status":"completed","createdAt":30_000,"turnStartedAtMs":30_000,"completedAt":32_000,"items":[{"id":"u8","type":"userMessage","content":[{"type":"text","text":"CLI 新轮"}]}]}));
+        let out2 = failed_conv.sync_local_turns(with_cli, &[]);
+        assert!(out2.tail_changed);
+        assert_eq!(failed_conv.turns.len(), 3);
+        assert_eq!(failed_conv.turns[1]["error"]["nativeMessage"], "RESOURCE_EXHAUSTED");
+        assert_eq!(failed_conv.turns[2]["id"], "agy-local-turn-8");
+
+        // 3) 历史编辑后（仅含继承旧轮次 + 新原生会话 1 轮托管），新原生会话经 CLI 续聊只追加新轮，不破坏继承历史。
+        let mut edited_conv = mk_conv(
+            vec![
+                json!({"id":"agy-turn-old","status":"completed","_agyInheritedHistory":true,"turnStartedAtMs":50_000,"items":[{"id":"uo","type":"userMessage","sentAtMs":50_000,"content":[{"type":"text","text":"旧历史"}]}]}),
+                json!({"id":"agy-turn-edited","status":"completed","turnStartedAtMs":60_000,"turnCompletedAtMs":62_000,"items":[{"id":"ue","type":"userMessage","sentAtMs":60_000,"content":[{"type":"text","text":"编辑后发送"}]}]}),
+            ],
+            false,
+        );
+        let new_native_parsed = vec![
+            json!({"id":"agy-local-turn-0","status":"completed","createdAt":60_000,"turnStartedAtMs":60_000,"items":[{"id":"u0","type":"userMessage","content":[{"type":"text","text":"编辑后发送"}]}]}),
+            json!({"id":"agy-local-turn-2","status":"completed","createdAt":70_000,"turnStartedAtMs":70_000,"completedAt":72_000,"items":[{"id":"u2","type":"userMessage","content":[{"type":"text","text":"新原生 CLI 续聊"}]}]}),
+        ];
+        assert!(edited_conv.sync_local_turns(new_native_parsed, &[]).tail_changed);
+        assert_eq!(edited_conv.turns.len(), 3);
+        assert_eq!(edited_conv.turns[0]["id"], "agy-turn-old");
+        assert_eq!(edited_conv.turns[1]["id"], "agy-turn-edited");
+        assert_eq!(edited_conv.turns[2]["id"], "agy-local-turn-2");
+    }
+
+    #[test]
+    fn merge_discovered_session_updates_idle_managed_updated_at_only_with_native_timestamp() {
+        let config = EnvConfig::default();
+        let mut saved = SavedStore::default();
+        assert!(Antigravity::merge_discovered_session(
+            &mut saved,
+            &config,
+            &discovery_entry("managed-ext", "2026-12-01T02:00:00Z"),
+            &json!({})
+        ));
+        let c = saved.conversations.get_mut("antigravity-managed-ext").unwrap();
+        c.discovered = false;
+        let base_updated = c.updated_at;
+
+        // 缺少原生 updatedAt 时不得用当前时间推进已有托管会话。
+        assert!(!Antigravity::merge_discovered_session(
+            &mut saved,
+            &config,
+            &json!({"sessionId":"managed-ext","cwd":"/work/project","title":"原生标题"}),
+            &json!({})
+        ));
+        assert_eq!(saved.conversations["antigravity-managed-ext"].updated_at, base_updated);
+
+        // 正在 Elves 执行中时不被外部列表推进。
+        saved.conversations.get_mut("antigravity-managed-ext").unwrap().active_turn_id = Some("agy-turn-live".into());
+        assert!(!Antigravity::merge_discovered_session(
+            &mut saved,
+            &config,
+            &discovery_entry("managed-ext", "2026-12-01T04:00:00Z"),
+            &json!({})
+        ));
+        assert_eq!(saved.conversations["antigravity-managed-ext"].updated_at, base_updated);
+
+        // 空闲托管会话收到明确更晚的原生 updatedAt 时推进排序时间。
+        saved.conversations.get_mut("antigravity-managed-ext").unwrap().active_turn_id = None;
+        assert!(Antigravity::merge_discovered_session(
+            &mut saved,
+            &config,
+            &discovery_entry("managed-ext", "2026-12-01T04:00:00Z"),
+            &json!({})
+        ));
+        assert!(saved.conversations["antigravity-managed-ext"].updated_at > base_updated);
     }
 }
