@@ -312,11 +312,26 @@ pub async fn handle_downstream_websocket(
         match response {
             GatewayResponse::Buffered {
                 status,
+                content_type,
                 headers,
                 body,
-                ..
             } => {
                 if (200..300).contains(&status) {
+                    if content_type.to_ascii_lowercase().contains("text/event-stream") {
+                        // 兼容 2xx Buffered SSE 响应（例如本地压缩或 Claude wait-for-user），
+                        // 按 SSE 逐帧转发为 WS 事件并同步更新 held_turns，避免误按单 JSON 解析报 502。
+                        if forward_buffered_sse_to_ws(
+                            &mut socket,
+                            &body,
+                            full_input_items,
+                            &mut held_turns,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let Ok(val) = serde_json::from_slice::<Value>(&body) else {
                         let _ = send_ws_error(
                             &mut socket,
@@ -591,6 +606,64 @@ enum ForwardResult {
     Disconnected,
 }
 
+/// 将 2xx Buffered SSE 字节流逐帧转发为 WS 事件，并在收到 `response.completed` 时更新 `held_turns`。
+/// 返回 `true` 表示连接已断开或因缺少终态事件主动关闭，需要结束外层 WS 循环。
+async fn forward_buffered_sse_to_ws(
+    socket: &mut WebSocket,
+    body: &[u8],
+    full_input_items: Vec<Value>,
+    held_turns: &mut VecDeque<HeldTurn>,
+) -> bool {
+    let mut sse = SseParser::default();
+    let mut turn_output_items: Vec<Value> = Vec::new();
+    let mut current_response_id: Option<String> = None;
+    let mut completed_id: Option<String> = None;
+    let mut turn_ended = false;
+    let mut disconnected = false;
+    let mut frames = sse.push(body);
+    frames.extend(sse.finish());
+    for frame in frames {
+        match forward_sse_frame_to_ws(
+            socket,
+            frame.event.as_deref(),
+            &frame.data,
+            &mut turn_output_items,
+            &mut current_response_id,
+            &mut completed_id,
+        )
+        .await
+        {
+            ForwardResult::Continue => {}
+            ForwardResult::Terminal => {
+                turn_ended = true;
+                break;
+            }
+            ForwardResult::Disconnected => {
+                disconnected = true;
+                break;
+            }
+        }
+    }
+    if disconnected {
+        return true;
+    }
+    if !turn_ended {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: 1011,
+                reason: "the reply ended before response.completed".into(),
+            })))
+            .await;
+        return true;
+    }
+    if let Some(id) = completed_id.filter(|s| !s.is_empty()) {
+        let mut combined = full_input_items;
+        combined.extend(turn_output_items);
+        push_held_turn(held_turns, HeldTurn { id, items: combined });
+    }
+    false
+}
+
 async fn forward_sse_frame_to_ws(
     socket: &mut WebSocket,
     event_name: Option<&str>,
@@ -743,6 +816,7 @@ fn push_held_turn(held_turns: &mut VecDeque<HeldTurn>, turn: HeldTurn) {
 fn normalize_input_items(input: Option<&Value>) -> Vec<Value> {
     match input {
         Some(Value::Array(items)) => items.clone(),
+        Some(item @ Value::Object(_)) => vec![item.clone()],
         Some(Value::String(text)) => vec![json!({
             "type": "message",
             "role": "user",
@@ -814,4 +888,466 @@ fn build_ws_error_from_http(status: u16, headers: &[(String, String)], body: &[u
         }
     }
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::upstream_ws::UpstreamWsConfig;
+    use crate::settings::{BackendSettings, RelayProfile, SettingsStore};
+    use axum::Router;
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
+
+    async fn read_ws_turn_frames(
+        ws_stream: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Vec<Value> {
+        let mut frames = Vec::new();
+        while let Some(Ok(msg)) = ws_stream.next().await {
+            let ClientWsMessage::Text(txt) = msg else {
+                continue;
+            };
+            let val: Value = serde_json::from_str(&txt).unwrap();
+            let ev_type = val
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            frames.push(val);
+            if matches!(
+                ev_type.as_str(),
+                "response.completed" | "response.failed" | "response.incomplete" | "error"
+            ) {
+                break;
+            }
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn downstream_ws_handles_local_compaction_and_wait_for_user_without_502() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len().saturating_sub(header_end) < content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let resp_body = serde_json::to_vec(&json!({
+                "id": "resp_ws_cmp_1",
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-5.6",
+                "output": [{
+                    "id": "msg_ws_cmp_1",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "<summary>WS 压缩摘要成功</summary>"}]
+                }]
+            }))
+            .unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.write_all(&resp_body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            layered_compaction_enabled: true,
+            active_relay_id: "r1".to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: "r1".to_string(),
+                name: "Test".to_string(),
+                base_url: format!("http://127.0.0.1:{}/v1", upstream_addr.port()),
+                api_key: "sk-test".to_string(),
+                enabled: true,
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        store.save(&settings).unwrap();
+
+        let gateway = Gateway::with_config(store, UpstreamWsConfig::default(), false);
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/responses",
+            get({
+                let gateway = Arc::clone(&gateway);
+                move |ws: WebSocketUpgrade| {
+                    let gateway = Arc::clone(&gateway);
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_downstream_websocket(
+                                socket,
+                                gateway,
+                                "/v1/responses".to_string(),
+                                HeaderMap::new(),
+                                None,
+                            )
+                        })
+                    }
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(ws_listener, app).await;
+        });
+
+        let (mut client, _) = connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
+            .await
+            .unwrap();
+
+        // 1) 下游 WS 触发本地压缩，应按 SSE 逐帧返回 completed 且不报 502。
+        client
+            .send(ClientWsMessage::Text(
+                json!({
+                    "type": "response.create",
+                    "model": "gpt-5.6",
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "旧任务"}]},
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "旧回复"}]},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("{}. Summarize.", crate::layered_compaction::COMPACTION_PROMPT_PREFIX)}]}
+                    ]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let cmp_frames = read_ws_turn_frames(&mut client).await;
+        assert!(cmp_frames.iter().all(|f| f["type"] != "error"));
+        let cmp_terminal = cmp_frames.last().unwrap();
+        assert_eq!(cmp_terminal["type"], "response.completed");
+        let cmp_resp_id = cmp_terminal["response"]["id"].as_str().unwrap().to_string();
+        assert!(!cmp_resp_id.is_empty());
+
+        // 2) 使用上一轮压缩响应的 id 作为 previous_response_id，验证 held_turns 已更新。
+        client
+            .send(ClientWsMessage::Text(
+                json!({
+                    "type": "response.create",
+                    "model": "gpt-5.6",
+                    "previous_response_id": cmp_resp_id,
+                    "generate": false,
+                    "input": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let warmup_frames = read_ws_turn_frames(&mut client).await;
+        assert!(warmup_frames.iter().all(|f| f["type"] != "error"));
+        assert_eq!(warmup_frames.last().unwrap()["type"], "response.completed");
+
+        // 3) 下游 WS 触发 Claude wait-for-user，应返回空 completed 而非 502。
+        client
+            .send(ClientWsMessage::Text(
+                json!({
+                    "type": "response.create",
+                    "model": "claude-sonnet-4-6",
+                    "input": [
+                        {"type": "compaction", "encrypted_content": "codex-elves-compaction-v2:交接摘要"}
+                    ]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let wait_frames = read_ws_turn_frames(&mut client).await;
+        assert!(wait_frames.iter().all(|f| f["type"] != "error"));
+        let wait_terminal = wait_frames.last().unwrap();
+        assert_eq!(wait_terminal["type"], "response.completed");
+        assert_eq!(wait_terminal["response"]["id"], "resp_codex_elves_wait_user");
+        assert_eq!(wait_terminal["response"]["output"], json!([]));
+
+        let _ = client.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn forward_buffered_sse_to_ws_streams_frames_and_updates_held_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<(bool, Vec<String>)>();
+        let tx_slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        let app = Router::new().route(
+            "/buffered-sse",
+            get({
+                let tx_slot = Arc::clone(&tx_slot);
+                move |ws: WebSocketUpgrade| {
+                    let tx_slot = Arc::clone(&tx_slot);
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let mut held_turns = VecDeque::new();
+                            let sse_body = crate::layered_compaction::local_compaction_wait_for_user_sse(
+                                &json!({"model": "claude-sonnet-4-6"}),
+                            );
+                            let disconnected = forward_buffered_sse_to_ws(
+                                &mut socket,
+                                sse_body.as_bytes(),
+                                vec![json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]})],
+                                &mut held_turns,
+                            )
+                            .await;
+                            let ids = held_turns.into_iter().map(|t| t.id).collect();
+                            if let Some(sender) = tx_slot.lock().unwrap().take() {
+                                let _ = sender.send((disconnected, ids));
+                            }
+                        })
+                    }
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut client, _) =
+            connect_async(format!("ws://127.0.0.1:{}/buffered-sse", addr.port()))
+                .await
+                .unwrap();
+        let frames = read_ws_turn_frames(&mut client).await;
+        assert!(frames.iter().all(|f| f["type"] != "error"));
+        assert_eq!(frames.last().unwrap()["type"], "response.completed");
+        assert_eq!(
+            frames.last().unwrap()["response"]["id"],
+            "resp_codex_elves_wait_user"
+        );
+
+        let (disconnected, held_ids) = rx.await.unwrap();
+        assert!(!disconnected);
+        assert_eq!(held_ids, vec!["resp_codex_elves_wait_user".to_string()]);
+
+        let _ = client.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn downstream_ws_handles_single_object_compaction_trigger_input() {
+        let single_trigger = json!({"type": "compaction_trigger"});
+        assert_eq!(
+            normalize_input_items(Some(&single_trigger)),
+            vec![single_trigger.clone()]
+        );
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (req_tx, req_rx) = oneshot::channel::<(String, Value)>();
+        tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]);
+            let request_path = head
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let content_len = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len().saturating_sub(header_end) < content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body_slice = &buf[header_end..buf.len().min(header_end + content_len)];
+            let captured_body = serde_json::from_slice::<Value>(body_slice).unwrap_or(Value::Null);
+            let _ = req_tx.send((request_path, captured_body));
+
+            let resp_body = serde_json::to_vec(&json!({
+                "id": "msg_ws_single_obj_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "stop_reason": "end_turn",
+                "content": [{
+                    "type": "text",
+                    "text": "<summary>单对象触发摘要</summary>"
+                }],
+                "usage": {"input_tokens": 60, "output_tokens": 15}
+            }))
+            .unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.write_all(&resp_body).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let settings = BackendSettings {
+            relay_profiles_enabled: true,
+            layered_compaction_enabled: false,
+            active_relay_id: "r1".to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: "r1".to_string(),
+                name: "Test".to_string(),
+                base_url: format!("http://127.0.0.1:{}/v1", upstream_addr.port()),
+                api_key: "sk-test".to_string(),
+                enabled: true,
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        store.save(&settings).unwrap();
+
+        let gateway = Gateway::with_config(store, UpstreamWsConfig::default(), false);
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/responses",
+            get({
+                let gateway = Arc::clone(&gateway);
+                move |ws: WebSocketUpgrade| {
+                    let gateway = Arc::clone(&gateway);
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_downstream_websocket(
+                                socket,
+                                gateway,
+                                "/v1/responses".to_string(),
+                                HeaderMap::new(),
+                                None,
+                            )
+                        })
+                    }
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(ws_listener, app).await;
+        });
+
+        let (mut client, _) =
+            connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
+                .await
+                .unwrap();
+
+        // 先通过 generate:false 登记上一轮上下文，再以单对象 input 发送 compaction_trigger。
+        client
+            .send(ClientWsMessage::Text(
+                json!({
+                    "type": "response.create",
+                    "model": "claude-sonnet-4-6",
+                    "generate": false,
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "历史需求"}]},
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "历史答复"}]}
+                    ]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let warmup_frames = read_ws_turn_frames(&mut client).await;
+        let warmup_id = warmup_frames
+            .last()
+            .unwrap()["response"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        client
+            .send(ClientWsMessage::Text(
+                json!({
+                    "type": "response.create",
+                    "model": "claude-sonnet-4-6",
+                    "previous_response_id": warmup_id,
+                    "input": single_trigger
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let cmp_frames = read_ws_turn_frames(&mut client).await;
+        assert!(cmp_frames.iter().all(|f| f["type"] != "error"));
+        let terminal = cmp_frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["output"][0]["type"], "compaction");
+        assert!(terminal["response"]["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .contains("单对象触发摘要"));
+
+        let (upstream_path, upstream_body) = req_rx.await.unwrap();
+        assert_eq!(upstream_path, "/v1/messages");
+        let body_text = upstream_body.to_string();
+        assert!(body_text.contains("历史需求"));
+        assert!(!body_text.contains("compaction_trigger"));
+
+        let _ = client.close(None).await;
+        server_task.abort();
+    }
 }

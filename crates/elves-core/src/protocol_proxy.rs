@@ -37,11 +37,62 @@ impl UpstreamResponseProtocol {
     }
 }
 
-/// 兼容 `elves-harness` 会话指标调用；分层压缩缓存已移除，固定返回 `None`。
+/// 供 `elves-harness` 查询当前会话缓存租约倒计时；优先读取进程内记录，
+/// 独立 `--proxy-service` 跨进程场景自动从状态目录原子快照文件兜底读取。
 pub fn session_cache_expiry(
-    _session_identity: &str,
+    session_identity: &str,
 ) -> Option<crate::cache_expiry::SessionCacheExpiry> {
-    None
+    crate::compaction_cache::session_expiry(session_identity)
+}
+
+pub(crate) fn response_message_item_id(response_id: &str) -> String {
+    let source_id = response_id.strip_prefix("resp_").unwrap_or(response_id);
+    if source_id.starts_with("msg") {
+        source_id.to_string()
+    } else {
+        format!("msg_{source_id}")
+    }
+}
+
+/// 兼容旧版本生成的 `{response_id}_msg`，例如
+/// `resp_msg_xxx_msg -> msg_xxx`。未知格式返回 None，由调用方移除非法 ID。
+pub(crate) fn normalize_responses_message_item_id(id: &str) -> Option<String> {
+    if id.starts_with("msg") {
+        return Some(id.to_string());
+    }
+    id.strip_suffix("_msg")
+        .filter(|response_id| response_id.starts_with("resp_"))
+        .map(response_message_item_id)
+}
+
+/// 从 Responses SSE 文本中提取最后一个终态事件（`completed` / `incomplete` / `failed`）的 `response` 对象。
+pub fn extract_terminal_response_object(sse_text: &str) -> Option<Value> {
+    let mut result = None;
+    for block in sse_text.split("\n\n") {
+        for line in block.lines() {
+            let line = line.trim();
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                event_type,
+                "response.completed" | "response.incomplete" | "response.failed"
+            ) {
+                if let Some(response) = event.get("response") {
+                    result = Some(response.clone());
+                }
+            }
+        }
+    }
+    result
 }
 
 pub fn stream_idle_timeout_for_reasoning_effort(reasoning_effort: Option<&str>) -> Duration {

@@ -505,6 +505,12 @@ fn into_axum_response(gw_resp: GatewayResponse) -> Response {
                 .header("cache-control", "no-cache")
                 .header("x-accel-buffering", "no");
             for (k, v) in headers {
+                if k.eq_ignore_ascii_case("content-type")
+                    || k.eq_ignore_ascii_case("cache-control")
+                    || k.eq_ignore_ascii_case("x-accel-buffering")
+                {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(&v),
@@ -546,4 +552,67 @@ fn convert_headers(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_response_skips_duplicate_preset_headers() {
+        let single_sse = into_axum_response(crate::gateway::single_sse_stream_response(
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ));
+        assert_eq!(single_sse.headers().get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            single_sse.headers().get_all("cache-control").iter().count(),
+            1
+        );
+        assert_eq!(
+            single_sse
+                .headers()
+                .get_all("x-accel-buffering")
+                .iter()
+                .count(),
+            1
+        );
+
+        let mixed_case = into_axum_response(GatewayResponse::Stream {
+            status: 200,
+            content_type: "text/event-stream; charset=utf-8".to_string(),
+            headers: vec![
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("X-Accel-Buffering".to_string(), "yes".to_string()),
+                ("x-request-id".to_string(), "req_stream_1".to_string()),
+            ],
+            stream: Box::pin(futures_util::stream::empty::<Result<Bytes, anyhow::Error>>()),
+        });
+        assert_eq!(mixed_case.headers().get_all("content-type").iter().count(), 1);
+        assert_eq!(
+            mixed_case.headers().get("content-type").unwrap(),
+            "text/event-stream; charset=utf-8"
+        );
+        assert_eq!(
+            mixed_case.headers().get_all("cache-control").iter().count(),
+            1
+        );
+        assert_eq!(
+            mixed_case.headers().get("cache-control").unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            mixed_case
+                .headers()
+                .get_all("x-accel-buffering")
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(mixed_case.headers().get("x-accel-buffering").unwrap(), "no");
+        assert_eq!(
+            mixed_case.headers().get("x-request-id").unwrap(),
+            "req_stream_1"
+        );
+    }
 }

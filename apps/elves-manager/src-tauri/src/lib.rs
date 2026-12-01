@@ -41,10 +41,7 @@ fn argument<T: DeserializeOwned>(args: &Value, key: &str) -> anyhow::Result<T> {
 }
 
 fn is_write(command: &str) -> bool {
-    matches!(
-        command,
-        "save_settings" | "import_ccs_providers" | "delete_local_session"
-    )
+    matches!(command, "save_settings" | "import_ccs_providers")
 }
 
 #[tauri::command]
@@ -73,10 +70,12 @@ async fn manager_command(command: String, payload: Value) -> Result<Value, Strin
         }
         "load_ccs_providers" => serde_json::to_value(commands::load_ccs_providers()),
         "import_ccs_providers" => serde_json::to_value(commands::import_ccs_providers()),
-        "list_local_sessions" => serde_json::to_value(commands::list_local_sessions()),
-        "delete_local_session" => {
-            let request = argument(args, "request").map_err(|error| error.to_string())?;
-            serde_json::to_value(commands::delete_local_session(request))
+        "list_active_relay_models" => {
+            let force_refresh = args
+                .get("forceRefresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            serde_json::to_value(commands::list_active_relay_models(force_refresh).await)
         }
         "local_proxy_status" => serde_json::to_value(commands::local_proxy_status().await),
         "read_local_proxy_logs" => {

@@ -41,6 +41,10 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
     if body.get("conversation").is_some_and(Value::is_object) {
         anyhow::bail!("跨协议请求不支持服务端 conversation 对象引用，请发送完整历史消息");
     }
+    // 跨协议路径不支持直接透传 OpenAI Remote Compaction V2 触发项，必须经本地摘要桥接处理，绝不静默丢弃。
+    if crate::layered_compaction::is_remote_compaction_v2_request(Some(body)) {
+        anyhow::bail!("跨协议请求包含未桥接的 compaction_trigger，必须经本地摘要桥接处理");
+    }
 
     let model = body
         .get("model")
@@ -148,6 +152,15 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
         Some(Value::Array(items)) => {
             decode_input_items(
                 items,
+                &tool_catalog,
+                &mut system_blocks,
+                &mut messages,
+                &mut custom_call_item_ids,
+            )?;
+        }
+        Some(item @ Value::Object(_)) => {
+            decode_input_items(
+                std::slice::from_ref(item),
                 &tool_catalog,
                 &mut system_blocks,
                 &mut messages,
@@ -653,6 +666,25 @@ fn decode_input_items(
         match item_type {
             "item_reference" => {
                 anyhow::bail!("跨协议请求不支持未解析的 item_reference，请发送完整消息项");
+            }
+            "compaction_trigger" => {
+                anyhow::bail!("跨协议请求包含未桥接的 compaction_trigger，必须经本地摘要桥接处理");
+            }
+            "compaction" => {
+                // 若为本地合成压缩项且尚未在上层展开，则提取摘要正文保留为历史上下文；原生 OpenAI 私有密文跨协议无法解密，跳过。
+                if let Some(summary_text) =
+                    crate::layered_compaction::synthetic_remote_compaction_history_text(item)
+                {
+                    push_part(
+                        messages,
+                        IrRole::User,
+                        IrPart::Text {
+                            text: summary_text,
+                            cache_control: None,
+                        },
+                    );
+                }
+                continue;
             }
             "web_search_call" | "web_search_output" | "additional_tools" => {
                 // 原生 server-side web_search 空壳与已合并提取的 additional_tools 不透传为消息。
@@ -3325,5 +3357,54 @@ impl ResponsesStreamEncoder {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_request_rejects_unbridged_compaction_trigger_instead_of_silently_dropping_it() {
+        let array_req = json!({
+            "model": "claude-sonnet-4-6",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+                {"type": "compaction_trigger"}
+            ]
+        });
+        let err = decode_request(&array_req).unwrap_err();
+        assert!(err.to_string().contains("compaction_trigger"));
+
+        let object_req = json!({
+            "model": "claude-sonnet-4-6",
+            "input": {"type": "compaction_trigger"}
+        });
+        let err = decode_request(&object_req).unwrap_err();
+        assert!(err.to_string().contains("compaction_trigger"));
+    }
+
+    #[test]
+    fn decode_request_preserves_synthetic_compaction_history_summary() {
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "input": [
+                {"type": "compaction", "encrypted_content": "codex-elves-compaction-v2:先前阶段摘要"},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "继续"}]}
+            ]
+        });
+        let ir = decode_request(&req).unwrap();
+        let all_text = ir
+            .messages
+            .iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                IrPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("先前阶段摘要"));
+        assert!(all_text.contains("继续"));
     }
 }

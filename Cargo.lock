@@ -1390,7 +1390,6 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "elves-core",
- "elves-data",
  "fs2",
  "serde",
  "serde_json",

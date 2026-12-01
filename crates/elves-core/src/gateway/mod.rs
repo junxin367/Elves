@@ -10,6 +10,7 @@
 
 pub mod anthropic;
 pub mod chat;
+mod compaction;
 pub mod detect;
 pub mod downstream_ws;
 pub mod gemini;
@@ -28,8 +29,13 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::http::HeaderMap;
 
+use crate::compaction_cache::CacheResponseObserver;
 use crate::gateway::anthropic::{AnthropicStreamDecoder, AnthropicStreamEncoder};
 use crate::gateway::chat::{ChatStreamDecoder, ChatStreamEncoder};
+use crate::gateway::compaction::{
+    CompactionLogMeta, normalize_responses_synthetic_compaction, resolve_local_compaction_kind,
+    to_cache_protocol,
+};
 use crate::gateway::detect::{
     AnthropicAuthStyle, ChatTokenFieldSwap, ModelsCache, UpstreamErrorClass,
     anthropic_count_tokens_endpoint_url, anthropic_messages_endpoint_url,
@@ -79,6 +85,33 @@ pub struct InboundGatewayRequest {
     pub body: Bytes,
     pub remote_addr: Option<String>,
     pub transport: ProxyRequestTransport,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RequestDispatchMode {
+    Normal,
+    InternalCompaction {
+        /// 使用独立压缩模型时为 true：失败禁止翻转全局聚合组 failover 主指针。
+        uses_independent_model: bool,
+        /// 原生 V2 直通失败降级进入本地桥接时指定的剩余候选渠道。
+        override_candidates: Option<Vec<RelayProfile>>,
+        /// 若某渠道刚在原生 Responses 路径失败降级，在桥接时跳过该渠道的 Responses 协议。
+        skip_responses_for_relay_id: Option<String>,
+    },
+}
+
+/// 单次网关派发的真实命中轨迹（供内部压缩执行器记录真实上游、端点、协议、故障转移次数及还原前观测值）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DispatchTrack {
+    pub upstream: Option<RelayProfile>,
+    pub endpoint: Option<String>,
+    pub outbound_proto: Option<RelayProtocol>,
+    pub passthrough: Option<bool>,
+    pub upstream_transport: Option<UpstreamTransportKind>,
+    pub fallback_count: u32,
+    pub upstream_response_model: Option<String>,
+    pub confirmed_response_model: Option<(String, String)>,
+    pub reasoning_tokens: Option<u64>,
 }
 
 pub enum GatewayResponse {
@@ -427,8 +460,50 @@ impl Gateway {
         self: &Arc<Self>,
         settings: &BackendSettings,
         req: InboundGatewayRequest,
-        mut used_protocol: Option<&mut Option<RelayProtocol>>,
+        used_protocol: Option<&mut Option<RelayProtocol>>,
     ) -> GatewayResponse {
+        let mut track = DispatchTrack::default();
+        let resp = self
+            .dispatch_model_request(
+                settings,
+                req,
+                Some(&mut track),
+                RequestDispatchMode::Normal,
+            )
+            .await;
+        if let Some(slot) = used_protocol {
+            *slot = track.outbound_proto;
+        }
+        resp
+    }
+
+    pub(crate) async fn dispatch_model_request(
+        self: &Arc<Self>,
+        settings: &BackendSettings,
+        req: InboundGatewayRequest,
+        mut dispatch_track: Option<&mut DispatchTrack>,
+        dispatch_mode: RequestDispatchMode,
+    ) -> GatewayResponse {
+        let (
+            is_internal_compaction,
+            uses_independent_compaction_model,
+            override_candidates,
+            skip_responses_for_relay_id,
+        ) = match dispatch_mode {
+            RequestDispatchMode::Normal => (false, false, None, None),
+            RequestDispatchMode::InternalCompaction {
+                uses_independent_model,
+                override_candidates,
+                skip_responses_for_relay_id,
+            } => (
+                true,
+                uses_independent_model,
+                override_candidates,
+                skip_responses_for_relay_id,
+            ),
+        };
+        // 使用独立压缩模型的内部压缩请求失败时，禁止翻转全局聚合组 failover 主指针，避免影响主会话。
+        let allow_failover_advance = !uses_independent_compaction_model;
         if !settings.relay_profiles_enabled {
             return json_error_response(503, "proxy_disabled", "本地代理开关已关闭");
         }
@@ -471,7 +546,10 @@ impl Gateway {
                     .map(ToOwned::to_owned)
             });
 
-        let candidates = self.resolve_candidate_upstreams(settings, conversation_key, &model);
+        let candidates = match override_candidates {
+            Some(list) if !list.is_empty() => list,
+            _ => self.resolve_candidate_upstreams(settings, conversation_key, &model),
+        };
         if candidates.is_empty() {
             return json_error_response(503, "no_upstream", "当前未配置可用的上游渠道");
         }
@@ -493,6 +571,65 @@ impl Gateway {
                 .await;
         }
 
+        // 本地上下文压缩拦截：
+        // - 非 GPT 或非 Responses 首选路径的 Remote Compaction V2 无论开关均走摘要桥接封装；
+        // - 传统 Legacy 压缩与自定义提示词/独立模型/v3 尾部保留仅在 `layeredCompactionEnabled` 开启时启用；
+        // - 压缩完成后下一轮若携带本地合成压缩载荷且尾部为 assistant（非 prefill Claude），返回空 completed 结束自动续接等待用户。
+        if !is_internal_compaction && req.inbound_protocol == RelayProtocol::Responses {
+            if let Some(kind) = resolve_local_compaction_kind(
+                self,
+                settings,
+                &candidates,
+                req.inbound_protocol,
+                &req_json,
+                &model,
+            ) {
+                return self
+                    .handle_local_compaction_request(
+                        settings,
+                        &candidates,
+                        &req,
+                        &req_json,
+                        &request_context,
+                        &metadata,
+                        kind,
+                        stream,
+                        &req_id,
+                        timestamp_ms,
+                        started_at,
+                        request_body_text,
+                        dispatch_track,
+                        None,
+                        None,
+                        0,
+                        None,
+                    )
+                    .await;
+            }
+            if crate::layered_compaction::local_compaction_requires_real_user(&req_json, &model) {
+                // 流式请求（含下游 WebSocket）必须返回 GatewayResponse::Stream（附 SSE 无缓存头），确保 HTTP SSE 与 WS 双向兼容。
+                if stream {
+                    let sse_bytes =
+                        crate::layered_compaction::local_compaction_wait_for_user_sse(&req_json)
+                            .into_bytes();
+                    return single_sse_stream_response(Bytes::from(sse_bytes));
+                }
+                let body_bytes = serde_json::to_vec(
+                    &crate::layered_compaction::local_compaction_wait_for_user_response(&req_json),
+                )
+                .unwrap_or_default();
+                return GatewayResponse::Buffered {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8".to_string(),
+                    headers: Vec::new(),
+                    body: Bytes::from(body_bytes),
+                };
+            }
+        }
+
+        let has_synthetic_compaction = req.inbound_protocol == RelayProtocol::Responses
+            && crate::layered_compaction::contains_synthetic_local_compaction(&req_json);
+
         let mut audit = ProxyRequestAudit {
             thread_id: metadata.audit.thread_id.clone(),
             turn_id: metadata.audit.turn_id.clone(),
@@ -512,7 +649,17 @@ impl Gateway {
             stream_idle_timeout_for_reasoning_effort(metadata.reasoning_effort.as_deref());
 
         for (member_idx, upstream) in candidates.iter().enumerate() {
-            let protocols = self.candidate_protocols(upstream, req.inbound_protocol, &model);
+            let mut protocols = self.candidate_protocols(upstream, req.inbound_protocol, &model);
+            if skip_responses_for_relay_id.as_deref() == Some(upstream.id.as_str()) {
+                let filtered: Vec<RelayProtocol> = protocols
+                    .iter()
+                    .copied()
+                    .filter(|proto| *proto != RelayProtocol::Responses)
+                    .collect();
+                if !filtered.is_empty() {
+                    protocols = filtered;
+                }
+            }
             let mut try_next_member = false;
 
             for (proto_idx, initial_outbound_proto) in protocols.iter().copied().enumerate() {
@@ -522,13 +669,47 @@ impl Gateway {
                 }
                 let has_more_protocols_on_member = proto_idx + 1 < protocols.len();
 
+                // 原生 GPT Remote Compaction V2 直通失败后，一旦降级或故障转移到异协议（Chat / Anthropic / Gemini），
+                // 必须切换至本地 V2 桥接摘要并封装 `{"type":"compaction",...}`，绝不能把 compaction_trigger 丢给异协议编码器。
+                if !is_internal_compaction
+                    && req.inbound_protocol == RelayProtocol::Responses
+                    && outbound_proto != RelayProtocol::Responses
+                    && crate::layered_compaction::is_remote_compaction_v2_request(Some(&req_json))
+                {
+                    let remaining_candidates = candidates[member_idx..].to_vec();
+                    let skip_relay_id = (proto_idx > 0).then(|| upstream.id.clone());
+                    return self
+                        .handle_local_compaction_request(
+                            settings,
+                            &remaining_candidates,
+                            &req,
+                            &req_json,
+                            &request_context,
+                            &metadata,
+                            crate::layered_compaction::CompactionKind::RemoteV2,
+                            stream,
+                            &req_id,
+                            timestamp_ms,
+                            started_at,
+                            request_body_text,
+                            dispatch_track,
+                            Some(remaining_candidates.clone()),
+                            skip_relay_id,
+                            fallback_count,
+                            Some(audit),
+                        )
+                        .await;
+                }
+
                 let mut is_passthrough = req.inbound_protocol == outbound_proto;
 
                 // 若非流式请求命中已知仅支持流式的中转站，预先切流式发送并在本网关聚合成单 JSON 返回。
                 let mut force_stream_collect = !stream
                     && matches!(
                         outbound_proto,
-                        RelayProtocol::Responses | RelayProtocol::ChatCompletions
+                        RelayProtocol::Responses
+                            | RelayProtocol::ChatCompletions
+                            | RelayProtocol::Anthropic
                     )
                     && self.is_stream_only_relay(&upstream.id, outbound_proto);
                 let effective_stream = stream || force_stream_collect;
@@ -540,7 +721,12 @@ impl Gateway {
                 let issuer = signature_issuer_id(&endpoint, &upstream.api_key);
 
                 let mut outbound_body = if is_passthrough {
-                    let mut body = req_json.clone();
+                    let mut body = if has_synthetic_compaction && outbound_proto == RelayProtocol::Responses
+                    {
+                        normalize_responses_synthetic_compaction(&req_json)
+                    } else {
+                        req_json.clone()
+                    };
                     if outbound_proto == RelayProtocol::Responses {
                         // Responses 透传前清理本地跨协议思考封包并按模型能力钳位 effort，防止切回 GPT 报 400。
                         strip_local_reasoning_items(&mut body);
@@ -559,7 +745,14 @@ impl Gateway {
                     body
                 } else {
                     if cached_ir.is_none() {
-                        match decode_inbound_ir(req.inbound_protocol, &req_json) {
+                        let expanded_for_ir;
+                        let ir_source = if has_synthetic_compaction {
+                            expanded_for_ir = crate::layered_compaction::expand_synthetic_local_compaction_request_as_context_for_upstream(&req_json);
+                            &expanded_for_ir
+                        } else {
+                            &req_json
+                        };
+                        match decode_inbound_ir(req.inbound_protocol, ir_source) {
                             Ok(ir) => cached_ir = Some(ir),
                             Err(err) => {
                                 return json_error_response(
@@ -622,9 +815,11 @@ impl Gateway {
                     }
                 }
 
+                let should_log = self.log_requests && !is_internal_compaction;
+
                 // 1) 出站流式 OpenAI Responses 默认优先走上游 WebSocket 连接池加速（首字节前失败无感回退 HTTP）。
                 let mut ws_shun_host_on_http_ok: Option<String> = None;
-                if outbound_proto == RelayProtocol::Responses && stream {
+                if outbound_proto == RelayProtocol::Responses && stream && !is_internal_compaction {
                     let forwarded = request_context.headers_for(if is_passthrough {
                         UpstreamHeaderRoute::NativeResponsesWebSocket
                     } else {
@@ -655,8 +850,18 @@ impl Gateway {
                                 Some(200),
                                 None,
                             );
+                            let cache_observer = CacheResponseObserver::new(
+                                upstream,
+                                to_cache_protocol(outbound_proto),
+                                &endpoint,
+                                &req_json,
+                                &outbound_body,
+                                &request_context,
+                                true,
+                                started_at,
+                            );
                             let log_ctx = StreamLogContext {
-                                enabled: self.log_requests,
+                                enabled: should_log,
                                 record_id: req_id,
                                 timestamp_ms,
                                 started_at,
@@ -671,7 +876,7 @@ impl Gateway {
                                 service_tier: metadata.service_tier,
                                 relay_id: upstream.id.clone(),
                                 relay_name: upstream.name.clone(),
-                                endpoint,
+                                endpoint: endpoint.clone(),
                                 inbound_protocol: req.inbound_protocol,
                                 outbound_protocol: outbound_proto,
                                 passthrough: is_passthrough,
@@ -680,10 +885,18 @@ impl Gateway {
                                 request_bytes: request_bytes_len,
                                 request_body: request_body_text,
                                 audit,
+                                cache_observer,
                             };
-                            if let Some(slot) = used_protocol.as_deref_mut() {
-                                *slot = Some(outbound_proto);
-                            }
+                            fill_dispatch_track(
+                                dispatch_track.as_deref_mut(),
+                                upstream,
+                                &endpoint,
+                                outbound_proto,
+                                is_passthrough,
+                                transport,
+                                fallback_count,
+                                None,
+                            );
                             return build_streaming_gateway_response(
                                 ws_sse_stream,
                                 Vec::new(),
@@ -717,23 +930,35 @@ impl Gateway {
                                 has_more_protocols_on_member,
                             ) {
                                 ErrorAction::ReturnImmediately => {
-                                    self.log_buffered_outcome(
-                                        &req_id,
-                                        timestamp_ms,
-                                        started_at,
-                                        &req,
-                                        &metadata,
+                                    if should_log {
+                                        self.log_buffered_outcome(
+                                            &req_id,
+                                            timestamp_ms,
+                                            started_at,
+                                            &req,
+                                            &metadata,
+                                            upstream,
+                                            &endpoint,
+                                            outbound_proto,
+                                            is_passthrough,
+                                            UpstreamTransportKind::Ws,
+                                            fallback_count,
+                                            status,
+                                            &body,
+                                            Some(summarize_error_body(&body)),
+                                            audit,
+                                            request_body_text,
+                                        );
+                                    }
+                                    fill_dispatch_track(
+                                        dispatch_track.as_deref_mut(),
                                         upstream,
                                         &endpoint,
                                         outbound_proto,
                                         is_passthrough,
                                         UpstreamTransportKind::Ws,
                                         fallback_count,
-                                        status,
-                                        &body,
-                                        Some(summarize_error_body(&body)),
-                                        audit,
-                                        request_body_text,
+                                        None,
                                     );
                                     return GatewayResponse::Buffered {
                                         status,
@@ -757,7 +982,7 @@ impl Gateway {
                                     continue;
                                 }
                                 ErrorAction::TryNextMember { advance_failover } => {
-                                    if is_aggregate && advance_failover {
+                                    if is_aggregate && advance_failover && allow_failover_advance {
                                         record_relay_request_failure_for(settings, &upstream.id);
                                     }
                                     last_failure = Some(LastFailureRecord {
@@ -943,7 +1168,9 @@ impl Gateway {
                         && !force_stream_collect
                         && matches!(
                             outbound_proto,
-                            RelayProtocol::Responses | RelayProtocol::ChatCompletions
+                            RelayProtocol::Responses
+                                | RelayProtocol::ChatCompletions
+                                | RelayProtocol::Anthropic
                         )
                         && is_stream_required_error(status, &err_bytes)
                     {
@@ -1007,23 +1234,35 @@ impl Gateway {
                             has_more_protocols_on_member,
                         ) {
                             ErrorAction::ReturnImmediately => {
-                                self.log_buffered_outcome(
-                                    &req_id,
-                                    timestamp_ms,
-                                    started_at,
-                                    &req,
-                                    &metadata,
+                                if should_log {
+                                    self.log_buffered_outcome(
+                                        &req_id,
+                                        timestamp_ms,
+                                        started_at,
+                                        &req,
+                                        &metadata,
+                                        upstream,
+                                        &endpoint,
+                                        outbound_proto,
+                                        is_passthrough,
+                                        UpstreamTransportKind::Http,
+                                        fallback_count,
+                                        status,
+                                        &err_bytes,
+                                        Some(summarize_error_body(&err_bytes)),
+                                        audit,
+                                        request_body_text,
+                                    );
+                                }
+                                fill_dispatch_track(
+                                    dispatch_track.as_deref_mut(),
                                     upstream,
                                     &endpoint,
                                     outbound_proto,
                                     is_passthrough,
                                     UpstreamTransportKind::Http,
                                     fallback_count,
-                                    status,
-                                    &err_bytes,
-                                    Some(summarize_error_body(&err_bytes)),
-                                    audit,
-                                    request_body_text,
+                                    None,
                                 );
                                 return GatewayResponse::Buffered {
                                     status,
@@ -1047,7 +1286,7 @@ impl Gateway {
                                 continue;
                             }
                             ErrorAction::TryNextMember { advance_failover } => {
-                                if is_aggregate && advance_failover {
+                                if is_aggregate && advance_failover && allow_failover_advance {
                                     record_relay_request_failure_for(settings, &upstream.id);
                                 }
                                 last_failure = Some(LastFailureRecord {
@@ -1085,7 +1324,9 @@ impl Gateway {
                             body,
                         });
                         if is_aggregate {
-                            record_relay_request_failure_for(settings, &upstream.id);
+                            if allow_failover_advance {
+                                record_relay_request_failure_for(settings, &upstream.id);
+                            }
                             try_next_member = true;
                         }
                         // 网络连接错误指向不可达主机，同主机换协议不会恢复，直接跳出当前成员循环避免重复空等。
@@ -1126,7 +1367,9 @@ impl Gateway {
                         body,
                     });
                     if is_aggregate {
-                        record_relay_request_failure_for(settings, &upstream.id);
+                        if allow_failover_advance {
+                            record_relay_request_failure_for(settings, &upstream.id);
+                        }
                         try_next_member = true;
                         break;
                     }
@@ -1175,7 +1418,9 @@ impl Gateway {
                             body,
                         });
                         if is_aggregate {
-                            record_relay_request_failure_for(settings, &upstream.id);
+                            if allow_failover_advance {
+                                record_relay_request_failure_for(settings, &upstream.id);
+                            }
                             try_next_member = true;
                             break;
                         }
@@ -1200,28 +1445,52 @@ impl Gateway {
                     if is_aggregate {
                         record_relay_request_event(settings, RotationEvent::Success);
                     }
+                    if !is_internal_compaction {
+                        if let Some(mut obs) = CacheResponseObserver::new(
+                            upstream,
+                            to_cache_protocol(outbound_proto),
+                            &endpoint,
+                            &req_json,
+                            &outbound_body,
+                            &request_context,
+                            looks_like_sse(&raw_sse),
+                            started_at,
+                        ) {
+                            obs.observe_bytes(&raw_sse);
+                            obs.finish();
+                        }
+                    }
                     audit.record_attempt(&model, Some(status), None);
-                    self.log_buffered_outcome(
-                        &req_id,
-                        timestamp_ms,
-                        started_at,
-                        &req,
-                        &metadata,
+                    if should_log {
+                        self.log_buffered_outcome(
+                            &req_id,
+                            timestamp_ms,
+                            started_at,
+                            &req,
+                            &metadata,
+                            upstream,
+                            &endpoint,
+                            outbound_proto,
+                            is_passthrough,
+                            UpstreamTransportKind::Http,
+                            fallback_count,
+                            status,
+                            &final_bytes,
+                            None,
+                            audit,
+                            request_body_text,
+                        );
+                    }
+                    fill_dispatch_track(
+                        dispatch_track.as_deref_mut(),
                         upstream,
                         &endpoint,
                         outbound_proto,
                         is_passthrough,
                         UpstreamTransportKind::Http,
                         fallback_count,
-                        status,
-                        &final_bytes,
-                        None,
-                        audit,
-                        request_body_text,
+                        Some((&raw_sse, outbound_proto)),
                     );
-                    if let Some(slot) = used_protocol.as_deref_mut() {
-                        *slot = Some(outbound_proto);
-                    }
                     return GatewayResponse::Buffered {
                         status,
                         content_type: "application/json; charset=utf-8".to_string(),
@@ -1230,9 +1499,9 @@ impl Gateway {
                     };
                 }
 
-                let is_sse_response =
-                    stream || content_type.to_ascii_lowercase().contains("text/event-stream");
-                if is_sse_response {
+                // 仅在客户端显式要求流式响应时走流式转发；若客户端请求非流式（含内部压缩强制 stream: false）
+                // 但上游无视参数返回 `200 text/event-stream`，则落入下方非流式读取分支并聚合成目标协议单 JSON。
+                if stream {
                     // 预读首块嗅探（受空闲超时保护）：拦截未标 text/html 的 HTML 假 200 / 空流，避免发出假 200 后才出错。
                     let mut raw_stream = http_resp.bytes_stream();
                     let first_chunk: Result<Option<Bytes>, String> = loop {
@@ -1270,7 +1539,9 @@ impl Gateway {
                                 body,
                             });
                             if is_aggregate {
-                                record_relay_request_failure_for(settings, &upstream.id);
+                                if allow_failover_advance {
+                                    record_relay_request_failure_for(settings, &upstream.id);
+                                }
                                 try_next_member = true;
                                 break;
                             }
@@ -1295,7 +1566,9 @@ impl Gateway {
                                 body,
                             });
                             if is_aggregate {
-                                record_relay_request_failure_for(settings, &upstream.id);
+                                if allow_failover_advance {
+                                    record_relay_request_failure_for(settings, &upstream.id);
+                                }
                                 try_next_member = true;
                                 break;
                             }
@@ -1322,7 +1595,9 @@ impl Gateway {
                             body,
                         });
                         if is_aggregate {
-                            record_relay_request_failure_for(settings, &upstream.id);
+                            if allow_failover_advance {
+                                record_relay_request_failure_for(settings, &upstream.id);
+                            }
                             try_next_member = true;
                             break;
                         }
@@ -1339,7 +1614,7 @@ impl Gateway {
                             full.extend_from_slice(&next_chunk);
                         }
                         let final_bytes = if is_passthrough {
-                            full
+                            full.clone()
                         } else {
                             match translate_non_streaming_response(
                                 outbound_proto,
@@ -1358,31 +1633,55 @@ impl Gateway {
                                 }
                             }
                         };
+                        if !is_internal_compaction {
+                            if let Some(mut obs) = CacheResponseObserver::new(
+                                upstream,
+                                to_cache_protocol(outbound_proto),
+                                &endpoint,
+                                &req_json,
+                                &outbound_body,
+                                &request_context,
+                                false,
+                                started_at,
+                            ) {
+                                obs.observe_bytes(&full);
+                                obs.finish();
+                            }
+                        }
                         if is_aggregate {
                             record_relay_request_event(settings, RotationEvent::Success);
                         }
                         audit.record_attempt(&model, Some(status), None);
-                        self.log_buffered_outcome(
-                            &req_id,
-                            timestamp_ms,
-                            started_at,
-                            &req,
-                            &metadata,
+                        if should_log {
+                            self.log_buffered_outcome(
+                                &req_id,
+                                timestamp_ms,
+                                started_at,
+                                &req,
+                                &metadata,
+                                upstream,
+                                &endpoint,
+                                outbound_proto,
+                                is_passthrough,
+                                UpstreamTransportKind::Http,
+                                fallback_count,
+                                status,
+                                &final_bytes,
+                                None,
+                                audit,
+                                request_body_text,
+                            );
+                        }
+                        fill_dispatch_track(
+                            dispatch_track.as_deref_mut(),
                             upstream,
                             &endpoint,
                             outbound_proto,
                             is_passthrough,
                             UpstreamTransportKind::Http,
                             fallback_count,
-                            status,
-                            &final_bytes,
-                            None,
-                            audit,
-                            request_body_text,
+                            Some((&full, outbound_proto)),
                         );
-                        if let Some(slot) = used_protocol.as_deref_mut() {
-                            *slot = Some(outbound_proto);
-                        }
                         return GatewayResponse::Buffered {
                             status,
                             content_type: "application/json; charset=utf-8".to_string(),
@@ -1399,8 +1698,22 @@ impl Gateway {
                         raw_stream
                             .map(|item| item.map_err(|e| anyhow::anyhow!("读取上游流失败：{e}"))),
                     );
+                    let cache_observer = (!is_internal_compaction)
+                        .then(|| {
+                            CacheResponseObserver::new(
+                                upstream,
+                                to_cache_protocol(outbound_proto),
+                                &endpoint,
+                                &req_json,
+                                &outbound_body,
+                                &request_context,
+                                true,
+                                started_at,
+                            )
+                        })
+                        .flatten();
                     let log_ctx = StreamLogContext {
-                        enabled: self.log_requests,
+                        enabled: should_log,
                         record_id: req_id,
                         timestamp_ms,
                         started_at,
@@ -1415,7 +1728,7 @@ impl Gateway {
                         service_tier: metadata.service_tier,
                         relay_id: upstream.id.clone(),
                         relay_name: upstream.name.clone(),
-                        endpoint,
+                        endpoint: endpoint.clone(),
                         inbound_protocol: req.inbound_protocol,
                         outbound_protocol: outbound_proto,
                         passthrough: is_passthrough,
@@ -1424,10 +1737,18 @@ impl Gateway {
                         request_bytes: request_bytes_len,
                         request_body: request_body_text,
                         audit,
+                        cache_observer,
                     };
-                    if let Some(slot) = used_protocol.as_deref_mut() {
-                        *slot = Some(outbound_proto);
-                    }
+                    fill_dispatch_track(
+                        dispatch_track.as_deref_mut(),
+                        upstream,
+                        &endpoint,
+                        outbound_proto,
+                        is_passthrough,
+                        UpstreamTransportKind::Http,
+                        fallback_count,
+                        None,
+                    );
                     return build_streaming_gateway_response(
                         Box::pin(prepended),
                         resp_headers,
@@ -1478,16 +1799,39 @@ impl Gateway {
                         body,
                     });
                     if is_aggregate {
-                        record_relay_request_failure_for(settings, &upstream.id);
+                        if allow_failover_advance {
+                            record_relay_request_failure_for(settings, &upstream.id);
+                        }
                         try_next_member = true;
                         break;
                     }
                     continue;
                 }
 
-                let final_bytes = if is_passthrough && !looks_like_sse(&raw_bytes) {
-                    raw_bytes
-                } else if looks_like_sse(&raw_bytes) {
+                let body_is_sse = looks_like_sse(&raw_bytes);
+                let content_type_is_sse = content_type
+                    .to_ascii_lowercase()
+                    .contains("text/event-stream");
+
+                if !is_internal_compaction {
+                    if let Some(mut obs) = CacheResponseObserver::new(
+                        upstream,
+                        to_cache_protocol(outbound_proto),
+                        &endpoint,
+                        &req_json,
+                        &outbound_body,
+                        &request_context,
+                        body_is_sse,
+                        started_at,
+                    ) {
+                        obs.observe_bytes(&raw_bytes);
+                        obs.finish();
+                    }
+                }
+
+                let final_bytes = if is_passthrough && !body_is_sse && !content_type_is_sse {
+                    raw_bytes.clone()
+                } else if body_is_sse || content_type_is_sse {
                     match collect_sse_or_json_to_inbound_json(
                         outbound_proto,
                         req.inbound_protocol,
@@ -1500,7 +1844,7 @@ impl Gateway {
                             return json_error_response(
                                 502,
                                 "response_translate_failed",
-                                &format!("跨协议响应翻译失败：{err}"),
+                                &format!("流式响应聚合失败：{err}"),
                             );
                         }
                     }
@@ -1527,28 +1871,37 @@ impl Gateway {
                     record_relay_request_event(settings, RotationEvent::Success);
                 }
                 audit.record_attempt(&model, Some(status), None);
-                self.log_buffered_outcome(
-                    &req_id,
-                    timestamp_ms,
-                    started_at,
-                    &req,
-                    &metadata,
+                if should_log {
+                    self.log_buffered_outcome(
+                        &req_id,
+                        timestamp_ms,
+                        started_at,
+                        &req,
+                        &metadata,
+                        upstream,
+                        &endpoint,
+                        outbound_proto,
+                        is_passthrough,
+                        UpstreamTransportKind::Http,
+                        fallback_count,
+                        status,
+                        &final_bytes,
+                        None,
+                        audit,
+                        request_body_text,
+                    );
+                }
+
+                fill_dispatch_track(
+                    dispatch_track.as_deref_mut(),
                     upstream,
                     &endpoint,
                     outbound_proto,
                     is_passthrough,
                     UpstreamTransportKind::Http,
                     fallback_count,
-                    status,
-                    &final_bytes,
-                    None,
-                    audit,
-                    request_body_text,
+                    Some((&raw_bytes, outbound_proto)),
                 );
-
-                if let Some(slot) = used_protocol.as_deref_mut() {
-                    *slot = Some(outbound_proto);
-                }
                 return GatewayResponse::Buffered {
                     status,
                     content_type: "application/json; charset=utf-8".to_string(),
@@ -1563,23 +1916,35 @@ impl Gateway {
         }
 
         if let Some(fail) = last_failure {
-            self.log_buffered_outcome(
-                &req_id,
-                timestamp_ms,
-                started_at,
-                &req,
-                &metadata,
+            if self.log_requests && !is_internal_compaction {
+                self.log_buffered_outcome(
+                    &req_id,
+                    timestamp_ms,
+                    started_at,
+                    &req,
+                    &metadata,
+                    &fail.upstream,
+                    &fail.endpoint,
+                    fail.outbound_proto,
+                    fail.passthrough,
+                    fail.upstream_transport,
+                    fallback_count,
+                    fail.status,
+                    &fail.body,
+                    Some(summarize_error_body(&fail.body)),
+                    audit,
+                    request_body_text,
+                );
+            }
+            fill_dispatch_track(
+                dispatch_track.as_deref_mut(),
                 &fail.upstream,
                 &fail.endpoint,
                 fail.outbound_proto,
                 fail.passthrough,
                 fail.upstream_transport,
                 fallback_count,
-                fail.status,
-                &fail.body,
-                Some(summarize_error_body(&fail.body)),
-                audit,
-                request_body_text,
+                None,
             );
             return GatewayResponse::Buffered {
                 status: fail.status,
@@ -1968,8 +2333,52 @@ impl Gateway {
         status: u16,
         response_bytes: &[u8],
         error: Option<String>,
+        audit: ProxyRequestAudit,
+        request_body: String,
+    ) {
+        self.log_buffered_outcome_with_compaction(
+            record_id,
+            timestamp_ms,
+            started_at,
+            req,
+            metadata,
+            upstream,
+            endpoint,
+            outbound_proto,
+            passthrough,
+            upstream_transport,
+            fallback_count,
+            status,
+            response_bytes,
+            error,
+            audit,
+            request_body,
+            CompactionLogMeta::default(),
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_buffered_outcome_with_compaction(
+        &self,
+        record_id: &str,
+        timestamp_ms: u64,
+        started_at: Instant,
+        req: &InboundGatewayRequest,
+        metadata: &crate::proxy_log::RequestMetadata,
+        upstream: &RelayProfile,
+        endpoint: &str,
+        outbound_proto: RelayProtocol,
+        passthrough: bool,
+        upstream_transport: UpstreamTransportKind,
+        fallback_count: u32,
+        status: u16,
+        response_bytes: &[u8],
+        error: Option<String>,
         mut audit: ProxyRequestAudit,
         request_body: String,
+        compaction_meta: CompactionLogMeta,
+        was_stream: bool,
     ) {
         if !self.log_requests {
             return;
@@ -1977,12 +2386,30 @@ impl Gateway {
         let mut captured = Vec::new();
         let truncated = append_capture(&mut captured, response_bytes);
         let mut observer = UpstreamResponseModelObserver::default();
+        let skip_reobserve = compaction_meta.skip_response_model_reobserve
+            || compaction_meta.observed_upstream_response_model.is_some()
+            || compaction_meta.observed_confirmed_response_model.is_some();
         if (200..300).contains(&status) {
-            observer.observe_json(response_bytes, to_log_protocol(req.inbound_protocol));
-            audit.observe_response(&observer);
+            // 压缩链路在 restore_response_model 之前已观测原始上游模型；避免用还原后的 response_bytes 覆盖真实模型与确认对。
+            if !skip_reobserve {
+                let log_proto = to_log_protocol(req.inbound_protocol);
+                if was_stream || looks_like_sse(response_bytes) {
+                    observer.observe_sse_chunk(response_bytes, log_proto);
+                    observer.finish_sse(log_proto);
+                } else {
+                    observer.observe_json(response_bytes, log_proto);
+                }
+                audit.observe_response(&observer);
+            }
         } else {
             audit.outcome = Some(ProxyRequestOutcome::Failed);
         }
+        let upstream_response_model = compaction_meta
+            .observed_upstream_response_model
+            .or_else(|| observer.model());
+        let reasoning_tokens = compaction_meta.observed_reasoning_tokens.or_else(|| {
+            crate::proxy_log::extract_reasoning_tokens_from_response_body(response_bytes)
+        });
         let elapsed = started_at.elapsed().as_millis() as u64;
         let record = ProxyRequestRecord {
             id: record_id.to_string(),
@@ -1994,14 +2421,23 @@ impl Gateway {
             path: req.path.clone(),
             remote_addr: req.remote_addr.clone(),
             model: metadata.model.clone(),
-            upstream_request_model: metadata.model.clone(),
-            upstream_response_model: observer.model(),
-            reasoning_tokens: crate::proxy_log::extract_reasoning_tokens_from_response_body(
-                response_bytes,
-            ),
+            upstream_request_model: metadata
+                .upstream_request_model
+                .clone()
+                .or_else(|| metadata.model.clone()),
+            upstream_response_model,
+            independent_compaction_model: compaction_meta.independent_compaction_model,
+            independent_compaction_usage: compaction_meta.independent_compaction_usage,
+            reasoning_tokens,
             reasoning_effort: metadata.reasoning_effort.clone(),
             reasoning_source: metadata.reasoning_source.clone(),
             compaction_requested: metadata.compaction_requested,
+            layered_compaction_triggered: compaction_meta.layered_compaction_triggered,
+            layered_compaction_retain_tokens: compaction_meta.layered_compaction_retain_tokens,
+            layered_compaction_retained_items: compaction_meta.layered_compaction_retained_items,
+            layered_compaction_retained_chars: compaction_meta.layered_compaction_retained_chars,
+            layered_compaction_before_response_body: compaction_meta
+                .layered_compaction_before_response_body,
             service_tier: metadata.service_tier.clone(),
             relay_id: Some(upstream.id.clone()),
             relay_name: Some(upstream.name.clone()),
@@ -2015,7 +2451,7 @@ impl Gateway {
             status_code: Some(status),
             first_token_ms: Some(elapsed),
             duration_ms: Some(elapsed),
-            stream: false,
+            stream: was_stream,
             request_bytes: req.body.len(),
             response_bytes: Some(response_bytes.len()),
             response_captured_bytes: Some(captured.len()),
@@ -2218,7 +2654,7 @@ fn effective_user_agent(upstream: &RelayProfile, inbound_ua: Option<&str>) -> St
     format!("Elves/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn outbound_endpoint_url(
+pub(crate) fn outbound_endpoint_url(
     upstream: &RelayProfile,
     protocol: RelayProtocol,
     model: &str,
@@ -2936,6 +3372,7 @@ struct StreamLogContext {
     request_bytes: usize,
     request_body: String,
     audit: ProxyRequestAudit,
+    cache_observer: Option<CacheResponseObserver>,
 }
 
 fn build_streaming_gateway_response(
@@ -2951,6 +3388,7 @@ fn build_streaming_gateway_response(
     let (tx, rx) = mpsc::channel::<Result<Bytes, anyhow::Error>>(64);
 
     tokio::spawn(async move {
+        let mut cache_observer = log_ctx.cache_observer.take();
         let mut sse_parser = SseParser::default();
         let mut decoder = if passthrough {
             None
@@ -3003,6 +3441,9 @@ fn build_streaming_gateway_response(
 
             match item {
                 Ok(chunk) => {
+                    if let Some(obs) = cache_observer.as_mut() {
+                        obs.observe_bytes(&chunk);
+                    }
                     if first_token_ms.is_none() && !chunk.is_empty() {
                         first_token_ms = Some(log_ctx.started_at.elapsed().as_millis() as u64);
                     }
@@ -3090,6 +3531,14 @@ fn build_streaming_gateway_response(
             }
         }
 
+        if let Some(obs) = cache_observer.take() {
+            // 下游 WS 收到 response.completed 后会立即关闭 rx 触发 biased select 置 client_disconnected = true；
+            // 是否提交缓存租约与倒计时完全交由 CacheResponseObserver::finish 内部的 terminal_success && !terminal_failure 判定。
+            if stream_error.is_none() {
+                obs.finish();
+            }
+        }
+
         if log_ctx.enabled {
             observer.finish_sse(log_proto);
             log_ctx.audit.observe_response(&observer);
@@ -3105,12 +3554,19 @@ fn build_streaming_gateway_response(
                 model: (!log_ctx.model.is_empty()).then_some(log_ctx.model.clone()),
                 upstream_request_model: (!log_ctx.model.is_empty()).then_some(log_ctx.model),
                 upstream_response_model: observer.model(),
+                independent_compaction_model: None,
+                independent_compaction_usage: None,
                 reasoning_tokens: crate::proxy_log::extract_reasoning_tokens_from_response_body(
                     &captured,
                 ),
                 reasoning_effort: log_ctx.reasoning_effort,
                 reasoning_source: log_ctx.reasoning_source,
                 compaction_requested: log_ctx.compaction_requested,
+                layered_compaction_triggered: false,
+                layered_compaction_retain_tokens: None,
+                layered_compaction_retained_items: None,
+                layered_compaction_retained_chars: None,
+                layered_compaction_before_response_body: None,
                 service_tier: log_ctx.service_tier,
                 relay_id: Some(log_ctx.relay_id),
                 relay_name: Some(log_ctx.relay_name),
@@ -3154,6 +3610,57 @@ fn to_log_protocol(proto: RelayProtocol) -> UpstreamResponseProtocol {
         RelayProtocol::ChatCompletions => UpstreamResponseProtocol::ChatCompletions,
         RelayProtocol::Anthropic => UpstreamResponseProtocol::Anthropic,
         RelayProtocol::Gemini => UpstreamResponseProtocol::Gemini,
+    }
+}
+
+/// 将完整 SSE 字节块包装为标准 `GatewayResponse::Stream`（带 `cache-control: no-cache` 与 `x-accel-buffering: no`），
+/// 使 HTTP SSE 客户端与下游 WebSocket 统一按流式路径消费。
+pub(crate) fn single_sse_stream_response(sse_bytes: Bytes) -> GatewayResponse {
+    let stream = futures_util::stream::once(async move { Ok::<Bytes, anyhow::Error>(sse_bytes) });
+    GatewayResponse::Stream {
+        status: 200,
+        content_type: "text/event-stream; charset=utf-8".to_string(),
+        headers: vec![
+            ("cache-control".to_string(), "no-cache".to_string()),
+            ("x-accel-buffering".to_string(), "no".to_string()),
+        ],
+        stream: Box::pin(stream),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_dispatch_track(
+    track: Option<&mut DispatchTrack>,
+    upstream: &RelayProfile,
+    endpoint: &str,
+    outbound_proto: RelayProtocol,
+    passthrough: bool,
+    upstream_transport: UpstreamTransportKind,
+    fallback_count: u32,
+    raw_observation: Option<(&[u8], RelayProtocol)>,
+) {
+    let Some(track) = track else {
+        return;
+    };
+    track.upstream = Some(upstream.clone());
+    track.endpoint = Some(endpoint.to_string());
+    track.outbound_proto = Some(outbound_proto);
+    track.passthrough = Some(passthrough);
+    track.upstream_transport = Some(upstream_transport);
+    track.fallback_count = fallback_count;
+    if let Some((raw_bytes, raw_proto)) = raw_observation {
+        let mut observer = UpstreamResponseModelObserver::default();
+        let log_proto = to_log_protocol(raw_proto);
+        if looks_like_sse(raw_bytes) {
+            observer.observe_sse_chunk(raw_bytes, log_proto);
+            observer.finish_sse(log_proto);
+        } else {
+            observer.observe_json(raw_bytes, log_proto);
+        }
+        track.upstream_response_model = observer.model();
+        track.confirmed_response_model = observer.confirmed_response_model();
+        track.reasoning_tokens =
+            crate::proxy_log::extract_reasoning_tokens_from_response_body(raw_bytes);
     }
 }
 

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const COMPACTION_PROMPT_PREFIX: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
+use crate::settings::LayeredCompactionModelUsage;
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -187,12 +187,26 @@ pub struct ProxyRequestRecord {
     pub upstream_request_model: Option<String>,
     #[serde(default)]
     pub upstream_response_model: Option<String>,
+    #[serde(default, alias = "cacheMissCompactionModel")]
+    pub independent_compaction_model: Option<String>,
+    #[serde(default)]
+    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
     pub reasoning_source: Option<String>,
     #[serde(default)]
     pub compaction_requested: bool,
+    #[serde(default)]
+    pub layered_compaction_triggered: bool,
+    #[serde(default)]
+    pub layered_compaction_retain_tokens: Option<u32>,
+    #[serde(default)]
+    pub layered_compaction_retained_items: Option<u32>,
+    #[serde(default)]
+    pub layered_compaction_retained_chars: Option<u32>,
+    #[serde(default)]
+    pub layered_compaction_before_response_body: Option<String>,
     pub service_tier: Option<String>,
     pub relay_id: Option<String>,
     pub relay_name: Option<String>,
@@ -246,6 +260,10 @@ pub struct ProxyRequestSummary {
     pub upstream_request_model: Option<String>,
     #[serde(default)]
     pub upstream_response_model: Option<String>,
+    #[serde(default, alias = "cacheMissCompactionModel")]
+    pub independent_compaction_model: Option<String>,
+    #[serde(default)]
+    pub independent_compaction_usage: Option<LayeredCompactionModelUsage>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
     #[serde(default)]
@@ -255,6 +273,14 @@ pub struct ProxyRequestSummary {
     // None identifies indexes written before request-level compaction tracking.
     #[serde(default)]
     pub compaction_requested: Option<bool>,
+    #[serde(default)]
+    pub layered_compaction_triggered: bool,
+    #[serde(default)]
+    pub layered_compaction_retain_tokens: Option<u32>,
+    #[serde(default)]
+    pub layered_compaction_retained_items: Option<u32>,
+    #[serde(default)]
+    pub layered_compaction_retained_chars: Option<u32>,
     pub service_tier: Option<String>,
     pub relay_id: Option<String>,
     pub relay_name: Option<String>,
@@ -336,6 +362,8 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
             model: record.model.clone(),
             upstream_request_model: record.upstream_request_model.clone(),
             upstream_response_model: record.upstream_response_model.clone(),
+            independent_compaction_model: record.independent_compaction_model.clone(),
+            independent_compaction_usage: record.independent_compaction_usage,
             reasoning_tokens: record
                 .reasoning_tokens
                 .or_else(|| infer_reasoning_tokens_for_summary(record)),
@@ -345,8 +373,14 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
             reasoning_effort: record.reasoning_effort.clone(),
             reasoning_source: record.reasoning_source.clone(),
             compaction_requested: Some(
-                record.compaction_requested || request_body_uses_compaction(&record.request_body),
+                record.compaction_requested
+                    || record.layered_compaction_triggered
+                    || request_body_uses_compaction(&record.request_body),
             ),
+            layered_compaction_triggered: record.layered_compaction_triggered,
+            layered_compaction_retain_tokens: record.layered_compaction_retain_tokens,
+            layered_compaction_retained_items: record.layered_compaction_retained_items,
+            layered_compaction_retained_chars: record.layered_compaction_retained_chars,
             service_tier: record.service_tier.clone(),
             relay_id: record.relay_id.clone(),
             relay_name: record.relay_name.clone(),
@@ -376,15 +410,7 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
 }
 
 fn request_uses_compaction(request: &Value) -> bool {
-    if request
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction_trigger"))
-        })
-    {
+    if crate::layered_compaction::is_any_compaction_request(request) {
         return true;
     }
     let Some(last) = request
@@ -408,11 +434,17 @@ fn request_uses_compaction(request: &Value) -> bool {
             .collect::<Vec<_>>()
             .join("\n")
     });
-    text.trim_start().starts_with(COMPACTION_PROMPT_PREFIX)
+    let text = text.trim_start();
+    text.starts_with(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
+        || (text.starts_with(crate::layered_compaction::COMPACTION_INSTRUCTION_PREFIX)
+            && text.contains(crate::layered_compaction::COMPACTION_INSTRUCTION_SUFFIX))
 }
 
 fn request_body_uses_compaction(body: &str) -> bool {
-    if !body.contains("compaction_trigger") && !body.contains(COMPACTION_PROMPT_PREFIX) {
+    if !body.contains("compaction_trigger")
+        && !body.contains(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
+        && !body.contains("[Handoff checkpoint]")
+    {
         return false;
     }
     serde_json::from_str::<Value>(body)
@@ -433,6 +465,7 @@ fn infer_reasoning_tokens_for_summary(record: &ProxyRequestRecord) -> Option<u64
 fn response_body_may_contain_reasoning(response_body: &str) -> bool {
     response_body.contains("reasoning_tokens")
         || response_body.contains("thinking_tokens")
+        || response_body.contains("thoughtsTokenCount")
         || response_body.contains("reasoning_content")
         || response_body.contains("reasoning_summary")
         || response_body.contains("\"thinking\"")
@@ -550,6 +583,7 @@ fn request_result(record: &ProxyRequestRecord) -> (ProxyRequestAudit, Option<Str
             crate::protocol_proxy::UpstreamResponseProtocol::ChatCompletions
         }
         Some("anthropic") => crate::protocol_proxy::UpstreamResponseProtocol::Anthropic,
+        Some("gemini") => crate::protocol_proxy::UpstreamResponseProtocol::Gemini,
         _ => crate::protocol_proxy::UpstreamResponseProtocol::Responses,
     };
     observer.observe_json(record.response_body.as_bytes(), protocol);
@@ -620,6 +654,10 @@ pub(crate) struct UpstreamResponseModelObserver {
 impl UpstreamResponseModelObserver {
     pub(crate) fn model(&self) -> Option<String> {
         self.terminal.clone().or_else(|| self.first.clone())
+    }
+
+    pub(crate) fn confirmed_response_model(&self) -> Option<(String, String)> {
+        self.confirmed_response_model.clone()
     }
 
     pub(crate) fn observe_json(
@@ -696,7 +734,19 @@ impl UpstreamResponseModelObserver {
                         })
                     }))
             || (matches!(protocol, UpstreamResponseProtocol::Anthropic)
-                && value.get("type").and_then(Value::as_str) == Some("message")))
+                && value.get("type").and_then(Value::as_str) == Some("message"))
+            || (matches!(protocol, UpstreamResponseProtocol::Gemini)
+                && value
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            candidate
+                                .get("finishReason")
+                                .and_then(Value::as_str)
+                                .is_some_and(|reason| !reason.trim().is_empty())
+                        })
+                    })))
         {
             self.outcome = Some(ProxyRequestOutcome::Succeeded);
         }
@@ -710,18 +760,26 @@ impl UpstreamResponseModelObserver {
             self.confirmed_response_model = bounded("id").zip(bounded("model"));
         }
         let candidates = match protocol {
-            UpstreamResponseProtocol::Responses => {
-                [value.pointer("/response/model"), value.get("model")]
-            }
-            UpstreamResponseProtocol::ChatCompletions => {
-                [value.get("model"), value.pointer("/response/model")]
-            }
-            UpstreamResponseProtocol::Anthropic => {
-                [value.pointer("/message/model"), value.get("model")]
-            }
-            UpstreamResponseProtocol::Gemini => {
-                [value.pointer("/interaction/model"), value.get("model")]
-            }
+            UpstreamResponseProtocol::Responses => [
+                value.pointer("/response/model"),
+                value.get("model"),
+                None,
+            ],
+            UpstreamResponseProtocol::ChatCompletions => [
+                value.get("model"),
+                value.pointer("/response/model"),
+                None,
+            ],
+            UpstreamResponseProtocol::Anthropic => [
+                value.pointer("/message/model"),
+                value.get("model"),
+                None,
+            ],
+            UpstreamResponseProtocol::Gemini => [
+                value.get("modelVersion"),
+                value.pointer("/interaction/model"),
+                value.get("model"),
+            ],
         };
         let model = candidates
             .into_iter()
@@ -1735,6 +1793,7 @@ fn serialize_record_for_log(record: &ProxyRequestRecord) -> serde_json::Result<S
     let mut trimmed = record.clone();
     trimmed.request_body.clear();
     trimmed.response_body.clear();
+    trimmed.layered_compaction_before_response_body = None;
     trimmed.response_truncated = true;
     trimmed.response_captured_bytes = Some(0);
 
@@ -1794,6 +1853,9 @@ fn find_reasoning_tokens(value: &Value) -> Option<u64> {
                 return Some(tokens);
             }
             if let Some(tokens) = map.get("thinking_tokens").and_then(value_to_u64) {
+                return Some(tokens);
+            }
+            if let Some(tokens) = map.get("thoughtsTokenCount").and_then(value_to_u64) {
                 return Some(tokens);
             }
             for child in map.values() {
@@ -2638,7 +2700,7 @@ data: [DONE]
 
     #[test]
     fn compaction_request_marker_detects_standard_compaction_requests() {
-        let prompt = super::COMPACTION_PROMPT_PREFIX;
+        let prompt = crate::layered_compaction::COMPACTION_PROMPT_PREFIX;
         for state in [ProxyRequestState::Pending, ProxyRequestState::Completed] {
             let mut record = sample_proxy_record("ordinary-compaction");
             record.state = state;
@@ -2670,10 +2732,17 @@ data: [DONE]
             model: Some("gpt-5.4".to_string()),
             upstream_request_model: Some("gpt-5.4".to_string()),
             upstream_response_model: Some("gpt-5.4".to_string()),
+            independent_compaction_model: None,
+            independent_compaction_usage: None,
             reasoning_tokens: Some(516),
             reasoning_effort: Some("medium".to_string()),
             reasoning_source: Some("reasoning.effort".to_string()),
             compaction_requested: false,
+            layered_compaction_triggered: false,
+            layered_compaction_retain_tokens: None,
+            layered_compaction_retained_items: None,
+            layered_compaction_retained_chars: None,
+            layered_compaction_before_response_body: None,
             service_tier: Some("auto".to_string()),
             relay_id: Some("relay-test".to_string()),
             relay_name: Some("Test".to_string()),
@@ -3533,10 +3602,17 @@ data: [DONE]
             model: Some("glm-5.2".to_string()),
             upstream_request_model: None,
             upstream_response_model: None,
+            independent_compaction_model: None,
+            independent_compaction_usage: None,
             reasoning_tokens: None,
             reasoning_effort: None,
             reasoning_source: None,
             compaction_requested: false,
+            layered_compaction_triggered: false,
+            layered_compaction_retain_tokens: None,
+            layered_compaction_retained_items: None,
+            layered_compaction_retained_chars: None,
+            layered_compaction_before_response_body: None,
             service_tier: None,
             relay_id: Some("relay-test".to_string()),
             relay_name: Some("Test".to_string()),

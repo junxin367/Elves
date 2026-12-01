@@ -21,18 +21,11 @@ const SETTINGS_VERSION_KEY: &str = "settingsVersion";
 const MAX_CACHED_SETTINGS_FILES: usize = 16;
 
 /// v1 升级到 v2 时局部保存顺带清理的废弃顶层字段（保留其他未知用户扩展字段）。
+/// 用户要求恢复代理侧自定义上下文压缩能力，因此 8 个 `layeredCompaction*` 字段为正式配置，不得列入清理列表。
 const LEGACY_REMOVED_TOP_LEVEL_KEYS: &[&str] = &[
     "wsFailureFallbackToHttp",
     "gptReasoningContinuation",
     "gptReasoningContinuationMaxRounds",
-    "layeredCompactionEnabled",
-    "layeredCompactionRetainRecentRoundEnabled",
-    "layeredCompactionRetainTokens",
-    "layeredCompactionPromptOverride",
-    "layeredCompactionModelOverrideEnabled",
-    "layeredCompactionModelUsage",
-    "layeredCompactionModels",
-    "layeredCompactionModel",
     "relayBaseUrl",
     "relayApiKey",
     "relayCommonConfigContents",
@@ -360,6 +353,50 @@ impl RemoteAccessSettings {
     }
 }
 
+/// 按模型家族配置的独立上下文压缩模型。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LayeredCompactionModels {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gpt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub other: String,
+}
+
+impl LayeredCompactionModels {
+    pub fn model_for_family(&self, family: crate::model_capabilities::ModelFamily) -> &str {
+        match family {
+            crate::model_capabilities::ModelFamily::Gpt => &self.gpt,
+            crate::model_capabilities::ModelFamily::Claude => &self.claude,
+            crate::model_capabilities::ModelFamily::Other => &self.other,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.gpt.trim().is_empty() && self.claude.trim().is_empty() && self.other.trim().is_empty()
+    }
+}
+
+/// 独立压缩模型的触发策略：`cacheMiss` 仅在缓存租约过期或未知时切换，`default` 每次本地压缩均切换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LayeredCompactionModelUsage {
+    #[default]
+    CacheMiss,
+    Default,
+}
+
+impl LayeredCompactionModelUsage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CacheMiss => "cacheMiss",
+            Self::Default => "default",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackendSettings {
     #[serde(default)]
@@ -380,6 +417,36 @@ pub struct BackendSettings {
     pub lan_proxy_enabled: bool,
     #[serde(rename = "remoteAccess", default)]
     pub remote_access: RemoteAccessSettings,
+    // 用户要求恢复代理侧自定义上下文压缩能力（总开关、保留最近一轮、保留 token 目标、提示词覆盖与按家族独立压缩模型）。
+    #[serde(rename = "layeredCompactionEnabled", default)]
+    pub layered_compaction_enabled: bool,
+    #[serde(rename = "layeredCompactionRetainRecentRoundEnabled", default)]
+    pub layered_compaction_retain_recent_round_enabled: bool,
+    #[serde(
+        rename = "layeredCompactionRetainTokens",
+        default = "default_layered_compaction_retain_tokens",
+        deserialize_with = "deserialize_layered_compaction_retain_tokens"
+    )]
+    pub layered_compaction_retain_tokens: u32,
+    #[serde(
+        rename = "layeredCompactionPromptOverride",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub layered_compaction_prompt_override: String,
+    #[serde(rename = "layeredCompactionModelOverrideEnabled", default)]
+    pub layered_compaction_model_override_enabled: bool,
+    #[serde(rename = "layeredCompactionModelUsage", default)]
+    pub layered_compaction_model_usage: LayeredCompactionModelUsage,
+    #[serde(rename = "layeredCompactionModels", default)]
+    pub layered_compaction_models: LayeredCompactionModels,
+    /// 旧版单一压缩模型配置，仅用于读取迁移。
+    #[serde(
+        rename = "layeredCompactionModel",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub layered_compaction_model: String,
     /// 纯上游渠道列表（名称、Base URL、API Key、启停、权重、协议探测）。
     #[serde(rename = "relayProfiles", default)]
     pub relay_profiles: Vec<RelayProfile>,
@@ -420,6 +487,14 @@ impl Default for BackendSettings {
             local_proxy_startup_enabled: true,
             lan_proxy_enabled: false,
             remote_access: RemoteAccessSettings::default(),
+            layered_compaction_enabled: false,
+            layered_compaction_retain_recent_round_enabled: false,
+            layered_compaction_retain_tokens: default_layered_compaction_retain_tokens(),
+            layered_compaction_prompt_override: String::new(),
+            layered_compaction_model_override_enabled: false,
+            layered_compaction_model_usage: LayeredCompactionModelUsage::CacheMiss,
+            layered_compaction_models: LayeredCompactionModels::default(),
+            layered_compaction_model: String::new(),
             relay_profiles: Vec::new(),
             active_relay_id: String::new(),
             aggregate_relay_profiles: Vec::new(),
@@ -515,6 +590,49 @@ impl BackendSettings {
         self.active_single_relay_profile()
             .is_some_and(|profile| profile.is_usable_upstream())
     }
+
+    /// 返回指定模型家族对应的独立压缩模型名（未按家族配置时兼容读取旧版单一 `layeredCompactionModel`）。
+    pub fn compaction_model_for_family(
+        &self,
+        family: crate::model_capabilities::ModelFamily,
+    ) -> &str {
+        if !self.layered_compaction_models.is_empty() {
+            return self.layered_compaction_models.model_for_family(family).trim();
+        }
+        self.layered_compaction_model.trim()
+    }
+
+    /// 按独立压缩模型开关与策略判断当前压缩请求是否应改用独立压缩模型。
+    pub fn should_use_independent_compaction_model(&self, cache_lease_valid: bool) -> bool {
+        if !self.layered_compaction_enabled || !self.layered_compaction_model_override_enabled {
+            return false;
+        }
+        match self.layered_compaction_model_usage {
+            LayeredCompactionModelUsage::Default => true,
+            LayeredCompactionModelUsage::CacheMiss => !cache_lease_valid,
+        }
+    }
+}
+
+pub fn default_layered_compaction_retain_tokens() -> u32 {
+    crate::layered_compaction::DEFAULT_RETAIN_TOKENS
+}
+
+fn clamp_layered_compaction_retain_tokens(value: u32) -> u32 {
+    value.clamp(
+        crate::layered_compaction::MIN_RETAIN_TOKENS,
+        crate::layered_compaction::MAX_RETAIN_TOKENS,
+    )
+}
+
+fn deserialize_layered_compaction_retain_tokens<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<u32>::deserialize(deserializer)?;
+    Ok(clamp_layered_compaction_retain_tokens(
+        value.unwrap_or_else(default_layered_compaction_retain_tokens),
+    ))
 }
 
 pub fn default_api_key_env() -> String {
@@ -686,6 +804,30 @@ impl SettingsStore {
             Value::String(settings.active_aggregate_relay_id.clone()),
         );
         raw.insert(
+            "layeredCompactionRetainTokens".to_string(),
+            json!(settings.layered_compaction_retain_tokens),
+        );
+        if settings.layered_compaction_prompt_override.is_empty() {
+            raw.remove("layeredCompactionPromptOverride");
+        } else {
+            raw.insert(
+                "layeredCompactionPromptOverride".to_string(),
+                Value::String(settings.layered_compaction_prompt_override.clone()),
+            );
+        }
+        raw.insert(
+            "layeredCompactionModels".to_string(),
+            serde_json::to_value(&settings.layered_compaction_models)?,
+        );
+        if settings.layered_compaction_model.is_empty() {
+            raw.remove("layeredCompactionModel");
+        } else {
+            raw.insert(
+                "layeredCompactionModel".to_string(),
+                Value::String(settings.layered_compaction_model.clone()),
+            );
+        }
+        raw.insert(
             SETTINGS_VERSION_KEY.to_string(),
             json!(SETTINGS_FORMAT_VERSION),
         );
@@ -744,6 +886,18 @@ fn parse_settings_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<BackendSett
 /// 规范化设置并一次性完成 v1 旧配置（official/aggregate 占位项、configContents/authContents 中嵌套的 URL/Key）向 v2 纯上游渠道的迁移。
 fn normalize_gateway_settings(mut settings: BackendSettings) -> BackendSettings {
     settings.codex_home_path = normalize_codex_home_path(&settings.codex_home_path);
+    settings.layered_compaction_retain_tokens =
+        clamp_layered_compaction_retain_tokens(settings.layered_compaction_retain_tokens);
+    // 纯空白自定义提示词归空，确保序列化省略该字段且与“空值走项目默认提示词”语义一致。
+    if settings.layered_compaction_prompt_override.trim().is_empty() {
+        settings.layered_compaction_prompt_override.clear();
+    }
+    settings.layered_compaction_models.gpt = settings.layered_compaction_models.gpt.trim().to_string();
+    settings.layered_compaction_models.claude =
+        settings.layered_compaction_models.claude.trim().to_string();
+    settings.layered_compaction_models.other =
+        settings.layered_compaction_models.other.trim().to_string();
+    settings.layered_compaction_model = settings.layered_compaction_model.trim().to_string();
 
     let mut seen_ids = HashSet::new();
     let mut normalized_profiles = Vec::with_capacity(settings.relay_profiles.len());
@@ -1065,6 +1219,65 @@ fn merge_known_setting_fields(
     merge_bool_setting(target, source, "relayProfilesEnabled");
     merge_bool_setting(target, source, "localProxyStartupEnabled");
     merge_bool_setting(target, source, "lanProxyEnabled");
+    merge_bool_setting(target, source, "layeredCompactionEnabled");
+    merge_bool_setting(target, source, "layeredCompactionRetainRecentRoundEnabled");
+    if let Some(value) = source
+        .get("layeredCompactionRetainTokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        target.insert(
+            "layeredCompactionRetainTokens".to_string(),
+            json!(clamp_layered_compaction_retain_tokens(value)),
+        );
+    }
+    if let Some(value) = source
+        .get("layeredCompactionPromptOverride")
+        .and_then(Value::as_str)
+    {
+        if value.trim().is_empty() {
+            target.remove("layeredCompactionPromptOverride");
+        } else {
+            target.insert(
+                "layeredCompactionPromptOverride".to_string(),
+                Value::String(value.to_string()),
+            );
+        }
+    }
+    merge_bool_setting(target, source, "layeredCompactionModelOverrideEnabled");
+    if let Some(value) = source
+        .get("layeredCompactionModelUsage")
+        .and_then(Value::as_str)
+    {
+        if matches!(value, "cacheMiss" | "default") {
+            target.insert(
+                "layeredCompactionModelUsage".to_string(),
+                Value::String(value.to_string()),
+            );
+        }
+    }
+    if let Some(value) = source.get("layeredCompactionModels") {
+        let mut models = serde_json::from_value::<LayeredCompactionModels>(value.clone())
+            .context("独立压缩模型配置格式无效，未写入配置文件")?;
+        models.gpt = models.gpt.trim().to_string();
+        models.claude = models.claude.trim().to_string();
+        models.other = models.other.trim().to_string();
+        target.insert(
+            "layeredCompactionModels".to_string(),
+            serde_json::to_value(models)?,
+        );
+    }
+    if let Some(value) = source.get("layeredCompactionModel").and_then(Value::as_str) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            target.remove("layeredCompactionModel");
+        } else {
+            target.insert(
+                "layeredCompactionModel".to_string(),
+                Value::String(trimmed.to_string()),
+            );
+        }
+    }
     if let Some(value) = source.get("remoteAccess") {
         let current = target
             .get("remoteAccess")
@@ -1079,7 +1292,14 @@ fn merge_known_setting_fields(
                 target_object.insert(key.clone(), value.clone());
             }
         }
-        serde_json::from_value::<RemoteAccessSettings>(remote.clone())?.validate()?;
+        let desktop_port = target
+            .get("harness")
+            .and_then(|harness| harness.get("desktopPort"))
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(DEFAULT_DESKTOP_PORT);
+        serde_json::from_value::<RemoteAccessSettings>(remote.clone())?
+            .validate_for_desktop_port(desktop_port)?;
         target.insert("remoteAccess".into(), remote);
     }
     if let Some(value) = source.get("relayProfiles").and_then(Value::as_array) {
@@ -1399,10 +1619,68 @@ mod tests {
         store.save(&loaded).unwrap();
         let raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
         assert_eq!(raw["settingsVersion"], SETTINGS_FORMAT_VERSION);
-        assert!(raw.get("layeredCompactionEnabled").is_none());
+        // 恢复自定义上下文压缩后，旧配置中的 layeredCompactionEnabled 应完整保留。
+        assert_eq!(raw["layeredCompactionEnabled"], true);
         assert!(raw.get("relayCommonConfigContents").is_none());
         assert!(raw["relayProfiles"][0].get("modelMappings").is_none());
         assert!(raw["relayProfiles"][0].get("authContents").is_none());
+    }
+
+    #[test]
+    fn settings_store_update_persists_layered_compaction_settings() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+
+        let updated = store
+            .update(json!({
+                "layeredCompactionEnabled": true,
+                "layeredCompactionRetainRecentRoundEnabled": true,
+                "layeredCompactionRetainTokens": 24000,
+                "layeredCompactionPromptOverride": "Preserve the active task",
+                "layeredCompactionModelOverrideEnabled": true,
+                "layeredCompactionModelUsage": "default",
+                "layeredCompactionModels": {
+                    "gpt": "gpt-compact",
+                    "claude": "claude-compact",
+                    "other": "other-compact"
+                },
+                "layeredCompactionModel": ""
+            }))
+            .unwrap();
+
+        assert!(updated.layered_compaction_enabled);
+        assert!(updated.layered_compaction_retain_recent_round_enabled);
+        assert_eq!(updated.layered_compaction_retain_tokens, 24_000);
+        assert_eq!(
+            updated.layered_compaction_prompt_override,
+            "Preserve the active task"
+        );
+        assert!(updated.layered_compaction_model_override_enabled);
+        assert_eq!(
+            updated.layered_compaction_model_usage,
+            LayeredCompactionModelUsage::Default
+        );
+        assert_eq!(updated.layered_compaction_models.gpt, "gpt-compact");
+        assert_eq!(updated.layered_compaction_models.claude, "claude-compact");
+        assert_eq!(updated.layered_compaction_models.other, "other-compact");
+        assert_eq!(store.load().unwrap(), updated);
+        assert!(updated.should_use_independent_compaction_model(true));
+        assert_eq!(
+            updated.compaction_model_for_family(crate::model_capabilities::ModelFamily::Claude),
+            "claude-compact"
+        );
+
+        let cleared = store
+            .update(json!({
+                "layeredCompactionPromptOverride": "   ",
+                "layeredCompactionRetainTokens": 120000
+            }))
+            .unwrap();
+        assert_eq!(cleared.layered_compaction_prompt_override, "");
+        assert_eq!(
+            cleared.layered_compaction_retain_tokens,
+            crate::layered_compaction::MAX_RETAIN_TOKENS
+        );
     }
 
     #[test]
@@ -1433,5 +1711,31 @@ mod tests {
         assert_eq!(infer_relay_protocol_for_model("claude-opus-4-6"), RelayProtocol::Anthropic);
         assert_eq!(infer_relay_protocol_for_model("gemini-4-neon"), RelayProtocol::Gemini);
         assert_eq!(infer_relay_protocol_for_model("deepseek-reasoner"), RelayProtocol::ChatCompletions);
+    }
+
+    #[test]
+    fn normalize_gateway_settings_clears_whitespace_only_prompt_override() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let settings = BackendSettings {
+            layered_compaction_enabled: true,
+            layered_compaction_prompt_override: "  \t\r\n  ".to_string(),
+            ..BackendSettings::default()
+        };
+        store.save(&settings).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.layered_compaction_prompt_override, "");
+        let raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert!(raw.get("layeredCompactionPromptOverride").is_none());
+
+        // 磁盘已有纯空白值时，load 也应归空。
+        let mut with_blank = raw.as_object().unwrap().clone();
+        with_blank.insert("layeredCompactionPromptOverride".into(), json!("   \n "));
+        fs::write(
+            store.path(),
+            serde_json::to_vec_pretty(&Value::Object(with_blank)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap().layered_compaction_prompt_override, "");
     }
 }

@@ -1,11 +1,8 @@
-//! 独立代理管理器命令桥（纯多协议聚合网关 + 本地会话清理，不读写 CLI 配置文件）。
+//! 独立代理管理器命令桥（纯多协议聚合网关 + 本地自定义上下文压缩，不读写 CLI 配置文件）。
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
-use anyhow::Context;
-use elves_core::models::{DeleteResult, DeleteStatus, SessionRef};
 use elves_core::settings::{
     BackendSettings, DetectedProtocolEndpoint, RelayProfile, SettingsStore,
 };
@@ -30,6 +27,8 @@ pub struct SettingsPayload {
     pub settings_path: String,
     pub codex_home: String,
     pub proxy_port: u16,
+    /// 内置默认上下文压缩提示词（用户留空覆盖时实际生效的提示词）。
+    pub layered_compaction_default_prompt: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,28 +40,16 @@ pub struct ProbeRelayProtocolsPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CcsProvidersPayload {
-    pub db_path: String,
-    pub providers: Vec<elves_core::ccs_import::CcsProviderImport>,
+pub struct ActiveRelayModelsPayload {
+    pub active_route_name: String,
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LocalSessionsPayload {
+pub struct CcsProvidersPayload {
     pub db_path: String,
-    pub db_paths: Vec<String>,
-    pub projectless_workspace_root: String,
-    pub sessions: Vec<elves_data::LocalSession>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteLocalSessionRequest {
-    pub session_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub db_path: Option<String>,
+    pub providers: Vec<elves_core::ccs_import::CcsProviderImport>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -149,6 +136,8 @@ fn settings_payload_value() -> Result<SettingsPayload, (String, SettingsPayload)
                 settings_path,
                 codex_home,
                 proxy_port,
+                layered_compaction_default_prompt:
+                    elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
             })
         }
         Err(error) => {
@@ -163,6 +152,8 @@ fn settings_payload_value() -> Result<SettingsPayload, (String, SettingsPayload)
                     settings_path,
                     codex_home,
                     proxy_port,
+                    layered_compaction_default_prompt:
+                        elves_core::layered_compaction::DEFAULT_COMPACTION_PROMPT,
                 },
             ))
         }
@@ -176,9 +167,36 @@ pub fn load_settings() -> CommandResult<SettingsPayload> {
     }
 }
 
+/// 仅将独立代理管理器托管的字段合并写回 `settings.json`，保留磁盘上既有的
+/// `harness`（含自定义 `desktopPort`）、`remoteAccess`、`codexHomePath` 及未知顶层扩展字段，
+/// 避免管理器全量覆写抹除宿主机工作区或外部保留配置。
+fn persist_manager_settings(
+    store: &SettingsStore,
+    settings: &BackendSettings,
+) -> anyhow::Result<BackendSettings> {
+    let payload = json!({
+        "relayProfilesEnabled": settings.relay_profiles_enabled,
+        "localProxyStartupEnabled": settings.local_proxy_startup_enabled,
+        "lanProxyEnabled": settings.lan_proxy_enabled,
+        "layeredCompactionEnabled": settings.layered_compaction_enabled,
+        "layeredCompactionRetainRecentRoundEnabled": settings.layered_compaction_retain_recent_round_enabled,
+        "layeredCompactionRetainTokens": settings.layered_compaction_retain_tokens,
+        "layeredCompactionPromptOverride": settings.layered_compaction_prompt_override,
+        "layeredCompactionModelOverrideEnabled": settings.layered_compaction_model_override_enabled,
+        "layeredCompactionModelUsage": settings.layered_compaction_model_usage,
+        "layeredCompactionModels": settings.layered_compaction_models,
+        "layeredCompactionModel": settings.layered_compaction_model,
+        "relayProfiles": settings.relay_profiles,
+        "activeRelayId": settings.active_relay_id,
+        "aggregateRelayProfiles": settings.aggregate_relay_profiles,
+        "activeAggregateRelayId": settings.active_aggregate_relay_id,
+    });
+    store.update(payload)
+}
+
 pub async fn save_settings(settings: BackendSettings) -> CommandResult<SettingsPayload> {
     let store = SettingsStore::default();
-    if let Err(error) = store.save(&settings) {
+    if let Err(error) = persist_manager_settings(&store, &settings) {
         let fallback = settings_payload_value().unwrap_or_else(|(_, payload)| payload);
         return failed(&format!("保存设置失败：{error:#}"), fallback);
     }
@@ -313,8 +331,9 @@ pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
         return ok("没有需要新增的 cc-switch 渠道。", payload);
     }
 
-    match store.save(&settings) {
-        Ok(()) => match settings_payload_value() {
+    // 仅合并更新渠道列表，保留磁盘既有的 harness 配置与未知顶层字段。
+    match store.update(json!({ "relayProfiles": settings.relay_profiles })) {
+        Ok(_) => match settings_payload_value() {
             Ok(payload) => ok(&format!("已导入 {imported} 个 cc-switch 渠道。"), payload),
             Err((error, payload)) => {
                 failed(&format!("导入后重新读取设置失败：{error}"), payload)
@@ -327,150 +346,87 @@ pub fn import_ccs_providers() -> CommandResult<SettingsPayload> {
     }
 }
 
-pub fn list_local_sessions() -> CommandResult<LocalSessionsPayload> {
-    let home = saved_codex_home_dir();
-    let db_paths = elves_core::codex_sqlite::codex_session_db_paths_from_home(&home);
-    let mut sessions = Vec::new();
-    let mut errors = Vec::new();
-    let projectless_workspace_root = match elves_core::codex_home::projectless_workspace_root(&home)
-    {
-        Ok(path) => path.to_string_lossy().to_string(),
-        Err(error) => {
-            errors.push(format!("读取无项目任务文件夹失败：{error}"));
-            String::new()
-        }
-    };
-    for db_path in &db_paths {
-        let adapter = local_session_adapter(db_path);
-        match adapter.list_local_sessions() {
-            Ok(mut items) => sessions.append(&mut items),
-            Err(error) if db_path.exists() => {
-                errors.push(format!("{}: {error}", db_path.to_string_lossy()));
-            }
-            Err(_) => {}
-        }
-    }
-    sessions.sort_by(|left, right| {
-        right
-            .updated_at_ms
-            .cmp(&left.updated_at_ms)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-    let mut seen_session_ids = HashSet::new();
-    sessions.retain(|session| seen_session_ids.insert(session.id.clone()));
-    let dominant_db_path = dominant_session_db_path(&sessions, &db_paths);
-    let payload = LocalSessionsPayload {
-        db_path: dominant_db_path,
-        projectless_workspace_root,
-        db_paths: db_paths
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect(),
-        sessions,
-    };
-    if errors.is_empty() {
-        ok(
-            &format!("已读取 {} 个本地会话。", payload.sessions.len()),
-            payload,
-        )
-    } else {
-        failed(
-            &format!("读取部分本地会话失败：{}", errors.join("; ")),
-            payload,
-        )
-    }
-}
-
-pub fn delete_local_session(
-    request: DeleteLocalSessionRequest,
-) -> CommandResult<DeleteResult> {
-    let session = match SessionRef::new(request.session_id.trim(), request.title.trim()) {
-        Ok(session) => session,
+/// 拉取当前生效单渠道或聚合路由组全部可用成员的 `/v1/models` 列表（供「上下文压缩」页下拉选择独立压缩模型）。
+pub async fn list_active_relay_models(
+    force_refresh: bool,
+) -> CommandResult<ActiveRelayModelsPayload> {
+    let settings = match SettingsStore::default().load() {
+        Ok(settings) => settings,
         Err(error) => {
             return failed(
-                &format!("会话标识无效：{error}"),
-                DeleteResult {
-                    status: DeleteStatus::Failed,
-                    session_id: request.session_id,
-                    message: error.to_string(),
+                &format!("读取设置失败：{error:#}"),
+                ActiveRelayModelsPayload {
+                    active_route_name: String::new(),
+                    models: Vec::new(),
                 },
             );
         }
     };
-    let db_paths = if let Some(path) = request.db_path.filter(|value| !value.trim().is_empty()) {
-        vec![PathBuf::from(path)]
-    } else {
-        let home = match saved_codex_home_dir_for_write() {
-            Ok(home) => home,
-            Err(error) => {
-                return failed(
-                    &format!("{error:#}"),
-                    DeleteResult {
-                        status: DeleteStatus::Failed,
-                        session_id: session.session_id.clone(),
-                        message: format!("{error:#}"),
-                    },
-                );
-            }
-        };
-        elves_core::codex_sqlite::codex_session_db_paths_from_home(&home)
-    };
-    let result = elves_data::delete_local_from_paths(db_paths, &session);
-    let message = match result.status {
-        DeleteStatus::LocalDeleted | DeleteStatus::ServerDeleted => "本地会话已删除。",
-        DeleteStatus::Partial => "本地会话已删除，但部分记录清理失败。",
-        DeleteStatus::NotFound => "未找到指定本地会话。",
-        DeleteStatus::Failed => "本地会话删除失败。",
-    };
-    CommandResult {
-        status: if matches!(
-            result.status,
-            DeleteStatus::LocalDeleted | DeleteStatus::ServerDeleted
-        ) {
-            "ok"
+
+    let (active_route_name, targets): (String, Vec<RelayProfile>) =
+        if let Some(agg) = settings.active_aggregate_relay_profile() {
+            let members = settings
+                .usable_aggregate_members(&agg)
+                .into_iter()
+                .map(|(profile, _)| profile)
+                .collect();
+            (format!("聚合 · {}", agg.name), members)
+        } else if let Some(single) = settings
+            .active_single_relay_profile()
+            .filter(|p| p.is_usable_upstream())
+        {
+            (single.name.clone(), vec![single])
         } else {
-            "failed"
+            return ok(
+                "当前尚未配置可用的上游渠道，仍可手动输入模型名称。",
+                ActiveRelayModelsPayload {
+                    active_route_name: String::new(),
+                    models: Vec::new(),
+                },
+            );
+        };
+
+    let cache = elves_core::gateway::global_gateway().models_cache();
+    if force_refresh {
+        cache.clear();
+    }
+
+    let mut models = BTreeSet::new();
+    let mut errors = Vec::new();
+    for profile in &targets {
+        match cache.fetch_or_cached(profile).await {
+            Ok((ids, _)) => {
+                for id in ids {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() {
+                        models.insert(trimmed.to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                errors.push(format!("{}：{error:#}", profile.name));
+            }
         }
-        .to_string(),
-        message: message.to_string(),
-        payload: result,
     }
-}
 
-fn local_session_adapter(db_path: &Path) -> elves_data::SQLiteStorageAdapter {
-    elves_data::SQLiteStorageAdapter::new(db_path)
-}
-
-fn dominant_session_db_path(sessions: &[elves_data::LocalSession], db_paths: &[PathBuf]) -> String {
-    let mut counts = BTreeMap::<String, usize>::new();
-    for session in sessions {
-        *counts.entry(session.db_path.clone()).or_default() += 1;
+    let models: Vec<String> = models.into_iter().collect();
+    let payload = ActiveRelayModelsPayload {
+        active_route_name,
+        models,
+    };
+    if !payload.models.is_empty() {
+        ok(
+            &format!("已读取 {} 个上游渠道模型。", payload.models.len()),
+            payload,
+        )
+    } else if errors.is_empty() {
+        ok("上游渠道未返回模型列表，可手动输入模型名称。", payload)
+    } else {
+        failed(
+            &format!("拉取渠道模型失败（仍可手动输入）：{}", errors.join("；")),
+            payload,
+        )
     }
-    let max_count = counts.values().copied().max().unwrap_or_default();
-    sessions
-        .iter()
-        .find(|session| counts.get(&session.db_path).copied() == Some(max_count))
-        .map(|session| session.db_path.clone())
-        .unwrap_or_else(|| {
-            db_paths
-                .first()
-                .map(|path| path.to_string_lossy().to_string())
-                .unwrap_or_default()
-        })
-}
-
-fn saved_codex_home_dir() -> PathBuf {
-    let settings = SettingsStore::default()
-        .load_or_last_good()
-        .unwrap_or_default();
-    elves_core::codex_home::codex_home_dir_for_settings(&settings)
-}
-
-fn saved_codex_home_dir_for_write() -> anyhow::Result<PathBuf> {
-    SettingsStore::default()
-        .load()
-        .map(|settings| elves_core::codex_home::codex_home_dir_for_settings(&settings))
-        .context("读取设置失败，无法确认 Codex 配置目录，未执行写入")
 }
 
 fn build_local_proxy_status_message(
@@ -726,5 +682,58 @@ pub async fn clear_local_proxy_logs() -> CommandResult<LocalProxyLogsPayload> {
                 limit: 0,
             },
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_manager_settings_preserves_harness_desktop_port_and_unknown_top_level_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&json!({
+                "settingsVersion": 2,
+                "harness": { "desktopPort": 49876 },
+                "codexHomePath": "D:/custom-codex",
+                "remoteAccess": { "enabled": true, "bindHost": "127.0.0.1", "port": 45222 },
+                "futureTopLevelExtension": { "flag": true, "items": [1, 2, 3] },
+                "layeredCompactionPromptOverride": "EXISTING_OVERRIDE"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SettingsStore::new(path.clone());
+        // 模拟管理器前端未携带 harness 与未知字段（反序列化后 harness.desktop_port 退回默认值 45223），
+        // 且把压缩提示词覆盖改为空白字符串。
+        let incoming = BackendSettings {
+            relay_profiles_enabled: true,
+            layered_compaction_enabled: true,
+            layered_compaction_retain_recent_round_enabled: true,
+            layered_compaction_retain_tokens: 32_000,
+            layered_compaction_prompt_override: "   \n\t  ".to_string(),
+            ..BackendSettings::default()
+        };
+        assert_eq!(
+            incoming.harness.desktop_port,
+            elves_core::settings::DEFAULT_DESKTOP_PORT
+        );
+
+        let saved = persist_manager_settings(&store, &incoming).unwrap();
+        assert_eq!(saved.harness.desktop_port, 49876);
+        assert_eq!(saved.codex_home_path, "D:/custom-codex");
+        assert!(saved.layered_compaction_enabled);
+        assert_eq!(saved.layered_compaction_retain_tokens, 32_000);
+        assert!(saved.layered_compaction_prompt_override.is_empty());
+
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["harness"]["desktopPort"], 49876);
+        assert_eq!(raw["futureTopLevelExtension"]["flag"], true);
+        assert_eq!(raw["futureTopLevelExtension"]["items"], json!([1, 2, 3]));
+        assert!(raw.get("layeredCompactionPromptOverride").is_none());
     }
 }

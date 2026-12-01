@@ -45,7 +45,7 @@ Elves/Harness 工作区主导航固定为“会话”“定时任务”“远程
 
 管理器通过 Tauri `manager_command` 调用 `elves-core`、`elves-data`；在“随 Elves 启动”策略开启时，本地代理由 Elves 启动独立 `--proxy-service` 进程，也可由管理器单独启动。Harness 不嵌入代理监视器，管理器退出不能回收已运行的代理服务。`--proxy-service` 在持锁运行期间将监听状态、局域网模式与启动错误同步到跨进程状态快照，管理器修改“随 Elves 启动”“局域网代理”或切换渠道后立即拉起并等待代理服务收敛，直接反馈实际生效结果或错误原因。
 
-本地协议代理（端口 `45221`）同时承接 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`（含 `count_tokens`）、`/v1/models` 及 `/v1/responses` WebSocket：按单一地址自动派生各协议基址，同协议零损耗透传（Claude 模型在支持 `/v1/messages` 的上游优先走 Anthropic Messages），异协议经统一 IR 自动互转，并在遇 `WrongEndpoint` / `APIRefused` / `NoChannel` 时按 `(上游, 模型, 协议)` 记入 `unfit` 于首字节前同请求切换下一可用协议重试。下游 WS 连接缓存最近 2 轮补全 `previous_response_id` 并重放进统一网关管线；上游出站到 Responses 流式请求时自动走会话复用 WS 连接池与增量发送，并具备不支持冷却、假增量回退、1009 过长帧阈值自愈与 Ping/Pong 死链探测。代理不提供 GPT 推理续接或本地分层压缩改写；上游返回 HTTP `429` 时原样透传状态码、`Retry-After` 与错误信息，不私自冷却拦截。
+本地协议代理（端口 `45221`）同时承接 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`（含 `count_tokens`）、`/v1/models` 及 `/v1/responses` WebSocket：按单一地址自动派生各协议基址，同协议零损耗透传（Claude 模型在支持 `/v1/messages` 的上游优先走 Anthropic Messages），异协议经统一 IR 自动互转，并在遇 `WrongEndpoint` / `APIRefused` / `NoChannel` 时按 `(上游, 模型, 协议)` 记入 `unfit` 于首字节前同请求切换下一可用协议重试。下游 WS 连接缓存最近 2 轮补全 `previous_response_id` 并重放进统一网关管线；上游出站到 Responses 流式请求时自动走会话复用 WS 连接池与增量发送，并具备不支持冷却、假增量回退、1009 过长帧阈值自愈与 Ping/Pong 死链探测。开启「启用本地上下文压缩」后，本地代理拦截传统 Codex 压缩及非 GPT/跨协议 Remote Compaction V2 降级摘要（原生 GPT Remote Compaction V2 保持直通），应用自定义/内置默认提示词、严格校验 `<summary></summary>` 并支持单次重试、按需补回最近一轮原始记录、按家族与缓存租约切换独立压缩模型（上游出错自动回退原会话模型并始终还原响应模型名）。代理不提供 GPT 推理续接；上游返回 HTTP `429` 时原样透传状态码、`Retry-After` 与错误信息，不私自冷却拦截。
 
 普通流式响应收到完整 SSE 事件后及时转发，不等待整次请求结束；已有输出后再报错时保留原输出和失败结果，不重发整次请求；客户端断开时取消对应上游读取。生成耗时继续由所属原生实例的输出事件计时，不用请求总耗时替代。
 

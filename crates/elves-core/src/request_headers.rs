@@ -111,6 +111,30 @@ impl RequestContext {
             .filter(|value| !value.is_empty())
     }
 
+    pub(crate) fn cache_window_identity(&self) -> Option<String> {
+        // 仅取窗口/会话级稳定标识（x-codex-window-id / window_id），绝不回退到逐轮变化的 turn_id，
+        // 避免下一轮压缩查询缓存租约时因 turn_id 变化必然失配。
+        self.headers
+            .get("x-codex-window-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let metadata = self
+                    .headers
+                    .get("x-codex-turn-metadata")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())?;
+                metadata
+                    .get("window_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+            })
+    }
+
     pub(crate) fn thread_id(&self) -> Option<&str> {
         // 兼容 Codex CLI（`session_id` / `thread-id`）与 Claude Code（`x-claude-code-session-id`），
         // 不使用逐请求随机的 `x-client-request-id` 覆盖会话粘性。
@@ -386,6 +410,27 @@ mod tests {
                 "thread_source": "user",
                 "forked_from_thread_id": "another-user-thread"
             })))
+        );
+    }
+
+    #[test]
+    fn cache_window_identity_uses_stable_window_id_and_ignores_turn_id() {
+        let only_turn = context(r#"{"turn_id":"turn-1"}"#);
+        assert_eq!(only_turn.cache_window_identity(), None);
+        assert_eq!(only_turn.turn_id().as_deref(), Some("turn-1"));
+
+        let with_window = context(r#"{"window_id":"win-stable","turn_id":"turn-2"}"#);
+        assert_eq!(
+            with_window.cache_window_identity().as_deref(),
+            Some("win-stable")
+        );
+
+        let with_header = RequestContext::from_http_request(
+            b"POST /v1/responses HTTP/1.1\r\nx-codex-window-id: header-win\r\nx-codex-turn-metadata: {\"window_id\":\"meta-win\",\"turn_id\":\"turn-3\"}\r\n\r\n",
+        );
+        assert_eq!(
+            with_header.cache_window_identity().as_deref(),
+            Some("header-win")
         );
     }
 }
