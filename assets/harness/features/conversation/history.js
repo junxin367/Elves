@@ -120,9 +120,14 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     if (itemsTurnId && (result.scope !== "items" || result.turnId !== itemsTurnId)) throw new Error("会话消息分页归属无效");
     // 用户要求新开 Claude 页面显示完整会话的最新任务，翻旧页也不能回到旧清单；
     // 读取开始后收到的正式更新优先，缺字段不清空，明确 [] 才清空。
-    if (Array.isArray(result.sessionPlan) && (turnFieldVersions.get("$session:plan") || 0) <= readVersion) {
-      setSessionPlan(result.sessionPlan);
-      turnFieldVersions.set("$session:plan", readVersion);
+    // Codex 与 Antigravity 按轮次展示各轮自己的 turn.plan，不维护会话级 sessionPlan。
+    if (claudeThreadId(id)) {
+      if (Array.isArray(result.sessionPlan) && (turnFieldVersions.get("$session:plan") || 0) <= readVersion) {
+        setSessionPlan(result.sessionPlan);
+        turnFieldVersions.set("$session:plan", readVersion);
+      }
+    } else if (sessionPlan !== null) {
+      setSessionPlan(null);
     }
     if (!itemsTurnId && claudeThreadId(id))
       retireNativeHistoryTurns(result.turnIds, readVersion, messageVersion + 1);

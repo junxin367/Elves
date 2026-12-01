@@ -212,7 +212,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     }
     if (missing("operationErrorState")) define("operationErrorState", "function operationErrorState(", "function receiptResultState(");
     if (missing("receiptResultState")) define("receiptResultState", "function receiptResultState(", "async function api(");
-    if (missing("conversationBackend") || missing("antigravityThreadId")) {
+    if (missing("conversationBackend") || missing("claudeThreadId") || missing("antigravityThreadId")) {
       define("claudeThreadId", "function claudeThreadId(", "function antigravityThreadId(");
       define("antigravityThreadId", "function antigravityThreadId(", "function activeBackend(");
     }

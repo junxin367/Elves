@@ -307,18 +307,6 @@ impl Conversation {
         }
     }
 
-    fn session_plan(&self) -> Vec<Value> {
-        self.turns
-            .iter()
-            .rev()
-            .find_map(|turn| {
-                turn["plan"]
-                    .as_array()
-                    .cloned()
-            })
-            .unwrap_or_default()
-    }
-
     fn view(
         &self,
         has_waiting_request: bool,
@@ -2169,6 +2157,8 @@ impl Antigravity {
         {
             subagents::reconcile_turn_subagent_cards(&mut turns, &discovery.resolved);
         }
+        // 用户要求 Antigravity 遵循 agy CLI 原生单轮 update_steps 语义，按轮次展示各轮自己的 turn["plan"]，
+        // 不下发 Claude 式的会话级 sessionPlan，避免旧轮次清单顺延到后续未更新计划的轮次底部。
         Ok(json!({
             "ok": true,
             "threadId": id,
@@ -2178,7 +2168,6 @@ impl Antigravity {
             "transcriptEvents": [],
             "backend": "antigravity",
             "nativeCheckpointTimeline": c.local_projection_version > 0,
-            "sessionPlan": c.session_plan(),
         }))
     }
 
@@ -6225,12 +6214,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_explicit_empty_plan_clears_old_plan() {
+    async fn audit_history_keeps_per_turn_plan_without_session_plan() {
         let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-        let mut c = ag.conversation("antigravity-audit").await.unwrap();
-        c.turns = vec![json!({"plan":[{"step":"old","status":"completed"}]}), json!({"plan":[]})];
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .get_mut("antigravity-audit")
+            .unwrap()
+            .turns = vec![
+            json!({"id":"turn-1","status":"completed","items":[],"plan":[{"step":"old","status":"completed"}]}),
+            json!({"id":"turn-2","status":"completed","items":[]}),
+            json!({"id":"turn-3","status":"completed","items":[],"plan":[]}),
+        ];
+        let history = ag
+            .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
+            .await
+            .unwrap();
         rt.client.close().await;
-        assert!(c.session_plan().is_empty());
+        assert!(
+            history.get("sessionPlan").is_none(),
+            "Antigravity 按轮次展示 update_steps，不应下发会话级 sessionPlan"
+        );
+        let data = history["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3);
+        assert_eq!(data[0]["id"], "turn-3");
+        assert_eq!(data[0]["plan"], json!([]));
+        assert_eq!(data[1]["id"], "turn-2");
+        assert!(data[1].get("plan").is_none(), "未更新计划的后续轮次不得继承前序轮次清单");
+        assert_eq!(data[2]["id"], "turn-1");
+        assert_eq!(data[2]["plan"], json!([{"step":"old","status":"completed"}]));
     }
 
     #[test]

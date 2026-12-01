@@ -18419,6 +18419,69 @@ test("Claude 会话级快照只兼容到最新轮次，补齐旧页后各轮次�
   ]);
 });
 
+test("Antigravity 按轮次独立展示与更新任务清单，不顺延到后续轮次也不复用 Claude 会话级 sessionPlan", () => {
+  const agyId = "antigravity-00000000-0000-4000-8000-000000000001";
+  const first = { id: "agy-turn-1", status: "completed",
+    plan: [{ step: "第一轮步骤", status: "completed" }],
+    items: [{ id: "u1", type: "userMessage" }, { id: "a1", type: "agentMessage", text: "完成第一轮" }] };
+  const second = { id: "agy-turn-2", status: "completed",
+    items: [{ id: "u2", type: "userMessage" }, { id: "a2", type: "agentMessage", text: "简单问答" }] };
+  const third = { id: "agy-turn-3", status: "inProgress",
+    items: [{ id: "u3", type: "userMessage" }] };
+  const h = claudeExecutionFeedbackHarness([first, second, third]);
+  h.context.selectedId = agyId;
+  h.context.thread = { id: agyId, backend: "antigravity", status: { type: "active" } };
+  h.render();
+  assert.deepEqual(h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]), [
+    [first.id, first.plan, first.id]
+  ], "仅第一轮展示自己的任务清单，未更新计划的后续轮次不得继承前序清单");
+
+  // 实时 turn/plan/updated 只更新目标轮次 turn.plan，不得写入全局 sessionPlan
+  const ev = vm.createContext({
+    nativeConnectionVersion: 1, session: { device: { id: "device" } }, selectedId: agyId,
+    privateInputScope: () => "scope", sessionMenu: { invalidate: () => null }, relatedSessionView: null,
+    relatedMenuTimer: null, connected: true, thread: h.context.thread, turns: h.context.turns,
+    pending: null, sending: false, messageVersion: 0, statusVersion: 0, sessionPlan: null,
+    itemVersions: new Map(), turnVersions: new Map(), turnFieldVersions: new Map(),
+    partialItems: new Set(), transcriptEventTypes: new Set(), sidebarReadRefreshSuppressions: new Set(),
+    recentPrioritySelectionSuppressions: new Set(), threadDeleted: () => false,
+    handleRemoteChannelEvent: () => false, scheduleRelatedMenuRefresh() {}, rememberBackgroundThreadDisplay() {},
+    receiveCompactionLifecycle() {}, mergeTranscriptEvents() {}, reconcileConfirmedInputOrder() {},
+    mergeItemProjection: (previous, incoming) => ({ ...previous, ...incoming }), enrichTurnTranscriptEvents: value => value,
+    updateComposer() {}, scheduleReload() {}, markVisibleThreadRead: async () => {},
+    scheduleMessages() {}, rememberTranscript() {}, scheduleSidebarRefresh() {},
+  });
+  vm.runInContext(sourceSection("function normalizeDi") + "\n" + sourceSection("function receive(event) {"), ev);
+  const thirdPlan = [{ step: "第三轮步骤", status: "inProgress" }];
+  ev.receive({ method: "turn/plan/updated", params: { threadId: agyId, turnId: third.id, plan: thirdPlan } });
+  assert.equal(ev.sessionPlan, null, "Antigravity 实时计划更新不得写入会话级 sessionPlan");
+  assert.deepEqual(h.context.turns.get(third.id).plan, thirdPlan);
+
+  h.render();
+  assert.deepEqual(h.taskPlans.map(item => [item.turnId, item.plan, item.expansionId]), [
+    [first.id, first.plan, first.id],
+    [third.id, thirdPlan, third.id]
+  ], "第三轮新计划与第一轮历史计划各自按轮次独立展示，互不覆盖");
+
+  // 缓存恢复：仅 Claude 恢复 cached.sessionPlan，Antigravity 忽略旧缓存中的 sessionPlan
+  const cachedAgy = { turns: [first, second], transcriptEvents: [], historyCursor: null, followMessages: true,
+    sessionPlan: [{ step: "旧缓存残留", status: "completed" }] };
+  const restoreCtx = vm.createContext({
+    session: { device: { id: "device" } }, selectedId: agyId, relatedReturnTranscript: null,
+    relatedSessionView: null, relatedThreadViews: new Map(), readScope: null,
+    turns: new Map(), sessionPlan: null, turnFieldVersions: new Map(),
+    renderedItems: new Map(), renderedTurns: new Map(), renderedActivities: new Map(),
+    transcriptCache: { get: () => cachedAgy, takeView: () => null, remove() {} },
+    privateInputScope: () => "scope", normalizeRelatedView: () => null,
+    syncRelatedSessionLayout() {}, replaceTranscriptEvents() {}, renderMessages() {}, $: () => null,
+  });
+  vm.runInContext(sourceSection("function legacySentDisplayTurn(", "let historyC") + "\n" + sourceSection("function restoreTran"), restoreCtx);
+  restoreCtx.restoreTranscript(agyId);
+  assert.equal(restoreCtx.sessionPlan, null, "Antigravity 恢复缓存时不得复活旧版会话级 sessionPlan");
+  restoreCtx.restoreTranscript("claude-00000000-0000-4000-8000-000000000001");
+  assert.deepEqual(Array.from(restoreCtx.sessionPlan), cachedAgy.sessionPlan, "Claude 恢复缓存时继续保留会话级 sessionPlan");
+});
+
 test("任务列表所有实例默认收起，用户展开/收起状态按轮次或会话保留，PC 端按内容宽度展示滚动条", async () => {
   const node = (tag, className = "", textContent = "") => ({
     tag, className, textContent, children: [], dataset: {}, open: false,

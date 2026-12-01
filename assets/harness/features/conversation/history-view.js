@@ -48,7 +48,7 @@ import { reconcileSentMessageDisplays, withSentMessageDisplays } from "../queue/
 import { editingQueuedMessage } from "../queue/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
 import {
-  isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled, threadForkAllowed, threadReadOnly
+  claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled, threadForkAllowed, threadReadOnly
 } from "../session/capabilities.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
@@ -312,7 +312,7 @@ export function renderMessages(keepScroll = true) {
       }
       items.push(note);
     }
-    // Codex 每轮显示自己的快照；Claude 只在最新轮次底部显示会话级最新清单，
+    // Codex 与 Antigravity 每轮显示自己的快照；Claude 只在最新轮次底部显示会话级最新清单，
     // 旧轮次的 plan 仍保留在数据中用于恢复，但不重复渲染为多份用户界面清单。
     const latestClaudeTurn = claudeSession && turn === lastRealTurn;
     const plan = claudeSession
@@ -371,7 +371,8 @@ export function restoreTranscript(id) {
     syncRelatedSessionLayout();
   }
   setTurns(view?.turns || new Map(cached.turns.filter(turn => !legacySentDisplayTurn(turn)).map(turn => [turn.id, turn])));
-  if (!turnFieldVersions.has("$session:plan")) setSessionPlan(Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
+  // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
+  if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
   if (view) {
     for (const [key, value] of view.items) renderedItems.set(key, value);
     for (const [key, value] of view.groups) renderedTurns.set(key, value);
