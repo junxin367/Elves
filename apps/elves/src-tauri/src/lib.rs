@@ -13,6 +13,9 @@ pub mod app_bar;
 pub mod desktop;
 
 #[cfg(windows)]
+pub mod devtools_debug;
+
+#[cfg(windows)]
 pub mod native_cache;
 
 #[cfg(windows)]

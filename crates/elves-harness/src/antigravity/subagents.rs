@@ -576,8 +576,13 @@ fn set_turn_item_status(turns: &mut [Value], item_id: &str, display_status: &str
     }
 }
 
-/// 将内部 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId` 并移除内部字段。
-pub(crate) fn decorate_turn(root_parent_thread_id: &str, turn: &mut Value) {
+/// 将内部 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId` 并移除内部字段；
+/// 额外核对 `root_parent_native_id`（若重绑后父会话 `id` 与当前 `native_id` 不同，仍禁止自引用）。
+pub(crate) fn decorate_turn_with_native(
+    root_parent_thread_id: &str,
+    root_parent_native_id: &str,
+    turn: &mut Value,
+) {
     let Some(items) = turn["items"].as_array_mut() else {
         return;
     };
@@ -590,11 +595,20 @@ pub(crate) fn decorate_turn(root_parent_thread_id: &str, turn: &mut Value) {
             obj.remove("_agySubagentNativeId");
         }
         if let Some(child) = child_native
+            && child != root_parent_native_id
             && let Some(tid) = child_id(root_parent_thread_id, &child)
         {
             item["agentThreadId"] = json!(tid);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decorate_turn(root_parent_thread_id: &str, turn: &mut Value) {
+    let parent_native = root_parent_thread_id
+        .strip_prefix("antigravity-")
+        .unwrap_or("");
+    decorate_turn_with_native(root_parent_thread_id, parent_native, turn);
 }
 
 /// 判断轮次列表中是否包含需要同步状态的 `collabAgentToolCall` 卡片（普通无子代理会话可零成本跳过）。
@@ -1576,6 +1590,10 @@ impl Antigravity {
         let (parent_id, child_native) =
             parse_id(child).ok_or_else(|| error(400, "Antigravity 子代理身份无效"))?;
         let parent = self.conversation(&parent_id).await?;
+        anyhow::ensure!(
+            child_native != parent.native_id,
+            error(400, "Antigravity 子代理身份不能指向父会话自身")
+        );
         let (resolved, _) = self
             .verify_and_resolve_child_async(&parent, child, child_native, gemini_root_override)
             .await?;
@@ -1670,6 +1688,10 @@ impl Antigravity {
         let (parent_id, child_native) =
             parse_id(child).ok_or_else(|| error(400, "Antigravity 子代理身份无效"))?;
         let parent = self.conversation(&parent_id).await?;
+        anyhow::ensure!(
+            child_native != parent.native_id,
+            error(400, "Antigravity 子代理身份不能指向父会话自身")
+        );
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),
             None => self.resolve_gemini_root(&parent.config).await,

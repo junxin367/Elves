@@ -34,6 +34,11 @@ use self::queue::AntigravityQueue;
 use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
 
 const TURNS_DIR: &str = "antigravity-session-turns";
+// 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
+// （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 5;
+const MAX_MAINTENANCE_BACKUPS: usize = 50;
+const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 // 探测等待 available_commands_update 超时时仅短退避，不将假阴性固化 300s。
 const COMMAND_TIMEOUT_TTL: Duration = Duration::from_secs(15);
@@ -233,7 +238,7 @@ impl Conversation {
                 }
             }
         }
-        subagents::decorate_turn(&self.id, &mut value);
+        subagents::decorate_turn_with_native(&self.id, &self.native_id, &mut value);
         value
     }
 
@@ -521,6 +526,13 @@ impl CachedCommands {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalOccupancy {
+    Free,
+    Occupied,
+    Unknown,
+}
+
 #[derive(Clone)]
 struct CachedUsage {
     at: Instant,
@@ -556,6 +568,8 @@ pub(crate) struct Antigravity {
     prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<&'static str, ApiError>>>>,
     #[cfg(test)]
     published_events: std::sync::Mutex<Vec<Value>>,
+    #[cfg(test)]
+    test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
 }
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -639,6 +653,8 @@ impl Antigravity {
             prompt_confirmations: Mutex::new(HashMap::new()),
             #[cfg(test)]
             published_events: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_gemini_root: std::sync::Mutex::new(None),
         }))
     }
 
@@ -1860,6 +1876,10 @@ impl Antigravity {
 
     /// 定位目标 Antigravity 实例的 `~/.gemini` 本地配置与转录根目录（本机或 WSL UNC）。
     async fn resolve_gemini_root(&self, config: &EnvConfig) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = self.test_gemini_root.lock().unwrap().clone() {
+            return Some(root);
+        }
         if config.is_local() {
             return directories::BaseDirs::new().map(|d| d.home_dir().join(".gemini"));
         }
@@ -1931,9 +1951,6 @@ impl Antigravity {
         let Some((_path, mtime_ms, file_len)) = found else {
             return false;
         };
-        // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
-        // （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次）。
-        const TRANSCRIPT_PROJECTION_VERSION: u8 = 5;
         let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION
             || !c.history_loaded
             || c.turns.is_empty()
@@ -2058,39 +2075,83 @@ impl Antigravity {
         });
     }
 
-    /// 只读检查指定 Antigravity 会话是否正被其他应用（Antigravity App / IDE / 终端 `agy` CLI / 其他 ACP 进程）占用。
-    /// 本服务自己持有的活跃 ACP 连接不算外部占用。
-    async fn is_externally_occupied(&self, c: &Conversation) -> bool {
-        if self
-            .runtimes
-            .lock()
-            .await
-            .get(&c.id)
-            .is_some_and(|rt| rt.client.is_live())
+    /// 三态核对指定 `(config, native_id)` 是否正被外部进程或其他本地会话连接占用。
+    /// - 仅当 `exempt_thread_id` 当前持有的活跃 ACP 连接的 `native_session_id` 与目标 `native_id` 精确匹配时才视为本连接豁免；
+    /// - 若同实例下其他会话已持有指向 `native_id` 的活跃 ACP 连接，直接判定 `Occupied`；
+    /// - 本地目录不可解析或 WSL 占用探测超时/失败时返回 `Unknown`（维护写路径按 Fail-Closed 拒绝）。
+    async fn external_occupancy_for(
+        &self,
+        exempt_thread_id: Option<&str>,
+        config: &EnvConfig,
+        native_id: &str,
+    ) -> ExternalOccupancy {
+        if !local_store::valid_native_id(native_id) {
+            return ExternalOccupancy::Free;
+        }
         {
-            return false;
+            let saved = self.saved.lock().await;
+            let runtimes = self.runtimes.lock().await;
+            if let Some(tid) = exempt_thread_id
+                && runtimes
+                    .get(tid)
+                    .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == native_id)
+            {
+                return ExternalOccupancy::Free;
+            }
+            let inst_id = config.instance_id();
+            let held_by_other = runtimes.iter().any(|(tid, rt)| {
+                Some(tid.as_str()) != exempt_thread_id
+                    && rt.client.is_live()
+                    && rt.native_session_id == native_id
+                    && saved
+                        .conversations
+                        .get(tid)
+                        .is_some_and(|conv| conv.config.instance_id() == inst_id)
+            });
+            if held_by_other {
+                return ExternalOccupancy::Occupied;
+            }
         }
-        if !local_store::valid_native_id(&c.native_id) {
-            return false;
-        }
-        if c.config.is_local() {
-            let Some(gemini_root) = self.resolve_gemini_root(&c.config).await else {
-                return false;
+        if config.is_local() {
+            let Some(gemini_root) = self.resolve_gemini_root(config).await else {
+                return ExternalOccupancy::Unknown;
             };
-            let native_id = c.native_id.clone();
-            tokio::task::spawn_blocking(move || {
-                local_store::is_local_session_occupied(&gemini_root, &native_id)
+            let target = native_id.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                local_store::is_local_session_occupied(&gemini_root, &target)
             })
             .await
-            .unwrap_or(false)
+            {
+                Ok(true) => ExternalOccupancy::Occupied,
+                Ok(false) => ExternalOccupancy::Free,
+                Err(_) => ExternalOccupancy::Unknown,
+            }
         } else {
-            local_store::is_wsl_session_occupied(
-                &c.config.distribution,
-                &c.config.user,
-                &c.native_id,
+            match local_store::wsl_session_occupancy(
+                &config.distribution,
+                &config.user,
+                &[native_id.to_owned()],
             )
             .await
+            {
+                Some(states) => match states.get(native_id).copied() {
+                    Some(true) => ExternalOccupancy::Occupied,
+                    Some(false) => ExternalOccupancy::Free,
+                    None => ExternalOccupancy::Unknown,
+                },
+                None => ExternalOccupancy::Unknown,
+            }
         }
+    }
+
+    /// 只读检查指定 Antigravity 会话是否正被其他应用（Antigravity App / IDE / 终端 `agy` CLI / 其他 ACP 进程）占用。
+    /// 本服务自己持有的同 `native_id` 活跃 ACP 连接不算外部占用。
+    async fn is_externally_occupied(&self, c: &Conversation) -> bool {
+        matches!(
+            self.external_occupancy_for(Some(&c.id), &c.config, &c.native_id)
+                .await,
+            ExternalOccupancy::Occupied
+        )
     }
 
     /// 写操作或启动 ACP 前的强制占用保护：只要检测到外部 Antigravity App / CLI 占用，立即拒绝写入。
@@ -2578,12 +2639,35 @@ impl Antigravity {
         self: &Arc<Self>,
         thread_id: String,
         runtime: Arc<ActiveRuntime>,
+        channels: AcpChannels,
+    ) {
+        self.spawn_runtime_pumps_with_buffered(thread_id, runtime, channels, Vec::new());
+    }
+
+    fn spawn_runtime_pumps_with_buffered(
+        self: &Arc<Self>,
+        thread_id: String,
+        runtime: Arc<ActiveRuntime>,
         mut channels: AcpChannels,
+        buffered_updates: Vec<Value>,
     ) {
         let weak_updates = Arc::downgrade(self);
         let tid_updates = thread_id.clone();
         let update_runtime = runtime.clone();
         tokio::spawn(async move {
+            for frame in buffered_updates {
+                let Some(service) = weak_updates.upgrade() else {
+                    return;
+                };
+                let current = service.runtimes.lock().await.get(&tid_updates).cloned();
+                if !current.is_some_and(|rt| Arc::ptr_eq(&rt, &update_runtime)) {
+                    return;
+                }
+                if frame["method"] == "session/update" {
+                    let update = &frame["params"]["update"];
+                    service.handle_session_update(&tid_updates, update).await;
+                }
+            }
             while let Some(frame) = channels.updates.recv().await {
                 let Some(service) = weak_updates.upgrade() else {
                     break;
@@ -3572,7 +3656,9 @@ impl Antigravity {
             self.start_runtime(&temp_conv, true).await?
         };
         // 冷启动直接手打 `/goal <objective>` 创建新会话时，若握手期尚未收到 available_commands_update，
-        // 在挂载泵前短暂等待该帧（最多 500ms），避免漏挂首轮只读目标条或额外再起一个探测进程。
+        // 在挂载泵前短暂等待该帧（最多 500ms），避免漏挂首轮只读目标条或额外再起一个探测进程；
+        // 期间收到的其他 session/update 帧完整暂存并在挂载泵时按序重放，绝不丢帧。
+        let mut buffered_updates: Vec<Value> = Vec::new();
         if initial_commands.is_none()
             && !goal_mode
             && typed_goal_input.is_some()
@@ -3594,6 +3680,7 @@ impl Antigravity {
                         break;
                     }
                 }
+                buffered_updates.push(frame);
             }
         }
         if let Some((commands, supports_goal)) = initial_commands {
@@ -3683,7 +3770,12 @@ impl Antigravity {
             .lock()
             .await
             .insert(id.clone(), runtime.clone());
-        self.spawn_runtime_pumps(id.clone(), runtime.clone(), channels);
+        self.spawn_runtime_pumps_with_buffered(
+            id.clone(),
+            runtime.clone(),
+            channels,
+            buffered_updates,
+        );
 
         let thread_view = c.view(
             false,
@@ -4242,18 +4334,21 @@ impl Antigravity {
                 response["deliveryState"] = json!("accepted");
                 return Ok(response);
             }
-            // 无论空闲派发还是运行中 steerQueued 引导，均在派发前拦截非法 /goal 控制子命令，防止旧队列残留穿透到 agy acp。
-            if matches!(
-                parse_antigravity_goal_prompt(&msg.payload),
-                Some(AgyGoalCommand::UnsupportedControl)
-            ) {
-                return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
-            }
-            if !c.active() && let Some(mode) = msg.payload["permissionMode"].as_str() {
+            // 无论空闲派发还是运行中 steerQueued 引导，均在派发前拦截非法 /goal 控制子命令，
+            // 并对合法 `/goal <目标>` 提前去除前导空白，避免运行中引导支路把前导空格原样发给 agy acp。
+            let effective_queued_payload = match parse_antigravity_goal_prompt(&msg.payload) {
+                Some(AgyGoalCommand::UnsupportedControl) => {
+                    return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                }
+                Some(AgyGoalCommand::Set(_)) => normalize_leading_goal_prompt_payload(&msg.payload),
+                None => msg.payload.clone(),
+            };
+            if !c.active() && let Some(mode) = effective_queued_payload["permissionMode"].as_str() {
                 c.permission_mode = Some(mode.to_owned());
             }
             let (runtime, _) = self.ensure_runtime(&c, false).await?;
-            let blocks = projection::build_prompt_blocks(&msg.payload, runtime.supports_image)?;
+            let blocks =
+                projection::build_prompt_blocks(&effective_queued_payload, runtime.supports_image)?;
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
             if self.has_pending_form(id).await {
@@ -5035,6 +5130,757 @@ impl Antigravity {
             "status": "ok",
         }))
     }
+
+    /// 本机 `/admin/diagnostics` 只读单会话体检：汇总内存 `SavedStore`、磁盘 `harness.db`、运行中 ACP 连接、
+    /// 当前绑定原生转录及同实例最近原生轨迹候选，支持 AI 在不退出 Elves 的情况下排查会话指向与缓存偏差。
+    pub(crate) async fn admin_inspect_thread(
+        self: &Arc<Self>,
+        thread_id: &str,
+    ) -> anyhow::Result<Value> {
+        let (c, bound_by_native) = {
+            let saved = self.saved.lock().await;
+            let c = saved
+                .conversations
+                .get(thread_id)
+                .cloned()
+                .ok_or_else(|| error(404, format!("Antigravity 会话不存在：{thread_id}")))?;
+            let inst_id = c.config.instance_id();
+            let map: HashMap<String, String> = saved
+                .conversations
+                .values()
+                .filter(|other| !other.deleted && other.config.instance_id() == inst_id)
+                .map(|other| (other.native_id.clone(), other.id.clone()))
+                .collect();
+            (c, map)
+        };
+        let runtime_info = {
+            let runtimes = self.runtimes.lock().await;
+            runtimes.get(thread_id).map(|rt| {
+                json!({
+                    "attached": true,
+                    "live": rt.client.is_live(),
+                    "nativeSessionId": rt.native_session_id,
+                    "dangerouslySkipPermissions": rt.dangerously_skip_permissions,
+                })
+            })
+        }
+        .unwrap_or_else(|| json!({ "attached": false, "live": false }));
+        let pending_requests = self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .map_or(0, BTreeMap::len);
+        let external_occupancy = self
+            .external_occupancy_for(Some(&c.id), &c.config, &c.native_id)
+            .await;
+        let external_occupied = match external_occupancy {
+            ExternalOccupancy::Occupied => json!(true),
+            ExternalOccupancy::Free => json!(false),
+            ExternalOccupancy::Unknown => Value::Null,
+        };
+
+        let storage = self.storage.clone();
+        let tid_for_db = thread_id.to_owned();
+        let disk_record = tokio::task::spawn_blocking(move || {
+            storage
+                .load::<SavedStore>(crate::storage::Domain::Antigravity)
+                .ok()
+                .and_then(|store| store.conversations.get(&tid_for_db).cloned())
+        })
+        .await
+        .ok()
+        .flatten();
+        let memory_matches_disk = disk_record.as_ref().is_some_and(|disk| {
+            disk.native_id == c.native_id
+                && disk.deleted == c.deleted
+                && disk.local_transcript_len == c.local_transcript_len
+                && disk.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+                && disk.local_projection_version == c.local_projection_version
+        });
+        let disk_view = disk_record.as_ref().map(|disk| {
+            json!({
+                "nativeId": disk.native_id,
+                "deleted": disk.deleted,
+                "updatedAt": disk.updated_at,
+                "localTranscriptLen": disk.local_transcript_len,
+                "localTranscriptMtimeMs": disk.local_transcript_mtime_ms,
+                "localProjectionVersion": disk.local_projection_version,
+                "historyLoaded": disk.history_loaded,
+                "discovered": disk.discovered,
+            })
+        });
+
+        let gemini_root = self.resolve_gemini_root(&c.config).await;
+        let (transcript_view, candidates) = if let Some(root) = gemini_root {
+            let native_id = c.native_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let app_data_dir = local_store::detect_session_app_data_dir(&root, &native_id);
+                let transcript = match local_store::probe_local_transcript_file(&root, &native_id) {
+                    local_store::TranscriptProbe::Found(path, mtime_ms, file_len) => {
+                        let projected_turns = local_store::read_local_transcript(&root, &native_id)
+                            .map(|parsed| parsed.turns.len());
+                        json!({
+                            "exists": true,
+                            "tooLarge": false,
+                            "appDataDir": app_data_dir,
+                            "path": path.display().to_string(),
+                            "fileLen": file_len,
+                            "mtimeMs": mtime_ms,
+                            "projectedTurnsCount": projected_turns,
+                        })
+                    }
+                    local_store::TranscriptProbe::TooLarge => json!({
+                        "exists": true,
+                        "tooLarge": true,
+                        "appDataDir": app_data_dir,
+                    }),
+                    local_store::TranscriptProbe::NotFound => json!({
+                        "exists": false,
+                        "tooLarge": false,
+                        "appDataDir": app_data_dir,
+                    }),
+                };
+                let candidates = local_store::list_local_transcript_candidates(&root, 20);
+                (transcript, candidates)
+            })
+            .await
+            .unwrap_or_else(|_| (json!({ "exists": false }), Vec::new()))
+        } else {
+            (json!({ "exists": false, "reason": "gemini_root_unavailable" }), Vec::new())
+        };
+        let candidates: Vec<Value> = candidates
+            .into_iter()
+            .map(|mut item| {
+                let bound = item["nativeId"]
+                    .as_str()
+                    .and_then(|nid| bound_by_native.get(nid))
+                    .cloned();
+                item["boundToThreadId"] = match bound {
+                    Some(tid) => json!(tid),
+                    None => Value::Null,
+                };
+                item
+            })
+            .collect();
+
+        Ok(json!({
+            "threadId": c.id,
+            "instanceId": c.config.instance_id(),
+            "storageFailed": self.storage_failed.load(Ordering::Acquire),
+            "memoryMatchesDisk": memory_matches_disk,
+            "externalOccupied": external_occupied,
+            "pendingRequests": pending_requests,
+            "runtime": runtime_info,
+            "memory": {
+                "nativeId": c.native_id,
+                "cwd": c.cwd,
+                "title": c.title,
+                "model": c.model,
+                "effort": c.effort,
+                "permissionMode": c.permission_mode,
+                "deleted": c.deleted,
+                "discovered": c.discovered,
+                "historyLoaded": c.history_loaded,
+                "active": c.active(),
+                "activeTurnId": c.active_turn_id,
+                "compacting": c.compacting(),
+                "goal": c.goal,
+                "supportsNativeGoal": c.supports_native_goal,
+                "turnsCount": c.turns.len(),
+                "queueCount": c.remote_queue.messages.len(),
+                "queuePaused": c.remote_queue.paused,
+                "localTranscriptLen": c.local_transcript_len,
+                "localTranscriptMtimeMs": c.local_transcript_mtime_ms,
+                "localProjectionVersion": c.local_projection_version,
+                "editHistoryHead": c.edit_history_head,
+                "updatedAt": c.updated_at,
+            },
+            "disk": disk_view,
+            "transcript": transcript_view,
+            "recentNativeCandidates": candidates,
+        }))
+    }
+
+    async fn ensure_idle_for_maintenance(
+        &self,
+        thread_id: &str,
+        c: &Conversation,
+        require_empty_queue: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.storage_failed.load(Ordering::Acquire),
+            error(503, "Antigravity 业务存储曾写入失败，已暂停维护写入；请先核对磁盘后重启 Elves")
+        );
+        anyhow::ensure!(
+            self.is_accepting(),
+            error(503, "Harness 正在关闭，无法执行在线维护操作")
+        );
+        anyhow::ensure!(!c.deleted, error(409, "目标会话已删除，拒绝在线维护"));
+        anyhow::ensure!(
+            !c.active() && !c.compacting(),
+            error(409, "目标会话当前正在执行或压缩中，请等待空闲后再执行在线维护")
+        );
+        if require_empty_queue {
+            anyhow::ensure!(
+                c.remote_queue.messages.is_empty() && c.remote_queue.edits.is_empty(),
+                error(409, "目标会话仍有待发送或编辑中的队列消息，请先清空队列后再重绑 nativeId")
+            );
+        } else {
+            let has_in_flight_queue = c
+                .remote_queue
+                .messages
+                .iter()
+                .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
+                || c.remote_queue
+                    .edits
+                    .values()
+                    .any(|e| !matches!(e.state.as_str(), "editing" | "committed" | "canceled"));
+            anyhow::ensure!(
+                !has_in_flight_queue,
+                error(409, "目标会话存在在途或结果待核对的队列消息，请先核对后再维护")
+            );
+        }
+        let has_requests = self
+            .requests
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|m| !m.is_empty());
+        anyhow::ensure!(
+            !has_requests,
+            error(409, "目标会话仍有待处理审批或问答表单，请先处理后再维护")
+        );
+        Ok(())
+    }
+
+    async fn ensure_maintenance_unoccupied(
+        &self,
+        exempt_thread_id: Option<&str>,
+        config: &EnvConfig,
+        native_id: &str,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        match self
+            .external_occupancy_for(exempt_thread_id, config, native_id)
+            .await
+        {
+            ExternalOccupancy::Free => Ok(()),
+            ExternalOccupancy::Occupied => Err(error(
+                409,
+                format!("{label}正被外部 Antigravity App、CLI 或其他连接占用，请先关闭后再维护"),
+            )),
+            ExternalOccupancy::Unknown => Err(error(
+                503,
+                format!("无法确认{label}的外部占用状态（WSL 探测失败或本地目录不可解析），已按安全策略拒绝在线维护"),
+            )),
+        }
+    }
+
+    /// 参照 `deletion.rs` 优雅关闭空闲 ACP 连接：先发送 `session/close` 再经 `close_idle_for_deletion`
+    /// 让原生 CLI 收到 stdin EOF 落盘退出，避免直接强杀导致原生摘要停留在 RUNNING。
+    async fn close_idle_runtime_for_maintenance(
+        &self,
+        thread_id: &str,
+        expected_native_id: &str,
+    ) -> anyhow::Result<()> {
+        let runtime = self.runtimes.lock().await.get(thread_id).cloned();
+        let Some(rt) = runtime else {
+            return Ok(());
+        };
+        if rt.native_session_id != expected_native_id {
+            return Err(error(409, "原生连接身份已变化，本次在线维护已取消"));
+        }
+        if rt.client.is_live() {
+            let _ = rt.client.session_close(&rt.native_session_id).await;
+        }
+        rt.client
+            .close_idle_for_deletion()
+            .await
+            .map_err(|e| error(503, format!("无法确认空闲原生连接已安全退出，本次维护已取消：{e}")))?;
+        self.runtimes.lock().await.remove(thread_id);
+        Ok(())
+    }
+
+    fn apply_preloaded_transcript(
+        conv: &mut Conversation,
+        parsed: local_store::LocalTranscript,
+        preserve_existing_model_if_set: bool,
+    ) {
+        let latest_external_at_ms = latest_external_turns_ms(&parsed.turns);
+        conv.turns = parsed.turns;
+        conv.observed_checkpoint_step = parsed.checkpoints.last().map(|cp| cp.signature());
+        conv.observed_usage_step = None;
+        conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+        conv.history_loaded = true;
+        conv.local_transcript_mtime_ms = parsed.mtime_ms;
+        conv.local_transcript_len = parsed.file_len;
+        conv.goal = Value::Null;
+        conv.edit_history_head = "agy-head-0".into();
+        if latest_external_at_ms > conv.updated_at {
+            conv.updated_at = latest_external_at_ms;
+        }
+        if !parsed.model.is_empty() && (!preserve_existing_model_if_set || conv.model.is_empty()) {
+            conv.model = parsed.model;
+        }
+        if !parsed.effort.is_empty() && (!preserve_existing_model_if_set || conv.effort.is_empty())
+        {
+            conv.effort = parsed.effort;
+        }
+        conv.token_usage = if parsed.token_usage.is_null() {
+            Value::Null
+        } else {
+            projection::merge_token_usage(&Value::Null, &parsed.token_usage, &conv.model)
+        };
+    }
+
+    /// 受控在线从磁盘原生转录重载指定空闲 Antigravity 会话：
+    /// 遵循 `lifecycle_gate -> deletions.serial -> thread_lock -> discover:<inst_id>` 严格锁序，
+    /// 先预读并校验磁盘转录（不存在/超 32 MiB/解析失败均 Fail-Closed 保留原内容），再单次持锁原子提交并落盘。
+    pub(crate) async fn admin_reload_thread_from_disk(
+        self: &Arc<Self>,
+        thread_id: &str,
+    ) -> anyhow::Result<Value> {
+        let _lifecycle = self.lifecycle_gate.read().await;
+        anyhow::ensure!(
+            self.is_accepting(),
+            error(503, "Harness 正在关闭，无法执行在线维护操作")
+        );
+        let _deletion_serial = self.deletions.serial.lock().await;
+        let lock = self.lock(thread_id).await;
+        let _guard = lock.lock_owned().await;
+        let initial = self.conversation(thread_id).await?;
+        let inst_id = initial.config.instance_id();
+        let discover_lock = self.lock(&format!("discover:{inst_id}")).await;
+        let _discover_guard = discover_lock.lock_owned().await;
+
+        let c = self.conversation(thread_id).await?;
+        self.ensure_idle_for_maintenance(thread_id, &c, false)
+            .await?;
+        self.deletions.barrier(&inst_id, &c.native_id)?;
+        self.ensure_maintenance_unoccupied(Some(thread_id), &c.config, &c.native_id, "目标会话")
+            .await?;
+
+        let gemini_root = self
+            .resolve_gemini_root(&c.config)
+            .await
+            .ok_or_else(|| error(503, "无法解析该实例的 Antigravity 本地目录，已取消重载并保留现有内容"))?;
+        let read_root = gemini_root.clone();
+        let read_native_id = c.native_id.clone();
+        let parsed = match tokio::task::spawn_blocking(move || {
+            local_store::read_local_transcript_checked(&read_root, &read_native_id)
+        })
+        .await
+        .context("磁盘转录预读任务异常")?
+        {
+            local_store::LocalTranscriptRead::Ok(parsed) => parsed,
+            local_store::LocalTranscriptRead::NotFound => {
+                return Err(error(
+                    404,
+                    "磁盘中未找到该会话的原生转录文件，已取消重载并保留现有内容",
+                ));
+            }
+            local_store::LocalTranscriptRead::TooLarge => {
+                return Err(error(
+                    413,
+                    "目标原生转录文件超过 32 MiB 读取上限，已取消重载并保留现有内容",
+                ));
+            }
+            local_store::LocalTranscriptRead::Unreadable => {
+                return Err(error(
+                    422,
+                    "无法解析目标原生转录文件或内容为空，已取消重载并保留现有内容",
+                ));
+            }
+        };
+
+        self.close_idle_runtime_for_maintenance(thread_id, &c.native_id)
+            .await?;
+
+        let (native_id, turns_count, file_len, mtime_ms) = {
+            let mut saved = self.saved.lock().await;
+            anyhow::ensure!(
+                !self.storage_failed.load(Ordering::Acquire) && self.is_accepting(),
+                error(503, "存储状态或服务生命周期已变化，取消本次重载")
+            );
+            let has_requests = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|m| !m.is_empty());
+            anyhow::ensure!(
+                !has_requests,
+                error(409, "目标会话出现待处理交互，取消本次重载")
+            );
+            let conv = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|conv| !conv.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            anyhow::ensure!(
+                conv.native_id == c.native_id && !conv.active() && !conv.compacting(),
+                error(409, "目标会话状态已变化，取消本次重载")
+            );
+            self.deletions.barrier(&inst_id, &conv.native_id)?;
+            let previous = conv.clone();
+            Self::apply_preloaded_transcript(conv, parsed, true);
+            let summary = (
+                conv.native_id.clone(),
+                conv.turns.len(),
+                conv.local_transcript_len,
+                conv.local_transcript_mtime_ms,
+            );
+            if let Err(err) = self.persist_locked(&mut saved, Some(thread_id)).await {
+                if let Some(slot) = saved.conversations.get_mut(thread_id) {
+                    *slot = previous;
+                }
+                return Err(err);
+            }
+            summary
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "harness.maintenance.antigravity_reload_thread_from_disk",
+            json!({
+                "threadId": thread_id,
+                "nativeId": native_id,
+                "reloaded": true,
+                "turnsCount": turns_count,
+                "localTranscriptLen": file_len,
+            }),
+        );
+        self.publish(json!({
+            "method": "remote/threadReverted",
+            "params": { "threadId": thread_id },
+        }));
+        self.publish(json!({ "method": "remote/sidebarChanged" }));
+        Ok(json!({
+            "threadId": thread_id,
+            "nativeId": native_id,
+            "reloaded": true,
+            "turnsCount": turns_count,
+            "localTranscriptLen": file_len,
+            "localTranscriptMtimeMs": mtime_ms,
+        }))
+    }
+
+    /// 受控在线重绑指定空闲 Antigravity 会话的 `nativeId`（替代退出 Elves 后手工改 `harness.db`）：
+    /// 遵循 `lifecycle_gate -> deletions.serial -> thread_lock -> discover:<inst_id>` 严格锁序，
+    /// 必须通过空闲/空队列/无审批/无删除屏障/无重复归属/原与目标均无外部占用（Fail-Closed）与预读核验，
+    /// 先以 `create_new` 写入唯一备份并清理过期备份，再单次持锁原子切换并落盘（失败自动回滚内存）。
+    pub(crate) async fn admin_rebind_native_id(
+        self: &Arc<Self>,
+        thread_id: &str,
+        new_native_id: &str,
+        reason: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let new_native_id = new_native_id.trim();
+        anyhow::ensure!(
+            local_store::valid_native_id(new_native_id),
+            error(400, "目标 nativeId 格式无效")
+        );
+        let sanitized_reason = sanitize_maintenance_reason(reason);
+
+        let _lifecycle = self.lifecycle_gate.read().await;
+        anyhow::ensure!(
+            self.is_accepting(),
+            error(503, "Harness 正在关闭，无法执行在线维护操作")
+        );
+        let _deletion_serial = self.deletions.serial.lock().await;
+        let lock = self.lock(thread_id).await;
+        let _guard = lock.lock_owned().await;
+        let initial = self.conversation(thread_id).await?;
+        let inst_id = initial.config.instance_id();
+        let discover_lock = self.lock(&format!("discover:{inst_id}")).await;
+        let _discover_guard = discover_lock.lock_owned().await;
+
+        let c = self.conversation(thread_id).await?;
+        self.ensure_idle_for_maintenance(thread_id, &c, true)
+            .await?;
+        anyhow::ensure!(
+            c.native_id != new_native_id,
+            error(409, "目标会话已指向该 nativeId，无需重绑；如需重新投影请使用 reloadThreadFromDisk")
+        );
+        self.deletions.barrier(&inst_id, &c.native_id)?;
+        self.deletions.barrier(&inst_id, new_native_id)?;
+        {
+            let saved = self.saved.lock().await;
+            if let Some(conflict) = saved.conversations.values().find(|other| {
+                !other.deleted
+                    && other.id != thread_id
+                    && other.config.instance_id() == inst_id
+                    && other.native_id == new_native_id
+            }) {
+                return Err(error(
+                    409,
+                    format!(
+                        "目标 nativeId 已被另一会话 {} 占用，拒绝重复绑定",
+                        conflict.id
+                    ),
+                ));
+            }
+        }
+        // 原会话允许当前线程自己持有的同 native_id 连接豁免；目标 new_native_id 绝不允许任何已有连接豁免！
+        self.ensure_maintenance_unoccupied(Some(thread_id), &c.config, &c.native_id, "原会话")
+            .await?;
+        self.ensure_maintenance_unoccupied(None, &c.config, new_native_id, "目标 nativeId")
+            .await?;
+
+        let gemini_root = self
+            .resolve_gemini_root(&c.config)
+            .await
+            .ok_or_else(|| error(503, "无法解析该实例的 Antigravity 本地目录，拒绝盲目重绑"))?;
+        let verify_root = gemini_root.clone();
+        let verify_id = new_native_id.to_owned();
+        let (target_app_dir, target_transcript_read) = tokio::task::spawn_blocking(move || {
+            let app_dir = local_store::detect_session_app_data_dir(&verify_root, &verify_id);
+            let read = local_store::read_local_transcript_checked(&verify_root, &verify_id);
+            (app_dir, read)
+        })
+        .await
+        .context("目标原生轨迹预检任务异常")?;
+
+        let preloaded_transcript = match target_transcript_read {
+            local_store::LocalTranscriptRead::Ok(parsed) => Some(parsed),
+            local_store::LocalTranscriptRead::TooLarge => {
+                return Err(error(
+                    413,
+                    format!(
+                        "目标 nativeId={new_native_id} 的本地转录超过 32 MiB 读取上限，拒绝重绑以避免清空正文"
+                    ),
+                ));
+            }
+            local_store::LocalTranscriptRead::Unreadable => {
+                return Err(error(
+                    422,
+                    format!(
+                        "目标 nativeId={new_native_id} 的本地转录损坏或无法解析，拒绝重绑"
+                    ),
+                ));
+            }
+            local_store::LocalTranscriptRead::NotFound => {
+                anyhow::ensure!(
+                    target_app_dir.is_some(),
+                    error(
+                        404,
+                        format!(
+                            "目标实例本地目录中未找到 nativeId={new_native_id} 的轨迹或转录，拒绝重绑"
+                        )
+                    )
+                );
+                None
+            }
+        };
+
+        let now = now_ms();
+        let backup_dir = self.directory.join("maintenance-backups");
+        let safe_tid: String = thread_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let backup_payload = json!({
+            "backedUpAtMs": now,
+            "action": "rebindAntigravityNativeId",
+            "threadId": thread_id,
+            "oldNativeId": c.native_id,
+            "newNativeId": new_native_id,
+            "reason": sanitized_reason,
+            "previousConversation": c,
+            "previousTurns": c.turns,
+        });
+        let backup_bytes = serde_json::to_vec_pretty(&backup_payload)?;
+        let backup_path = tokio::task::spawn_blocking(move || {
+            write_unique_maintenance_backup(&backup_dir, &safe_tid, now, &backup_bytes)
+        })
+        .await
+        .context("维护备份任务异常")??;
+
+        self.close_idle_runtime_for_maintenance(thread_id, &c.native_id)
+            .await?;
+
+        let old_native_id = c.native_id.clone();
+        let reloaded = preloaded_transcript.is_some();
+        let (final_native_id, turns_count, file_len, mtime_ms) = {
+            let mut saved = self.saved.lock().await;
+            anyhow::ensure!(
+                !self.storage_failed.load(Ordering::Acquire) && self.is_accepting(),
+                error(503, "存储状态或服务生命周期已变化，取消本次重绑")
+            );
+            let has_requests = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|m| !m.is_empty());
+            anyhow::ensure!(
+                !has_requests,
+                error(409, "目标会话出现待处理交互，取消本次重绑")
+            );
+            if let Some(conflict) = saved.conversations.values().find(|other| {
+                !other.deleted
+                    && other.id != thread_id
+                    && other.config.instance_id() == inst_id
+                    && other.native_id == new_native_id
+            }) {
+                return Err(error(
+                    409,
+                    format!(
+                        "目标 nativeId 已被另一会话 {} 占用，拒绝重复绑定",
+                        conflict.id
+                    ),
+                ));
+            }
+            let conv = saved
+                .conversations
+                .get_mut(thread_id)
+                .filter(|conv| !conv.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            anyhow::ensure!(
+                conv.native_id == old_native_id
+                    && !conv.active()
+                    && !conv.compacting()
+                    && conv.remote_queue.messages.is_empty()
+                    && conv.remote_queue.edits.is_empty(),
+                error(409, "目标会话状态或队列已变化，取消本次重绑")
+            );
+            self.deletions.barrier(&inst_id, &old_native_id)?;
+            self.deletions.barrier(&inst_id, new_native_id)?;
+            let previous = conv.clone();
+            conv.native_id = new_native_id.to_owned();
+            // 清除旧轨迹残留的模型、思考深度、压缩模型回退与原生 /goal 能力缓存，避免串用旧状态。
+            conv.model.clear();
+            conv.effort.clear();
+            conv.compaction_model_restore = None;
+            conv.supports_native_goal = None;
+            conv.goal = Value::Null;
+            conv.token_usage = Value::Null;
+            conv.observed_usage_step = None;
+            conv.edit_history_head = "agy-head-0".into();
+            conv.updated_at = now;
+            if let Some(parsed) = preloaded_transcript {
+                Self::apply_preloaded_transcript(conv, parsed, false);
+            } else {
+                conv.local_transcript_mtime_ms = 0;
+                conv.local_transcript_len = 0;
+                conv.local_projection_version = 0;
+                conv.observed_checkpoint_step = None;
+                conv.turns.clear();
+                conv.history_loaded = false;
+            }
+            let summary = (
+                conv.native_id.clone(),
+                conv.turns.len(),
+                conv.local_transcript_len,
+                conv.local_transcript_mtime_ms,
+            );
+            if let Err(err) = self.persist_locked(&mut saved, Some(thread_id)).await {
+                if let Some(slot) = saved.conversations.get_mut(thread_id) {
+                    *slot = previous;
+                }
+                return Err(err);
+            }
+            summary
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "harness.maintenance.antigravity_rebind_native_id",
+            json!({
+                "threadId": thread_id,
+                "oldNativeId": old_native_id,
+                "newNativeId": final_native_id,
+                "backupPath": backup_path.display().to_string(),
+                "reason": sanitized_reason,
+                "reloaded": reloaded,
+                "turnsCount": turns_count,
+            }),
+        );
+        self.publish(json!({
+            "method": "remote/threadReverted",
+            "params": { "threadId": thread_id },
+        }));
+        self.publish(json!({ "method": "remote/sidebarChanged" }));
+        Ok(json!({
+            "threadId": thread_id,
+            "oldNativeId": old_native_id,
+            "newNativeId": final_native_id,
+            "backupPath": backup_path.display().to_string(),
+            "reloaded": reloaded,
+            "turnsCount": turns_count,
+            "localTranscriptLen": file_len,
+            "localTranscriptMtimeMs": mtime_ms,
+        }))
+    }
+}
+
+fn sanitize_maintenance_reason(reason: Option<&str>) -> String {
+    let cleaned: String = reason
+        .unwrap_or("")
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_MAINTENANCE_REASON_CHARS)
+        .collect()
+}
+
+fn write_unique_maintenance_backup(
+    backup_dir: &Path,
+    safe_tid: &str,
+    now: u64,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(backup_dir)?;
+    let filename = format!(
+        "rebind-{safe_tid}-{now}-{}.json",
+        uuid::Uuid::new_v4().simple()
+    );
+    let backup_path = backup_dir.join(filename);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup_path)
+        .with_context(|| format!("无法创建不可覆盖维护备份：{}", backup_path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    // 保留最近 50 份重绑备份，按修改时间淘汰更旧记录，防止长期积累撑满磁盘。
+    if let Ok(entries) = std::fs::read_dir(backup_dir) {
+        let mut backups: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_str()?;
+                if !name_str.starts_with("rebind-") || !name_str.ends_with(".json") {
+                    return None;
+                }
+                let meta = entry.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                Some((modified, entry.path()))
+            })
+            .collect();
+        if backups.len() > MAX_MAINTENANCE_BACKUPS {
+            backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, stale) in backups.into_iter().skip(MAX_MAINTENANCE_BACKUPS) {
+                let _ = std::fs::remove_file(stale);
+            }
+        }
+    }
+    Ok(backup_path)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7501,6 +8347,227 @@ mod tests {
         }
         assert!(validate_goal_control_prompt("/goal 修好测试").is_ok());
         assert!(validate_goal_control_prompt("/goals 列出清单").is_ok());
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_admin_inspect_reload_and_rebind_native_id_safely() {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let fake_gemini = tempfile::tempdir().unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+
+        let write_transcript = |root: &Path, native_id: &str, lines: &[Value]| {
+            let logs_dir = root
+                .join("antigravity-cli")
+                .join("brain")
+                .join(native_id)
+                .join(".system_generated")
+                .join("logs");
+            std::fs::create_dir_all(&logs_dir).unwrap();
+            let content = lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            std::fs::write(logs_dir.join("transcript.jsonl"), content).unwrap();
+        };
+
+        // 为原 nativeId ("audit") 与目标完整轨迹 ("full-native-48e9") 分别构造本地转录文件。
+        write_transcript(
+            fake_gemini.path(),
+            "audit",
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T10:00:00Z","content":"旧分支消息"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T10:00:02Z","content":"旧回复"}),
+            ],
+        );
+        write_transcript(
+            fake_gemini.path(),
+            "full-native-48e9",
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"完整第一轮"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:00:02Z","content":"完整第一回复"}),
+                json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T09:05:00Z","content":"完整第二轮"}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:05:02Z","content":"完整第二回复"}),
+            ],
+        );
+        // 写入另一条会话占用 "occupied-native"，验证重绑禁止重复归属。
+        {
+            let mut saved = ag.saved.lock().await;
+            let mut other = saved.conversations.get("antigravity-audit").unwrap().clone();
+            other.id = "antigravity-other".into();
+            other.native_id = "occupied-native".into();
+            saved.conversations.insert(other.id.clone(), other);
+            ag.persist_locked(&mut saved, Some("antigravity-audit")).await.unwrap();
+        }
+
+        // 1. 只读 inspectThread 准确返回内存/磁盘对比、转录投影轮次与最近轨迹候选。
+        let inspected = ag.admin_inspect_thread("antigravity-audit").await.unwrap();
+        assert_eq!(inspected["memory"]["nativeId"], "audit");
+        assert_eq!(inspected["disk"]["nativeId"], "audit");
+        assert_eq!(inspected["memoryMatchesDisk"], true);
+        assert_eq!(inspected["transcript"]["exists"], true);
+        assert_eq!(inspected["transcript"]["projectedTurnsCount"], 1);
+        let candidates = inspected["recentNativeCandidates"].as_array().unwrap();
+        assert!(candidates.iter().any(|c| c["nativeId"] == "full-native-48e9" && c["boundToThreadId"].is_null()));
+        assert!(candidates.iter().any(|c| c["nativeId"] == "audit" && c["boundToThreadId"] == "antigravity-audit"));
+
+        // 2. 重绑安全门禁校验：非法格式 / 同值 / 不存在 / 已被他会话占用 / 活跃中均拒绝。
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "../bad", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            400
+        );
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "audit", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            409
+        );
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "missing-id", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            404
+        );
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "occupied-native", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            409
+        );
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut("antigravity-audit").unwrap().active_turn_id = Some("busy-turn".into());
+        }
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "full-native-48e9", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            409
+        );
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+            conv.active_turn_id = None;
+            // 验证待发送队列非空时拒绝重绑（409），避免原队列误投到新轨迹。
+            conv.remote_queue.enqueue(json!({ "prompt": "queued-old" }), 10);
+        }
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "full-native-48e9", None).await.unwrap_err().downcast_ref::<ApiError>().unwrap().code,
+            409
+        );
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+            conv.remote_queue.messages.clear();
+            conv.model = "stale-old-model".into();
+            conv.effort = "xhigh".into();
+            conv.supports_native_goal = Some(true);
+            conv.compaction_model_restore = Some(CompactionModelRestore {
+                original_model: "stale-old-model".into(),
+                original_effort: "xhigh".into(),
+                compaction_model: "stale-compact".into(),
+            });
+        }
+
+        // 验证原连接持有的是 "audit"，不得豁免对目标 "full-native-48e9" 的真实外部占用检查（模拟外部 OS 排他锁）。
+        let target_lock_dir = fake_gemini.path().join("antigravity-cli").join("presence");
+        std::fs::create_dir_all(&target_lock_dir).unwrap();
+        let target_lock_path = target_lock_dir.join("full-native-48e9.lock");
+        let held_target_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&target_lock_path)
+            .unwrap();
+        held_target_lock.try_lock().unwrap();
+        assert_eq!(
+            ag.admin_rebind_native_id("antigravity-audit", "full-native-48e9", None)
+                .await
+                .unwrap_err()
+                .downcast_ref::<ApiError>()
+                .unwrap()
+                .code,
+            409,
+            "旧连接 live 不得豁免新目标 nativeId 的外部锁占用检查"
+        );
+        drop(held_target_lock);
+        let _ = std::fs::remove_file(&target_lock_path);
+
+        // 3. 合法在线重绑：生成备份（清洗控制字符）、优雅关闭旧空闲连接、清除旧模型/能力缓存、原子切换并投影 2 轮历史。
+        ag.published_events.lock().unwrap().clear();
+        let rebound = ag
+            .admin_rebind_native_id(
+                "antigravity-audit",
+                "full-native-48e9",
+                Some("恢复原完整轨迹\r\n注入换行\t测试"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound["oldNativeId"], "audit");
+        assert_eq!(rebound["newNativeId"], "full-native-48e9");
+        assert_eq!(rebound["reloaded"], true);
+        assert_eq!(rebound["turnsCount"], 2);
+        let backup_path = PathBuf::from(rebound["backupPath"].as_str().unwrap());
+        assert!(backup_path.is_file(), "重绑前必须生成可回滚备份文件");
+        let backup_json: Value = serde_json::from_str(&std::fs::read_to_string(&backup_path).unwrap()).unwrap();
+        assert_eq!(backup_json["oldNativeId"], "audit");
+        assert_eq!(backup_json["newNativeId"], "full-native-48e9");
+        assert_eq!(backup_json["reason"], "恢复原完整轨迹 注入换行 测试");
+        assert!(!ag.runtimes.lock().await.contains_key("antigravity-audit"), "重绑后必须释放旧空闲 ACP 连接");
+
+        let conv_after_rebind = ag.conversation("antigravity-audit").await.unwrap();
+        assert_eq!(conv_after_rebind.model, "");
+        assert_eq!(conv_after_rebind.effort, "");
+        assert_eq!(conv_after_rebind.supports_native_goal, None);
+        assert_eq!(conv_after_rebind.compaction_model_restore, None);
+
+        let inspected_after = ag.admin_inspect_thread("antigravity-audit").await.unwrap();
+        assert_eq!(inspected_after["memory"]["nativeId"], "full-native-48e9");
+        assert_eq!(inspected_after["disk"]["nativeId"], "full-native-48e9");
+        assert_eq!(inspected_after["memoryMatchesDisk"], true);
+        assert_eq!(inspected_after["memory"]["turnsCount"], 2);
+        {
+            let events = ag.published_events.lock().unwrap();
+            assert!(events.iter().any(|e| e["method"] == "remote/threadReverted" && e["params"]["threadId"] == "antigravity-audit"));
+            assert!(events.iter().any(|e| e["method"] == "remote/sidebarChanged"));
+        }
+
+        // 4. 在线磁盘重载：转录新增第 3 轮后，不退出服务直接 reloadThreadFromDisk 即可同步到内存与磁盘。
+        write_transcript(
+            fake_gemini.path(),
+            "full-native-48e9",
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"完整第一轮"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:00:02Z","content":"完整第一回复"}),
+                json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T09:05:00Z","content":"完整第二轮"}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:05:02Z","content":"完整第二回复"}),
+                json!({"step_index":4,"type":"USER_INPUT","created_at":"2026-12-01T09:10:00Z","content":"新增第三轮"}),
+                json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:10:02Z","content":"新增第三回复"}),
+            ],
+        );
+        let reloaded = ag.admin_reload_thread_from_disk("antigravity-audit").await.unwrap();
+        assert_eq!(reloaded["reloaded"], true);
+        assert_eq!(reloaded["turnsCount"], 3);
+        assert_eq!(ag.conversation("antigravity-audit").await.unwrap().turns.len(), 3);
+
+        // 5. 磁盘转录缺失时，reloadThreadFromDisk 必须 Fail-Closed 返回 404 且完整保留现有 3 轮正文！
+        let transcript_file = fake_gemini
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join("full-native-48e9")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::remove_file(&transcript_file).unwrap();
+        assert_eq!(
+            ag.admin_reload_thread_from_disk("antigravity-audit")
+                .await
+                .unwrap_err()
+                .downcast_ref::<ApiError>()
+                .unwrap()
+                .code,
+            404
+        );
+        assert_eq!(
+            ag.conversation("antigravity-audit").await.unwrap().turns.len(),
+            3,
+            "预读失败时不得清空已有会话正文"
+        );
         rt.client.close().await;
     }
 

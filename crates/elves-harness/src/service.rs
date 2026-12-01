@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 const ENDPOINT_FILE: &str = "harness-service.json";
 const LOCK_FILE: &str = "harness-service.lock";
-// 协议 12 将管理能力限定到本机身份；新客户端必须更换旧后台，不能沿用仍向远程开放管理的服务。
-const PROTOCOL_VERSION: u32 = 12;
+// 协议 13 新增本机 /admin/diagnostics 只读巡检与受控单会话在线维护模式；新客户端必须更换旧后台。
+const PROTOCOL_VERSION: u32 = 13;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
@@ -27,9 +27,12 @@ struct ProcessJob(std::os::windows::io::OwnedHandle);
 #[derive(Default)]
 struct OwnedServiceJobState {
     job: Option<ProcessJob>,
-    /// 标记安装器已下发解绑指令：即使 `--harness-service` 仍处于启动窗口期，
+    /// 标记安装器或重启交接已提交解绑：即使 `--harness-service` 仍处于启动窗口期，
     /// 新创建的 Job 写入全局状态时也会立刻清除 `KILL_ON_JOB_CLOSE`，避免客户端退出时误杀服务端。
     detached: bool,
+    /// 标记切换 AI 远程调试重开界面期间已临时清除 `KILL_ON_JOB_CLOSE`，但仍保留 Job 句柄；
+    /// 若拉起新客户端进程失败，可无损恢复 `KILL_ON_JOB_CLOSE`，避免丢失后台归属权。
+    relaunch_detached: bool,
 }
 
 #[cfg(windows)]
@@ -38,8 +41,12 @@ impl OwnedServiceJobState {
         self.job.is_some()
     }
 
+    fn can_adopt(&self) -> bool {
+        !self.detached && !self.relaunch_detached && self.job.is_none()
+    }
+
     fn register(&mut self, job: ProcessJob) {
-        if self.detached {
+        if self.detached || self.relaunch_detached {
             if let Err(error) = clear_job_kill_on_close(&job) {
                 let _ = elves_core::diagnostic_log::append_diagnostic_log(
                     "harness.detach_service_job_failed",
@@ -55,8 +62,29 @@ impl OwnedServiceJobState {
         self.job = Some(job);
     }
 
+    fn adopt_if_unowned(&mut self, job: ProcessJob) {
+        if !self.can_adopt() {
+            if let Err(error) = clear_job_kill_on_close(&job) {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.adopt_service_job_cleanup_failed",
+                    json!({ "error": format!("{error:#}") }),
+                );
+                // 若清除失败且尚未持有 Job，则保留句柄防止误杀；若已持有则遗忘句柄避免立即回收。
+                if self.job.is_none() {
+                    self.job = Some(job);
+                } else {
+                    std::mem::forget(job);
+                }
+            } else {
+                drop(job);
+            }
+            return;
+        }
+        self.job = Some(job);
+    }
+
     fn take_on_startup_failure(&mut self) -> Option<ProcessJob> {
-        if self.detached {
+        if self.detached || self.relaunch_detached {
             None
         } else {
             self.job.take()
@@ -66,11 +94,19 @@ impl OwnedServiceJobState {
     fn detach(&mut self) -> bool {
         let Some(job) = self.job.take() else {
             self.detached = true;
+            self.relaunch_detached = false;
             return true;
         };
+        if self.relaunch_detached {
+            self.detached = true;
+            self.relaunch_detached = false;
+            drop(job);
+            return true;
+        }
         match clear_job_kill_on_close(&job) {
             Ok(()) => {
                 self.detached = true;
+                self.relaunch_detached = false;
                 drop(job);
                 true
             }
@@ -83,6 +119,50 @@ impl OwnedServiceJobState {
                 false
             }
         }
+    }
+
+    fn prepare_relaunch_detach(&mut self) -> bool {
+        if self.detached || self.relaunch_detached {
+            return true;
+        }
+        let Some(job) = self.job.as_ref() else {
+            self.relaunch_detached = true;
+            return true;
+        };
+        match clear_job_kill_on_close(job) {
+            Ok(()) => {
+                self.relaunch_detached = true;
+                true
+            }
+            Err(error) => {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "harness.detach_service_job_failed",
+                    json!({ "phase": "relaunch_prepare", "error": format!("{error:#}") }),
+                );
+                false
+            }
+        }
+    }
+
+    fn rollback_relaunch_detach(&mut self) {
+        if !self.relaunch_detached || self.detached {
+            return;
+        }
+        if let Some(job) = self.job.as_ref()
+            && let Err(error) = set_job_kill_on_close(job, true)
+        {
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "harness.restore_service_job_failed",
+                json!({ "phase": "relaunch_rollback", "error": format!("{error:#}") }),
+            );
+        }
+        self.relaunch_detached = false;
+    }
+
+    fn commit_relaunch_detach(&mut self) {
+        self.detached = true;
+        self.relaunch_detached = false;
+        drop(self.job.take());
     }
 }
 
@@ -128,6 +208,42 @@ pub fn detach_owned_service_job() -> bool {
     #[cfg(not(windows))]
     {
         true
+    }
+}
+
+/// 切换 AI 远程调试重开界面前，可逆地清除 `KILL_ON_JOB_CLOSE` 但保留原 Job 句柄；
+/// 若后续新进程拉起失败，可经 `rollback_relaunch_service_detach` 恢复绑定，成功后再提交释放。
+pub fn prepare_relaunch_service_detach() -> bool {
+    #[cfg(windows)]
+    {
+        owned_service_job_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .prepare_relaunch_detach()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+pub fn rollback_relaunch_service_detach() {
+    #[cfg(windows)]
+    {
+        owned_service_job_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rollback_relaunch_detach();
+    }
+}
+
+pub fn commit_relaunch_service_detach() {
+    #[cfg(windows)]
+    {
+        owned_service_job_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .commit_relaunch_detach();
     }
 }
 
@@ -984,7 +1100,9 @@ async fn retire_obsolete_service(directory: &Path) -> anyhow::Result<()> {
 pub async fn ensure_running() -> anyhow::Result<()> {
     let directory = crate::paths::default_app_state_dir();
     retire_obsolete_service(&directory).await?;
-    if active_endpoint(&directory).await?.is_some() {
+    if let Some(endpoint) = active_endpoint(&directory).await? {
+        #[cfg(windows)]
+        adopt_running_service(&endpoint);
         return Ok(());
     }
     let available = acquire_service_lock(&directory)?;
@@ -1354,17 +1472,21 @@ fn remote_service_job(child: &std::process::Child) -> anyhow::Result<ProcessJob>
 }
 
 #[cfg(windows)]
-fn clear_job_kill_on_close(job: &ProcessJob) -> anyhow::Result<()> {
+fn set_job_kill_on_close(job: &ProcessJob, kill_on_close: bool) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
 
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // 清除 KILL_ON_JOB_CLOSE，允许客户端先退出，同时保留已运行的 `--harness-service` 给安装器优雅关停。
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    limits.BasicLimitInformation.LimitFlags = if kill_on_close {
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+    } else {
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+    };
     unsafe {
         SetInformationJobObject(
             HANDLE(job.0.as_raw_handle()),
@@ -1372,9 +1494,90 @@ fn clear_job_kill_on_close(job: &ProcessJob) -> anyhow::Result<()> {
             std::ptr::from_ref(&limits).cast(),
             std::mem::size_of_val(&limits) as u32,
         )
-        .context("无法解除 Harness 后台生命周期绑定")?;
+        .context(if kill_on_close {
+            "无法恢复 Harness 后台生命周期绑定"
+        } else {
+            "无法解除 Harness 后台生命周期绑定"
+        })?;
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn clear_job_kill_on_close(job: &ProcessJob) -> anyhow::Result<()> {
+    // 清除 KILL_ON_JOB_CLOSE，允许客户端先退出，同时保留已运行的 `--harness-service` 给安装器或交接客户端接管。
+    set_job_kill_on_close(job, false)
+}
+
+/// 将已运行的进程纳入新的 `ProcessJob`（Windows 8+ 支持嵌套 Job）。
+/// 用于切换 AI 远程调试重开客户端界面后，新前端进程重新接管原本解绑存活的 `--harness-service`，
+/// 确保用户后续从托盘退出 Elves 时能完整优雅停服，不残留孤儿后台进程。
+#[cfg(windows)]
+fn adopt_process_into_job(process_id: u32) -> anyhow::Result<ProcessJob> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    use windows::core::PCWSTR;
+
+    let process = unsafe {
+        OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, process_id)
+    }
+    .context("无法打开目标进程以接管 Harness 后台归属权")?;
+    let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+
+    let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+        .context("无法创建 Harness 后台接管作业对象")?;
+    let job = ProcessJob(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+    set_job_kill_on_close(&job, true)?;
+    unsafe {
+        AssignProcessToJobObject(
+            HANDLE(job.0.as_raw_handle()),
+            HANDLE(process.as_raw_handle()),
+        )
+        .context("无法将运行中的 Harness 后台纳入客户端作业对象")?;
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+fn adopt_running_service(endpoint: &Endpoint) {
+    let can_adopt = owned_service_job_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .can_adopt();
+    if !can_adopt {
+        return;
+    }
+    let pid = endpoint.process_id;
+    if pid == 0 || pid == std::process::id() || !is_elves_executable_pid(pid) {
+        return;
+    }
+    let is_harness_service = elves_core::windows_integration::query_process_command_line(pid)
+        .is_some_and(|cmd| command_line_has_flag(&cmd, "--harness-service"));
+    if !is_harness_service {
+        return;
+    }
+    match adopt_process_into_job(pid) {
+        Ok(job) => {
+            owned_service_job_slot()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .adopt_if_unowned(job);
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "harness.adopt_service_job_ok",
+                json!({ "servicePid": pid }),
+            );
+        }
+        Err(error) => {
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "harness.adopt_service_job_failed",
+                json!({ "servicePid": pid, "error": format!("{error:#}") }),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2131,6 +2334,63 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relaunch_detach_supports_rollback_commit_and_nested_job_adoption() {
+        let mut child = elves_core::process::hidden_command("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let mut old_state = OwnedServiceJobState::default();
+        old_state.register(remote_service_job(&child).unwrap());
+        assert!(old_state.owns());
+
+        // 1) 模拟新进程 spawn 失败后回滚：原 Job 句柄保留且恢复 KILL_ON_JOB_CLOSE。
+        assert!(old_state.prepare_relaunch_detach());
+        assert!(old_state.owns());
+        old_state.rollback_relaunch_detach();
+        assert!(old_state.owns());
+
+        // 2) 模拟重启成功提交解绑：旧客户端关闭原 Job 句柄后，后台进程继续存活。
+        assert!(old_state.prepare_relaunch_detach());
+        old_state.commit_relaunch_detach();
+        assert!(!old_state.owns());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "提交重启解绑后后台进程必须保持存活"
+        );
+
+        // 3) 模拟新客户端进程通过嵌套 Job 重新接管已存活的后台进程；新 Job 关闭时可回收子进程。
+        let mut new_state = OwnedServiceJobState::default();
+        let adopted = adopt_process_into_job(pid).unwrap();
+        new_state.adopt_if_unowned(adopted);
+        assert!(new_state.owns());
+        drop(new_state);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("新客户端接管后台 Job 后释放句柄应终止测试子进程");
     }
 
     #[test]

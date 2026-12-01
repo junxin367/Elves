@@ -30,10 +30,25 @@ const HELP_MENU: i32 = 0x434a;
 const BUTTONS: [i32; 5] = [MINIMIZE, MAXIMIZE, CLOSE, FILE_MENU, HELP_MENU];
 const CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("ElvesAppBar");
 
+/// 顶栏右侧拖动空白区的语义状态色调（与用户确认的方案 2「无底框圆点 + 文字」一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarStatusTone {
+    Warning,
+    Error,
+    Success,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarStatus {
+    pub tone: BarStatusTone,
+    pub text: String,
+}
+
 struct Bar {
     window: tauri::Window,
     parent: HWND,
     title: Vec<u16>,
+    status: Option<(BarStatusTone, Vec<u16>)>,
     appearance: AppBarAppearance,
     font: HFONT,
     scale: f64,
@@ -141,6 +156,7 @@ pub fn install(window: &tauri::Window, title: &str, close_to_tray: bool) -> taur
             window: window.clone(),
             parent,
             title: title.encode_utf16().collect(),
+            status: None,
             appearance: AppBarAppearance::new(dark),
             font: null_mut(),
             scale,
@@ -292,6 +308,33 @@ pub fn set_active(window: &tauri::Window, active: bool) {
     }
 }
 
+/// 更新 36px 原生顶栏“帮助”按钮右侧拖动空白区的调试状态提示（无底框圆点 + 文字，透传鼠标拖动）。
+pub fn set_status(window: &tauri::Window, status: Option<BarStatus>) -> tauri::Result<()> {
+    let target = window.clone();
+    let encoded = status.map(|s| (s.tone, s.text.encode_utf16().collect::<Vec<u16>>()));
+    window.run_on_main_thread(move || unsafe {
+        let Ok(parent) = target.hwnd() else { return };
+        let hwnd = GetDlgItem(parent.0 as HWND, BAR_ID);
+        let data = state(hwnd);
+        if !data.is_null() && (*data).status != encoded {
+            (*data).status = encoded;
+            redraw(hwnd);
+        }
+    })
+}
+
+fn status_palette(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) {
+    match (tone, dark) {
+        // 与审查通过的对比稿（方案 2）及 appearance.rs 浅/深顶栏底色保持一致，满足 WCAG >= 4.5:1 对比度。
+        (BarStatusTone::Warning, false) => ([217, 119, 6], [146, 64, 14]),
+        (BarStatusTone::Error, false) => ([220, 38, 38], [153, 27, 27]),
+        (BarStatusTone::Success, false) => ([22, 163, 74], [22, 101, 52]),
+        (BarStatusTone::Warning, true) => ([251, 191, 36], [253, 230, 138]),
+        (BarStatusTone::Error, true) => ([248, 113, 113], [254, 202, 202]),
+        (BarStatusTone::Success, true) => ([74, 222, 128], [187, 247, 208]),
+    }
+}
+
 unsafe fn fill(hdc: HDC, rect: &RECT, rgb: [u8; 3]) {
     unsafe {
         let brush = CreateSolidBrush(color(rgb));
@@ -308,13 +351,14 @@ unsafe fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let output = BeginPaint(hwnd, &mut ps);
         if !data.is_null() && !output.is_null() {
-            let (theme, scale, font, parent, active, title) = (
+            let (theme, scale, font, parent, active, title, status) = (
                 (*data).appearance.theme.clone(),
                 (*data).scale,
                 (*data).font,
                 (*data).parent,
                 (*data).active,
                 (*data).title.clone(),
+                (*data).status.clone(),
             );
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
@@ -374,6 +418,67 @@ unsafe fn paint(hwnd: HWND) {
                     &mut label,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
+                // 用户确认方案 2（2026-12-02）：左侧固定保留“Elves”（33..80px）及“文件/帮助”（88..184px），
+                // 开启 AI 远程调试时在“帮助”右侧拖动空白区（x = 196px .. width - 150px）绘制无底框圆点 + 文字；
+                // 直接画在顶栏缓冲区内不建子控件以完整透传窗口拖动与双击最大化，窄窗自动省略，不挤压右侧 138px 窗口按钮。
+                // 同步核对：desktop.rs DevtoolsDebugState 与 docs/product-standards/core/product-behavior.md。
+                if let Some((tone, status_text)) = status.as_ref() {
+                    let status_left = px(196.0, scale);
+                    let status_right =
+                        (rect.right - px(46.0, scale) * 3 - px(12.0, scale)).max(0);
+                    if status_right - status_left >= px(40.0, scale) {
+                        let (raw_dot, raw_fg) = status_palette(*tone, theme.dark);
+                        let dot_rgb = if active {
+                            raw_dot
+                        } else {
+                            blend(theme.background, raw_dot, 0.62)
+                        };
+                        let fg_rgb = if active {
+                            raw_fg
+                        } else {
+                            blend(theme.background, raw_fg, 0.62)
+                        };
+                        let dot_size = px(6.0, scale);
+                        let dot_top = (line.top - dot_size) / 2;
+                        let dot_brush = CreateSolidBrush(color(dot_rgb));
+                        let dot_pen = CreatePen(PS_SOLID, 1, color(dot_rgb));
+                        if !dot_brush.is_null() && !dot_pen.is_null() {
+                            let old_brush = SelectObject(memory, dot_brush);
+                            let old_pen = SelectObject(memory, dot_pen);
+                            Ellipse(
+                                memory,
+                                status_left,
+                                dot_top,
+                                status_left + dot_size,
+                                dot_top + dot_size,
+                            );
+                            SelectObject(memory, old_pen);
+                            SelectObject(memory, old_brush);
+                        }
+                        if !dot_pen.is_null() {
+                            DeleteObject(dot_pen);
+                        }
+                        if !dot_brush.is_null() {
+                            DeleteObject(dot_brush);
+                        }
+                        let mut status_rect = RECT {
+                            left: status_left + dot_size + px(6.0, scale),
+                            top: 0,
+                            right: status_right,
+                            bottom: line.top,
+                        };
+                        if status_rect.right > status_rect.left {
+                            SetTextColor(memory, color(fg_rgb));
+                            DrawTextW(
+                                memory,
+                                status_text.as_ptr(),
+                                status_text.len() as i32,
+                                &mut status_rect,
+                                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                    }
+                }
                 if !old_font.is_null() {
                     SelectObject(memory, old_font);
                 }

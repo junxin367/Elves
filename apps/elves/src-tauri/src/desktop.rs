@@ -20,6 +20,55 @@ use crate::settings::{self, Settings, WindowState};
 const TITLE: &str = "Elves";
 const WINDOW_LABEL: &str = "main";
 const CONTENT_LABEL: &str = "elves-content";
+
+/// 仅本次运行态的 WebView2 AI 远程调试状态机（不持久化）：
+/// 同步驱动 36px 顶栏右侧状态区（方案 2 无底框圆点 + 文字）与原生「帮助」菜单三态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DevtoolsDebugState {
+    Disabled,
+    Probing { port: u16 },
+    Ready { port: u16, browser_url: String },
+    Failed { port: u16, reason: String },
+}
+
+impl DevtoolsDebugState {
+    fn port(&self) -> Option<u16> {
+        match *self {
+            Self::Disabled => None,
+            Self::Probing { port } | Self::Ready { port, .. } | Self::Failed { port, .. } => {
+                Some(port)
+            }
+        }
+    }
+
+    fn status_bar_badge(&self) -> Option<app_bar::BarStatus> {
+        match self {
+            Self::Disabled => None,
+            Self::Probing { port } => Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Warning,
+                text: format!("AI 调试 · 检测中 127.0.0.1:{port}"),
+            }),
+            Self::Ready { port, .. } => Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Warning,
+                text: format!("AI 调试 · 127.0.0.1:{port}"),
+            }),
+            Self::Failed { port, .. } => Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Error,
+                text: format!("AI 调试端口未就绪（127.0.0.1:{port}）"),
+            }),
+        }
+    }
+
+    fn os_window_title(&self) -> String {
+        match self {
+            Self::Disabled => TITLE.to_owned(),
+            Self::Probing { port } | Self::Ready { port, .. } => {
+                format!("{TITLE} · AI 调试 127.0.0.1:{port}")
+            }
+            Self::Failed { .. } => format!("{TITLE} · AI 调试端口未就绪"),
+        }
+    }
+}
 // 代理管理器与客户端安装在同一目录。
 const MANAGER_EXECUTABLE: &str = "elves-manager.exe";
 // 原生窗口标题长度上限（字符数）；任务栏本身会截断，这里只防止异常页面标题无限增长。
@@ -57,6 +106,7 @@ unsafe impl Sync for SharedWebviewEnvironment {}
 const LIFECYCLE_RUNNING: u8 = 0;
 const LIFECYCLE_QUITTING: u8 = 1;
 const LIFECYCLE_INSTALLER_CLOSING: u8 = 2;
+const LIFECYCLE_RELAUNCHING: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallerCloseTransition {
@@ -65,8 +115,9 @@ enum InstallerCloseTransition {
     BlockedByQuit,
 }
 
-/// 桌面客户端退出生命周期状态机：严格互斥常规退出（`quit_app`）与安装器先关客户端退出
-/// （`begin_installer_client_close`），并支持解绑失败回滚与重复安装消息幂等响应。
+/// 桌面客户端退出生命周期状态机：严格互斥常规退出（`quit_app`）、安装器先关客户端退出
+/// （`begin_installer_client_close`）与切换 AI 远程调试重启界面（`begin_relaunch`），
+/// 并支持解绑失败回滚与重复安装消息幂等响应。
 struct LifecycleState(AtomicU8);
 
 impl LifecycleState {
@@ -87,6 +138,26 @@ impl LifecycleState {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    fn begin_relaunch(&self) -> bool {
+        self.0
+            .compare_exchange(
+                LIFECYCLE_RUNNING,
+                LIFECYCLE_RELAUNCHING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn rollback_relaunch(&self) {
+        let _ = self.0.compare_exchange(
+            LIFECYCLE_RELAUNCHING,
+            LIFECYCLE_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     fn begin_installer_close(&self) -> InstallerCloseTransition {
@@ -116,6 +187,9 @@ struct ClientState {
     directory: PathBuf,
     settings: Mutex<Settings>,
     home: Mutex<Option<Url>>,
+    // 仅本次会话生效的本机回环 WebView2 CDP 调试状态（默认 Disabled，不持久化）。
+    devtools_debug_state: Mutex<DevtoolsDebugState>,
+    devtools_copy_feedback_seq: AtomicU64,
     // Windows WebView2 要求共用同一用户数据目录的 WebView 复用同一 Environment；
     // 独立会话窗口沿用主窗口环境及登录 profile。独立窗口无响应的实测根因是原生顶栏跨线程创建，
     // 见 client_open_session_window 的主线程说明，不能只靠共享环境规避。
@@ -1109,11 +1183,116 @@ pub(crate) fn popup_app_menu(
         let project = MenuItem::with_id(app, "help_project", "打开项目地址", true, None::<&str>)?;
         let about = MenuItem::with_id(app, "help_about", "关于 Elves", true, None::<&str>)?;
         // 用户要求帮助菜单不再提供更新入口；保留诊断工具在上方、项目地址和关于在底部一组。
+        // 按需 AI 远程调试（仅本次）归属诊断工具组：关闭态提供开启入口，开启态按探活真实结果联动三态，
+        // 避免端口未就绪时仍提供复制失效地址的“假开启”体验。
         let group_separator = PredefinedMenuItem::separator(app)?;
-        Menu::with_items(
-            app,
-            &[&devtools, &diagnostics, &group_separator, &project, &about],
-        )?
+        let debug_state = state.devtools_debug_state.lock().unwrap().clone();
+        match debug_state {
+            DevtoolsDebugState::Disabled => {
+                let enable_debug = MenuItem::with_id(
+                    app,
+                    "help_enable_ai_devtools",
+                    "开启 AI 远程调试（仅本次）",
+                    !state.lifecycle.is_exiting(),
+                    None::<&str>,
+                )?;
+                Menu::with_items(
+                    app,
+                    &[
+                        &devtools,
+                        &diagnostics,
+                        &enable_debug,
+                        &group_separator,
+                        &project,
+                        &about,
+                    ],
+                )?
+            }
+            DevtoolsDebugState::Probing { port } => {
+                let probing = MenuItem::with_id(
+                    app,
+                    "help_ai_devtools_probing",
+                    format!("正在检测 AI 调试端口（127.0.0.1:{port}）..."),
+                    false,
+                    None::<&str>,
+                )?;
+                let disable_debug = MenuItem::with_id(
+                    app,
+                    "help_disable_ai_devtools",
+                    "关闭 AI 远程调试并重启界面",
+                    !state.lifecycle.is_exiting(),
+                    None::<&str>,
+                )?;
+                Menu::with_items(
+                    app,
+                    &[
+                        &devtools,
+                        &diagnostics,
+                        &probing,
+                        &disable_debug,
+                        &group_separator,
+                        &project,
+                        &about,
+                    ],
+                )?
+            }
+            DevtoolsDebugState::Ready { port, .. } => {
+                let copy_url = MenuItem::with_id(
+                    app,
+                    "help_copy_ai_devtools_url",
+                    format!("复制 AI 调试地址（127.0.0.1:{port}）"),
+                    true,
+                    None::<&str>,
+                )?;
+                let disable_debug = MenuItem::with_id(
+                    app,
+                    "help_disable_ai_devtools",
+                    "关闭 AI 远程调试并重启界面",
+                    !state.lifecycle.is_exiting(),
+                    None::<&str>,
+                )?;
+                Menu::with_items(
+                    app,
+                    &[
+                        &devtools,
+                        &diagnostics,
+                        &copy_url,
+                        &disable_debug,
+                        &group_separator,
+                        &project,
+                        &about,
+                    ],
+                )?
+            }
+            DevtoolsDebugState::Failed { .. } => {
+                let inspect_error = MenuItem::with_id(
+                    app,
+                    "help_inspect_ai_devtools_error",
+                    "AI 调试端口未就绪（查看原因）",
+                    true,
+                    None::<&str>,
+                )?;
+                let disable_debug = MenuItem::with_id(
+                    app,
+                    "help_disable_ai_devtools",
+                    "关闭 AI 远程调试并重启界面",
+                    !state.lifecycle.is_exiting(),
+                    None::<&str>,
+                )?;
+                Menu::with_items(
+                    app,
+                    &[
+                        &devtools,
+                        &diagnostics,
+                        &inspect_error,
+                        &disable_debug,
+                        &group_separator,
+                        &project,
+                        &about,
+                    ],
+                )?
+            }
+        }
     };
     window.popup_menu_at(&menu, PhysicalPosition::new(x, y))
 }
@@ -1448,6 +1627,7 @@ fn begin_installer_client_close(app: &tauri::AppHandle) -> bool {
         state.lifecycle.rollback_installer_close();
         return false;
     }
+    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
     hide_and_close_client_windows(app);
     let exit_app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1530,6 +1710,7 @@ fn quit_app(app: &tauri::AppHandle) {
     if !state.lifecycle.begin_quit() {
         return;
     }
+    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
     // 先关闭并隐藏所有客户端窗口再停止服务端，避免退出等待期间客户端界面先变成连接失败。
     hide_and_close_client_windows(app);
     if elves_harness::owns_service() {
@@ -1556,6 +1737,94 @@ fn quit_app(app: &tauri::AppHandle) {
     }
 }
 
+/// 切换本次运行态 WebView2 AI 远程调试（仅重启前端窗口，不中断后台 `--harness-service` 正在运行的会话）。
+/// 流程：互斥状态锁 → 可逆清除 `OWNED_SERVICE_JOB` 保护后台 → 拉起带 `--wait-for-pid`（开启态附 `--remote-debugging-port=auto`）
+/// 的新客户端进程 → 成功则提交解绑并退出旧界面，失败则完整回滚 `KILL_ON_JOB_CLOSE` 与生命周期状态。
+fn relaunch_client_for_devtools(app: &tauri::AppHandle, enable: bool) {
+    use std::process::Stdio;
+
+    let state = app.state::<ClientState>();
+    if !state.lifecycle.begin_relaunch() {
+        return;
+    }
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            state.lifecycle.rollback_relaunch();
+            if let Some(window) = app.get_window(WINDOW_LABEL) {
+                report_native_error(&window, &format!("无法定位 Elves 程序路径：{error}"));
+            }
+            return;
+        }
+    };
+    if !elves_harness::prepare_relaunch_service_detach() {
+        state.lifecycle.rollback_relaunch();
+        if let Some(window) = app.get_window(WINDOW_LABEL) {
+            report_native_error(
+                &window,
+                "无法解除后台 Harness 作业绑定，为避免中断运行中的会话，本次未重启界面。",
+            );
+        }
+        return;
+    }
+    let current_pid = std::process::id();
+    let mut cmd = elves_core::process::hidden_command(&executable);
+    cmd.arg(format!(
+        "{}={current_pid}",
+        crate::devtools_debug::ARG_WAIT_FOR_PID
+    ));
+    if enable {
+        // 交由新进程在初始化 WebView2 前实时挑选空闲回环端口，消除跨进程重启窗口的端口 TOCTOU 竞争。
+        cmd.arg(format!(
+            "{}=auto",
+            crate::devtools_debug::ARG_REMOTE_DEBUGGING_PORT
+        ));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(child) => {
+            elves_harness::commit_relaunch_service_detach();
+            crate::devtools_debug::cleanup_endpoint_for_pid(current_pid);
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "elves.devtools_debug_relaunch",
+                serde_json::json!({
+                    "enable": enable,
+                    "portMode": if enable { "auto" } else { "disabled" },
+                    "oldPid": current_pid,
+                    "newPid": child.id(),
+                }),
+            );
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+            }
+            hide_and_close_client_windows(app);
+            app.exit(0);
+        }
+        Err(error) => {
+            elves_harness::rollback_relaunch_service_detach();
+            state.lifecycle.rollback_relaunch();
+            if let Some(window) = app.get_window(WINDOW_LABEL) {
+                report_native_error(&window, &format!("重启 Elves 界面失败：{error}"));
+            }
+        }
+    }
+}
+
+fn sync_devtools_debug_ui(app: &tauri::AppHandle) {
+    let snapshot = app
+        .state::<ClientState>()
+        .devtools_debug_state
+        .lock()
+        .unwrap()
+        .clone();
+    if let Some(window) = app.get_window(WINDOW_LABEL) {
+        let _ = window.set_title(&snapshot.os_window_title());
+        let _ = app_bar::set_status(&window, snapshot.status_bar_badge());
+    }
+}
+
 fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         "file_add_folder" => add_folder(app),
@@ -1572,6 +1841,63 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
                 && let Some(window) = app.get_window(WINDOW_LABEL)
             {
                 report_native_error(&window, &format!("无法打开 Harness 诊断：{error}"));
+            }
+        }
+        "help_enable_ai_devtools" => relaunch_client_for_devtools(app, true),
+        "help_disable_ai_devtools" => relaunch_client_for_devtools(app, false),
+        "help_copy_ai_devtools_url" => {
+            let state = app.state::<ClientState>();
+            let debug_state = state.devtools_debug_state.lock().unwrap().clone();
+            if let DevtoolsDebugState::Ready { port, browser_url } = debug_state
+                && let Some(window) = app.get_window(WINDOW_LABEL)
+            {
+                let owner_hwnd = window.hwnd().map_or(0isize, |h| h.0 as isize);
+                match crate::devtools_debug::copy_text_to_clipboard(owner_hwnd, &browser_url) {
+                    Ok(()) => {
+                        let seq = state
+                            .devtools_copy_feedback_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                        let _ = app_bar::set_status(
+                            &window,
+                            Some(app_bar::BarStatus {
+                                tone: app_bar::BarStatusTone::Success,
+                                text: format!("已复制 127.0.0.1:{port}"),
+                            }),
+                        );
+                        let restore_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            let state = restore_app.state::<ClientState>();
+                            if state.devtools_copy_feedback_seq.load(Ordering::Acquire) == seq
+                                && !state.lifecycle.is_exiting()
+                            {
+                                sync_devtools_debug_ui(&restore_app);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        report_native_error(&window, &format!("复制 AI 调试地址失败：{error:#}"));
+                    }
+                }
+            }
+        }
+        "help_inspect_ai_devtools_error" => {
+            let debug_state = app
+                .state::<ClientState>()
+                .devtools_debug_state
+                .lock()
+                .unwrap()
+                .clone();
+            if let DevtoolsDebugState::Failed { port, reason } = debug_state
+                && let Some(window) = app.get_window(WINDOW_LABEL)
+            {
+                report_native_error(
+                    &window,
+                    &format!(
+                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请检查端口是否被占用，或点击「帮助 → 关闭 AI 远程调试并重启界面」切回正常模式。"
+                    ),
+                );
             }
         }
         "help_about" => {
@@ -1799,8 +2125,14 @@ fn create_client_window(
     let state = app.state::<ClientState>();
     let directory = state.directory.clone();
     let main = label == WINDOW_LABEL;
+    let debug_state = state.devtools_debug_state.lock().unwrap().clone();
+    let os_window_title = if main {
+        debug_state.os_window_title()
+    } else {
+        TITLE.to_owned()
+    };
     let window = tauri::window::WindowBuilder::new(app, label)
-        .title(TITLE)
+        .title(&os_window_title)
         .inner_size(1280.0, 860.0)
         .min_inner_size(520.0, 420.0)
         .decorations(false)
@@ -1810,59 +2142,105 @@ fn create_client_window(
         .maximizable(true)
         .visible(false)
         .build()?;
+    // 左侧标题框固定 47px 仅显示“Elves”；AI 远程调试状态通过右侧拖动空白区独立绘制（方案 2 无底框圆点 + 文字）。
     app_bar::install(&window, TITLE, main)?;
-    let navigation_app = app.clone();
-    let navigation_window = label.to_owned();
-    let mut content_builder = tauri::webview::WebviewBuilder::new(
-        content_label(label),
-        WebviewUrl::External(Url::parse("about:blank").expect("valid blank URL")),
-    )
-    // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
-    .data_directory(directory.join("webview"))
-    .initialization_script(include_str!("../../web/theme-bridge.js"))
-    .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
-    .initialization_script(include_str!("../../web/diagnostics-bridge.js"))
-    // 用户要求编辑框接收图片、文件和目录拖入；保留 HTML 拖放，不能让窗口级处理抢走 DOM 目录入口。
-    .disable_drag_drop_handler()
-    .on_navigation(move |url| {
-        if url.as_str() == "about:blank" || main && settings::is_startup_page(url) {
-            return true;
-        }
-        if allows_service_url(
-            &navigation_app.state::<ClientState>(),
-            &navigation_window,
-            url,
-        ) {
-            return true;
-        }
-        open_external(url.clone());
-        false
-    })
-    .on_new_window(|url, _| {
-        open_external(url);
-        tauri::webview::NewWindowResponse::Deny
-    });
-    if !main {
-        // 页面标题变化在主线程回调；只改自身窗口的原生标题（任务栏、Alt+Tab），不向网页开放窗口命令。
-        content_builder = content_builder.on_document_title_changed(|webview, title| {
-            if let Some(title) = window_title_from_document(&title) {
-                let _ = webview.window().set_title(&title);
-            }
-        });
-    }
-    if let Some(environment) = environment {
-        // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
-        content_builder = content_builder.with_environment(environment);
-    }
     if main {
-        content_builder =
-            content_builder.initialization_script(include_str!("../../web/unread-bridge.js"));
+        let _ = app_bar::set_status(&window, debug_state.status_bar_badge());
     }
-    let content = window.add_child(
-        content_builder,
-        tauri::LogicalPosition::new(0.0, app_bar::HEIGHT),
-        tauri::LogicalSize::new(1280.0, 860.0 - app_bar::HEIGHT),
-    )?;
+    let webview_dir = directory.join("webview");
+    let build_content_builder = |env: Option<
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+    >| {
+        let navigation_app = app.clone();
+        let navigation_window = label.to_owned();
+        let mut content_builder = tauri::webview::WebviewBuilder::new(
+            content_label(label),
+            WebviewUrl::External(Url::parse("about:blank").expect("valid blank URL")),
+        )
+        // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
+        .data_directory(webview_dir.clone())
+        .initialization_script(include_str!("../../web/theme-bridge.js"))
+        .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
+        .initialization_script(include_str!("../../web/diagnostics-bridge.js"))
+        // 用户要求编辑框接收图片、文件和目录拖入；保留 HTML 拖放，不能让窗口级处理抢走 DOM 目录入口。
+        .disable_drag_drop_handler()
+        .on_navigation(move |url| {
+            if url.as_str() == "about:blank" || main && settings::is_startup_page(url) {
+                return true;
+            }
+            if allows_service_url(
+                &navigation_app.state::<ClientState>(),
+                &navigation_window,
+                url,
+            ) {
+                return true;
+            }
+            open_external(url.clone());
+            false
+        })
+        .on_new_window(|url, _| {
+            open_external(url);
+            tauri::webview::NewWindowResponse::Deny
+        });
+        if !main {
+            // 页面标题变化在主线程回调；只改自身窗口的原生标题（任务栏、Alt+Tab），不向网页开放窗口命令。
+            content_builder = content_builder.on_document_title_changed(|webview, title| {
+                if let Some(title) = window_title_from_document(&title) {
+                    let _ = webview.window().set_title(&title);
+                }
+            });
+        }
+        if let Some(environment) = env {
+            // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
+            content_builder = content_builder.with_environment(environment);
+        } else if main && let Some(port) = debug_state.port() {
+            // 仅在显式开启本次 AI 远程调试时附加回环 CDP 端口，同时显式保留 Wry 默认禁用项；
+            // 独立会话窗口复用主窗口 Environment，天然纳入同一 CDP 目标列表。
+            content_builder = content_builder.additional_browser_args(
+                &crate::devtools_debug::webview_additional_browser_args(port),
+            );
+        }
+        if main {
+            content_builder =
+                content_builder.initialization_script(include_str!("../../web/unread-bridge.js"));
+        }
+        content_builder
+    };
+    let content = if main && environment.is_none() {
+        // 切换 AI 远程调试重启界面后，旧 msedgewebview2.exe 可能存在短暂目录释放尾迹（触发 0x8007139F）；
+        // 主窗口对共享 UserDataFolder 初始化提供有界重试，避免偶发启动报错。
+        let retry_delays_ms = [300u64, 600, 1000];
+        let mut attempt = 0usize;
+        loop {
+            match window.add_child(
+                build_content_builder(None),
+                tauri::LogicalPosition::new(0.0, app_bar::HEIGHT),
+                tauri::LogicalSize::new(1280.0, 860.0 - app_bar::HEIGHT),
+            ) {
+                Ok(view) => break view,
+                Err(error) if attempt < retry_delays_ms.len() => {
+                    let delay = std::time::Duration::from_millis(retry_delays_ms[attempt]);
+                    attempt += 1;
+                    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                        "elves.webview_init_retry",
+                        serde_json::json!({
+                            "attempt": attempt,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    let _ = crate::devtools_debug::wait_for_webview_dir_release(&webview_dir, delay);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    } else {
+        window.add_child(
+            build_content_builder(environment),
+            tauri::LogicalPosition::new(0.0, app_bar::HEIGHT),
+            tauri::LogicalSize::new(1280.0, 860.0 - app_bar::HEIGHT),
+        )?
+    };
     // 主窗口、独立会话窗口、文件预览窗口及其中 iframe 彻底屏蔽原生系统右键菜单，改由前端统一 HTML 菜单承接；
     // 同步对受信任本机来源的用户主动剪贴板读取放行，避免点击 HTML“粘贴”弹出系统权限对话框。
     let permission_app = app.clone();
@@ -1938,11 +2316,55 @@ fn create_client_window(
     Ok(window)
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(
+    remote_debugging_port_spec: Option<crate::devtools_debug::RemoteDebuggingPortArg>,
+) -> anyhow::Result<()> {
+    let devtools_debug_port = match remote_debugging_port_spec {
+        Some(spec) => Some(spec.resolve()?),
+        None => None,
+    };
     let app = tauri::Builder::default()
-        // 用户要求再次启动唤回托盘中的同一窗口，不额外创建客户端进程或连接。
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            show_window(app)
+        // 用户要求再次启动唤回托盘中的同一窗口，不额外创建客户端进程或连接；
+        // 若二次启动显式传入 `--remote-debugging-port`，明确弹出提示避免参数无声失效。
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            show_window(app);
+            if let Some(raw_port) =
+                crate::devtools_debug::extract_raw_remote_debugging_port_arg(&args)
+            {
+                let current_state = app
+                    .state::<ClientState>()
+                    .devtools_debug_state
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let arg_label = if raw_port.is_empty() {
+                    "--remote-debugging-port".to_owned()
+                } else {
+                    format!("--remote-debugging-port={raw_port}")
+                };
+                let message = match current_state {
+                    DevtoolsDebugState::Disabled => format!(
+                        "Elves 已在运行（未开启 AI 远程调试），命令行参数 {arg_label} 未生效。\n\n如需在不中断后台会话的前提下开启，请点击主窗口顶栏「帮助 → 开启 AI 远程调试（仅本次）」。"
+                    ),
+                    DevtoolsDebugState::Ready { port, .. }
+                    | DevtoolsDebugState::Probing { port } => {
+                        if raw_port == port.to_string() {
+                            format!("Elves 已在运行，且 AI 远程调试已开启于 127.0.0.1:{port}。")
+                        } else {
+                            format!(
+                                "Elves 已在运行并已开启 AI 远程调试（当前端口 127.0.0.1:{port}），新的命令行参数 {arg_label} 未生效。"
+                            )
+                        }
+                    }
+                    DevtoolsDebugState::Failed { port, .. } => format!(
+                        "Elves 已在运行（AI 远程调试端口 127.0.0.1:{port} 当前未就绪），新的命令行参数 {arg_label} 未生效。\n\n请先通过顶栏「帮助 → 关闭 AI 远程调试并重启界面」切回正常模式后再重试。"
+                    ),
+                };
+                let notify_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = native_message(&notify_app, message, false).await;
+                });
+            }
         }))
         .invoke_handler(tauri::generate_handler![
             client_startup_state,
@@ -1960,28 +2382,27 @@ pub fn run() -> anyhow::Result<()> {
             client_close_about
         ])
         .on_menu_event(handle_menu_event)
-        .setup(|app| {
-            let directory = match std::env::var_os("ELVES_DATA_DIR") {
-                Some(path) => {
-                    let path = PathBuf::from(path);
-                    if !path.is_absolute() {
-                        return Err("客户端数据目录必须为绝对路径。".into());
-                    }
-                    path
-                }
-                None => {
-                    // 用户要求桌面客户端数据统一收敛到 `~/.elves/desktop`，不再在启动时直接回退读写
-                    // 旧版 `%LOCALAPPDATA%\com.codexelves.remote` 或 `com.elves.app`；旧数据由安装包阶段单向同步。
-                    elves_core::paths::default_desktop_data_dir()
-                }
-            };
+        .setup(move |app| {
+            // 用户要求桌面客户端数据统一收敛到 `~/.elves/desktop`，不再在启动时直接回退读写
+            // 旧版 `%LOCALAPPDATA%\com.codexelves.remote` 或 `com.elves.app`；旧数据由安装包阶段单向同步。
+            let directory = crate::devtools_debug::resolve_desktop_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            if devtools_debug_port.is_none() {
+                // 常规无调试模式启动时清理可能残留的旧调试端点文件，防止 AI 读到过期端口。
+                crate::devtools_debug::cleanup_stale_endpoint();
+            }
             let settings = settings::load(&directory.join("settings.json"))?;
             let cache = ResourceCache::new(directory.join("web-resources"))?;
+            let initial_debug_state = match devtools_debug_port {
+                Some(port) => DevtoolsDebugState::Probing { port },
+                None => DevtoolsDebugState::Disabled,
+            };
             app.manage(ClientState {
                 directory: directory.clone(),
                 settings: Mutex::new(settings.clone()),
                 home: Mutex::new(None),
+                devtools_debug_state: Mutex::new(initial_debug_state),
+                devtools_copy_feedback_seq: AtomicU64::new(0),
                 webview_environment: Mutex::new(None),
                 lifecycle: LifecycleState::new(),
                 starting: AtomicBool::new(false),
@@ -2003,6 +2424,62 @@ pub fn run() -> anyhow::Result<()> {
             // 用户要求独立程序不显示“连接”“窗口”菜单栏；连接恢复、刷新和退出统一保留在托盘。
             install_tray(app)?;
             restore_window(&window, &settings)?;
+            if let Some(port) = devtools_debug_port {
+                let data_dir = directory.clone();
+                let probe_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let exit_check_app = probe_app.clone();
+                    match crate::devtools_debug::probe_and_write_endpoint(
+                        port,
+                        data_dir,
+                        move || exit_check_app.state::<ClientState>().lifecycle.is_exiting(),
+                    )
+                    .await
+                    {
+                        Ok(endpoint) => {
+                            let state = probe_app.state::<ClientState>();
+                            if state.lifecycle.is_exiting() {
+                                crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+                                return;
+                            }
+                            *state.devtools_debug_state.lock().unwrap() =
+                                DevtoolsDebugState::Ready {
+                                    port: endpoint.port,
+                                    browser_url: endpoint.browser_url.clone(),
+                                };
+                            sync_devtools_debug_ui(&probe_app);
+                            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                                "elves.devtools_debug_ready",
+                                serde_json::json!({
+                                    "port": endpoint.port,
+                                    "browserUrl": endpoint.browser_url,
+                                    "browser": endpoint.browser,
+                                }),
+                            );
+                        }
+                        Err(error) => {
+                            let state = probe_app.state::<ClientState>();
+                            if state.lifecycle.is_exiting() {
+                                return;
+                            }
+                            let reason = format!("{error:#}");
+                            *state.devtools_debug_state.lock().unwrap() =
+                                DevtoolsDebugState::Failed {
+                                    port,
+                                    reason: reason.clone(),
+                                };
+                            sync_devtools_debug_ui(&probe_app);
+                            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                                "elves.devtools_debug_probe_failed",
+                                serde_json::json!({
+                                    "port": port,
+                                    "message": reason,
+                                }),
+                            );
+                        }
+                    }
+                });
+            }
             let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = open_workspace(startup_app).await;
@@ -2011,10 +2488,11 @@ pub fn run() -> anyhow::Result<()> {
         })
         .build(tauri::generate_context!())?;
     app.run(|app, event| {
-        if matches!(event, tauri::RunEvent::ExitRequested { .. })
-            && let Some(window) = app.get_window(WINDOW_LABEL)
-        {
-            remember_window(&window, true);
+        if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+            if let Some(window) = app.get_window(WINDOW_LABEL) {
+                remember_window(&window, true);
+            }
         }
     });
     Ok(())
@@ -2166,13 +2644,51 @@ mod tests {
         state.rollback_installer_close();
         assert!(!state.is_exiting());
 
-        // 常规退出一旦开始，安装器关闭不能抢占。
+        // 常规退出一旦开始，安装器关闭与切换 AI 远程调试重启均不能抢占。
         assert!(state.begin_quit());
         assert!(state.is_exiting());
         assert!(!state.begin_quit());
+        assert!(!state.begin_relaunch());
         assert_eq!(
             state.begin_installer_close(),
             InstallerCloseTransition::BlockedByQuit
+        );
+
+        let relaunch = LifecycleState::new();
+        assert!(relaunch.begin_relaunch());
+        assert!(relaunch.is_exiting());
+        assert!(!relaunch.begin_quit());
+        assert_eq!(
+            relaunch.begin_installer_close(),
+            InstallerCloseTransition::BlockedByQuit
+        );
+        relaunch.rollback_relaunch();
+        assert!(!relaunch.is_exiting());
+        assert_eq!(DevtoolsDebugState::Disabled.os_window_title(), "Elves");
+        assert_eq!(DevtoolsDebugState::Disabled.status_bar_badge(), None);
+        let ready = DevtoolsDebugState::Ready {
+            port: 45229,
+            browser_url: "http://127.0.0.1:45229".into(),
+        };
+        assert_eq!(ready.os_window_title(), "Elves · AI 调试 127.0.0.1:45229");
+        assert_eq!(
+            ready.status_bar_badge(),
+            Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Warning,
+                text: "AI 调试 · 127.0.0.1:45229".into(),
+            })
+        );
+        let failed = DevtoolsDebugState::Failed {
+            port: 45229,
+            reason: "port busy".into(),
+        };
+        assert_eq!(failed.os_window_title(), "Elves · AI 调试端口未就绪");
+        assert_eq!(
+            failed.status_bar_badge(),
+            Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Error,
+                text: "AI 调试端口未就绪（127.0.0.1:45229）".into(),
+            })
         );
     }
 }

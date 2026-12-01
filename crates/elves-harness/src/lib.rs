@@ -116,10 +116,11 @@ use credentials::{AccessKey, AccessKeyStore, lock_access_key_store};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
 pub use service::{
-    ClientShutdownReport, detach_owned_service_job, ensure_running as ensure_service_running,
-    owns_service, prepare_shutdown as prepare_service_shutdown,
-    prepare_shutdown_status as prepare_service_shutdown_status, run as run_service,
-    set_service_executable, stop_clients_for_installer,
+    ClientShutdownReport, commit_relaunch_service_detach, detach_owned_service_job,
+    ensure_running as ensure_service_running, owns_service, prepare_relaunch_service_detach,
+    prepare_shutdown as prepare_service_shutdown,
+    prepare_shutdown_status as prepare_service_shutdown_status, rollback_relaunch_service_detach,
+    run as run_service, set_service_executable, stop_clients_for_installer,
 };
 use zrok_tunnel::ZrokTunnelService;
 

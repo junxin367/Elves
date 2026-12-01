@@ -752,12 +752,123 @@ fn prune_reports(directory: &FsPath, active: &[String]) -> anyhow::Result<()> {
 }
 
 impl HarnessController {
-    pub(super) async fn diagnostics_admin(&self, payload: Value) -> anyhow::Result<Value> {
-        if payload["mode"] == "audit" {
+    async fn local_admin_read_authorization(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<HarnessAuthorization> {
+        let device = self
+            .desktop_device
+            .lock()
+            .await
+            .clone()
+            .context("Elves 本机桌面身份尚未初始化，请先打开一次 Elves 窗口后再执行本机快照")?;
+        Ok(HarnessAuthorization {
+            controller: self.clone(),
+            device,
+            write_action: None,
+            request_id: None,
+        })
+    }
+
+    pub(super) async fn diagnostics_admin(
+        self: &Arc<Self>,
+        payload: Value,
+    ) -> anyhow::Result<Value> {
+        let mode = payload["mode"].as_str().context("缺少诊断操作模式")?;
+        if mode == "audit" {
             return Ok(json!({
                 "status":"ok","processId":std::process::id(),"buildId":crate::assets::DIAGNOSTIC_BUILD_ID,
                 "serviceConnected":self.harness_connected.load(Ordering::SeqCst),
                 "execution":self.harness.audit.snapshot()
+            }));
+        }
+        if mode == "harnessSnapshot" {
+            // 仅供本机回环 /admin/diagnostics（Bearer Token 鉴权、拒收 Origin）调用，不开放给远程网页或 Android。
+            if !payload["threadId"].is_null() && notification_thread_id(&payload["threadId"]).is_none() {
+                return Err(ApiError::new(400, "待检查的 threadId 格式无效").into());
+            }
+            let authorization = self.local_admin_read_authorization().await?;
+            let snapshot = self.harness_diagnostics(&payload, &authorization).await?;
+            return Ok(json!({
+                "status": "ok",
+                "snapshot": snapshot,
+            }));
+        }
+        if mode == "inspectThread" {
+            let thread_id = notification_thread_id(&payload["threadId"])
+                .ok_or_else(|| ApiError::new(400, "待检查的 threadId 缺失或格式无效"))?;
+            if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
+                return Err(ApiError::new(
+                    400,
+                    "子智能体为只读派生视图，请传入主会话 threadId 执行 inspectThread",
+                )
+                .into());
+            }
+            if crate::antigravity::Antigravity::owns_id(thread_id) {
+                let inspection = self.antigravity.admin_inspect_thread(thread_id).await?;
+                return Ok(json!({
+                    "status": "ok",
+                    "backend": "antigravity",
+                    "inspection": inspection,
+                }));
+            }
+            let authorization = self.local_admin_read_authorization().await?;
+            let snapshot = self
+                .harness_diagnostics(&json!({ "threadId": thread_id }), &authorization)
+                .await?;
+            return Ok(json!({
+                "status": "ok",
+                "backend": if crate::claude::Claude::owns_id(thread_id) { "claude" } else { "codex" },
+                "inspection": snapshot["target"],
+                "runtime": snapshot["runtime"],
+            }));
+        }
+        if mode == "reloadThreadFromDisk" {
+            let thread_id = notification_thread_id(&payload["threadId"])
+                .ok_or_else(|| ApiError::new(400, "待重载的 threadId 缺失或格式无效"))?;
+            if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
+                return Err(ApiError::new(
+                    400,
+                    "子智能体为只读派生视图，不支持在线磁盘重载",
+                )
+                .into());
+            }
+            if !crate::antigravity::Antigravity::owns_id(thread_id) {
+                return Err(ApiError::new(400, "在线磁盘重载目前仅支持 Antigravity 会话").into());
+            }
+            let result = self
+                .antigravity
+                .admin_reload_thread_from_disk(thread_id)
+                .await?;
+            return Ok(json!({
+                "status": "ok",
+                "result": result,
+            }));
+        }
+        if mode == "rebindAntigravityNativeId" {
+            let thread_id = notification_thread_id(&payload["threadId"])
+                .ok_or_else(|| ApiError::new(400, "待重绑的 threadId 缺失或格式无效"))?;
+            if crate::antigravity::Antigravity::is_subagent_id(thread_id) {
+                return Err(ApiError::new(
+                    400,
+                    "子智能体为只读派生视图，不支持重绑 nativeId",
+                )
+                .into());
+            }
+            if !crate::antigravity::Antigravity::owns_id(thread_id) {
+                return Err(ApiError::new(400, "仅支持重绑 Antigravity 会话的 nativeId").into());
+            }
+            let new_native_id = payload["newNativeId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| ApiError::new(400, "缺少目标 newNativeId"))?;
+            let reason = payload["reason"].as_str();
+            let result = self
+                .antigravity
+                .admin_rebind_native_id(thread_id, new_native_id, reason)
+                .await?;
+            return Ok(json!({
+                "status": "ok",
+                "result": result,
             }));
         }
         self.reload_access_key().await?;
@@ -781,7 +892,6 @@ impl HarnessController {
             .pending
             .retain(|id, pending| active_ids.contains(id) && pending.expires_at_ms > now_ms());
         let directory = self.state_dir.join("remote-client-diagnostics");
-        let mode = payload["mode"].as_str().context("缺少诊断操作模式")?;
         if mode == "request" {
             let device_id = payload["deviceId"].as_str().context("缺少设备 ID")?;
             anyhow::ensure!(
@@ -1747,5 +1857,45 @@ mod tests {
             "/api/diagnostics"
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnostics_admin_validates_thread_ids_and_rejects_subagents_or_wrong_backend() {
+        let (_directory, state, _, _) = test_state();
+        let controller = &state.controller;
+
+        // 1) harnessSnapshot 拒绝非法 threadId
+        let err = controller
+            .admin(
+                "diagnostics",
+                json!({ "mode": "harnessSnapshot", "threadId": "../evil" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<ApiError>().unwrap().code, 400);
+
+        // 2) inspectThread / reloadThreadFromDisk / rebindAntigravityNativeId 拒绝非法 ID 与子智能体 ID
+        let subagent_id = "antigravity-agent-parent1__child1";
+        for payload in [
+            json!({ "mode": "inspectThread", "threadId": "bad/id" }),
+            json!({ "mode": "inspectThread", "threadId": subagent_id }),
+            json!({ "mode": "reloadThreadFromDisk", "threadId": "bad/id" }),
+            json!({ "mode": "reloadThreadFromDisk", "threadId": subagent_id }),
+            json!({ "mode": "reloadThreadFromDisk", "threadId": "codex-thread-1" }),
+            json!({ "mode": "rebindAntigravityNativeId", "threadId": "bad/id", "newNativeId": "abc" }),
+            json!({ "mode": "rebindAntigravityNativeId", "threadId": subagent_id, "newNativeId": "abc" }),
+            json!({ "mode": "rebindAntigravityNativeId", "threadId": "claude-thread-1", "newNativeId": "abc" }),
+            json!({ "mode": "rebindAntigravityNativeId", "threadId": "antigravity-missing" }),
+        ] {
+            let err = controller
+                .admin("diagnostics", payload.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<ApiError>().unwrap().code,
+                400,
+                "应以 400 拒绝无效维护请求：{payload}"
+            );
+        }
     }
 }

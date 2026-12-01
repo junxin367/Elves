@@ -17,6 +17,50 @@ use super::super::{ApiError, HarnessAuthorization, permissions};
 
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 64 * 1024;
+const MAX_CANDIDATE_SCAN_ENTRIES: usize = 2000;
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// 逐级校验目标路径的所有中间目录与末级条目均不是符号链接或 Windows NTFS Junction（重解析点），
+/// 并通过 `canonicalize` 确认最终真实路径严格位于 `root` 之内，防止路径穿越。
+fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, std::fs::Metadata)> {
+    if !root.is_absolute() || components.is_empty() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let mut current = root.to_path_buf();
+    let mut last_meta = None;
+    for (idx, part) in components.iter().enumerate() {
+        if part.is_empty() || matches!(*part, "." | "..") || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if is_symlink_or_reparse(&meta) {
+            return None;
+        }
+        if idx + 1 < components.len() && !meta.is_dir() {
+            return None;
+        }
+        last_meta = Some(meta);
+    }
+    let canon_target = std::fs::canonicalize(&current).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    Some((current, last_meta?))
+}
 
 /// Antigravity 三个官方产品形态对应的本地数据子目录（见官方 customization hooks 文档）。
 const PRODUCT_DATA_DIRS: &[&str] = &["antigravity", "antigravity-cli", "antigravity-ide"];
@@ -71,11 +115,9 @@ pub(crate) fn detect_session_app_data_dir(
     }
     let order = ["antigravity-cli", "antigravity", "antigravity-ide"];
     for dir in order {
-        let conv_dir = gemini_root.join(dir).join("conversations");
         for ext in ["db", "pb"] {
-            let candidate = conv_dir.join(format!("{native_id}.{ext}"));
-            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-                && !meta.file_type().is_symlink()
+            let file_name = format!("{native_id}.{ext}");
+            if let Some((_, meta)) = safe_descendant_path(gemini_root, &[dir, "conversations", &file_name])
                 && meta.is_file()
             {
                 return Some(dir);
@@ -83,9 +125,7 @@ pub(crate) fn detect_session_app_data_dir(
         }
     }
     for dir in order {
-        let brain = gemini_root.join(dir).join("brain").join(native_id);
-        if let Ok(meta) = std::fs::symlink_metadata(&brain)
-            && !meta.file_type().is_symlink()
+        if let Some((_, meta)) = safe_descendant_path(gemini_root, &[dir, "brain", native_id])
             && meta.is_dir()
         {
             return Some(dir);
@@ -104,14 +144,13 @@ pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> 
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
         return false;
     }
+    let lock_file_name = format!("{native_id}.lock");
+    #[cfg(windows)]
+    let db_file_name = format!("{native_id}.db");
     for dir in PRODUCT_DATA_DIRS {
         // 1) 核对 presence/<native_id>.lock 的真实 OS 文件锁（未加锁的残留空文件不算占用）。
-        let lock_path = gemini_root
-            .join(dir)
-            .join("presence")
-            .join(format!("{native_id}.lock"));
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
-            && !meta.file_type().is_symlink()
+        if let Some((lock_path, meta)) =
+            safe_descendant_path(gemini_root, &[dir, "presence", &lock_file_name])
             && meta.is_file()
         {
             match std::fs::OpenOptions::new()
@@ -145,12 +184,8 @@ pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> 
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            let db_path = gemini_root
-                .join(dir)
-                .join("conversations")
-                .join(format!("{native_id}.db"));
-            if let Ok(meta) = std::fs::symlink_metadata(&db_path)
-                && !meta.file_type().is_symlink()
+            if let Some((db_path, meta)) =
+                safe_descendant_path(gemini_root, &[dir, "conversations", &db_file_name])
                 && meta.is_file()
             {
                 match std::fs::OpenOptions::new()
@@ -177,16 +212,8 @@ pub(crate) fn local_session_occupancy(
         (id.clone(), is_local_session_occupied(gemini_root, id))).collect()
 }
 
-/// WSL 内只读核对指定 Antigravity 会话是否正被其他进程占用（检查 `presence/<id>.lock` 的 `flock` 与 `/proc/*/fd` 打开的 `.db`）。
-pub(crate) async fn is_wsl_session_occupied(
-    distribution: &str,
-    user: &str,
-    native_id: &str,
-) -> bool {
-    wsl_session_occupancy(distribution, user, &[native_id.to_owned()]).await
-        .and_then(|states| states.get(native_id).copied()).unwrap_or(false)
-}
-
+/// WSL 内批量只读核对指定 Antigravity 会话是否正被其他进程占用（检查 `presence/<id>.lock` 的 `flock` 与 `/proc/*/fd` 打开的 `.db`）；
+/// 探测超时、命令失败或环境无效时返回 `None` 供调用方按三态（Free / Occupied / Unknown）处理。
 pub(crate) async fn wsl_session_occupancy(
     distribution: &str,
     user: &str,
@@ -311,18 +338,14 @@ fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u
     }
     let mut best: Option<(PathBuf, u64, u64)> = None;
     for dir in PRODUCT_DATA_DIRS {
-        let logs = gemini_root
-            .join(dir)
-            .join("brain")
-            .join(native_id)
-            .join(".system_generated")
-            .join("logs");
         for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
-            let candidate = logs.join(filename);
-            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            let Some((candidate, meta)) = safe_descendant_path(
+                gemini_root,
+                &[dir, "brain", native_id, ".system_generated", "logs", filename],
+            ) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
             if max_bytes.is_some_and(|limit| meta.len() > limit) {
@@ -344,17 +367,125 @@ fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u
     best
 }
 
-/// 直接读取本地 Antigravity JSONL 转录并投影为 Elves 轮次列表（仅只读本地文件，不阻塞于 ACP 冷启动）。
-pub(crate) fn read_local_transcript(gemini_root: &Path, native_id: &str) -> Option<LocalTranscript> {
-    let (path, mtime_ms, file_len) = find_local_transcript_file(gemini_root, native_id)?;
-    let text = std::fs::read_to_string(&path).ok()?;
+pub(crate) enum LocalTranscriptRead {
+    Ok(LocalTranscript),
+    NotFound,
+    TooLarge,
+    Unreadable,
+}
+
+/// 区分“文件不存在 / 超过 32 MiB 上限 / 解析或 IO 失败”的受控本地转录读取，
+/// 供在线维护路径在改动内存与数据库前预读核验，防止损坏或超限文件清空已有会话正文。
+pub(crate) fn read_local_transcript_checked(
+    gemini_root: &Path,
+    native_id: &str,
+) -> LocalTranscriptRead {
+    let (path, mtime_ms, file_len) = match probe_local_transcript_file(gemini_root, native_id) {
+        TranscriptProbe::Found(path, mtime_ms, file_len) => (path, mtime_ms, file_len),
+        TranscriptProbe::NotFound => return LocalTranscriptRead::NotFound,
+        TranscriptProbe::TooLarge => return LocalTranscriptRead::TooLarge,
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return LocalTranscriptRead::Unreadable;
+    };
     let mut parsed = parse_transcript_jsonl(&text, native_id);
     if parsed.turns.is_empty() {
-        return None;
+        return LocalTranscriptRead::Unreadable;
     }
     parsed.mtime_ms = mtime_ms;
     parsed.file_len = file_len;
-    Some(parsed)
+    LocalTranscriptRead::Ok(parsed)
+}
+
+/// 直接读取本地 Antigravity JSONL 转录并投影为 Elves 轮次列表（仅只读本地文件，不阻塞于 ACP 冷启动）。
+pub(crate) fn read_local_transcript(gemini_root: &Path, native_id: &str) -> Option<LocalTranscript> {
+    match read_local_transcript_checked(gemini_root, native_id) {
+        LocalTranscriptRead::Ok(parsed) => Some(parsed),
+        _ => None,
+    }
+}
+
+/// 只读扫描指定 Antigravity 实例本地数据目录下的原生转录候选列表（按修改时间倒序，最多返回 `limit` 条），
+/// 供 `/admin/diagnostics` 的 `inspectThread` 比对当前绑定与磁盘完整轨迹；绝不读取任何凭据文件。
+/// 与 `find_transcript_file` 统一受 32 MiB 大小限制、逐级防符号链接/Junction 校验与目录项扫描上限保护。
+pub(crate) fn list_local_transcript_candidates(gemini_root: &Path, limit: usize) -> Vec<Value> {
+    if !gemini_root.is_absolute() || limit == 0 {
+        return Vec::new();
+    }
+    let mut by_id: std::collections::HashMap<String, (u64, u64, &'static str, PathBuf)> =
+        std::collections::HashMap::new();
+    let mut scanned = 0usize;
+    'dirs: for dir in PRODUCT_DATA_DIRS {
+        let Some((brain_dir, brain_meta)) = safe_descendant_path(gemini_root, &[dir, "brain"])
+        else {
+            continue;
+        };
+        if !brain_meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&brain_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > MAX_CANDIDATE_SCAN_ENTRIES {
+                break 'dirs;
+            }
+            let Ok(entry_meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&entry_meta) || !entry_meta.is_dir() {
+                continue;
+            }
+            let Some(native_id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_native_id(&native_id) {
+                continue;
+            }
+            for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let Some((candidate, meta)) = safe_descendant_path(
+                    gemini_root,
+                    &[dir, "brain", &native_id, ".system_generated", "logs", filename],
+                ) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TRANSCRIPT_BYTES {
+                    continue;
+                }
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let replace = by_id
+                    .get(&native_id)
+                    .is_none_or(|(prev_mtime, _, _, _)| mtime_ms > *prev_mtime);
+                if replace {
+                    by_id.insert(native_id.clone(), (mtime_ms, meta.len(), dir, candidate));
+                }
+                break;
+            }
+        }
+    }
+    let mut rows: Vec<(String, u64, u64, &'static str, PathBuf)> = by_id
+        .into_iter()
+        .map(|(id, (mtime, len, dir, path))| (id, mtime, len, dir, path))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(limit);
+    rows.into_iter()
+        .map(|(native_id, mtime_ms, file_len, app_data_dir, path)| {
+            json!({
+                "nativeId": native_id,
+                "appDataDir": app_data_dir,
+                "transcriptPath": path.display().to_string(),
+                "fileLen": file_len,
+                "mtimeMs": mtime_ms,
+            })
+        })
+        .collect()
 }
 
 /// 直接读取本地 Antigravity 子智能体 JSONL 转录并保留精确失败原因（不存在 / 超限 / IO 错误）。
