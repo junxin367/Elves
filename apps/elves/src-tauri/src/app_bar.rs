@@ -25,8 +25,8 @@ const BAR_ID: i32 = 0x4345;
 const MINIMIZE: i32 = 0x4346;
 const MAXIMIZE: i32 = 0x4347;
 const CLOSE: i32 = 0x4348;
-const FILE_MENU: i32 = 0x4349;
-const HELP_MENU: i32 = 0x434a;
+pub const FILE_MENU: i32 = 0x4349;
+pub const HELP_MENU: i32 = 0x434a;
 const BUTTONS: [i32; 5] = [MINIMIZE, MAXIMIZE, CLOSE, FILE_MENU, HELP_MENU];
 const CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("ElvesAppBar");
 
@@ -53,6 +53,7 @@ struct Bar {
     font: HFONT,
     scale: f64,
     hover: i32,
+    open_menu: i32,
     active: bool,
     buttons: [HWND; 5],
 }
@@ -161,6 +162,7 @@ pub fn install(window: &tauri::Window, title: &str, close_to_tray: bool) -> taur
             font: null_mut(),
             scale,
             hover: 0,
+            open_menu: 0,
             active: true,
             buttons: [null_mut(); 5],
         }));
@@ -304,6 +306,36 @@ pub fn set_active(window: &tauri::Window, active: bool) {
                 (*data).active = active;
                 redraw(hwnd);
             }
+        }
+    }
+}
+
+/// 读取顶栏当前实际渲染的 `TitlebarTheme`（包含浅色、深色及自定义配色），供自绘应用菜单零延迟同步。
+pub fn current_theme(window: &tauri::Window) -> Option<TitlebarTheme> {
+    let parent = window.hwnd().ok()?.0 as HWND;
+    unsafe {
+        let hwnd = GetDlgItem(parent, BAR_ID);
+        let data = state(hwnd);
+        if data.is_null() {
+            None
+        } else {
+            Some((*data).appearance.theme.clone())
+        }
+    }
+}
+
+/// 在自绘「文件 / 帮助」弹出菜单展开期间保持对应顶栏按钮处于按下态底色，收起后自动复原。
+pub fn set_open_menu_by_parent(parent: HWND, button_id: Option<i32>) {
+    if parent.is_null() {
+        return;
+    }
+    unsafe {
+        let hwnd = GetDlgItem(parent, BAR_ID);
+        let data = state(hwnd);
+        let next = button_id.unwrap_or(0);
+        if !data.is_null() && (*data).open_menu != next {
+            (*data).open_menu = next;
+            redraw(hwnd);
         }
     }
 }
@@ -506,6 +538,7 @@ unsafe fn draw_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
             parent,
             scale,
             hover,
+            open_menu,
             ..
         } = *data;
         let TitlebarTheme {
@@ -514,7 +547,7 @@ unsafe fn draw_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
             dark,
             ..
         } = (*data).appearance.theme;
-        let pressed = item.itemState & ODS_SELECTED != 0;
+        let pressed = item.itemState & ODS_SELECTED != 0 || open_menu == item.CtlID as i32;
         let menu = matches!(item.CtlID as i32, FILE_MENU | HELP_MENU);
         // 用户要求文件、帮助菜单点击后不显示焦点边框；键盘焦点改用悬停底色提示，保留原生焦点和操作。
         let keyboard_focus =
@@ -681,18 +714,13 @@ unsafe extern "system" fn bar_proc(
                     if matches!(id, FILE_MENU | HELP_MENU) {
                         let mut rect = RECT::default();
                         GetWindowRect(GetDlgItem(hwnd, id), &mut rect);
-                        let mut position = windows_sys::Win32::Foundation::POINT {
-                            x: rect.left,
-                            y: rect.bottom,
-                        };
-                        ScreenToClient(parent, &mut position);
-                        // 弹出菜单会进入原生消息循环；窗口关闭后不能再解引用 Bar。
                         let window = (*data).window.clone();
                         if let Err(error) = crate::desktop::popup_app_menu(
                             &window,
-                            id == FILE_MENU,
-                            position.x,
-                            position.y,
+                            id,
+                            rect.left,
+                            rect.bottom,
+                            rect.top,
                         ) {
                             crate::desktop::report_native_error(
                                 &window,

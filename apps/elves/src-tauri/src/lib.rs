@@ -10,6 +10,9 @@ pub mod updates;
 pub mod app_bar;
 
 #[cfg(windows)]
+pub mod app_menu;
+
+#[cfg(windows)]
 pub mod desktop;
 
 #[cfg(windows)]

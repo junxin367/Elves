@@ -1153,148 +1153,141 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn build_file_menu_spec(ready: bool) -> crate::app_menu::PopupMenuSpec {
+    // 用户要求文件菜单使用“打开文件夹”作为入口名称；内部命令仍沿用既有 ID，
+    // 以保持原生目录选择、项目登记和后续会话跳转行为不变。
+    crate::app_menu::PopupMenuSpec {
+        width_logical: 172.0,
+        status_strip: None,
+        entries: vec![crate::app_menu::MenuEntry::Item {
+            id: "file_add_folder".into(),
+            icon: crate::app_menu::MenuIcon::Folder,
+            label: "打开文件夹".into(),
+            tail: None,
+            tail_monospace: false,
+            enabled: ready,
+        }],
+    }
+}
+
+/// 构造用户确认的方案 1「帮助」菜单结构（2026-12-02）：
+/// - 去除与 DevTools / 关于页重复的「Harness 诊断快照」「打开项目地址」（保留控制台诊断桥接与关于页项目主页链接）；
+/// - 主列表恒定为 3 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、关于 Elves）；
+/// - 仅开启 AI 远程调试时在顶部插入无歧义只读状态条，独立按钮按探活真实结果提供「复制」或「查看原因」。
+fn build_help_menu_spec(
+    debug_state: &DevtoolsDebugState,
+    exiting: bool,
+) -> crate::app_menu::PopupMenuSpec {
+    use crate::app_menu::{MenuEntry, MenuIcon, PopupMenuSpec, StatusStripSpec, StripActionSpec};
+
+    let status_strip = match debug_state {
+        DevtoolsDebugState::Disabled => None,
+        DevtoolsDebugState::Probing { port } => Some(StatusStripSpec {
+            tone: app_bar::BarStatusTone::Warning,
+            label: format!("检测中 127.0.0.1:{port}…"),
+            monospace: true,
+            action: None,
+        }),
+        DevtoolsDebugState::Ready { port, .. } => Some(StatusStripSpec {
+            tone: app_bar::BarStatusTone::Warning,
+            label: format!("127.0.0.1:{port}"),
+            monospace: true,
+            action: Some(StripActionSpec {
+                id: "help_copy_ai_devtools_url".into(),
+                label: "复制".into(),
+            }),
+        }),
+        DevtoolsDebugState::Failed { .. } => Some(StatusStripSpec {
+            tone: app_bar::BarStatusTone::Error,
+            label: "端口未就绪".into(),
+            monospace: false,
+            action: Some(StripActionSpec {
+                id: "help_inspect_ai_devtools_error".into(),
+                label: "查看原因".into(),
+            }),
+        }),
+    };
+
+    let debug_toggle_item = if matches!(debug_state, DevtoolsDebugState::Disabled) {
+        MenuEntry::Item {
+            id: "help_enable_ai_devtools".into(),
+            icon: MenuIcon::AiDebug,
+            label: "开启 AI 远程调试".into(),
+            tail: Some("仅本次".into()),
+            tail_monospace: false,
+            enabled: !exiting,
+        }
+    } else {
+        MenuEntry::Item {
+            id: "help_disable_ai_devtools".into(),
+            icon: MenuIcon::Power,
+            label: "关闭 AI 远程调试".into(),
+            tail: Some("重启界面".into()),
+            tail_monospace: false,
+            enabled: !exiting,
+        }
+    };
+
+    PopupMenuSpec {
+        width_logical: 248.0,
+        status_strip,
+        entries: vec![
+            MenuEntry::Item {
+                id: "help_devtools".into(),
+                icon: MenuIcon::DevTools,
+                label: "打开 DevTools".into(),
+                tail: None,
+                tail_monospace: false,
+                enabled: true,
+            },
+            debug_toggle_item,
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                id: "help_about".into(),
+                icon: MenuIcon::Info,
+                label: "关于 Elves".into(),
+                tail: Some(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                tail_monospace: true,
+                enabled: true,
+            },
+        ],
+    }
+}
+
 pub(crate) fn popup_app_menu(
     window: &tauri::Window,
-    file: bool,
-    x: i32,
-    y: i32,
+    trigger_button_id: i32,
+    anchor_screen_left: i32,
+    anchor_screen_bottom: i32,
+    anchor_screen_top: i32,
 ) -> tauri::Result<()> {
     let app = window.app_handle();
     let state = app.state::<ClientState>();
-    let menu = if file {
+    let theme = app_bar::current_theme(window).unwrap_or_else(|| {
+        let dark = window
+            .theme()
+            .is_ok_and(|value| value == tauri::Theme::Dark);
+        crate::appearance::AppBarAppearance::new(dark).theme
+    });
+    let spec = if trigger_button_id == app_bar::FILE_MENU {
         let ready = !state.starting.load(Ordering::Acquire)
             && !state.lifecycle.is_exiting()
             && !state.adding_folder.load(Ordering::Acquire)
             && state.home.lock().unwrap().is_some();
-        // 用户要求文件菜单使用“打开文件夹”作为入口名称；内部命令仍沿用既有 ID，
-        // 以保持原生目录选择、项目登记和后续会话跳转行为不变。
-        let add = MenuItem::with_id(app, "file_add_folder", "打开文件夹", ready, None::<&str>)?;
-        Menu::with_items(app, &[&add])?
+        build_file_menu_spec(ready)
     } else {
-        let devtools =
-            MenuItem::with_id(app, "help_devtools", "打开 DevTools", true, None::<&str>)?;
-        let diagnostics = MenuItem::with_id(
-            app,
-            "help_diagnostics",
-            "Harness 诊断快照",
-            true,
-            None::<&str>,
-        )?;
-        let project = MenuItem::with_id(app, "help_project", "打开项目地址", true, None::<&str>)?;
-        let about = MenuItem::with_id(app, "help_about", "关于 Elves", true, None::<&str>)?;
-        // 用户要求帮助菜单不再提供更新入口；保留诊断工具在上方、项目地址和关于在底部一组。
-        // 按需 AI 远程调试（仅本次）归属诊断工具组：关闭态提供开启入口，开启态按探活真实结果联动三态，
-        // 避免端口未就绪时仍提供复制失效地址的“假开启”体验。
-        let group_separator = PredefinedMenuItem::separator(app)?;
         let debug_state = state.devtools_debug_state.lock().unwrap().clone();
-        match debug_state {
-            DevtoolsDebugState::Disabled => {
-                let enable_debug = MenuItem::with_id(
-                    app,
-                    "help_enable_ai_devtools",
-                    "开启 AI 远程调试（仅本次）",
-                    !state.lifecycle.is_exiting(),
-                    None::<&str>,
-                )?;
-                Menu::with_items(
-                    app,
-                    &[
-                        &devtools,
-                        &diagnostics,
-                        &enable_debug,
-                        &group_separator,
-                        &project,
-                        &about,
-                    ],
-                )?
-            }
-            DevtoolsDebugState::Probing { port } => {
-                let probing = MenuItem::with_id(
-                    app,
-                    "help_ai_devtools_probing",
-                    format!("正在检测 AI 调试端口（127.0.0.1:{port}）..."),
-                    false,
-                    None::<&str>,
-                )?;
-                let disable_debug = MenuItem::with_id(
-                    app,
-                    "help_disable_ai_devtools",
-                    "关闭 AI 远程调试并重启界面",
-                    !state.lifecycle.is_exiting(),
-                    None::<&str>,
-                )?;
-                Menu::with_items(
-                    app,
-                    &[
-                        &devtools,
-                        &diagnostics,
-                        &probing,
-                        &disable_debug,
-                        &group_separator,
-                        &project,
-                        &about,
-                    ],
-                )?
-            }
-            DevtoolsDebugState::Ready { port, .. } => {
-                let copy_url = MenuItem::with_id(
-                    app,
-                    "help_copy_ai_devtools_url",
-                    format!("复制 AI 调试地址（127.0.0.1:{port}）"),
-                    true,
-                    None::<&str>,
-                )?;
-                let disable_debug = MenuItem::with_id(
-                    app,
-                    "help_disable_ai_devtools",
-                    "关闭 AI 远程调试并重启界面",
-                    !state.lifecycle.is_exiting(),
-                    None::<&str>,
-                )?;
-                Menu::with_items(
-                    app,
-                    &[
-                        &devtools,
-                        &diagnostics,
-                        &copy_url,
-                        &disable_debug,
-                        &group_separator,
-                        &project,
-                        &about,
-                    ],
-                )?
-            }
-            DevtoolsDebugState::Failed { .. } => {
-                let inspect_error = MenuItem::with_id(
-                    app,
-                    "help_inspect_ai_devtools_error",
-                    "AI 调试端口未就绪（查看原因）",
-                    true,
-                    None::<&str>,
-                )?;
-                let disable_debug = MenuItem::with_id(
-                    app,
-                    "help_disable_ai_devtools",
-                    "关闭 AI 远程调试并重启界面",
-                    !state.lifecycle.is_exiting(),
-                    None::<&str>,
-                )?;
-                Menu::with_items(
-                    app,
-                    &[
-                        &devtools,
-                        &diagnostics,
-                        &inspect_error,
-                        &disable_debug,
-                        &group_separator,
-                        &project,
-                        &about,
-                    ],
-                )?
-            }
-        }
+        build_help_menu_spec(&debug_state, state.lifecycle.is_exiting())
     };
-    window.popup_menu_at(&menu, PhysicalPosition::new(x, y))
+    crate::app_menu::show_popup(
+        window,
+        trigger_button_id,
+        anchor_screen_left,
+        anchor_screen_bottom,
+        anchor_screen_top,
+        theme,
+        spec,
+    )
 }
 
 fn open_devtools(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -1317,17 +1310,6 @@ fn open_devtools(app: &tauri::AppHandle) -> tauri::Result<()> {
         .recv()
         .map_err(|_| tauri::Error::Anyhow(anyhow::anyhow!("DevTools 调用未返回结果")))?
         .map_err(|error| tauri::Error::Anyhow(anyhow::anyhow!(error)))?;
-    Ok(())
-}
-
-fn open_harness_diagnostics(app: &tauri::AppHandle) -> tauri::Result<()> {
-    open_devtools(app)?;
-    if let Some(content) = app.get_webview(CONTENT_LABEL) {
-        // 诊断快照只在本机独立客户端的当前工作区执行；不连接 Codex App、不注入页面状态。
-        content.eval(
-            "Promise.resolve(window.__ELVES_HARNESS_DIAGNOSTICS__?.({log:true})).catch(error => console.error('[Elves] Harness 诊断快照失败', error));",
-        )?;
-    }
     Ok(())
 }
 
@@ -1583,6 +1565,7 @@ fn close_owned_modal_dialogs() {
 /// 在停止 Harness 服务端前先关闭模态弹窗、记住主窗口位置、隐藏/关闭全部客户端窗口并移除托盘图标，
 /// 避免后端停服期间客户端界面先变成“连接失败”。
 fn hide_and_close_client_windows(app: &tauri::AppHandle) {
+    crate::app_menu::close_active();
     close_owned_modal_dialogs();
     if let Some(window) = app.get_window(WINDOW_LABEL) {
         remember_window(&window, true);
@@ -1826,21 +1809,17 @@ fn sync_devtools_debug_ui(app: &tauri::AppHandle) {
 }
 
 fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
-    match event.id.as_ref() {
+    dispatch_app_menu_action(app, event.id.as_ref());
+}
+
+pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) {
+    match action_id {
         "file_add_folder" => add_folder(app),
-        "help_project" => open_external(Url::parse(crate::updates::PROJECT_URL).unwrap()),
         "help_devtools" => {
             if let Err(error) = open_devtools(app)
                 && let Some(window) = app.get_window(WINDOW_LABEL)
             {
                 report_native_error(&window, &format!("无法打开开发者工具：{error}"));
-            }
-        }
-        "help_diagnostics" => {
-            if let Err(error) = open_harness_diagnostics(app)
-                && let Some(window) = app.get_window(WINDOW_LABEL)
-            {
-                report_native_error(&window, &format!("无法打开 Harness 诊断：{error}"));
             }
         }
         "help_enable_ai_devtools" => relaunch_client_for_devtools(app, true),
@@ -1895,7 +1874,7 @@ fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
                 report_native_error(
                     &window,
                     &format!(
-                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请检查端口是否被占用，或点击「帮助 → 关闭 AI 远程调试并重启界面」切回正常模式。"
+                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请检查端口是否被占用，或点击「帮助 → 关闭 AI 远程调试」切回正常模式。"
                     ),
                 );
             }
@@ -2344,7 +2323,7 @@ pub fn run(
                 };
                 let message = match current_state {
                     DevtoolsDebugState::Disabled => format!(
-                        "Elves 已在运行（未开启 AI 远程调试），命令行参数 {arg_label} 未生效。\n\n如需在不中断后台会话的前提下开启，请点击主窗口顶栏「帮助 → 开启 AI 远程调试（仅本次）」。"
+                        "Elves 已在运行（未开启 AI 远程调试），命令行参数 {arg_label} 未生效。\n\n如需在不中断后台会话的前提下开启，请点击主窗口顶栏「帮助 → 开启 AI 远程调试」。"
                     ),
                     DevtoolsDebugState::Ready { port, .. }
                     | DevtoolsDebugState::Probing { port } => {
@@ -2357,7 +2336,7 @@ pub fn run(
                         }
                     }
                     DevtoolsDebugState::Failed { port, .. } => format!(
-                        "Elves 已在运行（AI 远程调试端口 127.0.0.1:{port} 当前未就绪），新的命令行参数 {arg_label} 未生效。\n\n请先通过顶栏「帮助 → 关闭 AI 远程调试并重启界面」切回正常模式后再重试。"
+                        "Elves 已在运行（AI 远程调试端口 127.0.0.1:{port} 当前未就绪），新的命令行参数 {arg_label} 未生效。\n\n请先通过顶栏「帮助 → 关闭 AI 远程调试」切回正常模式后再重试。"
                     ),
                 };
                 let notify_app = app.clone();
@@ -2689,6 +2668,75 @@ mod tests {
                 tone: app_bar::BarStatusTone::Error,
                 text: "AI 调试端口未就绪（127.0.0.1:45229）".into(),
             })
+        );
+    }
+
+    #[test]
+    fn help_menu_spec_removes_redundant_entries_and_uses_status_strip_only_when_enabled() {
+        use crate::app_menu::MenuEntry;
+
+        let item_ids = |spec: &crate::app_menu::PopupMenuSpec| -> Vec<String> {
+            spec.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    MenuEntry::Item { id, .. } => Some(id.clone()),
+                    MenuEntry::Separator => None,
+                })
+                .collect()
+        };
+
+        let disabled = build_help_menu_spec(&DevtoolsDebugState::Disabled, false);
+        assert!(disabled.status_strip.is_none());
+        assert_eq!(
+            item_ids(&disabled),
+            vec!["help_devtools", "help_enable_ai_devtools", "help_about"]
+        );
+
+        let probing = build_help_menu_spec(&DevtoolsDebugState::Probing { port: 45229 }, false);
+        assert!(probing.status_strip.as_ref().is_some_and(|s| s.action.is_none()));
+        assert_eq!(
+            item_ids(&probing),
+            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
+        );
+
+        let ready = build_help_menu_spec(
+            &DevtoolsDebugState::Ready {
+                port: 45229,
+                browser_url: "http://127.0.0.1:45229".into(),
+            },
+            false,
+        );
+        assert_eq!(
+            ready
+                .status_strip
+                .as_ref()
+                .and_then(|s| s.action.as_ref())
+                .map(|a| a.id.as_str()),
+            Some("help_copy_ai_devtools_url")
+        );
+        assert_eq!(
+            item_ids(&ready),
+            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
+        );
+
+        let failed = build_help_menu_spec(
+            &DevtoolsDebugState::Failed {
+                port: 45229,
+                reason: "timeout".into(),
+            },
+            false,
+        );
+        assert_eq!(
+            failed
+                .status_strip
+                .as_ref()
+                .and_then(|s| s.action.as_ref())
+                .map(|a| a.id.as_str()),
+            Some("help_inspect_ai_devtools_error")
+        );
+        assert_eq!(
+            item_ids(&failed),
+            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
         );
     }
 }

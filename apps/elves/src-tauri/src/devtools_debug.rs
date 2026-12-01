@@ -2,7 +2,7 @@
 //!
 //! 设计约束（见 docs/product-standards/core/product-behavior.md#elves-原生文件与帮助菜单）：
 //! - 仅面向 Elves 自身 WebView2 窗口，绝不连接、启动或注入 Codex App；
-//! - 默认关闭，不写入持久化设置；仅通过“帮助 → 开启 AI 远程调试（仅本次）”或显式启动参数
+//! - 默认关闭，不写入持久化设置；仅通过“帮助 → 开启 AI 远程调试”或显式启动参数
 //!   `--remote-debugging-port=<port|auto>` 在本次会话开启，下次常规启动自动关闭；
 //! - 仅回环监听 `127.0.0.1`，不传 `--remote-allow-origins=*`（保留 Chromium 原生跨站 Origin 拦截，
 //!   允许本机 `chrome-devtools` MCP / Playwright / CLI 脚本直连，同时阻断浏览器恶意网页跨站连入）；
