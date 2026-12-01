@@ -11750,6 +11750,131 @@ test("空优先事项仍可开启置顶分组，折叠和切换项目视图不�
   assert.equal(h.context.sidebarFilters.showPinned, true, "旧菜单不能改写同一服务已经共享的偏好");
 });
 
+test("最近会话优先事项分组右键菜单在删除上方提供带分割线的“移出分组”，仅空闲且已读会话可移出", async () => {
+  const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");
+  assert.match(iconsSource, /removeFromGroup:\s*'<path /, "移出分组须在 icons.js 登记独立线框图标");
+
+  // 1. threadMenuOptions 顺序与分割线契约（本机与远程均在删除会话上方、上下带分割线）
+  const menuCtx = nodeVm.createContext({ copyText() {} });
+  nodeVm.runInContext(sourceSection("function threadMenuOptions(", "function syncClientUnreadBadge("), menuCtx);
+  const callbacks = { openWindow() {}, togglePinned() {}, rename() {}, deleteThread() {} };
+  const desktopPriority = menuCtx.threadMenuOptions({ id: "t-1", cwd: "E:\\repo" }, {
+    ...callbacks, independentWindow: true, openIn: { submenu: [], disabled: false },
+    removeFromPriority: { disabled: false, disabledReason: "", action() {} }
+  });
+  assert.deepEqual(Array.from(desktopPriority, o => o.label), [
+    "重命名", "置顶", "独立窗口打开", "复制", "打开方式", "移出分组", "删除会话"
+  ]);
+  const desktopRemove = desktopPriority.find(o => o.value === "removeFromPriority");
+  const desktopDelete = desktopPriority.find(o => o.value === "deleteThread");
+  assert.equal(desktopRemove.icon, "removeFromGroup");
+  assert.equal(desktopRemove.separatorBefore, true, "移出分组上方须有分割线");
+  assert.equal(desktopDelete.separatorBefore, true, "移出分组下方（删除会话上方）须有分割线");
+  assert.equal(desktopRemove.disabled, false);
+
+  const remotePriority = menuCtx.threadMenuOptions({ id: "t-1" }, {
+    ...callbacks,
+    removeFromPriority: { disabled: true, disabledReason: "仅空闲且已读的会话可移出分组", action() {} }
+  });
+  assert.deepEqual(Array.from(remotePriority, o => o.label), [
+    "重命名", "置顶", "复制", "移出分组", "删除会话"
+  ]);
+  assert.equal(remotePriority[3].separatorBefore, true);
+  assert.equal(remotePriority[4].separatorBefore, true);
+  assert.equal(remotePriority[3].disabled, true);
+  assert.equal(remotePriority[3].accessibleLabel, "移出分组：仅空闲且已读的会话可移出分组");
+
+  const deletingPriority = menuCtx.threadMenuOptions({ id: "t-1" }, {
+    ...callbacks, deletion: { state: "confirming" },
+    removeFromPriority: { disabled: false, disabledReason: "", action() {} }
+  });
+  assert.equal(deletingPriority.find(o => o.value === "removeFromPriority").disabled, true,
+    "删除确认/删除中时须禁用移出分组");
+
+  // 2. renderSidebar 集成：仅优先事项分组显示移出分组，置顶/日期/项目分组不显示；仅空闲且已读可点，且单条移出不影响其他空闲项
+  const h = recentSidebarHarness({ showPinned: true });
+  h.context.copyText = () => {};
+  h.context.threadOpenInMenu = () => null;
+  nodeVm.runInContext(sourceSection("function threadMenuOptions(", "function syncClientUnreadBadge("), h.context);
+  const idleSecond = {
+    id: "idle-second", title: "另一条空闲会话", projectId: "project-a",
+    updatedAt: Date.now(), createdAt: Date.now() - 1000,
+    hasUnreadTurn: false, status: { type: "idle" },
+    priority: { attentionState: "idle", active: false }
+  };
+  h.running.priority = { attentionState: "idle", active: false };
+  h.running.hasUnreadTurn = false;
+  h.running.status = { type: "idle" };
+  h.context.sidebar.recent.push(idleSecond);
+  h.context.sidebar.recentPriorityIds = ["running", "idle-second", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["running", "idle-second"];
+  const notices = [], mutations = [];
+  h.context.notice = (message, error) => notices.push({ message, error });
+  h.context.renderSidebar();
+
+  const rowMenuOptions = (sectionLabel, threadId) => {
+    const row = h.section(sectionLabel).body.querySelectorAll(".thread-row")
+      .find(node => node.dataset.threadId === threadId);
+    assert.ok(row, `${sectionLabel} 缺少会话行 ${threadId}`);
+    return row.querySelector(".row-menu-button").menuOptions;
+  };
+  const runningMenu = rowMenuOptions("优先事项", "running");
+  const unreadPriorityMenu = rowMenuOptions("优先事项", "pinned-unread");
+  const pinnedSectionMenu = rowMenuOptions("置顶", "pinned-unread");
+  const datedMenu = rowMenuOptions("今天", "regular");
+
+  const runningRemove = runningMenu.find(o => o.value === "removeFromPriority");
+  assert.ok(runningRemove && runningRemove.separatorBefore === true && runningRemove.disabled === false,
+    "优先事项内空闲且已读会话可点击移出分组");
+  assert.equal(runningMenu[runningMenu.indexOf(runningRemove) + 1].value, "deleteThread");
+
+  const unreadRemove = unreadPriorityMenu.find(o => o.value === "removeFromPriority");
+  assert.ok(unreadRemove && unreadRemove.disabled === true,
+    "优先事项内未读会话须置灰禁用移出分组");
+  assert.equal(unreadRemove.accessibleLabel, "移出分组：仅空闲且已读的会话可移出分组");
+
+  assert.equal(pinnedSectionMenu.some(o => o.value === "removeFromPriority"), false,
+    "置顶分组内的同一会话不显示移出分组");
+  assert.equal(datedMenu.some(o => o.value === "removeFromPriority"), false,
+    "日期分组内不显示移出分组");
+
+  // 点击单条移出：只提交当前单条 ID，期间禁用，刷新后保留另一条空闲会话且不切换当前会话
+  let resolveMutate;
+  h.context.mutate = (action, payload) => {
+    mutations.push({ action, payload });
+    return new Promise(resolve => { resolveMutate = resolve; });
+  };
+  h.context.loadSidebar = async (_cursor, options) => {
+    assert.equal(options.fresh, true);
+    h.context.sidebar.recentPriorityIds = ["idle-second", "pinned-unread"];
+    h.context.sidebar.recentPriorityClearableIds = ["idle-second"];
+  };
+  const pending = runningRemove.action();
+  assert.equal(mutations.length, 1);
+  assert.equal(mutations[0].action, "clearRecentPriority");
+  assert.deepEqual(Array.from(mutations[0].payload.threadIds), ["running"],
+    "单条移出分组只能提交当前右键会话 ID，不得顺带清掉同组其他空闲会话");
+  assert.equal(rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").disabled, true,
+    "移出请求在途时禁用同范围的移出分组入口");
+  resolveMutate({ ok: true, removed: 1 });
+  await pending;
+  assert.deepEqual(h.ids(h.section("优先事项")), ["idle-second", "pinned-unread"]);
+  assert.ok(h.ids(h.section("今天")).includes("running"), "移出后回归日期分组");
+  assert.equal(h.context.selectedId, "running", "移出分组不得切换当前会话");
+  assert.deepEqual(h.selected, []);
+
+  // 服务端核对已变为非空闲/未读返回 removed=0 时给出明确单条提示
+  h.context.mutate = async () => ({ ok: true, removed: 0 });
+  h.context.loadSidebar = async () => {};
+  await rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").action();
+  assert.equal(notices.at(-1)?.message, "该会话当前非空闲或存在未读，未移出分组。");
+
+  // 切换到项目视图后不显示移出分组
+  h.context.changeSidebarView("project");
+  assert.equal(rowMenuOptions("置顶", "pinned-unread").some(o => o.value === "removeFromPriority"), false,
+    "项目视图不显示移出分组");
+});
+
 // 在单个模块内截取源码片段；省略 end 表示截取到该模块末尾。跨模块片段须分段截取。
 function sourceSection(start, end) {
   return remoteSource.section(start, end);

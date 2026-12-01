@@ -79,6 +79,8 @@ export function icon(name) {
     target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6"/>',
     eraser: '<path d="m18.8 4.6 1.6 1.6a2 2 0 0 1 0 2.8L9 20H5l-2.4-2.4a2 2 0 0 1 0-2.8L14.6 4.6a3 3 0 0 1 4.2 0Z"/><path d="m6 11 7 7M9 20h13"/>',
+    // 列表行向右移出图形，用于最近会话“优先事项”分组右键菜单的“移出分组”，避免与退出登录图标混淆。
+    removeFromGroup: '<path d="M3 6h12M3 12h7M3 18h12"/><path d="M14 12h7m-3-3 3 3-3 3"/>',
     settings: '<path d="M10 2h4l.5 2.5 1.1.5 2.3-1.3 2.4 2.4L19 8.4l.5 1.1L22 10v4l-2.5.5-.5 1.1 1.3 2.3-2.4 2.4L15.6 19l-1.1.5L14 22h-4l-.5-2.5-1.1-.5-2.3 1.3-2.4-2.4L5 15.6l-.5-1.1L2 14v-4l2.5-.5L5 8.4 3.7 6.1l2.4-2.4L8.4 5l1.1-.5Z"/><circle cx="12" cy="12" r="3"/>',
     keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/>',
     puzzle: '<path d="M9 3h6v3a2 2 0 1 0 4 0h2v6h-3a2 2 0 1 0 0 4h3v5h-6v-3a2 2 0 1 0-4 0v3H5v-6H2v-4h3V6h4Z"/>',

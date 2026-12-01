@@ -46,11 +46,13 @@ function clientUnreadBadgeAvailable() {
 }
 
 // 本机菜单固定为重命名、置顶、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
+// 最近会话的“优先事项”分组额外在“删除会话”上方提供“移出分组”并加分割线（与顶部清除已读同口径，仅空闲且已读可点）。
 // 复制和本机打开方式使用二级菜单。
 // WSL 会话 ID 必须带真实发行版名称，优先复制后端明确提供的 nativeId，不把 CLI 命令当作 ID。
 export function threadMenuOptions(item, {
   pinned = false, deletion = null, deleting = false, independentWindow = false,
   deletionCheckPending = false, deletionConflict = false, openIn = null,
+  removeFromPriority = null,
   openWindow, togglePinned, rename, deleteThread
 } = {}) {
   const projectPath = typeof item?.cwd === "string" && item.cwd.trim() ? item.cwd : "";
@@ -75,6 +77,15 @@ export function threadMenuOptions(item, {
       submenu: copies, submenuKey: JSON.stringify([projectPath, copiedId]), submenuWidth: 200 },
     ...(openIn ? [{ ...openIn, value: "openIn", label: "打开方式", icon: "folder",
       disabled: !!deletion || openIn.disabled }] : []),
+    // 用户要求仅最近会话的“优先事项”分组会话右键菜单在“删除会话”上方增加“移出分组”且带分割线；
+    // 仅空闲且已读会话允许移出，非空闲、未读、删除中或请求在途时置灰禁用并说明原因。
+    ...(removeFromPriority ? [{
+      value: "removeFromPriority", label: "移出分组", icon: "removeFromGroup", separatorBefore: true,
+      disabled: !!deletion || !!removeFromPriority.disabled,
+      ...(!deletion && removeFromPriority.disabled && removeFromPriority.disabledReason
+        ? { accessibleLabel: `移出分组：${removeFromPriority.disabledReason}` } : {}),
+      action: removeFromPriority.action
+    }] : []),
     { value: "deleteThread",
       label: deleting ? deletion?.state === "submitting" ? "正在删除会话…" : "核对删除结果" : "删除会话",
       icon: "trash", danger: true, separatorBefore: true,
@@ -251,7 +262,7 @@ function restoreSidebarPopup(state) {
   renderPopup();
 }
 
-async function clearRecentPriority(ids, scope) {
+async function clearRecentPriority(ids, scope, { single = false } = {}) {
   if (!scope || scope !== privateInputScope(session) || session.readOnly || !connected
       || priorityClearRequest?.scope === scope || !ids.length) return;
   const request = { scope };
@@ -263,7 +274,7 @@ async function clearRecentPriority(ids, scope) {
     // 单次请求最多提交 4096 个会话 ID，与服务端 MAX_CLEAR_IDS 一致；不截断显示名单。
     const result = await mutate("clearRecentPriority", { threadIds: ids.slice(0, 4096),
       enabledInstanceIds: enabledInstanceIds() });
-    if (current() && !result.removed) notice("没有仍可清除的已读会话。");
+    if (current() && !result.removed) notice(single ? "该会话当前非空闲或存在未读，未移出分组。" : "没有仍可清除的已读会话。");
   } catch (error) {
     if (current()) notice(error.message, true);
   } finally {
@@ -345,7 +356,7 @@ export function renderSidebar() {
   const threadProjectName = item => projectNames.get(item.projectId)
     || String(item.cwd || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop()
     || "未分配项目";
-  function row(item, scope = "recent", recentView = false) {
+  function row(item, scope = "recent", recentView = false, removeFromPriority = null) {
     const container = element("div", `thread-row${recentView ? " thread-row-recent" : ""}${selectedId === item.id ? " selected" : ""}`);
     container.dataset.threadId = item.id;
     const title = button(item.title, item.title, () => void openThread(item).catch(error => notice(error.message, true)), "thread-link");
@@ -394,6 +405,7 @@ export function renderSidebar() {
           openIn: threadOpenInMenu(item, {
             isAvailable: () => !threadDeletions.has(threadDeletionKey(item.id))
           }),
+          removeFromPriority,
           deletionCheckPending: threadDeletionChecks.has(threadDeletionKey(item.id)),
           deletionConflict: threadDeletionConflict(item.id),
           openWindow: () => openIndependentThreadWindow(item),
@@ -517,8 +529,8 @@ export function renderSidebar() {
         ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
     const actions = element("span", "priority-section-actions");
     const scope = privateInputScope(session);
+    const clearing = !!scope && priorityClearRequest?.scope === scope;
     if (priority.some(item => clearIds.has(item.id))) {
-      const clearing = !!scope && priorityClearRequest?.scope === scope;
       const clear = button("", clearing ? "正在清除已读会话" : "清除已读会话",
         () => clearRecentPriority([...clearIds], scope), "priority-clear-button");
       clear.id = "clear-recent-priority";
@@ -542,7 +554,23 @@ export function renderSidebar() {
     // 用户要求设置图标固定在最右侧，清除已读在其左侧；空优先事项也保留标题和入口。
     // 内部分组键沿用 list:priority，改名不清除已有折叠及优先事项状态。
     actions.append(options);
-    appendSection("list:priority", "优先事项", priority.map(item => row(item, "recent", true)), actions, { keepEmpty: true });
+    // 用户要求仅“优先事项”分组内的会话右键菜单在“删除会话”上方提供“移出分组”且带分割线，
+    // 口径与顶部“清除已读会话”一致：仅空闲且已读时允许移出，否则置灰禁用。
+    const priorityRemoveFor = item => {
+      const clearable = clearIds.has(item.id);
+      const disabled = clearing || !scope || !connected || session.readOnly || !clearable;
+      const disabledReason = clearing ? "正在移出优先事项"
+        : !scope || !connected ? "当前离线，暂不可移出分组"
+        : !clearable ? "仅空闲且已读的会话可移出分组" : "";
+      return {
+        disabled,
+        disabledReason,
+        action: () => clearRecentPriority([item.id], scope, { single: true })
+      };
+    };
+    appendSection("list:priority", "优先事项",
+      priority.map(item => row(item, "recent", true, priorityRemoveFor(item))),
+      actions, { keepEmpty: true });
     if (preferences.showPinned) {
       appendSection("list:pinned", "置顶",
         sortThreads(sidebar.pinnedThreads.filter(matches), preferences.pinned).map(item => row(item, "pinned", true)),
