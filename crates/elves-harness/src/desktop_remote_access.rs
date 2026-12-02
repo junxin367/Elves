@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Context;
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, Path, State};
-use axum::http::{HeaderMap, header};
+use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
 use super::{
@@ -116,6 +116,7 @@ pub(super) async fn handle(
     Path(action): Path<String>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(trust): Extension<RequestTrustContext>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
@@ -127,10 +128,7 @@ pub(super) async fn handle(
     let native_owner = state.desktop
         && !trust.external_public
         && peer.ip().is_loopback()
-        && headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            == Some(format!("127.0.0.1:{}", state.settings.port).as_str())
+        && crate::request_host(&headers, &uri) == format!("127.0.0.1:{}", state.settings.port)
         && device.key_id == desktop::DEVICE_KEY_ID;
     if !native_owner {
         return Err(ApiError::new(403, "远程会话管理仅可在 Elves 本机客户端使用"));

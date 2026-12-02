@@ -155,12 +155,27 @@ function orderedRoutes(candidates = routes(), measurements = channelMeasurements
     });
 }
 
+// 与后端 crates/elves-harness/src/channels.rs::request_path 保持一致：
+// 次通道凭证未放行的设置路径与本机专属路径必须始终走主通道 HTTP，禁止命中次通道触发 403 或 CORS 误标脏。
+const SECONDARY_UNSUPPORTED_PATHS = new Set([
+  "/api/settings/permissions",
+  "/api/settings/claude-recap",
+  "/api/settings/prompt-optimization",
+  "/api/settings/instance-api",
+]);
+
 function supportsRequest(route, path, method) {
-  if (["/api/connect", "/api/login-status"].includes(path.split("?")[0])) return !route.token;
+  const pathname = path.split("?")[0];
+  if (["/api/connect", "/api/login-status"].includes(pathname)) return !route.token;
   if (!route.token) return true;
+  if (SECONDARY_UNSUPPORTED_PATHS.has(pathname)
+      || pathname.startsWith("/api/desktop/")
+      || pathname === "/api/settings/conversation-naming" && method !== "GET") {
+    return false;
+  }
   if (fullRequestRouting && configuration?.requestRoutingVersion === 2) return true;
-  if (method === "GET") return ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(path.split("?")[0])
-    || path.startsWith("/api/receipts/");
+  if (method === "GET") return ["/api/session", "/api/channels", "/api/channel-events", "/api/events", "/api/events/ws"].includes(pathname)
+    || pathname.startsWith("/api/receipts/");
   if (path.startsWith("/api/read/")) return true;
   return configuration?.sendActions?.includes(path.slice("/api/action/".length)) === true;
 }
@@ -679,6 +694,114 @@ export class ChannelEventMerger {
 let activeRpcChannel = null;
 let readOverWsBridge = null;
 let wsRpcSequence = 0;
+// 与后端 crates/elves-harness/src/lib.rs 对齐的 6 字节二进制 gzip 帧协议头：[0x7A][0x01][inflatedLen u32 LE] + gzip 流。
+// 前端按 inflatedLen 做 8 MiB Zip Bomb 硬拦截，并在流式解压时逐块累加校验，超长立刻取消流不落内存。
+const WS_BINARY_GZIP_MAGIC = 0x7A;
+const WS_BINARY_GZIP_KIND_JSON = 0x01;
+const WS_BINARY_GZIP_HEADER_LEN = 6;
+const MAX_WS_BINARY_INFLATED_BYTES = 8 * 1024 * 1024;
+// 与后端 crates/elves-harness/src/channels.rs::request_path 对齐的次通道允许动作集合：
+// 不支持的设置只读接口在次通道 WS 上直接返回 null 回落主通道 HTTP，避免浪费一次 403 往返。
+const WS_SECONDARY_ALLOWED_PREFIX_ACTIONS = new Set([
+  "workspace/context",
+  "workspace/changes",
+  "workspace/change",
+  "workspace/files",
+  "workspace/file",
+  "workspace/preview",
+  "workspace/open-in-targets",
+  "settings/shared",
+  "settings/conversation-naming",
+  "settings/environments",
+  "settings/instructions",
+  "settings/instance",
+]);
+
+function wsActionAllowedOnSecondary(action) {
+  if (typeof action !== "string" || !action) return false;
+  if (!action.includes("/")) return true;
+  if (!fullRequestRouting || configuration?.requestRoutingVersion !== 2) return false;
+  return WS_SECONDARY_ALLOWED_PREFIX_ACTIONS.has(action);
+}
+
+export async function decodeWsBinaryJsonFrame(raw) {
+  let bytes;
+  if (raw instanceof Uint8Array) bytes = raw;
+  else if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
+  else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  else if (raw && typeof raw.arrayBuffer === "function") bytes = new Uint8Array(await raw.arrayBuffer());
+  else throw new Error("ws-binary-frame-unsupported-type");
+  if (bytes.byteLength < WS_BINARY_GZIP_HEADER_LEN
+      || bytes[0] !== WS_BINARY_GZIP_MAGIC
+      || bytes[1] !== WS_BINARY_GZIP_KIND_JSON) {
+    throw new Error("ws-binary-frame-invalid-header");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const expectedLen = view.getUint32(2, true);
+  if (!expectedLen || expectedLen > MAX_WS_BINARY_INFLATED_BYTES) {
+    throw new Error("ws-binary-frame-invalid-length");
+  }
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("ws-binary-frame-no-decompression-stream");
+  }
+  const gzipPayload = bytes.subarray(WS_BINARY_GZIP_HEADER_LEN);
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(gzipPayload).then(() => writer.close()).catch(() => {});
+  const reader = ds.readable.getReader();
+  const out = new Uint8Array(expectedLen);
+  let offset = 0;
+  let failed = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      if (offset + value.byteLength > expectedLen) {
+        throw new Error("ws-binary-frame-overflow");
+      }
+      out.set(value, offset);
+      offset += value.byteLength;
+    }
+  } catch (error) {
+    failed = true;
+    try { await reader.cancel(error); } catch {}
+    try { await writer.abort(error); } catch {}
+    throw error;
+  } finally {
+    try { reader.releaseLock(); } catch {}
+    if (!failed) await writePromise;
+    else void writePromise;
+  }
+  if (offset !== expectedLen) {
+    throw new Error("ws-binary-frame-length-mismatch");
+  }
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(out);
+  return JSON.parse(text);
+}
+
+export function measurementsExcludingOrigin(origin, base = channelMeasurements) {
+  const list = Array.isArray(base) ? base : [];
+  if (!origin) return list;
+  let found = false;
+  const next = list.map(item => {
+    if (item?.origin !== origin) return item;
+    found = true;
+    return { ...item, status: "unavailable" };
+  });
+  if (!found) next.push({ origin, status: "unavailable" });
+  // 用不可枚举元数据精确记录本次显式排除的故障源，避免 shell.js 回落时把 base 中旧的 unavailable 项误当作新故障重标脏并冲掉在途恢复探测。
+  const excludedOrigins = [...new Set([
+    ...(Array.isArray(base?.excludedOrigins) ? base.excludedOrigins : []),
+    origin
+  ])];
+  Object.defineProperty(next, "excludedOrigins", {
+    value: excludedOrigins,
+    enumerable: false,
+    configurable: true
+  });
+  return next;
+}
 // 后端 /api/events/ws 每 15s 下发一次 remote/heartbeat JSON 帧：
 // 若可见状态下连续超过 35s 无任何下行帧，或单次 RPC 期间超过 22s 零下行帧，判定连接进入 NAT/TCP 半开静默，
 // 主动触发 socket 故障切换并回落 HTTP，避免读请求死等到 60s 超时。
@@ -736,6 +859,9 @@ export function requestReadOverWs(action, payload, signal = null) {
     if (typeof readOverWsBridge === "function") {
       return readOverWsBridge(action, payload, signal);
     }
+    return Promise.resolve(null);
+  }
+  if (channel.secondary && !wsActionAllowedOnSecondary(action)) {
     return Promise.resolve(null);
   }
   if (signal?.aborted) {
@@ -917,6 +1043,8 @@ export function createChannelEventStream() {
       diagnostic("socket.dispose", entry, { reason, phase: "close" });
       entry.socket.onopen = entry.socket.onmessage = entry.socket.onerror = entry.socket.onclose = null;
       try { entry.socket.close(); } catch {}
+      // 立刻清零 entry.socket，防止 route-change 后仍在异步解压的旧二进制 gzip 帧绕过 entry.socket !== socket 守卫复活已关闭连接。
+      entry.socket = null;
     }
   }
   function syncEntryClock(entry, now) {
@@ -991,6 +1119,7 @@ export function createChannelEventStream() {
     entry.requestId = newDiagnosticRequestId("ws");
     entry.startedAt = Date.now();
     if (entry.requestId) url.searchParams.set("diag", entry.requestId);
+    if (typeof DecompressionStream === "function") url.searchParams.set("bin", "1");
     diagnostic("socket.connect", entry, {
       phase: "request", attempt: Math.min(10000, (retries.get(entry.origin)?.failures || 0) + 1)
     });
@@ -1001,6 +1130,7 @@ export function createChannelEventStream() {
       diagnostic("socket.error", entry, { phase: "failure", errorType: error?.name, reason: "network-error" });
       fail(entry); return;
     }
+    try { socket.binaryType = "arraybuffer"; } catch {}
     const socketDiagnostic = { origin: entry.origin, requestId: entry.requestId };
     const socketStartedAt = entry.startedAt;
     const closedSocket = event => diagnostic("socket.closed", socketDiagnostic, {
@@ -1029,6 +1159,39 @@ export function createChannelEventStream() {
       diagnostic("socket.open", entry, { phase: "open", durationMs: Math.max(0, Date.now() - entry.startedAt) });
       if (entry.verified) connected(entry, route);
     };
+    // 按连接串行化二进制 gzip 帧的异步解压队列：纯文本且无在途解压时走同步快路径，
+    // 一旦有二进制帧在途则严格按 FIFO 依次投递后续文本/二进制帧，杜绝乱序超车。
+    let decodeChain = Promise.resolve();
+    let decodePending = 0;
+    const deliverEvent = event => {
+      if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
+        if (event?.method !== "remote/streamReady" || event.channelEpoch !== expectedServer
+            || !Number.isSafeInteger(event.cursor) || event.cursor < 0) {
+          diagnostic("socket.error", entry, { phase: "failure", reason: "handshake-invalid" });
+          fail(entry, "handshake-invalid");
+          return;
+        }
+        entry.verified = true;
+        connected(entry, route);
+      }
+      if (event?.method === "remote/rpcResult" && typeof event.id === "string") {
+        if (activeRpcChannel?.socket === socket) {
+          const pending = activeRpcChannel.pending.get(event.id);
+          if (pending) {
+            activeRpcChannel.pending.delete(event.id);
+            pending.clearTimer?.();
+            if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
+            pending.resolve({
+              ...event,
+              origin: activeRpcChannel.origin,
+              secondaryChannel: activeRpcChannel.secondary
+            });
+          }
+        }
+        return;
+      }
+      merger.accept(event);
+    };
     socket.onmessage = message => {
       if (closed || entry.socket !== socket) return;
       entry.activity = Date.now();
@@ -1036,36 +1199,36 @@ export function createChannelEventStream() {
         activeRpcChannel.lastActivityAt = entry.activity;
         activeRpcChannel.activitySeq++;
       }
-      try {
-        const event = JSON.parse(message.data);
-        if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
-          if (event?.method !== "remote/streamReady" || event.channelEpoch !== expectedServer
-              || !Number.isSafeInteger(event.cursor) || event.cursor < 0) {
-            diagnostic("socket.error", entry, { phase: "failure", reason: "handshake-invalid" });
-            fail(entry, "handshake-invalid");
-            return;
-          }
-          entry.verified = true;
-          connected(entry, route);
-        }
-        if (event?.method === "remote/rpcResult" && typeof event.id === "string") {
-          if (activeRpcChannel?.socket === socket) {
-            const pending = activeRpcChannel.pending.get(event.id);
-            if (pending) {
-              activeRpcChannel.pending.delete(event.id);
-              pending.clearTimer?.();
-              if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
-              pending.resolve({
-                ...event,
-                origin: activeRpcChannel.origin,
-                secondaryChannel: activeRpcChannel.secondary
-              });
-            }
+      const rawData = message.data;
+      if (typeof rawData === "string" && decodePending === 0) {
+        try {
+          deliverEvent(JSON.parse(rawData));
+        } catch {}
+        return;
+      }
+      decodePending++;
+      decodeChain = decodeChain.then(async () => {
+        if (closed || entry.socket !== socket) return;
+        let event;
+        try {
+          event = typeof rawData === "string"
+            ? JSON.parse(rawData)
+            : await decodeWsBinaryJsonFrame(rawData);
+        } catch {
+          if (typeof rawData !== "string" && !closed && entry.socket === socket) {
+            diagnostic("socket.error", entry, { phase: "failure", reason: "binary-frame-invalid" });
+            fail(entry, "binary-frame-invalid");
           }
           return;
         }
-        merger.accept(event);
-      } catch {}
+        if (closed || entry.socket !== socket) return;
+        // 与纯文本快路径一致：仅协议解码失败触发 binary-frame-invalid 断链，业务监听异常不得误拆健康 WS。
+        try {
+          deliverEvent(event);
+        } catch {}
+      }).finally(() => {
+        decodePending--;
+      });
     };
     socket.onerror = () => {
       if (entry.socket !== socket) return;

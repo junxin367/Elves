@@ -80,15 +80,8 @@ pub(super) async fn authorize(state: &WebState, headers: &HeaderMap) -> Result<D
     {
         return Err(ApiError::new(403, "Elves 本机授权只能用于本机工作区"));
     }
-    let token = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|cookie| {
-                let (name, value) = cookie.trim().split_once('=')?;
-                (name == COOKIE && value.len() <= 256).then_some(value)
-            })
-        })
+    let token = crate::cookie_value(headers, COOKIE)
+        .filter(|value| value.len() <= 256)
         .ok_or_else(|| ApiError::new(401, "Elves 本机授权尚未就绪"))?;
     state
         .controller

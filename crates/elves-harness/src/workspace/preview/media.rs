@@ -684,10 +684,11 @@ pub(crate) async fn content(
             .get(header::IF_RANGE)
             .is_none_or(|v| v == etag.as_str())
     {
-        bounds = range
-            .to_str()
-            .ok()
-            .and_then(|v| crate::video::byte_range(v, size));
+        // 开放式 Range（bytes=start-）按 4 MiB 封顶分片返回 206，遵循 RFC 9110：
+        // 回环约 2~5 ms 传完即归还 HTTP/1.1 keep-alive 连接，暂停态占 0 连接且立即释放远程 2 路 Semaphore 许可。
+        bounds = range.to_str().ok().and_then(|v| {
+            crate::video::bounded_byte_range(v, size, crate::video::MAX_OPEN_RANGE_CHUNK_BYTES)
+        });
         if bounds.is_none() {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,

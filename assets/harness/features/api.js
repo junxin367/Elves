@@ -79,7 +79,32 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const mutationEpoch = typeof getReadMutationEpoch === "function" ? getReadMutationEpoch() : 0;
     const dedupeKey = readAction && readAction !== "sidePresence"
       ? JSON.stringify([deviceId || "", deviceCreatedAtMs ?? "", mutationEpoch, path, encodedBody || "{}"]) : null;
-    const wsReadEligible = readAction && readAction !== "harnessDiagnostics";
+    const wsReadAction = (() => {
+      if (id) return null;
+      if (readAction && readAction !== "harnessDiagnostics") return readAction;
+      if (body !== undefined && [
+        "/api/workspace/context",
+        "/api/workspace/changes",
+        "/api/workspace/change",
+        "/api/workspace/files",
+        "/api/workspace/file",
+        "/api/workspace/preview",
+        "/api/workspace/open-in-targets",
+      ].includes(path)) {
+        return path.slice("/api/".length);
+      }
+      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming"].includes(path)) {
+        return path.slice("/api/".length);
+      }
+      if (body !== undefined && path === "/api/settings/environments") {
+        return "settings/environments";
+      }
+      if (isReadOnlySettingsQuery) {
+        return path.slice("/api/".length);
+      }
+      return null;
+    })();
+    const wsReadEligible = Boolean(wsReadAction);
     const priority = typeof classifyApiPriority === "function"
       ? classifyApiPriority(path, { resourcePriority }) : 0;
     const isSidePanel = globalThis.location?.pathname === "/side-thread";
@@ -116,11 +141,11 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
         });
         if (!found) httpMeasurements = [...httpMeasurements, { origin, status: "unavailable" }];
       };
-      // 白名单只读 JSON 查询优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
+      // 白名单只读 JSON 查询（/api/read/*、/api/workspace/* 及只读 /api/settings/*）优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
       // WS 未就绪、断连、429 并发满、413 超大载荷（改走 gzip HTTP）或第二通道鉴权/网关故障时自动回落 HTTP。
       if (wsReadEligible && typeof requestReadOverWs === "function") {
         try {
-          const rpc = await requestReadOverWs(readAction, body, transportSignal);
+          const rpc = await requestReadOverWs(wsReadAction, body, transportSignal);
           if (rpc) {
             if (rpc.status >= 200 && rpc.status < 300) return rpc.body;
             const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;

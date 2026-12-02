@@ -478,22 +478,23 @@ impl SharedSettings {
     }
 }
 
-pub(super) async fn read(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+pub(super) async fn read_value(state: &WebState, device: crate::Device) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     let snapshot = state.controller.shared_settings.snapshot().await?;
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"ok":true,"snapshot":snapshot})),
-    )
-        .into_response())
+    Ok(json!({"ok":true,"snapshot":snapshot}))
+}
+
+pub(super) async fn read(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    let value = read_value(&state, device).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
 pub(super) async fn write(

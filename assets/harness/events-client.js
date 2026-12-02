@@ -28,9 +28,9 @@ export function sharedEventsAvailable() {
 }
 
 function sharedStream() {
-  // 升级 SharedWorker 实例名为 v3 以彻底隔离历史 v2 worker；同时配合 ready.rpc 能力协商做双保险，
-  // 防止升级过渡期多标签页并存时附着到不支持 Read-Over-WS 的旧 worker 导致读请求挂死。
-  const worker = new SharedWorker("/events-worker.js", { name: "elves-events-v3", type: "module" });
+  // 升级 SharedWorker 实例名为 v4 以彻底隔离不支持 6 字节二进制 gzip 帧的旧 worker；
+  // 同时配合 ready.rpc 能力协商做双保险，防止升级过渡期多标签页并存时读请求挂死。
+  const worker = new SharedWorker("/events-worker.js", { name: "elves-events-v4", type: "module" });
   const port = worker.port;
   let readyState = READY_STATE.CONNECTING;
   let closed = false;

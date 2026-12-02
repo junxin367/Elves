@@ -332,7 +332,14 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   const knownDuration = video && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
   let posterLoaded = false, posterFailed = false, hasStartedPlayback = false;
   let previewRequested = false, previewSeekPending = false, previewFrameAtZero = false;
-  const closePreview = () => { activePreview?.close?.(); activePreview = null; };
+  let popupOpening = false, popupToken = 0, activePopupToken = 0;
+  // 先清句柄再关弹窗，防止 close() 同步触发 onClose 时误重挂页内视频，同时保留 popupToken 允许 onStop 回写进度。
+  const closePreview = () => {
+    const preview = activePreview;
+    activePreview = null;
+    activePopupToken = 0;
+    preview?.close?.();
+  };
   const requestMetadataPreview = () => {
     if (!video || retired || suspended || previewRequested || !visible()) return;
     previewRequested = true;
@@ -472,7 +479,9 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     syncControls();
   };
   const load = () => {
-    if (retired || !visible() || !validResource(v) || !suspended) return;
+    // 弹窗打开中或全屏弹窗接管播放期间禁止重挂页内视频源，避免 document.body.classList.add("modal-open")
+    // 触发祖先 MutationObserver 或切回浏览器页签的 visibilitychange 在 1 个 microtask 内抵消弹窗源释放。
+    if (retired || popupOpening || activePreview || !visible() || !validResource(v) || !suspended) return;
     ++attempt; suspended = false; clearStatus();
     clearSeekReleaseTimer(); seeking = false;
     hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
@@ -487,7 +496,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     syncControls();
   };
   const togglePlay = () => {
-    if (!video || retired) return;
+    if (!video || retired || popupOpening || activePreview) return;
     if (failedMessage) { retry(); return; }
     if (suspended) load();
     if (!media.paused && !media.ended) {
@@ -554,34 +563,71 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     const dimensions = media.videoWidth > 0 && media.videoHeight > 0
       ? { width: media.videoWidth, height: media.videoHeight }
       : (knownDimensions ? { width: mediaWidth, height: mediaHeight } : null);
-    // 打开视频弹窗前暂停页内播放并同步当前位置，避免页内与弹窗双声道同时播放。
-    media.pause(); clearStatus(); remember(); closePreview(); syncControls();
-    // 仅在服务端封面已加载成功时透传 posterUrl，避免封面失败后打开全屏再次触发无效请求。
-    activePreview = openVideoPreview(expand || media, v.resource, posterLoaded ? posterUrl : null, v.path || "视频", {
-      position: currentPos,
-      dimensions,
-      autoplay: wasPlaying || currentPos === 0,
-      onStop(time) {
-        if (retired) return;
-        const nextTime = Number.isFinite(time) && time > 0 ? time : 0;
-        view.mediaTime = nextTime; view.mediaVersion = v.fileVersion;
-        if (nextTime > 0) {
-          previewFrameAtZero = false;
-          previewSeekPending = false;
-          // 仅在页内视频已解码出可用帧（readyState >= 2）后再标记已开播，避免未解码前隐藏封面变纯黑屏或屏蔽 remembered 进度。
-          if (media.readyState >= 2) hasStartedPlayback = true;
+    // 打开视频弹窗前彻底释放页内视频源与解码/Range 连接（保留封面与尺寸），
+    // 避免页内暂停态残留流与全屏弹窗并发占用 HTTP/1.1 槽位或触发远程 2 路媒体 429，关闭弹窗后再按回写进度恢复。
+    clearStatus(); remember(); closePreview();
+    view.mediaTime = currentPos; view.mediaVersion = v.fileVersion;
+    ++attempt; probe?.abort(); clearSeekReleaseTimer();
+    suspended = true; seeking = false;
+    hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
+    media.pause(); media.removeAttribute("src"); media.load();
+    syncControls();
+    const token = ++popupToken;
+    activePopupToken = token;
+    popupOpening = true;
+    let opened = null;
+    let closedByOnClose = false;
+    try {
+      // 仅在服务端封面已加载成功时透传 posterUrl，避免封面失败后打开全屏再次触发无效请求。
+      opened = openVideoPreview(expand || media, v.resource, posterLoaded ? posterUrl : null, v.path || "视频", {
+        position: currentPos,
+        dimensions,
+        autoplay: wasPlaying || currentPos === 0,
+        onStop(time) {
+          if (retired || token !== popupToken) return;
+          const nextTime = Number.isFinite(time) && time > 0 ? time : 0;
+          view.mediaTime = nextTime; view.mediaVersion = v.fileVersion;
+          if (nextTime > 0) {
+            previewFrameAtZero = false;
+            previewSeekPending = false;
+            // 仅在页内视频已解码出可用帧（readyState >= 2）后再标记已开播，避免未解码前隐藏封面变纯黑屏或屏蔽 remembered 进度。
+            if (media.readyState >= 2) hasStartedPlayback = true;
+          }
+          if (!suspended && media.readyState >= 1) {
+            media.currentTime = Math.min(nextTime, Number.isFinite(media.duration) ? media.duration : nextTime);
+          } else if (nextTime > 0 && !suspended && visible() && media.readyState < 1) {
+            // 仅在标签仍可见且页内尚未加载元数据时触发静帧解码，避免切走隐藏标签时引发短暂多余的 media.load()。
+            requestMetadataPreview();
+          }
+          syncControls();
+        },
+        onFailure: code => probeMediaFailure(code).then(reason => reason || ""),
+        onClose() {
+          if (token !== activePopupToken) return;
+          activePreview = null;
+          activePopupToken = 0;
+          if (popupOpening) {
+            closedByOnClose = true;
+            return;
+          }
+          if (!retired && suspended && visible()) load();
+          else syncControls();
         }
-        if (!suspended && media.readyState >= 1) {
-          media.currentTime = Math.min(nextTime, Number.isFinite(media.duration) ? media.duration : nextTime);
-        } else if (nextTime > 0 && !suspended && visible() && media.readyState < 1) {
-          // 仅在标签仍可见且页内尚未加载元数据时触发静帧解码，避免切走隐藏标签时引发短暂多余的 media.load()。
-          requestMetadataPreview();
+      }) || null;
+    } finally {
+      popupOpening = false;
+      if (opened && activePopupToken === token && !retired && visible()) {
+        activePreview = opened;
+      } else {
+        const shouldRestore = activePopupToken === token || closedByOnClose;
+        if (activePopupToken === token) {
+          activePreview = null;
+          activePopupToken = 0;
         }
-        syncControls();
-      },
-      onFailure: code => probeMediaFailure(code).then(reason => reason || ""),
-      onClose() { activePreview = null; syncControls(); }
-    }) || null;
+        if (opened && !closedByOnClose) opened.close?.();
+        if (shouldRestore && !retired && !activePreview && suspended && visible()) load();
+      }
+    }
   };
   if (video) {
     posterImg.onload = () => {
@@ -760,8 +806,11 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   resizeObserver.observe(viewport); resize(); syncControls();
   const visibility = () => {
     if (retired) return;
-    if (visible()) load();
-    else if (!suspended) unload();
+    if (visible()) {
+      if (!popupOpening && !activePreview) load();
+    } else if (!suspended || activePreview || popupOpening) {
+      unload();
+    }
   };
   const watcher = new MutationObserver(visibility);
   for (let element = body; element; element = element.parentElement)

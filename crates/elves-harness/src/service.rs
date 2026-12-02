@@ -1418,9 +1418,9 @@ pub async fn run() -> anyhow::Result<()> {
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(state);
-    let server = axum_server::from_tcp(listener)?
-        .handle(handle)
-        .serve(router.into_make_service());
+    let mut server_builder = axum_server::from_tcp(listener)?.handle(handle);
+    super::configure_http_server(&mut server_builder);
+    let server = server_builder.serve(router.into_make_service());
     // Harness 只建立本机工作区；本地代理由 Elves/管理器单独拉起并通过锁文件复用，
     // 不能把代理监视器嵌入 Harness 生命周期，否则 Harness 退出会误停独立代理。
     let controller = super::shared_controller()?;

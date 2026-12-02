@@ -144,19 +144,18 @@ impl Side {
     }
 }
 
-pub(super) async fn context(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+pub(super) async fn context_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
     // 新建会话只读取所选项目的真实分支；继续由原生项目身份确定目录，不接受客户端传入 cwd。
-    let cwd = super::workspace_context(&state, &payload, &authorization).await?;
+    let cwd = super::workspace_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let root = resolve_workspace_root(cwd, &authorization).await?;
         let git = branch_metadata(&root, &authorization).await;
@@ -168,15 +167,23 @@ pub(super) async fn context(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(no_store(result))
+    Ok(result)
 }
 
-pub(super) async fn changes(
+pub(super) async fn context(
     State(state): State<WebState>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
     let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(context_value(&state, device, payload).await?))
+}
+
+pub(super) async fn changes_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     authorization
         .check()
@@ -188,7 +195,7 @@ pub(super) async fn changes(
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(ApiError::new(400, "多仓库读取选项无效")),
     };
-    let cwd = super::workspace_context(&state, &payload, &authorization).await?;
+    let cwd = super::workspace_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (live, fresh) = live_options(&payload)?;
         if live {
@@ -227,7 +234,16 @@ pub(super) async fn changes(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(no_store(result))
+    Ok(result)
+}
+
+pub(super) async fn changes(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(changes_value(&state, device, payload).await?))
 }
 
 async fn read_changes(
@@ -270,12 +286,11 @@ fn live_revision_payload(mut result: Value, revision: Option<&str>) -> Result<Va
     Ok(result)
 }
 
-pub(super) async fn change(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+pub(super) async fn change_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     authorization
         .check()
@@ -301,7 +316,7 @@ pub(super) async fn change(
         .filter(|section| matches!(*section, "staged" | "unstaged" | "untracked"))
         .ok_or_else(|| ApiError::new(400, "变更分区无效"))?
         .to_owned();
-    let cwd = super::workspace_context(&state, &payload, &authorization).await?;
+    let cwd = super::workspace_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (live, fresh) = live_options(&payload)?;
         let live_root = if live {
@@ -358,7 +373,32 @@ pub(super) async fn change(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(no_store(result))
+    Ok(result)
+}
+
+pub(super) async fn change(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(change_value(&state, device, payload).await?))
+}
+
+pub(super) async fn files_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    browse_workspace_value(state, device, payload, false).await
+}
+
+pub(super) async fn file_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    browse_workspace_value(state, device, payload, true).await
 }
 
 pub(super) async fn files(
@@ -366,7 +406,8 @@ pub(super) async fn files(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
-    browse_workspace(state, headers, payload, false).await
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(browse_workspace_value(&state, device, payload, false).await?))
 }
 
 pub(super) async fn file(
@@ -374,7 +415,8 @@ pub(super) async fn file(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
-    browse_workspace(state, headers, payload, true).await
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(browse_workspace_value(&state, device, payload, true).await?))
 }
 
 pub(super) async fn open_browser(
@@ -588,13 +630,12 @@ pub(super) async fn view(
     Ok(response)
 }
 
-async fn browse_workspace(
-    state: WebState,
-    headers: HeaderMap,
+async fn browse_workspace_value(
+    state: &WebState,
+    device: crate::Device,
     payload: Value,
     content: bool,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     authorization
         .check()
@@ -613,7 +654,7 @@ async fn browse_workspace(
     if payload.get("query").is_some_and(|value| !value.is_string()) || query.len() > 256 {
         return Err(ApiError::new(400, "文件搜索条件无效"));
     }
-    let (cwd, context) = super::workspace_file_context(&state, &payload, &authorization).await?;
+    let (cwd, context) = super::workspace_file_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (root, path) =
             resolve_file_target(cwd, &context, requested, !content, &authorization).await?;
@@ -648,7 +689,7 @@ async fn browse_workspace(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(no_store(revision_payload(result, revision)?))
+    revision_payload(result, revision)
 }
 
 fn display_project_path(path: &Path) -> String {

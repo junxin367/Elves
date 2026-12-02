@@ -184,12 +184,11 @@ pub(in crate::workspace) async fn resolve(
     resolve_file_target(cwd, &ctx, path, false, auth).await
 }
 
-pub(crate) async fn read(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(mut base): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = crate::authorized(&state, &headers).await?;
+pub(crate) async fn read_value(
+    state: &WebState,
+    device: crate::Device,
+    mut base: Value,
+) -> Result<Value, ApiError> {
     let auth = state.controller.authorization(device, None);
     auth.check().await.map_err(crate::authorization_error)?;
     let obj = base
@@ -221,7 +220,7 @@ pub(crate) async fn read(
     }
     let revision = requested_revision(&base)?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) = resolve(&state, &base, &auth).await?;
+        let (root, path) = resolve(state, &base, &auth).await?;
         let branch_dir = root.join(&path).parent().unwrap_or(&root).to_path_buf();
         let scope = (root.clone(), path.clone());
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。
@@ -240,7 +239,7 @@ pub(crate) async fn read(
         .map_err(|_| ApiError::new(503, "文件预览任务失败"))??;
         let mut value = value;
         if matches!(value["kind"].as_str(), Some("media" | "picture")) {
-            let id = media::register(&state, &auth, &base, scope, &value)?;
+            let id = media::register(state, &auth, &base, scope, &value)?;
             value["resource"] = json!(format!("/api/workspace/media/{id}"));
             if value["kind"] == "media"
                 && value["mime"]
@@ -256,5 +255,14 @@ pub(crate) async fn read(
     .await
     .map_err(|_| ApiError::new(504, "文件读取超时"))??;
     auth.check().await.map_err(crate::authorization_error)?;
-    Ok(no_store(revision_payload(result, revision)?))
+    revision_payload(result, revision)
+}
+
+pub(crate) async fn read(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(base): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = crate::authorized(&state, &headers).await?;
+    Ok(no_store(read_value(&state, device, base).await?))
 }

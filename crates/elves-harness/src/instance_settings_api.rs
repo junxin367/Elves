@@ -1301,14 +1301,12 @@ pub(super) fn update_claude_api_config_text(
     Ok(json_output(text, &document))
 }
 
-/// 本机桌面端专属的会话实例 API 设置读写接口（`/api/settings/instance-api`）。
-/// 远程网页、PWA 与 Android 一律返回 403，确保 API Key 和 API 配置不跨出本机边界。
-pub(crate) async fn api_settings(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = crate::authorized(&state, &headers).await?;
+async fn api_settings_inner(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     if !state.desktop || device.key_id != crate::desktop::DEVICE_KEY_ID {
         return Err(ApiError::new(403, "会话实例 API 设置仅限 Elves 本机客户端使用"));
     }
@@ -1321,6 +1319,9 @@ pub(crate) async fn api_settings(
         "save" => true,
         _ => return Err(ApiError::new(400, "API 设置操作无效")),
     };
+    if write && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持修改 API 设置"));
+    }
     if write && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -1528,12 +1529,12 @@ pub(crate) async fn api_settings(
         .map(|(model, context)| json!({"model": model, "context": context}))
         .collect::<Vec<_>>();
     let connection = connection_view(
-        &state,
+        state,
         instance,
         &target,
         &document,
         pref_entry,
-        desktop_api_writable(&state, &device),
+        desktop_api_writable(state, &device),
         false,
         false,
     )
@@ -1560,5 +1561,25 @@ pub(crate) async fn api_settings(
         response["authMode"] = auth_mode;
         response["mappings"] = mappings;
     }
+    Ok(response)
+}
+
+pub(crate) async fn api_settings_read_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    api_settings_inner(state, device, payload, true).await
+}
+
+/// 本机桌面端专属的会话实例 API 设置读写接口（`/api/settings/instance-api`）。
+/// 远程网页、PWA 与 Android 一律返回 403，确保 API Key 和 API 配置不跨出本机边界。
+pub(crate) async fn api_settings(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = crate::authorized(&state, &headers).await?;
+    let response = api_settings_inner(&state, device, payload, false).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
 }

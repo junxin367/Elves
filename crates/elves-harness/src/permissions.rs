@@ -638,12 +638,12 @@ fn updated_config(backend: &str, text: &str, settings: &Value) -> Result<String,
     }
 }
 
-pub(super) async fn settings(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+async fn settings_inner(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     let instance = payload["instanceId"]
         .as_str()
         .filter(|value| !value.is_empty() && value.len() <= 160)
@@ -653,6 +653,9 @@ pub(super) async fn settings(
         "save" => true,
         _ => return Err(ApiError::new(400, "权限配置操作无效")),
     };
+    if write && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持修改权限配置"));
+    }
     if write && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -707,22 +710,18 @@ pub(super) async fn settings(
             .map_err(super::authorization_error)?;
         let (settings_epoch, instance_revision) =
             state.controller.shared_settings.instance_version();
-        return Ok((
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({
-                "ok": true,
-                "instanceId": instance,
-                "backend": "antigravity",
-                "settingsEpoch": settings_epoch,
-                "instanceRevision": instance_revision,
-                "path": "Elves 实例偏好（默认权限模式）",
-                "revision": revision,
-                "settings": { "permissionMode": mode },
-                "supportedModes": ANTIGRAVITY_MODES,
-                "readOnly": state.settings.read_only
-            })),
-        )
-            .into_response());
+        return Ok(json!({
+            "ok": true,
+            "instanceId": instance,
+            "backend": "antigravity",
+            "settingsEpoch": settings_epoch,
+            "instanceRevision": instance_revision,
+            "path": "Elves 实例偏好（默认权限模式）",
+            "revision": revision,
+            "settings": { "permissionMode": mode },
+            "supportedModes": ANTIGRAVITY_MODES,
+            "readOnly": state.settings.read_only
+        }));
     }
     let supported_modes = match &target.claude_config {
         Some(config) => Some(claude_modes(config).await),
@@ -764,17 +763,31 @@ pub(super) async fn settings(
         .await
         .map_err(super::authorization_error)?;
     let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "ok":true, "instanceId":instance, "backend":target.backend,
-            "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,
-            "path":target.display, "revision":revision, "settings":settings,
-            "supportedModes":supported_modes,
-            "readOnly":state.settings.read_only
-        })),
-    )
-        .into_response())
+    Ok(json!({
+        "ok":true, "instanceId":instance, "backend":target.backend,
+        "settingsEpoch":settings_epoch,"instanceRevision":instance_revision,
+        "path":target.display, "revision":revision, "settings":settings,
+        "supportedModes":supported_modes,
+        "readOnly":state.settings.read_only
+    }))
+}
+
+pub(super) async fn settings_read_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    settings_inner(state, device, payload, true).await
+}
+
+pub(super) async fn settings(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    let value = settings_inner(&state, device, payload, false).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
 fn claude_recap_config(text: &str) -> Result<Value, ApiError> {
@@ -863,12 +876,12 @@ pub(super) async fn initialize_claude_recaps(
     results
 }
 
-pub(super) async fn claude_recap_settings(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+async fn claude_recap_settings_inner(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     let instance = payload["instanceId"]
         .as_str()
         .filter(|value| !value.is_empty() && value.len() <= 160)
@@ -878,6 +891,9 @@ pub(super) async fn claude_recap_settings(
         "save" => true,
         _ => return Err(ApiError::new(400, "回顾配置操作无效")),
     };
+    if write && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持修改回顾配置"));
+    }
     if write && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -922,16 +938,30 @@ pub(super) async fn claude_recap_settings(
         .await
         .map_err(super::authorization_error)?;
     // 原生未配置时默认开启；返回值只包含这一项配置，不能将整个配置文件或凭据返回网页。
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "ok":true, "instanceId":instance, "backend":"claude",
-            "enabled":document["awaySummaryEnabled"].as_bool().unwrap_or(true),
-            "explicit":document.get("awaySummaryEnabled").is_some(),
-            "revision":revision, "readOnly":state.settings.read_only
-        })),
-    )
-        .into_response())
+    Ok(json!({
+        "ok":true, "instanceId":instance, "backend":"claude",
+        "enabled":document["awaySummaryEnabled"].as_bool().unwrap_or(true),
+        "explicit":document.get("awaySummaryEnabled").is_some(),
+        "revision":revision, "readOnly":state.settings.read_only
+    }))
+}
+
+pub(super) async fn claude_recap_read_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    claude_recap_settings_inner(state, device, payload, true).await
+}
+
+pub(super) async fn claude_recap_settings(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    let value = claude_recap_settings_inner(&state, device, payload, false).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
 /// 用户要求与 Codex App 权限行为保持一致；“帮我批准”交给原生自动审核，不能退化为人工审批或完全访问。

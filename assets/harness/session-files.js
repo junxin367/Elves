@@ -1,4 +1,4 @@
-import { requestRemote } from "./channels.js";
+import { measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "./channels.js";
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
@@ -822,19 +822,60 @@ export function mountSessionFiles({
     const timer = setTimeout(() => controller.abort(new DOMException("读取超时", "TimeoutError")), 45000);
     const current = () => !disposed && owner === contextKey && authorization === authorizationKey && !controller.signal.aborted;
     try {
-    const value = await request(`/api/workspace/${enhanced ? "preview" : kind}`, {
-        method: "POST", credentials: "same-origin", redirect: "error", signal: controller.signal,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...target, path,
-          ...(enhanced && windowRequest ? {window:windowRequest} : {}),
-          ...(kind === "files" && normalizedQuery ? { query: normalizedQuery } : {}),
-          ...(cached ? { ifRevision: cached.revision } : {}) })
-      }, async response => {
-        const result = await response.json();
-        if (!response.ok || result?.ok !== true)
-          throw Object.assign(new Error(result?.message || result?.error || `读取失败（HTTP ${response.status}）`), { code: response.status });
-        return result;
-      });
+      const endpoint = `/api/workspace/${enhanced ? "preview" : kind}`;
+      const payloadObject = { ...target, path,
+        ...(enhanced && windowRequest ? {window:windowRequest} : {}),
+        ...(kind === "files" && normalizedQuery ? { query: normalizedQuery } : {}),
+        ...(cached ? { ifRevision: cached.revision } : {}) };
+      let value = null;
+      let wsFallbackOrigin = null;
+      // 工作区文件树与预览（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用已连通的 /api/events/ws 快车道，
+      // 避免与发消息 POST 及视频分片抢占 HTTP/1.1 6 并发池；断连/429/413/次通道异常时平滑回落 HTTP。
+      if ((request === requestRemote || request?.readOverWs === true) && typeof requestReadOverWs === "function") {
+        try {
+          const rpc = await requestReadOverWs(endpoint.slice("/api/".length), payloadObject, controller.signal);
+          if (rpc) {
+            if (rpc.status >= 200 && rpc.status < 300) {
+              if (rpc.body?.ok !== true) {
+                throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `读取失败（HTTP ${rpc.status}）`), {
+                  code: rpc.status,
+                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+                });
+              }
+              value = rpc.body;
+            } else {
+              const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
+              const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel)
+                || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+              if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
+              if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
+                throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `读取失败（HTTP ${rpc.status}）`), {
+                  code: rpc.status,
+                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+                });
+              }
+            }
+          }
+        } catch (wsError) {
+          if (!wsError?.wsTransportUnavailable || controller.signal.aborted) throw wsError;
+          if (wsError.secondaryChannel && wsError.origin) wsFallbackOrigin = wsError.origin;
+        }
+      }
+      if (value === null) {
+        if (!current()) throw new DOMException("已取消", "AbortError");
+        const httpMeasurements = wsFallbackOrigin && typeof measurementsExcludingOrigin === "function"
+          ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
+        value = await request(endpoint, {
+          method: "POST", credentials: "same-origin", redirect: "error", signal: controller.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payloadObject)
+        }, async response => {
+          const result = await response.json();
+          if (!response.ok || result?.ok !== true)
+            throw Object.assign(new Error(result?.message || result?.error || `读取失败（HTTP ${response.status}）`), { code: response.status });
+          return result;
+        }, httpMeasurements);
+      }
       if (!current()) throw new DOMException("已取消", "AbortError");
       if (!revisionValid(value.revision) || typeof value.root !== "string") throw new Error("文件响应格式无效");
       if (value.notModified === true) {

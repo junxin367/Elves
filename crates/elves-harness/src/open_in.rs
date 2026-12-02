@@ -265,13 +265,12 @@ async fn wsl_session(
     Ok(session)
 }
 
-pub(super) async fn targets(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
-    if !available(&state, &device) {
+pub(super) async fn targets_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    if !available(state, &device) {
         return Err(ApiError::new(403, DESKTOP_ONLY));
     }
     let authorization = state.controller.authorization(device, None);
@@ -280,10 +279,10 @@ pub(super) async fn targets(
         .await
         .map_err(super::authorization_error)?;
     let identity = identity(&payload, false)?;
-    let (root, metadata) = super::workspace_file_context(&state, &identity, &authorization).await?;
+    let (root, metadata) = super::workspace_file_context(state, &identity, &authorization).await?;
     let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
     let include_default_app = cfg!(windows) && identity["threadId"].is_string() && file.is_some();
-    let (wsl_session, occupancy) = match wsl_session(&state, &identity, &metadata).await? {
+    let (wsl_session, occupancy) = match wsl_session(state, &identity, &metadata).await? {
         Some((session, occupancy)) => (Some(session), Some(occupancy)),
         None => (None, None),
     };
@@ -329,7 +328,16 @@ pub(super) async fn targets(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(response(result))
+    Ok(result)
+}
+
+pub(super) async fn targets(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(response(targets_value(&state, device, payload).await?))
 }
 
 pub(super) async fn open(

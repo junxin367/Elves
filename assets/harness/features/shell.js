@@ -4,7 +4,7 @@ import {
   handleComposerImagePaste, handleComposerLocalPaste, handleComposerLocalPasteShortcut,
   mountComposerAttachments, openVideoPreview, pasteComposerFromContextMenu
 } from "../attachments.js";
-import { prepareRemoteTunnelAccess, remoteChannelRoutes, requestRemote } from "../channels.js";
+import { measurementsExcludingOrigin, prepareRemoteTunnelAccess, remoteChannelRoutes, requestRemote } from "../channels.js";
 import { createWidthScrollAnchor } from "../markdown.js";
 import { permissionOptions } from "../permissions.js";
 import { isAndroidContainer, openAndroidBrowser, postPlatformMessage } from "../platform.js";
@@ -530,10 +530,28 @@ export function shell() {
       canCreateSide:!creating && thread?.id===selectedId && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly(),
       projectId: creationProject, readOnly: threadReadOnly(), cacheScope: privateInputScope(session) }),
     cache: workspaceViewCache,
-    request: (path, options, consume) => {
-      const measurements = currentChannelMeasurements();
+    // 标记 readOverWs: true 让 session-files.js / session-tools.js 在生产环境启用 Read-Over-WS，
+    // 同时透传第 4 参 measurementsOverride，仅对本次显式失败的 excludedOrigins 标脏并排脏，
+    // 防止克隆自 channels.js 的陈旧 unavailable 项误把恢复中的 primary 重标脏并顶掉在途探活。
+    request: Object.assign((path, options, consume, measurementsOverride = null) => {
+      const excludedOrigins = Array.isArray(measurementsOverride?.excludedOrigins)
+        ? measurementsOverride.excludedOrigins.filter(origin => typeof origin === "string" && origin)
+        : Array.isArray(measurementsOverride)
+          ? measurementsOverride
+              .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
+              .map(item => item.origin)
+          : [];
+      const base = currentChannelMeasurements();
+      for (const origin of excludedOrigins) {
+        markMessageChannelUnavailable(origin, base);
+      }
+      const latest = currentChannelMeasurements();
+      const measurements = excludedOrigins.reduce(
+        (acc, origin) => measurementsExcludingOrigin(origin, acc),
+        latest
+      );
       return requestRemote(path, options, consume, measurements, origin => markMessageChannelUnavailable(origin, measurements));
-    },
+    }, { readOverWs: true }),
     beforeOpen: ({keepMenu=false}={}) => { if(!keepMenu)sessionMenu?.close(); closePopup(); closeComposerMenus(); closeMobileSidebar({ focus: false }); },
     onUnauthorized: requireAuthentication,
     onSideThreadRead: threadId => {

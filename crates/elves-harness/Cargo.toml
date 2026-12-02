@@ -12,7 +12,7 @@ elves-data = { path = "../elves-data" }
 aes-gcm.workspace = true
 anyhow.workspace = true
 async-trait = "0.1"
-axum = { version = "0.8", features = ["json", "tokio", "http1", "ws", "multipart"], default-features = false }
+axum = { version = "0.8", features = ["json", "tokio", "http1", "http2", "ws", "multipart"], default-features = false }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"], default-features = false }
 base64.workspace = true
 calamine = { version = "0.38", default-features = false }
@@ -23,6 +23,7 @@ directories.workspace = true
 flate2.workspace = true
 futures-util = "0.3"
 fs2.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"], default-features = false }
 if-addrs.workspace = true
 image.workspace = true
 notify = "8.2"
@@ -74,6 +75,9 @@ windows = { version = "0.58", features = [
 [dev-dependencies]
 # 对端单元测试用虚拟时间推进回执超时和空闲回收，不依赖真实等待。
 tokio = { workspace = true, features = ["test-util"] }
+# 用于端到端验证 axum_server HTTP/2（仅带 :authority 伪头无 Host 头）与多路复用。
+hyper = { version = "1", features = ["client", "http2"] }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

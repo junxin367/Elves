@@ -12,6 +12,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use super::{ApiError, HarnessController, LoadedImage, WebState};
 
 const MAX_VIDEOS: usize = 512;
+// 开放式 Range（bytes=start-）单次 206 响应封顶 4 MiB：
+// 防止 Chromium/WebView2 播放或暂停视频时对整文件长流施加 TCP 零窗口反压，长期钉死 HTTP/1.1 6 并发池槽位，
+// 同时避免远程模式每设备 2 路媒体 Semaphore 槽位在暂停态被长期占满触发假 429；显式闭区间与后缀 Range 保持原样。
+pub(crate) const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const FALLBACK_POSTER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="144" viewBox="0 0 256 144"><rect width="256" height="144" rx="12" fill="#252830"/><circle cx="128" cy="72" r="27" fill="#444956"/><path d="m121 57 23 15-23 15z" fill="#fff"/></svg>"##;
 
 #[derive(Clone)]
@@ -186,10 +190,13 @@ pub(super) async fn content(
             .is_none_or(|value| value == etag.as_str())
     });
     let parsed = range.map(|value| {
-        value
-            .to_str()
-            .ok()
-            .and_then(|value| byte_range(value, size))
+        value.to_str().ok().and_then(|value| {
+            if method == Method::HEAD {
+                byte_range(value, size)
+            } else {
+                bounded_byte_range(value, size, MAX_OPEN_RANGE_CHUNK_BYTES)
+            }
+        })
     });
     if parsed == Some(None) {
         return Ok((
@@ -263,6 +270,22 @@ pub(super) async fn content(
 }
 
 pub(crate) fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    byte_range_inner(value, size, None)
+}
+
+pub(crate) fn bounded_byte_range(
+    value: &str,
+    size: u64,
+    max_open_chunk: u64,
+) -> Option<(u64, u64)> {
+    byte_range_inner(value, size, (max_open_chunk > 0).then_some(max_open_chunk))
+}
+
+fn byte_range_inner(
+    value: &str,
+    size: u64,
+    max_open_chunk: Option<u64>,
+) -> Option<(u64, u64)> {
     let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
     let decimal = |value: &str| -> Option<u64> {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -279,7 +302,10 @@ pub(crate) fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
     }
     let start = decimal(start)?;
     let end = if end.is_empty() {
-        size - 1
+        match max_open_chunk {
+            Some(limit) => start.saturating_add(limit.saturating_sub(1)).min(size - 1),
+            None => size - 1,
+        }
     } else {
         decimal(end)?.min(size - 1)
     };
@@ -509,5 +535,50 @@ fn extract_windows_thumbnail(path: &FsPath, max_edge: i32) -> Option<LoadedImage
             bytes: encoded.into_inner(),
             mime: "image/webp",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_byte_range_caps_open_ended_range_only() {
+        let size = 20 * 1024 * 1024;
+        // 开放式 bytes=0- 封顶为 4 MiB（含端点）
+        assert_eq!(
+            bounded_byte_range("bytes=0-", size, MAX_OPEN_RANGE_CHUNK_BYTES),
+            Some((0, MAX_OPEN_RANGE_CHUNK_BYTES - 1))
+        );
+        // 尾部剩余不足 4 MiB 时只到 EOF
+        let near_end = size - 2 * 1024 * 1024;
+        assert_eq!(
+            bounded_byte_range(
+                &format!("bytes={near_end}-"),
+                size,
+                MAX_OPEN_RANGE_CHUNK_BYTES
+            ),
+            Some((near_end, size - 1))
+        );
+        // 小文件开放式 Range 不越界
+        let small = 2 * 1024 * 1024;
+        assert_eq!(
+            bounded_byte_range("bytes=0-", small, MAX_OPEN_RANGE_CHUNK_BYTES),
+            Some((0, small - 1))
+        );
+        // 显式闭区间与后缀 Range 保持调用方精确请求范围不被截断
+        assert_eq!(
+            bounded_byte_range("bytes=0-10485759", size, MAX_OPEN_RANGE_CHUNK_BYTES),
+            Some((0, 10_485_759))
+        );
+        assert_eq!(
+            bounded_byte_range("bytes=-1024", size, MAX_OPEN_RANGE_CHUNK_BYTES),
+            Some((size - 1024, size - 1))
+        );
+        // 越界仍返回 None 触发 416
+        assert_eq!(
+            bounded_byte_range(&format!("bytes={size}-"), size, MAX_OPEN_RANGE_CHUNK_BYTES),
+            None
+        );
     }
 }

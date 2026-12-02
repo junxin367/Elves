@@ -1,4 +1,4 @@
-import { requestRemote } from "./channels.js";
+import { measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "./channels.js";
 import { createWorkspaceBranch, createWorkspaceLocation, displayWorkspaceName, displayWorkspacePath, mountPreviewControlsScroll, mountSessionFiles, setWorkspaceBranch } from "./session-files.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { isAndroidContainer } from "./platform.js";
@@ -1178,6 +1178,44 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     };
     try {
       ensureCurrent();
+      let wsFallbackOrigin = null;
+      const wsAction = ["/api/workspace/changes", "/api/workspace/change"].includes(path)
+        ? path.slice("/api/".length) : null;
+      // 变更列表与差异读取（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用 /api/events/ws 快车道，避免与聊天及媒体争抢 HTTP/1.1 连接池。
+      if (wsAction && (transport === requestRemote || transport?.readOverWs === true) && typeof requestReadOverWs === "function") {
+        try {
+          const rpc = await requestReadOverWs(wsAction, body, controller.signal);
+          ensureCurrent();
+          if (rpc) {
+            if (rpc.status >= 200 && rpc.status < 300) {
+              if (rpc.body?.ok === false) {
+                throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
+                  code: rpc.status,
+                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+                });
+              }
+              return rpc.body;
+            }
+            const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
+            const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel)
+              || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+            if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
+            if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
+              throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
+                code: rpc.status,
+                ...(rpc.secondaryChannel ? { secondaryChannel: true } : {})
+              });
+            }
+          }
+        } catch (wsError) {
+          if (!wsError?.wsTransportUnavailable || controller.signal.aborted) throw wsError;
+          if (wsError.secondaryChannel && wsError.origin) wsFallbackOrigin = wsError.origin;
+        }
+      }
+      // WS 断连或返回 null 回落 HTTP 前再次核对当前授权归属，防止切换授权瞬间沿旧上下文发起 HTTP 请求。
+      ensureCurrent();
+      const httpMeasurements = wsFallbackOrigin && typeof measurementsExcludingOrigin === "function"
+        ? measurementsExcludingOrigin(wsFallbackOrigin) : undefined;
       return await transport(path, {
         method: "POST", credentials: "same-origin", redirect: "error",
         headers: { "Content-Type": "application/json" },
@@ -1195,7 +1233,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
         if (!response.ok || result?.ok === false)
           throw Object.assign(new Error(result?.message || result?.error || `请求失败（HTTP ${response.status}）`), { code: response.status });
         return result;
-      });
+      }, httpMeasurements);
     } catch (error) {
       if (error.code === 401 && !error.secondaryChannel) { forgetAuthorization(); onUnauthorized?.(); }
       if (timedOut) throw new Error("服务响应超时，请检查电脑端服务后重试。");

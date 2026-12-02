@@ -388,15 +388,16 @@ async fn resolve_target_engine(
     Err(ApiError::new(400, "提示词优化仅支持 Codex 或 Claude 实例"))
 }
 
-pub(super) async fn settings(
-    axum::extract::State(state): axum::extract::State<WebState>,
-    headers: axum::http::HeaderMap,
-    axum::Json(payload): axum::Json<Value>,
-) -> Result<axum::response::Response, ApiError> {
-    use axum::response::IntoResponse;
-
-    let device = super::authorized(&state, &headers).await?;
+async fn settings_inner(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     let writing = payload.get("settings").is_some();
+    if writing && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持修改提示词优化设置"));
+    }
     if writing && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -452,16 +453,32 @@ pub(super) async fn settings(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok((
-        [("Cache-Control", "no-store")],
-        axum::Json(json!({
-            "ok": true,
-            "settings": preferences,
-            "revision": preferences_revision(&preferences),
-            "defaults": PromptOptimizationSettings::default()
-        })),
-    )
-        .into_response())
+    Ok(json!({
+        "ok": true,
+        "settings": preferences,
+        "revision": preferences_revision(&preferences),
+        "defaults": PromptOptimizationSettings::default()
+    }))
+}
+
+pub(super) async fn settings_read_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    settings_inner(state, device, payload, true).await
+}
+
+pub(super) async fn settings(
+    axum::extract::State(state): axum::extract::State<WebState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+
+    let device = super::authorized(&state, &headers).await?;
+    let value = settings_inner(&state, device, payload, false).await?;
+    Ok(([("Cache-Control", "no-store")], axum::Json(value)).into_response())
 }
 
 struct Request {

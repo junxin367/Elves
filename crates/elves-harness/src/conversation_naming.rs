@@ -662,11 +662,7 @@ fn item_text(item: &Value) -> String {
         })
 }
 
-pub(super) async fn status(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+pub(super) async fn status_value(state: &WebState, device: crate::Device) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device, None);
     let status = state
         .controller
@@ -681,13 +677,18 @@ pub(super) async fn status(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(json!({
-            "ok":true,"defaults":Settings::default(),"status":status
-        })),
-    )
-        .into_response())
+    Ok(json!({
+        "ok":true,"defaults":Settings::default(),"status":status
+    }))
+}
+
+pub(super) async fn status(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    let value = status_value(&state, device).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response())
 }
 
 #[cfg(test)]

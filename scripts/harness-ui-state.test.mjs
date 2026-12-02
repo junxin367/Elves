@@ -36475,7 +36475,7 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
     // 1a) 旧版 SharedWorker（ready 不携带 rpc: true）必须安全返回 null 回落 HTTP，绝不发 { type: "rpc" } 卡死
     const oldStream = eventsClientMod.createRemoteEventStream();
     assert.equal(workerCreations.length, 1);
-    assert.equal(workerCreations[0].opts?.name, "elves-events-v3", "SharedWorker 名称必须升级到 elves-events-v3 隔离旧版");
+    assert.equal(workerCreations[0].opts?.name, "elves-events-v4", "SharedWorker 名称必须升级到 elves-events-v4 隔离旧版");
     workerCreations[0].port.onmessage({ data: { type: "ready" } });
     workerCreations[0].port.onmessage({ data: { type: "open" } });
     const legacyRes = await channelsMod.requestReadOverWs("thread", { threadId: "t1" });
@@ -36727,3 +36727,632 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
     globalThis.WebSocket = origWs;
   }
 });
+test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const channelsMod = await import(`../assets/harness/channels.js?stage1=${Date.now()}`);
+
+  const buildBinaryGzipFrame = (payloadBytes, declaredLen = payloadBytes.byteLength, magic = 0x7A, kind = 0x01) => {
+    const gz = gzipSync(payloadBytes);
+    const out = new Uint8Array(6 + gz.byteLength);
+    out[0] = magic;
+    out[1] = kind;
+    new DataView(out.buffer).setUint32(2, declaredLen, true);
+    out.set(gz, 6);
+    return out.buffer;
+  };
+
+  // 1) 正常 6 字节二进制 gzip 帧解码还原
+  const sampleObj = { method: "remote/rpcResult", id: "bin-1", status: 200, body: { ok: true, items: "中文数据".repeat(400) } };
+  const sampleBytes = new TextEncoder().encode(JSON.stringify(sampleObj));
+  const decoded = await channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes));
+  assert.deepEqual(decoded, sampleObj, "6 字节头 gzip 二进制帧必须完整解码还原");
+
+  // 2) Zip Bomb 拦截：声称 inflatedLen 小于真实解压流字节数必须立刻拒绝
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 16)),
+    /ws-binary-frame-overflow/,
+    "实际解压超过声明长度时必须触发 Zip Bomb 拦截"
+  );
+  // 声称超过 8 MiB 必须直接拒绝
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, 8 * 1024 * 1024 + 1)),
+    /ws-binary-frame-invalid-length/,
+    "超过 8 MiB 硬上限必须拒绝"
+  );
+  // 魔数/长度不匹配拒绝
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength, 0x79, 0x01)),
+    /ws-binary-frame-invalid-header/
+  );
+  await assert.rejects(
+    () => channelsMod.decodeWsBinaryJsonFrame(buildBinaryGzipFrame(sampleBytes, sampleBytes.byteLength + 10)),
+    /ws-binary-frame-length-mismatch/
+  );
+
+  // 3) WS ?bin=1 协商 + binaryType='arraybuffer' + 二进制/明文混合帧严格 FIFO 保序 + 坏二进制帧断链重连
+  const origWs = globalThis.WebSocket;
+  const origDoc = globalThis.document;
+  const origLoc = globalThis.location;
+  const origNav = globalThis.navigator;
+  const createdSockets = [];
+  class FakeWs {
+    constructor(url, protocols) {
+      this.url = String(url);
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.binaryType = "blob";
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+    addEventListener() {}
+  }
+  globalThis.WebSocket = FakeWs;
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+  let stream = null;
+  let secStream = null;
+  try {
+    channelsMod.clearRemoteChannels();
+    stream = channelsMod.createChannelEventStream();
+    const received = [];
+    stream.onmessage = ev => received.push(JSON.parse(ev.data));
+    await Promise.resolve();
+    const ws = createdSockets[0];
+    assert.ok(ws, "应建立 /api/events/ws 连接");
+    assert.ok(ws.url.includes("bin=1"), "支持 DecompressionStream 时必须协商 bin=1");
+    assert.equal(ws.binaryType, "arraybuffer", "WS 必须设置 binaryType='arraybuffer'");
+    ws.readyState = 1;
+    ws.onopen();
+
+    // 连发：第 1 帧为二进制 gzip 事件（异步解压），紧接第 2 帧为同步明文事件；必须严格按 1 -> 2 顺序投递！
+    const ev1 = { method: "remote/settingsChanged", seqMarker: 1, pad: "x".repeat(5000) };
+    const ev2 = { method: "remote/heartbeat", seqMarker: 2 };
+    ws.onmessage({ data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify(ev1))) });
+    ws.onmessage({ data: JSON.stringify(ev2) });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(
+      received.map(item => item.method),
+      ["remote/settingsChanged", "remote/heartbeat"],
+      "异步解压二进制帧后紧跟的明文帧必须排队 FIFO，不得乱序超车"
+    );
+
+    // 坏二进制帧必须触发断链重连并拒绝在途 RPC，避免挂死
+    const hangingRpc = channelsMod.requestReadOverWs("workspace/context", { projectId: "p1" });
+    ws.onmessage({ data: new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]).buffer });
+    await assert.rejects(
+      () => hangingRpc,
+      err => err?.wsTransportUnavailable === true,
+      "畸形二进制帧必须触发断链并将待定 RPC 回落 HTTP"
+    );
+    stream.close();
+    stream = null;
+
+    // 4) 次通道 WS 对不支持的只读设置动作直接返回 null 回落主通道 HTTP，支持动作正常走 WS
+    createdSockets.length = 0;
+    channelsMod.applyChannelConfiguration({
+      serverId: "44444444-4444-4444-4444-444444444444",
+      revision: 1,
+      token: "a".repeat(64),
+      secondaryEnabled: true,
+      requestRoutingVersion: 2,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["http://127.0.0.1:45223", "https://secondary.shares.zrok.io"],
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 400 },
+        { origin: "https://secondary.shares.zrok.io", status: "ready", milliseconds: 30 }
+      ]
+    });
+    secStream = channelsMod.createChannelEventStream();
+    await Promise.resolve();
+    const secWs = createdSockets[0];
+    assert.ok(secWs, "应建立次通道 WS 连接");
+    assert.ok(secWs.url.startsWith("wss://secondary.shares.zrok.io/"), "应优先选择延迟更低的次通道 WS");
+    secWs.readyState = 1;
+    secWs.onopen();
+    secWs.onmessage({ data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "44444444-4444-4444-4444-444444444444", cursor: 0 }) });
+    assert.equal(
+      await channelsMod.requestReadOverWs("settings/permissions", { instanceId: "codex:local" }),
+      null,
+      "次通道 WS 不应发送 channels::request_path 未放行的 settings/permissions"
+    );
+    assert.equal(
+      await channelsMod.requestReadOverWs("settings/instance-api", { instanceId: "codex:local" }),
+      null,
+      "次通道 WS 不应发送桌面专属 settings/instance-api"
+    );
+    assert.equal(secWs.sent.length, 0, "被次通道门禁跳过的动作不得发出无意义的 WS 帧");
+    const allowedSecRpc = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
+    assert.equal(secWs.sent.length, 1, "放行的 workspace/files 应走次通道 WS");
+    const sentSecFrame = JSON.parse(secWs.sent[0]);
+    secWs.onmessage({ data: JSON.stringify({ method: "remote/rpcResult", id: sentSecFrame.id, status: 200, body: { ok: true, files: [] } }) });
+    const secReply = await allowedSecRpc;
+    assert.equal(secReply.status, 200);
+    secStream.close();
+    secStream = null;
+  } finally {
+    stream?.close();
+    secStream?.close();
+    channelsMod.clearRemoteChannels();
+    globalThis.WebSocket = origWs;
+    globalThis.document = origDoc;
+    globalThis.location = origLoc;
+    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+  }
+
+  // 5) api.js 路由契约：/api/workspace/* 与只读 /api/settings/* 走 WS，写操作严禁走 WS
+  const apiSrc = await readFile(new URL("../assets/harness/features/api.js", import.meta.url), "utf8");
+  const wsCalls = [], httpCalls = [];
+  const apiCtx = rawVm.createContext({
+    Promise, Error, Object, Array, Set, JSON, Math, String, Number, Boolean, DOMException, TextEncoder,
+    setTimeout, clearTimeout, AbortController,
+    globalThis: { location: { pathname: "/" } },
+    session: { device: { id: "dev-stage1", createdAtMs: 1 } },
+    activateRemoteChannels() {},
+    raceRemoteRead: async (...a) => { httpCalls.push(a[0]); return { ok: true }; },
+    requestRemote: async (p, _opts, consume) => {
+      httpCalls.push(p);
+      return consume({ ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true, via: "http" }) });
+    },
+    requestReadOverWs: async (action, payload) => {
+      wsCalls.push({ action, payload });
+      return { status: 200, body: { ok: true, via: "ws", action } };
+    },
+    validateRemoteReceipt: v => v,
+    receiveDiagnosticRequest() {},
+    beginPwaForegroundWork: () => () => {},
+    requireAuthentication() {},
+    bumpReadMutationEpoch() {},
+    classifyApiPriority: () => 1,
+    getReadMutationEpoch: () => 1,
+    promoteScheduledSignal() {},
+    REQUEST_PRIORITY: { P0: 0, P1: 1, P2: 2, P3: 3 },
+    runScheduledRequest: ({ signal, run }) => run(signal, null),
+    threadActionReadOnly: () => false,
+    currentChannelMeasurements: () => [],
+    markMessageChannelUnavailable() {},
+    threadDeleted: () => false,
+    threadDeletionLocked: () => false,
+  });
+  const strippedApi = apiSrc
+    .replace(/^import[\s\S]*?;\s*$/gm, "")
+    .replace(/^export /gm, "");
+  rawVm.runInContext(strippedApi, apiCtx);
+  const r1 = await apiCtx.api("/api/workspace/context", { projectId: "p1" });
+  const r2 = await apiCtx.api("/api/settings/shared");
+  const r3 = await apiCtx.api("/api/settings/conversation-naming");
+  const r4 = await apiCtx.api("/api/settings/environments", {});
+  const r5 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local" });
+  const r6 = await apiCtx.api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
+  assert.equal(r1.via, "ws");
+  assert.equal(r2.via, "ws");
+  assert.equal(r3.via, "ws");
+  assert.equal(r4.via, "ws");
+  assert.equal(r5.via, "ws");
+  assert.equal(r6.via, "ws");
+  assert.deepEqual(
+    wsCalls.map(c => c.action),
+    ["workspace/context", "settings/shared", "settings/conversation-naming", "settings/environments", "settings/permissions", "settings/instance-api"]
+  );
+  // 写操作必须走 HTTP，不得走 WS
+  const w1 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} });
+  const w2 = await apiCtx.api("/api/settings/instructions", { instanceId: "codex:local", content: "abc" });
+  const w3 = await apiCtx.api("/api/settings/shared", { operation: "save", patch: {} });
+  const w4 = await apiCtx.api("/api/workspace/open-in", { threadId: "t1", target: "vscode" });
+  assert.equal(w1.via, "http");
+  assert.equal(w2.via, "http");
+  assert.equal(w3.via, "http");
+  assert.equal(w4.via, "http");
+  assert.equal(wsCalls.length, 6, "任何写操作均不得路由至 Read-Over-WS");
+
+  // 6) file-preview.js 真实 mountMedia 状态机验证：
+  //    (a) 点击全屏先卸载页内 src，且 document.body.classList.add("modal-open") 触发祖先 MutationObserver
+  //        以及切回浏览器页签的 visibilitychange 均不得重挂页内视频源；
+  //    (b) openVideoPreview 返回 null 或抛错时自动恢复页内视频，不假死黑屏；
+  //    (c) 旧弹窗异步 onClose 不得覆盖新弹窗句柄或误触发 load()；程序化 closePreview() 仍允许 onStop 保存进度且不触发多余 load()。
+  const origDoc2 = globalThis.document;
+  const origRO = globalThis.ResizeObserver;
+  const origMO = globalThis.MutationObserver;
+  const origFetch = globalThis.fetch;
+  try {
+    const docListeners = new Map();
+    const observers = [];
+    const makeEl = tag => {
+      const attrs = new Map();
+      const listeners = new Map();
+      const classes = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        parentElement: null,
+        hidden: false,
+        inert: false,
+        style: {},
+        isConnected: true,
+        clientWidth: 640,
+        clientHeight: 360,
+        paused: true,
+        ended: false,
+        readyState: 0,
+        currentTime: 0,
+        duration: 120,
+        videoWidth: 1280,
+        videoHeight: 720,
+        muted: false,
+        volume: 1,
+        preload: "none",
+        disabled: false,
+        value: "0",
+        max: "1",
+        textContent: "",
+        loadCalls: 0,
+        pauseCalls: 0,
+        removeSrcCalls: 0,
+        set src(val) { attrs.set("src", val); },
+        get src() { return attrs.get("src") || ""; },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        removeAttribute(k) {
+          if (k === "src") el.removeSrcCalls++;
+          attrs.delete(k);
+        },
+        addEventListener(k, fn) {
+          if (!listeners.has(k)) listeners.set(k, []);
+          listeners.get(k).push(fn);
+        },
+        removeEventListener(k, fn) {
+          if (listeners.has(k)) listeners.set(k, listeners.get(k).filter(f => f !== fn));
+        },
+        dispatch(k, ev = {}) {
+          for (const fn of [...(listeners.get(k) || [])]) fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+        },
+        append(...nodes) {
+          for (const n of nodes) {
+            if (n && typeof n === "object") { n.parentElement = el; el.children.push(n); }
+          }
+        },
+        replaceChildren(...nodes) { el.children = []; el.append(...nodes); },
+        closest(sel) {
+          for (let cur = el; cur; cur = cur.parentElement) {
+            if (sel.includes("[hidden]") && cur.hidden) return cur;
+            if (sel.includes("[inert]") && cur.inert) return cur;
+          }
+          return null;
+        },
+        contains(target) {
+          if (target === el) return true;
+          return el.children.some(c => c?.contains?.(target));
+        },
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          toggle(c, f) { if (f === undefined ? !classes.has(c) : f) classes.add(c); else classes.delete(c); },
+          contains(c) { return classes.has(c); }
+        },
+        pause() { el.paused = true; el.pauseCalls++; },
+        play() { el.paused = false; return Promise.resolve(); },
+        load() { el.loadCalls++; },
+        focus() {},
+        querySelector(sel) {
+          for (const c of el.children) {
+            if (sel === "video" && c.tagName === "VIDEO") return c;
+            if (sel === ".file-video-expand" && String(c.className || "").includes("file-video-expand")) return c;
+            const nested = c?.querySelector?.(sel);
+            if (nested) return nested;
+          }
+          return null;
+        }
+      };
+      return el;
+    };
+    const docBody = makeEl("body");
+    const host = makeEl("div");
+    docBody.append(host);
+    globalThis.document = {
+      hidden: false,
+      body: docBody,
+      createElement: tag => makeEl(tag),
+      createTextNode: text => ({ textContent: text }),
+      addEventListener(k, fn) {
+        if (!docListeners.has(k)) docListeners.set(k, []);
+        docListeners.get(k).push(fn);
+      },
+      removeEventListener(k, fn) {
+        if (docListeners.has(k)) docListeners.set(k, docListeners.get(k).filter(f => f !== fn));
+      },
+    };
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.MutationObserver = class {
+      constructor(cb) { this.cb = cb; this.targets = []; observers.push(this); }
+      observe(el) { this.targets.push(el); }
+      disconnect() { this.targets = []; }
+    };
+    globalThis.fetch = async () => ({ ok: true, status: 200 });
+
+    const fpMod = await import(`../assets/harness/file-preview.js?stage1r1=${Date.now()}`);
+    const popupCalls = [];
+    let popupBehavior = (_trigger, _res, _poster, _title, opts) => {
+      const handle = { closed: false, close() { this.closed = true; opts.onStop?.(33); opts.onClose?.(); } };
+      popupCalls.push({ opts, handle });
+      docBody.classList.add("modal-open");
+      queueMicrotask(() => {
+        for (const obs of observers) if (obs.targets.includes(docBody)) obs.cb([{ target: docBody, attributeName: "class" }]);
+      });
+      return handle;
+    };
+    const view = {};
+    const mediaSpec = {
+      kind: "media",
+      mime: "video/mp4",
+      path: "demo.mp4",
+      resource: "/api/workspace/media/" + "a".repeat(64),
+      poster: "/api/workspace/media/" + "a".repeat(64) + "/poster",
+      fileVersion: "b".repeat(64),
+      width: 1280,
+      height: 720,
+      duration: 120,
+    };
+    const disposeMedia = fpMod.mountFileMedia(mediaSpec, host, view, () => {}, (...a) => popupBehavior(...a));
+    const videoEl = host.querySelector("video");
+    const expandBtn = host.querySelector(".file-video-expand");
+    assert.ok(videoEl && expandBtn, "应渲染视频元素与全屏按钮");
+    assert.equal(videoEl.src, mediaSpec.resource);
+
+    // 模拟播放到 12 秒并点全屏
+    videoEl.readyState = 4;
+    videoEl.currentTime = 12;
+    videoEl.paused = false;
+    expandBtn.dispatch("click");
+    assert.equal(videoEl.src, "", "点击全屏时必须立刻卸载页内 video src");
+    assert.equal(popupCalls.length, 1);
+
+    // 等待 document.body.classList.add('modal-open') 触发的 MutationObserver microtask
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(videoEl.src, "", "modal-open 触发祖先 MutationObserver 后不得重挂页内 video src");
+
+    // 弹窗打开期间仅触发一次 visibilitychange (visible=true) 也不得重挂页内 src
+    for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn();
+    assert.equal(videoEl.src, "", "弹窗打开期间 visibilitychange(visible) 不得重挂页内 video src");
+
+    // 正常关闭弹窗后，应按 onStop(33) 回写进度并恢复页内 video src
+    popupCalls[0].opts.onStop(33);
+    popupCalls[0].opts.onClose();
+    assert.equal(view.mediaTime, 33, "弹窗关闭应回写停止时间");
+    assert.equal(videoEl.src, mediaSpec.resource, "弹窗关闭后应恢复页内 video src");
+
+    // (b) openVideoPreview 返回 null 时必须自动回滚恢复页内 video src，不永久挂死
+    popupBehavior = () => null;
+    expandBtn.dispatch("click");
+    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 返回 null 时必须恢复页内 video src");
+
+    // (c) 旧弹窗异步 onClose 晚到时不得清空新弹窗句柄或重挂页内视频
+    const handles = [];
+    popupBehavior = (_t, _r, _p, _name, opts) => {
+      const h = { closeCount: 0, opts, close() { this.closeCount++; } };
+      handles.push(h);
+      return h;
+    };
+    expandBtn.dispatch("click"); // 打开弹窗 1
+    assert.equal(videoEl.src, "");
+    expandBtn.dispatch("click"); // 再次触发打开弹窗 2（弹窗 1 异步 onClose 尚未触发）
+    assert.equal(handles.length, 2);
+    assert.equal(handles[0].closeCount, 1);
+    handles[0].opts.onClose(); // 旧弹窗 1 迟到 onClose
+    assert.equal(videoEl.src, "", "旧弹窗异步 onClose 不得误触发页内视频重载");
+    disposeMedia.closePreview(); // 此时应能正常关闭弹窗 2（证明句柄未被旧 onClose 清空）
+    assert.equal(handles[1].closeCount, 1, "旧弹窗 onClose 不得覆盖新弹窗句柄导致无法关闭");
+
+    // (d) Round-2 Bug 3：popupOpening 期间同步触发 onClose() 仍应恢复页内视频；
+    //     popupOpening 期间发生重入 unload()/dispose() 或变为不可见时，必须关闭返回的孤儿弹窗句柄！
+    popupBehavior = (_t, _r, _p, _name, opts) => {
+      const h = { closeCount: 0, close() { this.closeCount++; } };
+      opts.onStop?.(44);
+      opts.onClose?.();
+      return h;
+    };
+    expandBtn.dispatch("click");
+    assert.equal(view.mediaTime, 44);
+    assert.equal(videoEl.src, mediaSpec.resource, "openVideoPreview 内部同步触发 onClose 时必须在 finally 恢复页内 video src");
+
+    let orphanHandle = null;
+    popupBehavior = (_t, _r, _p, _name, _opts) => {
+      orphanHandle = { closeCount: 0, close() { this.closeCount++; } };
+      // 模拟 openVideoPreview 尚未返回前页签变为隐藏（触发 visibility()）
+      host.hidden = true;
+      for (const obs of observers) if (obs.targets.includes(host)) obs.cb([{ target: host, attributeName: "hidden" }]);
+      return orphanHandle;
+    };
+    expandBtn.dispatch("click");
+    assert.equal(orphanHandle.closeCount, 1, "popupOpening 期间页签隐藏时必须在 finally 关闭孤儿弹窗句柄");
+    assert.equal(videoEl.src, "", "隐藏页签不得恢复页内 video src");
+    host.hidden = false;
+    disposeMedia();
+  } finally {
+    globalThis.document = origDoc2;
+    globalThis.ResizeObserver = origRO;
+    globalThis.MutationObserver = origMO;
+    globalThis.fetch = origFetch;
+  }
+
+  // 7) 双通道策略对齐回归（Round-1 Bug 4 & Bug 5）+ Round-2 Bug 1 & Bug 2：
+  //    (a) v2 次通道下 /api/settings/permissions 回落 HTTP 时 supportsRequest 必须只选主通道，禁止打次通道 403；
+  //    (b) v1 (requestRoutingVersion=1) 下次通道 WS 不发送 workspace/*；
+  //    (c) 二进制帧解码成功后，业务监听抛错不得误判 binary-frame-invalid 拆掉健康 WS；
+  //    (d) Round-2 Bug 2：route-change 切走旧次通道 socketA 时，已在途异步解压的二进制 remote/streamReady 不得复活 socketA 顶掉健康 socketB；
+  //    (e) Round-2 Bug 1：shell.js 传入的包装 request 带有 readOverWs: true 且承接第 4 参 measurementsOverride。
+  const origWs2 = globalThis.WebSocket;
+  const origDoc3 = globalThis.document;
+  const origLoc3 = globalThis.location;
+  const origNav3 = globalThis.navigator;
+  const origFetch3 = globalThis.fetch;
+  const sockets3 = [];
+  const fetchedUrls3 = [];
+  class FakeWs3 {
+    constructor(url) { this.url = String(url); this.readyState = 0; this.sent = []; sockets3.push(this); }
+    send(d) { this.sent.push(d); }
+    close() { this.readyState = 3; }
+    addEventListener() {}
+  }
+  globalThis.WebSocket = FakeWs3;
+  globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+  globalThis.location = { origin: "https://primary.example.com", pathname: "/" };
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+  globalThis.fetch = async url => {
+    fetchedUrls3.push(String(url));
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ "x-codex-channel-server": "55555555-5555-5555-5555-555555555555", "content-type": "application/json" }),
+      json: async () => ({ ok: true })
+    };
+  };
+  let s3 = null, s4 = null, s5 = null;
+  try {
+    channelsMod.applyChannelConfiguration({
+      serverId: "55555555-5555-5555-5555-555555555555",
+      revision: 1,
+      token: "d".repeat(64),
+      secondaryEnabled: true,
+      requestRoutingVersion: 2,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
+      measurements: [
+        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
+        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 }
+      ]
+    });
+    await channelsMod.requestRemote("/api/settings/permissions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId: "codex:local" })
+    }, async r => r.json());
+    assert.equal(fetchedUrls3.length, 1);
+    assert.ok(fetchedUrls3[0].startsWith("https://primary.example.com/api/settings/permissions") || fetchedUrls3[0] === "/api/settings/permissions",
+      `未放行次通道的 /api/settings/permissions 必须直走主通道而非次通道，实际请求：${fetchedUrls3[0]}`);
+
+    // (b) v1 (requestRoutingVersion=1) 次通道 WS 不发送 workspace/files
+    channelsMod.applyChannelConfiguration({
+      serverId: "66666666-6666-6666-6666-666666666666",
+      revision: 1,
+      token: "e".repeat(64),
+      secondaryEnabled: true,
+      requestRoutingVersion: 1,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
+      measurements: [
+        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
+        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 }
+      ]
+    });
+    s3 = channelsMod.createChannelEventStream();
+    await Promise.resolve();
+    const wsV1 = sockets3[sockets3.length - 1];
+    wsV1.readyState = 1;
+    wsV1.onopen();
+    wsV1.onmessage({ data: JSON.stringify({ method: "remote/streamReady", channelEpoch: "66666666-6666-6666-6666-666666666666", cursor: 0 }) });
+    assert.equal(await channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" }), null,
+      "requestRoutingVersion=1 时次通道 WS 不应发送 workspace/files");
+    s3.close();
+    s3 = null;
+
+    // (c) 二进制帧解码成功后，业务监听器抛错不得误拆健康 WS
+    channelsMod.clearRemoteChannels();
+    s4 = channelsMod.createChannelEventStream();
+    let wsClosedByError = false;
+    s4.onerror = () => { wsClosedByError = true; };
+    s4.onmessage = () => { throw new Error("business-listener-boom"); };
+    await Promise.resolve();
+    const wsHealthy = sockets3[sockets3.length - 1];
+    wsHealthy.readyState = 1;
+    wsHealthy.onopen();
+    wsHealthy.onmessage({ data: buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify({ method: "remote/settingsChanged", pad: "z".repeat(5000) }))) });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(wsClosedByError, false, "业务监听异常不得被误判为 binary-frame-invalid 拆掉健康 WS");
+    assert.equal(wsHealthy.readyState, 1, "健康 WS 在业务监听抛错后必须保持打开");
+    s4.close();
+    s4 = null;
+
+    // (d) route-change 与在途异步二进制 remote/streamReady 竞态：旧 socketA 不得复活覆盖新 socketB 的 activeRpcChannel
+    channelsMod.applyChannelConfiguration({
+      serverId: "77777777-7777-7777-7777-777777777777",
+      revision: 1,
+      token: "f".repeat(64),
+      secondaryEnabled: true,
+      requestRoutingVersion: 2,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["https://primary.example.com", "https://fast-secondary.shares.zrok.io"],
+      measurements: [
+        { origin: "https://primary.example.com", status: "ready", milliseconds: 500 },
+        { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 }
+      ]
+    });
+    s5 = channelsMod.createChannelEventStream();
+    await Promise.resolve();
+    const socketA = sockets3[sockets3.length - 1];
+    assert.ok(socketA.url.startsWith("wss://fast-secondary.shares.zrok.io/"));
+    socketA.readyState = 1;
+    socketA.onopen();
+    // 投递异步解压的二进制 streamReady 给 socketA，随即立即切线至主通道 socketB
+    const readyBin = buildBinaryGzipFrame(new TextEncoder().encode(JSON.stringify({
+      method: "remote/streamReady",
+      channelEpoch: "77777777-7777-7777-7777-777777777777",
+      cursor: 0,
+      events: [],
+      pad: "r".repeat(5000)
+    })));
+    socketA.onmessage({ data: readyBin });
+    // 立刻将次通道标为不可用并切主通道，触发 route-change -> dispose(entryA)
+    channelsMod.setRemoteChannelMeasurements([
+      { origin: "https://primary.example.com", status: "ready", milliseconds: 50 },
+      { origin: "https://fast-secondary.shares.zrok.io", status: "unavailable", milliseconds: null }
+    ]);
+    const socketB = sockets3[sockets3.length - 1];
+    assert.ok(socketB !== socketA && socketB.url.startsWith("wss://primary.example.com/"), "切线后必须建立主通道 socketB");
+    socketB.readyState = 1;
+    socketB.onopen();
+    // 等待 socketA 的异步二进制解压完成，验证 socketB 上的 RPC 依然活跃且未被旧 socketA 覆盖
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const rpcOnB = channelsMod.requestReadOverWs("workspace/files", { threadId: "t1", path: "" });
+    assert.equal(socketB.sent.length, 1, "健康主通道 socketB 的 activeRpcChannel 不得被旧 socketA 迟到二进制帧顶掉");
+    const sentOnB = JSON.parse(socketB.sent[0]);
+    socketB.onmessage({ data: JSON.stringify({ method: "remote/rpcResult", id: sentOnB.id, status: 200, body: { ok: true, files: [] } }) });
+    const replyOnB = await rpcOnB;
+    assert.equal(replyOnB.status, 200);
+    s5.close();
+    s5 = null;
+
+    // (e) shell.js 生产接线契约：request 标记 readOverWs: true 并仅对 measurementsOverride.excludedOrigins 标脏，
+    //     不会把 base 中旧的 primary unavailable 重新标脏从而丢弃在途恢复探测。
+    const excludedList = channelsMod.measurementsExcludingOrigin("https://fast-secondary.shares.zrok.io", [
+      { origin: "https://primary.example.com", status: "unavailable", milliseconds: null },
+      { origin: "https://fast-secondary.shares.zrok.io", status: "ready", milliseconds: 20 }
+    ]);
+    assert.deepEqual(excludedList.excludedOrigins, ["https://fast-secondary.shares.zrok.io"],
+      "measurementsExcludingOrigin 必须仅把本次显式排除源写入不可枚举 excludedOrigins");
+    assert.equal(Object.keys(excludedList).includes("excludedOrigins"), false, "excludedOrigins 须为不可枚举属性");
+    const [shellSrc, filesSrc, toolsSrc] = await Promise.all([
+      readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+      readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+      readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    ]);
+    assert.match(shellSrc, /request:\s*Object\.assign\(\(path,\s*options,\s*consume,\s*measurementsOverride\s*=\s*null\)\s*=>[\s\S]*?measurementsOverride\?\.excludedOrigins[\s\S]*?\{\s*readOverWs:\s*true\s*\}\)/,
+      "shell.js 必须为工作区 request 标记 readOverWs: true 并优先读取 measurementsOverride.excludedOrigins 精准标脏");
+    assert.match(filesSrc, /request === requestRemote \|\| request\?\.readOverWs === true/);
+    assert.match(toolsSrc, /transport === requestRemote \|\| transport\?\.readOverWs === true/);
+  } finally {
+    s3?.close();
+    s4?.close();
+    s5?.close();
+    channelsMod.clearRemoteChannels();
+    globalThis.WebSocket = origWs2;
+    globalThis.document = origDoc3;
+    globalThis.location = origLoc3;
+    Object.defineProperty(globalThis, "navigator", { value: origNav3, configurable: true });
+    globalThis.fetch = origFetch3;
+  }
+});
+
+

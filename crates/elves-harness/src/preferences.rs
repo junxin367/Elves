@@ -456,12 +456,11 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         .clone()
 }
 
-pub(super) async fn environments(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+pub(super) async fn environments_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
     let authorization = state.controller.authorization(device.clone(), None);
     let values = detect(&state.controller.state_dir, payload["force"] == true).await;
     // 用户要求已检测到的 Claude 实例在未配置回顾时默认关闭；检测函数本身仍只读，
@@ -490,10 +489,17 @@ pub(super) async fn environments(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(response(
-        json!({"ok":true,"environments":values,"types":super::instances::TYPES,"instances":instances,
-            "claudeRecapDefaults":recap_defaults}),
-    ))
+    Ok(json!({"ok":true,"environments":values,"types":super::instances::TYPES,"instances":instances,
+        "claudeRecapDefaults":recap_defaults}))
+}
+
+pub(super) async fn environments(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(response(environments_value(&state, device, payload).await?))
 }
 
 // /mnt/<盘符> 与 WSL UNC 指向同一原生项目。只接受服务器确认的发行版，绝不放开普通网络共享。
@@ -781,13 +787,16 @@ fn save_instruction(path: &Path, content: &str, expected: &str) -> anyhow::Resul
     })
 }
 
-pub(super) async fn instructions(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+async fn instructions_inner(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     let writing = payload.get("content").is_some();
+    if writing && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持写入指令"));
+    }
     if writing && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
@@ -843,9 +852,28 @@ pub(super) async fn instructions(
         .await
         .map_err(super::authorization_error)?;
     let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
-    Ok(response(json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
+    Ok(json!({"ok":true,"instanceId":payload["instanceId"],"path":display,
         "content":text,"exists":exists,"revision":revision,
-        "settingsEpoch":settings_epoch,"instanceRevision":instance_revision})))
+        "settingsEpoch":settings_epoch,"instanceRevision":instance_revision}))
+}
+
+pub(super) async fn instructions_read_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    instructions_inner(state, device, payload, true).await
+}
+
+pub(super) async fn instructions(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(response(
+        instructions_inner(&state, device, payload, false).await?,
+    ))
 }
 
 #[cfg(test)]

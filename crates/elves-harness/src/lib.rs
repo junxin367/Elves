@@ -555,6 +555,29 @@ pub struct HarnessController {
     browser_tunnels: browser::Registry,
 }
 
+/// 统一配置本机工作区、远程网页、FRP 隧道与后台管理服务的 HTTP/1.1 与 HTTP/2 参数：
+/// 1) HTTP/1.1 keep-alive 保持 95s 请求头等待超时（高于公网隧道/反代常见 90s 空闲池阈值，避免复用连接被提前回收）；
+/// 2) HTTP/2 启用自适应流控窗口与 20s PING / 30s 超时探活，及时发现 NAT/隧道死链；
+/// 3) 不开启 RFC 8441 Extended CONNECT，保持 WebSocket 走通用 HTTP/1.1 Upgrade 兼容各类反代与隧道。
+pub(crate) fn configure_http_server<A, Acc>(server: &mut axum_server::Server<A, Acc>)
+where
+    A: axum_server::Address,
+{
+    let builder = server.http_builder();
+    builder
+        .http1()
+        .keep_alive(true)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(95));
+    builder
+        .http2()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .adaptive_window(true)
+        .keep_alive_interval(Some(Duration::from_secs(20)))
+        .keep_alive_timeout(Duration::from_secs(30))
+        .max_concurrent_streams(256);
+}
+
 impl HarnessController {
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         let storage = storage::Database::open(&state_dir)?;
@@ -1248,7 +1271,8 @@ impl HarnessController {
         let handle = axum_server::Handle::new();
         let server_handle = handle.clone();
         let controller = self.clone();
-        let server = axum_server::from_tcp(listener)?.handle(server_handle);
+        let mut server = axum_server::from_tcp(listener)?.handle(server_handle);
+        configure_http_server(&mut server);
         let server = tokio::spawn(async move {
             let _ = server
                 .serve(router.into_make_service_with_connect_info::<SocketAddr>())
@@ -1496,12 +1520,8 @@ impl HarnessController {
                 .find(|device| device.id == id)
                 .cloned();
         }
-        let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-        let token = cookies.split(';').find_map(|cookie| {
-            let (name, value) = cookie.trim().split_once('=')?;
-            (name == COOKIE_NAME).then_some(value)
-        })?;
-        if token.is_empty() || token.len() > 256 {
+        let token = cookie_value(headers, COOKIE_NAME)?;
+        if token.len() > 256 {
             return None;
         }
         let digest = hash(token);
@@ -4458,6 +4478,46 @@ impl Drop for WebSocketConnectionDiagnostic {
     }
 }
 
+/// 遵循 RFC 9113 §8.2.3 遍历全部 `cookie` 请求头并提取指定名称的非空 Cookie 值。
+/// HTTP/2 客户端常将多个 Cookie 拆分为多条独立 `cookie` 头帧，仅用 `headers.get(COOKIE)` 会漏读第 2 条及之后的会话凭证。
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, target_name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|cookie| {
+            let (name, value) = cookie.trim().split_once('=')?;
+            (name == target_name && !value.is_empty()).then_some(value)
+        })
+}
+
+/// 统一提取请求目标 Host，同时兼容 HTTP/1.1 `Host` 头与 HTTP/2 `:authority` 伪头（RFC 9112 §3.2 / RFC 9113 §8.3.1）。
+/// 出现多个 `Host` 头，或 `Host` 与 URI authority 同时存在且不一致（忽略大小写）时返回空串触发 403，防止 Host 走私。
+pub(crate) fn request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> &'a str {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let header_host = match (hosts.next(), hosts.next()) {
+        (Some(value), None) => Some(value),
+        (Some(_), Some(_)) => return "",
+        (None, _) => None,
+    };
+    let uri_authority = uri.authority().map(axum::http::uri::Authority::as_str);
+    match header_host {
+        Some(value) => {
+            let Ok(host) = value.to_str() else {
+                return "";
+            };
+            if let Some(authority) = uri_authority
+                && !host.eq_ignore_ascii_case(authority)
+            {
+                return "";
+            }
+            host
+        }
+        None => uri_authority.unwrap_or(""),
+    }
+}
+
 async fn access_boundary_response(
     State(state): State<WebState>,
     mut request: Request,
@@ -4488,11 +4548,8 @@ async fn access_boundary_response(
     }
     let static_web_asset = is_static_web_asset_path(request.uri().path());
     let side_thread_panel = request.uri().path() == "/side-thread";
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let host_owned = request_host(request.headers(), request.uri()).to_owned();
+    let host = host_owned.as_str();
     // 用户要求本机工作区独立于公网入口；只能使用自己的回环 Host，不能借公网 Host 或通道凭证进入。
     if state.desktop && host != format!("127.0.0.1:{}", state.settings.port) {
         return ApiError::new(403, "Elves 本机入口只接受本机工作区地址").into_response();
@@ -4657,6 +4714,14 @@ async fn access_boundary_response(
     }
     if !channel_request && origin.is_some_and(|origin| origin != request_origin) {
         return ApiError::new(403, "请求来源与访问地址不一致").into_response();
+    }
+    // HTTP/2 仅携带 `:authority` 伪头时，将已通过白名单校验的 host 同步到 `Host` 头，
+    // 保证下游仅接收 HeaderMap 的鉴权函数（如 desktop::authorize）在 HTTP/2 下保持一致行为。
+    if !request.headers().contains_key(header::HOST)
+        && !host.is_empty()
+        && let Ok(host_value) = HeaderValue::from_str(host)
+    {
+        request.headers_mut().insert(header::HOST, host_value);
     }
     request.extensions_mut().insert(RequestTrustContext {
         external_public,
@@ -4936,15 +5001,8 @@ async fn complete_login(
     } else {
         None
     };
-    let cookie_token = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|cookie| {
-                let (name, value) = cookie.trim().split_once('=')?;
-                (name == COOKIE_NAME && !value.is_empty() && value.len() <= 256).then_some(value)
-            })
-        });
+    let cookie_token =
+        cookie_value(&headers, COOKIE_NAME).filter(|value| value.len() <= 256);
     let cookie_hash = cookie_token.map(hash);
     let cookie_index = cookie_hash.as_ref().and_then(|digest| {
         auth.devices.iter().position(|device| {
@@ -5278,9 +5336,196 @@ async fn workspace_file_context(
 }
 
 const MAX_WS_INFLIGHT_RPCS: usize = 32;
-/// WS 只读快车道单帧 JSON 体积上限（256 KiB）：超过此阈值返回 413 引导前端无感改走 gzip HTTP，
-/// 防止数 MiB 大历史或诊断包在共享事件 WS 上造成流式输出与心跳队头阻塞。
+/// WS 明文只读快车道单帧 JSON 体积上限（256 KiB）：未开启二进制 gzip 或压缩无效时，
+/// 超过此阈值返回 413 引导前端无感改走 gzip HTTP，防止大历史或诊断包在共享事件 WS 上造成队头阻塞。
 const MAX_WS_RPC_RESPONSE_BYTES: usize = 256 * 1024;
+/// WS 二进制 gzip 帧固定 6 字节协议头：[0x7A][0x01][inflatedLen u32 LE] + RFC 1952 gzip 流。
+/// 前端解压前先按 inflatedLen 做 8 MiB Zip Bomb 硬拦截，解压后严格核对字节总数一致。
+const WS_BINARY_GZIP_MAGIC: u8 = 0x7A;
+const WS_BINARY_GZIP_KIND_JSON: u8 = 0x01;
+const WS_BINARY_GZIP_HEADER_LEN: usize = 6;
+/// 启用二进制 gzip 帧时的压缩门槛（4 KiB）：小帧保持明文 JSON 零解压开销，4 KiB 及以上使用 fast gzip。
+const WS_GZIP_THRESHOLD_BYTES: usize = 4 * 1024;
+/// WS 二进制 gzip 帧压缩后单帧线上传输上限（1 MiB）：硬封顶防止触发 WS 1009 Message Too Big 震断共享连接。
+const MAX_WS_RPC_WIRE_BYTES: usize = 1024 * 1024;
+/// WS 二进制 gzip 帧允许压缩/解压的最大明文 JSON 长度（8 MiB，两端对齐）。
+const MAX_WS_UNCOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WsOutboundFrame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl WsOutboundFrame {
+    fn into_ws_message(self) -> WebSocketMessage {
+        match self {
+            Self::Text(text) => WebSocketMessage::Text(text.into()),
+            Self::Binary(bytes) => WebSocketMessage::Binary(bytes.into()),
+        }
+    }
+}
+
+fn ws_gzip_disabled() -> bool {
+    std::env::var("ELVES_DISABLE_WS_GZIP").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn ws_accepts_binary_gzip(uri: &Uri) -> bool {
+    uri.query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "bin=1"))
+}
+
+fn encode_ws_json_frame(text: String, allow_binary_gzip: bool) -> WsOutboundFrame {
+    if !allow_binary_gzip
+        || text.len() < WS_GZIP_THRESHOLD_BYTES
+        || text.len() > MAX_WS_UNCOMPRESSED_BYTES
+    {
+        return WsOutboundFrame::Text(text);
+    }
+    let inflated_len = text.len() as u32;
+    let mut framed = Vec::with_capacity(WS_BINARY_GZIP_HEADER_LEN + text.len() / 2);
+    framed.push(WS_BINARY_GZIP_MAGIC);
+    framed.push(WS_BINARY_GZIP_KIND_JSON);
+    framed.extend_from_slice(&inflated_len.to_le_bytes());
+    let mut encoder = GzEncoder::new(framed, Compression::fast());
+    if std::io::Write::write_all(&mut encoder, text.as_bytes()).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() < text.len()
+    {
+        return WsOutboundFrame::Binary(compressed);
+    }
+    WsOutboundFrame::Text(text)
+}
+
+fn encode_ws_rpc_frame(
+    reply: &Value,
+    fallback_id: &str,
+    allow_binary_gzip: bool,
+) -> Option<WsOutboundFrame> {
+    let text = serde_json::to_string(reply).ok()?;
+    let too_large = || {
+        serde_json::to_string(&json!({
+            "method": "remote/rpcResult",
+            "id": fallback_id,
+            "status": 413,
+            "body": { "wsPayloadTooLarge": true }
+        }))
+        .ok()
+        .map(WsOutboundFrame::Text)
+    };
+    if text.len() > MAX_WS_UNCOMPRESSED_BYTES {
+        return too_large();
+    }
+    if allow_binary_gzip {
+        if text.len() >= WS_GZIP_THRESHOLD_BYTES {
+            match encode_ws_json_frame(text, true) {
+                WsOutboundFrame::Binary(bytes) => {
+                    if bytes.len() <= MAX_WS_RPC_WIRE_BYTES {
+                        Some(WsOutboundFrame::Binary(bytes))
+                    } else {
+                        too_large()
+                    }
+                }
+                WsOutboundFrame::Text(plain) => {
+                    if plain.len() <= MAX_WS_RPC_RESPONSE_BYTES {
+                        Some(WsOutboundFrame::Text(plain))
+                    } else {
+                        too_large()
+                    }
+                }
+            }
+        } else {
+            Some(WsOutboundFrame::Text(text))
+        }
+    } else if text.len() > MAX_WS_RPC_RESPONSE_BYTES {
+        too_large()
+    } else {
+        Some(WsOutboundFrame::Text(text))
+    }
+}
+
+fn ws_rpc_http_mapping(action: &str) -> Option<(axum::http::Method, &'static str)> {
+    use axum::http::Method;
+    match action {
+        "workspace/context" => Some((Method::POST, "/api/workspace/context")),
+        "workspace/changes" => Some((Method::POST, "/api/workspace/changes")),
+        "workspace/change" => Some((Method::POST, "/api/workspace/change")),
+        "workspace/files" => Some((Method::POST, "/api/workspace/files")),
+        "workspace/file" => Some((Method::POST, "/api/workspace/file")),
+        "workspace/preview" => Some((Method::POST, "/api/workspace/preview")),
+        "workspace/open-in-targets" => Some((Method::POST, "/api/workspace/open-in-targets")),
+        "settings/shared" => Some((Method::GET, "/api/settings/shared")),
+        "settings/conversation-naming" => Some((Method::GET, "/api/settings/conversation-naming")),
+        "settings/environments" => Some((Method::POST, "/api/settings/environments")),
+        "settings/instructions" => Some((Method::POST, "/api/settings/instructions")),
+        "settings/permissions" => Some((Method::POST, "/api/settings/permissions")),
+        "settings/claude-recap" => Some((Method::POST, "/api/settings/claude-recap")),
+        "settings/prompt-optimization" => Some((Method::POST, "/api/settings/prompt-optimization")),
+        "settings/instance" => Some((Method::POST, "/api/settings/instance")),
+        "settings/instance-api" => Some((Method::POST, "/api/settings/instance-api")),
+        _ => None,
+    }
+}
+
+/// WebSocket Read-Over-WS 统一只读分发：覆盖 `/api/read/*`、`/api/workspace/*` 及只读 `/api/settings/*`。
+/// 严格复用与 HTTP 路由完全一致的授权、桌面端专属校验、次通道白名单与只读写入拦截。
+async fn execute_ws_rpc_value(
+    state: WebState,
+    device: Device,
+    secondary_channel: bool,
+    action: String,
+    payload: Value,
+) -> Result<(Value, String), ApiError> {
+    if let Some((method, http_path)) = ws_rpc_http_mapping(&action) {
+        if secondary_channel && !channels::request_path(&method, http_path) {
+            return Err(ApiError::new(403, "双通道凭证不支持此操作"));
+        }
+        let started = Instant::now();
+        let value = match action.as_str() {
+            "workspace/context" => workspace::context_value(&state, device, payload).await?,
+            "workspace/changes" => workspace::changes_value(&state, device, payload).await?,
+            "workspace/change" => workspace::change_value(&state, device, payload).await?,
+            "workspace/files" => workspace::files_value(&state, device, payload).await?,
+            "workspace/file" => workspace::file_value(&state, device, payload).await?,
+            "workspace/preview" => workspace::preview::read_value(&state, device, payload).await?,
+            "workspace/open-in-targets" => open_in::targets_value(&state, device, payload).await?,
+            "settings/shared" => shared_settings::read_value(&state, device).await?,
+            "settings/conversation-naming" => {
+                conversation_naming::status_value(&state, device).await?
+            }
+            "settings/environments" => {
+                preferences::environments_value(&state, device, payload).await?
+            }
+            "settings/instructions" => {
+                preferences::instructions_read_value(&state, device, payload).await?
+            }
+            "settings/permissions" => {
+                permissions::settings_read_value(&state, device, payload).await?
+            }
+            "settings/claude-recap" => {
+                permissions::claude_recap_read_value(&state, device, payload).await?
+            }
+            "settings/prompt-optimization" => {
+                prompt_optimization::settings_read_value(&state, device, payload).await?
+            }
+            "settings/instance" => {
+                instance_settings::settings_read_value(&state, device, payload).await?
+            }
+            "settings/instance-api" => {
+                instance_settings::api_settings_read_value(&state, device, payload).await?
+            }
+            _ => unreachable!(),
+        };
+        let exec_ms = started.elapsed().as_secs_f64() * 1000.0;
+        return Ok((value, format!("exec;dur={exec_ms:.1}")));
+    }
+    execute_read_value(state.controller, state.desktop, device, action, payload).await
+}
 
 /// 只读接口共享执行核心：供 HTTP `/api/read/{action}` 与 WebSocket Read-Over-WS 快车道共用，
 /// 保证权限边界、参数校验、图片元信息附加与错误处理 100% 一致，并返回标准 `Server-Timing` 耗时分解。
@@ -6857,17 +7102,16 @@ async fn events_ws(
     uri: Uri,
 ) -> Result<Response, ApiError> {
     let device = authorized(&state, &headers).await?;
-    let controller = state.controller.clone();
-    let desktop = state.desktop;
+    let secondary_channel = channels::bearer(&headers).is_some();
     Ok(ws
         .max_message_size(256 * 1024)
         .protocols(["codex-elves-channel-v1"])
         .on_upgrade(move |socket| {
             stream_websocket_events(
                 socket,
-                controller,
-                desktop,
+                state,
                 device,
+                secondary_channel,
                 uri,
                 diagnostic.map(|Extension(context)| context),
             )
@@ -6877,12 +7121,14 @@ async fn events_ws(
 
 async fn stream_websocket_events(
     mut socket: WebSocket,
-    controller: Arc<HarnessController>,
-    desktop: bool,
+    state: WebState,
     device: Device,
+    secondary_channel: bool,
     uri: Uri,
     diagnostic: Option<ConnectionDiagnosticContext>,
 ) {
+    let controller = state.controller.clone();
+    let allow_binary_gzip = ws_accepts_binary_gzip(&uri) && !ws_gzip_disabled();
     let id = device.id.clone();
     let mut diagnostic = diagnostic.map(WebSocketConnectionDiagnostic::start);
     let mut close = |reason, code| {
@@ -6900,8 +7146,16 @@ async fn stream_websocket_events(
         let _ = socket.close().await;
         return;
     }
+    let ready_text = ready.to_string();
+    let ready_frame = if allow_binary_gzip && ready_text.len() >= WS_GZIP_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || encode_ws_json_frame(ready_text, true))
+            .await
+            .unwrap_or_else(|_| WsOutboundFrame::Text(ready.to_string()))
+    } else {
+        WsOutboundFrame::Text(ready_text)
+    };
     if socket
-        .send(WebSocketMessage::Text(ready.to_string().into()))
+        .send(ready_frame.into_ws_message())
         .await
         .is_err()
     {
@@ -6910,10 +7164,10 @@ async fn stream_websocket_events(
     }
     // 复用既有 /api/events/ws 双向通道承载白名单只读 JSON 查询（Read-Over-WS）：
     // 突破浏览器 HTTP/1.1 同源 6 连接限制并支持 rpcCancel 穿透取消后端任务；
-    // 通过单调 seq 隔离同名 req_id 复用防串包，有界通道防内存堆积，大响应回 413 引导前端改走 gzip HTTP。
+    // 通过单调 seq 隔离同名 req_id 复用防串包，有界通道防内存堆积，>=4 KiB 支持 6 字节头二进制 gzip，超限回 413 引导改走 HTTP。
     let mut inflight_rpc = AbortMapGuard(HashMap::new());
     let mut next_rpc_seq: u64 = 0;
-    let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(String, u64, String)>(64);
+    let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(String, u64, WsOutboundFrame)>(64);
     let heartbeat = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(heartbeat);
     'ws_loop: loop {
@@ -6952,7 +7206,7 @@ async fn stream_websocket_events(
                     break;
                 }
                 if socket
-                    .send(WebSocketMessage::Text(frame.into()))
+                    .send(frame.into_ws_message())
                     .await
                     .is_err()
                 {
@@ -7001,7 +7255,9 @@ async fn stream_websocket_events(
                                     let req_id = frame["id"]
                                         .as_str()
                                         .filter(|s| !s.is_empty() && s.len() <= 64);
-                                    let action = frame["action"].as_str().filter(|s| !s.is_empty());
+                                    let action = frame["action"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty() && s.len() <= 64);
                                     if let (Some(req_id), Some(action)) = (req_id, action) {
                                         let req_id = req_id.to_owned();
                                         let action = action.to_owned();
@@ -7039,7 +7295,7 @@ async fn stream_websocket_events(
                                                 break 'ws_loop;
                                             }
                                             if socket
-                                                .send(WebSocketMessage::Text(done_frame.into()))
+                                                .send(done_frame.into_ws_message())
                                                 .await
                                                 .is_err()
                                             {
@@ -7109,7 +7365,7 @@ async fn stream_websocket_events(
                                         };
                                         next_rpc_seq = next_rpc_seq.wrapping_add(1);
                                         let seq = next_rpc_seq;
-                                        let ctrl = controller.clone();
+                                        let rpc_state = state.clone();
                                         let dev = device.clone();
                                         let tx = rpc_tx.clone();
                                         let task_id = req_id.clone();
@@ -7121,7 +7377,11 @@ async fn stream_websocket_events(
                                                 cancelled: Arc<AtomicBool>,
                                                 task_id: String,
                                                 seq: u64,
-                                                tx: tokio::sync::mpsc::Sender<(String, u64, String)>,
+                                                tx: tokio::sync::mpsc::Sender<(
+                                                    String,
+                                                    u64,
+                                                    WsOutboundFrame,
+                                                )>,
                                             }
                                             impl Drop for RpcSlotReleaseGuard {
                                                 fn drop(&mut self) {
@@ -7140,7 +7400,7 @@ async fn stream_websocket_events(
                                                         let _ = self.tx.try_send((
                                                             self.task_id.clone(),
                                                             self.seq,
-                                                            fallback,
+                                                            WsOutboundFrame::Text(fallback),
                                                         ));
                                                     }
                                                 }
@@ -7152,8 +7412,12 @@ async fn stream_websocket_events(
                                                 seq,
                                                 tx: tx.clone(),
                                             };
-                                            let reply = match execute_read_value(
-                                                ctrl, desktop, dev, action, payload,
+                                            let reply = match execute_ws_rpc_value(
+                                                rpc_state,
+                                                dev,
+                                                secondary_channel,
+                                                action,
+                                                payload,
                                             )
                                             .await
                                             {
@@ -7183,19 +7447,14 @@ async fn stream_websocket_events(
                                                 }
                                             };
                                             let fallback_id = task_id.clone();
-                                            // JSON 序列化放入 blocking 池避免阻塞 Tokio worker；超过 256 KiB 回 413 引导前端改走 gzip HTTP。
+                                            // JSON 序列化与 fast gzip 放入 blocking 池避免阻塞 Tokio worker；
+                                            // 压缩后超 1 MiB（或明文超 8 MiB / 未开启压缩超 256 KiB）回 413 引导前端改走 HTTP。
                                             let encoded = tokio::task::spawn_blocking(move || {
-                                                let text = serde_json::to_string(&reply).ok()?;
-                                                if text.len() > MAX_WS_RPC_RESPONSE_BYTES {
-                                                    serde_json::to_string(&json!({
-                                                        "method": "remote/rpcResult",
-                                                        "id": fallback_id,
-                                                        "status": 413,
-                                                        "body": { "wsPayloadTooLarge": true }
-                                                    })).ok()
-                                                } else {
-                                                    Some(text)
-                                                }
+                                                encode_ws_rpc_frame(
+                                                    &reply,
+                                                    &fallback_id,
+                                                    allow_binary_gzip,
+                                                )
                                             })
                                             .await
                                             .ok()
@@ -7256,8 +7515,16 @@ async fn stream_websocket_events(
             close("serialization_failed", None);
             break;
         };
+        let outbound = if allow_binary_gzip && text.len() >= WS_GZIP_THRESHOLD_BYTES {
+            let text_for_fallback = text.clone();
+            tokio::task::spawn_blocking(move || encode_ws_json_frame(text, true))
+                .await
+                .unwrap_or(WsOutboundFrame::Text(text_for_fallback))
+        } else {
+            WsOutboundFrame::Text(text)
+        };
         if socket
-            .send(WebSocketMessage::Text(text.into()))
+            .send(outbound.into_ws_message())
             .await
             .is_err()
         {
@@ -21536,6 +21803,333 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(not_found_reply["id"], "r-404");
         assert_eq!(not_found_reply["status"], 404);
 
+        server.abort();
+    }
+
+    #[test]
+    fn request_host_supports_http2_authority_and_rejects_mismatched_host_header() {
+        let mut h1_headers = HeaderMap::new();
+        h1_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:45223"));
+        let rel_uri: Uri = "/api/session".parse().unwrap();
+        assert_eq!(request_host(&h1_headers, &rel_uri), "127.0.0.1:45223");
+
+        // 纯 HTTP/2 请求无 Host 头，仅有 URI :authority
+        let h2_headers = HeaderMap::new();
+        let h2_uri: Uri = "https://remote.example.com:8443/api/session".parse().unwrap();
+        assert_eq!(request_host(&h2_headers, &h2_uri), "remote.example.com:8443");
+
+        // 同时存在且大小写无关一致时放行
+        let mut both_ok = HeaderMap::new();
+        both_ok.insert(header::HOST, HeaderValue::from_static("REMOTE.EXAMPLE.COM:8443"));
+        assert_eq!(request_host(&both_ok, &h2_uri), "REMOTE.EXAMPLE.COM:8443");
+
+        // Host 与 URI :authority 冲突时必须返回空串以触发 403 防走私
+        let mut mismatch = HeaderMap::new();
+        mismatch.insert(header::HOST, HeaderValue::from_static("evil.example.com"));
+        assert_eq!(request_host(&mismatch, &h2_uri), "");
+
+        // 重复 Host 头（无论第二个是否相同）均须按 RFC 9112 §3.2 / RFC 9113 §8.3.1 拒绝，防 Host 走私
+        let mut dup_conflict = HeaderMap::new();
+        dup_conflict.append(header::HOST, HeaderValue::from_static("remote.example.com:8443"));
+        dup_conflict.append(header::HOST, HeaderValue::from_static("evil.example.com"));
+        assert_eq!(request_host(&dup_conflict, &h2_uri), "");
+
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(header::HOST, HeaderValue::from_static("127.0.0.1:45223"));
+        dup_same.append(header::HOST, HeaderValue::from_static("127.0.0.1:45223"));
+        assert_eq!(request_host(&dup_same, &rel_uri), "");
+        let dup_same_ok_headers = {
+            let mut h = HeaderMap::new();
+            h.append(header::COOKIE, HeaderValue::from_static("zrok_interstitial=1"));
+            h.append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{COOKIE_NAME}=tok-h2-split")).unwrap(),
+            );
+            h
+        };
+        assert_eq!(
+            cookie_value(&dup_same_ok_headers, COOKIE_NAME),
+            Some("tok-h2-split"),
+            "HTTP/2 拆分多条 cookie 头时必须能提取排在后面的会话 Cookie"
+        );
+    }
+
+    #[test]
+    fn ws_binary_gzip_framing_thresholds_header_and_wire_cap() {
+        use std::io::Read;
+
+        // 1) < 4 KiB 保持明文 Text
+        let small = json!({"method": "remote/rpcResult", "id": "s1", "status": 200, "body": {"ok": true}});
+        let small_frame = encode_ws_rpc_frame(&small, "s1", true).unwrap();
+        assert!(matches!(small_frame, WsOutboundFrame::Text(_)));
+
+        // 2) >= 4 KiB 可压缩 JSON 且 allow_binary_gzip=true 生成 6 字节头二进制 gzip 帧
+        let repeat = "elves-harness-json-payload-".repeat(400);
+        let medium = json!({
+            "method": "remote/rpcResult",
+            "id": "m1",
+            "status": 200,
+            "body": { "ok": true, "text": repeat }
+        });
+        let plain_medium = serde_json::to_string(&medium).unwrap();
+        assert!(plain_medium.len() >= WS_GZIP_THRESHOLD_BYTES);
+        let binary_frame = encode_ws_rpc_frame(&medium, "m1", true).unwrap();
+        match binary_frame {
+            WsOutboundFrame::Binary(bytes) => {
+                assert!(bytes.len() > WS_BINARY_GZIP_HEADER_LEN);
+                assert!(bytes.len() < plain_medium.len());
+                assert_eq!(bytes[0], WS_BINARY_GZIP_MAGIC);
+                assert_eq!(bytes[1], WS_BINARY_GZIP_KIND_JSON);
+                let declared_len = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+                assert_eq!(declared_len, plain_medium.len());
+                let mut decoded = String::new();
+                flate2::read::GzDecoder::new(&bytes[WS_BINARY_GZIP_HEADER_LEN..])
+                    .read_to_string(&mut decoded)
+                    .unwrap();
+                assert_eq!(decoded, plain_medium);
+            }
+            WsOutboundFrame::Text(_) => panic!("4 KiB 以上可压缩 JSON 应编码为二进制 gzip 帧"),
+        }
+
+        // 3) 禁用二进制 gzip（或客户端未协商 bin=1）时超过 256 KiB 回 413 引导改走 HTTP
+        let over_plain = "a".repeat(MAX_WS_RPC_RESPONSE_BYTES + 1024);
+        let large_reply = json!({
+            "method": "remote/rpcResult",
+            "id": "l1",
+            "status": 200,
+            "body": { "ok": true, "text": over_plain }
+        });
+        let disabled_frame = encode_ws_rpc_frame(&large_reply, "l1", false).unwrap();
+        match disabled_frame {
+            WsOutboundFrame::Text(text) => {
+                let parsed: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed["status"], 413);
+                assert_eq!(parsed["body"]["wsPayloadTooLarge"], true);
+            }
+            WsOutboundFrame::Binary(_) => panic!("未开启 gzip 时不得发送二进制帧"),
+        }
+        // 开启 gzip 后高重复 257 KiB JSON 可压缩至数 KiB 成功通过二进制帧发送
+        assert!(matches!(
+            encode_ws_rpc_frame(&large_reply, "l1", true).unwrap(),
+            WsOutboundFrame::Binary(_)
+        ));
+
+        // 4) 超过 8 MiB 明文硬上限无论是否压缩一律回 413
+        let huge = "x".repeat(MAX_WS_UNCOMPRESSED_BYTES + 128);
+        let huge_reply = json!({
+            "method": "remote/rpcResult",
+            "id": "h1",
+            "status": 200,
+            "body": { "ok": true, "text": huge }
+        });
+        match encode_ws_rpc_frame(&huge_reply, "h1", true).unwrap() {
+            WsOutboundFrame::Text(text) => {
+                let parsed: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed["status"], 413);
+                assert_eq!(parsed["body"]["wsPayloadTooLarge"], true);
+            }
+            WsOutboundFrame::Binary(_) => panic!("超过 8 MiB 硬上限不得通过 WS 发送"),
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (_directory, state) = login_lock_test_state();
+        let controller = state.controller;
+        controller.running.store(true, Ordering::SeqCst);
+        controller.harness_connected.store(true, Ordering::SeqCst);
+        controller.access_policy.write().unwrap().enabled = true;
+        {
+            let mut auth = controller.auth.lock().await;
+            let key_id = auth.access_key.as_ref().unwrap().id.clone();
+            auth.devices.push(Device {
+                id: "ws-h2-device".into(),
+                name: "ws-h2-device".into(),
+                token_hash: hash("ws-h2-cookie-token"),
+                client_id_hash: String::new(),
+                key_id,
+                created_at_ms: now_ms(),
+                last_seen_at_ms: now_ms(),
+                expires_at_ms: now_ms() + 120_000,
+                public_origin: None,
+            });
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = web_router(
+            controller.clone(),
+            RemoteAccessSettings {
+                enabled: true,
+                port: address.port(),
+                ..RemoteAccessSettings::default()
+            },
+        );
+        let handle = axum_server::Handle::new();
+        let mut srv = axum_server::from_tcp(listener).unwrap().handle(handle.clone());
+        configure_http_server(&mut srv);
+        let server = tokio::spawn(async move {
+            let _ = srv
+                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
+        });
+
+        let origin = format!("http://{address}");
+        let cookie = format!("{COOKIE_NAME}=ws-h2-cookie-token");
+
+        // 1) 真实 HTTP/2（仅带 :authority 伪头无 Host 头，且按 RFC 9113 §8.2.3 拆分多条 cookie 头）必须返回 200
+        use http_body_util::BodyExt;
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        let h2_conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let h2_req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(format!("{origin}/api/settings/shared"))
+            .header(header::COOKIE, "zrok_interstitial=1")
+            .header(header::COOKIE, &cookie)
+            .body(http_body_util::Empty::<axum::body::Bytes>::new())
+            .unwrap();
+        let h2_res = sender.send_request(h2_req).await.unwrap();
+        assert_eq!(h2_res.version(), axum::http::Version::HTTP_2);
+        assert_eq!(h2_res.status(), StatusCode::OK);
+        let h2_bytes = h2_res.into_body().collect().await.unwrap().to_bytes();
+        let h2_body: Value = serde_json::from_slice(&h2_bytes).unwrap();
+        assert_eq!(h2_body["ok"], true);
+        drop(sender);
+        h2_conn_task.abort();
+
+        // 2) WS 协商 ?bin=1 扩展读取 /api/settings/*、拦截写载荷与桌面专属接口
+        let mut ws_req = format!("ws://{address}/api/events/ws?bin=1")
+            .into_client_request()
+            .unwrap();
+        ws_req.headers_mut().insert("origin", origin.parse().unwrap());
+        ws_req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        let first_msg = ws.next().await.unwrap().unwrap();
+        assert!(matches!(
+            first_msg,
+            tokio_tungstenite::tungstenite::Message::Text(_)
+                | tokio_tungstenite::tungstenite::Message::Binary(_)
+        ));
+
+        async fn recv_rpc_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> Value {
+            use std::io::Read;
+            let msg = ws.next().await.unwrap().unwrap();
+            match msg {
+                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    serde_json::from_str(&text).unwrap()
+                }
+                tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                    assert_eq!(bytes[0], WS_BINARY_GZIP_MAGIC);
+                    assert_eq!(bytes[1], WS_BINARY_GZIP_KIND_JSON);
+                    let mut decoded = String::new();
+                    flate2::read::GzDecoder::new(&bytes[WS_BINARY_GZIP_HEADER_LEN..])
+                        .read_to_string(&mut decoded)
+                        .unwrap();
+                    serde_json::from_str(&decoded).unwrap()
+                }
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+
+        // 2a) GET 类只读设置经 WS 返回 200
+        for (id, action) in [
+            ("set-shared", "settings/shared"),
+            ("set-naming", "settings/conversation-naming"),
+        ] {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "type": "rpc", "id": id, "action": action, "payload": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let reply = recv_rpc_json(&mut ws).await;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["status"], 200);
+            assert_eq!(reply["body"]["ok"], true);
+        }
+
+        // 2b) 混合读写设置端点携带写参数经 WS 必须返回 400 拒绝
+        for (id, action, payload) in [
+            (
+                "w-perm",
+                "settings/permissions",
+                json!({"instanceId": "codex:local", "operation": "save", "settings": {}}),
+            ),
+            (
+                "w-inst",
+                "settings/instructions",
+                json!({"instanceId": "codex:local", "content": "forbid"}),
+            ),
+            (
+                "w-opt",
+                "settings/prompt-optimization",
+                json!({"settings": {}, "expectedRevision": "x"}),
+            ),
+            (
+                "w-recap",
+                "settings/claude-recap",
+                json!({"instanceId": "claude:x", "operation": "save", "enabled": true}),
+            ),
+            (
+                "w-inst-set",
+                "settings/instance",
+                json!({"instanceId": "codex:local", "operation": "save", "settings": {}}),
+            ),
+        ] {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "type": "rpc", "id": id, "action": action, "payload": payload })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let reply = recv_rpc_json(&mut ws).await;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["status"], 400, "{action} 写操作经 WS 必须被拒绝");
+        }
+
+        // 2c) 桌面专属接口在远程 WS 上必须返回 403
+        for (id, action, payload) in [
+            (
+                "d-api",
+                "settings/instance-api",
+                json!({"instanceId": "codex:local", "operation": "read"}),
+            ),
+            (
+                "d-openin",
+                "workspace/open-in-targets",
+                json!({"threadId": "t-1"}),
+            ),
+        ] {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "type": "rpc", "id": id, "action": action, "payload": payload })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let reply = recv_rpc_json(&mut ws).await;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["status"], 403, "{action} 在远程 WS 上必须保持 403");
+        }
+
+        handle.shutdown();
         server.abort();
     }
 }

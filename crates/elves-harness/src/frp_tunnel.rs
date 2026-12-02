@@ -420,14 +420,16 @@ async fn start_once(
     let handle = axum_server::Handle::new();
     let server_handle = handle.clone();
     let server = if let Some(tls) = tls {
-        let server = axum_server::from_tcp_rustls(listener, tls)?.handle(server_handle);
+        let mut server = axum_server::from_tcp_rustls(listener, tls)?.handle(server_handle);
+        super::configure_http_server(&mut server);
         tokio::spawn(async move {
             let _ = server
                 .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await;
         })
     } else {
-        let server = axum_server::from_tcp(listener)?.handle(server_handle);
+        let mut server = axum_server::from_tcp(listener)?.handle(server_handle);
+        super::configure_http_server(&mut server);
         tokio::spawn(async move {
             let _ = server
                 .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())

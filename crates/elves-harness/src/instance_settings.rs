@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::permissions::{self, ConfigFile};
-use super::{ApiError, HarnessAuthorization, WebState};
+use super::{ApiError, Device, HarnessAuthorization, WebState};
 
 #[path = "instance_settings_options.rs"]
 mod options;
@@ -21,7 +21,7 @@ mod options;
 mod api_config;
 
 pub(crate) use api_config::is_claude_api_mode;
-pub(super) use api_config::api_settings;
+pub(super) use api_config::{api_settings, api_settings_read_value};
 
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -2113,7 +2113,7 @@ async fn antigravity_settings(
     allow_account_probe: bool,
     payload: &Value,
     authorization: &HarnessAuthorization,
-) -> Result<Response, ApiError> {
+) -> Result<Value, ApiError> {
     let gemini_root = target
         .antigravity_root
         .as_deref()
@@ -2503,15 +2503,15 @@ async fn antigravity_settings(
         )
         .await;
     }
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
+    Ok(response)
 }
 
-pub(super) async fn settings(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
+async fn settings_inner(
+    state: &WebState,
+    device: Device,
+    payload: Value,
+    read_only_channel: bool,
+) -> Result<Value, ApiError> {
     let instance = payload["instanceId"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 160)
@@ -2526,10 +2526,13 @@ pub(super) async fn settings(
         "save" | "resetMemories" => true,
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
+    if write && read_only_channel {
+        return Err(ApiError::new(400, "只读通道不支持修改实例设置"));
+    }
     if write && state.settings.read_only {
         return Err(ApiError::new(403, "当前为只读访问"));
     }
-    let can_configure_desktop_api = api_config::desktop_api_writable(&state, &device);
+    let can_configure_desktop_api = api_config::desktop_api_writable(state, &device);
     let allow_account_probe =
         !write && (device.key_id == crate::desktop::DEVICE_KEY_ID || !state.settings.read_only);
     let authorization = state
@@ -2542,7 +2545,7 @@ pub(super) async fn settings(
             return Err(ApiError::new(400, "Antigravity 实例不支持此操作"));
         }
         return antigravity_settings(
-            &state,
+            state,
             &target,
             instance,
             section,
@@ -2574,10 +2577,10 @@ pub(super) async fn settings(
     // 用户要求设置操作减少等待：能力与目录独立并行准备，普通读取/非模型保存复用原生目录缓存。
     // 只有用户明确重新读取时强制查目录；模型默认值写入后仍在下方重新取得已生效目录。
     let ((capabilities, native_features, mut capability_error), catalog_result) = tokio::join!(
-        settings_capabilities(&state, &target, instance, section),
+        settings_capabilities(state, &target, instance, section),
         async {
             if model_settings {
-                Some(model_catalog(&state, instance, &authorization, payload["forceReload"] == true).await)
+                Some(model_catalog(state, instance, &authorization, payload["forceReload"] == true).await)
             } else {
                 None
             }
@@ -3090,7 +3093,7 @@ pub(super) async fn settings(
             });
         } else if target.backend == "claude" && section == "mcp" {
             inventory = claude_mcp(
-                &state,
+                state,
                 target.claude_config.as_ref().unwrap(),
                 &authorization,
             )
@@ -3102,7 +3105,25 @@ pub(super) async fn settings(
         .check()
         .await
         .map_err(super::authorization_error)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
+    Ok(response)
+}
+
+pub(super) async fn settings_read_value(
+    state: &WebState,
+    device: Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    settings_inner(state, device, payload, true).await
+}
+
+pub(super) async fn settings(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    let value = settings_inner(&state, device, payload, false).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
 #[cfg(test)]
