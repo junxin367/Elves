@@ -198,7 +198,8 @@ export function mountTaskLauncher(host, context, choose) {
   // 外层 .task-launcher 承担 4/6 纵向网格与水平居中，内层 .task-launcher-content 约束卡片区最大宽度并与标题左缘对齐。
   const section=element("div","task-launcher"), content=element("div","task-launcher-content"), grid=element("div","task-launcher-grid");
   content.append(element("h2","","打开"),grid);section.append(content);host.append(section);
-  const actions=[["changes","查看变更","fileChange"],["files","浏览文件","folder"],["side","创建侧边会话","chat"],["records","任务记录","recent"],["terminal","终端","terminal"]];
+  // 用户要求将原“任务记录”统一改名为“后台任务”，避免与通用任务/日志理解产生歧义（与会话菜单、标签名、手机页头保持一致）。
+  const actions=[["changes","查看变更","fileChange"],["files","浏览文件","folder"],["side","创建侧边会话","chat"],["records","后台任务","recent"],["terminal","终端","terminal"]];
   const buttons=actions.map(([id,name,symbol])=>{
     const b=button("",name,()=>{if(!b.disabled)choose(id);},"task-launcher-action");
     const status=element("small",""); const head=element("span","task-launcher-action-head");
@@ -228,7 +229,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     headingStatus=element("span","task-heading-status");
     headingStatus.setAttribute("aria-hidden","true");
     headingStatus.append(element("span","ui-mini-spinner"));
-    heading.append(element("h2","","任务记录"),headingStatus);
+    heading.append(element("h2","","后台任务"),headingStatus);
     section.append(heading,note,body);
   }
   host.append(section);note.hidden=true;
@@ -435,8 +436,8 @@ export function mountMobileTaskView(workspace,options) {
   const inert=[...workspace.children].map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
   let stack=[],view=null,gone=false;
   function paint(){const item=stack.at(-1);if(!item){dispose();return;}
-    // 手机只保留“任务详情”和返回；原生名称在内容区，不能挤压外层返回按钮。
-    view?.dispose();body.replaceChildren();label.textContent=item.taskId?"任务详情":"任务记录";
+    // 手机只保留“任务详情”或“后台任务”和返回；原生名称在内容区，不能挤压外层返回按钮。
+    view?.dispose();body.replaceChildren();label.textContent=item.taskId?"任务详情":"后台任务";
     view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
     view.setVisible(true);backButton.focus({preventScroll:true});
   }

@@ -1447,6 +1447,9 @@ test("手机任务详情页头固定显示任务详情与返回，不带原生�
   assert.equal(head.children[1].textContent, "返回"); assert.equal(h.find("task-detail-name").textContent, h.row.name);
   h.page.back(); assert.equal(h.host.children.length, 0); assert.equal(h.stops.length, 0);
   assert.equal(h.listeners.size, 0); assert.equal(h.windowListeners.size, 0);
+  const listH = taskHarness({ mobile: true, detail: false }); await listH.start();
+  assert.equal(listH.find("session-tools-heading").children[0].textContent, "后台任务");
+  listH.page.back(); assert.equal(listH.host.children.length, 0);
 });
 
 test("任务记录切回可见、只读态变化、失败恢复及增量轮询均原位复用按钮节点，避免 hover 高亮重复闪烁", async () => {
@@ -1535,6 +1538,7 @@ test("新标签入口原位替换、记录按会话复用，失效标签不能�
   first.choose("records");
   assert.equal(h.visibleTabs()[0],file);assert.equal(h.visibleTabs()[1],h.selected());assert.equal(first.disposed,true);
   const record=h.selected(),records=h.renderers.at(-1);
+  assert.equal(record.children[0].children.at(-1).textContent,"后台任务");
   h.visibleTabs()[2].children[0].emit("click");next.choose("records");
   assert.equal(h.selected(),record);assert.equal(h.visibleTabs().length,2);assert.equal(view.readingPosition,47);
   records.options.openTask({id:"A",name:"原生命令"});
@@ -1769,7 +1773,7 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
   assert.equal(content.children[0].textContent, "打开");
   const grid = content.children[1];
   assert.equal(grid.className, "task-launcher-grid");
-  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "任务记录", "终端"]);
+  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "后台任务", "终端"]);
   assert.equal(grid.children.at(-1).disabled, true);
   grid.children[0].action();
   assert.deepEqual(chosen, ["changes"]);
@@ -2375,6 +2379,7 @@ test("任务记录与详情首次读取渲染等高纯骨架且不显示重复�
   listH.page.setVisible(true);
   await settleTask();
   const skeletons = listH.all("task-record-skeleton");
+  assert.equal(listH.find("task-view-heading").children[0].textContent, "后台任务");
   assert.equal(skeletons.length, 4, "任务记录冷启动应渲染 4 张等高纯骨架卡");
   assert.ok(listH.find("task-record-skeleton-title"));
   assert.ok(listH.find("task-record-skeleton-facts"));

@@ -636,10 +636,10 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-revalidating-host.is-revalidating>.ui-revalidating-bar{opacity:1}
 .ui-revalidating-bar::after{content:"";position:absolute;top:0;bottom:0;left:0;width:35%;transform:translateX(-100%);background:linear-gradient(90deg,transparent,var(--accent-solid,var(--primary-bg)),transparent);animation:ui-scanbar 1.1s ease-in-out infinite}
 .ui-revalidating-host.is-revalidating>.ui-revalidating-body{opacity:.68;transition:opacity var(--duration-control)}
-/* 任务记录标题右侧后台静默同步微指示（不占纵向高度） */
+/* 后台任务列表标题右侧后台静默同步微指示（不占纵向高度） */
 .task-heading-status{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;flex:none;opacity:0;pointer-events:none;transition:opacity var(--duration-control)}
 .task-heading-status.is-visible{opacity:1}
-/* 任务记录与详情等高纯骨架（独立类名不与正式节点碰撞，尺寸与对应卡片/摘要/正文严格对齐） */
+/* 后台任务与详情等高纯骨架（独立类名不与正式节点碰撞，尺寸与对应卡片/摘要/正文严格对齐） */
 .task-record-skeleton{--task-record-height:calc(var(--menu-font-size) * 1.4 + var(--menu-description-font-size) * 1.5 + 26px);display:flex;flex-direction:column;justify-content:center;gap:5px;width:100%;height:var(--task-record-height);min-height:var(--task-record-height);max-height:var(--task-record-height);padding:10px 4px;border-bottom:1px solid var(--line);pointer-events:none;user-select:none}
 .task-record-skeleton-title{display:flex;align-items:center;gap:8px;min-width:0}
 .task-record-skeleton-facts{display:flex;align-items:center;gap:8px;min-width:0;margin-inline-start:22px}
@@ -2286,7 +2286,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-facts{flex-wrap:wrap;gap:4px 10px;font-size:var(--menu-description-font-size);color:var(--text-secondary);margin:5px 0;font-variant-numeric:tabular-nums}
 .task-running,.task-completed{color:var(--green)}.task-failed{color:var(--danger)}
 .task-view-body{margin-top:12px}
-/* 用户要求任务记录列表项固定高度、标题超出隐藏省略而不全部展开：
+/* 用户要求后台任务列表项固定高度、标题超出隐藏省略而不全部展开：
    高度按两行固定内容精确计算（标题 --menu-font-size×1.4 + 元信息 --menu-description-font-size×1.5 + 5px 行间距 + 上下各 10px 内边距 + 1px 底边框），
    14px 默认字号下约 61px，随界面字号同步缩放且不裁字；标题与元信息均单行截断，完整命令保留在 title / aria-label 与任务详情页。 */
 .task-record{--task-record-height:calc(var(--menu-font-size) * 1.4 + var(--menu-description-font-size) * 1.5 + 26px);display:flex;flex-direction:column;justify-content:center;gap:5px;width:100%;height:var(--task-record-height);min-height:var(--task-record-height);max-height:var(--task-record-height);padding:10px 4px;text-align:start;border:0;border-bottom:1px solid var(--line);border-radius:0;font-size:var(--menu-font-size);line-height:1.4;overflow:hidden}
@@ -2508,7 +2508,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 /* session-related-menu
  * 用户要求常驻会话菜单同样按统一比例取整缩放：容器及条目（含侧边右键关闭项）复用 --menu-font-size（92.86%），
  * 分组名称与标题动作按钮按规范最小比例 --menu-description-font-size（78.57%）处理，窄屏不再单独减 1px。
- * 用户要求浏览器、任务记录与其他条目统一尺寸：全端复用公共菜单的最小 32px 行高、5px 10px 内边距、8px 内容间距，
+ * 用户要求浏览器、后台任务与其他条目统一尺寸：全端复用公共菜单的最小 32px 行高、5px 10px 内边距、8px 内容间距，
  * 容器及分隔线上下留白复用 4px；大字号按公共菜单 1.4 行高自然撑高，标题操作图标、宽度、定位及层级行为保持各自规则。 */
 .session-related-menu-layer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;color:var(--text);z-index:var(--layer-session-menu);overflow:visible}
 .session-related-menu-layer[hidden],.session-related-menu-context[hidden]{display:none}

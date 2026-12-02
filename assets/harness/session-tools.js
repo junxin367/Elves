@@ -395,8 +395,9 @@ export function mountSessionTools(options) {
     const threadTab = item.kind === "side" || item.kind === "subagent";
     const side = threadTab || item.kind === "side-creation";
     const taskPage = ["records","task","launcher"].includes(item.kind);
-    // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮。
-    const label = taskPage ? ({records:"任务记录",task:"任务详情",launcher:"新标签页"})[item.kind]
+    // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮；
+    // 原“任务记录”统一改名为“后台任务”，避免理解歧义（同步 task-views.js 与 session-menu.js）。
+    const label = taskPage ? ({records:"后台任务",task:"任务详情",launcher:"新标签页"})[item.kind]
       : side ? item.title : item.kind === "changes" ? "变更" : item.kind === "files" ? "打开文件"
       : `${displayWorkspaceName((item.path || item.file.path).split(/[\\/]/).at(-1))}${item.kind === "change" ? " · 变更" : ""}`;
     let title = item.kind === "change" ? `${sections.find(([name]) => name === item.file.section)?.[1] || "变更"}：${displayedPath(item.file)}`

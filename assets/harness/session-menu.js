@@ -531,7 +531,7 @@ export function mountSessionMenu({
     cancelPress(); hideContext(); times.length = 0; mutationButtons.clear();
     if (menu.dataset) menu.dataset.renderSignature = renderSignature;
     syncBackgroundTasks(false);
-    // 顶部固定工具按钮组（变更/文件/浏览器/任务记录）按 menuKey 原位复用，
+    // 顶部固定工具按钮组（变更/文件/浏览器/后台任务）按 menuKey 原位复用，
     // 即使下方子智能体或侧边列表变化触发重绘，也不会销毁正在悬停的固定入口按钮。
     const reconcileChildren = (parent, desired) => {
       if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
@@ -566,9 +566,9 @@ export function mountSessionMenu({
     ];
     // 用户要求 PC 布局（宽于 760px）不显示浏览器；手机保留，跨断点缩放时由现有 resize 重渲染同步。
     if (!desktop()) desiredTools.push(reuseTool("browser", "浏览器", openBrowser));
-    // 用户要求窄屏会话菜单的“任务记录”紧随“浏览器”，并保留原有会话与能力条件。
+    // 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。
     if (!desktop() && typeof openTaskRecords === "function" && context?.threadId && context.taskRecordsAvailable !== false)
-      desiredTools.push(reuseTool("task-records", "任务记录", openTaskRecords));
+      desiredTools.push(reuseTool("task-records", "后台任务", openTaskRecords));
     reconcileChildren(toolsGroup, desiredTools);
     const menuChildren = [toolsGroup];
     layer.classList.toggle("session-menu-pinned", pinned());
@@ -1054,7 +1054,7 @@ export function mountSessionMenu({
     const conversation = trigger.closest?.(".conversation");
     if (!conversation || conversation.inert || conversation.closest?.("[inert], .related-session-view")) return false;
     if (typeof document !== "undefined" && typeof document.querySelector === "function") {
-      // 变更、文件、任务记录、新建侧边等待页等手机全屏子页或模态弹窗覆盖期间，不关闭下层会话菜单。
+      // 变更、文件、后台任务、新建侧边等待页等手机全屏子页或模态弹窗覆盖期间，不关闭下层会话菜单。
       const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden])") || [];
       for (const screen of screens) {
         if (!screen.closest?.(".workspace-reader-view")) return false;
