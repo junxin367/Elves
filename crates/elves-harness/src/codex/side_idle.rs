@@ -228,7 +228,7 @@ impl CodexHarness {
         }
         // 只登记服务已核对的侧边；心跳不启动引擎、不恢复线程，设备只读也可声明正在查看。
         let known = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             projection.persistent_sides.contains_key(id)
                 || projection.sides.threads.contains_key(id)
         };
@@ -252,7 +252,7 @@ impl CodexHarness {
     }
 
     async fn side_safe_to_unload(&self, id: &str) -> bool {
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if projection.is_deleted(id)
             || projection.active.contains_key(id)
             || projection.compactions.contains_key(id)
@@ -434,7 +434,7 @@ impl CodexHarness {
             }
             drop(loaded);
             self.runtime.invalidate_read(&id).await;
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             if projection.generation != generation {
                 continue;
             }

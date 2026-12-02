@@ -113,7 +113,7 @@ impl CodexHarness {
         self.loaded.lock().await.insert(new_id.clone(), generation);
         let event = json!({"method":"thread/started","params":{"thread":native_thread}});
         self.catalog.observe(&event).await;
-        self.projection.lock().await.ingest(event);
+        self.projection.write().await.ingest(event);
         Ok(
             json!({"ok":true,"status":"created","threadId":new_id,"conversationId":new_id,
             "sourceThreadId":id,"forkedFrom":origin,"warning":warnings.join("；")}),

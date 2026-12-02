@@ -46,7 +46,7 @@ impl CodexHarness {
         ) {
             return false;
         }
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if projection.active.contains_key(id)
             || projection.compactions.contains_key(id)
             || !projection.requests_for(id).is_empty()
@@ -54,13 +54,13 @@ impl CodexHarness {
             return false;
         }
         drop(projection);
-        let store = self.store.lock().await;
+        let store = self.store_read();
         !store
-            .data
+            .0
             .queues
             .get(id)
             .is_some_and(|queue| !queue.is_empty())
-            && !store.data.edits.values().any(|edit| {
+            && !store.0.edits.values().any(|edit| {
                 edit.thread_id == id && !matches!(edit.state.as_str(), "committed" | "canceled")
             })
     }
@@ -253,7 +253,7 @@ impl CodexHarness {
             .await;
         let result = match reverted {
             Ok(response) if response["thread"]["id"] == id => {
-                let mut projection = self.projection.lock().await;
+                let mut projection = self.projection.write().await;
                 projection.retire_history_turns(id, &removed);
                 projection.push(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
                 drop(projection);

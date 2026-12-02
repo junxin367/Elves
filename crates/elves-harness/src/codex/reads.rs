@@ -1,5 +1,7 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::projects::assigned_index;
@@ -143,7 +145,7 @@ mod session_status_tests {
 
 impl CodexHarness {
     pub(crate) async fn folder_sidebar(&self) -> Value {
-        let preferences = self.store.lock().await.data.preferences.clone();
+        let preferences = self.store_read().0.preferences.clone();
         let (saved, warning) = self.sidebar_project_preferences().await;
         json!({"ok":true,"complete":true,"projects":saved.merge(vec![]),"recent":[],"pinnedThreads":[],
         "pinnedThreadsComplete":true,"nextCursor":null,"sideThreadIds":[],
@@ -192,34 +194,53 @@ impl CodexHarness {
             project_pin_revisions,
             preferences,
         ) = {
-            let mut store = self.store.lock().await;
-            if let Some(revision) = desktop.revision() {
-                let expired: Vec<_> = store
-                    .data
+            // 先走无锁只读快照检查是否存在过期 desktop revision；绝大多数侧栏读取无需抢 store 写锁。
+            let snap = self.store_read();
+            let needs_retire = desktop.revision().is_some_and(|revision| {
+                snap.0
                     .project_pin_desktop_revisions
-                    .iter()
-                    .filter(|(_, previous)| **previous != revision)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if !expired.is_empty() {
-                    // App 调整后永久退役旧覆盖，避免之后改回相同顺序时旧远程选择再次复活。
-                    store.commit(|data| {
-                        for id in expired {
-                            data.project_pin_desktop_revisions.remove(&id);
-                            data.project_pin_overrides.remove(&id);
-                            data.project_pins.remove(&id);
-                        }
-                        Ok(())
-                    })?;
+                    .values()
+                    .any(|previous| *previous != revision)
+            });
+            if needs_retire {
+                drop(snap);
+                let mut store = self.store.lock().await;
+                if let Some(revision) = desktop.revision() {
+                    let expired: Vec<_> = store
+                        .data
+                        .project_pin_desktop_revisions
+                        .iter()
+                        .filter(|(_, previous)| **previous != revision)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if !expired.is_empty() {
+                        // App 调整后永久退役旧覆盖，避免之后改回相同顺序时旧远程选择再次复活。
+                        store.commit(|data| {
+                            for id in expired {
+                                data.project_pin_desktop_revisions.remove(&id);
+                                data.project_pin_overrides.remove(&id);
+                                data.project_pins.remove(&id);
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
+                (
+                    store.data.thread_pins.clone(),
+                    store.data.project_pins.clone(),
+                    store.data.project_pin_overrides.clone(),
+                    store.data.project_pin_desktop_revisions.clone(),
+                    store.data.preferences.clone(),
+                )
+            } else {
+                (
+                    snap.0.thread_pins.clone(),
+                    snap.0.project_pins.clone(),
+                    snap.0.project_pin_overrides.clone(),
+                    snap.0.project_pin_desktop_revisions.clone(),
+                    snap.0.preferences.clone(),
+                )
             }
-            (
-                store.data.thread_pins.clone(),
-                store.data.project_pins.clone(),
-                store.data.project_pin_overrides.clone(),
-                store.data.project_pin_desktop_revisions.clone(),
-                store.data.preferences.clone(),
-            )
         };
         let pinned_threads_complete = native_pins.is_some() || complete;
         let native_pin_order = native_pins.as_ref().map(|pins| {
@@ -253,7 +274,7 @@ impl CodexHarness {
         let background_tasks = self
             .sidebar_background_tasks(&background_candidates, &owned)
             .await;
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let mut side_ids = Vec::new();
         let mut side_parents = serde_json::Map::new();
         let mut unread_sides = Vec::new();
@@ -420,7 +441,7 @@ impl CodexHarness {
         if self.known_side(id).await {
             return self.side_detail(id).await;
         }
-        let activity_version = self.projection.lock().await.activity_version(id);
+        let activity_version = self.projection.read().await.activity_version(id);
         let response = match self
             .runtime
             .read("thread/read", json!({"threadId":id,"includeTurns":false}))
@@ -433,7 +454,7 @@ impl CodexHarness {
             return self.subagent_detail(id, &response["thread"]).await;
         }
         let mut thread = normalize_session_response(&response)?;
-        if let Some(settings) = self.store.lock().await.data.settings.get(id) {
+        if let Some(settings) = self.store_read().0.settings.get(id) {
             for key in ["model", "reasoningEffort", "serviceTier"] {
                 if thread[key].is_null() {
                     thread[key] = settings[key].clone();
@@ -446,7 +467,7 @@ impl CodexHarness {
             self.latest_turn(id)
         )?;
         {
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             // 用户要求重装后恢复真实执行状态；旧 thread/started 快照不能覆盖本次原生 idle，
             // 压缩开始发生在旧连接时，从同一原生轮次补回条目，保留读取期间新事件的优先级。
             projection.reconcile_native_activity(id, &activity_version, &response["thread"], latest.as_ref());
@@ -458,7 +479,7 @@ impl CodexHarness {
         thread["capabilities"]["messageEditHistory"] = json!(true);
         // 用户要求临时侧边和只读子智能体不出现分支入口；只有此持久主会话路径发布能力。
         thread["capabilities"]["forkThread"] = json!(true);
-        thread["forkedFrom"] = self.store.lock().await.data.fork_sources.get(id).cloned()
+        thread["forkedFrom"] = self.store_read().0.fork_sources.get(id).cloned()
             .unwrap_or(Value::Null);
         thread["editHistoryHead"] = super::message_edit::history_head(latest.as_ref());
         thread["messageEditReady"] =
@@ -467,7 +488,7 @@ impl CodexHarness {
             .as_ref()
             .map(|turn| crate::service_history::normalize_history_turn(turn.clone()));
         let has_unpersisted = {
-            let proj = self.projection.lock().await;
+            let proj = self.projection.read().await;
             proj.decorate_compaction(id, &mut thread);
             proj.has_unpersisted_latest_turn(id, normalized_latest.as_ref())
         };
@@ -520,11 +541,11 @@ impl CodexHarness {
             }
         }
         {
-            let store = self.store.lock().await;
+            let store = self.store_read();
             if let Some(requests) = thread["requests"].as_array_mut() {
                 requests.retain(|r| {
                     !store
-                        .data
+                        .0
                         .answered_questions
                         .contains_key(&format!("{id}:{}", r["id"].as_str().unwrap_or("")))
                 });
@@ -629,7 +650,7 @@ impl CodexHarness {
                 "itemOrder":"asc","itemDirection":"older","itemsPageComplete":true,
                 "itemsComplete":page.next_cursor.is_none(),"itemsNextCursor":page.next_cursor,
                 "newestSnapshotItemId":page.newest_snapshot_item_id,"pageLimit":HISTORY_ITEM_PAGE_LIMIT,"transcriptEvents":[]});
-            let history=self.projection.lock().await.history(id, history, false);
+            let history=self.projection.read().await.history(id, history, false);
             return Ok(self.compaction_history_details(id,history,item_cursor.is_none()).await);
         }
         let page = self
@@ -672,7 +693,7 @@ impl CodexHarness {
             "nextCursor":next_cursor,"backwardsCursor":page["backwardsCursor"],
             "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
             "turnsComplete":next_cursor.is_none(),"itemsPaginationByTurnId":pagination,"transcriptEvents":[]});
-        let history=self.projection.lock().await.history(id,history,cursor.is_none());
+        let history=self.projection.read().await.history(id,history,cursor.is_none());
         Ok(self.compaction_history_details(id,history,true).await)
     }
 
@@ -831,11 +852,11 @@ impl CodexHarness {
         )
     }
 
-    pub(super) async fn send_state(&self, payload: &Value) -> anyhow::Result<Value> {
+    pub(super) async fn send_state(self: &Arc<Self>, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
         required(payload, "clientUserMessageId")?;
         if self.known_side(id).await {
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             let side = projection.sides.threads.get_mut(id).unwrap();
             let client = payload["clientUserMessageId"].as_str().unwrap();
             let evidence = side.turns.iter().find_map(|turn| {
@@ -898,14 +919,12 @@ impl CodexHarness {
                 json!({"ok":true,"confirmed":false,"deliveryState":"unknown","threadId":id,"clientUserMessageId":client})));
         }
         let key = sent_key(id, payload);
-        if let Some(result) = self.store.lock().await.data.sent.get(&key).cloned() {
+        let store_snap = self.store_read();
+        if let Some(result) = store_snap.0.sent.get(&key).cloned() {
             return Ok(result);
         }
-        let queued = self
-            .store
-            .lock()
-            .await
-            .data
+        let queued = store_snap
+            .0
             .queues
             .get(id)
             .into_iter()
@@ -940,24 +959,41 @@ impl CodexHarness {
                     {
                         let result = json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
                             "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]});
-                        self.store.lock().await.commit(|data| {
-                            data.sent.insert(key.clone(), result.clone());
-                            data.sent_hashes.insert(
-                                key.clone(),
-                                super::commands::payload_hash(&message.payload),
-                            );
-                            if let Some(queue) = data.queues.get_mut(id) {
-                                queue.retain(|q| q.id != message.id);
+                        let harness = self.clone();
+                        let id_owned = id.to_owned();
+                        let key_owned = key.clone();
+                        let result_owned = result.clone();
+                        let message_owned = message.clone();
+                        // Read-Over-WS 的 rpcCancel 可能在 store.commit 移除队列项后中断外层任务；
+                        // 将落盘提交、queue_changed 广播与自动命名计数放入独立不可取消任务原子收尾。
+                        return tokio::spawn(async move {
+                            harness.store.lock().await.commit(|data| {
+                                data.sent.insert(key_owned.clone(), result_owned.clone());
+                                data.sent_hashes.insert(
+                                    key_owned.clone(),
+                                    super::commands::payload_hash(&message_owned.payload),
+                                );
+                                if let Some(queue) = data.queues.get_mut(&id_owned) {
+                                    queue.retain(|q| q.id != message_owned.id);
+                                }
+                                Ok(())
+                            })?;
+                            harness.queue_changed(&id_owned).await;
+                            // 同一待核对消息补到原生接收证据后才计数；这里只核对，不重放原消息。
+                            if !message_owned.compact
+                                && let Some(controller) = harness.controller.get().and_then(std::sync::Weak::upgrade)
+                            {
+                                controller.conversation_naming.accepted(
+                                    "send",
+                                    &message_owned.payload,
+                                    &result_owned,
+                                    &message_owned.device_id,
+                                );
                             }
-                            Ok(())
-                        })?;
-                        self.queue_changed(id).await;
-                        // 同一待核对消息补到原生接收证据后才计数；这里只核对，不重放原消息。
-                        if !message.compact
-                            && let Some(controller) = self.controller.get().and_then(std::sync::Weak::upgrade) {
-                            controller.conversation_naming.accepted("send", &message.payload, &result, &message.device_id);
-                        }
-                        return Ok(result);
+                            Ok::<Value, anyhow::Error>(result_owned)
+                        })
+                        .await
+                        .context("Codex 待核对消息确认任务异常")?;
                     }
                 }
             }
@@ -979,7 +1015,7 @@ impl CodexHarness {
         let mut snapshot = self.queue(id).await;
         let side_edit = self
             .projection
-            .lock()
+            .read()
             .await
             .sides
             .threads
@@ -987,7 +1023,7 @@ impl CodexHarness {
             .map(|side| side.queue.edits.get(edit_id).cloned());
         let edit = match side_edit {
             Some(edit) => edit,
-            None => self.store.lock().await.data.edits.get(edit_id).cloned(),
+            None => self.store_read().0.edits.get(edit_id).cloned(),
         };
         let edit = edit.as_ref();
         if edit.is_some_and(|e| e.thread_id != id) {

@@ -13,6 +13,7 @@ pub(crate) const MAX_CLEAR_IDS: usize = 4096;
 
 pub(crate) struct RecentPriority {
     directory: PathBuf,
+    database: Option<crate::storage::Database>,
     state: Mutex<State>,
 }
 
@@ -112,7 +113,13 @@ fn clearable(sidebar: &Value) -> HashSet<&str> {
 
 impl RecentPriority {
     pub(crate) fn new(directory: &Path) -> Self {
-        let loaded: anyhow::Result<Vec<String>> = crate::storage::load(directory, crate::storage::Domain::Priority);
+        let (database, loaded) = match crate::storage::Database::open(directory) {
+            Ok(db) => {
+                let loaded = db.load::<Vec<String>>(crate::storage::Domain::Priority);
+                (Some(db), loaded)
+            }
+            Err(error) => (None, Err(error)),
+        };
         let state = match loaded {
             Ok(mut ids) => {
                 let mut seen = HashSet::new();
@@ -135,6 +142,7 @@ impl RecentPriority {
         };
         Self {
             directory: directory.into(),
+            database,
             state: Mutex::new(state),
         }
     }
@@ -146,8 +154,39 @@ impl RecentPriority {
         );
     }
 
-    fn save(&self, state: &mut State, ids: Vec<String>) -> anyhow::Result<()> {
-        crate::storage::save(&self.directory, crate::storage::Domain::Priority, &ids)?;
+    /// 强同步落盘（用于用户主动点击 clear 清除按钮，需要确认持久化结果才回执成功）。
+    fn save_sync(&self, state: &mut State, ids: Vec<String>) -> anyhow::Result<()> {
+        if let Some(db) = &self.database {
+            db.write(crate::storage::Domain::Priority, &ids)?;
+        } else {
+            crate::storage::save(&self.directory, crate::storage::Domain::Priority, &ids)?;
+        }
+        state.ids = ids;
+        state.revision += 1;
+        Ok(())
+    }
+
+    /// 后台事件自动触发的异步提交落盘（用于 promote/forget/annotate）：
+    /// 避免在持有 codex::Projection 锁及 std::sync::Mutex 期间同步等待 SQLite fsync 卡死 Tokio worker 线程。
+    fn save_async(&self, state: &mut State, ids: Vec<String>) -> anyhow::Result<()> {
+        let value = serde_json::to_value(&ids)?;
+        if let Some(db) = &self.database {
+            let _write = db.submit(crate::storage::Domain::Priority, value);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // 未持有长生命周期 Database 时严禁在锁内同步 Database::open + drop(db)（会触发 worker.join），
+            // 改投递到阻塞线程池落盘，确保绝不卡死 Tokio worker 与 codex::Projection 锁。
+            let directory = self.directory.clone();
+            let snapshot = ids.clone();
+            handle.spawn_blocking(move || {
+                if let Err(error) =
+                    crate::storage::save(&directory, crate::storage::Domain::Priority, &snapshot)
+                {
+                    Self::log_failure(&error);
+                }
+            });
+        } else {
+            crate::storage::save(&self.directory, crate::storage::Domain::Priority, &ids)?;
+        }
         state.ids = ids;
         state.revision += 1;
         Ok(())
@@ -172,7 +211,7 @@ impl RecentPriority {
         }
         let mut ids = state.ids.clone();
         ids.insert(0, id.to_owned());
-        if let Err(error) = self.save(&mut state, ids) {
+        if let Err(error) = self.save_async(&mut state, ids) {
             Self::log_failure(&error);
         }
     }
@@ -187,7 +226,7 @@ impl RecentPriority {
                 .filter(|current| *current != id)
                 .cloned()
                 .collect();
-            if let Err(error) = self.save(&mut state, ids) {
+            if let Err(error) = self.save_async(&mut state, ids) {
                 Self::log_failure(&error);
             }
         }
@@ -221,7 +260,7 @@ impl RecentPriority {
                 });
                 let mut ids = state.ids.clone();
                 ids.extend(added.into_iter().map(|(_, _, id)| id.to_owned()));
-                match self.save(&mut state, ids) {
+                match self.save_async(&mut state, ids) {
                     Ok(()) => changed = true,
                     Err(error) => Self::log_failure(&error),
                 }
@@ -266,7 +305,7 @@ impl RecentPriority {
             .collect::<Vec<_>>();
         let removed = state.ids.len() - retained.len();
         if removed != 0 {
-            self.save(&mut state, retained).map_err(|error| {
+            self.save_sync(&mut state, retained).map_err(|error| {
                 Self::log_failure(&error);
                 ApiError::new(503, "无法保存优先事项，未移出会话")
             })?;

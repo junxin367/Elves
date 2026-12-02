@@ -1203,9 +1203,7 @@ impl Claude {
         }
         let restore_candidates: Vec<_> = self
             .saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .values()
             .filter(|c| {
                 !c.deleted
@@ -1224,9 +1222,7 @@ impl Claude {
         }
         let candidates: Vec<_> = self
             .saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .values()
             .filter(|c| c.can_auto_send())
             .map(|c| c.id.clone())
@@ -1591,6 +1587,7 @@ mod tests {
             writer,
             channel: channel.clone(),
             shared: true,
+            stateless_reader: false,
             initialization: json!({"models":[{"value":"test-model","supportedEffortLevels":["low","max"]}],
                 "commands":[{"name":"compact"}]}),
         });

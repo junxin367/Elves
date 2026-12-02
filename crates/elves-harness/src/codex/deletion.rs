@@ -66,7 +66,7 @@ impl CodexHarness {
             return Err(error(409, "持久侧边原生身份或父会话关系已变化，主会话未删除"));
         }
         let status = &identity["thread"]["status"];
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let terminal_failure = terminal_failure_from_projection(&projection, id);
         let status_type = status
             .as_str()
@@ -127,10 +127,10 @@ impl CodexHarness {
     }
 
     pub(crate) async fn check_deletion_barrier(&self, id: &str) -> anyhow::Result<()> {
-        if self.projection.lock().await.is_deleted(id) {
+        if self.projection.read().await.is_deleted(id) {
             return Err(error(410, "会话已永久删除，当前操作未执行。"));
         }
-        if let Some(deletion) = self.store.lock().await.data.deletions.get(id) {
+        if let Some(deletion) = self.store_read().0.deletions.get(id) {
             return Err(error(
                 409,
                 if deletion.state == "deleted" {
@@ -150,7 +150,7 @@ impl CodexHarness {
     ) -> anyhow::Result<()> {
         let mut ids: Vec<String> = self
             .projection
-            .lock()
+            .read()
             .await
             .sides
             .threads
@@ -164,7 +164,7 @@ impl CodexHarness {
             let lock = self.thread_lock(&id).await;
             let _serial = lock.lock().await;
             // 预检后仍可能有新发送；取得侧边锁后必须再次核对，执行中不能由删除流程自动停止。
-            if side_executing(&*self.projection.lock().await, parent, &id) {
+            if side_executing(&*self.projection.read().await, parent, &id) {
                 return Err(error(409, "侧边会话执行中，无法删除"));
             }
             self.side_command(
@@ -189,7 +189,7 @@ impl CodexHarness {
         id: &str,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        if self.projection.lock().await.is_deleted(id) {
+        if self.projection.read().await.is_deleted(id) {
             return Ok(self.confirm_thread_deleted(id).await);
         }
         let previous = self.store.lock().await.data.deletions.get(id).cloned();
@@ -231,7 +231,7 @@ impl CodexHarness {
         }
         let status = &identity["thread"]["status"];
         let terminal_failure = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             terminal_failure_from_projection(&projection, id)
         };
         let status_type = status
@@ -260,7 +260,7 @@ impl CodexHarness {
             return Err(error(409, "会话执行状态未确认，本次未删除。请先重新读取并确认结束。"));
         }
         {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             if projection.active.contains_key(id)
                 || projection.compactions.contains_key(id)
                 || !projection.requests_for(id).is_empty()
@@ -370,7 +370,7 @@ impl CodexHarness {
             Err(failure) => delete_failure(id, failure),
         };
         // 原生删除通知可能早于 RPC 错误：根会话已删除的事实不回退，但不承诺全部后代也删除成功。
-        if self.projection.lock().await.is_deleted(id) {
+        if self.projection.read().await.is_deleted(id) {
             let mut result = self.confirm_thread_deleted(id).await;
             result["status"] = json!("partial");
             result["message"] =
@@ -402,6 +402,7 @@ impl CodexHarness {
             if let Some(deletion) = store.data.deletions.get_mut(id) {
                 deletion.state = "unknown".into();
             }
+            store.publish_snapshot();
             return Err(ApiError {
                 code: 503,
                 message: format!("删除状态保存失败，原回执保护已保留：{failure}"),
@@ -414,7 +415,7 @@ impl CodexHarness {
 
     pub(super) async fn confirm_thread_deleted(&self, id: &str) -> Value {
         // 先登记删除事实，阻止迟到状态恢复已删除会话；不持有 thread_lock，避免事件接收与 RPC 互相等待。
-        self.projection.lock().await.forget_deleted_thread(id);
+        self.projection.write().await.forget_deleted_thread(id);
         self.loaded.lock().await.remove(id);
         self.queue_recovery_after.lock().await.remove(id);
         self.runtime.invalidate_read(id).await;
@@ -433,13 +434,14 @@ impl CodexHarness {
             // 原生已确认删除不能因本地文件失败降级为未知；内存仍清理并保留 tombstone，响应明确提示部分清理失败。
             store.data.forget_deleted_thread(id);
             store.data.deletions.get_mut(id).unwrap().cleanup_pending = true;
+            store.publish_snapshot();
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "remote_access.delete_cleanup_failed",
                 json!({"threadId":id}),
             );
         }
         drop(store);
-        self.projection.lock().await.push(event);
+        self.projection.write().await.push(event);
         deletion_result(id, cleanup_pending)
     }
 

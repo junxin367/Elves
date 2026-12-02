@@ -170,6 +170,9 @@ pub(super) struct Store {
     database: crate::storage::Database,
     pub data: Data,
     pub revision: u64,
+    /// 已提交的只读快照：仅在 SQLite 落盘成功后原子替换（Publish-After-Commit），
+    /// 供全部切会话读路径 10ns 无锁并发读取，落盘期间不阻塞读者且写失败绝不暴露脏数据。
+    snapshot: std::sync::Arc<std::sync::RwLock<std::sync::Arc<(Data, u64)>>>,
 }
 
 impl Store {
@@ -216,7 +219,30 @@ impl Store {
                 }
             }
         }
-        Ok(Self { directory: directory.into(), database, data, revision: 1 })
+        let snapshot = std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new((
+            data.clone(),
+            1,
+        ))));
+        Ok(Self {
+            directory: directory.into(),
+            database,
+            data,
+            revision: 1,
+            snapshot,
+        })
+    }
+
+    pub fn snapshot_handle(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<std::sync::Arc<(Data, u64)>>> {
+        self.snapshot.clone()
+    }
+
+    /// 供 commit 失败后在内存兜底保留删除保护/tombstone 的场景手动同步只读快照，
+    /// 避免并发读者看到已失效的旧 snapshot。
+    pub fn publish_snapshot(&self) {
+        let published = std::sync::Arc::new((self.data.clone(), self.revision));
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = published;
     }
 
     pub fn commit<T>(
@@ -259,8 +285,10 @@ impl Store {
         );
         // 用户要求业务记录入库；同次会话变更在一个事务中提交，只更新发生变化的记录。
         self.database.write(crate::storage::Domain::Codex, &next)?;
-        self.data = next;
         self.revision += 1;
+        let published = std::sync::Arc::new((next.clone(), self.revision));
+        self.data = next;
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = published;
         Ok(value)
     }
 

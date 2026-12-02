@@ -98,7 +98,7 @@ impl CodexHarness {
                     }
                     // 压缩轮次可能先开始、结束时才写 turn_context。仅在确实缺记录且同一连接、
                     // 主会话和轮次仍有原生压缩开始事件时提示等待，不把其他读取错误或排队压缩误报为正在压缩。
-                    let projection = self.projection.lock().await;
+                    let projection = self.projection.read().await;
                     if projection.generation == generation
                         && projection
                             .compactions

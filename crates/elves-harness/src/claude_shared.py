@@ -1138,6 +1138,79 @@ class NativeDiscovery:
         self.scanned_at = None
         self.bytes_read = 0
 
+    def _scan_path(self, projects, path, native):
+        try:
+            if not path.resolve().is_relative_to(projects):
+                return False, None
+            stat = path.stat()
+            cached = self.logs.get(path)
+            identity = (stat.st_dev, stat.st_ino)
+            if (cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]
+                    or stat.st_size == cached["offset"] and stat.st_mtime_ns != cached["mtime"]):
+                cached = {"identity": identity, "offset": 0, "mtime": 0, "real": False,
+                          "nativeId": native, "title": "", "customTitle": "", "cwd": "",
+                          "createdAt": 0, "updatedAt": 0, "model": "", "effort": ""}
+                self.logs[path] = cached
+            if stat.st_size > cached["offset"]:
+                with path.open("rb") as stream:
+                    stream.seek(cached["offset"])
+                    while True:
+                        position = stream.tell()
+                        line = stream.readline()
+                        if not line.endswith(b"\n"):
+                            cached["offset"] = position
+                            break
+                        cached["offset"] = stream.tell()
+                        self.bytes_read += len(line)
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get("type") in ("user", "assistant") and not isinstance(row.get("message"), dict):
+                            continue
+                        if row.get("isSidechain") or row.get("sessionId", native) != native:
+                            continue
+                        if row.get("type") == "custom-title" and isinstance(row.get("customTitle"), str):
+                            cached["customTitle"] = " ".join(row["customTitle"].split())[:120]
+                        if real_user(row):
+                            if "parentUuid" in row and row["parentUuid"] is None:
+                                cached["title"] = ""
+                            cached["real"] = True
+                            if not cached["title"]:
+                                content = row.get("message", {}).get("content", row.get("attachment", {}).get("prompt", ""))
+                                control = native_control_command(row)
+                                text = control["value"] if control else content if isinstance(content, str) else " ".join(part.get("text", "") for part in content if part.get("type") == "text")
+                                cached["title"] = " ".join(text.split())[:60] or "图片会话"
+                            if not cached["cwd"] and isinstance(row.get("cwd"), str) and row["cwd"].startswith("/"):
+                                cached["cwd"] = row["cwd"]
+                        # 内部摘要和旁支不贡献标题/时间；只有真实对话及其原生完成记录更新最近时间。
+                        meaningful = real_user(row) or row.get("type") == "assistant" and row.get("isApiErrorMessage") is not True or row.get("subtype") == "turn_duration"
+                        if meaningful:
+                            at = native_time(row.get("timestamp"))
+                            if at:
+                                cached["createdAt"] = min(cached["createdAt"] or at, at)
+                                cached["updatedAt"] = max(cached["updatedAt"], at)
+                            model = row.get("message", {}).get("model") if row.get("type") == "assistant" else row.get("requestedModel")
+                            if isinstance(model, str) and model and model != "<synthetic>":
+                                cached["model"] = model
+                            if isinstance(row.get("effort"), str):
+                                cached["effort"] = row["effort"]
+            cached["mtime"] = stat.st_mtime_ns
+            if not cached["real"] or not cached["cwd"].startswith("/"):
+                return True, None
+            row = {key: cached[key] for key in ("nativeId", "cwd", "createdAt", "updatedAt", "model", "effort")}
+            # 用户要求忽略本程序 --name 生成的内部连接标签，真实原生自定义名称仍优先于首条问题。
+            custom = cached["customTitle"]
+            row["title"] = (custom if not re.fullmatch(r"elves-[0-9a-f]{10}", custom) else "") or cached["title"]
+            # 用户要求改用 Claude Agent SDK 对接：不再读取 daemon 后台任务；会话是否被别的进程持有由 holders 单独核对，
+            # 发现列表里的会话没有 Elves 自己的执行状态，一律按空闲展示。
+            row["nativeStatus"] = self.status({})
+            return True, row
+        except (OSError, ValueError, TypeError):
+            return False, None
+
     def scan(self, force=False):
         # 用户要求正常刷新自动发现且不高频重扫正文：目录元数据最多每两秒核对，JSONL 仅从已读取偏移继续。
         if not force and self.scanned_at is not None and time.monotonic() - self.scanned_at < 2:
@@ -1147,80 +1220,37 @@ class NativeDiscovery:
         for path in projects.glob("*/*.jsonl"):
             try:
                 native = str(uuid.UUID(path.stem))
-                if not path.resolve().is_relative_to(projects):
-                    continue
-                stat = path.stat()
-                alive.add(path)
-                cached = self.logs.get(path)
-                identity = (stat.st_dev, stat.st_ino)
-                if (cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]
-                        or stat.st_size == cached["offset"] and stat.st_mtime_ns != cached["mtime"]):
-                    cached = {"identity": identity, "offset": 0, "mtime": 0, "real": False,
-                              "nativeId": native, "title": "", "customTitle": "", "cwd": "",
-                              "createdAt": 0, "updatedAt": 0, "model": "", "effort": ""}
-                    self.logs[path] = cached
-                if stat.st_size > cached["offset"]:
-                    with path.open("rb") as stream:
-                        stream.seek(cached["offset"])
-                        while True:
-                            position = stream.tell()
-                            line = stream.readline()
-                            if not line.endswith(b"\n"):
-                                cached["offset"] = position
-                                break
-                            cached["offset"] = stream.tell()
-                            self.bytes_read += len(line)
-                            try:
-                                row = json.loads(line)
-                            except ValueError:
-                                continue
-                            if not isinstance(row, dict):
-                                continue
-                            if row.get("type") in ("user", "assistant") and not isinstance(row.get("message"), dict):
-                                continue
-                            if row.get("isSidechain") or row.get("sessionId", native) != native:
-                                continue
-                            if row.get("type") == "custom-title" and isinstance(row.get("customTitle"), str):
-                                cached["customTitle"] = " ".join(row["customTitle"].split())[:120]
-                            if real_user(row):
-                                if "parentUuid" in row and row["parentUuid"] is None:
-                                    cached["title"] = ""
-                                cached["real"] = True
-                                if not cached["title"]:
-                                    content = row.get("message", {}).get("content", row.get("attachment", {}).get("prompt", ""))
-                                    control = native_control_command(row)
-                                    text = control["value"] if control else content if isinstance(content, str) else " ".join(part.get("text", "") for part in content if part.get("type") == "text")
-                                    cached["title"] = " ".join(text.split())[:60] or "图片会话"
-                                if not cached["cwd"] and isinstance(row.get("cwd"), str) and row["cwd"].startswith("/"):
-                                    cached["cwd"] = row["cwd"]
-                            # 内部摘要和旁支不贡献标题/时间；只有真实对话及其原生完成记录更新最近时间。
-                            meaningful = real_user(row) or row.get("type") == "assistant" and row.get("isApiErrorMessage") is not True or row.get("subtype") == "turn_duration"
-                            if meaningful:
-                                at = native_time(row.get("timestamp"))
-                                if at:
-                                    cached["createdAt"] = min(cached["createdAt"] or at, at)
-                                    cached["updatedAt"] = max(cached["updatedAt"], at)
-                                model = row.get("message", {}).get("model") if row.get("type") == "assistant" else row.get("requestedModel")
-                                if isinstance(model, str) and model and model != "<synthetic>":
-                                    cached["model"] = model
-                                if isinstance(row.get("effort"), str):
-                                    cached["effort"] = row["effort"]
-                cached["mtime"] = stat.st_mtime_ns
-                if cached["real"]:
-                    rows[native] = {key: cached[key] for key in ("nativeId", "cwd", "createdAt", "updatedAt", "model", "effort")}
-                    # 用户要求忽略本程序 --name 生成的内部连接标签，真实原生自定义名称仍优先于首条问题。
-                    custom = cached["customTitle"]
-                    rows[native]["title"] = (custom if not re.fullmatch(r"elves-[0-9a-f]{10}", custom) else "") or cached["title"]
-            except (OSError, ValueError, TypeError):
+            except ValueError:
                 continue
+            ok, row = self._scan_path(projects, path, native)
+            if ok:
+                alive.add(path)
+                if row is not None:
+                    rows[native] = row
         self.logs = {path: data for path, data in self.logs.items() if path in alive}
-        for native, row in rows.items():
-            # 用户要求改用 Claude Agent SDK 对接：不再读取 daemon 后台任务；会话是否被别的进程持有由 holders 单独核对，
-            # 发现列表里的会话没有 Elves 自己的执行状态，一律按空闲展示。
-            row["nativeStatus"] = self.status({})
-        rows = {native: row for native, row in rows.items() if row["cwd"].startswith("/")}
         self.rows, self.scanned_at = rows, time.monotonic()
         return list(rows.values())
+
+    def _refresh_native(self, native):
+        # 快通道（read_history/read_subagents）与慢通道（discover）分属两个独立进程：
+        # 按目标 UUID 定向单文件增量探测，既避免 2 秒全量缓存掩盖新发现会话误报 503，也消除快通道无关全量扫盘。
+        projects = (self.root / "projects").resolve()
+        matched_paths = list(projects.glob(f"*/{native}.jsonl"))
+        latest = None
+        for path in matched_paths:
+            ok, row = self._scan_path(projects, path, native)
+            if ok and row is not None:
+                latest = row
+        if latest is not None:
+            self.rows[native] = latest
+            return latest
+        self.rows.pop(native, None)
+        if not matched_paths:
+            # 仅在规范小写文件名未命中时兜底一次强制扫描（兼容极罕见大写 UUID 文件名或清理已删除路径缓存）。
+            self.scan(force=True)
+            if native in self.rows:
+                return self.rows[native]
+        raise RuntimeError("指定 WSL 内没有该原生会话的有效历史")
 
     @staticmethod
     def status(job, messages=None):
@@ -1270,9 +1300,7 @@ class NativeDiscovery:
         if subtype not in ("read_history", "read_subagents", "read_subagent"):
             raise RuntimeError("只读发现连接不接受执行操作")
         native = str(uuid.UUID(request["native_id"]))
-        self.scan()
-        if native not in self.rows:
-            raise RuntimeError("指定 WSL 内没有该原生会话的有效历史")
+        row = self._refresh_native(native)
         reader = self.readers.get(native)
         if reader is None:
             reader = SdkReader("unused", native)
@@ -1302,7 +1330,7 @@ class NativeDiscovery:
         reader.model = request.get("model", "")
         reader.restore_settings(request.get("native_control") or {})
         reader.read_messages()
-        row = self.rows[native]
+        updated_at = max(row["updatedAt"], native_history_updated_at(reader.all_messages or reader.messages))
         # 发现的会话没有 Elves 自己的 CLI，也就没有待回答的审批或问答；执行状态按空闲展示。
         return {"type": "shared_snapshot", "native_id": native, "job_id": "",
                 "native_status": self.status(row["nativeStatus"], reader.messages), "messages": reader.messages,
@@ -1311,7 +1339,7 @@ class NativeDiscovery:
                 "retired_usage": reader.retired_usage,
                 "clients": reader.clients, "pending": reader.pending,
                 "requests": {},
-                "context_configuration": reader.context_configuration(), "updated_at": row["updatedAt"],
+                "context_configuration": reader.context_configuration(), "updated_at": updated_at,
                 "native_control": reader.control_projection()}
 
     def poll(self, force=False):

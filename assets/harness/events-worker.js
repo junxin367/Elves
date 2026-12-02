@@ -1,7 +1,12 @@
-import { applyChannelConfiguration, createChannelEventStream } from "./channels.js";
+import { applyChannelConfiguration, createChannelEventStream, requestReadOverWs } from "./channels.js";
 import { setDiagnosticSink } from "./diagnostics.js";
 
 const subscribers = new Map();
+// 按端口追踪在途 WS 只读 RPC、已上报的有效双通道配置及是否曾提交已知测速，
+// 既防止新标签/侧边 iframe 冷启动 null 或占位 unknown 冲掉活跃配置/测速，又允许已测速端口主动重置。
+const portRpcs = new Map();
+const portConfigs = new Set();
+const portMeasured = new Set();
 let stream = null;
 
 function broadcast(message) {
@@ -13,20 +18,43 @@ function broadcast(message) {
 
 setDiagnosticSink(event => broadcast({ type: "diagnostic", event }));
 
+function abortPortRpcs(port) {
+  const rpcs = portRpcs.get(port);
+  if (!rpcs) return;
+  portRpcs.delete(port);
+  for (const controller of rpcs.values()) {
+    try { controller.abort(); } catch {}
+  }
+}
+
 function update() {
   if (![...subscribers.values()].some(Boolean)) {
     stream?.close();
     stream = null;
+    if (subscribers.size === 0 && portConfigs.size === 0) {
+      // 全部客户端端口断开后清空旧设备配置，避免复用尚未回收的 SharedWorker 时短暂沿用旧次通道凭证。
+      portMeasured.clear();
+      applyChannelConfiguration(null);
+    }
     return;
   }
   if (stream) return;
-  stream = createChannelEventStream();
-  stream.onopen = () => broadcast({ type: "open" });
-  stream.onmessage = event => broadcast({ type: "event", data: event.data });
-  stream.onerror = event => broadcast({ type: "error", reason: event?.reason });
+  const currentStream = createChannelEventStream();
+  stream = currentStream;
+  currentStream.onopen = () => broadcast({ type: "open" });
+  currentStream.onmessage = event => broadcast({ type: "event", data: event.data });
+  // 延后两轮 microtask 再广播 error，确保 rejectRpcPending 与空闲半开判死产生的 rpcResult（携带次通道 origin）
+  // 严格先于 { type: "error" } 抵达客户端，避免 events-client 提前清空 pendingRpcs 丢弃故障源透传。
+  currentStream.onerror = event => Promise.resolve().then(() => queueMicrotask(() => {
+    if (stream !== currentStream || currentStream.readyState === 1) return;
+    broadcast({ type: "error", reason: event?.reason });
+  }));
 }
 
 function unsubscribe(port) {
+  abortPortRpcs(port);
+  portConfigs.delete(port);
+  portMeasured.delete(port);
   subscribers.delete(port);
   port.onmessage = port.onmessageerror = null;
   try { port.close(); } catch {}
@@ -38,16 +66,85 @@ self.onconnect = event => {
   port.onmessage = message => {
     const data = message.data;
     if (data?.type === "channels") {
-      applyChannelConfiguration(data.channels);
+      if (data.channels) {
+        portConfigs.add(port);
+        const measurements = Array.isArray(data.channels.measurements) ? data.channels.measurements : [];
+        const nextHasKnown = measurements.some(item => item?.status === "ready" || item?.status === "unavailable");
+        // 仅当仍有存活已测速端口背书当前 ready 测速时才保护它；若全部曾测速端口已关闭，允许存活端口发 unknown 重置过期测速。
+        const preserveReadyMeasurements = portMeasured.size > 0 && !portMeasured.has(port) && !nextHasKnown;
+        if (nextHasKnown) portMeasured.add(port);
+        else portMeasured.delete(port);
+        applyChannelConfiguration(data.channels, { preserveReadyMeasurements });
+      } else {
+        portConfigs.delete(port);
+        portMeasured.delete(port);
+        // 仅在显式登出/切换授权清空，或最后一个持有配置的端口撤销时，才清空 Worker 内双通道配置。
+        if (data.explicitClear === true) {
+          portConfigs.clear();
+          portMeasured.clear();
+          applyChannelConfiguration(null);
+        } else if (portConfigs.size === 0) {
+          applyChannelConfiguration(null);
+        }
+      }
     } else if (data?.type === "subscribe") {
       subscribers.set(port, data.online !== false);
-      port.postMessage({ type: "ready" });
+      port.postMessage({ type: "ready", rpc: true });
       if (stream?.readyState === 1) port.postMessage({ type: "open" });
       update();
     } else if (data?.type === "unsubscribe") unsubscribe(port);
-    else if (["network", "resume", "ping"].includes(data?.type) && subscribers.has(port)) {
+    else if (data?.type === "rpc" && typeof data.id === "string" && typeof data.action === "string") {
+      if (!subscribers.has(port)) {
+        try { port.postMessage({ type: "rpcResult", id: data.id, unavailable: true }); } catch {}
+        return;
+      }
+      let rpcs = portRpcs.get(port);
+      if (!rpcs) {
+        rpcs = new Map();
+        portRpcs.set(port, rpcs);
+      }
+      const existing = rpcs.get(data.id);
+      if (existing) existing.abort();
+      const controller = new AbortController();
+      rpcs.set(data.id, controller);
+      void requestReadOverWs(data.action, data.payload, controller.signal).then(
+        result => {
+          if (rpcs.get(data.id) === controller) rpcs.delete(data.id);
+          if (!subscribers.has(port) || controller.signal.aborted) return;
+          try {
+            port.postMessage(result
+              ? { type: "rpcResult", id: data.id, result }
+              : { type: "rpcResult", id: data.id, unavailable: true });
+          } catch { unsubscribe(port); }
+        },
+        error => {
+          if (rpcs.get(data.id) === controller) rpcs.delete(data.id);
+          if (!subscribers.has(port) || controller.signal.aborted) return;
+          try {
+            const aborted = error?.name === "AbortError" && !error?.wsTransportUnavailable;
+            port.postMessage({
+              type: "rpcResult",
+              id: data.id,
+              aborted,
+              unavailable: !aborted,
+              origin: error?.origin || null,
+              secondaryChannel: Boolean(error?.secondaryChannel),
+              message: error?.message || "WS 读通道异常"
+            });
+          } catch { unsubscribe(port); }
+        }
+      );
+    } else if (data?.type === "rpcCancel" && typeof data.id === "string") {
+      const rpcs = portRpcs.get(port);
+      const controller = rpcs?.get(data.id);
+      if (controller) {
+        rpcs.delete(data.id);
+        controller.abort();
+      }
+    } else if (["network", "resume", "ping"].includes(data?.type) && subscribers.has(port)) {
       subscribers.set(port, data.online !== false);
       port.postMessage({ type: "pong" });
+      if (data.type === "resume" && data.online !== false) stream?.noteResume?.();
       update();
       if (stream?.readyState === 1) port.postMessage({ type: "open" });
     }

@@ -78,7 +78,7 @@ impl CodexHarness {
     ) -> anyhow::Result<Value> {
         let generation = self.side_generation(id).await?;
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let active = projection.active.get(id).cloned();
         let compaction = projection.compactions.get(id);
         let compacting = compaction.is_some();
@@ -218,7 +218,7 @@ impl CodexHarness {
             self.remember_settings(id, &response).await?;
             let mut loaded = self.loaded.lock().await;
             self.projection
-                .lock()
+                .write()
                 .await
                 .threads
                 .insert(id.to_owned(), thread);
@@ -255,7 +255,7 @@ impl CodexHarness {
         let Some(restore) = pending else {
             return Ok(());
         };
-        if self.projection.lock().await.compactions.contains_key(id) {
+        if self.projection.read().await.compactions.contains_key(id) {
             return Ok(());
         }
         self.reload_thread_with_model(
@@ -272,7 +272,7 @@ impl CodexHarness {
             Ok(())
         })?;
         self.projection
-            .lock()
+            .write()
             .await
             .pending_compaction_models
             .remove(id);
@@ -316,7 +316,7 @@ impl CodexHarness {
                 };
                 let proj_model = self
                     .projection
-                    .lock()
+                    .read()
                     .await
                     .threads
                     .get(id)
@@ -390,7 +390,7 @@ impl CodexHarness {
             }
         }
         let revision = {
-            let mut p = self.projection.lock().await;
+            let mut p = self.projection.write().await;
             // 切换成功且即将发出本次手动命令才冻结目标；错误回执、恢复或连接代次变化均清除。
             if let Some(restore) = &switched_restore {
                 p.pending_compaction_models.insert(id.to_owned(), restore.compaction_model.clone());
@@ -419,7 +419,7 @@ impl CodexHarness {
         if let Err(failure) = result {
             if let Some(restore) = switched_restore {
                 self.projection
-                    .lock()
+                    .write()
                     .await
                     .pending_compaction_models
                     .remove(id);
@@ -443,7 +443,7 @@ impl CodexHarness {
             }
             return Err(failure);
         }
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         // 开始/完成事件可能早于 RPC 回执，不能将已完成压缩覆盖成 pending。
         if projection.compaction_revision(id) == revision {
             projection.activity_changed(id);

@@ -109,7 +109,7 @@ impl Claude {
         messages: bool,
     ) -> anyhow::Result<(super::Conversation, Value)> {
         let conversation = self.conversation(parent).await?;
-        let process = self.native_reader(&conversation.config).await?;
+        let process = self.native_fast_reader(&conversation.config).await?;
         let result = process
             .control(
                 json!({

@@ -221,13 +221,11 @@ impl CodexHarness {
     }
 
     pub(super) async fn fast_preference(&self, id: &str) -> bool {
-        if let Some(side) = self.projection.lock().await.sides.threads.get(id) {
+        if let Some(side) = self.projection.read().await.sides.threads.get(id) {
             return side.metadata["fastMode"] == true;
         }
-        self.store
-            .lock()
-            .await
-            .data
+        self.store_read()
+            .0
             .settings
             .get(id)
             .is_some_and(|settings| settings["fastMode"] == true)
@@ -295,7 +293,7 @@ impl CodexHarness {
         // 用户要求执行中可切换，但只影响之后新发起的轮次（含尚未派发的队列）。
         // 此处仅保存会话偏好，禁止调用 resume、turn/start、steer 或修改当前轮次的服务档位。
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         if let Some(side) = projection.sides.threads.get_mut(id) {
             if side.closed || side.expired || side.closing {
                 return Err(error(410, "侧边会话已过期，Fast 设置未保存"));
@@ -316,7 +314,7 @@ impl CodexHarness {
                 })
             })?;
             drop(store);
-            projection = self.projection.lock().await;
+            projection = self.projection.write().await;
         }
         if let Some(thread) = projection.threads.get_mut(id) {
             thread["fastMode"] = json!(enabled);
@@ -354,13 +352,11 @@ impl CodexHarness {
         if !self.fast_preference(id).await {
             let selected = if params["serviceTier"].is_string() {
                 params["serviceTier"].clone()
-            } else if let Some(side) = self.projection.lock().await.sides.threads.get(id) {
+            } else if let Some(side) = self.projection.read().await.sides.threads.get(id) {
                 side.metadata["serviceTier"].clone()
             } else {
-                self.store
-                    .lock()
-                    .await
-                    .data
+                self.store_read()
+                    .0
                     .settings
                     .get(id)
                     .map(|settings| settings["serviceTier"].clone())
@@ -386,7 +382,7 @@ impl CodexHarness {
             }
             return Ok(());
         }
-        let saved = self.store.lock().await.data.settings.get(id).cloned();
+        let saved = self.store_read().0.settings.get(id).cloned();
         let name = if let Some(name) = params["model"].as_str() {
             name.to_owned()
         } else if self.engine_loaded(id).await?

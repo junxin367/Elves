@@ -259,7 +259,7 @@ impl CodexHarness {
         {
             return Err(error(409, "Codex 执行连接已变化，请重新读取任务状态"));
         }
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if projection.generation == connection.generation
             && let Some(snapshot) = projection.threads.get(thread)
         {

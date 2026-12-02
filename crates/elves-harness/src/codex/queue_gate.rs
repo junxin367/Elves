@@ -189,7 +189,7 @@ impl Data {
 impl CodexHarness {
     pub(super) async fn queue_anchor(&self, id: &str) -> anyhow::Result<(Option<String>, bool)> {
         {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             if let Some(turn) = projection.active.get(id) {
                 return Ok((Some(turn.clone()), false));
             }
@@ -247,7 +247,7 @@ impl CodexHarness {
             return Ok(false);
         }
         let generation = frame["_generation"].as_str().unwrap_or("");
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if !generation.is_empty() && generation != projection.generation {
             return Ok(false);
         }
@@ -448,7 +448,7 @@ impl CodexHarness {
         }
         let observed = self
             .projection
-            .lock()
+            .read()
             .await
             .queue_turn_outcomes
             .get(id)

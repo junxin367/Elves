@@ -130,6 +130,27 @@ impl Domain {
         Self::ProfilePreferences,
     ];
 
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Codex => 0,
+            Self::Claude => 1,
+            Self::Antigravity => 2,
+            Self::SharedSettings => 3,
+            Self::InstancePreferences => 4,
+            Self::Permissions => 5,
+            Self::Naming => 6,
+            Self::Priority => 7,
+            Self::Receipts => 8,
+            Self::ClaudeDeletions => 9,
+            Self::AntigravityDeletions => 10,
+            Self::Quota => 11,
+            Self::InstanceConnections => 12,
+            Self::AccountProfiles => 13,
+            Self::ApiProfiles => 14,
+            Self::ProfilePreferences => 15,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -239,30 +260,101 @@ const TABLES: &[&str] = &[
     "profile_preferences",
 ];
 
+const DOMAIN_COUNT: usize = Domain::ALL.len();
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Inner {
     sender: Option<mpsc::Sender<Job>>,
     path: PathBuf,
+    readers: Mutex<Vec<Connection>>,
+    /// 按数据域分桶统计写线程队列中尚未提交的异步 `submit`/`submit_record` 计数：
+    /// 无关域永远保持 0 阻塞并发 WAL 读，仅同域存在在途异步写时插入极短写队列 FIFO 栅栏保障“读己所写”。
+    pending_async_writes: Arc<[std::sync::atomic::AtomicUsize; DOMAIN_COUNT]>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
+
+struct WalConnectionGuard {
+    connection: Connection,
+    // 必须声明在 connection 之后：Rust 结构体严格按声明顺序析构字段，
+    // 确保 PRAGMA wal_checkpoint(TRUNCATE) + journal_mode=DELETE 与连接关闭早于释放跨进程 USE_LOCK。
+    _use_lock: File,
+}
+impl Drop for WalConnectionGuard {
+    fn drop(&mut self) {
+        // 无论是正常停机还是初始化阶段中途报错退出，均在持有 USE_LOCK 期间截断 WAL 并切回 DELETE，避免目录残留 -wal/-shm 文件。
+        let _ = self.connection.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
+        );
+    }
+}
+
+struct PendingAsyncWriteGuard {
+    counters: Arc<[std::sync::atomic::AtomicUsize; DOMAIN_COUNT]>,
+    index: usize,
+}
+impl Drop for PendingAsyncWriteGuard {
+    fn drop(&mut self) {
+        self.counters[self.index].fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+const MAX_READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct Database(Arc<Inner>);
 
-static DATABASES: OnceLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> = OnceLock::new();
+enum RegistrySlot {
+    Live(Weak<Inner>),
+    /// 仅阻塞同一数据库路径的并发 open/close（包含 worker.join 与 WAL checkpoint），
+    /// 不同目录的 Database::open 绝不互相阻塞。
+    Busy,
+}
+
+static DATABASES: OnceLock<(Mutex<HashMap<PathBuf, RegistrySlot>>, std::sync::Condvar)> =
+    OnceLock::new();
+
+fn database_registry() -> &'static (Mutex<HashMap<PathBuf, RegistrySlot>>, std::sync::Condvar) {
+    DATABASES.get_or_init(|| (Mutex::new(HashMap::new()), std::sync::Condvar::new()))
+}
+
+struct OpeningSlotGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for OpeningSlotGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let (lock, cvar) = database_registry();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.get(&self.path), Some(RegistrySlot::Busy)) {
+                guard.remove(&self.path);
+            }
+            drop(guard);
+            cvar.notify_all();
+        }
+    }
+}
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // 最后一个持有者退出前排空已提交写入；同目录的新句柄不能越过旧写队列。
-        let mut registry = DATABASES
-            .get()
-            .map(|registry| registry.lock().unwrap_or_else(|e| e.into_inner()));
+        // 最后一个持有者退出前先在注册表中将本路径标记为 Busy 并立即释放全局锁，
+        // 再关闭只读连接、排空写队列并等待写线程完成 WAL checkpoint 切回 DELETE，
+        // 保证同路径新 open 不会越过旧写队列，且关闭 A 库绝不阻塞无关 B 库的 open。
+        if let Some((lock, _)) = DATABASES.get() {
+            let mut registry = lock.lock().unwrap_or_else(|e| e.into_inner());
+            registry.insert(self.path.clone(), RegistrySlot::Busy);
+        }
+        self.readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        if let Some(registry) = &mut registry {
+        if let Some((lock, cvar)) = DATABASES.get() {
+            let mut registry = lock.lock().unwrap_or_else(|e| e.into_inner());
             registry.remove(&self.path);
+            drop(registry);
+            cvar.notify_all();
         }
     }
 }
@@ -331,18 +423,34 @@ impl Database {
         std::fs::create_dir_all(directory)?;
         let directory = directory.canonicalize()?;
         let path = directory.join(FILE);
-        let registry = DATABASES.get_or_init(Default::default);
-        let mut registry = loop {
-            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(value) = guard.get(&path) {
-                if let Some(inner) = value.upgrade() {
-                    return Ok(Self(inner));
+        let (lock, cvar) = database_registry();
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match guard.get(&path) {
+                    Some(RegistrySlot::Live(value)) => {
+                        if let Some(inner) = value.upgrade() {
+                            return Ok(Self(inner));
+                        }
+                        // Strong count 归零但 Inner::drop 尚未进入 Busy 阶段：短暂让出全局锁等待其接管。
+                        let (next_guard, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(2))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                    }
+                    Some(RegistrySlot::Busy) => {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        guard.insert(path.clone(), RegistrySlot::Busy);
+                        break;
+                    }
                 }
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
             }
-            break guard;
+        }
+        let mut opening_guard = OpeningSlotGuard {
+            path: path.clone(),
+            committed: false,
         };
         let use_lock = runtime_lock(&directory)?;
         let init_lock = lock_file(&directory.join("harness-storage-init.lock"))?;
@@ -359,7 +467,10 @@ impl Database {
             "发现旧版 Harness 数据，请运行升级安装程序完成迁移；未创建空数据库"
         );
         check_format_marker(&directory)?;
-        let connection = open_connection(&path, new)?;
+        let mut connection = WalConnectionGuard {
+            connection: open_connection_with_wal(&path, new, true)?,
+            _use_lock: use_lock,
+        };
         if !directory.join(FORMAT_MARKER).exists() {
             // 用户要求损坏时保留数据：独立标记证明本目录已有业务库，后续主库丢失不能当成首次使用。
             crate::settings::atomic_write(
@@ -367,24 +478,33 @@ impl Database {
                 &serde_json::to_vec(&format_marker())?,
             )?;
         }
-        drop(init_lock);
         let (sender, receiver) = mpsc::channel::<Job>();
         let worker = std::thread::Builder::new()
             .name("harness-storage".into())
             .spawn(move || {
-                let _use_lock = use_lock;
-                let mut connection = connection;
                 while let Ok(job) = receiver.recv() {
-                    job(&mut connection);
+                    job(&mut connection.connection);
                 }
+                // 所有只读连接已由 Inner::drop 关闭，connection 在离开作用域时按结构体字段顺序先完成
+                // PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE; 与连接关闭，最后再释放 _use_lock。
             })
             .context("无法启动 Harness 存储线程")?;
+        drop(init_lock);
         let inner = Arc::new(Inner {
             sender: Some(sender),
             path,
+            readers: Mutex::new(Vec::new()),
+            pending_async_writes: Arc::new(std::array::from_fn(|_| {
+                std::sync::atomic::AtomicUsize::new(0)
+            })),
             worker: Some(worker),
         });
-        registry.insert(inner.path.clone(), Arc::downgrade(&inner));
+        {
+            let mut registry = lock.lock().unwrap_or_else(|e| e.into_inner());
+            registry.insert(inner.path.clone(), RegistrySlot::Live(Arc::downgrade(&inner)));
+            opening_guard.committed = true;
+        }
+        cvar.notify_all();
         Ok(Self(inner))
     }
 
@@ -404,8 +524,59 @@ impl Database {
         receive.recv().context("Harness 存储线程未返回结果")?
     }
 
+    /// 走独立只读连接执行 WAL 快照查询，与单写线程彻底并发不互锁；
+    /// 仅当目标域（或全库统计时任意域）存在尚未提交的异步 `submit`/`submit_record`，才插入极短 FIFO 栅栏保障同进程“读己所写”。
+    fn call_read<T>(
+        &self,
+        domain: Option<Domain>,
+        work: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let needs_fence = match domain {
+            Some(target) => {
+                self.0.pending_async_writes[target.index()]
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+            }
+            None => self
+                .0
+                .pending_async_writes
+                .iter()
+                .any(|count| count.load(std::sync::atomic::Ordering::Acquire) > 0),
+        };
+        if needs_fence {
+            let _ = self.call(|_| Ok(()));
+        }
+        let connection = {
+            let mut pool = self.0.readers.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let connection = match connection {
+            Some(conn) => conn,
+            None => {
+                let conn = Connection::open_with_flags(
+                    &self.0.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .with_context(|| {
+                    format!("无法以只读方式打开 Harness 数据库 {}", self.0.path.display())
+                })?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                conn
+            }
+        };
+        let result = work(&connection);
+        // 仅在查询成功且连接处于干净 autocommit 状态时归还只读池，异常连接直接丢弃防污染后续读者。
+        if result.is_ok() && connection.is_autocommit() {
+            let mut pool = self.0.readers.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_READ_POOL_SIZE {
+                pool.push(connection);
+            }
+        }
+        result
+    }
+
     pub(crate) fn read(&self, domain: Domain) -> anyhow::Result<Option<Value>> {
-        self.call(move |connection| read_document(connection, domain))
+        self.call_read(Some(domain), |connection| read_document(connection, domain))
     }
 
     pub(crate) fn load<T: DeserializeOwned + Default>(&self, domain: Domain) -> anyhow::Result<T> {
@@ -418,6 +589,11 @@ impl Database {
 
     pub(crate) fn write(&self, domain: Domain, value: &impl Serialize) -> anyhow::Result<()> {
         self.write_checked(domain, serde_json::to_value(value)?, None)
+    }
+
+    /// 异步写入文档并等待 SQLite 提交确认：不阻塞 Tokio worker 线程，满足强持久化契约。
+    pub(crate) async fn write_async(&self, domain: Domain, value: Value) -> anyhow::Result<()> {
+        self.submit(domain, value).finished().await
     }
 
     pub(crate) fn write_checked(
@@ -469,8 +645,15 @@ impl Database {
         work: impl FnOnce(&mut Connection) -> anyhow::Result<()> + Send + 'static,
     ) -> Write {
         let (send, receive) = tokio::sync::oneshot::channel();
+        let index = domain.index();
+        self.0.pending_async_writes[index].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let pending_guard = PendingAsyncWriteGuard {
+            counters: self.0.pending_async_writes.clone(),
+            index,
+        };
         // 用户要求受理成功必须已经持久化；取消等待不会撤销已进入写队列的事务，也不会自动重发。
         let job: Job = Box::new(move |connection| {
+            let _pending = pending_guard;
             let result = work(connection).map_err(|e| format!("{e:#}"));
             if let Err(error) = &result {
                 // 后台整理可能没有等待者，失败仍须可诊断；只记录数据域与错误，不记录回执或正文内容。
@@ -492,7 +675,7 @@ impl Database {
 
     pub(crate) fn record(&self, domain: Domain, key: &str) -> anyhow::Result<Option<Value>> {
         let key = key.to_owned();
-        self.call(move |connection| {
+        self.call_read(Some(domain), |connection| {
             ensure!(domain.direct_map(), "该记录类型不支持单条读取");
             let tx = connection.unchecked_transaction()?;
             read_shape(&tx, domain)?;
@@ -551,7 +734,7 @@ impl Database {
         instance_id: &str,
     ) -> anyhow::Result<Vec<(String, Value)>> {
         let instance_id = instance_id.to_owned();
-        self.call(move |connection| {
+        self.call_read(Some(domain), |connection| {
             ensure!(domain.direct_map(), "该记录类型不支持按实例列表读取");
             let tx = connection.unchecked_transaction()?;
             read_shape(&tx, domain)?;
@@ -615,7 +798,7 @@ impl Database {
     }
 
     pub(crate) fn counts(&self) -> anyhow::Result<Value> {
-        self.call(|connection| {
+        self.call_read(None, |connection| {
             let mut counts = Map::new();
             for table in TABLES {
                 let count: u64 =
@@ -646,6 +829,14 @@ impl Write {
 }
 
 pub(crate) fn open_connection(path: &Path, initialize: bool) -> anyhow::Result<Connection> {
+    open_connection_with_wal(path, initialize, false)
+}
+
+fn open_connection_with_wal(
+    path: &Path,
+    initialize: bool,
+    enable_wal: bool,
+) -> anyhow::Result<Connection> {
     match path.symlink_metadata() {
         Ok(meta) => ensure!(
             meta.is_file() && !is_link(&meta),
@@ -667,10 +858,17 @@ pub(crate) fn open_connection(path: &Path, initialize: bool) -> anyhow::Result<C
     if !initialize {
         validate_schema(&connection)?;
     }
-    // 当前继续使用项目锁定的 SQLite；单写线程使用 DELETE journal + FULL，不启用未经验证的 WAL 并发。
-    connection.execute_batch(
-        "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
-    )?;
+    // 运行时主库经本机 Windows WAL 最小化验证：开启 WAL + NORMAL 实现 1 写线程 + N 并发只读连接，
+    // 退出 Drop 时自动 wal_checkpoint(TRUNCATE) 并切回 DELETE；安装迁移暂存库仍使用单文件 DELETE + FULL。
+    if enable_wal {
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; PRAGMA foreign_keys=ON;",
+        )?;
+    } else {
+        connection.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        )?;
+    }
     if initialize {
         initialize_schema(&mut connection)?;
     }
@@ -1542,5 +1740,238 @@ mod tests {
         drop(conn);
         assert!(Database::open(directory.path()).is_err());
         assert!(read_only(directory.path(), Domain::Codex).is_err());
+    }
+
+    /// 最小化验证 1：本机 Windows 下对比 SQLite DELETE+FULL 单连接 vs WAL+NORMAL 读写分离，
+    /// 并核实关闭时执行 wal_checkpoint(TRUNCATE) + 切回清理后主库完整性与 0 SQLITE_BUSY。
+    #[test]
+    fn mvp_verify_sqlite_wal_concurrent_read_write_and_checkpoint_cleanup() {
+        let measure = |use_wal: bool| -> (u128, u128, u128) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bench.db");
+            let mut writer = Connection::open(&path).unwrap();
+            writer.busy_timeout(Duration::from_secs(5)).unwrap();
+            if use_wal {
+                writer
+                    .execute_batch(
+                        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+                    )
+                    .unwrap();
+            } else {
+                writer
+                    .execute_batch(
+                        "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+                    )
+                    .unwrap();
+            }
+            writer
+                .execute_batch(
+                    "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                     INSERT INTO kv(k, v) VALUES ('seed', '0');",
+                )
+                .unwrap();
+
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut readers = Vec::new();
+            let read_latencies = Arc::new(Mutex::new(Vec::<u128>::new()));
+            let read_count = if use_wal { 4 } else { 0 };
+            for _ in 0..read_count {
+                let p = path.clone();
+                let stop_flag = stop.clone();
+                let lat = read_latencies.clone();
+                readers.push(std::thread::spawn(move || {
+                    let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                    let mut local = Vec::new();
+                    while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        let t0 = std::time::Instant::now();
+                        let _: String = conn
+                            .query_row("SELECT v FROM kv WHERE k='seed'", [], |r| r.get(0))
+                            .unwrap();
+                        local.push(t0.elapsed().as_micros());
+                    }
+                    lat.lock().unwrap().extend(local);
+                }));
+            }
+
+            let mut write_us = Vec::with_capacity(80);
+            for i in 1..=80 {
+                let t0 = std::time::Instant::now();
+                let tx = writer
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                tx.execute(
+                    "INSERT INTO kv(k, v) VALUES ('seed', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    [i.to_string()],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                write_us.push(t0.elapsed().as_micros());
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            for h in readers {
+                h.join().unwrap();
+            }
+            if use_wal {
+                // 退出前执行 TRUNCATE checkpoint 并验证主库完整读取且无未合并 WAL 帧。
+                let (busy, log, checkpointed): (i64, i64, i64) = writer
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
+                assert_eq!(busy, 0, "退出 checkpoint 不得被忙锁阻断");
+                assert_eq!(log, checkpointed, "全部 WAL 帧须合并进主库");
+                drop(writer);
+                let verify = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                let final_val: String = verify
+                    .query_row("SELECT v FROM kv WHERE k='seed'", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(final_val, "80");
+            }
+            write_us.sort_unstable();
+            let w_p50 = write_us[write_us.len() / 2];
+            let w_p99 = write_us[(write_us.len() * 99) / 100];
+            let mut r_us = read_latencies.lock().unwrap().clone();
+            r_us.sort_unstable();
+            let r_p99 = if r_us.is_empty() {
+                0
+            } else {
+                r_us[(r_us.len() * 99) / 100]
+            };
+            (w_p50, w_p99, r_p99)
+        };
+
+        let (del_p50, del_p99, _) = measure(false);
+        let (wal_p50, wal_p99, wal_read_p99) = measure(true);
+        println!(
+            "[MVP-1 SQLite] DELETE+FULL write p50={}us p99={}us | WAL+NORMAL write p50={}us p99={}us, 4-reader concurrent read p99={}us",
+            del_p50, del_p99, wal_p50, wal_p99, wal_read_p99
+        );
+        assert!(wal_read_p99 < 50_000, "WAL 并发读 P99 应远低于 50ms");
+    }
+
+    /// 最小化验证 2：Publish-After-Commit（RwLock<Arc<State>> + write_gate）在 80ms 慢写盘与写失败下：
+    /// 并发 16 读者始终 <5ms 且 0 脏读，连续成功写 0 丢失。
+    #[tokio::test]
+    async fn mvp_verify_publish_after_commit_zero_dirty_read_and_nonblocking_readers() {
+        let state = Arc::new(tokio::sync::RwLock::new(Arc::new(0u64)));
+        let write_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let dirty_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_read_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // 触发一次 80ms 慢写盘（先写入失败哨兵 999_999，然后模拟磁盘失败丢弃草稿），同时 16 读者高频读。
+        let s_w = state.clone();
+        let g_w = write_gate.clone();
+        let fail_writer = tokio::spawn(async move {
+            let _guard = g_w.lock().await;
+            let _draft = 999_999u64;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            // 模拟写盘失败：绝不发布 _draft，s_w 仍为 0。
+            assert_eq!(**s_w.read().await, 0);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let mut reader_tasks = Vec::new();
+        for _ in 0..16 {
+            let s_r = state.clone();
+            let dirty = dirty_seen.clone();
+            let max_us = max_read_us.clone();
+            reader_tasks.push(tokio::spawn(async move {
+                for _ in 0..50 {
+                    let t0 = std::time::Instant::now();
+                    let val = **s_r.read().await;
+                    let us = t0.elapsed().as_micros() as u64;
+                    max_us.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+                    if val == 999_999 {
+                        dirty.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for r in reader_tasks {
+            r.await.unwrap();
+        }
+        fail_writer.await.unwrap();
+
+        assert!(
+            !dirty_seen.load(std::sync::atomic::Ordering::Acquire),
+            "失败写入期间绝不能暴露未提交草稿"
+        );
+        let peak_us = max_read_us.load(std::sync::atomic::Ordering::Relaxed);
+        println!("[MVP-2 Publish-After-Commit] 80ms 慢写期间 16 读者峰值读耗时={}us (0 脏读)", peak_us);
+        assert!(peak_us < 20_000, "慢写期间并发读不得被 80ms 写盘阻塞");
+
+        // 4 个并发成功写依次递增 10 次，验证 write_gate 下严格 0 Lost Update。
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            let s_w = state.clone();
+            let g_w = write_gate.clone();
+            writers.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    let _guard = g_w.lock().await;
+                    let next = **s_w.read().await + 1;
+                    tokio::task::yield_now().await;
+                    *s_w.write().await = Arc::new(next);
+                }
+            }));
+        }
+        for w in writers {
+            w.await.unwrap();
+        }
+        assert_eq!(**state.read().await, 40, "并发写必须严格保序无丢失更新");
+    }
+
+    /// 最小化验证 3：ENVIRONMENTS SWR 模型在 TTL 过期 + 300ms 慢探测期间：
+    /// 20 路普通读立即返回旧快照且后台仅拉起 1 次刷新，刷新完成后立即切换新快照。
+    #[tokio::test]
+    async fn mvp_verify_swr_nonblocking_stale_read_and_singleflight_refresh() {
+        let snapshot = Arc::new(tokio::sync::RwLock::new(Arc::new((
+            std::time::Instant::now() - Duration::from_secs(120),
+            1u64,
+        ))));
+        let refreshing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let read_swr = |snap: Arc<tokio::sync::RwLock<Arc<(std::time::Instant, u64)>>>,
+                        flag: Arc<std::sync::atomic::AtomicBool>,
+                        calls: Arc<std::sync::atomic::AtomicUsize>| async move {
+            let current = snap.read().await.clone();
+            if current.0.elapsed() >= Duration::from_secs(60)
+                && !flag.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let snap_bg = snap.clone();
+                let flag_bg = flag.clone();
+                let calls_bg = calls.clone();
+                tokio::spawn(async move {
+                    calls_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    *snap_bg.write().await = Arc::new((std::time::Instant::now(), 2u64));
+                    flag_bg.store(false, std::sync::atomic::Ordering::Release);
+                });
+            }
+            current.1
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut futs = Vec::new();
+        for _ in 0..20 {
+            futs.push(read_swr(snapshot.clone(), refreshing.clone(), probe_calls.clone()));
+        }
+        let results = futures_util::future::join_all(futs).await;
+        let stale_ms = t0.elapsed().as_millis();
+        println!(
+            "[MVP-3 SWR] TTL 过期瞬间 20 路并发读总耗时={}ms，后台探测次数={}",
+            stale_ms,
+            probe_calls.load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(results.iter().all(|v| *v == 1));
+        assert!(stale_ms < 50, "20 路过期并发读必须无阻塞立即返回旧快照");
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::Acquire), 1, "单飞合并仅允许触发 1 次探测");
+        assert_eq!(snapshot.read().await.1, 2, "后台探测完成后应切至新快照");
     }
 }

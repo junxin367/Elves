@@ -297,8 +297,8 @@ impl CodexHarness {
     }
 
     pub(crate) async fn local_project_context(&self, id: &str) -> Option<Value> {
-        let store = self.store.lock().await;
-        let project = store.data.local_projects.get(id)?;
+        let store = self.store_read();
+        let project = store.0.local_projects.get(id)?;
         Some(
             json!({"ok":true,"hostId":"local","projectId":id,"harnessProjectId":id,
             "serverProjectId":null,"cwd":project["cwd"],"roots":project["roots"],"name":project["name"]}),
@@ -306,8 +306,8 @@ impl CodexHarness {
     }
 
     pub(crate) async fn merge_local_projects(&self, mut projects: Vec<Value>) -> Vec<Value> {
-        let store = self.store.lock().await;
-        for (id, local) in &store.data.local_projects {
+        let store = self.store_read();
+        for (id, local) in &store.0.local_projects {
             let roots: Vec<_> = local["roots"]
                 .as_array()
                 .into_iter()
@@ -334,7 +334,7 @@ impl CodexHarness {
         }
         for project in &mut projects {
             if let Some(id) = project["harnessProjectId"].as_str() {
-                project["pinned"] = json!(store.data.project_pins.contains(id));
+                project["pinned"] = json!(store.0.project_pins.contains(id));
             }
         }
         projects.sort_by_key(|project| project["pinned"] != true);

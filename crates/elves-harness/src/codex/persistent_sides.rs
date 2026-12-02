@@ -54,10 +54,8 @@ impl CodexHarness {
     pub async fn any_side(&self, id: &str) -> bool {
         if self.known_side(id).await
             || self
-                .store
-                .lock()
-                .await
-                .data
+                .store_read()
+                .0
                 .persistent_sides
                 .contains_key(id)
         {
@@ -72,10 +70,8 @@ impl CodexHarness {
     pub(super) async fn persistent_snapshot(&self, raw: &Value) -> anyhow::Result<PersistentSide> {
         let parent = attached_parent_id(raw).ok_or_else(|| error(409, "此会话不是原生持久侧边"))?;
         let id = raw["id"].as_str().unwrap_or("");
-        self.store
-            .lock()
-            .await
-            .data
+        self.store_read()
+            .0
             .persistent_sides
             .get(id)
             .filter(|side| {
@@ -129,7 +125,7 @@ impl CodexHarness {
                 view["readOnlyReason"] =
                     json!("此持久侧边缺少已确认的创建权限或初始化记录，当前仅支持查看");
             }
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             projection.persistent_sides.insert(
                 raw["id"].as_str().unwrap_or("").to_owned(),
                 parent.to_owned(),
@@ -206,7 +202,7 @@ impl CodexHarness {
         let rows = match self.attached_sides(parent, false, false).await {
             Ok(rows) => rows,
             Err(failure) => {
-                let projection = self.projection.lock().await;
+                let projection = self.projection.read().await;
                 let retained = projection
                     .persistent_sides
                     .iter()
@@ -233,7 +229,7 @@ impl CodexHarness {
                     if let Ok(mut view) = normalize_session_response(&json!({"thread":raw})) {
                         view["sideThreadReadError"] = json!(failure.to_string());
                         let id = raw["id"].as_str().unwrap();
-                        let mut projection = self.projection.lock().await;
+                        let mut projection = self.projection.write().await;
                         projection
                             .persistent_sides
                             .insert(id.to_owned(), parent.to_owned());
@@ -248,7 +244,7 @@ impl CodexHarness {
     pub(super) async fn persistent_sidebar_rows(&self) -> (Vec<Value>, Vec<String>) {
         let parents: std::collections::BTreeSet<_> = self
             .projection
-            .lock()
+            .read()
             .await
             .persistent_sides
             .values()
@@ -276,7 +272,7 @@ impl CodexHarness {
             return Err(error(503, "持久侧边读取的原生关联不匹配"));
         }
         let view = normalize_session_response(&response)?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         projection.persistent_sides.insert(
             id.to_owned(),
             raw["attachedToThreadId"].as_str().unwrap().to_owned(),
@@ -316,7 +312,7 @@ impl CodexHarness {
             Ok(())
         })?;
         self.projection
-            .lock()
+            .write()
             .await
             .persistent_sides
             .insert(id.to_owned(), parent.to_owned());
@@ -352,7 +348,7 @@ impl CodexHarness {
         self.side_idle.lock().await.loaded(id, generation, false);
         let mut view = normalize_session_response(fork)?;
         self.decorate_persistent_side(raw, &mut view).await;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         if projection.is_deleted(id) || projection.generation != generation {
             return Err(error(
                 503,
@@ -461,7 +457,7 @@ impl CodexHarness {
                 Ok(())
             });
             if saved.is_ok() {
-                self.projection.lock().await.push(json!({
+                self.projection.write().await.push(json!({
                     "method":"remote/relatedThreadsChanged",
                     "params":{"threadId":parent,"title":title}
                 }));

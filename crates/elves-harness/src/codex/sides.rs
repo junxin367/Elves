@@ -978,12 +978,12 @@ impl SideState {
 
 impl CodexHarness {
     pub async fn known_side(&self, id: &str) -> bool {
-        self.projection.lock().await.sides.threads.contains_key(id)
+        self.projection.read().await.sides.threads.contains_key(id)
     }
 
     pub(super) async fn side_generation(&self, id: &str) -> anyhow::Result<String> {
         let connection = self.runtime.connection().await?;
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let side = projection
             .sides
             .threads
@@ -996,7 +996,7 @@ impl CodexHarness {
     }
 
     pub(super) async fn side_detail(&self, id: &str) -> anyhow::Result<Value> {
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let side = &projection.sides.threads[id];
         if side.closed {
             return Err(error(410, "侧边会话已关闭，内容已释放"));
@@ -1008,7 +1008,7 @@ impl CodexHarness {
     }
 
     pub(super) async fn side_naming_context(&self, id: &str, initial: bool) -> anyhow::Result<Value> {
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let side = projection
             .sides
             .threads
@@ -1021,7 +1021,7 @@ impl CodexHarness {
 
     pub(super) async fn side_history(&self, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let side = &projection.sides.threads[id];
         if side.closed {
             return Err(error(410, "侧边会话已关闭，内容已释放"));
@@ -1068,7 +1068,7 @@ impl CodexHarness {
         related["sideThreadsComplete"] = json!(persistent_errors.is_empty());
         related["sideThreadsError"] = if persistent_errors.is_empty() { Value::Null }
             else { json!(persistent_errors.join("；")) };
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         let mut rows = Vec::new();
         for detail in &persistent_views {
             rows.push(json!({"id":detail["id"],"title":detail["title"],"createdAtMs":detail["createdAt"],
@@ -1325,7 +1325,7 @@ impl CodexHarness {
             permissions,
             collaboration_mode,
         };
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         if projection.generation != connection.generation {
             return Err(ApiError {
                 code: 503,
@@ -1366,7 +1366,7 @@ impl CodexHarness {
         let id = required(payload, "threadId")?;
         if matches!(action, "markRead" | "closeSideThread") {
             let permit = authorization.prepare_dispatch().await?;
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             let side = projection
                 .sides
                 .threads
@@ -1413,7 +1413,7 @@ impl CodexHarness {
             | "cancelQueuedEdit" | "dismissQueuedEdit" => {
                 if self
                     .projection
-                    .lock()
+                    .read()
                     .await
                     .sides
                     .threads
@@ -1426,7 +1426,7 @@ impl CodexHarness {
             }
             "steerQueued" => {
                 let message_id = required(payload, "messageId")?;
-                let message = self.projection.lock().await.sides.threads[id]
+                let message = self.projection.read().await.sides.threads[id]
                     .queue
                     .queues
                     .get(id)
@@ -1436,7 +1436,7 @@ impl CodexHarness {
                 self.dispatch_side_queued(id, &message, authorization, true)
                     .await?;
                 let mut response = self.queue(id).await;
-                if let Some((_, receipt)) = self.projection.lock().await.sides.threads[id].sent.get(
+                if let Some((_, receipt)) = self.projection.read().await.sides.threads[id].sent.get(
                     message.payload["clientUserMessageId"]
                         .as_str()
                         .unwrap_or(""),
@@ -1456,7 +1456,7 @@ impl CodexHarness {
             "stop" | "closeSideThread" => {
                 // 用户主动停止只结束当前任务；尚未派发的侧边消息保持暂停，不能被迟到完成事件自动续发。
                 let permit = authorization.prepare_dispatch().await?;
-                let mut projection = self.projection.lock().await;
+                let mut projection = self.projection.write().await;
                 permit.commit(|| {
                     let side = projection.sides.threads.get_mut(id).unwrap();
                     side.queue.pause_queue(id, "消息已暂停");
@@ -1465,10 +1465,10 @@ impl CodexHarness {
                     Ok(())
                 })?;
                 drop(projection);
-                let active = self.projection.lock().await.active.get(id).cloned();
+                let active = self.projection.read().await.active.get(id).cloned();
                 if action == "closeSideThread" {
                     self.projection
-                        .lock()
+                        .write()
                         .await
                         .sides
                         .threads
@@ -1507,7 +1507,7 @@ impl CodexHarness {
                         }
                         .into());
                     }
-                    self.projection.lock().await.close_side(id);
+                    self.projection.write().await.close_side(id);
                     self.loaded.lock().await.remove(id);
                     return Ok(
                         json!({"ok":true,"threadId":id,"parentThreadId":payload["parentThreadId"],"closed":true}),
@@ -1547,7 +1547,7 @@ impl CodexHarness {
         }
         let generation = self.side_generation(id).await?;
         let mut params = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             if projection.active.contains_key(id) || projection.compactions.contains_key(id) {
                 return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
             }
@@ -1620,7 +1620,7 @@ impl CodexHarness {
             .or_else(|| response["turnId"].as_str())
             .ok_or_else(|| error(503, "侧边原位重试结果未确认，请刷新核对"))?
             .to_owned();
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         if let Some(side) = projection.sides.threads.get_mut(id) {
             if !applied_tier.is_null() {
                 side.metadata["serviceTier"] = applied_tier;
@@ -1655,7 +1655,7 @@ impl CodexHarness {
         }
         let expected = payload["expectedName"].as_str().map(str::to_owned);
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let side = projection
             .sides
             .threads
@@ -1696,7 +1696,7 @@ impl CodexHarness {
         let generation = self.side_generation(id).await?;
         // 与 Fast/队列编辑共用“授权锁 → 投影锁”顺序，避免不同侧边会话并发操作时交叉等待。
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let active = projection.active.get(id).cloned();
         let compaction = projection.compactions.get(id).cloned();
         if compaction.is_some() && steer {
@@ -1823,7 +1823,7 @@ impl CodexHarness {
         };
         if method == "turn/start" {
             // 每个新轮次沿用创建时的原生权限；忽略客户端权限覆盖，父会话或全局后续变化不改写侧边快照。
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             let side = &projection.sides.threads[id];
             for (key, value) in side.permissions.as_object().into_iter().flatten() {
                 params[key] = value.clone();
@@ -1852,7 +1852,7 @@ impl CodexHarness {
             return Err(failure);
         }
         let applied_tier = params["serviceTier"].clone();
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let side = projection.sides.threads.get_mut(id).unwrap();
         if side.closed || side.closing || side.expired || side.generation != generation {
             return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
@@ -1868,7 +1868,7 @@ impl CodexHarness {
             .runtime
             .request_in_generation(&generation, method, params, authorization)
             .await;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let side = projection.sides.threads.get_mut(id).unwrap();
         let response = match response {
             Ok(response) => response,
@@ -1951,7 +1951,7 @@ impl CodexHarness {
     ) -> anyhow::Result<()> {
         let generation = self.side_generation(id).await?;
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let active = projection.active.get(id).cloned();
         if manual && message.compact && active.is_some() {
             return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
@@ -2016,7 +2016,7 @@ impl CodexHarness {
             // 用户要求执行中的侧边首条消息排队后仍触发自动命名；入队回执只表示等待，实际送达成功时补发命名受理。
             self.accept_queued_conversation_naming(&message.payload, response, authorization);
         }
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         if let Some(side) = projection
             .sides
             .threads
@@ -2064,7 +2064,7 @@ impl CodexHarness {
         let request_id = required(payload, "requestId")?;
         let request = self
             .projection
-            .lock()
+            .read()
             .await
             .requests
             .values()
@@ -2086,7 +2086,7 @@ impl CodexHarness {
             }
         }
         let permit = authorization.prepare_dispatch().await?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let key = projection
             .requests
             .iter()

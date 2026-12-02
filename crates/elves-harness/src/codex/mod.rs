@@ -89,9 +89,10 @@ pub(super) struct CodexHarness {
     pub recent_priority: Arc<RecentPriority>,
     runtime: Arc<Runtime>,
     catalog: Arc<Catalog>,
-    projection: Arc<Mutex<Projection>>,
+    projection: Arc<tokio::sync::RwLock<Projection>>,
     event_notify: Arc<tokio::sync::Notify>,
     store: Mutex<Store>,
+    store_snapshot: Arc<std::sync::RwLock<Arc<(store::Data, u64)>>>,
     controller: OnceLock<Weak<HarnessController>>,
     receiver: Mutex<Option<mpsc::Receiver<Value>>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -133,10 +134,10 @@ impl CodexHarness {
         self.runtime.install_test_process(process).await;
     }
 
-    /// 内存观测用的规模统计（见 memory_report.rs）：只在存档锁内计数，不复制记录内容。
+    /// 内存观测用的规模统计（见 memory_report.rs）：只在已提交只读快照计数，不阻塞写盘也不复制正文。
     pub(crate) async fn memory_stats(&self) -> Value {
-        let store = self.store.lock().await;
-        let data = &store.data;
+        let snapshot = self.store_read();
+        let data = &snapshot.0;
         json!({
             "sent":data.sent.len(),
             // 旧后台任务记录已移到单独存档，内存只保留有记录的会话 ID（见 store.rs）。
@@ -146,6 +147,14 @@ impl CodexHarness {
             "queuedMessages":data.queues.values().map(Vec::len).sum::<usize>(),
             "deletions":data.deletions.len(),
         })
+    }
+
+    /// 获取最近一次落盘确认的只读 Store 快照（10ns 无锁并发读，落盘期间不阻塞读请求）。
+    fn store_read(&self) -> Arc<(store::Data, u64)> {
+        self.store_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) async fn handoff_status(&self) -> HandoffStatus {
@@ -195,7 +204,7 @@ impl CodexHarness {
     /// 测试直接向投影推送一条事件（如关联变更通知），不经过隔离引擎。
     #[cfg(test)]
     pub async fn push_test_event(&self, event: Value) {
-        self.projection.lock().await.push(event);
+        self.projection.write().await.push(event);
     }
     pub fn new(directory: &Path) -> anyhow::Result<Arc<Self>> {
         let (events, receiver) = mpsc::channel(512);
@@ -224,7 +233,8 @@ impl CodexHarness {
                 (key.clone(), command)
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        let projection = Arc::new(Mutex::new(initial_projection));
+        let projection = Arc::new(tokio::sync::RwLock::new(initial_projection));
+        let store_snapshot = store.snapshot_handle();
         Ok(Arc::new(Self {
             audit: audit.clone(),
             recent_priority,
@@ -233,6 +243,7 @@ impl CodexHarness {
             projection: projection.clone(),
             event_notify,
             store: Mutex::new(store),
+            store_snapshot,
             controller: OnceLock::new(),
             receiver: Mutex::new(Some(receiver)),
             worker: Mutex::new(None),
@@ -266,7 +277,7 @@ impl CodexHarness {
     /// 仅读取投影事件队列（零 RPC、不等待健康检查），供实时事件直推循环微秒级排空。
     pub async fn drain_events(&self, cursor: u64, epoch: &str) -> Value {
         self.projection
-            .lock()
+            .read()
             .await
             .events(&json!({"cursor": cursor, "epoch": epoch}))
     }
@@ -311,7 +322,7 @@ impl CodexHarness {
                     while let Some(frame) = receiver.recv().await {
                         let Some(service) = weak.upgrade() else { break };
                         if matches!(frame["method"].as_str(), Some("harness/connected" | "harness/disconnected"))
-                            || frame["_generation"] == service.projection.lock().await.generation
+                            || frame["_generation"] == service.projection.read().await.generation
                         {
                             service.side_idle.lock().await.observe(&frame);
                         }
@@ -319,14 +330,14 @@ impl CodexHarness {
                         // 加载标记只属于当前独立引擎；收到卸载事件后清除旧代次记录。
                         let generation = frame["_generation"].as_str().unwrap_or("");
                         if frame["method"] == "thread/deleted"
-                            && generation == service.projection.lock().await.generation
+                            && generation == service.projection.read().await.generation
                         {
                             if let Some(id) = frame["params"]["threadId"]
                                 .as_str()
                                 .filter(|id| !id.is_empty())
                             {
                                 // 先发布不可回退的删除事实，再按会话写锁清理；事件线程不能等待正在等 RPC 的写操作。
-                                service.projection.lock().await.push(
+                                service.projection.write().await.push(
                                     json!({"method":"thread/deleted","params":{"threadId":id}}),
                                 );
                                 service.catalog.observe(&frame).await;
@@ -372,7 +383,7 @@ impl CodexHarness {
                                 && frame["params"]["item"]["type"] == "contextCompaction");
                         service.catalog.observe(&frame).await;
                         let facts = {
-                            let mut projection = service.projection.lock().await;
+                            let mut projection = service.projection.write().await;
                             let p = &frame["params"];
                             let key = p["turnId"].as_str().zip(p["item"]["id"].as_str()).filter(|_| {
                                 p["item"]["type"] == "contextCompaction" && frame.get("id").is_none()
@@ -392,7 +403,7 @@ impl CodexHarness {
                         }
                         if generation_finished && let Some(id) = affected.as_deref() {
                             let timing = {
-                                let projection = service.projection.lock().await;
+                                let projection = service.projection.read().await;
                                 projection.generation_timings.get(id)
                                     .filter(|timing| timing.finished && timing.duration().is_some()
                                         && !projection.sides.threads.contains_key(id) && !projection.is_deleted(id)).cloned()
@@ -413,7 +424,7 @@ impl CodexHarness {
                             && let Some(id) = affected.clone()
                         {
                             // 手动压缩切换过独立压缩模型后，在压缩终态立即切回原会话模型。
-                            let needs_restore = !service.projection.lock().await.compactions.contains_key(&id)
+                            let needs_restore = !service.projection.read().await.compactions.contains_key(&id)
                                 && service
                                     .store
                                     .lock()
@@ -481,7 +492,7 @@ impl CodexHarness {
         // start 可先于排队的连接事件完成；按单调代次登记，旧连接事件不能清掉新侧边的回收记录。
         self.side_idle.lock().await.connected(&connection.generation, connection.generation_index);
         self.projection
-            .lock()
+            .write()
             .await
             .ingest(json!({"method":"harness/connected",
             "_generation":connection.generation,"_generationIndex":connection.generation_index}));
@@ -529,17 +540,17 @@ impl CodexHarness {
     }
 
     pub async fn session_first_token(&self, thread_id: &str) -> Option<(String, u64)> {
-        self.projection.lock().await.session_first_token(thread_id)
+        self.projection.read().await.session_first_token(thread_id)
     }
 
     pub async fn apply_generation_metrics(&self, thread_id: &str, metrics: &mut Value) {
         // 只向同一轮统计附加原生流式计时，账号登录与 API Key 实例使用同一路径，不依赖协议代理。
-        let current = self.projection.lock().await.generation_timings.get(thread_id).cloned();
+        let current = self.projection.read().await.generation_timings.get(thread_id).cloned();
         if let Some(timing) = current.filter(|timing| metrics["turnId"] == timing.turn_id) {
             timing.apply(metrics);
             return;
         }
-        if let Some(timing) = self.store.lock().await.data.generation_timings.get(thread_id)
+        if let Some(timing) = self.store_read().0.generation_timings.get(thread_id)
             .filter(|timing| timing.finished)
         {
             timing.apply(metrics);
@@ -547,7 +558,7 @@ impl CodexHarness {
     }
 
     pub async fn side_session_metrics(&self, thread_id: &str) -> Option<Value> {
-        self.projection.lock().await.side_session_metrics(thread_id)
+        self.projection.read().await.side_session_metrics(thread_id)
     }
 
     /// 引擎内部释放（stop_preparation）沿用比退出更保守的口径：除退出阻塞原因外，
@@ -557,7 +568,7 @@ impl CodexHarness {
         self.release_blockers(Duration::ZERO).await.is_empty()
             && self
                 .projection
-                .lock()
+                .read()
                 .await
                 .sides
                 .threads
@@ -613,7 +624,7 @@ impl CodexHarness {
         // 沿用上游失败修复的放行条件：原生状态未知但投影已确认最后一轮以失败结束、
         // 且没有活动轮次/压缩/待处理请求时，不视为执行中。
         let terminal_failure_ids = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             projection
                 .threads
                 .keys()
@@ -1065,7 +1076,7 @@ impl CodexHarness {
                 }
             }
         }
-        let pending_restore = if self.projection.lock().await.compactions.contains_key(id) {
+        let pending_restore = if self.projection.read().await.compactions.contains_key(id) {
             None
         } else {
             self.store
@@ -1109,7 +1120,7 @@ impl CodexHarness {
                 Ok(())
             })?;
             self.projection
-                .lock()
+                .write()
                 .await
                 .pending_compaction_models
                 .remove(id);
@@ -1126,7 +1137,7 @@ impl CodexHarness {
         // 用户要求远程会话独立于 Codex App；只登记本服务原生引擎的加载代次。
         let mut loaded = self.loaded.lock().await;
         self.projection
-            .lock()
+            .write()
             .await
             .threads
             .insert(id.to_owned(), thread);
@@ -1150,7 +1161,7 @@ impl CodexHarness {
             }
             Ok(current.clone())
         })?;
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let thread = projection
             .threads
             .entry(id.to_owned())
@@ -1188,7 +1199,7 @@ impl CodexHarness {
         }
         if action != "deleteThread"
             && let Some(id) = payload["threadId"].as_str()
-            && self.projection.lock().await.is_deleted(id)
+            && self.projection.read().await.is_deleted(id)
         {
             return Err(error(410, "会话已永久删除，请刷新会话列表。"));
         }
@@ -1197,7 +1208,7 @@ impl CodexHarness {
             action,
             "thread" | "history" | "markRead" | "closeSideThread"
         ) {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             payload["threadId"]
                 .as_str()
                 .and_then(|id| projection.sides.threads.get(id))
@@ -1207,10 +1218,8 @@ impl CodexHarness {
         };
         let retained_deletion = action == "deleteThread"
             && self
-                .store
-                .lock()
-                .await
-                .data
+                .store_read()
+                .0
                 .deletions
                 .contains_key(payload["threadId"].as_str().unwrap_or(""));
         let local_project = matches!(action, "workspaceContext" | "pinProject")
@@ -1237,9 +1246,9 @@ impl CodexHarness {
                 // 只通过独立引擎刷新目录；Catalog 自身合并请求并限制读取频率。
                 self.catalog
                     .refresh_in_background(&self.runtime, &self.projection);
-                Ok(self.projection.lock().await.events(&payload))
+                Ok(self.projection.read().await.events(&payload))
             }
-            "notifications" => Ok(self.projection.lock().await.notifications(&payload)),
+            "notifications" => Ok(self.projection.read().await.notifications(&payload)),
             "sidebar" => self.sidebar().await,
             "models" => self.models(&payload).await,
             "newSessionDefaults" => self
@@ -1280,13 +1289,14 @@ impl CodexHarness {
     }
 
     async fn queue(&self, id: &str) -> Value {
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if let Some(side) = projection.sides.threads.get(id) {
             return side.queue_snapshot();
         }
         let epoch = projection.epoch.clone();
         drop(projection);
-        self.store.lock().await.queue(id, &epoch)
+        let snapshot = self.store_read();
+        snapshot.0.queue(id, &epoch, snapshot.1)
     }
 
     async fn queue_changed(&self, id: &str) {
@@ -1298,7 +1308,7 @@ impl CodexHarness {
             self.queue_recovery_after.lock().await.remove(id);
         }
         self.projection
-            .lock()
+            .write()
             .await
             .push(json!({"method":"thread/queue/changed","params":snapshot}));
     }
@@ -1307,10 +1317,8 @@ impl CodexHarness {
         // 用户要求取回编辑后等同未发送草稿，不阻塞后续队列；原槽位仅供再次发送时恢复顺序。
         // 这里只跳过 editing，暂停、发送中或结果未知的消息仍保持原有等待边界。
         let mut candidates: Vec<_> = self
-            .store
-            .lock()
-            .await
-            .data
+            .store_read()
+            .0
             .queues
             .iter()
             .filter(|(_, q)| {
@@ -1322,7 +1330,7 @@ impl CodexHarness {
             .collect();
         candidates.extend(
             self.projection
-                .lock()
+                .read()
                 .await
                 .sides
                 .threads
@@ -1353,14 +1361,14 @@ impl CodexHarness {
             if self.check_deletion_barrier(&id).await.is_err() {
                 continue;
             }
-            if self.projection.lock().await.active.contains_key(&id) {
+            if self.projection.read().await.active.contains_key(&id) {
                 continue;
             }
-            if self.projection.lock().await.compactions.contains_key(&id) {
+            if self.projection.read().await.compactions.contains_key(&id) {
                 continue;
             }
             let side_message = {
-                let projection = self.projection.lock().await;
+                let projection = self.projection.read().await;
                 projection.sides.threads.get(&id).and_then(|side| {
                     side.queue
                         .queues
@@ -1386,7 +1394,7 @@ impl CodexHarness {
             };
             let result = self.dispatch_queued(&id, &message).await;
             if let Err(error) = result {
-                let mut projection = self.projection.lock().await;
+                let mut projection = self.projection.write().await;
                 if let Some(side) = projection.sides.threads.get_mut(&id)
                     && side
                         .queue
@@ -1474,7 +1482,7 @@ impl CodexHarness {
             return Ok(());
         }
         {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             if projection.active.contains_key(id) || projection.compactions.contains_key(id) {
                 return Ok(());
             }
@@ -2180,7 +2188,7 @@ input.on('line', line => {
         }))
         .await;
         {
-            let mut projection = service.projection.lock().await;
+            let mut projection = service.projection.write().await;
             // 打开会话时 markRead 注入的已读事件只补出 readState，没有原生 status；
             // 旧判定把它当成执行中，导致安装器在空闲时也返回 codex_active。
             projection.ingest(json!({"method":"thread/readState/changed","params":{
@@ -2619,7 +2627,7 @@ input.on('line', line => {
         .unwrap();
 
         {
-            let mut projection = controller.harness.projection.lock().await;
+            let mut projection = controller.harness.projection.write().await;
             projection
                 .active
                 .insert(side_id.clone(), "blocking-turn".into());
@@ -2646,7 +2654,7 @@ input.on('line', line => {
         assert_eq!(queued["deliveryState"], "queued");
 
         let message = {
-            let mut projection = controller.harness.projection.lock().await;
+            let mut projection = controller.harness.projection.write().await;
             projection.active.remove(&side_id);
             let side = projection.sides.threads.get_mut(&side_id).unwrap();
             side.queue.queue_gates.get_mut(&side_id).unwrap().phase = "ready".into();

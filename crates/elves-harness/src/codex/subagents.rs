@@ -317,7 +317,7 @@ impl CodexHarness {
     }
     pub(super) async fn known_subagent(&self, id: &str) -> Option<Value> {
         self.projection
-            .lock()
+            .read()
             .await
             .subagents
             .threads
@@ -345,7 +345,7 @@ impl CodexHarness {
     pub(super) async fn subagent_detail(&self, id: &str, raw: &Value) -> anyhow::Result<Value> {
         anyhow::ensure!(raw["id"] == id, "子智能体身份不匹配");
         let metadata = raw.clone();
-        self.projection.lock().await.subagents.remember(&metadata);
+        self.projection.write().await.subagents.remember(&metadata);
         let mut thread = normalize_subagent_thread(&metadata)?;
         thread["nativeBridge"] = json!("harness");
         thread["goal"] = Value::Null;
@@ -439,7 +439,7 @@ impl CodexHarness {
         let history = json!({"ok":true,"scope":"turns","threadId":id,"data":turns,"nextCursor":null,
             "turnOrder":"desc","itemOrder":"asc","turnsComplete":true,"turnsPageComplete":true,
             "itemsPaginationByTurnId":pagination,"transcriptEvents":[],"nativeBridge":"harness"});
-        Ok(self.projection.lock().await.history(id, history, true))
+        Ok(self.projection.read().await.history(id, history, true))
     }
 
     async fn subagent_list_pages(
@@ -483,7 +483,7 @@ impl CodexHarness {
 
     async fn cached_related_subagents(&self, root: &str) -> Option<Value> {
         let (generation, version) = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             (projection.generation.clone(), projection.related_version(root))
         };
         let mut value = self
@@ -508,7 +508,7 @@ impl CodexHarness {
         }
         // 版本在重建开始前取：重建期间若有新的关联事件，存下的结果版本已落后，下一次读取会再重建。
         let (generation, version) = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             (projection.generation.clone(), projection.related_version(root))
         };
         crate::cache::load(crate::cache::Kind::Related);
@@ -568,7 +568,7 @@ impl CodexHarness {
             }
         }
         let (mut candidates, known_non_subagents) = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             for (id, row) in &projection.subagents.threads {
                 if !rows.contains_key(id) {
                     rows.insert(id.clone(), row.clone());
@@ -700,7 +700,7 @@ impl CodexHarness {
         let mut active = Vec::new();
         let mut finished = Vec::new();
         {
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             anyhow::ensure!(
                 projection.generation == generation,
                 "子智能体读取期间连接已变化，请重试"

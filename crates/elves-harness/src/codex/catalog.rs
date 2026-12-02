@@ -78,7 +78,7 @@ impl Catalog {
     pub async fn snapshot(
         self: &Arc<Self>,
         runtime: &Arc<Runtime>,
-        projection: &Arc<Mutex<Projection>>,
+        projection: &Arc<tokio::sync::RwLock<Projection>>,
     ) -> anyhow::Result<(Vec<Value>, bool)> {
         let generation = runtime.connection().await?.generation.clone();
         {
@@ -137,7 +137,7 @@ impl Catalog {
     pub(super) fn refresh_in_background(
         self: &Arc<Self>,
         runtime: &Arc<Runtime>,
-        projection: &Arc<Mutex<Projection>>,
+        projection: &Arc<tokio::sync::RwLock<Projection>>,
     ) {
         let mut worker = self
             .worker
@@ -237,7 +237,7 @@ impl Catalog {
                         state.retry_after = None;
                         drop(state);
                         if changed {
-                            projection.lock().await.push(json!({
+                            projection.write().await.push(json!({
                                 "method":"remote/sidebarChanged","params":{"reason":"catalog"}
                             }));
                         }
@@ -266,7 +266,7 @@ impl Catalog {
     pub async fn find(
         self: &Arc<Self>,
         runtime: &Arc<Runtime>,
-        projection: &Arc<Mutex<Projection>>,
+        projection: &Arc<tokio::sync::RwLock<Projection>>,
         matches: impl Fn(&Value) -> bool,
     ) -> anyhow::Result<Option<Value>> {
         // 验证后台分页时仅让指定会话等待完整目录，不阻塞其他读取。
@@ -495,7 +495,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         tempfile::TempDir,
         Arc<Runtime>,
         Arc<Catalog>,
-        Arc<Mutex<Projection>>,
+        Arc<tokio::sync::RwLock<Projection>>,
         tokio::sync::mpsc::Receiver<Value>,
     ) {
         let (directory, service) = engine_fixture().await;
@@ -509,7 +509,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             directory,
             runtime,
             Arc::new(Catalog::default()),
-            Arc::new(Mutex::new(Projection::default())),
+            Arc::new(tokio::sync::RwLock::new(Projection::default())),
             receiver,
         )
     }
@@ -562,7 +562,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 "首屏和后台分页都必须按原生活动时间读取，不能因打开旧会话而挤掉真正最近的会话"
             );
         }
-        assert!(projection.lock().await.sequence > 0);
+        assert!(projection.read().await.sequence > 0);
     }
 
     #[tokio::test]
@@ -777,9 +777,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .store
             .lock()
             .await
-            .data
-            .project_pins
-            .insert("project-a".into());
+            .commit(|data| {
+                data.project_pins.insert("project-a".into());
+                Ok(())
+            })
+            .unwrap();
         let pinned = service.sidebar().await.unwrap();
         assert_eq!(
             pinned["projects"]

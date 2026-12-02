@@ -64,11 +64,15 @@ impl Conversation {
 
 impl Claude {
     pub(super) async fn ingest_compaction_start(&self, id: &str, generation: &str, frame: &Value) {
-        let mut saved = self.saved.lock().await;
-        // 进程正切换时交给新代次权威快照，不同时等待两个全局锁。
-        let Ok(processes) = self.processes.try_lock() else { return };
-        if !processes.get(id).is_some_and(|p| p.channel.generation == generation && p.channel.live.load(Ordering::Acquire)) { return; }
-        if let Some(event) = saved.conversations.get_mut(id).and_then(|c| c.insert_live_compaction(frame)) {
+        let event = {
+            let mut saved = self.saved.lock().await;
+            // 进程正切换时交给新代次权威快照，不同时等待两个全局锁。
+            let Ok(processes) = self.processes.try_lock() else { return };
+            if !processes.get(id).is_some_and(|p| p.channel.generation == generation && p.channel.live.load(Ordering::Acquire)) { return; }
+            saved.conversations.get_mut(id).and_then(|c| c.insert_live_compaction(frame))
+        };
+        // 先释放 saved 锁将新 compaction 条目发布到 published 快照，再广播 item/started 避免客户端读到旧快照。
+        if let Some(event) = event {
             // 只先发布已确认的条目；后续权威快照及合并落盘仍按原规则执行。
             self.publish(event);
             self.schedule_flush();
@@ -223,8 +227,8 @@ impl Claude {
             .into());
         }
         // 回执只需要控制字段，不复制完整正文；受理不能替代原生开始或结束证据。
-        let saved = self.saved.lock().await;
-        let current = saved.conversations.get(&c.id).filter(|c| !c.deleted)
+        let saved = self.saved.read_snapshot();
+        let current = saved.get(&c.id).filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
         Ok(
             json!({"ok":true,"backend":"claude","threadId":c.id,"status":"created",

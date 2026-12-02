@@ -1,9 +1,10 @@
 //! 远程设置管理实例的用户级全局指令，并为文件预览确认引擎目录，不提供任意路径写入。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -51,8 +52,39 @@ impl Environment {
     }
 }
 
-type DetectionCache = Option<(PathBuf, Instant, Vec<Environment>)>;
-static ENVIRONMENTS: OnceLock<Mutex<DetectionCache>> = OnceLock::new();
+struct EnvSnapshot {
+    seq: u64,
+    detected_at: Instant,
+    values: Vec<Environment>,
+}
+
+struct InflightEnvRefresh {
+    seq: u64,
+    started_at: Instant,
+    rx: tokio::sync::watch::Receiver<Option<Arc<EnvSnapshot>>>,
+}
+
+struct EnvRefreshGuard {
+    directory: PathBuf,
+    seq: u64,
+}
+
+impl Drop for EnvRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(inflight) = ENV_REFRESH_INFLIGHT.get()
+            && let Ok(mut guard) = inflight.lock()
+            && guard.get(&self.directory).is_some_and(|entry| entry.seq == self.seq)
+        {
+            guard.remove(&self.directory);
+        }
+    }
+}
+
+static ENV_REFRESH_SEQ: AtomicU64 = AtomicU64::new(1);
+static ENVIRONMENTS: OnceLock<std::sync::RwLock<HashMap<PathBuf, Arc<EnvSnapshot>>>> =
+    OnceLock::new();
+static ENV_REFRESH_INFLIGHT: OnceLock<std::sync::Mutex<HashMap<PathBuf, InflightEnvRefresh>>> =
+    OnceLock::new();
 static INSTRUCTION_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(test)]
 static TEST_ENVIRONMENTS: OnceLock<Mutex<BTreeMap<PathBuf, Vec<Environment>>>> = OnceLock::new();
@@ -275,11 +307,105 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
 }
 
 // 额度读取只复用已经确认的 WSL Home，不为读账号配置触发全机发行版或 CLI 探测。
-pub(super) async fn cached_user_home(directory:&Path,distribution:&str,user:&str)->Option<String> {
-    let cache=ENVIRONMENTS.get()?.lock().await;
-    let (dir,_,envs)=cache.as_ref()?;
-    (dir==directory).then(||envs.iter().find(|e|e.error.is_none() && e.distribution.eq_ignore_ascii_case(distribution) && e.user==user)
-        .map(|e|e.home.clone())).flatten().filter(|s|s.starts_with('/'))
+pub(super) async fn cached_user_home(directory: &Path, distribution: &str, user: &str) -> Option<String> {
+    let snap = ENVIRONMENTS
+        .get()?
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(directory)?
+        .clone();
+    snap.values
+        .iter()
+        .find(|e| {
+            e.error.is_none()
+                && e.distribution.eq_ignore_ascii_case(distribution)
+                && e.user == user
+        })
+        .map(|e| e.home.clone())
+        .filter(|s| s.starts_with('/'))
+}
+
+async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot> {
+    // 将同步 PATH 遍历与文件读取下沉到阻塞线程池，避免在 Tokio worker 上执行磁盘 stat。
+    let dir_for_local = directory.clone();
+    let (local_env, configured) = tokio::task::spawn_blocking(move || {
+        let local = native_environment();
+        let configured: Value = std::fs::read(dir_for_local.join("remote-claude-wsl.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(
+                || json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
+            );
+        (local, configured)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            native_environment(),
+            json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
+        )
+    });
+    let mut values = vec![local_env];
+    if cfg!(windows) {
+        let mut command = crate::process::hidden_tokio_command("wsl.exe");
+        command.args(["--list", "--quiet"]);
+        if let Ok(bytes) = output(command).await {
+            let probes = wsl_names(&bytes)
+                .into_iter()
+                .map(|name| probe_wsl(name, &configured));
+            values.extend(stream::iter(probes).buffered(3).collect::<Vec<_>>().await);
+        }
+    }
+    let snapshot = Arc::new(EnvSnapshot {
+        seq,
+        detected_at: Instant::now(),
+        values,
+    });
+    let cache = ENVIRONMENTS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    let should_replace = guard
+        .get(&directory)
+        .is_none_or(|existing| existing.seq <= seq);
+    if should_replace {
+        guard.insert(directory, snapshot.clone());
+    }
+    snapshot
+}
+
+fn start_or_join_env_refresh(
+    directory: &Path,
+    min_started_at: Option<Instant>,
+) -> tokio::sync::watch::Receiver<Option<Arc<EnvSnapshot>>> {
+    let inflight = ENV_REFRESH_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get(directory)
+        && min_started_at.is_none_or(|min_at| entry.started_at >= min_at)
+    {
+        return entry.rx.clone();
+    }
+    let seq = ENV_REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let dir_owned = directory.to_path_buf();
+    guard.insert(
+        dir_owned.clone(),
+        InflightEnvRefresh {
+            seq,
+            started_at: Instant::now(),
+            rx: rx.clone(),
+        },
+    );
+    drop(guard);
+    // 在独立后台任务中运行单飞探测：即使触发它的前端请求中途被取消，刷新仍能安全收尾并更新快照，
+    // 防止其他等待者白等或反复拉起重复的 wsl.exe 进程。
+    tokio::spawn(async move {
+        let _guard = EnvRefreshGuard {
+            directory: dir_owned.clone(),
+            seq,
+        };
+        let snapshot = probe_all_environments(dir_owned, seq).await;
+        let _ = tx.send(Some(snapshot));
+    });
+    rx
 }
 
 pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
@@ -294,33 +420,40 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
         // HTTP 回归只访问本次夹具；force 检测也不能枚举或改写开发机上的真实 Claude 配置。
         return values;
     }
-    let mut cache = ENVIRONMENTS.get_or_init(|| Mutex::new(None)).lock().await;
+    let cached = ENVIRONMENTS
+        .get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(directory)
+        .cloned();
     if !force
-        && let Some((path, at, values)) = cache.as_ref()
-        && path == directory
-        && at.elapsed() < Duration::from_secs(60)
+        && let Some(snap) = cached
     {
-        return values.clone();
+        if snap.detected_at.elapsed() >= Duration::from_secs(60) {
+            // SWR（Stale-While-Revalidate）：TTL 过期后立即返回旧快照并在后台单飞刷新，
+            // 彻底消除每 60 秒全站请求排队等待 wsl.exe 探测的 8～16 秒卡顿尖峰。
+            let _ = start_or_join_env_refresh(directory, None);
+        }
+        return snap.values.clone();
     }
-    let mut values = vec![native_environment()];
-    if cfg!(windows) {
-        let configured: Value = std::fs::read(directory.join("remote-claude-wsl.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_else(
-                || json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
-            );
-        let mut command = crate::process::hidden_tokio_command("wsl.exe");
-        command.args(["--list", "--quiet"]);
-        if let Ok(bytes) = output(command).await {
-            let probes = wsl_names(&bytes)
-                .into_iter()
-                .map(|name| probe_wsl(name, &configured));
-            values.extend(stream::iter(probes).buffered(3).collect::<Vec<_>>().await);
+    // force=true 要求拿到不早于本次点击启动的探测结果，避免直接复用点击前已开始的陈旧后台 SWR 任务。
+    let min_started_at = force.then(Instant::now);
+    for _ in 0..2 {
+        let mut rx = start_or_join_env_refresh(directory, min_started_at);
+        loop {
+            if let Some(snap) = rx.borrow().clone() {
+                return snap.values.clone();
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
         }
     }
-    *cache = Some((directory.to_owned(), Instant::now(), values.clone()));
-    values
+    let seq = ENV_REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
+    probe_all_environments(directory.to_path_buf(), seq)
+        .await
+        .values
+        .clone()
 }
 
 pub(super) async fn environments(

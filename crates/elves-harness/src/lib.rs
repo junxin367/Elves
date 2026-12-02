@@ -5277,13 +5277,20 @@ async fn workspace_file_context(
     Ok((path, result))
 }
 
-async fn read(
-    State(state): State<WebState>,
-    Path(action): Path<String>,
-    headers: HeaderMap,
-    Json(mut payload): Json<Value>,
-) -> Result<Response, ApiError> {
-    let device = authorized(&state, &headers).await?;
+const MAX_WS_INFLIGHT_RPCS: usize = 32;
+/// WS 只读快车道单帧 JSON 体积上限（256 KiB）：超过此阈值返回 413 引导前端无感改走 gzip HTTP，
+/// 防止数 MiB 大历史或诊断包在共享事件 WS 上造成流式输出与心跳队头阻塞。
+const MAX_WS_RPC_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// 只读接口共享执行核心：供 HTTP `/api/read/{action}` 与 WebSocket Read-Over-WS 快车道共用，
+/// 保证权限边界、参数校验、图片元信息附加与错误处理 100% 一致，并返回标准 `Server-Timing` 耗时分解。
+async fn execute_read_value(
+    controller: Arc<HarnessController>,
+    desktop: bool,
+    device: Device,
+    action: String,
+    mut payload: Value,
+) -> Result<(Value, String), ApiError> {
     if !matches!(
         action.as_str(),
         "sidebar"
@@ -5313,10 +5320,10 @@ async fn read(
     ) {
         return Err(ApiError::new(404, "不支持的读取操作"));
     }
-    if matches!(action.as_str(), "scheduledTasks" | "scheduledTaskPreview") && !state.desktop {
+    if matches!(action.as_str(), "scheduledTasks" | "scheduledTaskPreview") && !desktop {
         return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
-    if action == "harnessDiagnostics" && !state.desktop {
+    if action == "harnessDiagnostics" && !desktop {
         return Err(ApiError::new(403, "Harness 诊断仅可在 Elves 独立客户端使用"));
     }
     if action == "harnessDiagnostics"
@@ -5341,7 +5348,7 @@ async fn read(
         validate_related_threads_payload(&action, &payload)?;
     }
     if matches!(action.as_str(), "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail") {
-        validate_background_task(&action,&payload)?;
+        validate_background_task(&action, &payload)?;
     }
     if action == "fast" {
         validate_fast_payload(&action, &payload)?;
@@ -5349,119 +5356,129 @@ async fn read(
     if action == "promptOptimization" {
         payload = json!({"requestId": prompt_optimization_request_id(&device.id, payload["requestId"].as_str().unwrap_or(""))?});
     }
+    let started = Instant::now();
     let guidance = HARNESS_READ_GUIDANCE;
-    let authorization = state.controller.authorization(device, None);
-    if action == "scheduledMessage" {
-        let value = state.controller.scheduled_messages.draft_snapshot(&payload, &authorization).await?;
-        let gzip = accepts_gzip(&headers);
-        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
-            .await
-            .map_err(|_| ApiError::new(503, "定时消息数据处理暂时失败，请重试读取"))??;
-        authorization.check().await.map_err(authorization_error)?;
-        return Ok(response);
-    }
-    if action == "scheduledTasks" {
-        let value = state.controller.scheduled_tasks.snapshot().await?;
-        let gzip = accepts_gzip(&headers);
-        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
-            .await
-            .map_err(|_| ApiError::new(503, "定时任务数据处理暂时失败，请重试读取"))??;
-        authorization.check().await.map_err(authorization_error)?;
-        return Ok(response);
-    }
-    if action == "scheduledTaskPreview" {
-        let value = state
-            .controller
-            .scheduled_tasks
-            .preview_schedule(&payload)
-            .await?;
-        let gzip = accepts_gzip(&headers);
-        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
-            .await
-            .map_err(|_| ApiError::new(503, "定时任务计划预览处理暂时失败，请重试"))??;
-        authorization.check().await.map_err(authorization_error)?;
-        return Ok(response);
-    }
-    if action == "scheduledMessages" {
-        let thread_id = notification_thread_id(&payload["threadId"]).unwrap();
-        let value = state
-            .controller
-            .scheduled_messages
-            .snapshot(thread_id)
-            .await?;
-        let gzip = accepts_gzip(&headers);
-        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
-            .await
-            .map_err(|_| ApiError::new(503, "定时消息数据处理暂时失败，请重试读取"))??;
-        authorization.check().await.map_err(authorization_error)?;
-        return Ok(response);
-    }
-    let value = state
-        .controller
-        .call_authorized(&action, payload.clone(), &authorization)
-        .await
-        .map_err(|error| {
-            if let Some(error) = error.downcast_ref::<ApiError>() {
-                return error.clone();
-            }
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "remote_access.native_read_failed",
-                json!({
-                    "action": action,
-                    "error": if action == "notifications" {
-                        "通知元数据读取失败".to_owned()
-                    } else {
-                        format!("{error:#}")
+    let authorization = controller.authorization(device, None);
+    let mut value = match action.as_str() {
+        "scheduledMessage" => {
+            controller
+                .scheduled_messages
+                .draft_snapshot(&payload, &authorization)
+                .await?
+        }
+        "scheduledTasks" => controller.scheduled_tasks.snapshot().await?,
+        "scheduledTaskPreview" => {
+            controller
+                .scheduled_tasks
+                .preview_schedule(&payload)
+                .await?
+        }
+        "scheduledMessages" => {
+            let thread_id = notification_thread_id(&payload["threadId"]).unwrap();
+            controller.scheduled_messages.snapshot(thread_id).await?
+        }
+        _ => {
+            let raw = controller
+                .call_authorized(&action, payload.clone(), &authorization)
+                .await
+                .map_err(|error| {
+                    if let Some(error) = error.downcast_ref::<ApiError>() {
+                        return error.clone();
                     }
-                }),
-            );
-            ApiError::new(503, guidance)
-        })?;
-    let mut value = native_result(value).map_err(|error| {
-        let error_message = error.message.to_ascii_lowercase();
-        if error.code == 410
-            || error_message.contains("thread not loaded:")
-            || error_message.contains("unknown thread:")
-            || error_message.contains("no rollout found for thread id ")
-        {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "remote_access.side_thread_expiration_detected",
-                json!({
-                    "action": action,
-                    "threadId": payload.get("threadId").and_then(Value::as_str),
-                    "code": error.code,
-                    "message": error.message.clone()
-                }),
-            );
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "remote_access.native_read_failed",
+                        json!({
+                            "action": action,
+                            "error": if action == "notifications" {
+                                "通知元数据读取失败".to_owned()
+                            } else {
+                                format!("{error:#}")
+                            }
+                        }),
+                    );
+                    ApiError::new(503, guidance)
+                })?;
+            let result = native_result(raw).map_err(|error| {
+                let error_message = error.message.to_ascii_lowercase();
+                if error.code == 410
+                    || error_message.contains("thread not loaded:")
+                    || error_message.contains("unknown thread:")
+                    || error_message.contains("no rollout found for thread id ")
+                {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "remote_access.side_thread_expiration_detected",
+                        json!({
+                            "action": action,
+                            "threadId": payload.get("threadId").and_then(Value::as_str),
+                            "code": error.code,
+                            "message": error.message.clone()
+                        }),
+                    );
+                }
+                if action == "notifications" {
+                    ApiError::new(503, "通知元数据暂时不可用，请重试连接")
+                } else {
+                    error
+                }
+            })?;
+            if action == "notifications" {
+                validate_notifications_response(&result, &payload)?;
+            }
+            result
         }
-        if action == "notifications" {
-            ApiError::new(503, "通知元数据暂时不可用，请重试连接")
-        } else {
-            error
-        }
-    })?;
-    if action == "notifications" {
-        validate_notifications_response(&value, &payload)?;
+    };
+    let exec_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let post_started = Instant::now();
+    let needs_images = matches!(
+        action.as_str(),
+        "history" | "thread" | "queue" | "queueEdit" | "sendState"
+    );
+    if needs_images {
+        let controller_clone = controller.clone();
+        let action_clone = action.clone();
+        // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）放入 blocking 池，
+        // 避免在 Tokio async worker 线程上执行同步文件 I/O 阻塞其他并发切换请求。
+        value = tokio::task::spawn_blocking(move || {
+            if action_clone == "history" {
+                controller_clone.attach_history_images(&mut value);
+            } else {
+                controller_clone.attach_queue_images(&mut value);
+            }
+            value
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "会话数据处理暂时失败，请重试读取"))?;
     }
-    let controller = state.controller.clone();
-    let gzip = accepts_gzip(&headers);
-    // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）与 JSON 压缩一并放入 blocking 池，
-    // 避免在 Tokio async worker 线程上执行同步文件 I/O 阻塞其他并发切换请求。
-    let response = tokio::task::spawn_blocking(move || {
-        if action == "history" {
-            controller.attach_history_images(&mut value);
-        }
-        if matches!(
-            action.as_str(),
-            "thread" | "queue" | "queueEdit" | "sendState"
-        ) {
-            controller.attach_queue_images(&mut value);
-        }
-        read_json_response(value, gzip)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "会话数据处理暂时失败，请重试读取"))??;
+    let post_ms = post_started.elapsed().as_secs_f64() * 1000.0;
     authorization.check().await.map_err(authorization_error)?;
+    let timing = format!("exec;dur={exec_ms:.1}, post;dur={post_ms:.1}");
+    Ok((value, timing))
+}
+
+async fn read(
+    State(state): State<WebState>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = authorized(&state, &headers).await?;
+    let (value, server_timing) = execute_read_value(
+        state.controller.clone(),
+        state.desktop,
+        device,
+        action,
+        payload,
+    )
+    .await?;
+    let gzip = accepts_gzip(&headers);
+    let mut response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
+        .await
+        .map_err(|_| ApiError::new(503, "会话数据处理暂时失败，请重试读取"))??;
+    if let Ok(value) = HeaderValue::from_str(&server_timing) {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("server-timing"), value);
+    }
     Ok(response)
 }
 
@@ -6822,6 +6839,16 @@ fn notification_stream_event(event: &Value) -> Option<Value> {
     }
 }
 
+struct AbortMapGuard(HashMap<String, (u64, tokio::task::AbortHandle, Arc<AtomicBool>)>);
+impl Drop for AbortMapGuard {
+    fn drop(&mut self) {
+        for (_, (_, handle, cancelled)) in self.0.drain() {
+            cancelled.store(true, Ordering::Release);
+            handle.abort();
+        }
+    }
+}
+
 async fn events_ws(
     ws: WebSocketUpgrade,
     State(state): State<WebState>,
@@ -6831,14 +6858,16 @@ async fn events_ws(
 ) -> Result<Response, ApiError> {
     let device = authorized(&state, &headers).await?;
     let controller = state.controller.clone();
-    let id = device.id;
+    let desktop = state.desktop;
     Ok(ws
+        .max_message_size(256 * 1024)
         .protocols(["codex-elves-channel-v1"])
         .on_upgrade(move |socket| {
             stream_websocket_events(
                 socket,
                 controller,
-                id,
+                desktop,
+                device,
                 uri,
                 diagnostic.map(|Extension(context)| context),
             )
@@ -6849,10 +6878,12 @@ async fn events_ws(
 async fn stream_websocket_events(
     mut socket: WebSocket,
     controller: Arc<HarnessController>,
-    id: String,
+    desktop: bool,
+    device: Device,
     uri: Uri,
     diagnostic: Option<ConnectionDiagnosticContext>,
 ) {
+    let id = device.id.clone();
     let mut diagnostic = diagnostic.map(WebSocketConnectionDiagnostic::start);
     let mut close = |reason, code| {
         if let Some(diagnostic) = &mut diagnostic {
@@ -6877,11 +6908,59 @@ async fn stream_websocket_events(
         close("initial_send_failed", None);
         return;
     }
+    // 复用既有 /api/events/ws 双向通道承载白名单只读 JSON 查询（Read-Over-WS）：
+    // 突破浏览器 HTTP/1.1 同源 6 连接限制并支持 rpcCancel 穿透取消后端任务；
+    // 通过单调 seq 隔离同名 req_id 复用防串包，有界通道防内存堆积，大响应回 413 引导前端改走 gzip HTTP。
+    let mut inflight_rpc = AbortMapGuard(HashMap::new());
+    let mut next_rpc_seq: u64 = 0;
+    let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(String, u64, String)>(64);
     let heartbeat = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(heartbeat);
-    loop {
+    'ws_loop: loop {
         // 升级时与每帧下发前均执行 device_active 核验，去掉循环顶部的紧邻重复检查以将热路径开销减半。
+        // 保持 Tokio select! 默认公平随机调度，避免高频 RPC 饿死实时事件流或 15s 心跳/撤销检查。
         let mut event = tokio::select! {
+            Some((done_id, done_seq, frame)) = rpc_rx.recv() => {
+                let matched = inflight_rpc
+                    .0
+                    .get(&done_id)
+                    .is_some_and(|(seq, _, _)| *seq == done_seq);
+                if !matched {
+                    // 旧请求已被 rpcCancel 并被同名 req_id 复用：静默丢弃过期结果，绝不误删新句柄或串包。
+                    continue;
+                }
+                inflight_rpc.0.remove(&done_id);
+                let authorized = controller.device_active(&id).await;
+                if !authorized {
+                    let _ = socket
+                        .send(WebSocketMessage::Text(
+                            r#"{"method":"remote/unauthorized"}"#.into(),
+                        ))
+                        .await;
+                    close("authorization_inactive", None);
+                    let _ = socket.close().await;
+                    break;
+                }
+                if !controller.accepting_requests() {
+                    let _ = socket
+                        .send(WebSocketMessage::Text(
+                            r#"{"method":"remote/disconnected"}"#.into(),
+                        ))
+                        .await;
+                    close("server_stopped", None);
+                    let _ = socket.close().await;
+                    break;
+                }
+                if socket
+                    .send(WebSocketMessage::Text(frame.into()))
+                    .await
+                    .is_err()
+                {
+                    close("send_failed", None);
+                    break;
+                }
+                continue;
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(WebSocketMessage::Close(frame))) => {
@@ -6903,6 +6982,237 @@ async fn stream_websocket_events(
                         if socket.flush().await.is_err() {
                             close("flush_failed", None);
                             break;
+                        }
+                    }
+                    Some(Ok(WebSocketMessage::Text(text))) => {
+                        if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                            match frame["type"].as_str() {
+                                Some("rpcCancel") => {
+                                    if let Some(req_id) = frame["id"].as_str()
+                                        && let Some((_, handle, cancelled)) =
+                                            inflight_rpc.0.remove(req_id)
+                                    {
+                                        // 先标取消再 abort，防止被主动取消的任务向有界 rpc_tx 注入无意义 503 垃圾帧。
+                                        cancelled.store(true, Ordering::Release);
+                                        handle.abort();
+                                    }
+                                }
+                                Some("rpc") => {
+                                    let req_id = frame["id"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty() && s.len() <= 64);
+                                    let action = frame["action"].as_str().filter(|s| !s.is_empty());
+                                    if let (Some(req_id), Some(action)) = (req_id, action) {
+                                        let req_id = req_id.to_owned();
+                                        let action = action.to_owned();
+                                        // 接收新 rpc 前先非阻塞排空已完成结果并回收槽位，既保留公平 select! 不饿死事件流，又防假 429 与堆积。
+                                        for _ in 0..64 {
+                                            let Ok((done_id, done_seq, done_frame)) = rpc_rx.try_recv() else {
+                                                break;
+                                            };
+                                            if !inflight_rpc
+                                                .0
+                                                .get(&done_id)
+                                                .is_some_and(|(seq, _, _)| *seq == done_seq)
+                                            {
+                                                continue;
+                                            }
+                                            inflight_rpc.0.remove(&done_id);
+                                            if !controller.device_active(&id).await {
+                                                let _ = socket
+                                                    .send(WebSocketMessage::Text(
+                                                        r#"{"method":"remote/unauthorized"}"#.into(),
+                                                    ))
+                                                    .await;
+                                                close("authorization_inactive", None);
+                                                let _ = socket.close().await;
+                                                break 'ws_loop;
+                                            }
+                                            if !controller.accepting_requests() {
+                                                let _ = socket
+                                                    .send(WebSocketMessage::Text(
+                                                        r#"{"method":"remote/disconnected"}"#.into(),
+                                                    ))
+                                                    .await;
+                                                close("server_stopped", None);
+                                                let _ = socket.close().await;
+                                                break 'ws_loop;
+                                            }
+                                            if socket
+                                                .send(WebSocketMessage::Text(done_frame.into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                close("send_failed", None);
+                                                break 'ws_loop;
+                                            }
+                                        }
+                                        if !controller.device_active(&id).await {
+                                            let reply = json!({
+                                                "method": "remote/rpcResult",
+                                                "id": req_id,
+                                                "status": 401,
+                                                "body": { "ok": false, "message": "访问授权已失效，请重新连接", "notSent": true }
+                                            });
+                                            let _ = socket
+                                                .send(WebSocketMessage::Text(reply.to_string().into()))
+                                                .await;
+                                            let _ = socket
+                                                .send(WebSocketMessage::Text(
+                                                    r#"{"method":"remote/unauthorized"}"#.into(),
+                                                ))
+                                                .await;
+                                            close("authorization_inactive", None);
+                                            let _ = socket.close().await;
+                                            break;
+                                        }
+                                        if !controller.accepting_requests() {
+                                            let reply = json!({
+                                                "method": "remote/rpcResult",
+                                                "id": req_id,
+                                                "status": 503,
+                                                "body": { "ok": false, "message": "服务正在关闭，请稍后重试", "notSent": true }
+                                            });
+                                            if socket
+                                                .send(WebSocketMessage::Text(reply.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                close("send_failed", None);
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if inflight_rpc.0.len() >= MAX_WS_INFLIGHT_RPCS
+                                            || inflight_rpc.0.contains_key(&req_id)
+                                        {
+                                            let reply = json!({
+                                                "method": "remote/rpcResult",
+                                                "id": req_id,
+                                                "status": 429,
+                                                "body": { "ok": false, "message": "并发读取请求过多，请稍后重试", "notSent": true }
+                                            });
+                                            if socket
+                                                .send(WebSocketMessage::Text(reply.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                close("send_failed", None);
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        let payload = if frame["payload"].is_object() {
+                                            frame["payload"].clone()
+                                        } else {
+                                            json!({})
+                                        };
+                                        next_rpc_seq = next_rpc_seq.wrapping_add(1);
+                                        let seq = next_rpc_seq;
+                                        let ctrl = controller.clone();
+                                        let dev = device.clone();
+                                        let tx = rpc_tx.clone();
+                                        let task_id = req_id.clone();
+                                        let cancelled = Arc::new(AtomicBool::new(false));
+                                        let task_cancelled = cancelled.clone();
+                                        let handle = tokio::spawn(async move {
+                                            struct RpcSlotReleaseGuard {
+                                                sent: bool,
+                                                cancelled: Arc<AtomicBool>,
+                                                task_id: String,
+                                                seq: u64,
+                                                tx: tokio::sync::mpsc::Sender<(String, u64, String)>,
+                                            }
+                                            impl Drop for RpcSlotReleaseGuard {
+                                                fn drop(&mut self) {
+                                                    if !self.sent
+                                                        && !self.cancelled.load(Ordering::Acquire)
+                                                    {
+                                                        // 仅未主动取消的任务异常 panic/编码失败时补发 503 归还槽位，
+                                                        // 严格保证活跃消息 <= MAX_WS_INFLIGHT_RPCS(32) < 通道容量(64)。
+                                                        let fallback = json!({
+                                                            "method": "remote/rpcResult",
+                                                            "id": self.task_id,
+                                                            "status": 503,
+                                                            "body": { "ok": false, "message": "读取任务异常中断", "notSent": true }
+                                                        })
+                                                        .to_string();
+                                                        let _ = self.tx.try_send((
+                                                            self.task_id.clone(),
+                                                            self.seq,
+                                                            fallback,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            let mut slot_guard = RpcSlotReleaseGuard {
+                                                sent: false,
+                                                cancelled: task_cancelled,
+                                                task_id: task_id.clone(),
+                                                seq,
+                                                tx: tx.clone(),
+                                            };
+                                            let reply = match execute_read_value(
+                                                ctrl, desktop, dev, action, payload,
+                                            )
+                                            .await
+                                            {
+                                                Ok((value, timing)) => json!({
+                                                    "method": "remote/rpcResult",
+                                                    "id": task_id,
+                                                    "status": 200,
+                                                    "body": value,
+                                                    "serverTiming": timing
+                                                }),
+                                                Err(err) => {
+                                                    let mut err_body = json!({
+                                                        "ok": false,
+                                                        "message": err.message
+                                                    });
+                                                    if err.outcome_unknown {
+                                                        err_body["outcomeUnknown"] = json!(true);
+                                                    } else {
+                                                        err_body["notSent"] = json!(true);
+                                                    }
+                                                    json!({
+                                                        "method": "remote/rpcResult",
+                                                        "id": task_id,
+                                                        "status": err.code,
+                                                        "body": err_body
+                                                    })
+                                                }
+                                            };
+                                            let fallback_id = task_id.clone();
+                                            // JSON 序列化放入 blocking 池避免阻塞 Tokio worker；超过 256 KiB 回 413 引导前端改走 gzip HTTP。
+                                            let encoded = tokio::task::spawn_blocking(move || {
+                                                let text = serde_json::to_string(&reply).ok()?;
+                                                if text.len() > MAX_WS_RPC_RESPONSE_BYTES {
+                                                    serde_json::to_string(&json!({
+                                                        "method": "remote/rpcResult",
+                                                        "id": fallback_id,
+                                                        "status": 413,
+                                                        "body": { "wsPayloadTooLarge": true }
+                                                    })).ok()
+                                                } else {
+                                                    Some(text)
+                                                }
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            if let Some(encoded) = encoded
+                                                && !slot_guard.cancelled.load(Ordering::Acquire)
+                                            {
+                                                slot_guard.sent = true;
+                                                let _ = tx.send((task_id, seq, encoded)).await;
+                                            }
+                                        })
+                                        .abort_handle();
+                                        inflight_rpc.0.insert(req_id, (seq, handle, cancelled));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Some(Ok(_)) => {}
@@ -21102,6 +21412,130 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .and_then(|value| value.to_str().ok()),
             Some("no")
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_read_mux_and_server_timing_work_end_to_end() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (_directory, state) = login_lock_test_state();
+        let controller = state.controller;
+        controller.running.store(true, Ordering::SeqCst);
+        controller.harness_connected.store(true, Ordering::SeqCst);
+        controller.access_policy.write().unwrap().enabled = true;
+        {
+            let mut auth = controller.auth.lock().await;
+            let key_id = auth.access_key.as_ref().unwrap().id.clone();
+            auth.devices.push(Device {
+                id: "ws-rpc-device".into(),
+                name: "ws-rpc-device".into(),
+                token_hash: hash("ws-rpc-cookie-token"),
+                client_id_hash: String::new(),
+                key_id,
+                created_at_ms: now_ms(),
+                last_seen_at_ms: now_ms(),
+                expires_at_ms: now_ms() + 120_000,
+                public_origin: None,
+            });
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = web_router(
+            controller.clone(),
+            RemoteAccessSettings {
+                enabled: true,
+                port: address.port(),
+                ..RemoteAccessSettings::default()
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let cookie = format!("{COOKIE_NAME}=ws-rpc-cookie-token");
+
+        // 1) HTTP 只读接口返回标准 Server-Timing 头（如 /api/read/scheduledMessages）。
+        let origin = format!("http://{address}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http_res = client
+            .post(format!("{origin}/api/read/scheduledMessages"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .json(&json!({"threadId": "thread-timing-check"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http_res.status(), reqwest::StatusCode::OK);
+        let timing = http_res
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            timing.contains("exec;dur=") && timing.contains("post;dur="),
+            "HTTP /api/read/* 须携带 Server-Timing 分段耗时头：{timing}"
+        );
+
+        // 2) /api/events/ws 复用通道处理只读 rpc 帧、未知动作返回 404、非桌面端 scheduledTasks 保持 403 边界。
+        let mut ws_req = format!("ws://{address}/api/events/ws")
+            .into_client_request()
+            .unwrap();
+        ws_req.headers_mut().insert("origin", origin.parse().unwrap());
+        ws_req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+        let ready: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ready["method"], "remote/streamReady");
+
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "rpc",
+                "id": "r-ok-1",
+                "action": "scheduledMessages",
+                "payload": { "threadId": "thread-timing-check" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let ok_reply: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ok_reply["method"], "remote/rpcResult");
+        assert_eq!(ok_reply["id"], "r-ok-1");
+        assert_eq!(ok_reply["status"], 200);
+        assert!(ok_reply["serverTiming"].as_str().unwrap_or("").contains("exec;dur="));
+
+        // 桌面专属动作在远程 WS 上仍必须保持 403 边界。
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "rpc", "id": "r-forbid-1", "action": "scheduledTasks", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let forbid_reply: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(forbid_reply["method"], "remote/rpcResult");
+        assert_eq!(forbid_reply["id"], "r-forbid-1");
+        assert_eq!(forbid_reply["status"], 403);
+
+        // 不支持的动作返回 404，且 rpcCancel 不得中断连接。
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "rpcCancel", "id": "r-nonexistent" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "rpc", "id": "r-404", "action": "doesNotExist", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let not_found_reply: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(not_found_reply["id"], "r-404");
+        assert_eq!(not_found_reply["status"], 404);
+
         server.abort();
     }
 }

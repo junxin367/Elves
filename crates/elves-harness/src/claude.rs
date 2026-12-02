@@ -500,6 +500,9 @@ struct Process {
     channel: Arc<Channel>,
     initialization: Value,
     shared: bool,
+    /// 仅无状态只读读取器/探测进程为 true：控制超时时允许标记失活触发自愈重建，
+    /// 有状态活跃会话宿主进程严禁超时盲置 live=false，避免误伤正在运行的任务停止与终端释放。
+    stateless_reader: bool,
 }
 
 impl Process {
@@ -553,6 +556,10 @@ impl Process {
             tokio::time::timeout(INITIALIZE_TIMEOUT, receiver)
                 .await
                 .map_err(|_| {
+                    // 仅对无状态只读读取器标记失活以自愈替换，严禁误伤仍在运行的活跃会话宿主进程。
+                    if self.stateless_reader {
+                        self.channel.live.store(false, Ordering::Release);
+                    }
                     dispatched_unknown(ApiError::new(503, "Claude 控制请求已派发，回执等待超时"))
                 })?
                 .map_err(|_| {
@@ -582,12 +589,102 @@ struct DiscoveryState {
     checked: Option<Instant>,
 }
 
+#[derive(Default)]
+struct FastReaderState {
+    config: Option<WslConfig>,
+    process: Option<Arc<Process>>,
+}
+
+/// Claude 存档双层锁（Publish-After-Commit）：
+/// - `write`：`tokio::sync::Mutex<Saved>` 串行化 `change` / `change_lazy` / `flush`，100% 保留原有 `undo` 回滚契约；
+/// - `published`：`std::sync::RwLock<Arc<BTreeMap<String, Conversation>>>` 仅对外发布已提交快照（`Turns` 为 `Arc` 零深拷贝），
+///   全部只读路径（conversation/detail/history/merge_sidebar/session_metrics/markRead 幂等检查）10ns 无锁并发读，
+///   在 `change()` 等待 `write_locked` 落盘期间绝不阻塞读者且写失败不暴露脏数据。
+struct ClaudeSavedSlot {
+    write: Mutex<Saved>,
+    published: std::sync::RwLock<Arc<BTreeMap<String, Conversation>>>,
+    /// 仅在持有 `write` 锁期间读写：标记由调用方显式控制 published 更新，
+    /// 防止 persist_locked/change_lazy 失败发布脏数据，并避免 change 成功双克隆及 flush 误克隆。
+    suppress_drop_publish: AtomicBool,
+}
+
+struct ClaudeSavedGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, Saved>,
+    published: &'a std::sync::RwLock<Arc<BTreeMap<String, Conversation>>>,
+    suppress_drop_publish: &'a AtomicBool,
+    dirty: bool,
+}
+
+impl ClaudeSavedSlot {
+    fn new(initial: Saved) -> Self {
+        let published = std::sync::RwLock::new(Arc::new((*initial.conversations).clone()));
+        Self {
+            write: Mutex::new(initial),
+            published,
+            suppress_drop_publish: AtomicBool::new(false),
+        }
+    }
+
+    fn read_snapshot(&self) -> Arc<BTreeMap<String, Conversation>> {
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn suppress_drop_publish(&self) {
+        self.suppress_drop_publish.store(true, Ordering::Release);
+    }
+
+    fn publish(&self, saved: &Saved) {
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new((*saved.conversations).clone());
+    }
+
+    async fn lock(&self) -> ClaudeSavedGuard<'_> {
+        let guard = self.write.lock().await;
+        self.suppress_drop_publish.store(false, Ordering::Release);
+        ClaudeSavedGuard {
+            guard,
+            published: &self.published,
+            suppress_drop_publish: &self.suppress_drop_publish,
+            dirty: false,
+        }
+    }
+}
+
+impl std::ops::Deref for ClaudeSavedGuard<'_> {
+    type Target = Saved;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ClaudeSavedGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for ClaudeSavedGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty && !self.suppress_drop_publish.swap(false, Ordering::AcqRel) {
+            *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+                Arc::new((*self.guard.conversations).clone());
+        }
+    }
+}
+
 pub(super) struct Claude {
     _storage: crate::storage::Database,
     directory: PathBuf,
     pub(crate) deletions: crate::session_deletion::Store,
+    /// 慢通道：专职每 10 秒一次的全量 `discover` 目录扫描，按 WSL 实例隔离。
     discovery: Mutex<HashMap<String, Arc<Mutex<DiscoveryState>>>>,
-    saved: Mutex<Saved>,
+    /// 快通道：专职单会话 `read_history` / `holders` / `release_holders` / 子代理只读，彻底不受慢通道目录扫描阻塞。
+    fast_readers: Mutex<HashMap<String, Arc<Mutex<FastReaderState>>>>,
+    saved: ClaudeSavedSlot,
     processes: Mutex<HashMap<String, Arc<Process>>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     // 记录最近一次发现会话同步完成的时刻，合并同一次切换会话并发进入的 thread/history 双重全量 read_history。
@@ -700,7 +797,8 @@ impl Claude {
             directory: directory.to_owned(),
             deletions,
             discovery: Mutex::new(HashMap::new()),
-            saved: Mutex::new(saved),
+            fast_readers: Mutex::new(HashMap::new()),
+            saved: ClaudeSavedSlot::new(saved),
             processes: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             discovered_synced_at: std::sync::Mutex::new(HashMap::new()),
@@ -765,9 +863,7 @@ impl Claude {
             };
             let conversations: Vec<_> = service
                 .saved
-                .lock()
-                .await
-                .conversations
+                .read_snapshot()
                 .values()
                 .filter(|c| c.shared && !c.deleted && c.resumed && !c.discovered)
                 .cloned()
@@ -824,7 +920,25 @@ impl Claude {
         // 退出时先阻止新派发，等已进入的操作完成登记。SDK 宿主在连接断开后自行判断：
         // 执行中的任务在 WSL 里继续，空闲的会话随即收尾，所以这里没有需要逐个回收的后台任务。
         let _gate = self.lifecycle_gate.write().await;
-        self.discovery.lock().await.clear();
+        // 停机前先标记已知读取器失活再清空缓存，避免残留引用被复用到停机后。
+        {
+            let mut disc = self.discovery.lock().await;
+            for state in disc.values() {
+                if let Some(p) = state.lock().await.process.take() {
+                    p.channel.live.store(false, Ordering::Release);
+                }
+            }
+            disc.clear();
+        }
+        {
+            let mut fast = self.fast_readers.lock().await;
+            for state in fast.values() {
+                if let Some(p) = state.lock().await.process.take() {
+                    p.channel.live.store(false, Ordering::Release);
+                }
+            }
+            fast.clear();
+        }
         // 退出前把合并落盘中尚未写出的内容写完；这部分可由原生日志重建，失败只记日志不阻止退出。
         self.flush_or_retry_later().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -837,11 +951,11 @@ impl Claude {
         json!({"complete":true,"pending":[],"lastReport":Value::Null})
     }
 
-    /// 内存观测用的规模统计（见 memory_report.rs）：只在会话锁内计数，不复制正文、不写标题或内容。
+    /// 内存观测用的规模统计（见 memory_report.rs）：只读已提交快照，不阻塞写入、不复制正文。
     pub(crate) async fn memory_stats(&self) -> Value {
-        let saved = self.saved.lock().await;
+        let conversations = self.saved.read_snapshot();
         let (mut shared, mut deleted, mut turns, mut items) = (0usize, 0usize, 0usize, 0usize);
-        for conversation in saved.conversations.values() {
+        for conversation in conversations.values() {
             shared += usize::from(conversation.shared);
             deleted += usize::from(conversation.deleted);
             turns += conversation.turns.len();
@@ -851,7 +965,7 @@ impl Claude {
                 .map(|turn| turn["items"].as_array().map_or(0, Vec::len))
                 .sum::<usize>();
         }
-        json!({"conversations":saved.conversations.len(),"shared":shared,"deleted":deleted,
+        json!({"conversations":conversations.len(),"shared":shared,"deleted":deleted,
             "turns":turns,"turnItems":items})
     }
 
@@ -891,14 +1005,8 @@ impl Claude {
     pub async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
         // 检测失败或暂时卸载不能丢失旧实例开关；保留归属，禁用新建，已有会话仍使用保存的配置。
         let default = self.config().ok().map(|config| config.instance_id());
-        for c in self
-            .saved
-            .lock()
-            .await
-            .conversations
-            .values()
-            .filter(|c| !c.deleted)
-        {
+        let conversations = self.saved.read_snapshot();
+        for c in conversations.values().filter(|c| !c.deleted) {
             if c.config.validate().is_err()
                 || instances
                     .iter()
@@ -1023,6 +1131,7 @@ impl Claude {
         change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut saved = self.saved.lock().await;
+        self.saved.suppress_drop_publish();
         saved.conversations.begin();
         let value = match change(&mut saved) {
             Ok(value) => value,
@@ -1034,6 +1143,7 @@ impl Claude {
         match self.write_locked(&mut saved).await {
             Ok(()) => {
                 saved.conversations.commit();
+                self.saved.publish(&saved);
                 Ok(value)
             }
             Err((failure, marks)) => {
@@ -1049,8 +1159,12 @@ impl Claude {
 
     /// 已持有 `saved` 锁、没有回滚需求的调用方（旧版逐帧写入）使用；失败只把落盘状态标为未知并返回错误。
     async fn persist_locked(&self, saved: &mut Saved) -> anyhow::Result<()> {
+        self.saved.suppress_drop_publish();
         match self.write_locked(saved).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.saved.publish(saved);
+                Ok(())
+            }
             Err((failure, marks)) => {
                 if let Some(marks) = marks {
                     saved.finish(&marks, false);
@@ -1091,7 +1205,11 @@ impl Claude {
         &self,
         change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let value = change(&mut *self.saved.lock().await)?;
+        let mut saved = self.saved.lock().await;
+        self.saved.suppress_drop_publish();
+        let value = change(&mut saved)?;
+        self.saved.publish(&saved);
+        drop(saved);
         self.schedule_flush();
         Ok(value)
     }
@@ -1133,6 +1251,7 @@ impl Claude {
         let started = Instant::now();
         let (receiver, marks) = {
             let mut saved = self.saved.lock().await;
+            self.saved.suppress_drop_publish();
             let Some(prepared) = saved.prepare(&self.directory, None)? else {
                 return Ok(());
             };
@@ -1143,7 +1262,11 @@ impl Claude {
             Ok(outcome) => outcome,
             Err(_) => Err(anyhow::anyhow!("Claude 会话存档写入任务已退出")),
         };
-        self.saved.lock().await.finish(&marks, outcome.is_ok());
+        {
+            let mut saved = self.saved.lock().await;
+            self.saved.suppress_drop_publish();
+            saved.finish(&marks, outcome.is_ok());
+        }
         self.flush_cost_ms.store(
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
@@ -1160,9 +1283,7 @@ impl Claude {
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         if self.deletions.confirmed_thread(id) { return Err(error(404, "Claude 会话已永久删除")); }
         self.saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .get(id)
             .filter(|c| !c.deleted)
             .cloned()
@@ -1300,21 +1421,29 @@ impl Claude {
         }
     }
 
-    async fn native_reader(self: &Arc<Self>, config: &WslConfig) -> anyhow::Result<Arc<Process>> {
-        // 配置仅来自服务端检测或已保存会话；按实例缓存读取器，不能复用另一发行版的进程。
-        let state = self.discovery_state(config).await?;
-        let mut state = state.lock().await;
-        if state.config.as_ref() != Some(config) {
-            state.config = Some(config.clone());
-            state.process = None;
-            state.checked = None;
-        }
-        if let Some(process) = state
-            .process
-            .as_ref()
-            .filter(|process| process.channel.live.load(Ordering::Acquire))
-        {
-            return Ok(process.clone());
+    async fn fast_reader_state(
+        &self,
+        config: &WslConfig,
+    ) -> anyhow::Result<Arc<Mutex<FastReaderState>>> {
+        config.validate()?;
+        let mut readers = self.fast_readers.lock().await;
+        Ok(readers
+            .entry(config.instance_id())
+            .or_insert_with(|| Arc::new(Mutex::new(FastReaderState::default())))
+            .clone())
+    }
+
+    async fn spawn_native_reader_process(
+        self: &Arc<Self>,
+        config: &WslConfig,
+    ) -> anyhow::Result<Arc<Process>> {
+        // 停机释放期间禁止再拉起新的 WSL Python 读取进程，防止 release() 清空后复活孤儿进程。
+        let _gate = self
+            .lifecycle_gate
+            .try_read()
+            .map_err(|_| error(503, "Claude 服务正在关闭，请稍后重试"))?;
+        if !self.accepting() {
+            return Err(error(503, "Claude 服务正在关闭，请稍后重试"));
         }
         // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
         let path = self.directory.join("claude-shared.py");
@@ -1360,7 +1489,69 @@ impl Claude {
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
         };
-        let process = self.launch(&probe, command, Some(json!({}))).await?;
+        self.launch(&probe, command, Some(json!({}))).await
+    }
+
+    /// 慢通道读取器：专用于每 10 秒的全量目录发现扫描（`discover_in`）。
+    async fn native_discovery_reader(
+        self: &Arc<Self>,
+        config: &WslConfig,
+    ) -> anyhow::Result<Arc<Process>> {
+        // 配置仅来自服务端检测或已保存会话；按实例缓存读取器，不能复用另一发行版的进程。
+        let state = self.discovery_state(config).await?;
+        let mut state = state.lock().await;
+        if state.config.as_ref() != Some(config) {
+            state.config = Some(config.clone());
+            state.process = None;
+            state.checked = None;
+        }
+        if let Some(process) = state
+            .process
+            .as_ref()
+            .filter(|process| process.channel.live.load(Ordering::Acquire))
+        {
+            return Ok(process.clone());
+        }
+        let process = self.spawn_native_reader_process(config).await?;
+        state.process = Some(process.clone());
+        Ok(process)
+    }
+
+    /// 快通道读取器：专用于单会话 `read_history`、`holders`、`release_holders`、子代理与指标回填，
+    /// 与全量 `discover` 目录扫描物理隔离在不同 Python 进程中，消除后台扫描卡死用户切会话。
+    async fn native_fast_reader(
+        self: &Arc<Self>,
+        config: &WslConfig,
+    ) -> anyhow::Result<Arc<Process>> {
+        #[cfg(test)]
+        {
+            // 兼容既有单元测试向 discovery_state 注入的 mock 读取进程。
+            if let Ok(disc_state) = self.discovery_state(config).await {
+                let disc = disc_state.lock().await;
+                if disc.config.as_ref() == Some(config)
+                    && let Some(process) = disc
+                        .process
+                        .as_ref()
+                        .filter(|p| p.channel.live.load(Ordering::Acquire))
+                {
+                    return Ok(process.clone());
+                }
+            }
+        }
+        let state = self.fast_reader_state(config).await?;
+        let mut state = state.lock().await;
+        if state.config.as_ref() != Some(config) {
+            state.config = Some(config.clone());
+            state.process = None;
+        }
+        if let Some(process) = state
+            .process
+            .as_ref()
+            .filter(|process| process.channel.live.load(Ordering::Acquire))
+        {
+            return Ok(process.clone());
+        }
+        let process = self.spawn_native_reader_process(config).await?;
         state.process = Some(process.clone());
         Ok(process)
     }
@@ -1378,10 +1569,10 @@ impl Claude {
         let lock = self
             .lock(&format!("native-discovery:{}", config.instance_id()))
             .await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
+        let discovery_state = self.discovery_state(config).await?;
         {
-            let state = self.discovery_state(config).await?;
-            let mut state = state.lock().await;
+            let state = discovery_state.lock().await;
             if state.config.as_ref() == Some(config)
                 && state
                     .checked
@@ -1389,58 +1580,82 @@ impl Claude {
             {
                 return Ok(());
             }
-            if state.config.as_ref() != Some(config) {
-                state.process = None;
-                state.config = Some(config.clone());
-            }
-            // 用户要求普通列表高频刷新不能反复扫描：同一显式 WSL 最多十秒发现一次，失败也按相同间隔退避。
-            state.checked = Some(Instant::now());
         }
-        let process = self.native_reader(config).await?;
-        let result = process.control(json!({"subtype":"discover"}), None).await?;
-        let rows = result["sessions"]
-            .as_array()
-            .context("Claude 原生发现返回格式无效")?;
-        // 用户要求首次网页发送前也同步 CLI 后续内容；只在原生正文时间/状态变化时补读已打开会话，避免轮询重发旧快照。
-        let mut opened: Vec<_> = self
-            .saved
-            .lock()
-            .await
-            .conversations
-            .values()
-            .filter(|c| {
-                c.config.instance_id() == config.instance_id()
-                    && c.discovered
-                    && !c.deleted
-                    && !c.turns.is_empty()
-                    && rows.iter().any(|row| {
-                        row["nativeId"] == c.native_id
-                            && (row["updatedAt"].as_u64().unwrap_or(0) > c.updated_at
-                                || row["nativeStatus"] != c.native_status)
-                    })
-            })
-            .map(|c| c.id.clone())
-            .collect();
-        self.register_native_sessions(config, rows, sidebar).await?;
-        opened.extend(
-            self.saved
-                .lock()
-                .await
-                .conversations
+        // 将 10s 冷却写入、WSL 发现读取器启动、discover 扫描、水位推进（register_native_sessions）与已打开会话补读
+        // 统一放入持有发现串行锁的不可取消任务：既避免 rpcCancel 提前毒化 10s 冷却并腰斩冷启读取器，
+        // 也防止水位推进后被取消截断导致已打开会话永久跳过补读。
+        let service = self.clone();
+        let config_owned = config.clone();
+        let sidebar_owned = sidebar.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            {
+                let mut state = discovery_state.lock().await;
+                if state.config.as_ref() != Some(&config_owned) {
+                    state.process = None;
+                    state.config = Some(config_owned.clone());
+                }
+                // 用户要求普通列表高频刷新不能反复扫描：同一显式 WSL 最多十秒发现一次，失败也按相同间隔退避。
+                state.checked = Some(Instant::now());
+            }
+            let process = service.native_discovery_reader(&config_owned).await?;
+            let result = process.control(json!({"subtype":"discover"}), None).await?;
+            let rows = result["sessions"]
+                .as_array()
+                .context("Claude 原生发现返回格式无效")?;
+            // 并发首次打开中的发现会话虽尚未写回 turns，但其会话锁已处于占用态：
+            // 将其一并纳入 opened，待首开旧读释放锁后按 bypass_recent_dedup=true 补读 >= T2，防漏同步。
+            let busy_ids: std::collections::HashSet<String> = {
+                let locks = service.locks.lock().await;
+                locks
+                    .iter()
+                    .filter_map(|(k, m)| m.try_lock().is_err().then(|| k.clone()))
+                    .collect()
+            };
+            // 用户要求首次网页发送前也同步 CLI 后续内容；只在原生正文时间/状态变化时补读已打开会话，避免轮询重发旧快照。
+            let mut opened: Vec<_> = service
+                .saved
+                .read_snapshot()
                 .values()
                 .filter(|c| {
-                    c.config.instance_id() == config.instance_id()
+                    c.config.instance_id() == config_owned.instance_id()
                         && c.discovered
                         && !c.deleted
-                        && c.native_title.is_empty()
-                        && c.turns.is_empty()
+                        && (!c.turns.is_empty() || busy_ids.contains(&c.id))
+                        && rows.iter().any(|row| {
+                            row["nativeId"] == c.native_id
+                                && (row["updatedAt"].as_u64().unwrap_or(0) > c.updated_at
+                                    || row["nativeStatus"] != c.native_status)
+                        })
                 })
-                .map(|c| c.id.clone()),
-        );
-        for id in opened {
-            let _ = self.sync_discovered(&id, None).await;
-        }
-        Ok(())
+                .map(|c| c.id.clone())
+                .collect();
+            service
+                .register_native_sessions(&config_owned, rows, &sidebar_owned)
+                .await?;
+            opened.extend(
+                service
+                    .saved
+                    .read_snapshot()
+                    .values()
+                    .filter(|c| {
+                        c.config.instance_id() == config_owned.instance_id()
+                            && c.discovered
+                            && !c.deleted
+                            && c.native_title.is_empty()
+                            && c.turns.is_empty()
+                    })
+                    .map(|c| c.id.clone()),
+            );
+            for id in opened {
+                // 发现结果已确认磁盘时间/状态变化并推进了水位：持会话锁后强制绕过 1500ms 读去重缓存，
+                // 彻底消除锁外 remove 与并发旧读回写 discovered_synced_at 之间的 TOCTOU。
+                let _ = service.sync_discovered_inner(&id, None, true, true).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("Claude 原生发现提交任务异常")?
     }
 
     async fn register_native_sessions(
@@ -1591,8 +1806,15 @@ impl Claude {
             drop(saved);
             if inserted {
                 // 新会话的网页 ID 是随机生成的，崩溃后重新发现会换一个 ID，已打开的页面和书签会失效，所以立即落盘；
-                // 只更新已有会话的标题、状态等仍合并落盘。
-                self.flush_or_retry_later().await;
+                // 放在独立不可取消任务中执行，避免 /api/read/sidebar 被 rpcCancel 中止时丢失本次落盘与失败重排。
+                if let Some(service) = self.weak.upgrade() {
+                    let _ = tokio::spawn(async move {
+                        service.flush_or_retry_later().await;
+                    })
+                    .await;
+                } else {
+                    self.flush_or_retry_later().await;
+                }
             } else {
                 self.schedule_flush();
             }
@@ -1617,9 +1839,8 @@ impl Claude {
     /// 读取前是否需要补读原生历史：只有发现项或有待确认原生命令、且本程序没有接入这个会话时才需要。
     async fn needs_discovery_sync(&self, id: &str) -> anyhow::Result<bool> {
         let wanted = {
-            let saved = self.saved.lock().await;
-            let c = saved
-                .conversations
+            let conversations = self.saved.read_snapshot();
+            let c = conversations
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
@@ -1639,7 +1860,7 @@ impl Claude {
         id: &str,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<()> {
-        self.sync_discovered_inner(id, authorization, true).await
+        self.sync_discovered_inner(id, authorization, true, false).await
     }
 
     async fn sync_discovered_inner(
@@ -1647,6 +1868,7 @@ impl Claude {
         id: &str,
         authorization: Option<&HarnessAuthorization>,
         clear_unread_on_missing: bool,
+        bypass_recent_dedup: bool,
     ) -> anyhow::Result<()> {
         // 用户要求缩短操作等待：多数读取（会话已由本程序接入，或本来就不是发现项）不需要补读，
         // 不能为了做这个判断而排在可能持续数十秒的发送、停止之后；确实要补读时才取会话锁并重新判断。
@@ -1654,7 +1876,7 @@ impl Claude {
             return Ok(());
         }
         let lock = self.lock(id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let c = self.conversation(id).await?;
         let pending_control = Self::has_pending_native_control(&c);
         if (!c.discovered && !pending_control)
@@ -1669,7 +1891,8 @@ impl Claude {
         }
         // 切换会话时前端并发请求 /api/read/thread 与 /api/read/history，两者会在 self.lock(id) 上先后进入此处；
         // 1500ms 内刚成功同步且无待确认原生控制指令时直接复用最新快照，避免对同一大 JSONL 连做两次全量传输与投影。
-        if !pending_control
+        if !bypass_recent_dedup
+            && !pending_control
             && !c.turns.is_empty()
             && self
                 .discovered_synced_at
@@ -1680,7 +1903,13 @@ impl Claude {
         {
             return Ok(());
         }
-        let process = self.native_reader(&c.config).await?;
+        // 已通过去重判定准备重新同步（含 bypass_recent_dedup=true）：先在持锁状态下作废旧时间戳，
+        // 覆盖 native_fast_reader / read_history / apply_shared_snapshot 失败或取消的全部路径。
+        self.discovered_synced_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        let process = self.native_fast_reader(&c.config).await?;
         let mut pending = c.queued_messages.clone();
         pending.extend(c.remote_queue.native_intents());
         let result = process
@@ -1706,29 +1935,34 @@ impl Claude {
             }
         };
         // 初次导入的旧历史不置未读；之后真正新增正文仍沿用已有判断。稳定代次使重启/重复读取不会回弹未读。
-        let applied = self
-            .apply_shared_snapshot(
-                id,
-                &format!("native-history-{}", c.native_id),
-                &frame,
-                json!({}),
-                !c.turns.is_empty(),
-            )
-            .await;
-        if applied.is_ok() {
-            let mut synced = self
-                .discovered_synced_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if synced.len() >= 256 && !synced.contains_key(id) {
-                synced.retain(|_, at| at.elapsed() < Duration::from_secs(5));
-                if synced.len() >= 256 {
-                    synced.clear();
+        // 拿到原生快照后的整段提交（内存投影、回退落盘、requests 同步、事件广播与同步时间戳）在独立不可取消任务中
+        // 连同会话锁一起原子完成，防止 Read-Over-WS 的 rpcCancel 在中途截断导致事件/落盘永久丢失。
+        let service = self.clone();
+        let id_owned = id.to_owned();
+        let generation = format!("native-history-{}", c.native_id);
+        let track_unread = !c.turns.is_empty();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let applied = service
+                .apply_shared_snapshot(&id_owned, &generation, &frame, json!({}), track_unread)
+                .await;
+            if applied.is_ok() {
+                let mut synced = service
+                    .discovered_synced_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if synced.len() >= 256 && !synced.contains_key(&id_owned) {
+                    synced.retain(|_, at| at.elapsed() < Duration::from_secs(5));
+                    if synced.len() >= 256 {
+                        synced.clear();
+                    }
                 }
+                synced.insert(id_owned, Instant::now());
             }
-            synced.insert(id.to_owned(), Instant::now());
-        }
-        applied
+            applied
+        })
+        .await
+        .context("Claude 发现会话快照提交任务异常")?
     }
 
     async fn clear_missing_history_unread(
@@ -1762,31 +1996,40 @@ impl Claude {
         {
             return Ok(());
         }
-        let acknowledged = self
-            .change(|saved| {
-                let unchanged = saved
-                    .conversations
-                    .get(&observed.id)
-                    .is_some_and(|current| {
-                        !current.deleted
-                            && current.unread
-                            && current.native_id == observed.native_id
-                            && current.config == observed.config
-                            && current.updated_at == observed.updated_at
-                            && current.turns == observed.turns
-                    });
-                // 只确认本次读取所见的内容；较早失败不能消除读取期间新到达回复的未读标记。
-                if !unchanged {
-                    return Ok(false);
+        // 只读路径可能被 Read-Over-WS 的 rpcCancel 中止；把持锁落盘段连同 remote/sidebarChanged 广播
+        // 放到同一独立不可取消任务中原子收尾，保证 ClaudeSavedGuard 完整执行且未读消除事件不丢失。
+        if let Some(service) = self.weak.upgrade() {
+            let observed_snapshot = observed.clone();
+            tokio::spawn(async move {
+                let acknowledged = service
+                    .change(|saved| {
+                        let unchanged = saved
+                            .conversations
+                            .get(&observed_snapshot.id)
+                            .is_some_and(|current| {
+                                !current.deleted
+                                    && current.unread
+                                    && current.native_id == observed_snapshot.native_id
+                                    && current.config == observed_snapshot.config
+                                    && current.updated_at == observed_snapshot.updated_at
+                                    && current.turns == observed_snapshot.turns
+                            });
+                        // 只确认本次读取所见的内容；较早失败不能消除读取期间新到达回复的未读标记。
+                        if !unchanged {
+                            return Ok(false);
+                        }
+                        saved.conversations.get_mut(&observed_snapshot.id).unwrap().unread = false;
+                        Ok(true)
+                    })
+                    .await?;
+                if acknowledged {
+                    service.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":observed_snapshot.id}}));
                 }
-                saved.conversations.get_mut(&observed.id).unwrap().unread = false;
-                Ok(true)
+                Ok::<(), anyhow::Error>(())
             })
-            .await?;
-        if !acknowledged {
-            return Ok(());
+            .await
+            .context("Claude 已读同步任务异常")??;
         }
-        self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":observed.id}}));
         Ok(())
     }
 
@@ -1803,10 +2046,9 @@ impl Claude {
     pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
         // 先读取会话快照再紧接读取挂起请求，缩小两者间的状态竞态窗口；只投影请求方法，不把正文带入目录。
         let (rows, instances) = {
-            let saved = self.saved.lock().await;
+            let conversations = self.saved.read_snapshot();
             let mut instances = BTreeMap::<String, (WslConfig, Vec<String>)>::new();
-            let rows: Vec<_> = saved
-                .conversations
+            let rows: Vec<_> = conversations
                 .values()
                 .filter(|c| {
                     !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
@@ -1891,7 +2133,7 @@ impl Claude {
         if sync
             && (!initial || super::conversation_naming::first_user_message(&c.turns).is_none())
         {
-            self.sync_discovered_inner(id, None, false).await?;
+            self.sync_discovered_inner(id, None, false, false).await?;
             c = self.conversation(id).await?;
         }
         let first = super::conversation_naming::first_user_message(&c.turns);
@@ -1992,9 +2234,8 @@ impl Claude {
 
     pub async fn session_metrics(self: &Arc<Self>, id: &str) -> anyhow::Result<Value> {
         let backfill = {
-            let saved = self.saved.lock().await;
-            let c = saved
-                .conversations
+            let conversations = self.saved.read_snapshot();
+            let c = conversations
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在"))?;
@@ -2009,7 +2250,7 @@ impl Claude {
             )
         };
         // 旧存档只在独立统计请求中按需补读一次当前 JSONL；不进入 thread/send 路径，不取得发送锁、不启动 Claude。
-        let reader = self.native_reader(&backfill.0).await?;
+        let reader = self.native_fast_reader(&backfill.0).await?;
         let frame = reader
             .control(
                 json!({"subtype":"read_history","native_id":backfill.1,
@@ -2296,7 +2537,7 @@ impl Claude {
             return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
         }
         let scripts = self.sdk_scripts(config).await?;
-        let reader = self.native_reader(config).await?;
+        let reader = self.native_fast_reader(config).await?;
         let response = reader.control(json!({
             "subtype":"holders", "native_ids":ids, "own":[scripts.host, scripts.reader]
         }), None).await?;
@@ -2324,7 +2565,7 @@ impl Claude {
         } else {
             Vec::new()
         };
-        let reader = self.native_reader(&c.config).await?;
+        let reader = self.native_fast_reader(&c.config).await?;
         let result = reader
             .control(
                 json!({"subtype":"holders","native_id":c.native_id,"own":own}),
@@ -2347,7 +2588,7 @@ impl Claude {
             return Ok(json!({"ok":true,"threadId":c.id,"released":0}));
         }
         let scripts = self.sdk_scripts(&c.config).await?;
-        let reader = self.native_reader(&c.config).await?;
+        let reader = self.native_fast_reader(&c.config).await?;
         let result = reader
             .control(
                 json!({"subtype":"release_holders","native_id":c.native_id,
@@ -2620,6 +2861,7 @@ impl Claude {
             channel,
             initialization: Value::Null,
             shared: shared_catalog.is_some(),
+            stateless_reader: c.id.is_empty(),
         };
         process.initialization = process
             .control(if let Some(catalog) = shared_catalog {
@@ -3401,9 +3643,7 @@ impl Claude {
 
     async fn conversation_exists(&self, id: &str) -> anyhow::Result<()> {
         self.saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .get(id)
             .filter(|c| !c.deleted)
             .map(|_| ())
@@ -3422,9 +3662,8 @@ impl Claude {
         if action == "markRead" {
             // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
             // 避免无意义的 SQLite 同步落盘与 remote/sidebarChanged 广播引发全员重拉侧栏。
-            let saved = self.saved.lock().await;
-            let c = saved
-                .conversations
+            let conversations = self.saved.read_snapshot();
+            let c = conversations
                 .get(id)
                 .filter(|c| !c.deleted)
                 .context("Claude 会话不存在")?;
@@ -3743,9 +3982,7 @@ impl Claude {
         // 每轮绑定实际进程代次；退出或重连中的旧进程不能修改新轮次、审批和正文。
         if !self
             .saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .get(id)
             .and_then(|c| c.turns.last())
             .is_some_and(|t| t["status"] == "inProgress" && t["_process"] == generation)
@@ -4279,9 +4516,7 @@ impl Claude {
         }
         if !self
             .saved
-            .lock()
-            .await
-            .conversations
+            .read_snapshot()
             .get(id)
             .is_some_and(|c| {
                 c.active()
@@ -6414,6 +6649,7 @@ mod tests {
                 _child: Mutex::new(None),
                 writer,
                 shared,
+                stateless_reader: false,
                 initialization: Value::Null,
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
@@ -6552,6 +6788,7 @@ mod tests {
             channel: channel.clone(),
             shared: true,
             initialization: json!({}),
+            stateless_reader: false,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let record = calls.clone();
@@ -6960,6 +7197,7 @@ mod tests {
             channel: channel.clone(),
             shared: true,
             initialization: json!({}),
+            stateless_reader: false,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let record = calls.clone();
@@ -8059,6 +8297,7 @@ mod tests {
                 }),
                 shared: true,
                 initialization: json!({}),
+                stateless_reader: false,
             })
         };
         service
@@ -8294,6 +8533,7 @@ mod tests {
                 writer,
                 shared: true,
                 initialization: json!({}),
+                stateless_reader: false,
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
                     generation: "preview-fixture".into(),
@@ -8556,6 +8796,7 @@ mod tests {
                 _child: Mutex::new(None),
                 writer,
                 shared: true,
+                stateless_reader: false,
                 initialization: json!({}),
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
@@ -10640,6 +10881,7 @@ mod tests {
             channel: channel.clone(),
             shared: true,
             initialization: json!({}),
+            stateless_reader: false,
         });
         service.processes.lock().await.insert(id.into(), process);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));

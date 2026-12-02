@@ -118,7 +118,7 @@ impl CodexHarness {
                         "当前会话未由远程服务加载，无法确认或停止其任务。",
                     ));
                 }
-                let turn_id = self.projection.lock().await.active.get(&id).cloned();
+                let turn_id = self.projection.read().await.active.get(&id).cloned();
                 if let Some(turn_id) = turn_id {
                     self.runtime
                         .request(
@@ -157,9 +157,9 @@ impl CodexHarness {
                 let event =
                     json!({"method":"thread/name/updated","params":{"threadId":id,"name":title}});
                 self.catalog.observe(&event).await;
-                self.projection.lock().await.push(event);
+                self.projection.write().await.push(event);
                 if let Some(parent) = attached_parent_id(&identity["thread"]) {
-                    self.projection.lock().await.push(json!({
+                    self.projection.write().await.push(json!({
                         "method":"remote/relatedThreadsChanged",
                         "params":{"threadId":parent,"title":title}
                     }));
@@ -180,7 +180,7 @@ impl CodexHarness {
                     });
                     self.catalog.observe(&event).await;
                     let cleared_stale_unread = {
-                        let mut projection = self.projection.lock().await;
+                        let mut projection = self.projection.write().await;
                         let had_unread = projection.threads.get(&id).is_some_and(|row| {
                             row["hasUnreadTurn"] == true
                                 || !row["readState"]["firstUnread"].is_null()
@@ -190,7 +190,7 @@ impl CodexHarness {
                     };
                     if cleared_stale_unread {
                         self.recent_priority.runtime_changed();
-                        self.projection.lock().await.push(json!({
+                        self.projection.write().await.push(json!({
                             "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"priorityRead"}
                         }));
                     }
@@ -212,13 +212,13 @@ impl CodexHarness {
                         "params":{"threadId":id,"readState":read["readState"]}
                     });
                     self.catalog.observe(&event).await;
-                    self.projection.lock().await.ingest(event);
+                    self.projection.write().await.ingest(event);
                     if !identity["readState"]["firstUnread"].is_null()
                         && read["readState"].get("firstUnread").is_some_and(Value::is_null)
                     {
                         // 已读只刷新各端的清除资格；即使原生只返回回执，也不能直接移出共享名单。
                         self.recent_priority.runtime_changed();
-                        self.projection.lock().await.push(json!({
+                        self.projection.write().await.push(json!({
                             "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"priorityRead"}
                         }));
                     }
@@ -369,7 +369,7 @@ impl CodexHarness {
         })?;
         drop(store);
         self.projection
-            .lock()
+            .write()
             .await
             .push(json!({"method":"remote/sidebarChanged"}));
         Ok(json!({"ok":true}))
@@ -484,7 +484,7 @@ impl CodexHarness {
         let status = &fresh_thread["status"];
         let status = status.as_str().or_else(|| status["type"].as_str());
         let reconcile = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             (matches!(status, Some("idle" | "completed" | "failed" | "interrupted"))
                 && projection.compactions.contains_key(id))
                 .then(|| projection.activity_version(id))
@@ -499,10 +499,10 @@ impl CodexHarness {
                 json!({"threadId":id,"includeTurns":false}), None).await?;
             crate::codex_service::normalize_session_response(&identity)?;
             current_thread = identity["thread"].clone();
-            self.projection.lock().await.reconcile_native_activity(id, &version, &current_thread,
+            self.projection.write().await.reconcile_native_activity(id, &version, &current_thread,
                 page["data"].as_array().and_then(|turns| turns.first()));
         }
-        let projection = self.projection.lock().await;
+        let projection = self.projection.read().await;
         if projection.compactions.contains_key(id) {
             return Ok(true);
         }
@@ -624,7 +624,7 @@ impl CodexHarness {
         if self.send_is_running(id, fresh_thread).await? {
             return Err(error(409, "当前会话正在执行或压缩，请等待结束后再重试"));
         }
-        if !self.projection.lock().await.requests_for(id).is_empty() {
+        if !self.projection.read().await.requests_for(id).is_empty() {
             return Err(error(409, "当前会话存在待处理的审批或提问，请先处理后再重试"));
         }
         if self.store.lock().await.data.queues.get(id).into_iter().flatten().any(|message| {
@@ -712,7 +712,7 @@ impl CodexHarness {
         }
         let cwd = self
             .projection
-            .lock()
+            .read()
             .await
             .threads
             .get(id)
@@ -759,7 +759,7 @@ impl CodexHarness {
         let post_started = std::time::Instant::now();
         self.remember_queue_wait(id, Some(turn_id.to_owned()), false)
             .await?;
-        self.projection.lock().await.started(id, turn_id);
+        self.projection.write().await.started(id, turn_id);
         if is_retry {
             // 原位重试不回写空的 model/reasoningEffort，仅在本次解析出有效 serviceTier 时同步该字段。
             if !applied_tier.is_null() {
@@ -799,7 +799,7 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let client_id = payload["clientUserMessageId"].clone();
-        let turn_id = self.projection.lock().await.active.get(id).cloned();
+        let turn_id = self.projection.read().await.active.get(id).cloned();
         if let Some(turn_id) = turn_id {
             let response = self
                 .runtime
@@ -1020,7 +1020,7 @@ impl CodexHarness {
                 .await?
         };
         self.projection
-            .lock()
+            .write()
             .await
             .threads
             .entry(id.to_owned())
@@ -1038,7 +1038,7 @@ impl CodexHarness {
         let method = required(payload, "method")?;
         let request = self
             .projection
-            .lock()
+            .read()
             .await
             .requests
             .values()
@@ -1055,7 +1055,7 @@ impl CodexHarness {
             .respond(generation, request["id"].clone(), result, authorization)
             .await?;
         self.projection
-            .lock()
+            .write()
             .await
             .resolve(&super::projection::request_key(generation, &request["id"]));
         Ok(json!({"ok":true,"threadId":id}))
@@ -1108,7 +1108,7 @@ impl CodexHarness {
                 Ok(())
             })?;
         }
-        let mut projection = self.projection.lock().await;
+        let mut projection = self.projection.write().await;
         let keys: Vec<_> = projection
             .requests
             .iter()
@@ -1129,7 +1129,7 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let (editing_active, editing_compacting) = {
-            let projection = self.projection.lock().await;
+            let projection = self.projection.read().await;
             (
                 projection.active.get(id).cloned(),
                 projection.compactions.contains_key(id),
@@ -1345,7 +1345,7 @@ impl CodexHarness {
         };
         if self.known_side(id).await {
             let permit = authorization.prepare_dispatch().await?;
-            let mut projection = self.projection.lock().await;
+            let mut projection = self.projection.write().await;
             let side = projection.sides.threads.get_mut(id).unwrap();
             permit.commit(|| side.change_queue(change))?;
         } else {

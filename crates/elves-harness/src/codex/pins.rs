@@ -163,7 +163,7 @@ impl CodexHarness {
             }
         }
         self.projection
-            .lock()
+            .write()
             .await
             .push(json!({"method":"remote/sidebarChanged"}));
         Ok(Some(json!({"ok":true})))

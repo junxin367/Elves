@@ -220,8 +220,15 @@ export async function requestRemote(path, options, consume, measurements = chann
   headers.set("ngrok-skip-browser-warning", "1");
   let failure;
   const attempted = new Set();
+  // 保留调用方显式标脏（如次通道 WS 断连/401/503）的故障源，避免 remainingRoutes 回退全局测量复活已标脏次通道并误挂 8s 强杀。
+  const excludedByCaller = new Set(
+    (Array.isArray(measurements) ? measurements : [])
+      .filter(item => item?.status === "unavailable" && typeof item.origin === "string")
+      .map(item => item.origin)
+  );
   const remainingRoutes = () => attempted.size >= 2 ? [] : orderedRoutes(
-    routes().filter(route => supportsRequest(route, path, options.method) && !attempted.has(route.origin))
+    routes().filter(route => supportsRequest(route, path, options.method)
+      && !attempted.has(route.origin) && !excludedByCaller.has(route.origin))
   );
   // 动作仍只提交一次；只有这些重复安全的读取允许顺序尝试另一条授权线路。
   while (candidates.length && attempted.size < (read ? 2 : 1)) {
@@ -551,26 +558,43 @@ export function activateRemoteChannels(id) {
 
 // One ordered sequence for both sockets. The bounded journal repairs missing frames.
 export function observeChannelConfiguration(listener) {
-  const update = () => listener(configuration ? {
-    ...configuration, measurements: channelMeasurements, channelRequestVersion: fullRequestRouting ? 2 : 1
-  } : null);
+  let lastGeneration = generation;
+  const update = () => {
+    const explicitClear = !configuration && generation !== lastGeneration;
+    lastGeneration = generation;
+    listener(configuration ? {
+      ...configuration, measurements: channelMeasurements, channelRequestVersion: fullRequestRouting ? 2 : 1
+    } : null, { explicitClear });
+  };
   listeners.add(update);
   update();
   return () => listeners.delete(update);
 }
 
 // Called only by the same-origin SharedWorker's trusted MessagePorts.
-export function applyChannelConfiguration(value) {
+export function applyChannelConfiguration(value, { preserveReadyMeasurements = false } = {}) {
   if (value && (!Array.isArray(value.origins) || value.origins.some(origin => !validOrigin(origin))
       || !/^[a-f0-9]{64}$/.test(value.token)
       || value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)
       || value.secondaryEnabled !== undefined && typeof value.secondaryEnabled !== "boolean")) return;
   if (staleConfiguration(value)) return;
+  const previousConfiguration = configuration;
   configuration = value;
   rememberConfigurationVersion(value);
   if (value?.channelRequestVersion === 1) fullRequestRouting = false;
   else if (value?.channelRequestVersion === 2 && !isAndroidContainer()) fullRequestRouting = true;
-  setRemoteChannelMeasurements(value?.measurements || []);
+  const nextMeasurements = Array.isArray(value?.measurements) ? value.measurements : [];
+  const sameVersion = Boolean(
+    value && previousConfiguration && value.serverId === previousConfiguration.serverId
+      && configurationRevision(value) === configurationRevision(previousConfiguration)
+  );
+  const nextHasKnown = nextMeasurements.some(item => item?.status === "ready" || item?.status === "unavailable");
+  const currentHasReady = channelMeasurements.some(item => item?.status === "ready");
+  // 仅保护冷启动未测速新端口推送的占位 unknown 不覆盖 Worker 内已有 ready 测速；
+  // 已测速端口在断线或手动恢复时主动重置为 unknown（清除过期 unavailable）必须立即生效。
+  if (!(preserveReadyMeasurements && sameVersion && !nextHasKnown && currentHasReady)) {
+    setRemoteChannelMeasurements(nextMeasurements);
+  }
   changed();
 }
 
@@ -649,6 +673,171 @@ export class ChannelEventMerger {
   }
 }
 
+// 只读查询 WS 复用通道（Read-Over-WS）：复用当前唯一活跃且完成握手的 /api/events/ws 连接
+// （或由 events-client.js 注册的 SharedWorker MessagePort 桥接），
+// 突破 HTTP/1.1 同源 6 连接池限制并支持 rpcCancel 穿透取消；断连、半开静默或未就绪时自动回落 HTTP。
+let activeRpcChannel = null;
+let readOverWsBridge = null;
+let wsRpcSequence = 0;
+// 后端 /api/events/ws 每 15s 下发一次 remote/heartbeat JSON 帧：
+// 若可见状态下连续超过 35s 无任何下行帧，或单次 RPC 期间超过 22s 零下行帧，判定连接进入 NAT/TCP 半开静默，
+// 主动触发 socket 故障切换并回落 HTTP，避免读请求死等到 60s 超时。
+const WS_RPC_IDLE_STALE_MS = 35000;
+const WS_RPC_SILENCE_CHECK_MS = 22000;
+// 在静态导入期抢先记录最近一次切回可见的时间戳（早于 page-lifecycle / side-panel 等业务监听），
+// 防止后台切回前台瞬间首个同步读请求抢跑 stream.resume() 触发 35s 半开静默误杀。
+let lastVisibleResumeAt = 0;
+if (typeof globalThis.document?.addEventListener === "function") {
+  globalThis.document.addEventListener("visibilitychange", () => {
+    if (!globalThis.document?.hidden) lastVisibleResumeAt = Date.now();
+  });
+}
+
+function visibleResumeGraceUntil(now) {
+  if (!lastVisibleResumeAt) return 0;
+  if (now >= lastVisibleResumeAt + 20000) {
+    // 正常到期后立即清零，防止后续 NTP 大幅回拨复活历史已过期的宽限期。
+    lastVisibleResumeAt = 0;
+    return 0;
+  }
+  if (lastVisibleResumeAt > now) {
+    // 唤醒宽限期内遭遇 NTP 回拨：钳位为 now 保留 20s 宽限等首帧心跳，同时封顶杜绝 Δ+20s 死链失明。
+    lastVisibleResumeAt = now;
+  }
+  return lastVisibleResumeAt + 20000;
+}
+
+export function setReadOverWsBridge(bridge) {
+  readOverWsBridge = typeof bridge === "function" ? bridge : null;
+  return () => {
+    if (readOverWsBridge === bridge) readOverWsBridge = null;
+  };
+}
+
+function rejectRpcPending(channel, reason, { markChannelFault = false } = {}) {
+  if (!channel || !channel.pending.size) return;
+  const error = Object.assign(new Error(reason || "WS 读通道已断开"), {
+    wsTransportUnavailable: true,
+    origin: markChannelFault ? (channel.origin || null) : null,
+    secondaryChannel: markChannelFault ? Boolean(channel.secondary) : false,
+  });
+  const entries = [...channel.pending.values()];
+  channel.pending.clear();
+  for (const item of entries) {
+    item.clearTimer?.();
+    if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
+    item.reject(error);
+  }
+}
+
+export function requestReadOverWs(action, payload, signal = null) {
+  const channel = activeRpcChannel;
+  if (!channel || !channel.socket || channel.socket.readyState !== 1 || typeof channel.socket.send !== "function") {
+    if (typeof readOverWsBridge === "function") {
+      return readOverWsBridge(action, payload, signal);
+    }
+    return Promise.resolve(null);
+  }
+  if (signal?.aborted) {
+    const err = signal.reason instanceof Error
+      ? signal.reason
+      : (typeof DOMException === "function"
+        ? new DOMException(String(signal.reason || "请求已取消"), "AbortError")
+        : Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+    return Promise.reject(err);
+  }
+  const now = Date.now();
+  const visible = !globalThis.document?.hidden;
+  const graceUntil = Math.max(
+    typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(now) : 0,
+    visibleResumeGraceUntil(now)
+  );
+  if (visible && now >= graceUntil && channel.lastActivityAt && now - channel.lastActivityAt > WS_RPC_IDLE_STALE_MS) {
+    const { origin, secondary } = channel;
+    channel.onStall?.("socket-idle-timeout");
+    if (secondary && origin) {
+      return Promise.reject(Object.assign(new Error("WS 读通道半开静默超时"), {
+        wsTransportUnavailable: true,
+        origin,
+        secondaryChannel: true,
+      }));
+    }
+    return Promise.resolve(null);
+  }
+  const id = `r${++wsRpcSequence}-${now.toString(36)}`;
+  return new Promise((resolve, reject) => {
+    let silenceTimer = null;
+    // 用单调递增下行帧计数（而非墙上时钟 Date.now）判定 RPC 期间通道是否活跃，彻底免疫 NTP 时钟回拨误杀健康慢读。
+    let silenceBaselineSeq = channel.activitySeq || 0;
+    const clearTimer = () => {
+      if (silenceTimer != null) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
+    };
+    const armSilenceWatch = () => {
+      clearTimer();
+      // 每次开启或重挂完整 22s 观察窗口（含 hidden / 宽限期续期）均同步推进基线，
+      // 避免休眠或切后台前的陈旧帧在恢复后被误当作新窗口活性证明而多续期 22s 撞穿 60s 超时。
+      silenceBaselineSeq = channel.activitySeq || 0;
+      silenceTimer = setTimeout(() => {
+        silenceTimer = null;
+        if (!channel.pending.has(id)) return;
+        if (globalThis.document?.hidden) {
+          armSilenceWatch();
+          return;
+        }
+        const checkNow = Date.now();
+        const checkGrace = Math.max(
+          typeof channel.getGraceUntil === "function" ? channel.getGraceUntil(checkNow) : 0,
+          visibleResumeGraceUntil(checkNow)
+        );
+        if (checkNow < checkGrace) {
+          armSilenceWatch();
+          return;
+        }
+        if ((channel.activitySeq || 0) > silenceBaselineSeq) {
+          // 期间收到过服务端心跳或业务事件，证明通道仍活跃（仅该查询耗时较长），续期继续等待。
+          armSilenceWatch();
+          return;
+        }
+        channel.onStall?.("socket-idle-timeout");
+      }, WS_RPC_SILENCE_CHECK_MS);
+    };
+    const record = { resolve, reject, signal, onAbort: null, clearTimer };
+    const onAbort = () => {
+      clearTimer();
+      if (!channel.pending.delete(id)) return;
+      if (channel.socket.readyState === 1) {
+        try { channel.socket.send(JSON.stringify({ type: "rpcCancel", id })); } catch {}
+      }
+      const err = signal?.reason instanceof Error
+        ? signal.reason
+        : (typeof DOMException === "function"
+          ? new DOMException(String(signal?.reason || "请求已取消"), "AbortError")
+          : Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+      reject(err);
+    };
+    record.onAbort = onAbort;
+    channel.pending.set(id, record);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      channel.socket.send(JSON.stringify({
+        type: "rpc",
+        id,
+        action,
+        payload: payload && typeof payload === "object" ? payload : {}
+      }));
+      armSilenceWatch();
+    } catch {
+      clearTimer();
+      channel.pending.delete(id);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(null);
+    }
+  });
+}
+
 export function createChannelEventStream() {
   const sockets = new Map();
   const retries = new Map();
@@ -670,6 +859,16 @@ export function createChannelEventStream() {
   const stream = {
     transport: "fallback", onopen: null, onmessage: null, onerror: null,
     get readyState() { return readyState; },
+    noteResume() {
+      if (closed) return;
+      const now = Date.now();
+      for (const entry of sockets.values()) {
+        syncEntryClock(entry, now);
+        entry.lastWatch = now;
+        entry.graceUntil = Math.max(entry.graceUntil || 0, now + 20000);
+      }
+      update();
+    },
     close() {
       if (closed) return;
       closed = true; readyState = 2;
@@ -677,7 +876,7 @@ export function createChannelEventStream() {
       clearTimeout(routeRetry);
       recoveryController?.abort();
       listeners.delete(update);
-      globalThis.removeEventListener?.("online", update);
+      globalThis.removeEventListener?.("online", handleOnline);
       globalThis.removeEventListener?.("offline", offline);
       globalThis.removeEventListener?.("pagehide", stream.close);
       globalThis.document?.removeEventListener("visibilitychange", resume);
@@ -706,13 +905,35 @@ export function createChannelEventStream() {
         gapTimer = setTimeout(() => { gapTimer = null; void recover(); }, 1000);
     }
   }
-  function dispose(entry, reason = "cancelled") {
+  function dispose(entry, reason = "cancelled", { markChannelFault = false } = {}) {
     clearTimeout(entry.retry); clearInterval(entry.watch);
     entry.active = false;
+    if (activeRpcChannel && entry.socket && activeRpcChannel.socket === entry.socket) {
+      const stale = activeRpcChannel;
+      activeRpcChannel = null;
+      rejectRpcPending(stale, `WS 读通道已关闭（${reason}）`, { markChannelFault });
+    }
     if (entry.socket) {
       diagnostic("socket.dispose", entry, { reason, phase: "close" });
       entry.socket.onopen = entry.socket.onmessage = entry.socket.onerror = entry.socket.onclose = null;
       try { entry.socket.close(); } catch {}
+    }
+  }
+  function syncEntryClock(entry, now) {
+    // 同步清理已过期的顶层可见宽限，防止长时间无 RPC 后突遇 NTP 大幅回拨复活陈旧宽限。
+    visibleResumeGraceUntil(now);
+    // 正常到期后立即清零；宽限期内遭遇 NTP 回拨（entry.graceUntil > now + 20000）时钳位到 now + 20000，
+    // 既防止唤醒 1s 后小幅 NTP 回拨直接清零宽限误杀健康 WS，又彻底封顶杜绝 Δ+20s 死链失明。
+    if (entry.graceUntil && now >= entry.graceUntil) entry.graceUntil = 0;
+    if (entry.graceUntil > now + 20000) entry.graceUntil = now + 20000;
+    if (entry.lastWatch > now) entry.lastWatch = now;
+    if (entry.activity > now) {
+      entry.activity = now;
+      if (activeRpcChannel?.socket === entry.socket) activeRpcChannel.lastActivityAt = now;
+    }
+    if (entry.lastWatch && now - entry.lastWatch > 15000) {
+      entry.graceUntil = Math.max(entry.graceUntil || 0, now + 20000);
+      entry.lastWatch = now;
     }
   }
   function connected(entry, route) {
@@ -720,6 +941,42 @@ export function createChannelEventStream() {
       phase: "ready", durationMs: Math.max(0, Date.now() - entry.startedAt)
     });
     entry.active = true;
+    if (entry.socket && entry.verified) {
+      if (activeRpcChannel && activeRpcChannel.socket !== entry.socket) {
+        const previous = activeRpcChannel;
+        activeRpcChannel = null;
+        rejectRpcPending(previous, "WS 读通道已切换线路", { markChannelFault: false });
+      }
+      if (!activeRpcChannel) {
+        const channelSocket = entry.socket;
+        activeRpcChannel = {
+          socket: channelSocket,
+          pending: new Map(),
+          origin: entry.origin,
+          secondary: Boolean(route?.token),
+          lastActivityAt: entry.activity || Date.now(),
+          activitySeq: 0,
+          getGraceUntil: (now = Date.now()) => {
+            syncEntryClock(entry, now);
+            return entry.graceUntil || 0;
+          },
+          onStall: reason => {
+            if (!closed && entry.socket === channelSocket) {
+              diagnostic("socket.timeout", entry, {
+                reason,
+                phase: "failure",
+                durationMs: Math.max(0, Date.now() - (entry.activity || Date.now()))
+              });
+              fail(entry, reason);
+            }
+          }
+        };
+      } else {
+        activeRpcChannel.origin = entry.origin;
+        activeRpcChannel.secondary = Boolean(route?.token);
+        activeRpcChannel.lastActivityAt = entry.activity || Date.now();
+      }
+    }
     if (route) healthyRoute(route, entry.sequence);
     retries.delete(entry.origin);
     if (readyState !== 1) { readyState = 1; stream.onopen?.(); }
@@ -758,7 +1015,7 @@ export function createChannelEventStream() {
     entry.watch = setInterval(() => {
       if (globalThis.document?.hidden) return;
       const now = Date.now();
-      if (now - entry.lastWatch > 30000) entry.graceUntil = now + 20000;
+      syncEntryClock(entry, now);
       entry.lastWatch = now;
       if (now >= entry.graceUntil && now - entry.activity > (entry.active ? 75000 : 45000)) {
         const reason = entry.active ? "socket-idle-timeout" : "socket-open-timeout";
@@ -775,6 +1032,10 @@ export function createChannelEventStream() {
     socket.onmessage = message => {
       if (closed || entry.socket !== socket) return;
       entry.activity = Date.now();
+      if (activeRpcChannel?.socket === socket) {
+        activeRpcChannel.lastActivityAt = entry.activity;
+        activeRpcChannel.activitySeq++;
+      }
       try {
         const event = JSON.parse(message.data);
         if (route.token && (!entry.verified || event?.method === "remote/streamReady")) {
@@ -786,6 +1047,22 @@ export function createChannelEventStream() {
           }
           entry.verified = true;
           connected(entry, route);
+        }
+        if (event?.method === "remote/rpcResult" && typeof event.id === "string") {
+          if (activeRpcChannel?.socket === socket) {
+            const pending = activeRpcChannel.pending.get(event.id);
+            if (pending) {
+              activeRpcChannel.pending.delete(event.id);
+              pending.clearTimer?.();
+              if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
+              pending.resolve({
+                ...event,
+                origin: activeRpcChannel.origin,
+                secondaryChannel: activeRpcChannel.secondary
+              });
+            }
+          }
+          return;
         }
         merger.accept(event);
       } catch {}
@@ -803,7 +1080,7 @@ export function createChannelEventStream() {
   function fail(entry, reason = "network-error") {
     if (entry.openedAt !== null && Date.now() - entry.openedAt >= 30000) entry.failures = 0;
     entry.openedAt = null;
-    dispose(entry, reason); entry.socket = null; entry.active = false;
+    dispose(entry, reason, { markChannelFault: true }); entry.socket = null; entry.active = false;
     const failures = (retries.get(entry.origin)?.failures || 0) + 1;
     const delayMs = Math.min(10000, 500 * 2 ** Math.min(failures - 1, 5));
     retries.set(entry.origin, { failures, at: Date.now() + delayMs, sequence: entry.sequence || 0 });
@@ -823,8 +1100,11 @@ export function createChannelEventStream() {
       for (const entry of sockets.values()) clearTimeout(entry.retry);
       return;
     }
+    const now = Date.now();
     for (const entry of sockets.values()) {
-      entry.graceUntil = Date.now() + 20000;
+      syncEntryClock(entry, now);
+      entry.lastWatch = now;
+      entry.graceUntil = Math.max(entry.graceUntil || 0, now + 20000);
       diagnostic("socket.resume", entry, { phase: "resume", reason: "visibility", delayMs: 20000 });
     }
     update();
@@ -853,7 +1133,12 @@ export function createChannelEventStream() {
     }
     const available = selected ? [selected] : [];
     for (const [origin, entry] of sockets) if (!available.some(route => route.origin === origin)) {
-      dispose(entry, "route-change"); sockets.delete(origin);
+      // 仅当旧线路本身已处于不可用/退避态时才归因故障；主通道更快的健康切线不得误标脏次通道。
+      const originFaulted = channelMeasurements.some(item => item.origin === origin && item.status === "unavailable")
+        || health(entry).retryAt > now
+        || (retries.get(origin)?.at || 0) > now;
+      dispose(entry, "route-change", { markChannelFault: originFaulted });
+      sockets.delete(origin);
     }
     if (readyState === 1 && ![...sockets.values()].some(entry => entry.active)) {
       readyState = 0;
@@ -877,8 +1162,12 @@ export function createChannelEventStream() {
     if (waiting.length && !globalThis.document?.hidden)
       routeRetry = setTimeout(update, Math.max(100, Math.min(...waiting) - now));
   }
+  function handleOnline() {
+    if (closed) return;
+    stream.noteResume();
+  }
   listeners.add(update);
-  globalThis.addEventListener?.("online", update);
+  globalThis.addEventListener?.("online", handleOnline);
   globalThis.addEventListener?.("offline", offline);
   globalThis.addEventListener?.("pagehide", stream.close);
   globalThis.document?.addEventListener("visibilitychange", resume);

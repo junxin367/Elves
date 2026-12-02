@@ -1,9 +1,10 @@
 // 远程接口调用：只读/删除保护、设备授权校验、线路选择与读取优先级。
 
-import { activateRemoteChannels, raceRemoteRead, requestRemote, validateRemoteReceipt } from "../channels.js";
+import { activateRemoteChannels, raceRemoteRead, requestReadOverWs, requestRemote, validateRemoteReceipt } from "../channels.js";
 import { receiveDiagnosticRequest } from "../diagnostics.js";
 import { beginPwaForegroundWork } from "../pwa.js";
 import { requireAuthentication } from "../core/actions.js";
+import { bumpReadMutationEpoch, classifyApiPriority, getReadMutationEpoch, promoteScheduledSignal, REQUEST_PRIORITY, runScheduledRequest } from "../core/request-scheduler.js";
 import { session } from "../core/state.js";
 import { threadActionReadOnly } from "./session/capabilities.js";
 import { currentChannelMeasurements, markMessageChannelUnavailable } from "./session/connection-state.js";
@@ -45,44 +46,151 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     controller.abort(new DOMException("远程请求超时", "TimeoutError"));
   }, timeout) : null;
   let releaseForeground = null;
+  let isMutatingRequest = false;
   try {
     if (!["/api/read/models", "/api/read/skills"].includes(path))
       releaseForeground = beginPwaForegroundWork({ priority: resourcePriority });
     const connectionProbe = path === "/api/session" && typeof onChannelLatency === "function";
     const request = connectionProbe ? raceRemoteRead : requestRemote;
     const measurements = currentChannelMeasurements();
-    const result = await request(path, {
-      method: body === undefined ? "GET" : "POST", credentials: "same-origin",
-      headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(id ? { "Idempotency-Key": id } : {}) },
-      body: encodedBody, signal: controller?.signal || signal
-    }, async response => {
-    const result = await response.json().catch(error => {
-      if (controller?.signal.aborted || signal?.aborted) throw error;
-      if (response.ok) throw Object.assign(new Error(actionTimeout
-        ? "未能读取操作回执，请核对原请求结果，勿重复提交。"
-        : "响应读取失败，请检查网络后重试"), {
-        responseReadFailed: true, ...(actionTimeout ? { outcomeUnknown: true } : {})
-      });
-      return { message: `HTTP ${response.status}` };
-    });
-    if (!response.ok) {
-      throw Object.assign(new Error(typeof result?.message === "string" && result.message || `HTTP ${response.status}`), {
-        code: response.status,
+    const effectiveSignal = controller?.signal || signal;
+    const readAction = !id && body !== undefined && path.startsWith("/api/read/") ? path.slice("/api/read/".length) : null;
+    const isReadOnlySettingsQuery = [
+      "/api/settings/permissions",
+      "/api/settings/instructions",
+      "/api/settings/prompt-optimization",
+      "/api/settings/claude-recap",
+      "/api/settings/instance",
+      "/api/settings/instance-api",
+    ].includes(path) && body && typeof body === "object" && !Array.isArray(body)
+      && Object.keys(body).every(key =>
+        key === "instanceId" || key === "section" || key === "backend" || key === "scope"
+        || key === "forceReload" || (key === "operation" && body.operation === "read")
+      );
+    isMutatingRequest = body !== undefined
+      && !path.startsWith("/api/read/")
+      && !isReadOnlySettingsQuery
+      && !["/api/workspace/context", "/api/workspace/changes", "/api/workspace/change",
+        "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview",
+        "/api/workspace/open-in-targets", "/api/diagnostics",
+        "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
+      && !(path === "/api/settings/environments" && body?.force !== true);
+    if (isMutatingRequest && typeof bumpReadMutationEpoch === "function") bumpReadMutationEpoch();
+    const mutationEpoch = typeof getReadMutationEpoch === "function" ? getReadMutationEpoch() : 0;
+    const dedupeKey = readAction && readAction !== "sidePresence"
+      ? JSON.stringify([deviceId || "", deviceCreatedAtMs ?? "", mutationEpoch, path, encodedBody || "{}"]) : null;
+    const wsReadEligible = readAction && readAction !== "harnessDiagnostics";
+    const priority = typeof classifyApiPriority === "function"
+      ? classifyApiPriority(path, { resourcePriority }) : 0;
+    const isSidePanel = globalThis.location?.pathname === "/side-thread";
+    const buildRemoteError = (status, payloadResult, contentType = "application/json") => Object.assign(
+      new Error(typeof payloadResult?.message === "string" && payloadResult.message || `HTTP ${status}`), {
+        code: status,
         ...(["/api/read/thread", "/api/read/history"].includes(path) && typeof body?.threadId === "string"
           ? { readThreadId: body.threadId,
             readThreadScope: typeof deviceId === "string" ? JSON.stringify([deviceId, deviceCreatedAtMs]) : null } : {}),
-        remoteApplicationError: result?.ok === false && typeof result.message === "string"
-          && /(?:^|\/|\+)json(?:\s*;|$)/i.test(response.headers.get("Content-Type") || ""),
-        ...(path.startsWith("/api/action/") && result?.notSent === true && result?.outcomeUnknown !== true
+        remoteApplicationError: payloadResult?.ok === false && typeof payloadResult.message === "string"
+          && /(?:^|\/|\+)json(?:\s*;|$)/i.test(contentType || ""),
+        ...(path.startsWith("/api/action/") && payloadResult?.notSent === true && payloadResult?.outcomeUnknown !== true
           ? { notSubmitted: true } : {}),
-        ...(result?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
-      });
+        ...(payloadResult?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
+      }
+    );
+    const executeTransport = async (transportSignal, acquireHttpSlot) => {
+      let httpMeasurements = measurements;
+      let wsMarkedUnavailable = false;
+      const markWsOriginUnavailable = origin => {
+        if (!origin) return;
+        wsMarkedUnavailable = true;
+        if (typeof markMessageChannelUnavailable === "function") {
+          markMessageChannelUnavailable(origin, measurements);
+        }
+        // 回落 HTTP 必须构造最新且显式标脏故障源的测量快照，避免复用调用前旧快照再次选到刚报错/断流的次通道。
+        const latest = typeof currentChannelMeasurements === "function" ? currentChannelMeasurements() : measurements;
+        const list = Array.isArray(latest) ? latest : [];
+        let found = false;
+        httpMeasurements = list.map(item => {
+          if (item?.origin !== origin) return item;
+          found = true;
+          return { ...item, status: "unavailable" };
+        });
+        if (!found) httpMeasurements = [...httpMeasurements, { origin, status: "unavailable" }];
+      };
+      // 白名单只读 JSON 查询优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
+      // WS 未就绪、断连、429 并发满、413 超大载荷（改走 gzip HTTP）或第二通道鉴权/网关故障时自动回落 HTTP。
+      if (wsReadEligible && typeof requestReadOverWs === "function") {
+        try {
+          const rpc = await requestReadOverWs(readAction, body, transportSignal);
+          if (rpc) {
+            if (rpc.status >= 200 && rpc.status < 300) return rpc.body;
+            const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
+            // 仅第二通道鉴权失效或非结构化网关 502/503/504 才判定通道故障；
+            // 后端经已连通 WS 返回的应用层结构化 502/503/504（body.ok === false）或单主通道错误必须原样抛出，避免误标脏唯一主通道锁死全站 HTTP。
+            const wsChannelFailure = (rpc.status === 401 && rpc.secondaryChannel)
+              || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+            if (wsChannelFailure && rpc.origin) {
+              markWsOriginUnavailable(rpc.origin);
+            }
+            if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
+              const rpcError = buildRemoteError(rpc.status, rpc.body, "application/json");
+              if (rpc.secondaryChannel) rpcError.secondaryChannel = true;
+              throw rpcError;
+            }
+          }
+        } catch (wsError) {
+          if (!wsError?.wsTransportUnavailable || transportSignal?.aborted) throw wsError;
+          if (wsError.secondaryChannel && wsError.origin) {
+            markWsOriginUnavailable(wsError.origin);
+          }
+        }
+        // WS 未命中通道故障标脏而回落 HTTP（如断连/半开静默/null/429/413）时，刷新最新通道测量快照，避免沿用调用前旧 RTT 再撞已失效次通道。
+        if (!wsMarkedUnavailable && typeof currentChannelMeasurements === "function") {
+          httpMeasurements = currentChannelMeasurements();
+        }
+      }
+      const releaseSlot = typeof acquireHttpSlot === "function" ? await acquireHttpSlot() : null;
+      try {
+        return await request(path, {
+          method: body === undefined ? "GET" : "POST", credentials: "same-origin",
+          headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(id ? { "Idempotency-Key": id } : {}) },
+          body: encodedBody, signal: transportSignal
+        }, async response => {
+          const parsed = await response.json().catch(error => {
+            // 在途去重期间仅检查共享 transportSignal，禁止拿单一调用方的私有 signal/controller 中断其他订阅方。
+            if (transportSignal?.aborted) throw error;
+            if (response.ok) throw Object.assign(new Error(actionTimeout
+              ? "未能读取操作回执，请核对原请求结果，勿重复提交。"
+              : "响应读取失败，请检查网络后重试"), {
+              responseReadFailed: true, ...(actionTimeout ? { outcomeUnknown: true } : {})
+            });
+            return { message: `HTTP ${response.status}` };
+          });
+          if (!response.ok) {
+            throw buildRemoteError(response.status, parsed, response.headers.get("Content-Type") || "");
+          }
+          if (path.startsWith("/api/receipts/"))
+            return validateRemoteReceipt(parsed, path.slice("/api/receipts/".length));
+          return parsed;
+        }, connectionProbe ? onChannelLatency : httpMeasurements,
+        connectionProbe ? { recoveryProbe } : origin => markMessageChannelUnavailable(origin, httpMeasurements));
+      } finally {
+        releaseSlot?.();
+      }
+    };
+    const result = typeof runScheduledRequest === "function"
+      ? await runScheduledRequest({
+        priority,
+        dedupeKey,
+        signal: effectiveSignal,
+        callerSignal: signal,
+        isSidePanel,
+        run: executeTransport,
+      })
+      : await executeTransport(effectiveSignal, null);
+    if ((isMutatingRequest || (path.startsWith("/api/receipts/") && result?.state && result.state !== "pending"))
+        && typeof bumpReadMutationEpoch === "function") {
+      bumpReadMutationEpoch();
     }
-      if (path.startsWith("/api/receipts/"))
-        return validateRemoteReceipt(result, path.slice("/api/receipts/".length));
-      return result;
-    }, connectionProbe ? onChannelLatency : measurements,
-    connectionProbe ? { recoveryProbe } : origin => markMessageChannelUnavailable(origin, measurements));
     if (path === "/api/session" && result?.device?.id) {
       activateRemoteChannels(result.device.id);
       // 冷启动会建立新的事件基线，尚未完成的采集请求由原有状态轮询补达。
@@ -92,6 +200,9 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     }
     return result;
   } catch (error) {
+    if (isMutatingRequest && !error?.notSubmitted && typeof bumpReadMutationEpoch === "function") {
+      bumpReadMutationEpoch();
+    }
     if (error.code === 401 && !error.secondaryChannel && !path.endsWith("/connect") && session && deviceId === session.device.id)
       requireAuthentication();
     if (error.notSubmitted) throw error;
@@ -111,4 +222,10 @@ export function promoteReadPriority(request, resourcePriority) {
   if (resourcePriority === "background" || request.resourcePriority !== "background") return;
   request.resourcePriority = "foreground";
   if (request.apiStarted) request.releasePriority = beginPwaForegroundWork();
+  if (typeof promoteScheduledSignal === "function" && request.controller?.signal) {
+    promoteScheduledSignal(
+      request.controller.signal,
+      typeof REQUEST_PRIORITY === "object" ? REQUEST_PRIORITY.P2 : 2
+    );
+  }
 }

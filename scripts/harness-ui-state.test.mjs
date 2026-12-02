@@ -35400,3 +35400,1216 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   menuApi.dispose();
   assert.equal(receivedSignals[2].signal.aborted, true, "dispose 时必须中止剩余在途 relatedThreads 请求");
 });
+
+test("统一请求调度器与 WS 只读快车道：P0 抢占让路、在途去重隔离取消、Read-Over-WS 复用与断连自动降级 HTTP", async () => {
+  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 1) 同参只读在途去重：A/B 共享一次底层执行，A 取消不误杀 B，全员取消才中止底层。
+  let execCount = 0;
+  let underlyingAborted = false;
+  let releaseExec;
+  const runDeduped = (signal) => scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P1,
+    dedupeKey: "dev:/api/read/models:{}",
+    signal,
+    run: (sharedSignal) => {
+      execCount++;
+      sharedSignal?.addEventListener("abort", () => { underlyingAborted = true; });
+      return new Promise(resolve => { releaseExec = () => resolve({ ok: true, models: ["a"] }); });
+    }
+  });
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const pA = runDeduped(acA.signal);
+  const pB = runDeduped(acB.signal);
+  assert.equal(execCount, 1, "同参数只读请求在途必须去重合并为 1 次执行");
+  acA.abort();
+  await assert.rejects(pA, err => err?.name === "AbortError");
+  assert.equal(underlyingAborted, false, "仅单个调用方取消不得误杀其他共享调用方");
+  releaseExec();
+  assert.deepEqual(await pB, { ok: true, models: ["a"] });
+
+  // 全员取消应中止底层请求。
+  let allAborted = false;
+  const acC = new AbortController();
+  const pC = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P2,
+    dedupeKey: "dev:/api/read/skills:{}",
+    signal: acC.signal,
+    run: (sharedSignal) => new Promise((_resolve, reject) => {
+      sharedSignal?.addEventListener("abort", () => { allAborted = true; reject(Object.assign(new Error("aborted"), { name: "AbortError" })); });
+    })
+  });
+  acC.abort();
+  await assert.rejects(pC, err => err?.name === "AbortError");
+  assert.equal(allAborted, true, "全部订阅者取消后必须中止底层共享请求");
+
+  // 2) HTTP 并发预算：辅助请求并发上限 <= 2（侧边 iframe <= 1），P0 在途时 P2 让路。
+  const started = [];
+  const gates = [];
+  const startHttp = (label, priority, isSidePanel = false) => scheduler.runScheduledRequest({
+    priority,
+    isSidePanel,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      started.push(label);
+      try {
+        await new Promise(resolve => gates.push(resolve));
+      } finally {
+        release();
+      }
+    }
+  });
+  const p0 = startHttp("p0", scheduler.REQUEST_PRIORITY.P0);
+  const p2a = startHttp("p2a", scheduler.REQUEST_PRIORITY.P2);
+  const p1a = startHttp("p1a", scheduler.REQUEST_PRIORITY.P1);
+  const p1b = startHttp("p1b", scheduler.REQUEST_PRIORITY.P1);
+  const p1c = startHttp("p1c", scheduler.REQUEST_PRIORITY.P1);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(started.includes("p0"), true, "P0 必须立即直通放行");
+  assert.equal(started.includes("p2a"), false, "P0 在途让路窗口内 P2 不得抢占槽位");
+  assert.equal(started.filter(x => x.startsWith("p1")).length, 2, "辅助 HTTP 并发上限必须严格 <= 2");
+  while (gates.length) gates.shift()();
+  await Promise.resolve(); await Promise.resolve();
+  while (gates.length) gates.shift()();
+  await Promise.all([p0, p2a, p1a, p1b, p1c]);
+  assert.equal(started.includes("p2a"), true, "P0 释放后 P2 必须正常恢复执行");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 3) channels.js Read-Over-WS：复用活跃 socket 发 rpc 帧、收到 rpcResult 精准返回且不污染事件流、取消发 rpcCancel、断连带 wsTransportUnavailable。
+  const sentFrames = [];
+  const deliveredEvents = [];
+  let createdSocket = null;
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = 0;
+      createdSocket = this;
+    }
+    send(data) { sentFrames.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+    addEventListener() {}
+  }
+  const origWs = globalThis.WebSocket;
+  const origLoc = globalThis.location;
+  globalThis.WebSocket = FakeWebSocket;
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  try {
+    const channels = await import("../assets/harness/channels.js");
+    const stream = channels.createChannelEventStream();
+    stream.onmessage = e => deliveredEvents.push(JSON.parse(e.data));
+    await Promise.resolve();
+    assert.ok(createdSocket, "应建立 /api/events/ws 连接");
+    createdSocket.readyState = 1;
+    createdSocket.onopen();
+
+    // 正常并发读经 WS 返回，且不进入事件流。
+    const rpcPromise = channels.requestReadOverWs("thread", { threadId: "t-1" });
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sentFrames[0].type, "rpc");
+    assert.equal(sentFrames[0].action, "thread");
+    const reqId = sentFrames[0].id;
+    createdSocket.onmessage({
+      data: JSON.stringify({ method: "remote/rpcResult", id: reqId, status: 200, body: { ok: true, thread: { id: "t-1" } } })
+    });
+    const res = await rpcPromise;
+    assert.equal(res.status, 200);
+    assert.equal(res.body.thread.id, "t-1");
+    assert.equal(deliveredEvents.length, 0, "remote/rpcResult 不得进入业务事件流");
+
+    // 取消时发送 rpcCancel 帧。
+    const cancelAc = new AbortController();
+    const canceledRpc = channels.requestReadOverWs("history", { threadId: "t-1" }, cancelAc.signal);
+    const cancelId = sentFrames[1].id;
+    cancelAc.abort();
+    await assert.rejects(canceledRpc, err => err?.name === "AbortError");
+    assert.deepEqual(sentFrames[2], { type: "rpcCancel", id: cancelId });
+
+    // 断连时在途 RPC 返回 wsTransportUnavailable，便于上层无感降级 HTTP。
+    const dropRpc = channels.requestReadOverWs("sidebar", {});
+    createdSocket.onclose({ code: 1006, wasClean: false });
+    await assert.rejects(dropRpc, err => err?.wsTransportUnavailable === true);
+    assert.equal(await channels.requestReadOverWs("sidebar", {}), null, "断连后应直接返回 null 触发 HTTP 降级");
+    stream.close();
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.location = origLoc;
+  }
+});
+
+test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、SharedWorker WS 桥接与 api 413/次通道降级", async () => {
+  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 1) 在途去重优先级提升：P3 正在排队等待槽位，随后 P0 命中同一 dedupeKey 立即升格放行。
+  const blockers = [];
+  const holdAux = () => scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P1,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      try { await new Promise(resolve => blockers.push(resolve)); }
+      finally { release(); }
+    }
+  });
+  const h1 = holdAux();
+  const h2 = holdAux();
+  await Promise.resolve(); await Promise.resolve();
+  let promotedStarted = false;
+  let releasePromoted;
+  const pSlow = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P3,
+    dedupeKey: "dev:/api/read/models:{}",
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      promotedStarted = true;
+      try {
+        return await new Promise(resolve => { releasePromoted = () => resolve({ ok: true, items: [{ id: "m1" }] }); });
+      } finally {
+        release();
+      }
+    }
+  });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(promotedStarted, false, "2 个辅助槽位占满时 P3 必须处于排队状态");
+  const pFast = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P0,
+    dedupeKey: "dev:/api/read/models:{}",
+    run: () => { throw new Error("命中去重不应重复执行 run"); }
+  });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(promotedStarted, true, "更高优先级 P0 命中去重后必须立即将排队中的请求升格放行");
+
+  // 2) 多订阅方可变响应隔离：一方原地改写数组/对象，不得污染同批其他订阅方。
+  releasePromoted();
+  const [resSlow, resFast] = await Promise.all([pSlow, pFast]);
+  resSlow.items.push({ id: "mutated-by-caller-1" });
+  assert.deepEqual(resFast.items, [{ id: "m1" }], "同批在途去重订阅方必须获得隔离副本");
+  while (blockers.length) blockers.shift()();
+  await Promise.all([h1, h2]);
+  scheduler.resetRequestSchedulerForTests();
+
+  // 3) SharedWorker Read-Over-WS 桥接注册与撤销。
+  const channels = await import("../assets/harness/channels.js");
+  const bridgedCalls = [];
+  const unregister = channels.setReadOverWsBridge(async (action, payload) => {
+    bridgedCalls.push({ action, payload });
+    return { method: "remote/rpcResult", id: "w1", status: 200, body: { ok: true, via: "bridge" }, secondaryChannel: false };
+  });
+  const bridgedRes = await channels.requestReadOverWs("models", { backend: "codex" });
+  assert.equal(bridgedRes.body.via, "bridge");
+  assert.equal(bridgedCalls.length, 1);
+  unregister();
+  assert.equal(await channels.requestReadOverWs("models", {}), null, "撤销桥接后应回落 HTTP");
+
+  // 4) api.js 集成：413 wsPayloadTooLarge、次通道 401 降级、harnessDiagnostics 走 HTTP 与写操作 mutationEpoch 隔离。
+  const httpCalls = [];
+  const wsCalls = [];
+  const unavailableOrigins = [];
+  let authRequiredCount = 0;
+  let nextWsReply = null;
+  const apiCtx = vm.createContext({
+    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
+    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
+    session: { device: { id: "dev-1", createdAtMs: 100 } },
+    threadActionReadOnly: () => false,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    beginPwaForegroundWork: () => () => {},
+    currentChannelMeasurements: () => [
+      { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 20 },
+      { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
+    ],
+    markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
+    requireAuthentication: () => { authRequiredCount += 1; },
+    activateRemoteChannels: () => {},
+    receiveDiagnosticRequest: () => {},
+    validateRemoteReceipt: v => v,
+    classifyApiPriority: scheduler.classifyApiPriority,
+    runScheduledRequest: scheduler.runScheduledRequest,
+    getReadMutationEpoch: scheduler.getReadMutationEpoch,
+    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
+    requestReadOverWs: async (action, payload) => {
+      wsCalls.push({ action, payload });
+      return typeof nextWsReply === "function" ? nextWsReply(action, payload) : nextWsReply;
+    },
+    raceRemoteRead: async () => ({ ok: true }),
+    requestRemote: async (path, options, consume, measurementsArg) => {
+      httpCalls.push({ path, body: options.body, measurements: measurementsArg });
+      return consume({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "application/json" }),
+        json: async () => path.startsWith("/api/receipts/")
+          ? { requestId: path.slice("/api/receipts/".length), state: "completed", result: { ok: true } }
+          : { ok: true, via: "http", path }
+      });
+    },
+  });
+  vm.runInContext(sourceSection("async function api(", "function promoteReadPriority("), apiCtx);
+
+  // 4a) 413 wsPayloadTooLarge 静默降级 HTTP，不抛错。
+  nextWsReply = { status: 413, body: { ok: false, wsPayloadTooLarge: true }, origin: "http://127.0.0.1:45223", secondaryChannel: false };
+  const largeRes = await apiCtx.api("/api/read/history", { threadId: "t-big" });
+  assert.equal(largeRes.via, "http", "413 wsPayloadTooLarge 必须无感回落 gzip HTTP");
+  assert.equal(unavailableOrigins.length, 0, "413 大包降级不得误判通道故障");
+
+  // 4b) 第二通道 WS 401 须标记该源不可用并带着标脏后的 measurements 回落 HTTP，绝不能误登出。
+  nextWsReply = { status: 401, body: { ok: false, message: "secondary expired" }, origin: "https://alt.shares.zrok.io", secondaryChannel: true };
+  const secRes = await apiCtx.api("/api/read/thread", { threadId: "t-sec" });
+  assert.equal(secRes.via, "http");
+  assert.deepEqual(unavailableOrigins, ["https://alt.shares.zrok.io"]);
+  assert.equal(authRequiredCount, 0, "第二通道 401 不得触发主页面登出");
+  const fallbackMeasurements = httpCalls.at(-1).measurements;
+  assert.equal(
+    fallbackMeasurements.find(m => m.origin === "https://alt.shares.zrok.io")?.status,
+    "unavailable",
+    "回落 HTTP 时须传入已显式标脏次通道的新测量快照，防止再选到刚 401 的次通道"
+  );
+
+  // 4c) harnessDiagnostics 不走 WS 直走 HTTP；只读 /api/settings/permissions 不推进 epoch，回执完成推进 epoch。
+  wsCalls.length = 0;
+  httpCalls.length = 0;
+  nextWsReply = { status: 200, body: { ok: true, via: "ws" } };
+  const diagRes = await apiCtx.api("/api/read/harnessDiagnostics", {});
+  assert.equal(diagRes.via, "http");
+  assert.equal(wsCalls.length, 0, "harnessDiagnostics 必须绕过 WS 直走 HTTP");
+  const epochBeforeSettings = scheduler.getReadMutationEpoch();
+  await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local" });
+  assert.equal(scheduler.getReadMutationEpoch(), epochBeforeSettings, "只读 settings 查询不应无谓推进 mutationEpoch");
+  await apiCtx.api("/api/receipts/req-done-1");
+  assert.ok(scheduler.getReadMutationEpoch() > epochBeforeSettings, "异步回执进入终态后必须推进 mutationEpoch");
+
+  // 4d) 写操作推进 mutationEpoch：写前在途读不得被写后新读复用。
+  let releaseFirstRead;
+  let readExecs = 0;
+  nextWsReply = () => new Promise(resolve => {
+    readExecs += 1;
+    const seq = readExecs;
+    if (seq === 1) releaseFirstRead = () => resolve({ status: 200, body: { ok: true, version: 1 } });
+    else resolve({ status: 200, body: { ok: true, version: 2 } });
+  });
+  const staleRead = apiCtx.api("/api/read/sidebar", { limit: 10 });
+  await Promise.resolve();
+  await apiCtx.api("/api/action/rename", { threadId: "t-1", title: "new" }, "req-rename-1");
+  const freshRead = apiCtx.api("/api/read/sidebar", { limit: 10 });
+  releaseFirstRead();
+  assert.equal((await staleRead).version, 1);
+  assert.equal((await freshRead).version, 2, "写操作后新发起的同参读不得复用到写前在途旧读");
+  scheduler.resetRequestSchedulerForTests();
+});
+
+test("三轮深审回归：单通道 WS 应用层 504 不标脏主通道、只读 POST 异常不推 epoch、promoteReadPriority 联调升格与通道测速重置", async () => {
+  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  const channels = await import("../assets/harness/channels.js");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 1) api.js 单通道 WS 返回应用层 504（body.ok === false）时直接抛错且绝不标脏唯一主通道。
+  const unavailableOrigins = [];
+  const httpCalls = [];
+  let nextWsReply = null;
+  let nextHttpReject = null;
+  const apiCtx = vm.createContext({
+    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
+    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
+    session: { device: { id: "dev-3", createdAtMs: 300 } },
+    threadActionReadOnly: () => false,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    beginPwaForegroundWork: () => () => {},
+    currentChannelMeasurements: () => [{ origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 8 }],
+    markMessageChannelUnavailable: origin => unavailableOrigins.push(origin),
+    requireAuthentication: () => {},
+    activateRemoteChannels: () => {},
+    receiveDiagnosticRequest: () => {},
+    validateRemoteReceipt: v => v,
+    classifyApiPriority: scheduler.classifyApiPriority,
+    runScheduledRequest: scheduler.runScheduledRequest,
+    getReadMutationEpoch: scheduler.getReadMutationEpoch,
+    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
+    promoteScheduledSignal: scheduler.promoteScheduledSignal,
+    REQUEST_PRIORITY: scheduler.REQUEST_PRIORITY,
+    requestReadOverWs: async () => nextWsReply,
+    raceRemoteRead: async () => ({ ok: true }),
+    requestRemote: async (path, options, consume) => {
+      httpCalls.push(path);
+      if (nextHttpReject) {
+        const err = nextHttpReject;
+        nextHttpReject = null;
+        throw err;
+      }
+      return consume({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "application/json" }),
+        json: async () => ({ ok: true, path })
+      });
+    },
+  });
+  vm.runInContext(
+    sourceSection("async function api(", "function promoteReadPriority(")
+      + "\n"
+      + sourceSection("function promoteReadPriority("),
+    apiCtx
+  );
+
+  nextWsReply = {
+    status: 504,
+    body: { ok: false, message: "Antigravity ACP 请求超时", notSent: true },
+    origin: "http://127.0.0.1:45223",
+    secondaryChannel: false
+  };
+  await assert.rejects(
+    apiCtx.api("/api/read/thread", { threadId: "agy-1" }),
+    err => err?.code === 504 && /Antigravity ACP 请求超时/.test(err.message)
+  );
+  assert.deepEqual(unavailableOrigins, [], "单通道应用层 504 严禁标记唯一主通道为 unavailable");
+  assert.equal(httpCalls.length, 0, "应用层 504 不得回落 HTTP 重放");
+
+  // 2) 只读 POST（含 instance-api read、forceReload 与被 abort 的 workspace/context）均不得误推 mutationEpoch。
+  nextWsReply = null;
+  const epoch0 = scheduler.getReadMutationEpoch();
+  await apiCtx.api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
+  await apiCtx.api("/api/settings/instance", { instanceId: "codex:local", section: "extra", forceReload: true });
+  nextHttpReject = Object.assign(new Error("aborted"), { name: "AbortError" });
+  await assert.rejects(apiCtx.api("/api/workspace/context", { projectId: "p1" }), err => err?.name === "AbortError");
+  assert.equal(scheduler.getReadMutationEpoch(), epoch0, "只读 POST 成功或中止均不得误推进 mutationEpoch");
+
+  // 3) promoteReadPriority 必须同步提升调度器排队中的 P3 请求至 P2，使其领先同批其他 P3 优先获得槽位。
+  const blockers = [];
+  const holdAux = () => scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P1,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      try { await new Promise(resolve => blockers.push(resolve)); }
+      finally { release(); }
+    }
+  });
+  const b1 = holdAux();
+  const b2 = holdAux();
+  await Promise.resolve(); await Promise.resolve();
+  const order = [];
+  const p3First = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P3,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      order.push("p3-first");
+      release();
+    }
+  });
+  const promotedReq = {
+    resourcePriority: "background",
+    apiStarted: true,
+    controller: new AbortController(),
+    releasePriority: null,
+  };
+  const p3Promoted = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P3,
+    callerSignal: promotedReq.controller.signal,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      order.push("p3-promoted-to-p2");
+      release();
+    }
+  });
+  await Promise.resolve(); await Promise.resolve();
+  apiCtx.promoteReadPriority(promotedReq, "foreground");
+  blockers.shift()();
+  await Promise.resolve(); await Promise.resolve();
+  blockers.shift()();
+  await Promise.all([b1, b2, p3First, p3Promoted]);
+  assert.deepEqual(order, ["p3-promoted-to-p2", "p3-first"], "promoteReadPriority 必须将排队中的 P3 升格至 P2 抢先执行");
+
+  // 4) channels.js：observeChannelConfiguration 区分冷启动 null 与显式 clearRemoteChannels；
+  //    applyChannelConfiguration 仅对新端口占位 unknown 保护已有 ready，允许已测速端口清除过期 unavailable。
+  const origLoc = globalThis.location;
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  try {
+    channels.clearRemoteChannels();
+    const observed = [];
+    const stopObs = channels.observeChannelConfiguration((cfg, meta) => {
+      observed.push({ hasCfg: Boolean(cfg), explicitClear: Boolean(meta?.explicitClear) });
+    });
+    assert.deepEqual(observed[0], { hasCfg: false, explicitClear: false }, "冷启动初始注册 null 不得标为 explicitClear");
+    channels.clearRemoteChannels();
+    assert.deepEqual(observed.at(-1), { hasCfg: false, explicitClear: true }, "即便冷启动尚未发现配置，显式 clearRemoteChannels 也必须发出 explicitClear");
+    stopObs();
+
+    const cfgBase = {
+      serverId: "11111111-1111-1111-1111-111111111111",
+      revision: 1,
+      token: "a".repeat(64),
+      secondaryEnabled: true,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["http://127.0.0.1:45223", "https://alt.shares.zrok.io"],
+    };
+    let latestMeasurements = [];
+    const stopObs2 = channels.observeChannelConfiguration(cfg => {
+      latestMeasurements = cfg?.measurements || [];
+    });
+    channels.applyChannelConfiguration({
+      ...cfgBase,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 15 },
+        { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
+      ]
+    });
+    // 新端口冷启动占位 unknown，带 preserveReadyMeasurements: true 时保留既有 ready。
+    channels.applyChannelConfiguration({
+      ...cfgBase,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "unknown" },
+        { origin: "https://alt.shares.zrok.io", status: "unknown" },
+      ]
+    }, { preserveReadyMeasurements: true });
+    assert.equal(latestMeasurements.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "ready");
+    // 线路故障后标为 unavailable，随后主动重置（preserveReadyMeasurements: false）必须立即清回 unknown。
+    channels.applyChannelConfiguration({
+      ...cfgBase,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "unavailable" },
+        { origin: "https://alt.shares.zrok.io", status: "unavailable" },
+      ]
+    });
+    channels.applyChannelConfiguration({
+      ...cfgBase,
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "unknown" },
+        { origin: "https://alt.shares.zrok.io", status: "unknown" },
+      ]
+    }, { preserveReadyMeasurements: false });
+    assert.equal(latestMeasurements.find(m => m.origin === "http://127.0.0.1:45223")?.status, "unknown", "主动重置必须清除过期 unavailable");
+    stopObs2();
+    channels.clearRemoteChannels();
+  } finally {
+    globalThis.location = origLoc;
+    scheduler.resetRequestSchedulerForTests();
+  }
+});
+
+test("四轮深审回归：trackRelease 幂等防双重扣减、共享 signal 多 promoter 隔离、WS 断连刷新测量快照与桌面状态只读判定", async () => {
+  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 1) L3：同一 AbortSignal 并发挂载两个请求，R1 完成后不得误删 R2 的 promoter。
+  const sharedAc = new AbortController();
+  const blockers = [];
+  const hold = () => scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P1,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      try { await new Promise(resolve => blockers.push(resolve)); }
+      finally { release(); }
+    }
+  });
+  const b1 = hold();
+  const b2 = hold();
+  await Promise.resolve(); await Promise.resolve();
+  const order = [];
+  const r1 = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P0,
+    callerSignal: sharedAc.signal,
+    run: async () => "r1-done"
+  });
+  await r1;
+  const rOtherP3 = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P3,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      order.push("other-p3");
+      release();
+    }
+  });
+  const r2 = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P3,
+    callerSignal: sharedAc.signal,
+    run: async (_sig, acquireSlot) => {
+      const release = await acquireSlot();
+      order.push("r2-promoted");
+      release();
+    }
+  });
+  await Promise.resolve(); await Promise.resolve();
+  // 注意：若另有一个同信号并发请求 r3 在 r2 排队期间先结束，也不得删除 r2 的 promoter。
+  const r3 = scheduler.runScheduledRequest({
+    priority: scheduler.REQUEST_PRIORITY.P0,
+    callerSignal: sharedAc.signal,
+    run: async () => "r3-done"
+  });
+  await r3;
+  scheduler.promoteScheduledSignal(sharedAc.signal, scheduler.REQUEST_PRIORITY.P2);
+  blockers.shift()();
+  await Promise.resolve(); await Promise.resolve();
+  blockers.shift()();
+  await Promise.all([b1, b2, rOtherP3, r2]);
+  assert.deepEqual(order, ["r2-promoted", "other-p3"], "同信号其他并发请求完成后不得误删仍在途请求的 promoter");
+  scheduler.resetRequestSchedulerForTests();
+
+  // 2) M4 & L4：次通道 wsTransportUnavailable 标脏故障源；主通道断连刷新最新测量快照；桌面 status/credentials 不推进 epoch。
+  let dynamicMeasurements = [
+    { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 20 },
+    { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
+  ];
+  const httpFallbackMeasurements = [];
+  let wsBehavior = null;
+  const apiCtx = vm.createContext({
+    AbortController, AbortSignal, DOMException, TextEncoder, Headers, Promise, setTimeout, clearTimeout,
+    location: { origin: "http://127.0.0.1:45223", pathname: "/" },
+    session: { device: { id: "dev-4", createdAtMs: 400 } },
+    threadActionReadOnly: () => false,
+    threadDeletionLocked: () => false,
+    threadDeleted: () => false,
+    beginPwaForegroundWork: () => () => {},
+    currentChannelMeasurements: () => dynamicMeasurements,
+    markMessageChannelUnavailable: () => {},
+    requireAuthentication: () => {},
+    activateRemoteChannels: () => {},
+    receiveDiagnosticRequest: () => {},
+    validateRemoteReceipt: v => v,
+    classifyApiPriority: scheduler.classifyApiPriority,
+    runScheduledRequest: scheduler.runScheduledRequest,
+    getReadMutationEpoch: scheduler.getReadMutationEpoch,
+    bumpReadMutationEpoch: scheduler.bumpReadMutationEpoch,
+    promoteScheduledSignal: scheduler.promoteScheduledSignal,
+    REQUEST_PRIORITY: scheduler.REQUEST_PRIORITY,
+    requestReadOverWs: async () => wsBehavior(),
+    raceRemoteRead: async () => ({ ok: true }),
+    requestRemote: async (path, _options, consume, measurementsArg) => {
+      httpFallbackMeasurements.push({ path, measurements: measurementsArg });
+      return consume({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "Content-Type": "application/json" }),
+        json: async () => ({ ok: true, path })
+      });
+    },
+  });
+  vm.runInContext(sourceSection("async function api(", "function promoteReadPriority("), apiCtx);
+
+  // 2a) 次通道 WS 断连（wsTransportUnavailable + secondaryChannel + origin）须在回落 HTTP 时把该次通道标为 unavailable。
+  wsBehavior = async () => {
+    throw Object.assign(new Error("WS 读通道已断开"), {
+      wsTransportUnavailable: true,
+      origin: "https://alt.shares.zrok.io",
+      secondaryChannel: true,
+    });
+  };
+  await apiCtx.api("/api/read/thread", { threadId: "t-drop-sec" });
+  const secFallback = httpFallbackMeasurements.at(-1).measurements;
+  assert.equal(secFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unavailable");
+
+  // 2b) 主/未标源 WS 断连时，若期间连接状态已清空为 unknown，回落 HTTP 须读取最新快照而非调用前旧 5ms RTT。
+  wsBehavior = async () => {
+    dynamicMeasurements = [
+      { origin: "http://127.0.0.1:45223", status: "unknown" },
+      { origin: "https://alt.shares.zrok.io", status: "unknown" },
+    ];
+    throw Object.assign(new Error("WS 读通道已断开"), { wsTransportUnavailable: true });
+  };
+  await apiCtx.api("/api/read/history", { threadId: "t-drop-refresh" });
+  const refreshedFallback = httpFallbackMeasurements.at(-1).measurements;
+  assert.equal(refreshedFallback.find(m => m.origin === "https://alt.shares.zrok.io")?.status, "unknown");
+
+  // 2c) L4：本机桌面只读 status / credentials POST 不推进 mutationEpoch。
+  wsBehavior = async () => null;
+  const epochBeforeDesktopPoll = scheduler.getReadMutationEpoch();
+  await apiCtx.api("/api/desktop/remote-access/status", {});
+  await apiCtx.api("/api/desktop/remote-access/credentials", {});
+  assert.equal(scheduler.getReadMutationEpoch(), epochBeforeDesktopPoll);
+  scheduler.resetRequestSchedulerForTests();
+});
+
+test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavailable 标脏，且卸载窗口拒收新槽位不污染 window.top", async () => {
+  const channels = await import("../assets/harness/channels.js");
+  const origLoc = globalThis.location;
+  const origFetch = globalThis.fetch;
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  const fetchedUrls = [];
+  globalThis.fetch = async url => {
+    fetchedUrls.push(String(url));
+    throw new Error("primary network error");
+  };
+  try {
+    channels.clearRemoteChannels();
+    channels.applyChannelConfiguration({
+      serverId: "22222222-2222-2222-2222-222222222222",
+      revision: 1,
+      token: "b".repeat(64),
+      secondaryEnabled: true,
+      requestRoutingVersion: 2,
+      expiresAtMs: Date.now() + 60000,
+      origins: ["http://127.0.0.1:45223", "https://alt.shares.zrok.io"],
+      measurements: [
+        { origin: "http://127.0.0.1:45223", status: "unknown" },
+        { origin: "https://alt.shares.zrok.io", status: "unknown" },
+      ]
+    });
+    // 调用方显式标脏次通道为 unavailable 时，即便主通道失败，remainingRoutes 也不得复活已标脏次通道。
+    await assert.rejects(
+      channels.requestRemote(
+        "/api/read/thread",
+        { method: "POST", body: JSON.stringify({ threadId: "t1" }), headers: { "Content-Type": "application/json" } },
+        res => res.json(),
+        [
+          { origin: "http://127.0.0.1:45223", status: "unknown" },
+          { origin: "https://alt.shares.zrok.io", status: "unavailable" },
+        ]
+      ),
+      /primary network error/
+    );
+    assert.deepEqual(
+      fetchedUrls,
+      ["http://127.0.0.1:45223/api/read/thread"],
+      "remainingRoutes 必须尊重调用方标脏的 unavailable，严禁再次打向刚故障次通道"
+    );
+    channels.clearRemoteChannels();
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.location = origLoc;
+  }
+
+  // 2) 模拟独立 iframe 模块上下文：验证 trackRelease 幂等与 pagehide 后卸载守卫不泄漏 window.top 槽位。
+  const listeners = new Map();
+  const topWin = {
+    location: { origin: "http://127.0.0.1:45223" },
+    setTimeout,
+    clearTimeout,
+  };
+  const iframeWin = {
+    top: topWin,
+    closed: false,
+    location: { origin: "http://127.0.0.1:45223", pathname: "/side-thread" },
+    addEventListener: (name, fn) => {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    },
+  };
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origLocIframe = globalThis.location;
+  const docListeners = new Map();
+  const fakeDoc = {
+    hidden: false,
+    addEventListener: (name, fn) => {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push(fn);
+    },
+  };
+  globalThis.window = iframeWin;
+  globalThis.document = fakeDoc;
+  globalThis.location = iframeWin.location;
+  try {
+    const freshScheduler = await import(`../assets/harness/core/request-scheduler.js?round5=${Date.now()}`);
+    let releaseSlotFn = null;
+    await freshScheduler.runScheduledRequest({
+      priority: freshScheduler.REQUEST_PRIORITY.P2,
+      isSidePanel: true,
+      run: async (_sig, acquireSlot) => {
+        releaseSlotFn = await acquireSlot();
+      }
+    });
+    assert.equal(topWin.__elvesHttpScheduler.auxActive, 1);
+    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 1);
+    // 触发 pagehide：释放一次槽位并将本窗口置为 unloading。
+    for (const fn of listeners.get("pagehide") || []) fn();
+    assert.equal(topWin.__elvesHttpScheduler.auxActive, 0);
+    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 0);
+    // 主窗口模拟新占 1 个槽位，此时旧 iframe 的 finally 再调 releaseSlotFn() 不得误扣主窗口计数！
+    topWin.__elvesHttpScheduler.auxActive = 1;
+    topWin.__elvesHttpScheduler.sideAuxActive = 1;
+    releaseSlotFn();
+    assert.equal(topWin.__elvesHttpScheduler.auxActive, 1, "trackRelease 幂等守卫必须阻止双重扣减");
+    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 1);
+    // 离开期间的微任务试图申请新槽位必须直接拒收，绝不污染 window.top。
+    await assert.rejects(
+      freshScheduler.runScheduledRequest({
+        priority: freshScheduler.REQUEST_PRIORITY.P3,
+        isSidePanel: true,
+        run: async (_sig, acquireSlot) => { await acquireSlot(); }
+      }),
+      err => err?.name === "AbortError"
+    );
+    // 模拟移动浏览器 pagehide → visibilitychange(hidden=false) 回前台恢复（无 pageshow）：必须能重新正常申请槽位。
+    topWin.__elvesHttpScheduler.auxActive = 0;
+    topWin.__elvesHttpScheduler.sideAuxActive = 0;
+    fakeDoc.hidden = false;
+    for (const fn of docListeners.get("visibilitychange") || []) fn();
+    let resumedOk = false;
+    await freshScheduler.runScheduledRequest({
+      priority: freshScheduler.REQUEST_PRIORITY.P0,
+      run: async (_sig, acquireSlot) => {
+        const rel = await acquireSlot();
+        resumedOk = true;
+        rel();
+      }
+    });
+    assert.equal(resumedOk, true, "pagehide → visibilitychange(visible) 回前台后必须恢复 HTTP 调度");
+    // 真正触发 unload 后，即便再收到 visibilitychange 也不得恢复申请槽位。
+    for (const fn of listeners.get("unload") || []) fn();
+    for (const fn of docListeners.get("visibilitychange") || []) fn();
+    await assert.rejects(
+      freshScheduler.runScheduledRequest({
+        priority: freshScheduler.REQUEST_PRIORITY.P0,
+        run: async (_sig, acquireSlot) => { await acquireSlot(); }
+      }),
+      err => err?.name === "AbortError"
+    );
+    freshScheduler.resetRequestSchedulerForTests();
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.location = origLocIframe;
+  }
+
+  // 3) 真实串联 events-worker.js + channels.js：次通道 WS 断连时，rpcResult（携带 origin & secondaryChannel）必须早于 error 抵达客户端。
+  const workerMsgs = [];
+  let workerSocket = null;
+  class WorkerFakeWebSocket {
+    constructor(url) {
+      this.url = String(url);
+      this.readyState = 0;
+      workerSocket = this;
+    }
+    send() {}
+    close() { this.readyState = 3; }
+    addEventListener() {}
+  }
+  const origWs = globalThis.WebSocket;
+  const origSelf = globalThis.self;
+  const origLoc2 = globalThis.location;
+  globalThis.WebSocket = WorkerFakeWebSocket;
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  globalThis.self = {};
+  let port = null;
+  try {
+    await import(`../assets/harness/events-worker.js?round5=${Date.now()}`);
+    port = {
+      onmessage: null,
+      onmessageerror: null,
+      start() {},
+      close() {},
+      postMessage(msg) { workerMsgs.push(msg); },
+    };
+    globalThis.self.onconnect({ ports: [port] });
+    port.onmessage({
+      data: {
+        type: "channels",
+        channels: {
+          serverId: "33333333-3333-3333-3333-333333333333",
+          revision: 1,
+          token: "c".repeat(64),
+          secondaryEnabled: true,
+          requestRoutingVersion: 2,
+          expiresAtMs: Date.now() + 60000,
+          origins: ["http://127.0.0.1:45223", "https://alt.shares.zrok.io"],
+          measurements: [
+            { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 50 },
+            { origin: "https://alt.shares.zrok.io", status: "ready", milliseconds: 5 },
+          ],
+        }
+      }
+    });
+    port.onmessage({ data: { type: "subscribe", online: true } });
+    await Promise.resolve();
+    assert.ok(workerSocket && workerSocket.url.startsWith("wss://alt.shares.zrok.io"), "Worker 应选中更快的次通道建连 WS");
+    workerSocket.readyState = 1;
+    workerSocket.onopen();
+    workerSocket.onmessage({
+      data: JSON.stringify({
+        method: "remote/streamReady",
+        channelEpoch: "33333333-3333-3333-3333-333333333333",
+        cursor: 1,
+        events: []
+      })
+    });
+    workerMsgs.length = 0;
+    port.onmessage({ data: { type: "rpc", id: "w-sec-1", action: "thread", payload: { threadId: "t1" } } });
+    workerSocket.onclose({ code: 1006, wasClean: false });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const rpcIdx = workerMsgs.findIndex(m => m.type === "rpcResult" && m.id === "w-sec-1");
+    const errIdx = workerMsgs.findIndex(m => m.type === "error");
+    assert.ok(rpcIdx >= 0, "断连后必须下发 rpcResult");
+    assert.equal(workerMsgs[rpcIdx].secondaryChannel, true);
+    assert.equal(workerMsgs[rpcIdx].origin, "https://alt.shares.zrok.io");
+    assert.ok(errIdx > rpcIdx, `rpcResult(${rpcIdx}) 必须严格先于 error(${errIdx}) 抵达客户端`);
+
+    // 4) 健康 route-change：主通道测速反超健康次通道触发切线时，在途次通道 WS RPC 必须保持 secondaryChannel=false / origin=null，不得误标脏次通道。
+    workerMsgs.length = 0;
+    port.onmessage({
+      data: {
+        type: "channels",
+        channels: {
+          serverId: "33333333-3333-3333-3333-333333333333",
+          revision: 2,
+          token: "c".repeat(64),
+          secondaryEnabled: true,
+          requestRoutingVersion: 2,
+          expiresAtMs: Date.now() + 60000,
+          origins: ["http://127.0.0.1:45223", "https://alt2.shares.zrok.io"],
+          measurements: [
+            { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 500 },
+            { origin: "https://alt2.shares.zrok.io", status: "ready", milliseconds: 50 },
+          ],
+        }
+      }
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(workerSocket && workerSocket.url.startsWith("wss://alt2.shares.zrok.io"), "新健康次通道应成为 WS 选线");
+    workerSocket.readyState = 1;
+    workerSocket.onopen();
+    workerSocket.onmessage({
+      data: JSON.stringify({
+        method: "remote/streamReady",
+        channelEpoch: "33333333-3333-3333-3333-333333333333",
+        cursor: 2,
+        events: []
+      })
+    });
+    workerMsgs.length = 0;
+    port.onmessage({ data: { type: "rpc", id: "w-sec-healthy-switch", action: "thread", payload: { threadId: "t2" } } });
+    // 主通道延迟明显反超（10ms vs 250ms），触发健康 route-change（两侧均为 ready）
+    port.onmessage({
+      data: {
+        type: "channels",
+        channels: {
+          serverId: "33333333-3333-3333-3333-333333333333",
+          revision: 3,
+          token: "c".repeat(64),
+          secondaryEnabled: true,
+          requestRoutingVersion: 2,
+          expiresAtMs: Date.now() + 60000,
+          origins: ["http://127.0.0.1:45223", "https://alt2.shares.zrok.io"],
+          measurements: [
+            { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 10 },
+            { origin: "https://alt2.shares.zrok.io", status: "ready", milliseconds: 250 },
+          ],
+        }
+      }
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const healthySwitchMsg = workerMsgs.find(m => m.type === "rpcResult" && m.id === "w-sec-healthy-switch");
+    assert.ok(healthySwitchMsg, "健康切线必须立即中止旧通道在途 RPC 以回落 HTTP");
+    assert.equal(healthySwitchMsg.unavailable, true);
+    assert.equal(healthySwitchMsg.secondaryChannel, false, "健康切线不得将健康次通道误标为 secondaryChannel 故障");
+    assert.equal(healthySwitchMsg.origin, null, "健康切线不得传递故障 origin");
+  } finally {
+    try { port?.onmessage?.({ data: { type: "unsubscribe" } }); } catch {}
+    globalThis.WebSocket = origWs;
+    globalThis.self = origSelf;
+    globalThis.location = origLoc2;
+  }
+});
+
+test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防旧 worker 卡死，且切回前台首包先 resume 防误杀 WS", async () => {
+  // 1) SharedWorker 名称升级为 elves-events-v3；旧 worker（ready 不含 rpc:true）立即回落 HTTP，
+  //    新版 worker（ready.rpc=true）在切回前台瞬间早于业务监听器发出的首个同步 RPC 前必须先发 resume。
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const fakeDoc = {
+    hidden: false,
+    addEventListener(name, fn) {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const list = docListeners.get(name);
+      if (list) docListeners.set(name, list.filter(item => item !== fn));
+    }
+  };
+  const fakeWin = {
+    addEventListener(name, fn) {
+      if (!winListeners.has(name)) winListeners.set(name, []);
+      winListeners.get(name).push(fn);
+    },
+    removeEventListener(name, fn) {
+      const list = winListeners.get(name);
+      if (list) winListeners.set(name, list.filter(item => item !== fn));
+    }
+  };
+  const workerCreations = [];
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origNav = globalThis.navigator;
+  const origSw = globalThis.SharedWorker;
+  const origLoc = globalThis.location;
+  const origWs = globalThis.WebSocket;
+  const origDateNow = Date.now;
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+  globalThis.location = { origin: "http://127.0.0.1:45223", pathname: "/" };
+  globalThis.SharedWorker = class {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.sent = [];
+      this.port = {
+        onmessage: null,
+        onmessageerror: null,
+        start() {},
+        close() {},
+        postMessage: msg => this.sent.push(msg),
+      };
+      workerCreations.push(this);
+    }
+  };
+  try {
+    // 静态导入 events-client.js（同时静态导入 channels.js），此时模块顶层 visibilitychange 监听先于业务监听注册
+    const eventsClientMod = await import(`../assets/harness/events-client.js?round7=${Date.now()}`);
+    const channelsMod = await import(`../assets/harness/channels.js`);
+
+    // 1a) 旧版 SharedWorker（ready 不携带 rpc: true）必须安全返回 null 回落 HTTP，绝不发 { type: "rpc" } 卡死
+    const oldStream = eventsClientMod.createRemoteEventStream();
+    assert.equal(workerCreations.length, 1);
+    assert.equal(workerCreations[0].opts?.name, "elves-events-v3", "SharedWorker 名称必须升级到 elves-events-v3 隔离旧版");
+    workerCreations[0].port.onmessage({ data: { type: "ready" } });
+    workerCreations[0].port.onmessage({ data: { type: "open" } });
+    const legacyRes = await channelsMod.requestReadOverWs("thread", { threadId: "t1" });
+    assert.equal(legacyRes, null, "旧 worker 未宣告 rpc:true 时必须立即回落 HTTP");
+    assert.equal(workerCreations[0].sent.some(m => m.type === "rpc"), false, "不得向无 rpc 能力的旧 worker 投递 rpc 帧");
+    oldStream.close();
+
+    // 1b) 模拟业务监听器先注册（早于 createRemoteEventStream 内的 visibility 监听），切回前台瞬间同步发 RPC
+    let earlyRpcPromise = null;
+    fakeDoc.addEventListener("visibilitychange", () => {
+      if (!fakeDoc.hidden) {
+        earlyRpcPromise = channelsMod.requestReadOverWs("sessionMetrics", {});
+      }
+    });
+    const newStream = eventsClientMod.createRemoteEventStream();
+    const w2 = workerCreations[1];
+    w2.port.onmessage({ data: { type: "ready", rpc: true } });
+    w2.port.onmessage({ data: { type: "open" } });
+    w2.sent.length = 0;
+
+    // 模拟切后台再切回前台，触发所有 visibilitychange 监听（顶层先执行 → 业务监听同步发 RPC → stream 自身 visibility 后执行）
+    fakeDoc.hidden = true;
+    for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn();
+    fakeDoc.hidden = false;
+    for (const fn of [...(docListeners.get("visibilitychange") || [])]) fn();
+
+    const resumeIdx = w2.sent.findIndex(m => m.type === "resume");
+    const rpcIdx = w2.sent.findIndex(m => m.type === "rpc");
+    assert.ok(resumeIdx >= 0 && rpcIdx >= 0, "回前台同步读必须投递 resume 与 rpc");
+    assert.ok(resumeIdx < rpcIdx, `SharedWorker MessagePort FIFO 中 resume(${resumeIdx}) 必须严格早于 rpc(${rpcIdx})`);
+    const rpcMsg = w2.sent[rpcIdx];
+    w2.port.onmessage({ data: { type: "rpcResult", id: rpcMsg.id, result: { ok: true, status: 200, data: { metrics: 1 } } } });
+    const rpcResult = await earlyRpcPromise;
+    assert.equal(rpcResult?.data?.metrics, 1);
+    newStream.close();
+
+    // 2) 直连模式（新导入独立 channels 模块）：切后台冻结 22s（距上次心跳 36s > 35s），回前台瞬间同步发起 RPC 绝不误杀健康 WS
+    let fakeNow = 100000;
+    Date.now = () => fakeNow;
+    let directSocket = null;
+    const directDocListeners = new Map();
+    const directDoc = {
+      hidden: false,
+      addEventListener(name, fn) {
+        if (!directDocListeners.has(name)) directDocListeners.set(name, []);
+        directDocListeners.get(name).push(fn);
+      },
+      removeEventListener(name, fn) {
+        const list = directDocListeners.get(name);
+        if (list) directDocListeners.set(name, list.filter(item => item !== fn));
+      }
+    };
+    globalThis.document = directDoc;
+    globalThis.WebSocket = class {
+      constructor(url) {
+        this.url = String(url);
+        this.readyState = 0;
+        this.sent = [];
+        this.closed = false;
+        directSocket = this;
+      }
+      send(frame) { this.sent.push(JSON.parse(frame)); }
+      close() { this.closed = true; this.readyState = 3; }
+      addEventListener() {}
+    };
+    const directChannels = await import(`../assets/harness/channels.js?round7-direct=${Date.now()}`);
+    // 模拟业务监听器先注册（早于 createChannelEventStream 的 resume），回前台瞬间同步发 RPC
+    let directEarlyRpc = null;
+    directDoc.addEventListener("visibilitychange", () => {
+      if (!directDoc.hidden) {
+        directEarlyRpc = directChannels.requestReadOverWs("sessionMetrics", {});
+      }
+    });
+    const directStream = directChannels.createChannelEventStream();
+    await Promise.resolve();
+    assert.ok(directSocket);
+    directSocket.readyState = 1;
+    directSocket.onopen();
+    // 模拟 t=100s 收到心跳，t=114s 切后台（lastWatch 约 114s），t=136s 切回前台（距心跳 36s > 35s，距冻结 22s <= 30s）
+    fakeNow = 114000;
+    directDoc.hidden = true;
+    for (const fn of [...(directDocListeners.get("visibilitychange") || [])]) fn();
+    fakeNow = 136000;
+    directDoc.hidden = false;
+    for (const fn of [...(directDocListeners.get("visibilitychange") || [])]) fn();
+    assert.equal(directSocket.closed, false, "后台 22s 回前台首包绝不能因监听顺序倒置误杀健康 WS");
+    assert.equal(directSocket.sent.length, 1, "健康 WS 应正常发送首个同步 RPC 帧");
+    directSocket.onmessage({
+      data: JSON.stringify({
+        method: "remote/rpcResult",
+        id: directSocket.sent[0].id,
+        ok: true,
+        status: 200,
+        data: { ok: true }
+      })
+    });
+    const directResp = await directEarlyRpc;
+    assert.equal(directResp?.ok, true);
+    directStream.close();
+
+    // 3) 八轮终审回归：
+    //    3a) 整机短暂休眠 22s（无 visibilitychange），即使 5s watch 定时器抢先触发，也不得擦除休眠跳跃证据误杀健康 WS；
+    //    3b) NTP 时钟回拨时，有心跳到达的慢读不得被 22s armSilenceWatch 误杀，且宽限期不得失明 Δ+20s。
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const fakeIntervals = new Map();
+    const fakeTimeouts = new Map();
+    let timerIdSeq = 1;
+    globalThis.setInterval = (fn, ms) => {
+      const id = timerIdSeq++;
+      fakeIntervals.set(id, { fn, ms });
+      return id;
+    };
+    globalThis.clearInterval = id => { fakeIntervals.delete(id); };
+    globalThis.setTimeout = (fn, ms) => {
+      const id = timerIdSeq++;
+      fakeTimeouts.set(id, { fn, ms });
+      return id;
+    };
+    globalThis.clearTimeout = id => { fakeTimeouts.delete(id); };
+    try {
+      fakeNow = 200000;
+      directDoc.hidden = false;
+      const sleepChannels = await import(`../assets/harness/channels.js?round8-clock=${Date.now()}`);
+      const sleepStream = sleepChannels.createChannelEventStream();
+      await Promise.resolve();
+      directSocket.readyState = 1;
+      directSocket.onopen();
+      // t=214s watch 正常运行一次（lastWatch=214000），随后整机休眠 22s（无 visibilitychange）到 t=236s
+      fakeNow = 214000;
+      for (const item of [...fakeIntervals.values()]) if (item.ms === 5000) item.fn();
+      fakeNow = 236000;
+      // 模拟 5s watch 抢在首个 RPC 前先触发：必须对齐 15s 阈值补发 20s 宽限（256000）
+      for (const item of [...fakeIntervals.values()]) if (item.ms === 5000) item.fn();
+      fakeNow = 236100;
+      const postSleepRpc = sleepChannels.requestReadOverWs("thread", { threadId: "t-sleep" });
+      assert.equal(directSocket.closed, false, "22s 整机休眠后 watch 先跑仍须保留 20s 宽限，不得误杀健康 WS");
+      assert.equal(directSocket.sent.length, 1);
+      directSocket.onmessage({
+        data: JSON.stringify({
+          method: "remote/rpcResult",
+          id: directSocket.sent[0].id,
+          ok: true,
+          status: 200,
+          data: { ok: true }
+        })
+      });
+      await postSleepRpc;
+
+      // 3b-1) NTP 回拨 20s，期间收到服务端心跳帧：22s armSilenceWatch 靠单调 activitySeq 续期，不得误杀健康慢读
+      fakeNow = 300000;
+      directSocket.onmessage({ data: JSON.stringify({ method: "remote/heartbeat" }) });
+      fakeNow = 301000;
+      const slowRpc = sleepChannels.requestReadOverWs("history", { threadId: "t-slow" });
+      const silenceWatchEntry = [...fakeTimeouts.entries()].find(([, t]) => t.ms === 22000);
+      assert.ok(silenceWatchEntry, "应注册 22s armSilenceWatch");
+      // NTP 回拨 20s，但真实收到 1 帧心跳
+      fakeNow = 295000;
+      directSocket.onmessage({ data: JSON.stringify({ method: "remote/heartbeat" }) });
+      fakeTimeouts.delete(silenceWatchEntry[0]);
+      silenceWatchEntry[1].fn();
+      assert.equal(directSocket.closed, false, "NTP 回拨后只要期间收到心跳帧，armSilenceWatch 必须续期而非误杀");
+      const slowRpcId = directSocket.sent[directSocket.sent.length - 1].id;
+      directSocket.onmessage({
+        data: JSON.stringify({ method: "remote/rpcResult", id: slowRpcId, ok: true, status: 200, data: { ok: true } })
+      });
+      await slowRpc;
+
+      // 3b-2) 九轮回归：休眠 120s 唤醒获得 20s 宽限后 1s 遇小幅 NTP 回拨（-2s），宽限钳位保留不误杀健康 WS
+      fakeNow = 400000;
+      directSocket.onmessage({ data: JSON.stringify({ method: "remote/heartbeat" }) });
+      fakeNow = 520000;
+      sleepStream.noteResume(); // entry.graceUntil = 540000
+      fakeNow = 519000; // 回拨 2s（仍距旧心跳 119s > 35s）
+      const smallSkewRpc = sleepChannels.requestReadOverWs("thread", { threadId: "t-skew" });
+      assert.equal(directSocket.closed, false, "唤醒宽限期内小幅 NTP 回拨应钳位保留 20s 宽限，不得误杀健康 WS");
+      const smallSkewId = directSocket.sent[directSocket.sent.length - 1].id;
+      directSocket.onmessage({
+        data: JSON.stringify({ method: "remote/rpcResult", id: smallSkewId, ok: true, status: 200, data: { ok: true } })
+      });
+      await smallSkewRpc;
+
+      // 3b-3) 九轮回归：休眠前收到过一帧心跳，休眠后进入真实半开静默；
+      //       宽限期续期时必须推进 silenceBaselineSeq，随后 22s 准时判死（绝不拿陈旧帧再续 22s 撞穿 60s）
+      fakeNow = 600000;
+      directSocket.onmessage({ data: JSON.stringify({ method: "remote/heartbeat" }) });
+      const staleSeqRpc = sleepChannels.requestReadOverWs("history", { threadId: "t-stale-seq" });
+      let staleWatch = [...fakeTimeouts.entries()].find(([, t]) => t.ms === 22000);
+      assert.ok(staleWatch);
+      // t=601s 收到一帧心跳（activitySeq++），随后休眠 21s 并进入真半开（再无任何下行帧）
+      fakeNow = 601000;
+      directSocket.onmessage({ data: JSON.stringify({ method: "remote/heartbeat" }) });
+      fakeNow = 622000;
+      // 首次 22s 到期：检测到休眠补发宽限到 642s，续期且同步推进 silenceBaselineSeq
+      fakeTimeouts.delete(staleWatch[0]);
+      staleWatch[1].fn();
+      assert.equal(directSocket.closed, false, "刚唤醒宽限期内不应误杀");
+      staleWatch = [...fakeTimeouts.entries()].find(([, t]) => t.ms === 22000);
+      assert.ok(staleWatch);
+      // 再过 22s 到 t=644s（真实前台每 5s watch 正常运行，已过 642s 宽限且零新帧）：必须准时判死，不得被 601s 老帧再次续期
+      for (const t of [627000, 632000, 637000, 642000]) {
+        fakeNow = t;
+        for (const item of [...fakeIntervals.values()]) if (item.ms === 5000) item.fn();
+      }
+      fakeNow = 644000;
+      fakeTimeouts.delete(staleWatch[0]);
+      staleWatch[1].fn();
+      assert.equal(directSocket.closed, true, "休眠前陈旧帧不得在宽限期结束后再次续期，必须在 22s 准时判死");
+      await assert.rejects(staleSeqRpc, err => err?.wsTransportUnavailable === true);
+      sleepStream.close();
+
+      // 3b-4) 获得 20s 宽限后 NTP 回拨 5 分钟且真实半开零下行帧：宽限钳位为 now+20s，22s 后准时判死不失明 Δ+20s
+      fakeNow = 700000;
+      const ntpStream = sleepChannels.createChannelEventStream();
+      await Promise.resolve();
+      directSocket.readyState = 1;
+      directSocket.onopen();
+      fakeNow = 800000;
+      ntpStream.noteResume(); // entry.graceUntil = 820000
+      fakeNow = 500000; // 回拨 5 分钟 → 钳位为 520000
+      const deadRpc = sleepChannels.requestReadOverWs("thread", { threadId: "t-dead" });
+      const deadWatch = [...fakeTimeouts.entries()].find(([, t]) => t.ms === 22000);
+      assert.ok(deadWatch);
+      for (const t of [505000, 510000, 515000, 520000]) {
+        fakeNow = t;
+        for (const item of [...fakeIntervals.values()]) if (item.ms === 5000) item.fn();
+      }
+      fakeNow = 522000; // 真实过去 22s（>= 520000 钳位上限）且零下行帧
+      fakeTimeouts.delete(deadWatch[0]);
+      deadWatch[1].fn();
+      assert.equal(directSocket.closed, true, "NTP 回拨 5 分钟后宽限封顶 20s，22s 真实静默必须准时判死，不得失明 Δ+20s");
+      await assert.rejects(deadRpc, err => err?.wsTransportUnavailable === true);
+      ntpStream.close();
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  } finally {
+    Date.now = origDateNow;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+    globalThis.SharedWorker = origSw;
+    globalThis.location = origLoc;
+    globalThis.WebSocket = origWs;
+  }
+});

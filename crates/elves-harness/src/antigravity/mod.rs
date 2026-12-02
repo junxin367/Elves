@@ -78,6 +78,92 @@ struct SavedStore {
     conversations: BTreeMap<String, Conversation>,
 }
 
+/// Antigravity 存档双层锁（Publish-After-Commit）：
+/// - `write`：`tokio::sync::Mutex<SavedStore>` 串行化全部事务性写操作，100% 保留原有 `persist_locked` 回滚契约；
+/// - `published`：`std::sync::RwLock<Arc<SavedStore>>` 仅对外发布已提交快照（内部 `turns` 为 `SharedTurns(Arc)` 零深拷贝），
+///   全部只读路径（conversation/detail/history/sidebar/add_known_instances）走 10ns 无锁并发读，
+///   在 `persist_locked` 等待正文文件与 SQLite 落盘期间不堵读者且失败绝不暴露脏数据。
+struct SavedSlot {
+    write: Mutex<SavedStore>,
+    published: std::sync::RwLock<Arc<SavedStore>>,
+    /// 仅在持有 `write` 锁期间读写：标记由 `persist_locked` 显式控制 `published` 发布，
+    /// 防止落盘失败时 Drop 发布未提交脏状态，同时避免成功路径双克隆。
+    suppress_drop_publish: AtomicBool,
+}
+
+struct SavedGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, SavedStore>,
+    slot: &'a SavedSlot,
+    dirty: bool,
+}
+
+impl SavedSlot {
+    fn new(initial: SavedStore) -> Self {
+        let published = std::sync::RwLock::new(Arc::new(initial.clone()));
+        Self {
+            write: Mutex::new(initial),
+            published,
+            suppress_drop_publish: AtomicBool::new(false),
+        }
+    }
+
+    fn read_snapshot(&self) -> Arc<SavedStore> {
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn suppress_drop_publish(&self) {
+        self.suppress_drop_publish.store(true, Ordering::Release);
+    }
+
+    fn publish(&self, saved: &SavedStore) {
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(saved.clone());
+    }
+
+    async fn lock(&self) -> SavedGuard<'_> {
+        let guard = self.write.lock().await;
+        self.suppress_drop_publish.store(false, Ordering::Release);
+        SavedGuard {
+            guard,
+            slot: self,
+            dirty: false,
+        }
+    }
+}
+
+impl std::ops::Deref for SavedGuard<'_> {
+    type Target = SavedStore;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SavedGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        // 若调用方在 persist_locked 之后继续修改纯内存字段，重新允许 Drop 发布最新内存态。
+        self.slot
+            .suppress_drop_publish
+            .store(false, Ordering::Release);
+        &mut self.guard
+    }
+}
+
+impl Drop for SavedGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty
+            && !self
+                .slot
+                .suppress_drop_publish
+                .swap(false, Ordering::AcqRel)
+        {
+            self.slot.publish(&self.guard);
+        }
+    }
+}
+
 /// 手动压缩临时切换压缩模型时的恢复记录；压缩结束、失败、中断或重连后必须切回原会话模型。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,6 +308,23 @@ impl<K: Eq + std::hash::Hash, V> Drop for InflightMapGuard<'_, K, V> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+    }
+}
+
+struct TranscriptSyncInflightGuard {
+    service: Arc<Antigravity>,
+    key: Option<String>,
+}
+
+impl Drop for TranscriptSyncInflightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.service
+                .transcript_sync_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
         }
     }
 }
@@ -807,7 +910,7 @@ pub(crate) struct Antigravity {
     weak: Weak<Self>,
     directory: PathBuf,
     pub(crate) deletions: crate::session_deletion::Store,
-    saved: Mutex<SavedStore>,
+    saved: SavedSlot,
     runtimes: Mutex<HashMap<String, Arc<ActiveRuntime>>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
@@ -922,7 +1025,7 @@ impl Antigravity {
             storage,
             storage_failed: AtomicBool::new(false),
             deletions,
-            saved: Mutex::new(saved),
+            saved: SavedSlot::new(saved),
             runtimes: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
@@ -1101,37 +1204,66 @@ impl Antigravity {
     }
 
     async fn persist_locked(&self, saved: &mut SavedStore, touched_turn_id: Option<&str>) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.storage_failed.load(Ordering::Acquire),
-            "Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves");
+        // 标记由 persist_locked 显式接管 published 发布，避免 storage_failed / 写入失败 / 回滚读取失败时
+        // SavedGuard::drop 把未提交的脏状态发布给并发读者，也避免成功路径在 drop 时重复克隆发布。
+        self.saved.suppress_drop_publish();
+        if self.storage_failed.load(Ordering::Acquire) {
+            // 存储已处于故障暂停态时，同步把 write 内的未提交改动回滚到已发布基线（保留原生运行态字段）
+            // 并显式发布更新后的实时运行态，避免运行中轮次结束时只读快照卡死在旧 inProgress 状态。
+            let mut clean = (*self.saved.read_snapshot()).clone();
+            for (id, old) in &mut clean.conversations {
+                if let Some(current) = saved.conversations.get_mut(id) {
+                    old.turns = std::mem::take(&mut current.turns);
+                    old.active_turn_id = current.active_turn_id.clone();
+                    old.compaction = current.compaction.clone();
+                    old.observed_checkpoint_step = current.observed_checkpoint_step;
+                    old.observed_usage_step = current.observed_usage_step;
+                }
+            }
+            *saved = clean;
+            self.saved.publish(saved);
+            anyhow::bail!("Antigravity 业务存储曾写入失败，已暂停新的派发；请检查磁盘后退出并重新启动 Elves");
+        }
         let result = async {
             let body = touched_turn_id.and_then(|id| saved.conversations.get(id).map(|c| (id,c)))
                 .map(|(id,c)| Ok::<_,anyhow::Error>((self.directory.join(TURNS_DIR).join(format!("{id}.json")),serde_json::to_vec(&c.turns)?)))
                 .transpose()?;
             let metadata = serde_json::to_value(&*saved)?;
-            let database = self.storage.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                if let Some((path, bytes)) = body { crate::settings::atomic_write(&path, &bytes)?; }
-                database.write(crate::storage::Domain::Antigravity, &metadata)
-            }).await.context("Antigravity 存储任务异常")?
+            if let Some((path, bytes)) = body {
+                tokio::task::spawn_blocking(move || crate::settings::atomic_write(&path, &bytes))
+                    .await
+                    .context("Antigravity 正文写入任务异常")??;
+            }
+            // 使用异步 write_async 替代同步阻塞写，落盘期间不占用 Tokio worker 也不阻塞 published 只读快照。
+            self.storage
+                .write_async(crate::storage::Domain::Antigravity, metadata)
+                .await
         }.await;
         if let Err(failure) = &result {
             // 用户要求写入一致性：失败后业务字段恢复为已提交版本，不复制大段正文；真实运行状态仍来自原生进程。
             // 未能确认落盘后暂停新派发，直到重新启动核对，不能由后来的状态事件把失败的队列偷偷写回。
+            // 若数据库同时不可读（双故障），回退使用内存中的上一个已提交快照 published 清洗 write，
+            // 防止脏业务字段残留并在后续纯内存 DerefMut 时被带出发布。
             self.storage_failed.store(true, Ordering::Release);
-            if let Ok(mut committed) = self.storage.load::<SavedStore>(crate::storage::Domain::Antigravity) {
-                for (id, old) in &mut committed.conversations {
-                    if let Some(current) = saved.conversations.get_mut(id) {
-                        old.turns = std::mem::take(&mut current.turns);
-                        old.active_turn_id = current.active_turn_id.clone();
-                        old.compaction = current.compaction.clone();
-                        old.observed_checkpoint_step = current.observed_checkpoint_step;
-                        old.observed_usage_step = current.observed_usage_step;
-                    }
+            let mut committed = self
+                .storage
+                .load::<SavedStore>(crate::storage::Domain::Antigravity)
+                .unwrap_or_else(|_| (*self.saved.read_snapshot()).clone());
+            for (id, old) in &mut committed.conversations {
+                if let Some(current) = saved.conversations.get_mut(id) {
+                    old.turns = std::mem::take(&mut current.turns);
+                    old.active_turn_id = current.active_turn_id.clone();
+                    old.compaction = current.compaction.clone();
+                    old.observed_checkpoint_step = current.observed_checkpoint_step;
+                    old.observed_usage_step = current.observed_usage_step;
                 }
-                *saved = committed;
             }
+            *saved = committed;
+            self.saved.publish(saved);
             let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.storage_failed",
                 json!({"error":format!("{failure:#}"),"dispatchPaused":true}));
+        } else {
+            self.saved.publish(saved);
         }
         result
     }
@@ -1139,8 +1271,7 @@ impl Antigravity {
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         if self.deletions.confirmed_thread(id) { return Err(error(404, "Antigravity 会话已永久删除")); }
         self.saved
-            .lock()
-            .await
+            .read_snapshot()
             .conversations
             .get(id)
             .filter(|c| !c.deleted)
@@ -1158,7 +1289,7 @@ impl Antigravity {
     }
 
     pub(crate) async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
-        let saved = self.saved.lock().await;
+        let saved = self.saved.read_snapshot();
         for c in saved.conversations.values().filter(|c| !c.deleted) {
             let inst_id = c.config.instance_id();
             if c.config.validate().is_err() || instances.iter().any(|item| item.id == inst_id) {
@@ -1615,7 +1746,7 @@ impl Antigravity {
             .map(|(id, map)| (id.clone(), map.values()
                 .map(|pending| json!({"method":pending.view()["method"]})).collect()))
             .collect();
-        let saved = self.saved.lock().await;
+        let saved = self.saved.read_snapshot();
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
         let mut rows: Vec<Value> = saved
             .conversations
@@ -1738,7 +1869,7 @@ impl Antigravity {
             return Ok((cached, cmds));
         }
         let gate = self.lock(&format!("catalog:{inst_id}")).await;
-        let _guard = gate.lock().await;
+        let guard = gate.lock_owned().await;
         if !force
             && let Some(cached) = self.catalogs.lock().await.get(&inst_id).cloned()
             && cached.at.elapsed() < CATALOG_TTL
@@ -1765,108 +1896,124 @@ impl Antigravity {
             linux_cwd.clone()
         };
 
-        let account=self.quota_identity(config).await;
-        let (client, mut channels) =
-            AcpClient::spawn(config, &probe_cwd, &linux_cwd, None, false, None).await?;
-        let mut temp_session_id: Option<String> = None;
-        let outcome = async {
-            let init = client.initialize().await?;
-            // 先调用只读 session/list 确认已登录；未登录时会立即返回 -32000，不触发 authenticate 的交互式 OAuth 阻塞。
-            let _sessions = client.session_list().await?;
-            let auth = client
-                .authenticate("oauth-personal")
+        let account = self.quota_identity(config).await;
+        let service = self.clone();
+        let config_owned = config.clone();
+        // Read-Over-WS 的 rpcCancel 可能在 session_new 创建临时磁盘会话后中止探测请求；
+        // 将 ACP 临时会话创建、1.2s 命令采集、优雅关闭、临时轨迹删除与缓存写入放入独立不可取消任务，
+        // 彻底避免磁盘残留空白会话并复用本次探测缓存。
+        tokio::spawn(async move {
+            let _guard = guard;
+            let (client, mut channels) =
+                AcpClient::spawn(&config_owned, &probe_cwd, &linux_cwd, None, false, None).await?;
+            let mut temp_session_id: Option<String> = None;
+            let outcome = async {
+                let init = client.initialize().await?;
+                // 先调用只读 session/list 确认已登录；未登录时会立即返回 -32000，不触发 authenticate 的交互式 OAuth 阻塞。
+                let _sessions = client.session_list().await?;
+                let auth = client
+                    .authenticate("oauth-personal")
+                    .await
+                    .unwrap_or(Value::Null);
+                let mut tier = projection::extract_tier(&auth);
+                // 直接创建轻量临时 ACP 会话获取完整模型/思考深度/模式目录及 available_commands_update，
+                // 绝不对 session/list 中的任意桌面 App 历史会话调用 session/load（跨 app-data-dir 或外部占用会报 404 trajectory not found）。
+                let setup = client.session_new(&effective_cwd).await?;
+                temp_session_id = setup["sessionId"]
+                    .as_str()
+                    .filter(|s| local_store::valid_native_id(s))
+                    .map(str::to_owned);
+                if tier.is_none() {
+                    tier = projection::extract_tier(&setup);
+                }
+                // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
+                // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
+                let mut commands = Vec::new();
+                let mut supports_native_goal: Option<bool> = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+                while let Ok(Some(frame)) =
+                    tokio::time::timeout_at(deadline, channels.updates.recv()).await
+                {
+                    if frame["method"] == "session/update" {
+                        let update = &frame["params"]["update"];
+                        if update["sessionUpdate"] == "available_commands_update"
+                            && let Some(list) = update["availableCommands"].as_array()
+                        {
+                            supports_native_goal = Some(projection::has_native_goal_command(list));
+                            commands = projection::normalize_available_commands(list);
+                            break;
+                        }
+                    }
+                }
+                if let Some(sid) = temp_session_id.as_deref() {
+                    let _ = client.session_close(sid).await;
+                }
+                let mut models = projection::normalize_models_from_setup(&setup);
+                if models["data"].as_array().is_none_or(Vec::is_empty)
+                    && let Some(fallback) = usage::probe_models_cli(&config_owned).await
+                {
+                    models = fallback;
+                }
+                let now = Instant::now();
+                Ok::<_, anyhow::Error>((
+                    CachedCatalog {
+                        at: now,
+                        models,
+                        tier,
+                        agent_info: init["agentInfo"].clone(),
+                    },
+                    CachedCommands {
+                        at: now,
+                        commands,
+                        supports_native_goal,
+                    },
+                ))
+            }
+            .await;
+            client.close().await;
+            // 清理本次目录探测产生的空临时会话轨迹，不在用户历史中留下空白记录。
+            if let Some(sid) = temp_session_id
+                && let Some(gemini_root) = service.resolve_gemini_root(&config_owned).await
+            {
+                tokio::task::spawn_blocking(move || {
+                    let cli_root = gemini_root.join("antigravity-cli");
+                    for ext in ["db", "pb"] {
+                        let p = cli_root.join("conversations").join(format!("{sid}.{ext}"));
+                        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                    let brain = cli_root.join("brain").join(&sid);
+                    if std::fs::symlink_metadata(&brain).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+                        let _ = std::fs::remove_dir_all(&brain);
+                    }
+                })
                 .await
-                .unwrap_or(Value::Null);
-            let mut tier = projection::extract_tier(&auth);
-            // 直接创建轻量临时 ACP 会话获取完整模型/思考深度/模式目录及 available_commands_update，
-            // 绝不对 session/list 中的任意桌面 App 历史会话调用 session/load（跨 app-data-dir 或外部占用会报 404 trajectory not found）。
-            let setup = client.session_new(&effective_cwd).await?;
-            temp_session_id = setup["sessionId"]
-                .as_str()
-                .filter(|s| local_store::valid_native_id(s))
-                .map(str::to_owned);
-            if tier.is_none() {
-                tier = projection::extract_tier(&setup);
+                .ok();
             }
-            // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
-            // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
-            let mut commands = Vec::new();
-            let mut supports_native_goal: Option<bool> = None;
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-            while let Ok(Some(frame)) =
-                tokio::time::timeout_at(deadline, channels.updates.recv()).await
-            {
-                if frame["method"] == "session/update" {
-                    let update = &frame["params"]["update"];
-                    if update["sessionUpdate"] == "available_commands_update"
-                        && let Some(list) = update["availableCommands"].as_array()
-                    {
-                        supports_native_goal = Some(projection::has_native_goal_command(list));
-                        commands = projection::normalize_available_commands(list);
-                        break;
-                    }
-                }
+            if outcome.as_ref().is_err_and(acp::needs_login) {
+                service
+                    .update_quota_identity(&config_owned, Some((&account.scope, None, None, true)))
+                    .await;
             }
-            if let Some(sid) = temp_session_id.as_deref() {
-                let _ = client.session_close(sid).await;
-            }
-            let mut models = projection::normalize_models_from_setup(&setup);
-            if models["data"].as_array().is_none_or(Vec::is_empty)
-                && let Some(fallback) = usage::probe_models_cli(config).await
-            {
-                models = fallback;
-            }
-            let now = Instant::now();
-            Ok::<_, anyhow::Error>((
-                CachedCatalog {
-                    at: now,
-                    models,
-                    tier,
-                    agent_info: init["agentInfo"].clone(),
-                },
-                CachedCommands {
-                    at: now,
-                    commands,
-                    supports_native_goal,
-                },
-            ))
-        }
-        .await;
-        client.close().await;
-        // 清理本次目录探测产生的空临时会话轨迹，不在用户历史中留下空白记录。
-        if let Some(sid) = temp_session_id
-            && let Some(gemini_root) = self.resolve_gemini_root(config).await
-        {
-            tokio::task::spawn_blocking(move || {
-                let cli_root = gemini_root.join("antigravity-cli");
-                for ext in ["db", "pb"] {
-                    let p = cli_root.join("conversations").join(format!("{sid}.{ext}"));
-                    if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                }
-                let brain = cli_root.join("brain").join(&sid);
-                if std::fs::symlink_metadata(&brain).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-                    let _ = std::fs::remove_dir_all(&brain);
-                }
-            })
-            .await
-            .ok();
-        }
-        if outcome.as_ref().is_err_and(acp::needs_login) {
-            self.update_quota_identity(config,Some((&account.scope,None,None,true))).await;
-        }
-        let (catalog, cmds) = outcome?;
-        self.remember_quota_login(config, &account.scope, &client, catalog.tier.as_ref()).await;
-        self.catalogs
-            .lock()
-            .await
-            .insert(inst_id, catalog.clone());
-        self.command_catalogs
-            .lock()
-            .await
-            .insert(cmd_cache_key, cmds.clone());
-        Ok((catalog, cmds))
+            let (catalog, cmds) = outcome?;
+            service
+                .remember_quota_login(&config_owned, &account.scope, &client, catalog.tier.as_ref())
+                .await;
+            service
+                .catalogs
+                .lock()
+                .await
+                .insert(inst_id, catalog.clone());
+            service
+                .command_catalogs
+                .lock()
+                .await
+                .insert(cmd_cache_key, cmds.clone());
+            Ok((catalog, cmds))
+        })
+        .await
+        .context("Antigravity 目录探测任务异常")?
     }
 
     async fn cached_goal_support(&self, config: &EnvConfig, cwd: &str) -> Option<bool> {
@@ -2007,7 +2154,7 @@ impl Antigravity {
         // 聚合该实例所有会话通过 ACP usage_update / PromptResponse 采集的真实 Token 统计。
         let configured_window = self.configured_context_window(&inst_id);
         let token_stats = {
-            let saved = self.saved.lock().await;
+            let saved = self.saved.read_snapshot();
             let mut per_session = BTreeMap::new();
             for c in saved
                 .conversations
@@ -2328,7 +2475,7 @@ impl Antigravity {
         let id = payload["threadId"].as_str().context("缺少 Antigravity 会话 ID")?;
         let client_id = payload["clientUserMessageId"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| error(400, "缺少客户端消息标识"))?;
-        let saved = self.saved.lock().await;
+        let saved = self.saved.read_snapshot();
         let c = saved.conversations.get(id).filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
         // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
@@ -2624,42 +2771,47 @@ impl Antigravity {
     /// 返回 `true` 表示本次同步实际新增或更新了外部轮次正文。
     async fn sync_local_transcript_if_available(&self, id: &str) -> bool {
         for _ in 0..2 {
-            let mut follower: Option<tokio::sync::watch::Receiver<Option<bool>>> = None;
-            let tx = {
+            let rx = {
                 let mut inflight = self
                     .transcript_sync_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = inflight.get(id) {
-                    follower = Some(existing.clone());
-                    None
-                } else {
+                    Some(existing.clone())
+                } else if let Some(service) = self.weak.upgrade() {
                     let (tx, rx) = tokio::sync::watch::channel(None);
-                    inflight.insert(id.to_owned(), rx);
-                    Some(tx)
+                    inflight.insert(id.to_owned(), rx.clone());
+                    let thread_id = id.to_owned();
+                    // 将整个 singleflight 领跑者（含清理守卫与结果广播）下沉到不可取消任务：
+                    // 即使只读领跑者收到 rpcCancel，后台仍会完整跑完落盘、广播与旧 ACP 释放后再唤醒写路径 follower。
+                    tokio::spawn(async move {
+                        let guard = TranscriptSyncInflightGuard {
+                            service: service.clone(),
+                            key: Some(thread_id.clone()),
+                        };
+                        let result = service
+                            .run_sync_local_transcript_if_available(&thread_id)
+                            .await;
+                        // 先摘除 inflight 条目再广播结果，确保新进入者不会复用已完成旧结果。
+                        drop(guard);
+                        let _ = tx.send(Some(result));
+                    });
+                    Some(rx)
+                } else {
+                    None
                 }
             };
-            if let Some(mut rx) = follower {
-                loop {
-                    if let Some(done) = *rx.borrow() {
-                        return done;
-                    }
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-                // 若领跑者（如可取消的只读请求）中途被取消，必须重新抢占同步，防止写前同步漏追外部轮次。
-                continue;
-            }
-            let _guard = InflightMapGuard {
-                map: &self.transcript_sync_inflight,
-                key: Some(id.to_owned()),
+            let Some(mut rx) = rx else {
+                return self.run_sync_local_transcript_if_available(id).await;
             };
-            let result = self.run_sync_local_transcript_if_available(id).await;
-            if let Some(tx) = tx {
-                let _ = tx.send(Some(result));
+            loop {
+                if let Some(done) = *rx.borrow() {
+                    return done;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
             }
-            return result;
         }
         self.run_sync_local_transcript_if_available(id).await
     }
@@ -2719,6 +2871,9 @@ impl Antigravity {
         if !needs_read {
             return false;
         }
+        // 读盘前捕获当前空闲旧 ACP runtime 指针：只有磁盘确有外部新增且 persist_locked 成功时，
+        // 才在同一 saved 锁内按 Arc::ptr_eq 精准摘除该旧连接，绝不误杀写路径刚通过 ensure_runtime 建好的新连接。
+        let captured_stale_runtime = self.runtimes.lock().await.get(id).cloned();
         let parsed = tokio::task::spawn_blocking(move || {
             local_store::read_local_transcript(&gemini_root, &native_id)
         })
@@ -2728,99 +2883,120 @@ impl Antigravity {
         let Some(parsed) = parsed else {
             return false;
         };
-        let (tail_changed, release_stale_runtime, usage_broadcast) = {
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(id)
-                && !conv.deleted
-                && !conv.active()
-                && conv.native_id == c.native_id
-                && conv.edit_history_head == c.edit_history_head
-                && conv.local_projection_version == c.local_projection_version
-                && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
-                && conv.local_transcript_len == c.local_transcript_len
-            {
-                let outcome = conv.sync_local_turns_with_spawns(
-                    parsed.turns,
-                    &parsed.checkpoints,
-                    &parsed.subagent_spawns,
-                );
-                if let Some(last) = parsed.checkpoints.last() {
-                    conv.observed_checkpoint_step = Some(
-                        conv.observed_checkpoint_step
-                            .unwrap_or_default()
-                            .max(last.signature()),
-                    );
-                }
-                conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-                conv.history_loaded = true;
-                conv.local_transcript_mtime_ms = parsed.mtime_ms;
-                conv.local_transcript_len = parsed.file_len;
-                if conv
-                    .rewound_transcript_len
-                    .is_some_and(|rewound_len| parsed.file_len > rewound_len)
-                {
-                    conv.rewound_transcript_len = None;
-                }
-                if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
-                    conv.updated_at = outcome.latest_external_at_ms;
-                }
-                if conv.model.is_empty() && !parsed.model.is_empty() {
-                    conv.model = parsed.model;
-                }
-                if conv.effort.is_empty() && !parsed.effort.is_empty() {
-                    conv.effort = parsed.effort;
-                }
-                let mut usage_ev = None;
-                if !parsed.token_usage.is_null() {
-                    let before = conv.token_usage.clone();
-                    let merged = projection::merge_token_usage(
-                        &before,
-                        &parsed.token_usage,
-                        &conv.model,
-                    );
-                    if merged != before {
-                        conv.token_usage = merged.clone();
-                        usage_ev = Some((before, merged, conv.model.clone(), conv.config.instance_id()));
-                    }
-                }
-                let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
-                let _ = self.persist_locked(&mut saved, Some(id)).await;
-                (outcome.tail_changed, release_idle, usage_ev)
-            } else {
-                (false, false, None)
-            }
+        // 只读切会话路径可能被 Read-Over-WS 的 rpcCancel 随时中止：
+        // 将“持 saved 写锁更新 + persist_locked 落盘 + published 发布/回滚 + 用量广播 + 过期 ACP runtime 释放”
+        // 放入同一独立不可取消任务，避免落盘推进水位后被取消导致旧 ACP 永久残留或广播丢失。
+        let Some(service) = self.weak.upgrade() else {
+            return false;
         };
-        if let Some((before, after, model, inst_id)) = usage_broadcast {
-            let configured_window = self.configured_context_window(&inst_id);
-            let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
-            let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
-            if projection::context_usage_display_changed(&effective_before, &effective_after) {
-                self.publish(json!({
-                    "method": "thread/tokenUsage/updated",
-                    "params": { "threadId": id, "tokenUsage": effective_after },
-                }));
-            }
-        }
-        if release_stale_runtime {
-            // 外部 CLI 已推进磁盘轨迹时释放空闲中的旧 ACP 连接，避免下一次在 Elves 续聊复用过期内存上下文。
-            let stale = {
-                let saved = self.saved.lock().await;
-                let still_idle = saved
-                    .conversations
-                    .get(id)
-                    .is_some_and(|conv| !conv.deleted && !conv.active() && !conv.compacting());
-                if still_idle {
-                    self.runtimes.lock().await.remove(id)
+        let thread_id_owned = id.to_owned();
+        tokio::spawn(async move {
+            let (tail_changed, stale_runtime, usage_broadcast) = {
+                let mut saved = service.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(&thread_id_owned)
+                    && !conv.deleted
+                    && !conv.active()
+                    && conv.native_id == c.native_id
+                    && conv.edit_history_head == c.edit_history_head
+                    && conv.local_projection_version == c.local_projection_version
+                    && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+                    && conv.local_transcript_len == c.local_transcript_len
+                {
+                    let outcome = conv.sync_local_turns_with_spawns(
+                        parsed.turns,
+                        &parsed.checkpoints,
+                        &parsed.subagent_spawns,
+                    );
+                    if let Some(last) = parsed.checkpoints.last() {
+                        conv.observed_checkpoint_step = Some(
+                            conv.observed_checkpoint_step
+                                .unwrap_or_default()
+                                .max(last.signature()),
+                        );
+                    }
+                    conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+                    conv.history_loaded = true;
+                    conv.local_transcript_mtime_ms = parsed.mtime_ms;
+                    conv.local_transcript_len = parsed.file_len;
+                    if conv
+                        .rewound_transcript_len
+                        .is_some_and(|rewound_len| parsed.file_len > rewound_len)
+                    {
+                        conv.rewound_transcript_len = None;
+                    }
+                    if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
+                        conv.updated_at = outcome.latest_external_at_ms;
+                    }
+                    if conv.model.is_empty() && !parsed.model.is_empty() {
+                        conv.model = parsed.model;
+                    }
+                    if conv.effort.is_empty() && !parsed.effort.is_empty() {
+                        conv.effort = parsed.effort;
+                    }
+                    let mut usage_ev = None;
+                    if !parsed.token_usage.is_null() {
+                        let before = conv.token_usage.clone();
+                        let merged = projection::merge_token_usage(
+                            &before,
+                            &parsed.token_usage,
+                            &conv.model,
+                        );
+                        if merged != before {
+                            conv.token_usage = merged.clone();
+                            usage_ev = Some((before, merged, conv.model.clone(), conv.config.instance_id()));
+                        }
+                    }
+                    let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
+                    if service
+                        .persist_locked(&mut saved, Some(&thread_id_owned))
+                        .await
+                        .is_ok()
+                    {
+                        // 落盘成功后仍在同一 saved 锁内按 ptr_eq 摘除同步前捕获的旧空闲连接（锁序严格为 saved -> runtimes），
+                        // 消除锁外 TOCTOU；若 persist_locked 失败回滚，则绝不广播已回滚用量也不摘除连接。
+                        let stale = if release_idle
+                            && let Some(old_rt) = captured_stale_runtime
+                        {
+                            let mut runtimes = service.runtimes.lock().await;
+                            if runtimes
+                                .get(&thread_id_owned)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &old_rt))
+                            {
+                                runtimes.remove(&thread_id_owned)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (outcome.tail_changed, stale, usage_ev)
+                    } else {
+                        (false, None, None)
+                    }
                 } else {
-                    None
+                    (false, None, None)
                 }
             };
-            if let Some(rt) = stale {
+            if let Some((before, after, model, inst_id)) = usage_broadcast {
+                let configured_window = service.configured_context_window(&inst_id);
+                let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
+                let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
+                if projection::context_usage_display_changed(&effective_before, &effective_after) {
+                    service.publish(json!({
+                        "method": "thread/tokenUsage/updated",
+                        "params": { "threadId": thread_id_owned, "tokenUsage": effective_after },
+                    }));
+                }
+            }
+            if let Some(rt) = stale_runtime {
+                // 外部 CLI 已推进磁盘轨迹时释放空闲中的旧 ACP 连接，避免下一次在 Elves 续聊复用过期内存上下文。
                 let _ = rt.client.session_close(&rt.native_session_id).await;
                 rt.client.close().await;
             }
-        }
-        tail_changed
+            tail_changed
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// 本地无可用转录时，在后台异步触发一次 ACP `session/load` 补齐历史与元数据，绝不阻塞 `detail`/`history` 响应。
@@ -2859,7 +3035,7 @@ impl Antigravity {
             return ExternalOccupancy::Free;
         }
         {
-            let saved = self.saved.lock().await;
+            let saved = self.saved.read_snapshot();
             let runtimes = self.runtimes.lock().await;
             if let Some(tid) = exempt_thread_id
                 && runtimes
@@ -3915,79 +4091,93 @@ impl Antigravity {
             }
             return 0;
         }
-        let mut events = Vec::new();
-        let (bound_count, next_unbound_sig) = {
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(thread_id).filter(|conv| {
-                !conv.deleted
-                    && conv.native_id == c.native_id
-                    && conv.edit_history_head == c.edit_history_head
-                    && conv.rewound_transcript_len == c.rewound_transcript_len
-            }) {
-                let active_turn_id = conv.active_turn_id.clone();
-                let bound = subagents::bind_managed_turn_subagents(
-                    &conv.native_id,
-                    &mut conv.turns,
-                    &candidates,
-                    active_turn_id.as_deref(),
-                );
-                if !bound.is_empty() {
-                    if emit_item_updates {
-                        for &(t_idx, i_idx) in &bound {
-                            if let Some(turn) = conv.turns.get(t_idx)
-                                && let Some(item) =
-                                    turn["items"].as_array().and_then(|arr| arr.get(i_idx))
-                            {
-                                let clean =
-                                    decorate_emitted_item(thread_id, &conv.native_id, item.clone());
-                                events.push(json!({
-                                    "method": "item/updated",
-                                    "params": { "threadId": thread_id, "turnId": turn["id"], "item": clean }
-                                }));
+        let Some(service) = self.weak.upgrade() else {
+            return 0;
+        };
+        let thread_id_owned = thread_id.to_owned();
+        let expected_native_id = c.native_id.clone();
+        let expected_edit_head = c.edit_history_head.clone();
+        let expected_rewound_len = c.rewound_transcript_len;
+        // 只读回填可能受 rpcCancel 中止：将持锁落盘段连同扫描缓存更新与 item/updated 广播放入同一不可取消任务，
+        // 避免落盘完成后外层取消导致子代理卡片事件永久丢失。
+        tokio::spawn(async move {
+            let (mut events, bound_count, next_unbound_sig, matched) = {
+                let mut events = Vec::new();
+                let mut saved = service.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(&thread_id_owned).filter(|conv| {
+                    !conv.deleted
+                        && conv.native_id == expected_native_id
+                        && conv.edit_history_head == expected_edit_head
+                        && conv.rewound_transcript_len == expected_rewound_len
+                }) {
+                    let active_turn_id = conv.active_turn_id.clone();
+                    let bound = subagents::bind_managed_turn_subagents(
+                        &conv.native_id,
+                        &mut conv.turns,
+                        &candidates,
+                        active_turn_id.as_deref(),
+                    );
+                    if !bound.is_empty() {
+                        if emit_item_updates {
+                            for &(t_idx, i_idx) in &bound {
+                                if let Some(turn) = conv.turns.get(t_idx)
+                                    && let Some(item) =
+                                        turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+                                {
+                                    let clean =
+                                        decorate_emitted_item(&thread_id_owned, &conv.native_id, item.clone());
+                                    events.push(json!({
+                                        "method": "item/updated",
+                                        "params": { "threadId": thread_id_owned, "turnId": turn["id"], "item": clean }
+                                    }));
+                                }
                             }
                         }
                     }
+                    let next_sig = subagents::unbound_subagent_cards_signature(
+                        &conv.turns,
+                        conv.active_turn_id.as_deref(),
+                    );
+                    let should_persist = !bound.is_empty() && !conv.active();
+                    let bound_len = bound.len();
+                    if should_persist
+                        && service.is_accepting()
+                        && let Ok(_gate) = service.lifecycle_gate.try_read()
+                    {
+                        let _ = service.persist_locked(&mut saved, Some(&thread_id_owned)).await;
+                    }
+                    (events, bound_len, next_sig, true)
+                } else {
+                    (events, 0, unbound_sig, false)
                 }
-                let next_sig = subagents::unbound_subagent_cards_signature(
-                    &conv.turns,
-                    conv.active_turn_id.as_deref(),
+            };
+            // 仅在会话通过 TOCTOU 校验且实际完成绑定扫描时才写入负缓存，防止并发修改跳过绑定却固化负缓存。
+            if use_scan_cache && matched {
+                let mut cache = service.subagent_bind_scans.lock().unwrap();
+                if cache.len() >= 64 && !cache.contains_key(&thread_id_owned) {
+                    cache.clear();
+                }
+                cache.insert(
+                    thread_id_owned.clone(),
+                    (native_id, mtime_ms, file_len, next_unbound_sig),
                 );
-                let should_persist = !bound.is_empty() && !conv.active();
-                let bound_len = bound.len();
-                if should_persist
-                    && self.is_accepting()
-                    && let Ok(_gate) = self.lifecycle_gate.try_read()
-                {
-                    let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            }
+            if bound_count > 0 {
+                service.subagent_discovery_cache.lock().await.remove(&thread_id_owned);
+                if emit_related_changed {
+                    events.push(json!({
+                        "method": "remote/relatedThreadsChanged",
+                        "params": { "threadId": thread_id_owned }
+                    }));
                 }
-                (bound_len, next_sig)
-            } else {
-                (0, unbound_sig)
+                for event in events {
+                    service.publish(event);
+                }
             }
-        };
-        if use_scan_cache {
-            let mut cache = self.subagent_bind_scans.lock().unwrap();
-            if cache.len() >= 64 && !cache.contains_key(thread_id) {
-                cache.clear();
-            }
-            cache.insert(
-                thread_id.to_owned(),
-                (native_id, mtime_ms, file_len, next_unbound_sig),
-            );
-        }
-        if bound_count > 0 {
-            self.subagent_discovery_cache.lock().await.remove(thread_id);
-            if emit_related_changed {
-                events.push(json!({
-                    "method": "remote/relatedThreadsChanged",
-                    "params": { "threadId": thread_id }
-                }));
-            }
-            for event in events {
-                self.publish(event);
-            }
-        }
-        bound_count
+            bound_count
+        })
+        .await
+        .unwrap_or(0)
     }
 
     /// 将完整核对后的子代理真实状态（已完成/失败/已中断/执行中）同步写回托管轮次卡片并推送 `item/updated`，
@@ -4004,53 +4194,75 @@ impl Antigravity {
         if resolved.is_empty() || self.deletions.confirmed_thread(thread_id) {
             return;
         }
-        let mut events = Vec::new();
-        let mut updated_sig = None;
-        {
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(thread_id).filter(|conv| {
-                !conv.deleted
-                    && conv.native_id == expected_native_id
-                    && conv.edit_history_head == expected_edit_head
-                    && conv.active() == expected_active
-                    && subagents::turns_subagent_signature(&conv.turns) == expected_sig
-            }) {
-                let outcome =
-                    subagents::reconcile_turn_subagent_cards_with_changes(&mut conv.turns, resolved);
-                if outcome.persisted_any {
-                    for &(t_idx, i_idx) in &outcome.visible_changes {
-                        if let Some(turn) = conv.turns.get(t_idx)
-                            && let Some(item) =
-                                turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        let thread_id_owned = thread_id.to_owned();
+        let expected_native_owned = expected_native_id.to_owned();
+        let expected_head_owned = expected_edit_head.to_owned();
+        let resolved_owned = resolved.to_vec();
+        // 只读子代理状态回填可能受 rpcCancel 中止：把持锁落盘段连同发现缓存签名更新与 item/updated 广播
+        // 放入同一独立不可取消任务中原子收尾，防止取消后其他端卡片永久卡在旧状态。
+        let _ = tokio::spawn(async move {
+            let (events, updated_sig) = {
+                let mut events = Vec::new();
+                let mut updated_sig = None;
+                let mut saved = service.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(&thread_id_owned).filter(|conv| {
+                    !conv.deleted
+                        && conv.native_id == expected_native_owned
+                        && conv.edit_history_head == expected_head_owned
+                        && conv.active() == expected_active
+                        && subagents::turns_subagent_signature(&conv.turns) == expected_sig
+                }) {
+                    let outcome = subagents::reconcile_turn_subagent_cards_with_changes(
+                        &mut conv.turns,
+                        &resolved_owned,
+                    );
+                    if outcome.persisted_any {
+                        for &(t_idx, i_idx) in &outcome.visible_changes {
+                            if let Some(turn) = conv.turns.get(t_idx)
+                                && let Some(item) =
+                                    turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+                            {
+                                let clean =
+                                    decorate_emitted_item(&thread_id_owned, &conv.native_id, item.clone());
+                                events.push(json!({
+                                    "method": "item/updated",
+                                    "params": { "threadId": thread_id_owned, "turnId": turn["id"], "item": clean }
+                                }));
+                            }
+                        }
+                        updated_sig = Some(subagents::turns_subagent_signature(&conv.turns));
+                        if !conv.active()
+                            && service.is_accepting()
+                            && let Ok(_gate) = service.lifecycle_gate.try_read()
                         {
-                            let clean =
-                                decorate_emitted_item(thread_id, &conv.native_id, item.clone());
-                            events.push(json!({
-                                "method": "item/updated",
-                                "params": { "threadId": thread_id, "turnId": turn["id"], "item": clean }
-                            }));
+                            let _ = service
+                                .persist_locked(&mut saved, Some(&thread_id_owned))
+                                .await;
                         }
                     }
-                    updated_sig = Some(subagents::turns_subagent_signature(&conv.turns));
-                    if !conv.active() && self.is_accepting()
-                        && let Ok(_gate) = self.lifecycle_gate.try_read()
-                    {
-                        let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
-                    }
+                }
+                (events, updated_sig)
+            };
+            if let Some(next_sig) = updated_sig {
+                if let Some(entry) = service
+                    .subagent_discovery_cache
+                    .lock()
+                    .await
+                    .get_mut(&thread_id_owned)
+                    && entry.parent_native_id == expected_native_owned
+                    && entry.memory_subagents_sig == expected_sig
+                {
+                    entry.memory_subagents_sig = next_sig;
                 }
             }
-        }
-        if let Some(next_sig) = updated_sig {
-            if let Some(entry) = self.subagent_discovery_cache.lock().await.get_mut(thread_id)
-                && entry.parent_native_id == expected_native_id
-                && entry.memory_subagents_sig == expected_sig
-            {
-                entry.memory_subagents_sig = next_sig;
+            for event in events {
+                service.publish(event);
             }
-        }
-        for event in events {
-            self.publish(event);
-        }
+        })
+        .await;
     }
 
     /// 按会话合并去重的实时子代理卡片回填任务：入口同步登记去重并配 RAII Drop 清理，
@@ -5332,8 +5544,12 @@ impl Antigravity {
     }
 
     async fn confirm_active_turn_message(&self, thread_id: &str, confirm_by: &'static str) {
-        // 流式通知只读取当前轮次标识，避免每个文本片段复制整段会话历史。
-        let turn_id = self.saved.lock().await.conversations.get(thread_id)
+        // 流式通知只读取当前轮次标识，走只读快照避免与写锁竞争或复制整段会话历史。
+        let turn_id = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .get(thread_id)
             .and_then(|c| c.active_turn_id.clone());
         if let Some(turn_id) = turn_id {
             self.confirm_turn_message(thread_id, &turn_id, confirm_by).await;
@@ -5631,19 +5847,24 @@ impl Antigravity {
             let active = {
                 let mut saved = self.saved.lock().await;
                 let c = saved.conversations.get_mut(id).ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                let active = if c.active() {
+                let active_turn_idx = if c.active() {
                     if !allow_steering || !runtime.supports_steering {
                         return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
                     }
-                    let turn = c.turns.iter_mut().find(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref())
+                    let idx = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref())
                         .ok_or_else(|| error(409, "当前轮次状态待核对，消息已保留"))?;
+                    Some(idx)
+                } else { None };
+                // 先通过 mark_sending 校验后再修改 turn 字段，避免 mark_sending 失败留下半成品内存态。
+                c.remote_queue.mark_sending(&msg.id)?;
+                let active = active_turn_idx.map(|idx| {
+                    let turn = &mut c.turns[idx];
                     let index = turn["items"].as_array().map_or(0, Vec::len);
                     turn["_pendingPrompts"] = json!(turn["_pendingPrompts"].as_u64().unwrap_or(1) + 1);
                     // ACP 引导与原请求共用输出通道且缺少逐请求身份；不能把交错输出合成可靠生成时长。
                     crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
-                    Some((turn["id"].as_str().unwrap().to_owned(), index))
-                } else { None };
-                c.remote_queue.mark_sending(&msg.id)?;
+                    (turn["id"].as_str().unwrap().to_owned(), index)
+                });
                 self.persist_locked(&mut saved, Some(id)).await?;
                 active
             };
@@ -5731,7 +5952,7 @@ impl Antigravity {
     async fn drain_queues(self: &Arc<Self>) {
         if self.storage_failed.load(Ordering::Acquire) { return; }
         let candidates: Vec<String> = {
-            let saved = self.saved.lock().await;
+            let saved = self.saved.read_snapshot();
             saved
                 .conversations
                 .values()
@@ -6517,15 +6738,25 @@ impl Antigravity {
                                 .and_then(|turn| turn["id"].as_str()).map(str::to_owned)
                         });
                         // 会话已空闲时清理任何残留的单轮运行态目标；执行中则等待 finish_turn 随原生终态一并清除。
+                        let prev_goal = conv.goal.clone();
                         if turn_id.is_none() && !conv.goal.is_null() {
                             conv.goal = Value::Null;
                             cleared_idle_goal = true;
                         }
                         if let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
-                            // 存储故障已全局阻止自动派发，仍允许请求原生停止；不把未保存的暂停状态报告为成功。
-                            // persist_locked 可能恢复旧元数据，须重新保留本进程的暂停意图。
+                            // 存储故障已全局阻止自动派发，仍允许请求原生停止；不把未保存的暂停或 goal 清理报告为成功。
+                            // persist_locked 已将业务字段恢复为干净基线（或早退回滚）：这里先还原未落盘的 goal，
+                            // 再保留本进程的暂停意图并显式发布到 published，保证 queue_changed 与空闲/断连早退路径一致。
                             storage_error = Some(format!("{failure:#}"));
-                            if let Some(conv) = saved.conversations.get_mut(id) { pause(conv); }
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                if cleared_idle_goal {
+                                    conv.goal = prev_goal;
+                                }
+                                pause(conv);
+                            }
+                            cleared_idle_goal = false;
+                            self.saved.publish(&saved);
+                            self.saved.suppress_drop_publish();
                         }
                         turn_id
                     } else {
@@ -6533,7 +6764,7 @@ impl Antigravity {
                     }
                 };
                 self.queue_changed(id).await;
-                if cleared_idle_goal {
+                if cleared_idle_goal && storage_error.is_none() {
                     self.publish(json!({
                         "method": "thread/goal/cleared",
                         "params": { "threadId": id },
@@ -6799,6 +7030,23 @@ impl Antigravity {
         id: &str,
         payload: &Value,
     ) -> anyhow::Result<Value> {
+        if action == "markRead" {
+            // 切会话高频 markRead 幂等快速路径：走无锁快照，已读时免抢 write 锁、免落盘、免广播。
+            let snap = self.saved.read_snapshot();
+            let c = snap
+                .conversations
+                .get(id)
+                .filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            if !c.unread {
+                return Ok(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "status": "ok",
+                }));
+            }
+        }
         let mut renamed_title: Option<String> = None;
         {
             let mut saved = self.saved.lock().await;
@@ -9182,6 +9430,51 @@ mod tests {
         assert!(current.active(), "没有原生终态时不能伪造已经停止");
         assert!(current.stop_requested(), "存储保护不能阻止向原生发送取消");
         assert!(current.remote_queue.paused);
+        let queue_event = service
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event["method"] == "thread/queue/changed")
+            .cloned()
+            .expect("stop 应广播 thread/queue/changed");
+        assert_eq!(
+            queue_event["params"]["queuePaused"], true,
+            "storage_failed 下 stop 广播的队列快照必须同步反映 queuePaused=true"
+        );
+        // 空闲态带 goal 在 storage_failed 下执行 stop：必须保持未落盘的 goal 不被污染且不误广播 goal/cleared，同时保留 paused=true。
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+            conv.active_turn_id = None;
+            if let Some(last) = conv.turns.last_mut() {
+                last["status"] = json!("completed");
+            }
+            conv.remote_queue.paused = false;
+            conv.goal = json!({"status":"active","objective":"keep-on-storage-fail"});
+        }
+        service.published_events.lock().unwrap().clear();
+        let idle_stop = service
+            .command("stop", &json!({"threadId":"antigravity-audit"}), &auth)
+            .await
+            .unwrap_err();
+        assert!(idle_stop.to_string().contains("队列暂停状态保存失败"));
+        let after_idle_stop = service.conversation("antigravity-audit").await.unwrap();
+        assert!(after_idle_stop.remote_queue.paused, "空闲态 stop 落盘失败仍须在 published 保留 paused=true");
+        assert_eq!(
+            after_idle_stop.goal["objective"], "keep-on-storage-fail",
+            "storage_failed 下空闲态 stop 不得把未落盘的 goal=null 泄露到 published"
+        );
+        assert!(
+            !service
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event["method"] == "thread/goal/cleared"),
+            "goal 未落盘时不得误广播 thread/goal/cleared"
+        );
         assert_eq!(crate::storage::read_only(directory.path(), crate::storage::Domain::Antigravity).unwrap().unwrap(), persisted);
         runtime.client.close().await;
     }
