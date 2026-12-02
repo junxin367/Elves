@@ -1,11 +1,13 @@
 """所属 WSL 用户的原生会话删除器。只处理明确 UUID 及原生关联记录，不删除工作区。"""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import uuid
@@ -240,6 +242,73 @@ def agy_rows(root):
     return rows, databases
 
 
+def scan_brain_tree(root_dir, file_counter):
+    hasher = hashlib.sha256()
+    tree_files = 0
+    tree_dirs = 0
+
+    def walk(current_dir, rel_prefix):
+        nonlocal tree_files, tree_dirs
+        tree_dirs += 1
+        rel_bytes = rel_prefix.encode("utf-8")
+        hasher.update(b"D")
+        hasher.update(len(rel_bytes).to_bytes(8, "little"))
+        hasher.update(rel_bytes)
+
+        child_dirs = []
+        child_files = []
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                require("/" not in name and "\\" not in name and name not in (".", ".."), "会话文件名包含非法路径分隔符")
+                require(not entry.is_symlink(), "会话数据包含符号链接，未删除")
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    child_dirs.append((name, entry.path))
+                else:
+                    require(stat.S_ISREG(st.st_mode), "会话目录包含特殊文件")
+                    child_files.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+
+        child_files.sort(key=lambda item: item[0])
+        for name, dev, ino, size, mtime_ns in child_files:
+            file_counter[0] += 1
+            require(file_counter[0] <= 100000, "会话文件数量过多")
+            tree_files += 1
+            child_rel = name if not rel_prefix else rel_prefix + "/" + name
+            child_bytes = child_rel.encode("utf-8")
+            hasher.update(b"F")
+            hasher.update(len(child_bytes).to_bytes(8, "little"))
+            hasher.update(child_bytes)
+            hasher.update(f"{dev}:{ino}:{size}:{mtime_ns}".encode("ascii"))
+
+        child_dirs.sort(key=lambda item: item[0])
+        for name, child_path in child_dirs:
+            child_rel = name if not rel_prefix else rel_prefix + "/" + name
+            walk(child_path, child_rel)
+
+    walk(str(root_dir), "")
+    return {"files": tree_files, "directories": tree_dirs, "sha256": hasher.hexdigest()}
+
+
+def remove_tree_no_follow(target):
+    require(not target.is_symlink(), "会话数据包含符号链接，未删除")
+    if not target.exists():
+        return
+    if not target.is_dir():
+        target.unlink()
+        return
+    with os.scandir(target) as entries:
+        children = list(entries)
+    for entry in children:
+        require(not entry.is_symlink(), "会话数据包含符号链接，未删除")
+        child = Path(entry.path)
+        if entry.is_dir(follow_symlinks=False):
+            remove_tree_no_follow(child)
+        else:
+            child.unlink()
+    target.rmdir()
+
+
 def prepare(backend, root, sid, check_idle=True, extra_ids=None):
     identity(sid)
     normalized_extras = []
@@ -319,8 +388,19 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
             if not idle:
                 busy_ids.append(current)
             require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
-            paths += [product + "/conversations/" + current + ext for ext in (".db", ".db-wal", ".db-shm", ".pb")]
-            paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
+            if check_idle:
+                paths += [product + "/conversations/" + current + ext for ext in (".db", ".db-wal", ".db-shm", ".pb")]
+                paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
+        if not check_idle:
+            # 轻量 discover 跳过数千个 brain/ 文件遍历与大索引解析，仅返回关联范围与忙闲状态。
+            plan = {
+                "backend": backend, "root": str(root), "ids": ids, "paths": [],
+                "indexes": [], "databases": databases, "files": {}, "directories": [],
+                "busyIds": busy_ids, "discoverOnly": True,
+            }
+            if normalized_extras:
+                plan["extraIds"] = normalized_extras
+            return plan
         for product in PRODUCTS:
             for tail, kind in [("jetbox_summaries_proto.pb", "proto"), ("cache/conversation_metadata.json", "json")]:
                 path = safe(root, product + "/" + tail)
@@ -328,25 +408,34 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
                     indexes.append({"path": str(path.relative_to(root)), "kind": kind})
     plan = {"backend": backend, "root": str(root), "ids": ids, "paths": paths,
             "indexes": indexes, "databases": databases, "files": {}, "directories": [], "busyIds": busy_ids}
+    if backend == "antigravity":
+        plan["brainTrees"] = {}
     if normalized_extras:
         plan["extraIds"] = normalized_extras
+    file_counter = [0]
     for relative in paths:
         path = safe(root, relative)
         if not path.exists():
             continue
         if path.is_dir():
-            plan["directories"].append(relative)
-            for child in path.rglob("*"):
-                child = safe(root, str(child.relative_to(root)))
-                if child.is_dir():
-                    plan["directories"].append(str(child.relative_to(root)))
-                else:
-                    require(child.is_file(), "会话目录包含特殊文件")
-                    plan["files"][str(child.relative_to(root))] = stamp(child)
+            if backend == "antigravity":
+                plan["brainTrees"][relative] = scan_brain_tree(path, file_counter)
+            else:
+                plan["directories"].append(relative)
+                for child in path.rglob("*"):
+                    child = safe(root, str(child.relative_to(root)))
+                    if child.is_dir():
+                        plan["directories"].append(str(child.relative_to(root)))
+                    else:
+                        require(child.is_file(), "会话目录包含特殊文件")
+                        file_counter[0] += 1
+                        require(file_counter[0] <= 100000, "会话文件数量过多")
+                        plan["files"][str(child.relative_to(root))] = stamp(child)
         else:
             require(path.is_file(), "会话记录不是普通文件")
+            file_counter[0] += 1
+            require(file_counter[0] <= 100000, "会话文件数量过多")
             plan["files"][relative] = stamp(path)
-    require(len(plan["files"]) <= 100000, "会话文件数量过多")
     for index in indexes:
         path = safe(root, index["path"])
         filter_index(index["kind"], read(path), ids)  # 全部解析成功后才允许进入删除阶段。
@@ -371,6 +460,9 @@ def holders(root, plan, executable=None):
         # Claude 原生进程登记是会话持有者来源；不能把 systemd 等非客户端的不可读 fd 当成会话占用。
         return
     targets = {str(safe(root, rel)) for rel in plan["files"]}
+    brain_roots = [str(safe(root, rel)) for rel in plan.get("brainTrees", {})]
+    brain_exact = set(brain_roots)
+    brain_prefixes = tuple(item + "/" for item in brain_roots)
     for process in Path("/proc").iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
@@ -384,15 +476,19 @@ def holders(root, plan, executable=None):
                 continue
             for fd in (process / "fd").iterdir():
                 try:
-                    if os.readlink(fd) in targets:
+                    target = os.readlink(fd)
+                    if target.startswith("/"):
+                        target = os.path.realpath(target)
+                    if target in targets or target in brain_exact or target.startswith(brain_prefixes):
                         raise RuntimeError("会话文件仍被其他进程持有，未删除")
-                except FileNotFoundError:
+                except OSError:
                     pass
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
             pass
 
 
 def verify(root, plan):
+    require(not plan.get("discoverOnly"), "仅发现计划不能用于删除结果核对")
     if any(safe(root, path).exists() for path in plan["paths"]):
         return False
     for relative in plan["databases"]:
@@ -417,6 +513,7 @@ def verify(root, plan):
 
 
 def execute(root, plan, progress, executable=None):
+    require(not plan.get("discoverOnly"), "删除计划未完整准备，本次未删除")
     current = prepare(plan["backend"], root, plan["ids"][0], True, plan.get("extraIds") or [])
     require(current == plan, "删除前会话数据已变化，本次未删除")
     holders(root, plan, executable)
@@ -497,6 +594,8 @@ def execute(root, plan, progress, executable=None):
                     side = safe(root, relative)
                     if side.exists():
                         side.unlink()
+        for relative in plan.get("brainTrees", {}):
+            remove_tree_no_follow(safe(root, relative))
         for relative in sorted(plan["directories"], key=lambda p: len(Path(p).parts), reverse=True):
             safe(root, relative).rmdir()
     require(verify(root, plan), "删除后的原生会话数据核对未通过")

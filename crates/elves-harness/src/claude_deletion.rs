@@ -100,7 +100,8 @@ impl Claude {
         };
         authorization.check().await?;
         self.deletions
-            .save(record.clone())
+            .save_async(record.clone())
+            .await
             .map_err(|e| error(503, &format!("无法保存删除意图，本次未删除：{e}")))?;
         let reply = permanent::wsl(
             &c.config.distribution,
@@ -112,7 +113,8 @@ impl Claude {
         if reply["ok"] != true || reply["deleted"] != true {
             if reply["changed"] == false {
                 self.deletions
-                    .remove_unsent(&c.id)
+                    .remove_unsent_async(&c.id)
+                    .await
                     .map_err(|e| permanent::unknown(e.to_string()))?;
                 return Err(error(
                     409,
@@ -124,8 +126,10 @@ impl Claude {
             ));
         }
         record.state = "deleted".into();
+        record.plan = Value::Null;
         self.deletions
-            .save(record.clone())
+            .save_async(record.clone())
+            .await
             .map_err(|e| permanent::unknown(e.to_string()))?;
         Ok(self.finish_permanent_deletion(record).await)
     }
@@ -173,7 +177,8 @@ impl Claude {
         let mut partial = !saved;
         if !partial {
             record.state = "cleaned".into();
-            partial = self.deletions.save(record.clone()).is_err();
+            record.plan = Value::Null;
+            partial = self.deletions.save_async(record.clone()).await.is_err();
         }
         permanent::result(&record.thread_id, partial)
     }
@@ -200,7 +205,8 @@ impl Claude {
                 ));
             }
             record.state = "deleted".into();
-            self.deletions.save(record.clone())?;
+            record.plan = Value::Null;
+            self.deletions.save_async(record.clone()).await?;
         }
         Ok(self.finish_permanent_deletion(record).await)
     }

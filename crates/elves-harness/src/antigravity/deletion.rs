@@ -94,9 +94,12 @@ impl Antigravity {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        let total_started = Instant::now();
         self.deletion_idle(c).await?;
         // 先只读发现关联范围；本服务已确认空闲的 CLI 尚未退出时，磁盘状态可能尚未刷新。
+        let discover_started = Instant::now();
         let initial = self.deletion_plan(c, false).await?;
+        let discover_ms = discover_started.elapsed().as_millis() as u64;
         let native_ids = permanent::ids(&initial)?;
         for id in &native_ids {
             self.deletions.barrier(&c.config.instance_id(), id)?;
@@ -132,10 +135,12 @@ impl Antigravity {
         }
         // 与本实例的定时 session/list 发现互斥（保持 conv_lock -> discover:<inst_id> 锁顺序避免死锁），
         // 避免删除准备与落盘期间被后台 session/list 并发改写索引或短暂打开原生 .db。
+        let lock_wait_started = Instant::now();
         let discovery_gate = self
             .lock(&format!("discover:{}", c.config.instance_id()))
             .await;
         let _discovery_guard = discovery_gate.lock().await;
+        let discover_lock_wait_ms = lock_wait_started.elapsed().as_millis() as u64;
         let owned: HashSet<String> = {
             let runtimes = self.runtimes.lock().await;
             affected
@@ -164,6 +169,7 @@ impl Antigravity {
             ));
         }
         // 只关闭本服务持有、已确认空闲的连接。关闭失败不进入历史删除；不使用官方 clean 的工作区清理副作用。
+        let close_started = Instant::now();
         for child in &affected {
             let runtime = self.runtimes.lock().await.get(&child.id).cloned();
             if let Some(runtime) = runtime {
@@ -192,7 +198,10 @@ impl Antigravity {
                 self.runtimes.lock().await.remove(&child.id);
             }
         }
+        let close_idle_ms = close_started.elapsed().as_millis() as u64;
+        let prepare_started = Instant::now();
         let plan = self.deletion_plan(c, true).await?;
+        let prepare_ms = prepare_started.elapsed().as_millis() as u64;
         if permanent::ids(&plan)? != native_ids {
             return Err(error(409, "关联子会话范围已变化，本次未删除，请重新核对"));
         }
@@ -200,6 +209,7 @@ impl Antigravity {
             self.deletion_idle(&self.conversation(&child.id).await?)
                 .await?;
         }
+        let native_id_count = native_ids.len();
         let mut record = Record {
             thread_id: c.id.clone(),
             instance_id: c.config.instance_id(),
@@ -214,19 +224,28 @@ impl Antigravity {
         };
         authorization.check().await?;
         self.deletions
-            .save(record.clone())
+            .save_async(record.clone())
+            .await
             .map_err(|e| error(503, format!("无法保存删除意图，本次未删除：{e}")))?;
+        let execute_started = Instant::now();
         let reply = self
             .native_delete_call(
                 &c.config,
-                json!({"backend":"antigravity","action":"delete","plan":record.plan}),
+                json!({
+                    "backend": "antigravity",
+                    "action": "delete",
+                    "plan": record.plan,
+                    "deferTrashCleanup": c.config.is_local(),
+                }),
             )
             .await
             .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?;
+        let execute_ms = execute_started.elapsed().as_millis() as u64;
         if reply["ok"] != true || reply["deleted"] != true {
             if reply["changed"] == false {
                 self.deletions
-                    .remove_unsent(&c.id)
+                    .remove_unsent_async(&c.id)
+                    .await
                     .map_err(|e| permanent::unknown(e.to_string()))?;
                 return Err(error(
                     409,
@@ -237,11 +256,33 @@ impl Antigravity {
                 reply["message"].as_str().unwrap_or("原生删除结果未知"),
             ));
         }
+        let deferred_trash = reply["deferredTrash"] == true;
         record.state = "deleted".into();
+        record.plan = Value::Null;
         self.deletions
-            .save(record.clone())
+            .save_async(record.clone())
+            .await
             .map_err(|e| permanent::unknown(e.to_string()))?;
-        Ok(self.finish_permanent_deletion(record).await)
+        let finish_started = Instant::now();
+        let result = self.finish_permanent_deletion(record).await;
+        let finish_ms = finish_started.elapsed().as_millis() as u64;
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "antigravity.permanent_deletion_timing",
+            json!({
+                "threadId": c.id,
+                "instanceId": c.config.instance_id(),
+                "nativeIdCount": native_id_count,
+                "discoverMs": discover_ms,
+                "discoverLockWaitMs": discover_lock_wait_ms,
+                "closeIdleMs": close_idle_ms,
+                "prepareMs": prepare_ms,
+                "executeMs": execute_ms,
+                "finishMs": finish_ms,
+                "totalMs": total_started.elapsed().as_millis() as u64,
+                "deferredTrash": deferred_trash,
+            }),
+        );
+        Ok(result)
     }
 
     async fn finish_permanent_deletion(&self, mut record: Record) -> Value {
@@ -286,7 +327,8 @@ impl Antigravity {
         }
         if !partial {
             record.state = "cleaned".into();
-            partial = self.deletions.save(record.clone()).is_err();
+            record.plan = Value::Null;
+            partial = self.deletions.save_async(record.clone()).await.is_err();
         }
         permanent::result(&record.thread_id, partial)
     }
@@ -312,7 +354,8 @@ impl Antigravity {
                 ));
             }
             record.state = "deleted".into();
-            self.deletions.save(record.clone())?;
+            record.plan = Value::Null;
+            self.deletions.save_async(record.clone()).await?;
         }
         Ok(self.finish_permanent_deletion(record).await)
     }

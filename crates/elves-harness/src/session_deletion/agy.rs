@@ -4,15 +4,26 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::{OnceLock, mpsc},
+    time::{Duration, UNIX_EPOCH},
 };
 
 const PRODUCTS: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 const MAX_WAL_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_FILES: usize = 100_000;
+const TRASH_ROOT_DIR: &str = ".elves-deleting";
+// 低于该阈值的文件数同步删除仅耗时数毫秒，直接当场清完不留后台任务；
+// 达到该阈值（如含大量 steps/logs 的会话或子会话树）且调用方允许异步清理时，
+// 在核心索引/数据库与原子隔离全部确认后移交单通道后台线程清扫，避免阻塞删除请求 5–12 秒。
+const DEFER_TRASH_FILE_THRESHOLD: usize = 64;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
@@ -26,18 +37,33 @@ struct Index {
     stamp: Stamp,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TreeDigest {
+    files: usize,
+    directories: usize,
+    sha256: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Plan {
     root: PathBuf,
     ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "extraIds")]
     extra_ids: Vec<String>,
+    #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
     files: BTreeMap<String, Stamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "brainTrees")]
+    brain_trees: BTreeMap<String, TreeDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     directories: Vec<String>,
+    #[serde(default)]
     indexes: Vec<Index>,
+    #[serde(default)]
     databases: Vec<String>,
     #[serde(rename = "busyIds")]
     busy_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false", rename = "discoverOnly")]
+    discover_only: bool,
 }
 
 fn identity(id: &str) -> anyhow::Result<()> {
@@ -312,6 +338,7 @@ fn fields(bytes: &[u8]) -> anyhow::Result<Vec<(u64, u64, &[u8], &[u8])>> {
 }
 
 fn filter_index(kind: &str, bytes: &[u8], ids: &[String]) -> anyhow::Result<Vec<u8>> {
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     if kind == "proto" {
         let mut output = Vec::new();
         let mut seen = BTreeSet::new();
@@ -328,7 +355,7 @@ fn filter_index(kind: &str, bytes: &[u8], ids: &[String]) -> anyhow::Result<Vec<
                 "原生摘要身份不明确"
             );
             // 保留其他 map entry 的原始字节，不重编码其他会话或未知字段。
-            if !ids.iter().any(|id| id == keys[0]) {
+            if !id_set.contains(keys[0]) {
                 output.extend_from_slice(raw);
             }
         }
@@ -338,7 +365,7 @@ fn filter_index(kind: &str, bytes: &[u8], ids: &[String]) -> anyhow::Result<Vec<
     let rows = value["conversations"]
         .as_object_mut()
         .context("原生会话缓存格式无效")?;
-    rows.retain(|id, _| !ids.contains(id));
+    rows.retain(|id, _| !id_set.contains(id.as_str()));
     Ok(serde_json::to_vec(&value)?)
 }
 
@@ -394,35 +421,288 @@ fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)
     Ok((rows, databases))
 }
 
-fn collect(root: &Path, relative: &str, plan: &mut Plan) -> anyhow::Result<()> {
-    let path = safe(root, relative)?;
-    if !path.try_exists()? {
-        return Ok(());
+#[cfg(windows)]
+fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<TreeDigest> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
+            FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+        },
+    };
+    use windows::core::PCWSTR;
+
+    struct SearchHandle(HANDLE);
+    impl Drop for SearchHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_invalid() {
+                unsafe {
+                    let _ = FindClose(self.0);
+                }
+            }
+        }
     }
-    if path.is_dir() {
-        plan.directories.push(relative.to_owned());
-        let mut children = fs::read_dir(&path)?.collect::<Result<Vec<_>, _>>()?;
-        children.sort_by_key(|entry| entry.file_name());
-        for child in children {
-            let name = child
+
+    fn walk(
+        dir: &Path,
+        rel_prefix: &str,
+        hasher: &mut Sha256,
+        tree_files: &mut usize,
+        tree_dirs: &mut usize,
+        total_files: &mut usize,
+    ) -> anyhow::Result<()> {
+        *tree_dirs += 1;
+        hasher.update(b"D");
+        hasher.update((rel_prefix.len() as u64).to_le_bytes());
+        hasher.update(rel_prefix.as_bytes());
+
+        let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if pattern.last().copied() != Some('\\' as u16) {
+            pattern.push('\\' as u16);
+        }
+        pattern.push('*' as u16);
+        pattern.push(0);
+
+        let mut data = WIN32_FIND_DATAW::default();
+        let raw = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&mut data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let handle = match raw {
+            Ok(h) => SearchHandle(h),
+            Err(err) if err.code() == ERROR_FILE_NOT_FOUND.into() => return Ok(()),
+            Err(err) => return Err(anyhow::Error::new(err).context("无法扫描会话目录")),
+        };
+
+        let mut child_dirs: Vec<String> = Vec::new();
+        let mut child_files: Vec<(String, u64, u64)> = Vec::new();
+
+        loop {
+            let name_len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name = String::from_utf16(&data.cFileName[..name_len])
+                .map_err(|_| anyhow::anyhow!("会话文件名编码无效"))?;
+            if name != "." && name != ".." {
+                ensure!(
+                    !name.contains('/') && !name.contains('\\'),
+                    "会话文件名包含非法路径分隔符"
+                );
+                let attrs = data.dwFileAttributes;
+                ensure!(
+                    attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                    "会话数据包含链接或重解析点，未删除"
+                );
+                ensure!(
+                    attrs & FILE_ATTRIBUTE_DEVICE.0 == 0,
+                    "会话记录不是可清理的普通文件"
+                );
+                if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                    child_dirs.push(name);
+                } else {
+                    ensure!(
+                        attrs & FILE_ATTRIBUTE_READONLY.0 == 0,
+                        "会话记录不是可清理的普通文件"
+                    );
+                    let len = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                    let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                        | (data.ftLastWriteTime.dwLowDateTime as u64);
+                    child_files.push((name, len, ft));
+                }
+            }
+            if let Err(err) = unsafe { FindNextFileW(handle.0, &mut data) } {
+                if err.code() == ERROR_NO_MORE_FILES.into() {
+                    break;
+                }
+                return Err(anyhow::Error::new(err).context("无法继续扫描会话目录"));
+            }
+        }
+        // 先关闭当前目录枚举句柄再向下递归，保持同时打开句柄数为 O(1)。
+        drop(handle);
+
+        child_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, len, ft) in child_files {
+            *total_files += 1;
+            ensure!(*total_files < MAX_FILES, "会话文件数量过多");
+            *tree_files += 1;
+            let child_rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            hasher.update(b"F");
+            hasher.update((child_rel.len() as u64).to_le_bytes());
+            hasher.update(child_rel.as_bytes());
+            hasher.update(len.to_le_bytes());
+            hasher.update(ft.to_le_bytes());
+        }
+
+        child_dirs.sort_unstable();
+        for name in child_dirs {
+            let child_path = dir.join(&name);
+            let child_rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            walk(
+                &child_path,
+                &child_rel,
+                hasher,
+                tree_files,
+                tree_dirs,
+                total_files,
+            )?;
+        }
+        Ok(())
+    }
+
+    let mut hasher = Sha256::new();
+    let mut tree_files = 0usize;
+    let mut tree_dirs = 0usize;
+    walk(
+        root_dir,
+        "",
+        &mut hasher,
+        &mut tree_files,
+        &mut tree_dirs,
+        total_files,
+    )?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(TreeDigest {
+        files: tree_files,
+        directories: tree_dirs,
+        sha256: hex,
+    })
+}
+
+#[cfg(not(windows))]
+fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<TreeDigest> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    fn walk(
+        dir: &Path,
+        rel_prefix: &str,
+        hasher: &mut Sha256,
+        tree_files: &mut usize,
+        tree_dirs: &mut usize,
+        total_files: &mut usize,
+    ) -> anyhow::Result<()> {
+        *tree_dirs += 1;
+        hasher.update(b"D");
+        hasher.update((rel_prefix.len() as u64).to_le_bytes());
+        hasher.update(rel_prefix.as_bytes());
+
+        let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut child_dirs = Vec::new();
+        for entry in entries {
+            let name = entry
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("会话文件名编码无效"))?;
-            collect(root, &format!("{relative}/{name}"), plan)?;
+            ensure!(
+                !name.contains('/') && !name.contains('\\'),
+                "会话文件名包含非法路径分隔符"
+            );
+            let child_path = entry.path();
+            let meta = fs::symlink_metadata(&child_path)?;
+            ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+            let child_rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if meta.is_dir() {
+                child_dirs.push((child_path, child_rel));
+            } else {
+                ensure!(
+                    meta.is_file() && !meta.permissions().readonly(),
+                    "会话记录不是可清理的普通文件"
+                );
+                *total_files += 1;
+                ensure!(*total_files < MAX_FILES, "会话文件数量过多");
+                *tree_files += 1;
+                let s = stamp_meta(&meta)?;
+                hasher.update(b"F");
+                hasher.update((child_rel.len() as u64).to_le_bytes());
+                hasher.update(child_rel.as_bytes());
+                hasher.update(s.len.to_le_bytes());
+                hasher.update(s.modified.to_le_bytes());
+            }
         }
-    } else {
-        let meta = fs::metadata(&path)?;
-        ensure!(
-            meta.is_file() && !meta.permissions().readonly(),
-            "会话记录不是可清理的普通文件"
-        );
-        ensure!(plan.files.len() < 100000, "会话文件数量过多");
-        plan.files.insert(relative.to_owned(), stamp(&path)?);
+        for (child_path, child_rel) in child_dirs {
+            walk(
+                &child_path,
+                &child_rel,
+                hasher,
+                tree_files,
+                tree_dirs,
+                total_files,
+            )?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    let mut hasher = Sha256::new();
+    let mut tree_files = 0usize;
+    let mut tree_dirs = 0usize;
+    walk(
+        root_dir,
+        "",
+        &mut hasher,
+        &mut tree_files,
+        &mut tree_dirs,
+        total_files,
+    )?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(TreeDigest {
+        files: tree_files,
+        directories: tree_dirs,
+        sha256: hex,
+    })
 }
 
-fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> anyhow::Result<Plan> {
+struct Scope {
+    root: PathBuf,
+    ids: Vec<String>,
+    extra_ids: Vec<String>,
+    paths: Vec<String>,
+    databases: Vec<String>,
+    indexes: Vec<Index>,
+    busy_ids: Vec<String>,
+}
+
+/// 解析关联会话范围与忙闲状态；`include_indexes = false` 用于轻量 `discover`，
+/// 跳过数千个 `brain/` 文件的扫描与摘要索引预解析，消除删前重复全树遍历。
+fn resolve_scope(
+    root: &Path,
+    id: &str,
+    extra_ids: &[String],
+    check_idle: bool,
+    include_indexes: bool,
+) -> anyhow::Result<Scope> {
     identity(id)?;
     let mut normalized_extras = Vec::new();
     for extra in extra_ids {
@@ -490,17 +770,8 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
         }
         cursor += 1;
     }
-    let mut plan = Plan {
-        root: root.clone(),
-        ids: ids.clone(),
-        extra_ids: normalized_extras,
-        paths: vec![],
-        files: BTreeMap::new(),
-        directories: vec![],
-        indexes: vec![],
-        databases,
-        busy_ids: Vec::new(),
-    };
+    let mut paths = Vec::new();
+    let mut busy_ids = Vec::new();
     for id in &ids {
         let mut owners = Vec::new();
         for product in PRODUCTS {
@@ -513,12 +784,18 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
         ensure!(owners.len() == 1, "无法唯一定位原生会话数据目录");
         let product = owners[0];
         let copies = &rows[id];
-        let row = copies.iter().find(|row| row.product == product)
+        let row = copies
+            .iter()
+            .find(|row| row.product == product)
             .context("原生会话所属目录缺少索引，无法确认状态，本次未删除")?;
-        ensure!(row.source.is_empty() || row.source == product,
-            "原生会话所属目录与索引归属不符，本次未删除");
-        ensure!(copies.iter().all(|copy| copy.parent == row.parent),
-            "目标或关联子会话的父子关联索引互相冲突，本次未删除");
+        ensure!(
+            row.source.is_empty() || row.source == product,
+            "原生会话所属目录与索引归属不符，本次未删除"
+        );
+        ensure!(
+            copies.iter().all(|copy| copy.parent == row.parent),
+            "目标或关联子会话的父子关联索引互相冲突，本次未删除"
+        );
         // 只对本次删除范围校验关联；执行状态以实际数据所属目录为基础，
         // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据；
         // 若所属目录自身因原生 `ListConversations` 同步而为空状态且已有步数，则必须经原生 `.db` 占用锁与 `steps` 终态联合核验。
@@ -531,34 +808,100 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
                     && (row.steps == 0 || native_db_idle(&root, product, id)));
         let idle = owner_idle && replicas_clean;
         if !idle {
-            plan.busy_ids.push(id.clone());
+            busy_ids.push(id.clone());
         }
         ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
-        for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
-            plan.paths
-                .push(format!("{product}/conversations/{id}{suffix}"));
-        }
-        plan.paths.push(format!("{product}/brain/{id}"));
-        plan.paths.push(format!("{product}/annotations/{id}.pbtxt"));
-    }
-    for relative in plan.paths.clone() {
-        collect(&root, &relative, &mut plan)?;
-    }
-    for product in PRODUCTS {
-        for (tail, kind) in [
-            ("jetbox_summaries_proto.pb", "proto"),
-            ("cache/conversation_metadata.json", "json"),
-        ] {
-            let relative = format!("{product}/{tail}");
-            let path = safe(&root, &relative)?;
-            if path.try_exists()? {
-                filter_index(kind, &read(&path)?, &ids)?;
-                plan.indexes.push(Index {
-                    path: relative,
-                    kind: kind.into(),
-                    stamp: stamp(&path)?,
-                });
+        if include_indexes {
+            for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
+                paths.push(format!("{product}/conversations/{id}{suffix}"));
             }
+            paths.push(format!("{product}/brain/{id}"));
+            paths.push(format!("{product}/annotations/{id}.pbtxt"));
+        }
+    }
+    let mut indexes = Vec::new();
+    if include_indexes {
+        for product in PRODUCTS {
+            for (tail, kind) in [
+                ("jetbox_summaries_proto.pb", "proto"),
+                ("cache/conversation_metadata.json", "json"),
+            ] {
+                let relative = format!("{product}/{tail}");
+                let path = safe(&root, &relative)?;
+                if path.try_exists()? {
+                    filter_index(kind, &read(&path)?, &ids)?;
+                    indexes.push(Index {
+                        path: relative,
+                        kind: kind.into(),
+                        stamp: stamp(&path)?,
+                    });
+                }
+            }
+        }
+    }
+    Ok(Scope {
+        root,
+        ids,
+        extra_ids: normalized_extras,
+        paths,
+        databases,
+        indexes,
+        busy_ids,
+    })
+}
+
+fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> anyhow::Result<Plan> {
+    if !check_idle {
+        // 轻量 discover 仅需返回 ids/busyIds/databases，不扫描 brain 目录或解析大索引；
+        // discover_only=true 会阻止该计划直接进入 execute()。
+        let scope = resolve_scope(root, id, extra_ids, false, false)?;
+        return Ok(Plan {
+            root: scope.root,
+            ids: scope.ids,
+            extra_ids: scope.extra_ids,
+            paths: Vec::new(),
+            files: BTreeMap::new(),
+            brain_trees: BTreeMap::new(),
+            directories: Vec::new(),
+            indexes: Vec::new(),
+            databases: scope.databases,
+            busy_ids: scope.busy_ids,
+            discover_only: true,
+        });
+    }
+    let scope = resolve_scope(root, id, extra_ids, true, true)?;
+    let mut plan = Plan {
+        root: scope.root.clone(),
+        ids: scope.ids,
+        extra_ids: scope.extra_ids,
+        paths: scope.paths.clone(),
+        files: BTreeMap::new(),
+        brain_trees: BTreeMap::new(),
+        directories: Vec::new(),
+        indexes: scope.indexes,
+        databases: scope.databases,
+        busy_ids: scope.busy_ids,
+        discover_only: false,
+    };
+    let mut total_files = 0usize;
+    for relative in &scope.paths {
+        let path = safe(&plan.root, relative)?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+        if meta.is_dir() {
+            let digest = scan_brain_tree(&path, &mut total_files)?;
+            plan.brain_trees.insert(relative.clone(), digest);
+        } else {
+            ensure!(
+                meta.is_file() && !meta.permissions().readonly(),
+                "会话记录不是可清理的普通文件"
+            );
+            total_files += 1;
+            ensure!(total_files < MAX_FILES, "会话文件数量过多");
+            plan.files.insert(relative.clone(), stamp_meta(&meta)?);
         }
     }
     Ok(plan)
@@ -620,6 +963,7 @@ impl Lease {
 }
 
 fn verify(plan: &Plan) -> anyhow::Result<bool> {
+    ensure!(!plan.discover_only, "仅发现计划不能用于删除结果核对");
     for relative in &plan.paths {
         if safe(&plan.root, relative)?.try_exists()? {
             return Ok(false);
@@ -661,11 +1005,357 @@ fn verify(plan: &Plan) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
+fn retry_fs_op<F>(mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut last = None;
+    for attempt in 0..4 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 3 => {
+                // Windows 实时防护过滤驱动可能短暂持有刚扫描的文件句柄，做极短退避重试。
+                last = Some(err);
+                std::thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// 进程内协调 `.elves-deleting` 目录与 `.lock` 文件的元操作（仅在建批次、收锁、删空目录时短时持有），
+/// 消除启动兜底线程 `sweep_stale_trash`、前台 `StagingGuard::create` 与后台 `cleanup_trash_batch` 之间的竞态。
+fn trash_coord_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn remove_isolated_file(path: &Path, meta: &fs::Metadata) -> anyhow::Result<()> {
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    retry_fs_op(|| fs::remove_file(path))?;
+    Ok(())
+}
+
+/// 递归删除已隔离暂存目录，绝不跟随符号链接或重解析点。
+fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(!link(&meta), "暂存清理目录包含链接或重解析点，停止清理");
+    if !meta.is_dir() {
+        remove_isolated_file(dir, &meta)?;
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = entry.path();
+        let child_meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        ensure!(!link(&child_meta), "暂存清理目录包含链接或重解析点，停止清理");
+        if child_meta.is_dir() {
+            remove_tree_no_follow(&child)?;
+        } else {
+            remove_isolated_file(&child, &child_meta)?;
+        }
+    }
+    retry_fs_op(|| fs::remove_dir(dir))?;
+    Ok(())
+}
+
+struct TrashJob {
+    trash_root: PathBuf,
+    batch_dir: PathBuf,
+    lock_path: PathBuf,
+    lock_file: File,
+}
+
+fn cleanup_trash_batch(job: TrashJob) -> anyhow::Result<()> {
+    let TrashJob {
+        trash_root,
+        batch_dir,
+        lock_path,
+        lock_file,
+    } = job;
+    let res = remove_tree_no_follow(&batch_dir);
+    let _coord = trash_coord_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs2::FileExt::unlock(&lock_file);
+    drop(lock_file);
+    if res.is_ok() {
+        let _ = retry_fs_op(|| fs::remove_file(&lock_path));
+        let _ = fs::remove_dir(&trash_root);
+    }
+    res
+}
+
+fn enqueue_trash_cleanup(job: TrashJob) {
+    static WORKER: OnceLock<mpsc::Sender<TrashJob>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<TrashJob>();
+        let _ = std::thread::Builder::new()
+            .name("elves-agy-trash-cleanup".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Err(err) = cleanup_trash_batch(job) {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.trash_cleanup_failed",
+                            json!({"error": format!("{err:#}")}),
+                        );
+                    }
+                }
+            });
+        tx
+    });
+    if let Err(mpsc::SendError(job)) = tx.send(job) {
+        let _ = cleanup_trash_batch(job);
+    }
+}
+
+/// 清扫上次进程异常退出时遗留在 `<root>/.elves-deleting/` 下的已隔离目录。
+/// 通过 `<nonce>.lock` 排他锁跳过任何正在执行或正在后台清扫的活跃批次，
+/// 并经 `trash_coord_lock` 与 `StagingGuard::create` / `cleanup_trash_batch` 协同避免目录与锁竞态。
+pub(crate) fn sweep_stale_trash(root: &Path) {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if !root_meta.is_dir() || link(&root_meta) {
+        return;
+    }
+    let Ok(canonical_root) = root.canonicalize() else {
+        return;
+    };
+    let Ok(trash_root) = safe(&canonical_root, TRASH_ROOT_DIR) else {
+        return;
+    };
+
+    // 第一阶段：在短时协调锁下枚举候选批次并抢占可清理批次的排他锁，不阻塞大目录递归删除。
+    let claimed: Vec<(PathBuf, PathBuf, File)> = {
+        let _coord = trash_coord_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(trash_meta) = fs::symlink_metadata(&trash_root) else {
+            return;
+        };
+        if !trash_meta.is_dir() || link(&trash_meta) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&trash_root) else {
+            return;
+        };
+        let mut nonces: BTreeSet<String> = BTreeSet::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let candidate = name.strip_suffix(".lock").unwrap_or(&name);
+            if uuid::Uuid::parse_str(candidate).is_ok() {
+                nonces.insert(candidate.to_owned());
+            }
+        }
+        let mut claimed = Vec::new();
+        for nonce in nonces {
+            let lock_path = trash_root.join(format!("{nonce}.lock"));
+            let batch_dir = trash_root.join(&nonce);
+            // 优先打开已有 .lock；仅在存在无锁遗留 batch_dir 时才新建 .lock，避免重建刚删完的锁文件。
+            let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !batch_dir.exists() {
+                        continue;
+                    }
+                    match OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)
+                    {
+                        Ok(file) => file,
+                        Err(_) => continue,
+                    }
+                }
+                Err(_) => continue,
+            };
+            if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+                continue;
+            }
+            claimed.push((batch_dir, lock_path, lock_file));
+        }
+        claimed
+    };
+
+    // 第二阶段：在协调锁外递归删除已锁定批次目录，避免阻塞前台新删除创建暂存区。
+    let mut results = Vec::with_capacity(claimed.len());
+    for (batch_dir, lock_path, lock_file) in claimed {
+        let res = if batch_dir.exists() {
+            remove_tree_no_follow(&batch_dir)
+        } else {
+            Ok(())
+        };
+        results.push((res.is_ok(), lock_path, lock_file));
+    }
+
+    // 第三阶段：重新持有短时协调锁释放锁文件并尝试删除空的 `.elves-deleting`。
+    let _coord = trash_coord_lock().lock().unwrap_or_else(|e| e.into_inner());
+    for (ok, lock_path, lock_file) in results {
+        let _ = fs2::FileExt::unlock(&lock_file);
+        drop(lock_file);
+        if ok {
+            let _ = retry_fs_op(|| fs::remove_file(&lock_path));
+        }
+    }
+    let _ = fs::remove_dir(&trash_root);
+}
+
+struct StagingGuard {
+    trash_root: PathBuf,
+    batch_dir: PathBuf,
+    lock_path: PathBuf,
+    lock_file: Option<File>,
+    moved: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl StagingGuard {
+    fn create(root: &Path) -> anyhow::Result<Self> {
+        let _coord = trash_coord_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let trash_root = safe(root, TRASH_ROOT_DIR)?;
+        fs::create_dir_all(&trash_root)?;
+        ensure!(
+            !link(&fs::symlink_metadata(&trash_root)?),
+            "暂存清理目录包含链接或重解析点，未删除"
+        );
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let lock_path = trash_root.join(format!("{nonce}.lock"));
+        let lock_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        fs2::FileExt::try_lock_exclusive(&lock_file).context("无法锁定删除暂存批次")?;
+        let batch_dir = trash_root.join(&nonce);
+        fs::create_dir(&batch_dir)?;
+        Ok(Self {
+            trash_root,
+            batch_dir,
+            lock_path,
+            lock_file: Some(lock_file),
+            moved: Vec::new(),
+            committed: false,
+        })
+    }
+
+    fn stage_dir(&mut self, src: PathBuf, index: usize) -> anyhow::Result<PathBuf> {
+        let dst = self.batch_dir.join(format!("tree-{index}"));
+        fs::rename(&src, &dst).context("会话目录仍被其他进程占用或无法隔离，未删除")?;
+        self.moved.push((src, dst.clone()));
+        Ok(dst)
+    }
+
+    /// 预提交阶段任一核验失败时，按逆序把已移入暂存区的 `brain/<id>` 原子还原回原路径。
+    /// 若还原全部成功则磁盘零残留变化；若任一还原失败则强制标记 `changed = true`（Fail-Closed），
+    /// 并标记 `committed = true` 阻止 `Drop` 二次误删锁文件。
+    fn rollback(&mut self, changed: &mut bool) {
+        if self.committed {
+            return;
+        }
+        let mut all_restored = true;
+        for (src, dst) in self.moved.drain(..).rev() {
+            if retry_fs_op(|| fs::rename(&dst, &src)).is_err() {
+                all_restored = false;
+            }
+        }
+        self.committed = true;
+        if !all_restored {
+            *changed = true;
+            if let Some(lock_file) = self.lock_file.take() {
+                let _ = fs2::FileExt::unlock(&lock_file);
+                drop(lock_file);
+            }
+            return;
+        }
+        let _coord = trash_coord_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fs::remove_dir(&self.batch_dir);
+        if let Some(lock_file) = self.lock_file.take() {
+            let _ = fs2::FileExt::unlock(&lock_file);
+            drop(lock_file);
+        }
+        let _ = fs::remove_file(&self.lock_path);
+        let _ = fs::remove_dir(&self.trash_root);
+    }
+
+    fn commit(mut self) -> TrashJob {
+        self.committed = true;
+        TrashJob {
+            trash_root: self.trash_root.clone(),
+            batch_dir: self.batch_dir.clone(),
+            lock_path: self.lock_path.clone(),
+            lock_file: self.lock_file.take().expect("staging lock already taken"),
+        }
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut ignored = false;
+            self.rollback(&mut ignored);
+        }
+    }
+}
+
+fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow::Result<bool> {
+    ensure!(!plan.discover_only, "删除计划未完整准备，本次未删除");
+    let scope = resolve_scope(&plan.root, &plan.ids[0], &plan.extra_ids, true, true)?;
     ensure!(
-        &prepare(&plan.root, &plan.ids[0], &plan.extra_ids, true)? == plan,
+        scope.root == plan.root
+            && scope.ids == plan.ids
+            && scope.extra_ids == plan.extra_ids
+            && scope.paths == plan.paths
+            && scope.databases == plan.databases
+            && scope.indexes == plan.indexes
+            && scope.busy_ids.is_empty(),
         "删除前会话数据已变化，本次未删除"
     );
+
+    // 核对 plan.paths 中当前存在的文件/目录集合与 plan.files / plan.brain_trees 完全一致，
+    // 防止在 prepare 到 execute 之间出现新文件（如新生成的 -wal/-shm）、新目录或类型变更。
+    let mut existing_files = BTreeSet::new();
+    let mut existing_dirs = BTreeSet::new();
+    for relative in &plan.paths {
+        let path = safe(&plan.root, relative)?;
+        if !path.try_exists()? {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+        if meta.is_dir() {
+            existing_dirs.insert(relative.clone());
+        } else {
+            ensure!(
+                meta.is_file() && !meta.permissions().readonly(),
+                "会话记录不是可清理的普通文件"
+            );
+            existing_files.insert(relative.clone());
+        }
+    }
+    ensure!(
+        existing_files.len() == plan.files.len()
+            && existing_files.iter().all(|rel| plan.files.contains_key(rel))
+            && existing_dirs.len() == plan.brain_trees.len()
+            && existing_dirs
+                .iter()
+                .all(|rel| plan.brain_trees.contains_key(rel)),
+        "删除前会话数据已变化，本次未删除"
+    );
+
     let mut presence = Vec::new();
     for product in PRODUCTS {
         for id in &plan.ids {
@@ -677,7 +1367,8 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
             }
         }
     }
-    let mut leases = Vec::new();
+
+    let mut leases = Vec::with_capacity(plan.files.len());
     for (relative, expected) in &plan.files {
         let path = safe(&plan.root, relative)?;
         ensure!(&stamp(&path)? == expected, "会话文件已变化，未删除");
@@ -697,6 +1388,7 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
             anyhow::bail!("会话文件已变化，未删除");
         }
     }
+
     let mut databases = Vec::new();
     for relative in &plan.databases {
         let db = Connection::open_with_flags(
@@ -721,6 +1413,7 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
         }
         databases.push(db);
     }
+
     let mut replacements = Vec::new();
     for index in &plan.indexes {
         let path = safe(&plan.root, &index.path)?;
@@ -731,7 +1424,40 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
             index.stamp.clone(),
         ));
     }
+
+    // 针对 `brain/<id>` 采用同盘原子改名隔离 + 隔离后单遍快速摘要复核：
+    // - Windows NTFS 上任意深层子文件被外部进程打开（含 share_mode=RWD）均会导致父目录 rename 失败，
+    //   从而以 O(会话数) 代替数千次排他句柄打开，并在任一失败时原子回滚（changed=false）；
+    // - 隔离完成后外部进程再也无法通过原路径打开/写入该目录，单遍 FindFirstFileExW 摘要校验
+    //   可无 TOCTOU 窗口地确认目录内所有文件/子目录未变、无链接/重解析点、无只读文件。
+    let mut staging: Option<StagingGuard> = None;
+    let mut staged_files = 0usize;
+    if !plan.brain_trees.is_empty() {
+        let mut guard = StagingGuard::create(&plan.root)?;
+        let mut total_files = plan.files.len();
+        let stage_result: anyhow::Result<()> = (|| {
+            for (idx, (relative, expected_digest)) in plan.brain_trees.iter().enumerate() {
+                let src = safe(&plan.root, relative)?;
+                let dst = guard.stage_dir(src, idx)?;
+                let actual = scan_brain_tree(&dst, &mut total_files)?;
+                ensure!(actual == *expected_digest, "会话文件已变化，未删除");
+                staged_files += actual.files;
+            }
+            for (path, _, expected) in &replacements {
+                ensure!(stamp(path)? == *expected, "会话索引并发变化，未删除");
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_result {
+            guard.rollback(changed);
+            return Err(err);
+        }
+        staging = Some(guard);
+    }
+
     *changed = true;
+    let trash_job = staging.map(StagingGuard::commit);
+
     for (path, bytes, expected) in replacements {
         ensure!(stamp(&path)? == expected, "会话索引并发变化，停止清理");
         crate::settings::atomic_write(&path, &bytes)?;
@@ -748,15 +1474,20 @@ fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
     for lease in leases {
         lease.delete()?;
     }
-    let mut directories = plan.directories.clone();
-    directories.sort_by_key(|path| std::cmp::Reverse(Path::new(path).components().count()));
-    for relative in directories {
-        fs::remove_dir(safe(&plan.root, &relative)?)?;
-    }
     drop(databases);
     drop(presence);
     ensure!(verify(plan)?, "删除后的原生会话数据核对未通过");
-    Ok(())
+
+    let mut deferred_trash = false;
+    if let Some(job) = trash_job {
+        if defer_trash_cleanup && staged_files >= DEFER_TRASH_FILE_THRESHOLD {
+            enqueue_trash_cleanup(job);
+            deferred_trash = true;
+        } else {
+            cleanup_trash_batch(job)?;
+        }
+    }
+    Ok(deferred_trash)
 }
 
 pub(crate) fn call(root: &Path, request: Value) -> Value {
@@ -785,8 +1516,340 @@ pub(crate) fn call(root: &Path, request: Value) -> Value {
             return Ok(json!({"ok":true,"deleted":verify(&plan)?}));
         }
         ensure!(action == "delete", "未知删除操作");
-        execute(&plan, &mut changed)?;
-        Ok(json!({"ok":true,"deleted":true}))
+        let defer_trash_cleanup = request["deferTrashCleanup"] == true;
+        let deferred_trash = execute(&plan, defer_trash_cleanup, &mut changed)?;
+        Ok(json!({"ok":true,"deleted":true,"deferredTrash":deferred_trash}))
     })();
     answer.unwrap_or_else(|e| json!({"ok":false,"changed":changed,"message":format!("{e:#}")}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_proto_entry(id: &str) -> Vec<u8> {
+        let mut value = vec![10, id.len() as u8];
+        value.extend_from_slice(id.as_bytes());
+        value.extend_from_slice(&[18, 2, 8, 7]);
+        let mut entry = vec![10, value.len() as u8];
+        entry.extend(value);
+        entry
+    }
+
+    fn build_tree_fixture(
+        session_count: usize,
+        steps_per_session: usize,
+        logs_per_session: usize,
+    ) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gemini");
+        let data = root.join("antigravity-cli");
+        fs::create_dir_all(data.join("conversations")).unwrap();
+        fs::create_dir_all(data.join("annotations")).unwrap();
+        fs::create_dir_all(data.join("cache")).unwrap();
+        let ids: Vec<String> = (0..session_count)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                not_fully_idle INTEGER,
+                status TEXT,
+                step_count INTEGER,
+                app_data_dir TEXT
+            )",
+        )
+        .unwrap();
+        let mut cache = json!({"version":7,"conversations":{}});
+        let mut proto = Vec::new();
+        for (idx, id) in ids.iter().enumerate() {
+            let parent = if idx == 0 { "" } else { ids[0].as_str() };
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,'antigravity-cli')",
+                params![id, parent],
+            )
+            .unwrap();
+            fs::write(
+                data.join("conversations").join(format!("{id}.db")),
+                format!("db-{id}"),
+            )
+            .unwrap();
+            let brain = data.join("brain").join(id);
+            let steps_root = brain.join(".system_generated").join("steps");
+            let logs_root = brain.join(".system_generated").join("logs");
+            fs::create_dir_all(&steps_root).unwrap();
+            fs::create_dir_all(&logs_root).unwrap();
+            for st in 0..steps_per_session {
+                let sdir = steps_root.join(st.to_string());
+                fs::create_dir_all(&sdir).unwrap();
+                fs::write(sdir.join("output.txt"), b"step output payload").unwrap();
+            }
+            for lg in 0..logs_per_session {
+                fs::write(logs_root.join(format!("{lg:04}.jsonl")), b"{\"ok\":true}\n").unwrap();
+            }
+            cache["conversations"][id] = json!({"summary":{"ID":id}});
+            proto.extend(make_proto_entry(id));
+        }
+        drop(db);
+        fs::write(data.join("jetbox_summaries_proto.pb"), proto).unwrap();
+        fs::write(
+            data.join("cache/conversation_metadata.json"),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+        (temp, root, ids)
+    }
+
+    #[test]
+    fn discover_is_lightweight_and_cannot_execute() {
+        let (_temp, root, ids) = build_tree_fixture(2, 40, 10);
+        let discovered = call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["discoverOnly"], true);
+        assert_eq!(discovered["plan"]["ids"].as_array().unwrap().len(), 2);
+        assert!(discovered["plan"]["files"].as_object().unwrap().is_empty());
+        assert!(discovered["plan"].get("brainTrees").is_none());
+        assert!(discovered["plan"]["paths"].as_array().unwrap().is_empty());
+
+        let blocked = call(&root, json!({"action":"delete","plan":discovered["plan"]}));
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["changed"], false);
+        let verified = call(&root, json!({"action":"verify","plan":discovered["plan"]}));
+        assert_eq!(verified["ok"], false, "discoverOnly 计划不能通过 verify 核对: {verified}");
+        assert!(
+            root.join("antigravity-cli/conversations")
+                .join(format!("{}.db", ids[0]))
+                .exists()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_brain_open_handle_blocks_staging_and_rolls_back_cleanly() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, root, ids) = build_tree_fixture(2, 5, 2);
+        let data = root.join("antigravity-cli");
+        let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let proto_before = fs::read(data.join("jetbox_summaries_proto.pb")).unwrap();
+
+        // 即便外部进程以完整读写删共享模式打开子会话深层 output.txt，
+        // Windows NTFS 仍禁止重命名父目录 brain/<id>，且已暂存的前序目录必须原样回滚。
+        let deep_file = data
+            .join("brain")
+            .join(&ids[1])
+            .join(".system_generated/steps/0/output.txt");
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(&deep_file)
+            .unwrap();
+
+        let failed = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(failed["changed"], false, "{failed}");
+        assert!(data.join("brain").join(&ids[0]).exists(), "前序 brain 目录必须已回滚");
+        assert!(data.join("brain").join(&ids[1]).exists());
+        assert!(data.join("conversations").join(format!("{}.db", ids[0])).exists());
+        assert_eq!(fs::read(data.join("jetbox_summaries_proto.pb")).unwrap(), proto_before);
+        assert!(!root.join(TRASH_ROOT_DIR).exists());
+
+        drop(held);
+        let ok = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], true);
+        assert!(!root.join(TRASH_ROOT_DIR).exists());
+    }
+
+    #[test]
+    fn brain_mutation_between_prepare_and_delete_rolls_back_cleanly() {
+        for case in ["modify", "add", "readonly"] {
+            let (_temp, root, ids) = build_tree_fixture(2, 3, 1);
+            let data = root.join("antigravity-cli");
+            let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+            assert_eq!(prepared["ok"], true, "{case}: {prepared}");
+            let target_file = data
+                .join("brain")
+                .join(&ids[1])
+                .join(".system_generated/steps/0/output.txt");
+            match case {
+                "modify" => fs::write(&target_file, b"mutated payload").unwrap(),
+                "add" => fs::write(
+                    data.join("brain").join(&ids[1]).join("late.txt"),
+                    b"late file",
+                )
+                .unwrap(),
+                "readonly" => {
+                    let mut perms = fs::metadata(&target_file).unwrap().permissions();
+                    perms.set_readonly(true);
+                    fs::set_permissions(&target_file, perms).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let failed = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+            assert_eq!(failed["ok"], false, "{case}: {failed}");
+            assert_eq!(failed["changed"], false, "{case}: {failed}");
+            assert!(data.join("brain").join(&ids[0]).exists(), "{case}: brain[0] must roll back");
+            assert!(data.join("brain").join(&ids[1]).exists(), "{case}: brain[1] must roll back");
+            assert!(!root.join(TRASH_ROOT_DIR).exists(), "{case}: staging dir must be removed");
+            if case == "readonly" {
+                let mut perms = fs::metadata(&target_file).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&target_file, perms).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn defer_trash_cleanup_returns_verified_and_cleans_in_background() {
+        let (_temp, root, ids) = build_tree_fixture(3, 25, 5);
+        let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let plan_bytes = serde_json::to_vec(&prepared["plan"]).unwrap().len();
+        assert!(plan_bytes < 8 * 1024, "TreeDigest 计划应远小于全量文件清单: {plan_bytes}B");
+
+        let deleted = call(
+            &root,
+            json!({
+                "action": "delete",
+                "plan": prepared["plan"],
+                "deferTrashCleanup": true,
+            }),
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(deleted["deferredTrash"], true);
+        assert_eq!(
+            call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"],
+            true
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while root.join(TRASH_ROOT_DIR).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !root.join(TRASH_ROOT_DIR).exists(),
+            "后台清扫线程应在短时间内清空暂存目录"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_trash_removes_unlocked_and_skips_active_locked_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gemini");
+        let trash = root.join(TRASH_ROOT_DIR);
+        fs::create_dir_all(&trash).unwrap();
+
+        let stale = uuid::Uuid::new_v4().to_string();
+        let stale_dir = trash.join(&stale).join("tree-0");
+        fs::create_dir_all(&stale_dir).unwrap();
+        let stale_file = stale_dir.join("old.txt");
+        fs::write(&stale_file, b"stale").unwrap();
+        // 模拟遗留暂存区中存在只读文件时仍可自愈清理，避免启动清扫永久卡死。
+        let mut perms = fs::metadata(&stale_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&stale_file, perms).unwrap();
+        fs::write(trash.join(format!("{stale}.lock")), b"").unwrap();
+
+        let active = uuid::Uuid::new_v4().to_string();
+        let active_dir = trash.join(&active).join("tree-0");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::write(active_dir.join("live.txt"), b"live").unwrap();
+        let active_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(trash.join(format!("{active}.lock")))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&active_lock).unwrap();
+
+        sweep_stale_trash(&root);
+        assert!(!trash.join(&stale).exists());
+        assert!(!trash.join(format!("{stale}.lock")).exists());
+        assert!(active_dir.join("live.txt").exists(), "活跃锁批次不能被清扫");
+
+        fs2::FileExt::unlock(&active_lock).unwrap();
+        drop(active_lock);
+        sweep_stale_trash(&root);
+        assert!(!trash.exists(), "所有暂存批次清理后应移除空根目录");
+    }
+
+    #[test]
+    fn staging_rollback_failure_marks_changed_and_drop_keeps_lock_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("gemini");
+        let src = root.join("antigravity-cli/brain/tree-a");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"data").unwrap();
+        let canonical = root.canonicalize().unwrap();
+
+        let mut guard = StagingGuard::create(&canonical).unwrap();
+        let lock_path = guard.lock_path.clone();
+        let batch_dir = guard.batch_dir.clone();
+        guard.stage_dir(canonical.join("antigravity-cli/brain/tree-a"), 0).unwrap();
+
+        // 在原路径放置非空占位目录使还原 rename 必败，验证 rollback 置 changed=true 且 Drop 不二次误删锁文件。
+        let blocker = canonical.join("antigravity-cli/brain/tree-a");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("occupy.txt"), b"blocker").unwrap();
+
+        let mut changed = false;
+        guard.rollback(&mut changed);
+        assert!(changed, "还原失败必须强制置 changed=true");
+        drop(guard);
+        assert!(lock_path.exists(), "Drop 不得在还原失败后误删批次锁文件");
+        assert!(batch_dir.join("tree-0/a.txt").exists());
+    }
+
+    #[test]
+    #[ignore = "34 会话 / 3,264 文件 / 2,380 目录（复刻 12.2s 现场规模）性能基准验证"]
+    fn large_tree_scale_benchmark() {
+        let (_temp, root, ids) = build_tree_fixture(34, 66, 30);
+
+        let t0 = Instant::now();
+        let discovered = call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        let discover_ms = t0.elapsed().as_millis();
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["ids"].as_array().unwrap().len(), 34);
+
+        let t1 = Instant::now();
+        let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let prepare_ms = t1.elapsed().as_millis();
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let plan_bytes = serde_json::to_vec(&prepared["plan"]).unwrap().len();
+
+        let t2 = Instant::now();
+        let deleted = call(
+            &root,
+            json!({
+                "action": "delete",
+                "plan": prepared["plan"],
+                "deferTrashCleanup": true,
+            }),
+        );
+        let delete_fg_ms = t2.elapsed().as_millis();
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(deleted["deferredTrash"], true);
+
+        let bg_start = Instant::now();
+        let deadline = bg_start + Duration::from_secs(30);
+        while root.join(TRASH_ROOT_DIR).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bg_ms = bg_start.elapsed().as_millis();
+        assert!(!root.join(TRASH_ROOT_DIR).exists());
+
+        eprintln!(
+            "AGY 34-session (3264 files, 2380 dirs) benchmark: discover={discover_ms}ms, prepare={prepare_ms}ms, execute_fg={delete_fg_ms}ms, total_fg={}ms, plan_bytes={plan_bytes}B, bg_cleanup={bg_ms}ms",
+            discover_ms + prepare_ms + delete_fg_ms
+        );
+        assert!(
+            discover_ms + prepare_ms + delete_fg_ms < 2000,
+            "前台总耗时应远低于 2s"
+        );
+    }
 }

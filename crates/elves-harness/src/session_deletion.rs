@@ -66,8 +66,27 @@ impl Store {
             _ => anyhow::bail!("未知的删除保护类型"),
         };
         let storage = crate::storage::Database::open(directory)?;
-        let records: BTreeMap<String, Record> = storage.load(domain)?;
+        let mut records: BTreeMap<String, Record> = storage.load(domain)?;
         validate_records(&records)?;
+        // 历史版本未在 cleaned 态裁剪 record.plan，导致单条记录可达数百 KB 并在内存中常驻；
+        // 启动加载时异步按单行瘦身，既释放内存又自动回收 harness.db 历史膨胀。
+        for record in records.values_mut() {
+            if record.state == "cleaned" && !record.plan.is_null() {
+                record.plan = Value::Null;
+                if let Ok(value) = serde_json::to_value(&*record) {
+                    let _ = storage.submit_record(domain, record.thread_id.clone(), Some(value));
+                }
+            }
+        }
+        #[cfg(not(test))]
+        if backend == "antigravity"
+            && let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+        {
+            let gemini_root = home.join(".gemini");
+            let _ = std::thread::Builder::new()
+                .name("elves-agy-trash-sweep".into())
+                .spawn(move || agy::sweep_stale_trash(&gemini_root));
+        }
         Ok(Self {
             storage,
             domain,
@@ -113,21 +132,49 @@ impl Store {
             .any(|r| r.state != "pending" && r.thread_ids.iter().any(|thread| thread == id))
     }
 
+    fn normalize_record(mut record: Record) -> Record {
+        // 仅 pending 态需要在崩溃恢复时用 plan 核对原删除范围；
+        // 进入 deleted / cleaned 后 plan 不再被读取，立即清空以避免 deletion_guards 持续膨胀。
+        if matches!(record.state.as_str(), "deleted" | "cleaned") {
+            record.plan = Value::Null;
+        }
+        record
+    }
+
+    #[cfg(test)]
     pub fn save(&self, record: Record) -> anyhow::Result<()> {
+        let record = Self::normalize_record(record);
+        let value = serde_json::to_value(&record)?;
         let mut records = self.records.lock().unwrap();
-        let mut next = records.clone();
-        next.insert(record.thread_id.clone(), record);
-        self.storage.write(self.domain, &next)?;
-        *records = next;
+        self.storage
+            .set_record(self.domain, &record.thread_id, Some(value))?;
+        records.insert(record.thread_id.clone(), record);
         Ok(())
     }
 
-    pub fn remove_unsent(&self, id: &str) -> anyhow::Result<()> {
-        let mut records = self.records.lock().unwrap();
-        let mut next = records.clone();
-        next.remove(id);
-        self.storage.write(self.domain, &next)?;
-        *records = next;
+    /// 单行异步写入删除保护记录。
+    /// 调用前提：调用方须已持有 `self.serial` 并在不可被中途取消的任务上下文中执行，以保证内存映射与 SQLite 严格一致。
+    pub async fn save_async(&self, record: Record) -> anyhow::Result<()> {
+        let record = Self::normalize_record(record);
+        let value = serde_json::to_value(&record)?;
+        self.storage
+            .submit_record(self.domain, record.thread_id.clone(), Some(value))
+            .finished()
+            .await?;
+        self.records
+            .lock()
+            .unwrap()
+            .insert(record.thread_id.clone(), record);
+        Ok(())
+    }
+
+    /// 单行异步移除未发出（`changed == false`）的删除意图记录；与 `save_async` 共用 `self.serial` 串行前提。
+    pub async fn remove_unsent_async(&self, id: &str) -> anyhow::Result<()> {
+        self.storage
+            .submit_record(self.domain, id.to_owned(), None)
+            .finished()
+            .await?;
+        self.records.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -249,4 +296,77 @@ pub(crate) fn checked(value: Value) -> anyhow::Result<Value> {
         return Err(unknown(message));
     }
     Err(super::ApiError::new(409, message).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(native: &str, state: &str, plan: Value) -> Record {
+        let thread_id = format!("antigravity-{native}");
+        Record {
+            thread_id: thread_id.clone(),
+            instance_id: "antigravity:local".into(),
+            native_ids: vec![native.to_owned()],
+            thread_ids: vec![thread_id],
+            device_id: "desktop".into(),
+            request_id: Some(format!("req-{native}")),
+            state: state.into(),
+            plan,
+            environment: json!({"type":"local"}),
+            payload_hash: "a".repeat(64),
+        }
+    }
+
+    #[tokio::test]
+    async fn store_single_record_async_prunes_plan_and_compacts_legacy_cleaned_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_native = uuid::Uuid::new_v4().to_string();
+        let legacy_thread = format!("antigravity-{legacy_native}");
+        let legacy_record = sample_record(
+            &legacy_native,
+            "cleaned",
+            json!({"files": {"huge": {"len": 1, "modified": 1}}, "directories": ["a", "b"]}),
+        );
+        // 模拟旧版本已落盘的带完整 plan 的 cleaned 记录。
+        let legacy_map = BTreeMap::from([(legacy_thread.clone(), legacy_record)]);
+        crate::storage::Database::open(temp.path())
+            .unwrap()
+            .write(crate::storage::Domain::AntigravityDeletions, &legacy_map)
+            .unwrap();
+
+        let store = Store::new(temp.path(), "antigravity").unwrap();
+        assert_eq!(store.get(&legacy_thread).unwrap().plan, Value::Null);
+
+        let active_native = uuid::Uuid::new_v4().to_string();
+        let active_thread = format!("antigravity-{active_native}");
+        let mut active = sample_record(
+            &active_native,
+            "pending",
+            json!({"ids": [active_native], "paths": ["antigravity-cli/brain/x"]}),
+        );
+        store.save_async(active.clone()).await.unwrap();
+        assert!(!store.get(&active_thread).unwrap().plan.is_null());
+
+        // pending 未发出前可单条移除，不影响其他记录。
+        store.remove_unsent_async(&active_thread).await.unwrap();
+        assert!(store.get(&active_thread).is_none());
+        assert!(store.get(&legacy_thread).is_some());
+
+        // 正常推进到 deleted / cleaned 后自动裁剪 plan。
+        store.save_async(active.clone()).await.unwrap();
+        active.state = "deleted".into();
+        store.save_async(active.clone()).await.unwrap();
+        assert_eq!(store.get(&active_thread).unwrap().plan, Value::Null);
+        active.state = "cleaned".into();
+        store.save_async(active).await.unwrap();
+        assert_eq!(store.get(&active_thread).unwrap().plan, Value::Null);
+
+        // 重启重新读取确认旧 cleaned 行与新行在 SQLite 中均已裁剪 plan。
+        let reopened = Store::new(temp.path(), "antigravity").unwrap();
+        assert_eq!(reopened.get(&legacy_thread).unwrap().plan, Value::Null);
+        assert_eq!(reopened.get(&active_thread).unwrap().plan, Value::Null);
+        assert!(reopened.barrier("antigravity:local", &legacy_native).is_err());
+        assert!(reopened.barrier("antigravity:local", &active_native).is_err());
+    }
 }
