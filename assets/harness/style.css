@@ -3476,3 +3476,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-unavailable-copy{width:100%;max-width:320px;min-width:0}
 .file-unavailable-copy h2{margin:0;color:var(--text);font-size:calc(var(--font-size,14px)*8/7);font-weight:600;line-height:1.5}
 .file-unavailable-copy p{margin:8px 0 0;color:var(--muted);font-size:calc(var(--font-size,14px)*13/14);line-height:calc(var(--font-size,14px)*11/7);overflow-wrap:anywhere}
+/* 用户确认流式词元轻渐显（D2=0.35s，D4 遵循系统 prefers-reduced-motion 自动归零）：
+   严格遵循 DESIGN.md 第 33 条，仅动画 opacity，不触发布局重排；动画由尾部活动块新增词元触发，稳定前缀块自动剥离。 */
+@keyframes stream-token-fade-in{from{opacity:0}to{opacity:1}}
+.stream-token-fade{display:inline;animation:stream-token-fade-in var(--duration-stream-fade,350ms) cubic-bezier(.37,.55,.86,.88) both}
+@media(prefers-reduced-motion:reduce){.stream-token-fade{animation:none;opacity:1}}

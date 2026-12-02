@@ -1276,38 +1276,58 @@ impl HarnessController {
                     }
                 }
             };
-            let harness_pump = async {
+            // 用户要求消除 Codex 流式输出的 650ms 固定轮询攒批与 5s 健康检查阻塞：
+            // 1. health_heartbeat 独立执行 check_health（5s 缓存 / 3s RPC 超时）与目录刷新，连通并广播 remote/reconnected 后唤醒事件直推；
+            // 2. event_push_pump 仅在 harness_connected 为 true 时排空推送，既保证 remote/reconnected 严格先于 remote/resync 和业务事件，
+            //    又通过 Projection::push 的 Notify 实现新 delta 微秒级直推，彻底摆脱 650ms 轮询与健康检查阻塞。
+            let event_push_pump = async {
+                let notify = controller.harness.event_notify();
                 let mut cursor = 0;
                 let mut epoch = String::new();
                 loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    // 先登记唤醒再排空队列，防止排空与 await 之间丢失并发 push 或连通唤醒信号。
+                    notified.as_mut().enable();
+                    if controller.harness.enabled.load(Ordering::Acquire)
+                        && controller.harness_connected.load(Ordering::Acquire)
+                    {
+                        let response = controller.harness.drain_events(cursor, &epoch).await;
+                        if response["ok"] == true {
+                            epoch = response["epoch"].as_str().unwrap_or("").to_owned();
+                            cursor = response["cursor"].as_u64().unwrap_or(0);
+                            if response["reset"] == true {
+                                controller.publish_backend_event(
+                                    "harness",
+                                    json!({"method":"remote/resync"}),
+                                );
+                            }
+                            for event in response["events"].as_array().into_iter().flatten() {
+                                let mut event = event.clone();
+                                controller.attach_event_images(&mut event);
+                                controller.publish_backend_event("harness", event);
+                            }
+                        }
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                }
+            };
+            let health_heartbeat = async {
+                let notify = controller.harness.event_notify();
+                loop {
                     if controller.harness.enabled.load(Ordering::Acquire) {
-                        let result = controller
-                            .harness
-                            .call("events", json!({"cursor":cursor,"epoch":epoch}), None)
-                            .await;
-                        match result {
-                            Ok(response) if response["ok"] == true => {
+                        match controller.harness.poll_health().await {
+                            Ok(()) => {
                                 if !controller.harness_connected.swap(true, Ordering::SeqCst) {
                                     controller.publish_backend_event(
                                         "harness",
                                         json!({"method":"remote/reconnected","params":{"serviceConnected":true}}),
                                     );
-                                }
-                                epoch = response["epoch"].as_str().unwrap_or("").to_owned();
-                                cursor = response["cursor"].as_u64().unwrap_or(0);
-                                if response["reset"] == true {
-                                    controller.publish_backend_event(
-                                        "harness",
-                                        json!({"method":"remote/resync"}),
-                                    );
-                                }
-                                for event in response["events"].as_array().into_iter().flatten() {
-                                    let mut event = event.clone();
-                                    controller.attach_event_images(&mut event);
-                                    controller.publish_backend_event("harness", event);
+                                    // 连通并发布 remote/reconnected 后立即唤醒事件泵排空事件，保证先后顺序。
+                                    notify.notify_one();
                                 }
                             }
-                            _ => {
+                            Err(_) => {
                                 if controller.harness_connected.swap(false, Ordering::SeqCst) {
                                     controller.publish_backend_event(
                                         "harness",
@@ -1317,10 +1337,10 @@ impl HarnessController {
                             }
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             };
-            tokio::join!(harness_pump, prewarm);
+            tokio::join!(event_push_pump, health_heartbeat, prewarm);
         });
         Ok((handle, server, pump))
     }
@@ -6602,26 +6622,30 @@ async fn events(
             controller,
             id,
             false,
+            false,
             tokio::time::Instant::now() + Duration::from_secs(15),
         ),
-        move |(mut receiver, controller, id, done, mut heartbeat)| async move {
+        move |(mut receiver, controller, id, done, verified, mut heartbeat)| async move {
             if done {
                 return None;
             }
-            let active = controller.device_active(&id).await;
-            if !active {
-                return Some((
-                    Ok::<_, Infallible>(
-                        Event::default().data(r#"{"method":"remote/unauthorized"}"#),
-                    ),
-                    (receiver, controller, id, true, heartbeat),
-                ));
-            }
-            if !controller.accepting_requests() {
-                return Some((
-                    Ok(Event::default().data(r#"{"method":"remote/disconnected"}"#)),
-                    (receiver, controller, id, true, heartbeat),
-                ));
+            // 仅首轮尚未核验时在阻塞等待前检查一次；后续每条事件在发送前已核验，避免连续流式 delta 重复触发 2 次鉴权 IO。
+            if !verified {
+                let active = controller.device_active(&id).await;
+                if !active {
+                    return Some((
+                        Ok::<_, Infallible>(
+                            Event::default().data(r#"{"method":"remote/unauthorized"}"#),
+                        ),
+                        (receiver, controller, id, true, true, heartbeat),
+                    ));
+                }
+                if !controller.accepting_requests() {
+                    return Some((
+                        Ok(Event::default().data(r#"{"method":"remote/disconnected"}"#)),
+                        (receiver, controller, id, true, true, heartbeat),
+                    ));
+                }
             }
             if !notifications_only {
                 heartbeat = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -6664,11 +6688,18 @@ async fn events(
             }
             Some((
                 Ok(Event::default().data(serde_json::to_string(&event).unwrap())),
-                (receiver, controller, id, done, heartbeat),
+                (receiver, controller, id, done, true, heartbeat),
             ))
         },
     );
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    // 禁止反向代理/网关对 SSE 流做响应体缓冲，确保流式事件即刻下发客户端。
+    Ok((
+        [(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        )],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    ))
 }
 
 fn notification_stream_event(event: &Value) -> Option<Value> {
@@ -6752,53 +6783,58 @@ async fn stream_websocket_events(
     let heartbeat = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(heartbeat);
     loop {
-        let mut event = if !controller.device_active(&id).await {
-            json!({"method":"remote/unauthorized"})
-        } else if !controller.accepting_requests() {
-            json!({"method":"remote/disconnected"})
-        } else {
-            tokio::select! {
-                incoming = socket.recv() => {
-                    match incoming {
-                        Some(Ok(WebSocketMessage::Close(frame))) => {
-                            close("peer_close", frame.map(|frame| frame.code));
+        // 升级时与每帧下发前均执行 device_active 核验，去掉循环顶部的紧邻重复检查以将热路径开销减半。
+        let mut event = tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WebSocketMessage::Close(frame))) => {
+                        close("peer_close", frame.map(|frame| frame.code));
+                        let _ = socket.close().await;
+                        break;
+                    }
+                    Some(Ok(WebSocketMessage::Ping(_))) => {
+                        if !controller.device_active(&id).await {
+                            let _ = socket
+                                .send(WebSocketMessage::Text(
+                                    r#"{"method":"remote/unauthorized"}"#.into(),
+                                ))
+                                .await;
+                            close("authorization_inactive", None);
                             let _ = socket.close().await;
                             break;
                         }
-                        Some(Ok(WebSocketMessage::Ping(_))) => {
-                            if socket.flush().await.is_err() {
-                                close("flush_failed", None);
-                                break;
-                            }
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => {
-                            close("receive_failed", None);
-                            break;
-                        }
-                        None => {
-                            close("peer_eof", None);
+                        if socket.flush().await.is_err() {
+                            close("flush_failed", None);
                             break;
                         }
                     }
-                    continue;
-                }
-                received = receiver.recv() => match received {
-                    Ok(event) => event,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        json!({"method":"remote/resync"})
-                    }
-                    Err(_) => {
-                        close("event_channel_closed", None);
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => {
+                        close("receive_failed", None);
                         break;
                     }
-                },
-                _ = &mut heartbeat => {
-                    heartbeat.as_mut().reset(
-                        tokio::time::Instant::now() + Duration::from_secs(15)
-                    );
-                    json!({"method":"remote/heartbeat"})
+                    None => {
+                        close("peer_eof", None);
+                        break;
+                    }
                 }
+                continue;
+            }
+            received = receiver.recv() => match received {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    json!({"method":"remote/resync"})
+                }
+                Err(_) => {
+                    close("event_channel_closed", None);
+                    break;
+                }
+            },
+            _ = &mut heartbeat => {
+                heartbeat.as_mut().reset(
+                    tokio::time::Instant::now() + Duration::from_secs(15)
+                );
+                json!({"method":"remote/heartbeat"})
             }
         };
         event = controller.event_for_device(&id, event).await;
@@ -20921,5 +20957,77 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
         controller.reconcile(RemoteAccessSettings::default()).await;
+    }
+
+    #[tokio::test]
+    async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_polling_delay() {
+        let (_directory, state) = login_lock_test_state();
+        let controller = state.controller;
+        controller.running.store(true, Ordering::SeqCst);
+        controller.harness_connected.store(true, Ordering::SeqCst);
+        controller.access_policy.write().unwrap().enabled = true;
+        {
+            let mut auth = controller.auth.lock().await;
+            let key_id = auth.access_key.as_ref().unwrap().id.clone();
+            auth.devices.push(Device {
+                id: "sse-device".into(),
+                name: "sse-device".into(),
+                token_hash: hash("sse-cookie-token"),
+                client_id_hash: String::new(),
+                key_id,
+                created_at_ms: now_ms(),
+                last_seen_at_ms: now_ms(),
+                expires_at_ms: now_ms() + 120_000,
+                public_origin: None,
+            });
+        }
+
+        // 1) 验证 CodexHarness 投影推入即刻触发 event_notify 且 drain_events 零 RPC 直接排空
+        let init = controller.harness.drain_events(0, "").await;
+        let epoch = init["epoch"].as_str().unwrap().to_owned();
+        let cursor = init["cursor"].as_u64().unwrap();
+        let notify = controller.harness.event_notify();
+        let waiter = notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        controller
+            .harness
+            .push_test_event(json!({"method":"item/agentMessage/delta","params":{"delta":"fast"}}))
+            .await;
+        tokio::time::timeout(Duration::from_millis(50), waiter)
+            .await
+            .expect("Codex 投影推入事件应微秒级唤醒直推循环");
+        let batch = controller.harness.drain_events(cursor, &epoch).await;
+        assert_eq!(batch["events"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["events"][0]["params"]["delta"], "fast");
+
+        // 2) 验证 /api/events SSE 响应头携带 x-accel-buffering: no
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = web_router(
+            controller.clone(),
+            RemoteAccessSettings {
+                enabled: true,
+                port: address.port(),
+                ..RemoteAccessSettings::default()
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/api/events"))
+            .header("Cookie", format!("{COOKIE_NAME}=sse-cookie-token"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-accel-buffering")
+                .and_then(|value| value.to_str().ok()),
+            Some("no")
+        );
+        server.abort();
     }
 }

@@ -1,0 +1,366 @@
+// 流式文本自适应平滑吐字调度器（参考 Codex App pD 帧队列 + i12N.G EWMA 自适应平滑器）：
+// 1. 严格分离“真源文本”与“展示游标”：绝不改写 turns / live-store 里的服务端累计原文，
+//    仅在渲染层维护 (itemKey -> displayedLength) 游标，不破坏 sendSyncSatisfied 与 historyFingerprint；
+// 2. 仅作用于当前前台可见会话的流式正文与展开态思考；后台会话（live-store）零定时器、零 DOM 运算；
+// 3. 切回已在流式输出的后台会话或初次加载运行中历史时，直接从已有全文起步（seedIfNew），绝不重演历史打字机；
+// 4. 结束时在 <= 8 帧（~133ms）内平滑快排收尾；切后台、停止、报错、重同步或开启减少动态效果时立即 flushNow()，绝不吞尾字。
+
+const MAX_DRAIN_FRAMES = 8;
+const INITIAL_EWMA_CHARS_PER_MS = 0.24;
+const MIN_CHARS_PER_MS = 0.12;
+const MAX_CHARS_PER_MS = 0.95;
+const BACKLOG_CATCHUP_THRESHOLD = 36;
+const BACKLOG_CATCHUP_FACTOR = 0.12;
+const FIRST_FRAME_STEP_MS = 16.67;
+
+const entries = new Map();
+let tickCallback = null;
+let frameId = null;
+let lastFrameAt = 0;
+let listenersInstalled = false;
+
+function nowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now() : Date.now();
+}
+
+// 用户确认（D4）：不新增独立流式平滑开关，自动严格响应系统 prefers-reduced-motion: reduce。
+export function prefersReducedMotion() {
+  return typeof globalThis.matchMedia === "function"
+    && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
+}
+
+function pageHidden() {
+  return typeof document !== "undefined" && document.hidden === true;
+}
+
+function bypassPacing() {
+  return prefersReducedMotion() || pageHidden();
+}
+
+function safeAdvanceLength(text, current, step) {
+  let next = Math.min(text.length, current + Math.max(1, step));
+  // 绝不在 UTF-16 代理对（Emoji 等增补平面字符）中间切分，避免单帧闪现乱码替换符。
+  if (next < text.length && next > 0) {
+    const code = text.charCodeAt(next - 1);
+    if (code >= 0xd800 && code <= 0xdbff) next += 1;
+  }
+  return Math.min(text.length, next);
+}
+
+function computeStep(entry, dtMs) {
+  const backlog = entry.targetText.length - entry.displayedLength;
+  if (backlog <= 0) return 0;
+  if (entry.draining) {
+    const frames = Math.max(1, entry.drainFramesLeft);
+    entry.drainFramesLeft = Math.max(0, entry.drainFramesLeft - 1);
+    return Math.ceil(backlog / frames);
+  }
+  const rate = Math.max(MIN_CHARS_PER_MS, Math.min(MAX_CHARS_PER_MS, entry.ewmaCharsPerMs));
+  const catchup = backlog > BACKLOG_CATCHUP_THRESHOLD
+    ? (backlog - BACKLOG_CATCHUP_THRESHOLD) * BACKLOG_CATCHUP_FACTOR
+    : 0;
+  return Math.max(1, Math.min(backlog, Math.ceil(rate * dtMs + catchup)));
+}
+
+function cancelLoop() {
+  if (frameId != null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(frameId);
+  }
+  frameId = null;
+  lastFrameAt = 0;
+}
+
+function stepFrame(timestamp) {
+  frameId = null;
+  if (!entries.size) {
+    lastFrameAt = 0;
+    return;
+  }
+  if (bypassPacing()) {
+    flushStreamPacer();
+    return;
+  }
+  const now = Number.isFinite(timestamp) ? timestamp : nowMs();
+  const dt = lastFrameAt ? Math.max(8, Math.min(80, now - lastFrameAt)) : FIRST_FRAME_STEP_MS;
+  lastFrameAt = now;
+
+  const dirtyKeys = [];
+  let hasPending = false;
+  for (const [key, entry] of entries) {
+    let keyDirty = false;
+    const backlog = entry.targetText.length - entry.displayedLength;
+    if (backlog > 0) {
+      const step = computeStep(entry, dt);
+      const next = safeAdvanceLength(entry.targetText, entry.displayedLength, step);
+      if (next !== entry.displayedLength) {
+        entry.displayedLength = next;
+        keyDirty = true;
+      }
+    }
+    if (entry.displayedLength >= entry.targetText.length) {
+      if (!entry.running) {
+        entries.delete(key);
+        keyDirty = true;
+      }
+    } else {
+      hasPending = true;
+    }
+    if (keyDirty) dirtyKeys.push(key);
+  }
+  if (dirtyKeys.length) tickCallback?.(dirtyKeys);
+  if (hasPending) scheduleLoop();
+  else lastFrameAt = 0;
+}
+
+function scheduleLoop() {
+  if (frameId != null || typeof requestAnimationFrame !== "function") return;
+  frameId = requestAnimationFrame(stepFrame);
+}
+
+function itemTextForSeed(item) {
+  if (!item || typeof item !== "object") return null;
+  if (item.type === "agentMessage" || item.type === "plan") {
+    if (typeof item.text === "string") return item.text;
+    if (Array.isArray(item.content)) {
+      return item.content.map(part => typeof part === "string" ? part : part?.text || "").join("");
+    }
+    return "";
+  }
+  // 思考过程默认折叠在 .command-group 内，不在此预种入游标（避免折叠期间滞留旧长度导致展开时误播打字机）；
+  // 展开态思考由 tool-output.js 的 seedIfNew: !existingBody 直接以当前全文起步。
+  return null;
+}
+
+export function installStreamPacer({ onTick } = {}) {
+  if (typeof onTick === "function") tickCallback = onTick;
+  if (listenersInstalled) return;
+  listenersInstalled = true;
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) flushStreamPacer();
+    });
+  }
+  if (typeof globalThis.matchMedia === "function") {
+    const query = globalThis.matchMedia("(prefers-reduced-motion: reduce)");
+    const onMotionChange = () => { if (query.matches) flushStreamPacer(); };
+    if (typeof query.addEventListener === "function") query.addEventListener("change", onMotionChange);
+    else if (typeof query.addListener === "function") query.addListener(onMotionChange);
+  }
+}
+
+export function setStreamPacerTickHandler(onTick) {
+  tickCallback = typeof onTick === "function" ? onTick : null;
+}
+
+// 切回多会话实时状态池中的活跃会话或初次加载运行中历史时调用：
+// 仅对尚未进入调度器的条目以当前全文长度打底，确保切回后不从第 0 字重播打字机，且不打扰已在平稳推进的条目。
+export function seedStreamPacerFromTurns(turnsCollection) {
+  if (!turnsCollection) return;
+  const list = turnsCollection instanceof Map ? turnsCollection.values()
+    : Array.isArray(turnsCollection) ? turnsCollection : [];
+  const now = nowMs();
+  for (const turn of list) {
+    if (!turn?.id || !Array.isArray(turn.items)) continue;
+    if (turn.status !== "inProgress") continue;
+    for (const item of turn.items) {
+      if (!item?.id) continue;
+      const text = itemTextForSeed(item);
+      if (text == null) continue;
+      const key = `${turn.id}:${item.id}`;
+      if (entries.has(key)) continue;
+      entries.set(key, {
+        targetText: text,
+        displayedLength: text.length,
+        ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+        lastArrivalAt: now,
+        draining: false,
+        drainFramesLeft: MAX_DRAIN_FRAMES,
+        running: true
+      });
+    }
+  }
+}
+
+export function syncStreamText(key, fullText, { running = false, seedIfNew = false } = {}) {
+  const source = String(fullText ?? "");
+  if (!key) return { text: source, streaming: running, active: false };
+  const now = nowMs();
+  if (bypassPacing()) {
+    // 切后台标签页或开启减少动态效果期间：运行中条目保留并同步推进游标（绝不 delete），
+    // 避免切回前台后因条目丢失而把已输出正文从第 0 字重播打字机；已结束条目直接清理。
+    if (running) {
+      entries.set(key, {
+        targetText: source,
+        displayedLength: source.length,
+        ewmaCharsPerMs: entries.get(key)?.ewmaCharsPerMs ?? INITIAL_EWMA_CHARS_PER_MS,
+        lastArrivalAt: now,
+        draining: false,
+        drainFramesLeft: MAX_DRAIN_FRAMES,
+        running: true
+      });
+    } else {
+      entries.delete(key);
+    }
+    if (!hasAnyPendingEntry()) cancelLoop();
+    return { text: source, streaming: running, active: false };
+  }
+  let entry = entries.get(key);
+  if (!entry) {
+    if (!running) return { text: source, streaming: false, active: false };
+    if (seedIfNew) {
+      entries.set(key, {
+        targetText: source,
+        displayedLength: source.length,
+        ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+        lastArrivalAt: now,
+        draining: false,
+        drainFramesLeft: MAX_DRAIN_FRAMES,
+        running: true
+      });
+      return { text: source, streaming: true, active: false };
+    }
+    entry = {
+      targetText: source,
+      displayedLength: 0,
+      ewmaCharsPerMs: INITIAL_EWMA_CHARS_PER_MS,
+      lastArrivalAt: now,
+      draining: false,
+      drainFramesLeft: MAX_DRAIN_FRAMES,
+      running: true
+    };
+    if (source.length > 0) {
+      // 首帧立即吐出第一拍，保证首字零额外等待，同时把超大首发块拆分到后续帧平滑展现。
+      const firstStep = computeStep(entry, FIRST_FRAME_STEP_MS);
+      entry.displayedLength = safeAdvanceLength(source, 0, firstStep);
+    }
+    entries.set(key, entry);
+    if (entry.displayedLength < source.length) scheduleLoop();
+    return {
+      text: source.slice(0, entry.displayedLength),
+      streaming: true,
+      active: entry.displayedLength < source.length
+    };
+  }
+
+  const shownPrefix = entry.targetText.slice(0, entry.displayedLength);
+  if (!source.startsWith(shownPrefix)) {
+    // 文本被编辑、回退或权威快照修订：直接对齐最新原文，不制造错位切片。
+    entry.targetText = source;
+    entry.displayedLength = source.length;
+    entry.draining = false;
+    entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+  } else if (source.length > entry.targetText.length) {
+    const deltaLen = source.length - entry.targetText.length;
+    const dt = Math.max(20, Math.min(1500, now - entry.lastArrivalAt));
+    const instantRate = deltaLen / dt;
+    entry.ewmaCharsPerMs = 0.15 * instantRate + 0.85 * entry.ewmaCharsPerMs;
+    entry.lastArrivalAt = now;
+    entry.targetText = source;
+  } else if (source !== entry.targetText) {
+    entry.targetText = source;
+    entry.displayedLength = Math.min(entry.displayedLength, source.length);
+  }
+
+  entry.running = running;
+  if (!running) {
+    if (entry.displayedLength >= source.length) {
+      entries.delete(key);
+      return { text: source, streaming: false, active: false };
+    }
+    if (!entry.draining) {
+      entry.draining = true;
+      entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+    }
+    scheduleLoop();
+    return {
+      text: source.slice(0, entry.displayedLength),
+      streaming: true,
+      active: true
+    };
+  }
+
+  entry.draining = false;
+  entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+  if (entry.displayedLength < source.length) scheduleLoop();
+  return {
+    text: source.slice(0, entry.displayedLength),
+    streaming: true,
+    active: entry.displayedLength < source.length
+  };
+}
+
+export function flushStreamPacer(key = null) {
+  let flushed = false;
+  if (key != null) {
+    const entry = entries.get(key);
+    if (!entry) return false;
+    if (entry.displayedLength < entry.targetText.length || entry.draining) {
+      entry.displayedLength = entry.targetText.length;
+      entry.draining = false;
+      flushed = true;
+    }
+    if (!entry.running) entries.delete(key);
+  } else {
+    for (const [entryKey, entry] of entries) {
+      if (entry.displayedLength < entry.targetText.length || entry.draining) {
+        entry.displayedLength = entry.targetText.length;
+        entry.draining = false;
+        flushed = true;
+      }
+      if (!entry.running) entries.delete(entryKey);
+    }
+    cancelLoop();
+  }
+  if (!hasAnyPendingEntry()) cancelLoop();
+  if (flushed) tickCallback?.();
+  return flushed;
+}
+
+export function clearStreamPacer() {
+  entries.clear();
+  cancelLoop();
+}
+
+export function dropStreamPacerKey(key) {
+  if (!key || !entries.delete(key)) return false;
+  if (!hasAnyPendingEntry()) cancelLoop();
+  return true;
+}
+
+// 清理已脱离当前会话（如被替换的临时预览 ID 或已卸载轮次）的僵尸条目，防止 entries 持续累积。
+export function pruneStreamPacer(validKeys) {
+  if (!(validKeys instanceof Set) || !entries.size) return;
+  let removed = false;
+  for (const key of entries.keys()) {
+    if (!validKeys.has(key)) {
+      entries.delete(key);
+      removed = true;
+    }
+  }
+  if (removed && !hasAnyPendingEntry()) cancelLoop();
+}
+
+function hasAnyPendingEntry() {
+  for (const entry of entries.values()) {
+    if (entry.displayedLength < entry.targetText.length || entry.draining) return true;
+  }
+  return false;
+}
+
+export function streamPacerRenderState(key) {
+  const entry = key ? entries.get(key) : null;
+  if (!entry) return { displayedLength: -1, active: false };
+  return {
+    displayedLength: entry.displayedLength,
+    active: entry.displayedLength < entry.targetText.length || entry.draining
+  };
+}
+
+// 供自动化测试确定性推进一帧，不依赖真实浏览器时钟。
+export function stepStreamPacerForTest(dtMs = FIRST_FRAME_STEP_MS) {
+  if (!entries.size) return false;
+  const now = (lastFrameAt || nowMs()) + dtMs;
+  stepFrame(now);
+  return hasAnyPendingEntry();
+}

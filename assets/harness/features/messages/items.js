@@ -6,6 +6,7 @@ import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { messageEditor } from "../../core/actions.js";
 import { selectedId } from "../../core/state.js";
+import { syncStreamText } from "../conversation/stream-pacer.js";
 import { transcriptEventTypes } from "../conversation/transcript-events.js";
 import { appendLinkedText, renderActivityErrorItem } from "../conversation/turn-error.js";
 import { genericToolPresentation, reconcileChildren, renderTranscriptEvent } from "./item-presentation.js";
@@ -17,7 +18,7 @@ import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js"
 import { renderToolOutput } from "./tool-output.js";
 import { textContent, userDisplayContent, userMessageSkillOptions } from "./user-content.js";
 
-export function renderItem(item, previous, inActivity = false, running = false) {
+export function renderItem(item, previous, inActivity = false, running = false, itemKey = "") {
   if (item.type === "userMessage") {
     const node = previous || element("article", "message user-message");
     const editing = editingMessage?.threadId === selectedId && editingMessage.messageId === item.id;
@@ -83,7 +84,11 @@ export function renderItem(item, previous, inActivity = false, running = false) 
     const node = previous || element("article");
     node.className = `message agent-message${inActivity || item.phase === "commentary" ? " commentary" : ""}`;
     const body = $(".markdown", node) || element("div", "markdown");
-    setMarkdown(body, textContent(item), item.remoteImages, { remoteVideos: item.remoteVideos }); reconcileChildren(node, [body]);
+    // 经由 StreamTextPacer 获取展示层游标切片（绝不改写 item.text 真源），流式期开启增量分块与 0.35s 词元渐显。
+    const paced = itemKey && typeof syncStreamText === "function"
+      ? syncStreamText(itemKey, textContent(item), { running }) : { text: textContent(item), streaming: running };
+    setMarkdown(body, paced.text, item.remoteImages, { remoteVideos: item.remoteVideos, streaming: paced.streaming });
+    reconcileChildren(node, [body]);
     return node;
   }
   if (isSubagentItem(item)) return renderSubagentItem(item, previous, running);
@@ -220,9 +225,25 @@ export function renderItem(item, previous, inActivity = false, running = false) 
       chevron.classList.add(item.type === "reasoning" ? "tool-chevron" : "command-chevron");
       summary.append(chevron);
     }
-    details.replaceChildren(summary);
+    // 用户确认 3A（思考区零 UI 外观变动）：保留现有透明无框外观与折叠样式，仅原位替换 <summary>
+    // 而不销毁展开态 .tool-body，避免流式输出期间展开思考/命令的滚动条弹顶、选区丢失与分页重置。
+    const existingSummary = details.querySelector?.(":scope > summary") || null;
+    if (existingSummary && typeof existingSummary.replaceWith === "function") existingSummary.replaceWith(summary);
+    else if (existingSummary && typeof details.insertBefore === "function") {
+      details.insertBefore(summary, existingSummary);
+      existingSummary.remove?.();
+    } else if (typeof details.insertBefore === "function") {
+      details.insertBefore(summary, details.firstChild || null);
+    } else {
+      details.replaceChildren(summary);
+    }
   }
-  details.ontoggle = () => { if (details.isConnected) renderToolOutput(details, item); };
-  renderToolOutput(details, item);
+  const outputOptions = { streaming: active, streamKey: itemKey };
+  details._toolOutputItem = item;
+  details._toolOutputOptions = outputOptions;
+  details.ontoggle = () => {
+    if (details.isConnected) renderToolOutput(details, details._toolOutputItem || item, details._toolOutputOptions || outputOptions);
+  };
+  renderToolOutput(details, item, outputOptions);
   return details;
 }

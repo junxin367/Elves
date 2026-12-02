@@ -17,6 +17,7 @@ import {
   turnFieldVersions, turnVersions
 } from "./history-state.js";
 import { getLiveThreadStore, putLiveThreadStore } from "./live-store.js";
+import { clearStreamPacer } from "./stream-pacer.js";
 import {
   selectionController, setRelatedReturnTranscript, setSelectionController, setThreadReadFailed
 } from "./selection-state.js";
@@ -62,6 +63,7 @@ export function resetMessages() {
   cancelAnimationFrame(historyLoadFrame); setHistoryLoadFrame(null); setHistoryAutoFailed(false);
   setHistoryScrollTop(0); setHistoryLoadVisibleItems(false);
   cancelAnimationFrame(messageFrame); setMessageFrame(null);
+  if (typeof clearStreamPacer === "function") clearStreamPacer();
   for (const entry of renderedItems.values()) entry.node.messageActionBinding?.dispose();
   renderedItems.clear(); renderedTurns.clear(); renderedActivities.clear(); itemVersions.clear(); turnVersions.clear(); turnFieldVersions.clear();
   partialItems.clear();

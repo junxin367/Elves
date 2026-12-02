@@ -26,6 +26,7 @@ import {
 } from "./history-state.js";
 import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
 import { getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
+import { pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "./receipt-context.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
@@ -157,6 +158,54 @@ export function scheduleMessages() {
   if (messageFrame != null) return;
   setMessageFrame(requestAnimationFrame(() => { setMessageFrame(null); renderMessages(); }));
 }
+
+// StreamTextPacer 每帧推进优先走同帧局部原位更新快路径：直接复用当前 RAF 帧仅刷新脏节点并保持贴底，
+// 消除二次 RAF 跳数与 60fps 全量遍历历史轮次/操作栏的开销；仅在节点未挂载、类型替换或退场收尾时回退完整 renderMessages()。
+export function flushStreamingTick(dirtyKeys) {
+  if (messageFrame != null || !Array.isArray(dirtyKeys) || !dirtyKeys.length) {
+    scheduleMessages();
+    return;
+  }
+  const root = $("#messages");
+  if (!root) return;
+  const bottom = followMessages && !composerScroll?.collapsed;
+  const oldTop = root.scrollTop;
+  let needsFullRender = false;
+  for (const key of dirtyKeys) {
+    const cached = renderedItems.get(key);
+    if (!cached || !cached.node?.isConnected) {
+      needsFullRender = true;
+      break;
+    }
+    const streamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
+    if (cached.streamDisplayedLength === streamState.displayedLength
+        && cached.streamActive === streamState.active) {
+      continue;
+    }
+    if (streamState.displayedLength < 0) {
+      needsFullRender = true;
+      break;
+    }
+    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key);
+    if (nextNode !== cached.node) {
+      needsFullRender = true;
+      break;
+    }
+    const nextStreamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
+    cached.streamDisplayedLength = nextStreamState.displayedLength;
+    cached.streamActive = nextStreamState.active;
+  }
+  if (needsFullRender) {
+    renderMessages();
+    return;
+  }
+  if (bottom) root.scrollTop = root.scrollHeight;
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
+  setHistoryScrollTop(root.scrollTop);
+  updateScrollControl();
+}
 function historyGapIndex(turn) {
   const items = turn.items || [];
   let index = items.findIndex(item => item.id === turn.itemsCursorAnchor);
@@ -232,15 +281,26 @@ export function renderMessages(keepScroll = true) {
       const relatedEnabled = subagentsEnabled();
       // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。
       const mediaVersion = itemMediaReadVersion(item);
+      const streamState = typeof streamPacerRenderState === "function"
+        ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
       const node = cached?.item === item
         && cached.inActivity === inActivity && cached.running === running
         && cached.editing === editing && cached.skillKey === skillKey && cached.markdownVersion === markdownRenderVersion
         && cached.relatedViewKind === relatedViewKind && cached.relatedEnabled === relatedEnabled
         && cached.mediaVersion === mediaVersion
+        && cached.streamDisplayedLength === streamState.displayedLength
+        && cached.streamActive === streamState.active
         ? cached.node
-        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running);
+        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key);
+      const nextStreamState = typeof streamPacerRenderState === "function"
+        ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
       node.dataset.key = key;
-      renderedItems.set(key, { item, node, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion, markdownVersion: markdownRenderVersion });
+      renderedItems.set(key, {
+        item, node, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion,
+        markdownVersion: markdownRenderVersion,
+        streamDisplayedLength: nextStreamState.displayedLength,
+        streamActive: nextStreamState.active
+      });
       if (editing) node.messageActionBinding?.dispose();
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = selectedId;
@@ -408,6 +468,7 @@ export function renderMessages(keepScroll = true) {
   for (const key of renderedItems.keys()) if (!itemKeys.has(key)) {
     renderedItems.get(key).node.messageActionBinding?.dispose(); renderedItems.delete(key);
   }
+  if (typeof pruneStreamPacer === "function") pruneStreamPacer(itemKeys);
   for (const key of renderedTurns.keys()) if (!turnKeys.has(key)) renderedTurns.delete(key);
   for (const key of renderedActivities.keys()) if (!activityKeys.has(key)) renderedActivities.delete(key);
   syncActivityTimer();
@@ -503,6 +564,8 @@ export function restoreTranscript(id) {
     setFollowMessages(liveStore.followMessages);
     // live 状态无需进入待校准锁，切入后即可立即上翻加载更早历史；stale 状态保留旧画面同时等待静默补拉。
     setTranscriptChecking(liveStore.syncState !== "live");
+    // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
+    if (typeof seedStreamPacerFromTurns === "function") seedStreamPacerFromTurns(restoredTurns);
     renderMessages();
     const root = $("#messages");
     if (root) {
@@ -547,6 +610,7 @@ export function restoreTranscript(id) {
   setHistoryCursor(cached.historyCursor); setHistoryInitialized(true);
   setRecentHistoryPage(cached);
   setFollowMessages(cached.followMessages); setTranscriptChecking(true);
+  if (typeof seedStreamPacerFromTurns === "function") seedStreamPacerFromTurns(turns);
   renderMessages();
   const root = $("#messages");
   if (root) {

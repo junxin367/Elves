@@ -1032,12 +1032,6 @@ impl Gateway {
 
                 // 2) HTTP POST 出站转发（无总时长硬杀，改为按思考深度分档的响应头+chunk 空闲超时；含鉴权/流式/字段/签名/effort 自愈）
                 let ua = effective_user_agent(upstream, request_context.user_agent());
-                let client = match crate::http_client::proxied_client(&ua) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        return json_error_response(500, "http_client_error", &err.to_string());
-                    }
-                };
 
                 let mut anthropic_auth = if outbound_proto == RelayProtocol::Anthropic {
                     self.effective_anthropic_auth(&upstream.id, &endpoint)
@@ -1051,6 +1045,18 @@ impl Gateway {
                 let mut effort_downgrades = 0u8;
 
                 let http_outcome: Result<HttpAttemptResult, String> = loop {
+                    // 放在自愈循环内判定：避免 StreamRequired 自愈将 force_stream_collect 切为 true 重试时仍复用带 gzip 的 Client。
+                    let outbound_stream = stream || force_stream_collect;
+                    let client = match if outbound_stream {
+                        crate::http_client::proxied_streaming_client(&ua)
+                    } else {
+                        crate::http_client::proxied_client(&ua)
+                    } {
+                        Ok(c) => c,
+                        Err(err) => {
+                            return json_error_response(500, "http_client_error", &err.to_string());
+                        }
+                    };
                     let payload_bytes = match serde_json::to_vec(&outbound_body) {
                         Ok(b) => b,
                         Err(err) => {
@@ -1061,6 +1067,9 @@ impl Gateway {
                         .post(&endpoint)
                         .header("content-type", "application/json")
                         .header("accept", "application/json, text/event-stream");
+                    if outbound_stream {
+                        builder = builder.header("accept-encoding", "identity");
+                    }
                     builder = apply_outbound_headers(
                         builder,
                         upstream,

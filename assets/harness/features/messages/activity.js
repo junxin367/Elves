@@ -6,6 +6,7 @@ import { scheduleMessages } from "../../core/actions.js";
 import { thread } from "../../core/state.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
+import { dropStreamPacerKey } from "../conversation/stream-pacer.js";
 import { renderedActivities, updateActivitySummary, workGroupSummary } from "./activity-state.js";
 import { reconcileChildren } from "./item-presentation.js";
 import { renderImageViewGroup, setMarkdown } from "./media.js";
@@ -40,9 +41,10 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           const key = String(item.id ?? index);
           const node = state.renderMessage(item, true);
           node.dataset.commandGroupItem = key;
-          if (state.openItems.has(key) && node instanceof HTMLDetailsElement && !node.open) {
+          if (state.openItems.has(key) && node instanceof HTMLDetailsElement
+              && (!node.open || !node.querySelector(":scope > .tool-body"))) {
             node.open = true;
-            renderToolOutput(node, item);
+            renderToolOutput(node, item, node._toolOutputOptions);
           }
           return node;
         });
@@ -56,6 +58,16 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           state.openItems = new Set(
             [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")]
               .map(node => node.dataset.commandGroupItem));
+          // 外层工作分组收起时释放内部思考项的流式游标并拆除其瞬态 .tool-body，
+          // 防止再次展开时带着收起前的旧游标重播打字机（命令项保留 .tool-body 以维持分页与滚动状态）。
+          for (const child of panel.children) {
+            if (child.dataset?.key && typeof dropStreamPacerKey === "function") {
+              dropStreamPacerKey(child.dataset.key);
+            }
+            if (child.classList?.contains("reasoning-item")) {
+              child.querySelector?.(":scope > .tool-body")?.remove();
+            }
+          }
         }
         panel.replaceChildren();
       }

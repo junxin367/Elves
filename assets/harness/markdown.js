@@ -57,6 +57,7 @@ function loadRenderer({ retry = false } = {}) {
   ]).then(([module, marked, purify]) => {
     renderer = module.createMarkdownRenderer({
       marked: marked.marked,
+      Marked: marked.Marked,
       Renderer: marked.Renderer,
       createDOMPurify: purify.default
     });
@@ -84,6 +85,322 @@ export function markdown(text, remoteImages = [], options = {}) {
   return `<div class="markdown-plain-text">${escapeHtml(plain)}</div>`
     + `<div class="markdown-deferred"><span class="markdown-deferred-status">${message}</span>`
     + `<button class="ui-button ui-button--text ui-button--sm ui-button--compact markdown-load-retry text-button" type="button"${status === "failed" ? "" : " hidden"}>${retryLabel}</button></div>`;
+}
+
+export function markdownBlocks(text, remoteImages = [], options = {}) {
+  if (renderer?.markdownBlocks) return renderer.markdownBlocks(text, remoteImages, options);
+  void loadRenderer();
+  return null;
+}
+
+// 用户确认采用 Codex App 原版 L1 链接流式防跳变策略（D5=L1）并同步补齐未闭合 ** / ~~ / 裸路径行号护栏：
+// 1. 仅在流式渲染展示层调用，绝不修改 turns / live-store 中的真实原始文本；
+// 2. 未闭合的 [标签](URL... 与 ![alt](... 在 ) 到达前暂隐，消除 GFM 半截蓝链暴涨、renderPaths 重影与长路径坍缩；
+// 3. 裸本地文件路径尾部不完整的 : / # / #L 在数字到达前暂隐，消除行号微闪；
+// 4. 最后一行未闭合的 ** / ~~ 在已有非空白正文时临时补全，避免流式期间裸露星号。
+const STREAM_TRAILING_IMAGE_RE = /(^|\n)[^\S\n]*!\[[^\]\n]*(?:\](?:\([^)\n]*)?)?\s*$/u;
+const STREAM_INCOMPLETE_CITATION_RE = /\uE200[^\uE201]*$/u;
+const STREAM_TRAIL_LINE_SUFFIX_RE = /((?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*)(:|#L?)$/iu;
+const STREAM_PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
+const STREAM_CJK_NON_PUNCT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\u3005-\u3007\uFF66-\uFF9F]/u;
+// 排除顿号、逗号、句号、分号、闭合引号/括号等绝不作为加粗开头的字符，防止“如 **、~~ 等符号”在流式态被误补成加粗。
+const STREAM_NON_OPEN_AFTER_DELIM_RE = /[、，。；：！？,.;!?/\\\]\)>}”’」』】）》]/u;
+const STREAM_ASCII_IDENT_RE = /[A-Za-z0-9_]/;
+const STREAM_URL_PREFIX_RE = /^https?:\/\/[^\s<>\])"']+/iu;
+
+function advanceFenceState(openFence, trimmedLine) {
+  const match = trimmedLine.match(/^(`{3,}|~{3,})(.*)$/u);
+  if (!match) return openFence;
+  const marker = match[1][0];
+  const length = match[1].length;
+  const info = match[2];
+  if (!openFence) {
+    if (marker === "`" && info.includes("`")) return null;
+    return { marker, length };
+  }
+  if (openFence.marker === marker && length >= openFence.length && !info.trim()) return null;
+  return openFence;
+}
+
+function advanceInlineCode(line, start, openLength) {
+  let end = start + 1;
+  while (line[end] === "`") end++;
+  const len = end - start;
+  if (openLength != null) return { end, openLength: len === openLength ? null : openLength };
+  return { end, openLength: len };
+}
+
+function scanCodeState(text) {
+  let openFence = null;
+  let inlineLength = null;
+  let lastLineInitialInlineLength = null;
+  const lines = text.split("\n");
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    if (idx === lines.length - 1) lastLineInitialInlineLength = inlineLength;
+    const wasFenced = openFence != null;
+    openFence = advanceFenceState(openFence, rawLine.trimStart());
+    if (!wasFenced && openFence == null) {
+      let i = rawLine.indexOf("`");
+      while (i >= 0) {
+        const next = advanceInlineCode(rawLine, i, inlineLength);
+        inlineLength = next.openLength;
+        i = rawLine.indexOf("`", next.end);
+      }
+    }
+  }
+  return { openFence, inlineLength, lastLineInitialInlineLength };
+}
+
+function isEscapedAt(str, index) {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && str[i] === "\\"; i--) slashes++;
+  return slashes % 2 === 1;
+}
+
+function findMatchingDelim(str, start, openCh, closeCh) {
+  let depth = 0;
+  let inlineLength = null;
+  let quote = null;
+  for (let i = start; i < str.length; i++) {
+    const ch = str[i];
+    if (openCh === "[" && ch === "`") {
+      const next = advanceInlineCode(str, i, inlineLength);
+      inlineLength = next.openLength;
+      i = next.end - 1;
+      continue;
+    }
+    if (inlineLength != null) continue;
+    if (ch === "\\") { i++; continue; }
+    if (quote != null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (openCh === "(" && (ch === "<" || ch === "\"" || ch === "'")
+        && (i === start + 1 || /\s/u.test(str[i - 1] || ""))) {
+      quote = ch === "<" ? ">" : ch;
+      continue;
+    }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function trimUnclosedLinkTail(text, initialInlineLength = null) {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  if (!line.includes("[") || /^(?: {4}|\t)/u.test(line)) return text;
+  const taskPrefix = line.match(/^\s*(?:[-+*]|\d+[.)])\s+/u)?.[0] || null;
+  let inlineLength = initialInlineLength;
+  let tickPos = line.indexOf("`");
+  for (let i = line.indexOf("["); i >= 0; i = line.indexOf("[", i + 1)) {
+    while (tickPos >= 0 && tickPos < i) {
+      const next = advanceInlineCode(line, tickPos, inlineLength);
+      inlineLength = next.openLength;
+      tickPos = line.indexOf("`", next.end);
+    }
+    if (inlineLength != null || isEscapedAt(line, i)) continue;
+    const isImage = i > 0 && line[i - 1] === "!" && !isEscapedAt(line, i - 1);
+    const cutStart = isImage ? i - 1 : i;
+    const closeBracket = findMatchingDelim(line, i, "[", "]");
+    // 放行任务列表勾选框 `- [ ]` / `- [x]`
+    if (!isImage && closeBracket >= 0 && taskPrefix && i === taskPrefix.length
+        && /^\[[ xX]\]$/u.test(line.slice(i, closeBracket + 1))) {
+      i = closeBracket;
+      continue;
+    }
+    // 未闭合的 `[` 或行内未闭合图片 `![...` 暂隐；已闭合的纯 `[0]` / `[NOTE]` 直接保留不闪烁。
+    if (closeBracket < 0) {
+      return text.slice(0, lineStart + cutStart);
+    }
+    const follow = line[closeBracket + 1];
+    if (follow === "(" || follow === "[") {
+      const closeTarget = findMatchingDelim(line, closeBracket + 1, follow, follow === "(" ? ")" : "]");
+      if (closeTarget < 0) return text.slice(0, lineStart + cutStart);
+      i = closeTarget;
+    } else {
+      i = closeBracket;
+    }
+  }
+  return text;
+}
+
+function trimTrailingIncompletePathLineSuffix(text) {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  const match = line.match(STREAM_TRAIL_LINE_SUFFIX_RE);
+  if (!match) return text;
+  // 排除 https://example.com/foo/bar.js: 等网络 URL 尾部被误当作相对路径截断。
+  if (match.index > 0 && /[\p{L}\p{N}_@:/\\.-]/u.test(line[match.index - 1])) return text;
+  const candidate = match[1];
+  if (!localFileReference(candidate, false, false)) return text;
+  return text.slice(0, text.length - match[2].length);
+}
+
+const STREAM_C_POINTER_TYPE_RE = /(?:^|[\s(,;:[{：:])(?:(?:void|char|short|int|long|float|double|signed|unsigned|bool|_Bool|const|volatile|restrict|static|extern|auto|struct|union|enum|class|typename|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64)_t|wchar_t|char(?:8|16|32)_t|FILE|HANDLE|PVOID|LPVOID|T)|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)\s+$/u;
+const STREAM_CODE_POINTER_TAIL_RE = /^[A-Za-z_][A-Za-z0-9_]*\s*(?:=|;|,|\)|\]|\+\+|--|->|\.)/u;
+
+function isInsideFunctionCallParens(line, pos) {
+  let depth = 0;
+  for (let i = pos - 1; i >= 0; i--) {
+    const ch = line[i];
+    if (ch === ")") depth++;
+    else if (ch === "(") {
+      if (depth === 0) {
+        return i > 0 && /[A-Za-z0-9_.\])]/.test(line[i - 1]);
+      }
+      depth--;
+    }
+  }
+  return false;
+}
+
+function isPureAsciiParenExponentBase(line, closeParenPos) {
+  let depth = 0;
+  for (let i = closeParenPos; i >= 0; i--) {
+    const ch = line[i];
+    if (ch === ")") depth++;
+    else if (ch === "(" && --depth === 0) {
+      const inner = line.slice(i + 1, closeParenPos);
+      return inner.length > 0 && !STREAM_CJK_NON_PUNCT_RE.test(inner);
+    }
+  }
+  return false;
+}
+
+function isStreamDelimiterLeftFlanking(prevChar, nextChar, line, openPos, delim) {
+  if (!nextChar || /\s/u.test(nextChar)) return false;
+  const delimLen = delim.length;
+  const afterRest = line.slice(openPos + delimLen);
+  const beforeSlice = line.slice(0, openPos);
+  // 排除 Glob 路径（src/**/*.ts、**/*.js、assets/**/media.js）、数学幂（10**6、a**2、2**(n)、x**(a+b)**2）、
+  // 函数参数解包（fn(**args)、fn(a, **k)、**kwargs_extra）、C/C++ 二级指针（int **ptr = NULL;）
+  // 以及纯文字符号列举（如 **、~~ 等符号）与近似数值区间（约 ~~100）。
+  if (prevChar === "/" || prevChar === "\\" || STREAM_NON_OPEN_AFTER_DELIM_RE.test(nextChar)) return false;
+  if (prevChar && STREAM_ASCII_IDENT_RE.test(prevChar)) return false;
+  if (prevChar === "(" && STREAM_ASCII_IDENT_RE.test(nextChar)) return false;
+  if (delim === "**") {
+    if (prevChar === ")" && /^[A-Za-z0-9_(]/.test(nextChar) && isPureAsciiParenExponentBase(line, openPos - 1)) return false;
+    if (/^[A-Za-z_]/.test(afterRest) && isInsideFunctionCallParens(line, openPos)) return false;
+    if (/^(?:kwargs|args)(?:_[A-Za-z0-9_]*)?\b/iu.test(afterRest)) return false;
+    if (/^[A-Za-z_]/.test(afterRest) && (STREAM_C_POINTER_TYPE_RE.test(beforeSlice) || STREAM_CODE_POINTER_TAIL_RE.test(afterRest))) {
+      return false;
+    }
+  } else if (delim === "~~") {
+    if (/^\d[\d.,%\s~-]*$/u.test(afterRest.trim())) return false;
+  }
+  const nextIsPunct = STREAM_PUNCT_OR_SYM_RE.test(nextChar);
+  if (!nextIsPunct) return true;
+  return !prevChar || /\s/u.test(prevChar) || STREAM_PUNCT_OR_SYM_RE.test(prevChar)
+    || STREAM_CJK_NON_PUNCT_RE.test(prevChar);
+}
+
+function isStreamDelimiterRightFlanking(prevChar, nextChar) {
+  if (!prevChar || /\s/u.test(prevChar)) return false;
+  const prevIsPunct = STREAM_PUNCT_OR_SYM_RE.test(prevChar);
+  if (!prevIsPunct) return true;
+  return !nextChar || /\s/u.test(nextChar) || STREAM_PUNCT_OR_SYM_RE.test(nextChar)
+    || STREAM_CJK_NON_PUNCT_RE.test(nextChar);
+}
+
+function countStandaloneSingleStars(segment) {
+  let count = 0;
+  let inlineLength = null;
+  for (let i = 0; i < segment.length; i++) {
+    if (segment[i] === "`") {
+      const next = advanceInlineCode(segment, i, inlineLength);
+      inlineLength = next.openLength;
+      i = next.end - 1;
+      continue;
+    }
+    if (inlineLength != null) continue;
+    if (segment[i] === "*" && !isEscapedAt(segment, i) && segment[i - 1] !== "*" && segment[i + 1] !== "*") {
+      count++;
+    }
+  }
+  return count;
+}
+
+function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  if (!line.includes(delim) || /^(?: {4}|\t)/u.test(line)) return text;
+  const ch0 = delim[0];
+  let inlineLength = initialInlineLength;
+  let openAt = -1;
+  let multipleUnclosed = false;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "`") {
+      const next = advanceInlineCode(line, i, inlineLength);
+      inlineLength = next.openLength;
+      i = next.end - 1;
+      continue;
+    }
+    if (inlineLength != null) continue;
+    // 跳过 Markdown 链接目标 ](...) 与裸 URL，防止 https://example.com/** 触发错误补全。
+    if (line[i] === "]" && line[i + 1] === "(") {
+      const closeParen = findMatchingDelim(line, i + 1, "(", ")");
+      if (closeParen >= 0) { i = closeParen; continue; }
+    }
+    if ((line[i] === "h" || line[i] === "H") && STREAM_URL_PREFIX_RE.test(line.slice(i))) {
+      const urlMatch = line.slice(i).match(STREAM_URL_PREFIX_RE);
+      if (urlMatch) { i += urlMatch[0].length - 1; continue; }
+    }
+    if (line.startsWith(delim, i) && !isEscapedAt(line, i)
+        && line[i - 1] !== ch0 && line[i + delim.length] !== ch0) {
+      const prevChar = i > 0 ? line[i - 1] : "";
+      const nextChar = i + delim.length < line.length ? line[i + delim.length] : "";
+      const canClose = openAt >= 0 && isStreamDelimiterRightFlanking(prevChar, nextChar);
+      const canOpen = isStreamDelimiterLeftFlanking(prevChar, nextChar, line, i, delim);
+      if (canClose) {
+        openAt = -1;
+        multipleUnclosed = false;
+      } else if (canOpen) {
+        // 同行连续出现多个未闭合左定界符（如“常见指针 **p、**q”）时放弃自动补全，防止错配跳变。
+        if (openAt >= 0) multipleUnclosed = true;
+        else openAt = i;
+      }
+      i += delim.length - 1;
+    }
+  }
+  if (openAt < 0 || multipleUnclosed || inlineLength != null) return text;
+  const tail = line.slice(openAt + delim.length);
+  if (!tail.length || /^\s/u.test(tail)) return text;
+  const trimmed = text.trimEnd();
+  // 末尾已有 *** 时不再额外拼接 **（防止生成 ***** 破坏三重强调或分隔线）。
+  if (delim === "**" && trimmed.endsWith("***")) return text;
+  const singleStarCount = delim === "**" ? countStandaloneSingleStars(tail) : 0;
+  // 仅当末尾单 * 紧邻非空白且开 ** 之后独立单 * 数量为奇数（说明是半个闭合 **，而非内部 *斜体* 的闭合星号）时补单 *。
+  const canMergeHalfStar = delim === "**"
+    && trimmed.length >= 2
+    && trimmed.endsWith("*")
+    && !trimmed.endsWith("**")
+    && !/\s/u.test(trimmed[trimmed.length - 2])
+    && !isEscapedAt(trimmed, trimmed.length - 1)
+    && singleStarCount % 2 === 1;
+  // 若尾段内部存在未闭合的独立单 *（如“这里有 **ptr 和 *r”）且非末尾半星，禁止强行补 ** 以防错配出 *<em>...</em>*。
+  if (delim === "**" && !canMergeHalfStar && singleStarCount % 2 === 1) return text;
+  const suffix = canMergeHalfStar ? "*" : delim;
+  return `${trimmed}${suffix}${text.slice(trimmed.length)}`;
+}
+
+export function stabilizeStreamingMarkdown(text) {
+  const source = String(text ?? "");
+  if (!source) return "";
+  let out = source.replace(STREAM_INCOMPLETE_CITATION_RE, "");
+  if (!out) return "";
+  const state = scanCodeState(out);
+  // 围栏代码块、跨行未闭合行内代码或 4 空格/Tab 缩进代码块内原样透传，绝不篡改代码内容。
+  if (state.openFence != null || state.inlineLength != null) return out;
+  const lastLine = out.slice(out.lastIndexOf("\n") + 1);
+  if (/^(?: {4}|\t)/u.test(lastLine)) return out;
+  if (out.includes("![")) out = out.replace(STREAM_TRAILING_IMAGE_RE, (_m, lead) => lead);
+  out = trimUnclosedLinkTail(out, state.lastLineInitialInlineLength);
+  out = trimTrailingIncompletePathLineSuffix(out);
+  out = autoCloseLineDelimiter(out, "**", state.lastLineInitialInlineLength);
+  out = autoCloseLineDelimiter(out, "~~", state.lastLineInitialInlineLength);
+  return out;
 }
 
 export function renderMermaidBlocks(node, onRender, withLayout) {

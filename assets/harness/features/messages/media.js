@@ -6,8 +6,8 @@ import {
 import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
 import {
-  bindLocalFileReferences, markdown, prepareMessageImage, settleMessageImage,
-  withStableMessageLayout
+  bindLocalFileReferences, markdown, markdownBlocks, prepareMessageImage, settleMessageImage,
+  stabilizeStreamingMarkdown, withStableMessageLayout
 } from "../../markdown.js";
 import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
@@ -21,6 +21,7 @@ import {
   followMessages, renderedItems, setHistoryScrollTop, updateScrollControl
 } from "../conversation/history-state.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
+import { prefersReducedMotion } from "../conversation/stream-pacer.js";
 import { mergeRemoteImageProjection } from "../conversation/transcript-events.js";
 import { rememberTranscript } from "../conversation/transcript.js";
 import { localFileReferenceActions } from "../local-files.js";
@@ -189,66 +190,315 @@ export function messageImage(asset, label, inlineSource, previous) {
   else bindMessageImages(link, mediaVersion);
   return link;
 }
-export function setMarkdown(node, text, remoteImages = [], options) {
-  node.markdownSource = { text, remoteImages, options };
-  scheduleMermaidBlocks();
-  const html = markdown(text, remoteImages, options).trim();
-  const mediaVersion = remoteImagesMediaVersion(remoteImages);
-  const hasStaleRetryPlaceholder = mediaVersion > 0
+const MEDIA_PRESERVE_SELECTOR = ".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview";
+const BLOCK_MEDIA_PRESERVE_SELECTOR = ".message-image,.image-load-retry,.mermaid-block,.message-video-preview";
+const streamWordSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+const streamGraphemeSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+const GRAPHEME_EXTEND_RE = /[\p{M}\p{Emoji_Modifier}\u200D\uFE0E\uFE0F]/u;
+
+function alignGraphemeCutStart(text, cut) {
+  if (cut <= 0 || cut >= text.length) return cut;
+  const prevCode = text.charCodeAt(cut - 1);
+  const nextCode = text.charCodeAt(cut);
+  const needsCheck = (prevCode >= 0xd800 && prevCode <= 0xdbff)
+    || prevCode === 0x200d
+    || (nextCode >= 0xdc00 && nextCode <= 0xdfff)
+    || nextCode === 0x200d
+    || nextCode === 0xfe0e
+    || nextCode === 0xfe0f
+    || GRAPHEME_EXTEND_RE.test(text[cut]);
+  if (!needsCheck) return cut;
+  if (streamGraphemeSegmenter) {
+    const windowStart = Math.max(0, cut - 32);
+    const localCut = cut - windowStart;
+    for (const seg of streamGraphemeSegmenter.segment(text.slice(windowStart, Math.min(text.length, cut + 16)))) {
+      if (seg.index < localCut && seg.index + seg.segment.length > localCut) {
+        return windowStart + seg.index;
+      }
+      if (seg.index >= localCut) break;
+    }
+  }
+  if (prevCode >= 0xd800 && prevCode <= 0xdbff) return cut - 1;
+  return cut;
+}
+
+function splitStreamFadeSegments(text) {
+  if (!text) return [];
+  if (streamWordSegmenter) return [...streamWordSegmenter.segment(text)].map(part => part.segment);
+  return text.match(/\S+|\s+/gu) || [text];
+}
+
+function unwrapStreamFadeSpans(root) {
+  if (!root?.querySelectorAll) return;
+  const spans = [...root.querySelectorAll(".stream-token-fade")];
+  if (!spans.length) return;
+  for (const span of spans) span.replaceWith(document.createTextNode(span.textContent || ""));
+  root.normalize?.();
+}
+
+// 用户确认（D2 / D4）：仅对尾部活动块的新增词元执行 0.35s 纯 opacity 渐显；
+// 跳过代码块 <pre>、按钮与系统减少动态效果模式，并在单帧新增段过多时退化为整段单 span 防低端机 DOM 膨胀。
+function applyStreamWordFadeIn(root, prevPlainLen) {
+  const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
+  if (!root || reduced || typeof document.createTreeWalker !== "function") return false;
+  if (root.matches?.(".code-block") || root.querySelector?.("pre")) return false;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const targets = [];
+  let seen = 0;
+  let current;
+  while ((current = walker.nextNode())) {
+    const text = current.nodeValue || "";
+    const len = text.length;
+    if (!current.parentElement?.closest?.("pre,button,.copy-code")) {
+      if (seen + len > prevPlainLen) {
+        targets.push({ node: current, cut: Math.max(0, prevPlainLen - seen) });
+      }
+    }
+    seen += len;
+  }
+  if (!targets.length) return false;
+  let totalAddedChars = 0;
+  for (const target of targets) totalAddedChars += (target.node.nodeValue || "").length - target.cut;
+  const collapseSingleSpan = totalAddedChars > 320;
+  let animated = false;
+  for (const { node: textNode, cut } of targets) {
+    const full = textNode.nodeValue || "";
+    const safeCut = alignGraphemeCutStart(full, cut);
+    const before = full.slice(0, safeCut);
+    const added = full.slice(safeCut);
+    if (!added) continue;
+    const frag = document.createDocumentFragment();
+    if (before) frag.append(document.createTextNode(before));
+    if (collapseSingleSpan) {
+      if (added.trim()) {
+        const span = document.createElement("span");
+        span.className = "stream-token-fade";
+        span.textContent = added;
+        frag.append(span);
+        animated = true;
+      } else frag.append(document.createTextNode(added));
+    } else {
+      for (const segment of splitStreamFadeSegments(added)) {
+        if (!segment.trim()) frag.append(document.createTextNode(segment));
+        else {
+          const span = document.createElement("span");
+          span.className = "stream-token-fade";
+          span.textContent = segment;
+          frag.append(span);
+          animated = true;
+        }
+      }
+    }
+    textNode.replaceWith(frag);
+  }
+  return animated;
+}
+
+function nodeHasStaleRetryPlaceholder(node, mediaVersion) {
+  return mediaVersion > 0
     && [...node.querySelectorAll(".attachment-placeholder.image-load-retry")]
       .some(button => (button.messageImageMediaVersion || 0) < mediaVersion);
-  if (node.markdownHtml === html && !hasStaleRetryPlaceholder) return;
-  if (node.querySelector(".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview")) {
-    const template = document.createElement("template");
-    template.innerHTML = html;
-    const imageKeys = parent => {
-      if (parent.nodeType !== Node.ELEMENT_NODE) return "";
-      const elements = parent.matches(".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview") ? [parent]
-        : [...parent.querySelectorAll(".message-image,.attachment-placeholder,.mermaid-block,.message-video-preview")];
-      const keys = elements.flatMap(image => image.messageImageKey ? [image.messageImageKey]
-        : image.matches(".message-video-preview") ? [JSON.stringify(["video", image.querySelector("img")?.getAttribute("data-remote-media") || image.querySelector("img")?.getAttribute("src"), image.textContent])]
-        : image.matches(".mermaid-block") ? [JSON.stringify(["mermaid", image.querySelector("pre code")?.textContent])]
-        : image.matches(".message-image") ? [JSON.stringify([image.getAttribute("data-remote-media") || image.getAttribute("src"), image.alt,
-          image.closest(".message-image-link")?.getAttribute("href") || ""])] : []);
-      return keys.length ? JSON.stringify(keys) : "";
-    };
-    const reconcile = (target, source) => {
-      const previous = [...target.childNodes], children = [];
-      for (const child of [...source.childNodes]) {
-        const key = imageKeys(child);
-        const index = key ? previous.findIndex(node => (node.nodeName === child.nodeName || node.messageImageKey)
-          && !(node.classList?.contains("image-load-retry") && (node.messageImageMediaVersion || 0) < mediaVersion)
-          && imageKeys(node) === key) : -1;
-        const current = index < 0 ? null : previous.splice(index, 1)[0];
-        if (!current) { children.push(child); continue; }
-        if (!current.messageImageKey && !current.matches(".message-image,.mermaid-block,.message-video-preview")) {
-          for (const attribute of [...current.attributes])
-            if (!child.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
-          for (const attribute of child.attributes)
-            if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
-          reconcile(current, child);
-        }
-        children.push(current);
-      }
-      const retained = new Set(children);
-      // 移动图片的祖先也可能重新加载图片，先移除不再使用的兄弟节点。
-      for (const child of [...target.childNodes]) if (!retained.has(child)) child.remove();
-      reconcileChildren(target, children);
-    };
-    reconcile(node, template.content);
-  } else node.innerHTML = html;
-  for (const reference of node.querySelectorAll(".message-skill-reference")) {
+}
+
+function mediaNodeKeys(parent) {
+  if (parent.nodeType !== Node.ELEMENT_NODE) return "";
+  const elements = parent.matches(MEDIA_PRESERVE_SELECTOR) ? [parent]
+    : [...parent.querySelectorAll(MEDIA_PRESERVE_SELECTOR)];
+  const keys = elements.flatMap(image => image.messageImageKey ? [image.messageImageKey]
+    : image.matches(".message-video-preview") ? [JSON.stringify(["video", image.querySelector("img")?.getAttribute("data-remote-media") || image.querySelector("img")?.getAttribute("src"), image.textContent])]
+    : image.matches(".mermaid-block") ? [JSON.stringify(["mermaid", image.querySelector("pre code")?.textContent])]
+    : image.matches(".message-image") ? [JSON.stringify([image.getAttribute("data-remote-media") || image.getAttribute("src"), image.alt,
+      image.closest(".message-image-link")?.getAttribute("href") || ""])] : []);
+  return keys.length ? JSON.stringify(keys) : "";
+}
+
+function reconcileMediaPreserving(target, source, mediaVersion) {
+  const previous = [...target.childNodes], children = [];
+  for (const child of [...source.childNodes]) {
+    const key = mediaNodeKeys(child);
+    const index = key ? previous.findIndex(node => (node.nodeName === child.nodeName || node.messageImageKey)
+      && !(node.classList?.contains("image-load-retry") && (node.messageImageMediaVersion || 0) < mediaVersion)
+      && mediaNodeKeys(node) === key) : -1;
+    const current = index < 0 ? null : previous.splice(index, 1)[0];
+    if (!current) { children.push(child); continue; }
+    if (!current.messageImageKey && !current.matches(".message-image,.mermaid-block,.message-video-preview")) {
+      for (const attribute of [...current.attributes])
+        if (!child.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);
+      for (const attribute of child.attributes)
+        if (current.getAttribute(attribute.name) !== attribute.value) current.setAttribute(attribute.name, attribute.value);
+      reconcileMediaPreserving(current, child, mediaVersion);
+    }
+    children.push(current);
+  }
+  const retained = new Set(children);
+  // 移动图片的祖先也可能重新加载图片，先移除不再使用的兄弟节点。
+  for (const child of [...target.childNodes]) if (!retained.has(child)) child.remove();
+  reconcileChildren(target, children);
+}
+
+function bindMarkdownSubtree(container, mediaVersion) {
+  for (const reference of container.querySelectorAll(".message-skill-reference")) {
     const skill = skillToken({ name: reference.textContent, path: reference.title, displayName: reference.textContent });
     skill.classList.add("message-skill");
     reference.replaceWith(skill);
   }
-  node.markdownHtml = html;
-  for (const copy of node.querySelectorAll(".copy-code")) copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
-  bindLocalFileReferences(node, localFileReferenceActions({
+  for (const copy of container.querySelectorAll(".copy-code")) {
+    copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
+  }
+  bindLocalFileReferences(container, localFileReferenceActions({
     openFile: (path, line) => sessionTools?.openFile(path, line)
   }));
-  bindMessageImages(node, mediaVersion);
-  bindMessageVideos(node, prepareRemoteTunnelAccess);
+  bindMessageImages(container, mediaVersion);
+  bindMessageVideos(container, prepareRemoteTunnelAccess);
+}
+
+function renderMarkdownBlocksIncremental(node, text, remoteImages, options, mediaVersion, streaming) {
+  if (typeof markdownBlocks !== "function") return false;
+  const displaySource = streaming && typeof stabilizeStreamingMarkdown === "function"
+    ? stabilizeStreamingMarkdown(text) : String(text ?? "");
+  const plan = markdownBlocks(displaySource, remoteImages, options);
+  if (!plan) return false;
+  const optionsKey = JSON.stringify([
+    !!options?.userMessage, !!options?.fileDocument,
+    (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
+    (options?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+  ]);
+  let cache = node._streamBlockCache;
+  let linksChanged = false;
+  let optionsChanged = false;
+  if (!cache) {
+    // 首次进入增量模式时清空旧静态 DOM 并建立块缓存。
+    if (node.childNodes.length) node.replaceChildren();
+    cache = { linksKey: plan.linksKey, mediaVersion, optionsKey, entries: [] };
+    node._streamBlockCache = cache;
+  } else {
+    // 增量期间引用定义、媒体版本或选项变化时绝不整树 replaceChildren()，将失效范围精准下沉到受影响的块，
+    // 从而保全前置已渲染的 Mermaid SVG、图片与划词选区，并让 nodeHasStaleRetryPlaceholder 局部刷新真正生效。
+    linksChanged = cache.linksKey !== plan.linksKey;
+    optionsChanged = cache.optionsKey !== optionsKey;
+    cache.linksKey = plan.linksKey;
+    cache.mediaVersion = mediaVersion;
+    cache.optionsKey = optionsKey;
+  }
+  const blocks = plan.blocks;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const isLast = i === blocks.length - 1;
+    const prev = cache.entries[i];
+    const blockAffectedByLinks = linksChanged && block.raw.includes("[");
+    const blockAffectedByOptions = optionsChanged
+      && (block.raw.includes("![") || block.raw.includes("](")
+        || !!prev?.el?.matches?.(BLOCK_MEDIA_PRESERVE_SELECTOR)
+        || !!prev?.el?.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR));
+    if (prev && prev.raw === block.raw && prev.el?.parentNode === node
+        && !blockAffectedByLinks && !blockAffectedByOptions
+        && !nodeHasStaleRetryPlaceholder(prev.el, mediaVersion)) {
+      // 稳定前缀块 DOM 冻结零重建：保护划词选区、代码横向滚动与 Mermaid 图表；
+      // 当块从尾部滑入稳定前缀或流式结束时，原位剥离临时渐显 span 保持干净文本节点。
+      if ((!isLast || !streaming) && prev.hasFade) {
+        unwrapStreamFadeSpans(prev.el);
+        prev.hasFade = false;
+      }
+      continue;
+    }
+    const html = block.renderHtml();
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    let fresh;
+    if (template.content.childElementCount === 1) {
+      fresh = template.content.firstElementChild;
+    } else if (template.content.childNodes.length) {
+      fresh = document.createElement("div");
+      fresh.className = "markdown-stream-block";
+      fresh.append(template.content);
+    } else {
+      if (prev?.el?.parentNode === node) prev.el.remove();
+      cache.entries[i] = { raw: block.raw, el: null, plainLen: 0, hasFade: false };
+      continue;
+    }
+    const prevPlainLen = prev ? prev.plainLen : 0;
+    // Mermaid 围栏闭合后若仅末尾追加换行改变了 token.raw，源码未变则直接原位保留整个 .mermaid-block 节点，防止已渲染 SVG 闪烁重建。
+    if (prev?.el?.parentNode === node && prev.el.matches?.(".mermaid-block") && fresh.matches?.(".mermaid-block")) {
+      const prevCode = prev.el.querySelector?.("pre code")?.textContent;
+      const freshCode = fresh.querySelector?.("pre code")?.textContent;
+      if (prevCode != null && prevCode === freshCode) {
+        cache.entries[i] = { raw: block.raw, el: prev.el, plainLen: prev.plainLen, hasFade: false };
+        continue;
+      }
+    }
+    const canPreserveMediaInPlace = prev?.el?.parentNode === node
+      && prev.el.nodeName === fresh.nodeName
+      && prev.el.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR);
+    if (canPreserveMediaInPlace) {
+      reconcileMediaPreserving(prev.el, fresh, mediaVersion);
+      bindMarkdownSubtree(prev.el, mediaVersion);
+      cache.entries[i] = {
+        raw: block.raw, el: prev.el, plainLen: (prev.el.textContent || "").length, hasFade: false
+      };
+      continue;
+    }
+    bindMarkdownSubtree(fresh, mediaVersion);
+    const nextPlainLen = (fresh.textContent || "").length;
+    const hasFade = streaming && isLast && nextPlainLen > prevPlainLen
+      ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
+    if (prev?.el?.parentNode === node) {
+      prev.el.replaceWith(fresh);
+    } else {
+      const anchor = cache.entries.slice(i + 1).find(entry => entry?.el?.parentNode === node)?.el || null;
+      node.insertBefore(fresh, anchor);
+    }
+    cache.entries[i] = { raw: block.raw, el: fresh, plainLen: nextPlainLen, hasFade };
+  }
+  while (cache.entries.length > blocks.length) {
+    const removed = cache.entries.pop();
+    if (removed?.el?.parentNode === node) removed.el.remove();
+  }
+  if (!streaming) {
+    // 流式收尾：前缀块原位保留无闪烁，同时清理缓存标记与记录稳定签名供静态短路。
+    node._streamBlockCache = null;
+    node.markdownHtml = null;
+    node._finalizedStreamKey = JSON.stringify([displaySource, mediaVersion, optionsKey]);
+  } else {
+    node.markdownHtml = null;
+    node._finalizedStreamKey = null;
+  }
+  return true;
+}
+
+export function setMarkdown(node, text, remoteImages = [], options = {}) {
+  node.markdownSource = { text, remoteImages, options };
+  scheduleMermaidBlocks();
+  const mediaVersion = remoteImagesMediaVersion(remoteImages);
+  const streaming = options?.streaming === true && !options?.inline && !options?.userMessage;
+  if (streaming || (node._streamBlockCache && !options?.inline && !options?.userMessage)) {
+    if (renderMarkdownBlocksIncremental(node, text, remoteImages, options, mediaVersion, streaming)) {
+      return;
+    }
+  }
+  const finalizedOptionsKey = JSON.stringify([
+    !!options?.userMessage, !!options?.fileDocument,
+    (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
+    (options?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+  ]);
+  const finalizedKey = !options?.inline && !options?.userMessage
+    ? JSON.stringify([String(text ?? ""), mediaVersion, finalizedOptionsKey]) : null;
+  const hasStaleRetryPlaceholder = nodeHasStaleRetryPlaceholder(node, mediaVersion);
+  if (finalizedKey && node._finalizedStreamKey === finalizedKey && !hasStaleRetryPlaceholder) return;
+  node._streamBlockCache = null;
+  node._finalizedStreamKey = null;
+  const fallbackSource = streaming && typeof stabilizeStreamingMarkdown === "function"
+    ? stabilizeStreamingMarkdown(text) : text;
+  const html = markdown(fallbackSource, remoteImages, options).trim();
+  if (node.markdownHtml === html && !hasStaleRetryPlaceholder) return;
+  if (node.querySelector(MEDIA_PRESERVE_SELECTOR)) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    reconcileMediaPreserving(node, template.content, mediaVersion);
+  } else node.innerHTML = html;
+  node.markdownHtml = html;
+  bindMarkdownSubtree(node, mediaVersion);
 }
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
@@ -256,7 +506,11 @@ function refreshMarkdown() {
   const refresh = () => {
     for (const node of document.querySelectorAll(".markdown,.markdown-inline")) {
       const source = node.markdownSource;
-      if (source) setMarkdown(node, source.text, source.remoteImages, source.options);
+      if (source) {
+        node._streamBlockCache = null;
+        node._finalizedStreamKey = null;
+        setMarkdown(node, source.text, source.remoteImages, source.options);
+      }
     }
     for (const cached of renderedItems.values())
       if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;

@@ -90,6 +90,7 @@ pub(super) struct CodexHarness {
     runtime: Arc<Runtime>,
     catalog: Arc<Catalog>,
     projection: Arc<Mutex<Projection>>,
+    event_notify: Arc<tokio::sync::Notify>,
     store: Mutex<Store>,
     controller: OnceLock<Weak<HarnessController>>,
     receiver: Mutex<Option<mpsc::Receiver<Value>>>,
@@ -201,7 +202,9 @@ impl CodexHarness {
         let audit = Arc::new(execution::Audit::default());
         let store = Store::open(directory)?;
         let recent_priority = Arc::new(RecentPriority::new(directory));
-        let mut initial_projection = Projection::with_recent_priority(recent_priority.clone());
+        let event_notify = Arc::new(tokio::sync::Notify::new());
+        let mut initial_projection =
+            Projection::with_recent_priority_and_notify(recent_priority.clone(), event_notify.clone());
         for (id, side) in &store.data.persistent_sides {
             initial_projection.persistent_sides.insert(id.clone(), side.parent.clone());
         }
@@ -228,6 +231,7 @@ impl CodexHarness {
             runtime: Arc::new(Runtime::new(events, audit.clone())),
             catalog: Arc::new(Catalog::default()),
             projection: projection.clone(),
+            event_notify,
             store: Mutex::new(store),
             controller: OnceLock::new(),
             receiver: Mutex::new(Some(receiver)),
@@ -252,6 +256,29 @@ impl CodexHarness {
 
     pub fn attach(&self, controller: Weak<HarnessController>) {
         let _ = self.controller.set(controller);
+    }
+
+    /// 返回新事件入队唤醒器，供主控制器事件直推协程零等待消费。
+    pub fn event_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.event_notify.clone()
+    }
+
+    /// 仅读取投影事件队列（零 RPC、不等待健康检查），供实时事件直推循环微秒级排空。
+    pub async fn drain_events(&self, cursor: u64, epoch: &str) -> Value {
+        self.projection
+            .lock()
+            .await
+            .events(&json!({"cursor": cursor, "epoch": epoch}))
+    }
+
+    /// 独立后台健康检查与目录静默刷新，与实时事件推送彻底解耦，避免 3s RPC 超时卡住流式输出。
+    pub async fn poll_health(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.start().await?;
+        self.runtime.check_health().await?;
+        // 只通过独立引擎刷新目录；Catalog 自身合并请求并限制读取频率。
+        self.catalog
+            .refresh_in_background(&self.runtime, &self.projection);
+        Ok(())
     }
 
     pub async fn configured_permissions(&self) -> anyhow::Result<Value> {

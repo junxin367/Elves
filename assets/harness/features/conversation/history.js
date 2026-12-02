@@ -32,6 +32,7 @@ import {
 } from "./history-state.js";
 import { setThreadReadFailed, setThreadReadVersion, syncThreadHash, threadReadVersion } from "./selection-state.js";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
+import { seedStreamPacerFromTurns } from "./stream-pacer.js";
 import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeRemoteImageProjection,
   mergeTranscriptEvents, refreshTranscriptEvents, replaceTranscriptEvents, transcriptEvents
@@ -206,9 +207,15 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
       const cursor = claudeHistoryCursor(order);
       if (cursor !== undefined) setHistoryCursor(cursor);
     }
+    const wasInitialized = historyInitialized;
     setHistoryInitialized(true);
     if (latestPage) { setTranscriptChecking(false); setLatestHistoryReadFailed(false); }
     syncEditableMessageMetadata();
+    // 首次加载、stale 缓存恢复、重连拉取或翻页时以已达全文打底（seed 具幂等保护，不打扰已在平稳推进中的活跃条目）。
+    if ((!wasInitialized || older || checkingCached || !itemsTurnId)
+        && typeof seedStreamPacerFromTurns === "function") {
+      seedStreamPacerFromTurns(turns);
+    }
     renderMessages(!older);
     recordDiagnostic("remote.history", {
       phase: "complete", durationMs: performance.now() - historyStartedAt

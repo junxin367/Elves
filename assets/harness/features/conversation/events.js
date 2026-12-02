@@ -39,6 +39,7 @@ import {
 import { retireNativeHistoryTurns } from "./history.js";
 import { ingestBackgroundThreadEvent } from "./live-ingest.js";
 import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
+import { flushStreamPacer } from "./stream-pacer.js";
 import { acceptedSendItem } from "./pending-state.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import {
@@ -235,6 +236,7 @@ export function receive(event) {
   if (event.method === "remote/unauthorized") { requireAuthentication(); return; }
   if (["remote/disconnected", "remote/reconnected"].includes(event.method)) {
     const available = event.method === "remote/reconnected";
+    if (!available && typeof flushStreamPacer === "function") flushStreamPacer();
     const serviceAvailable = event.params?.serviceConnected ?? available;
     setNativeConnectionVersion(nativeConnectionVersion + 1);
     if (session) {
@@ -248,6 +250,7 @@ export function receive(event) {
     return;
   }
   if (event.method === "remote/resync") {
+    if ((!rawParams.threadId || rawParams.threadId === selectedId) && typeof flushStreamPacer === "function") flushStreamPacer();
     if (!rawParams.threadId) sessionTools?.workspaceChanged?.();
     if (typeof rawParams.threadId === "string") {
       if (rawParams.reason === "antigravity_checkpoint" && Array.isArray(rawParams.transcriptUpdates)) {
@@ -674,6 +677,10 @@ export function receive(event) {
         if (thread) thread.status = notifiedStatus;
         updateComposer();
         if (event.method === "turn/completed") {
+          if (["failed", "interrupted", "cancelled", "canceled"].includes(turn.status)
+              && typeof flushStreamPacer === "function") {
+            flushStreamPacer();
+          }
           scheduleReload();
           void markVisibleThreadRead().catch(error => notice(error.message, true));
         }
@@ -795,6 +802,7 @@ export function receive(event) {
       }
       if (nativeError?.terminal && nativeError.turnId === turnId) {
         if (typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
+        if (typeof flushStreamPacer === "function") flushStreamPacer();
         turn.status = "failed";
         turn.error = nativeError.turnError;
         turn.turnCompletedAtMs = Date.now();

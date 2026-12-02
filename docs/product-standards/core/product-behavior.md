@@ -47,7 +47,9 @@ Elves/Harness 工作区主导航固定为“会话”“定时任务”“远程
 
 本地协议代理（端口 `45221`）同时承接 `/v1/responses`、`/v1/chat/completions`、`/v1/messages`（含 `count_tokens`）、`/v1/models` 及 `/v1/responses` WebSocket：按单一地址自动派生各协议基址，同协议零损耗透传（Claude 模型在支持 `/v1/messages` 的上游优先走 Anthropic Messages），异协议经统一 IR 自动互转，并在遇 `WrongEndpoint` / `APIRefused` / `NoChannel` 时按 `(上游, 模型, 协议)` 记入 `unfit` 于首字节前同请求切换下一可用协议重试。下游 WS 连接缓存最近 2 轮补全 `previous_response_id` 并重放进统一网关管线；上游出站到 Responses 流式请求时自动走会话复用 WS 连接池与增量发送，并具备不支持冷却、假增量回退、1009 过长帧阈值自愈与 Ping/Pong 死链探测。开启「启用本地上下文压缩」后，本地代理拦截传统 Codex 压缩及非 GPT/跨协议 Remote Compaction V2 降级摘要（原生 GPT Remote Compaction V2 保持直通），应用自定义/内置默认提示词、严格校验 `<summary></summary>` 并支持单次重试、按需补回最近一轮原始记录、按家族与缓存租约切换独立压缩模型（上游出错自动回退原会话模型并始终还原响应模型名）。代理不提供 GPT 推理续接；上游返回 HTTP `429` 时原样透传状态码、`Retry-After` 与错误信息，不私自冷却拦截。
 
-普通流式响应收到完整 SSE 事件后及时转发，不等待整次请求结束；已有输出后再报错时保留原输出和失败结果，不重发整次请求；客户端断开时取消对应上游读取。生成耗时继续由所属原生实例的输出事件计时，不用请求总耗时替代。
+普通流式响应收到完整 SSE 事件后及时转发，不等待整次请求结束；流式 HTTP 出站请求使用禁用 gzip 的客户端并显式发送 `accept-encoding: identity` 以防上游中转或反向代理压缩攒包；Harness `/api/events` SSE 响应头固定附带 `x-accel-buffering: no`，Codex 原生事件经投影唤醒信号直推而非固定轮询，健康检查独立于后台心跳避免阻塞流式正文；已有输出后再报错时保留原输出和失败结果，不重发整次请求；客户端断开时取消对应上游读取。生成耗时继续由所属原生实例的输出事件计时，不用请求总耗时替代。
+
+会话工作区前台正文与展开态思考在流式输出期间采用自适应平滑吐字（`StreamTextPacer`，EWMA 速率估计 + 结束 `≤ 8` 帧快排，停止/报错/重同步/切后台立即落定全部尾字）、顶层增量分块 Markdown 复用（冻结已闭合前缀块 DOM 保护划词选区、代码横向滚动与 Mermaid 图表）以及尾部活动块新增词元 `0.35s` 纯 `opacity` 微渐显，不额外增加设置开关并严格遵循系统 `prefers-reduced-motion: reduce` 自动归零直出。流式期对未闭合 Markdown 链接与图片采用 Codex App 同款 L1 暂隐策略（闭合 `)` 后整洁淡入，并消除裸路径尾部不完整行号微闪）及未闭合 `**` / `~~` 自动临时补全；静态与流式解析一并兼容中文相邻标点/行内代码/链接/符号的 `**` / `***` / `~~` 渲染。思考与命令输出保持现有透明无框展开态与单行折叠外观不变，仅在展开态原位复用 `.tool-body` 与分页阈值、贴底自动跟随并在用户上滑阅读时锁定位置。
 
 代理及实例能力表共用 Gemini 思考深度能力表。Gemini 4 Neon、Hydrogen（含供应商前缀、快照及 `-xhigh` 后缀）提供 `low`、`medium`、`high`、`xhigh`，选择 `xhigh` 后出站请求必须保留 `xhigh`，不能降成 `high`。Gemini 4 Carbon、Argon 及未确认支持 `xhigh` 的型号仍最高为 `high`；Gemini 3 系列沿用各自能力。Gemini 4 不展示 `minimal`，历史请求中的过低或过高等级按目标模型支持范围处理。
 

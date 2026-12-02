@@ -36,6 +36,7 @@ import { api } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { renderClaudeControlNotices } from "../claude-notices.js";
 import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
+import { flushStreamPacer } from "../conversation/stream-pacer.js";
 import { syncClaudeUsage } from "./claude-usage.js";
 import { refitComposerMenus } from "./composer-menus.js";
 import {
@@ -1063,6 +1064,7 @@ export async function stopGeneration() {
       || !isActiveThread() && !compactionInProgress()) return;
   const id = selectedId, version = selectionVersion, claude = isClaude(), antigravity = isAntigravity();
   const owner = captureReceiptOwner({ threadId: id });
+  if (typeof flushStreamPacer === "function") flushStreamPacer();
   const finishActivity = beginReceiptActivity(owner.payload, "stop"); updateComposer();
   try {
     const result = await mutate("stop", { threadId: id });

@@ -33992,6 +33992,408 @@ test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光
   assert.equal(details.children[0].children[1].className, "tool-description working-label");
 });
 
+test("流式输出优化（阶段 2）：StreamTextPacer 自适应匀吐、代理对保护、8 帧快排、切回/切标签不重播与清理", async () => {
+  const {
+    clearStreamPacer, dropStreamPacerKey, flushStreamPacer, pruneStreamPacer,
+    seedStreamPacerFromTurns, setStreamPacerTickHandler,
+    stepStreamPacerForTest, streamPacerRenderState, syncStreamText
+  } = await import("../assets/harness/features/conversation/stream-pacer.js");
+
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let reduced = false;
+  let ticks = 0;
+  let lastDirtyKeys = null;
+  globalThis.matchMedia = () => ({ matches: reduced, addEventListener() {}, removeEventListener() {} });
+  globalThis.document = { hidden: false, addEventListener() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  setStreamPacerTickHandler(keys => { ticks++; lastDirtyKeys = keys; });
+
+  try {
+    clearStreamPacer();
+    // 1) 大突发块分帧平滑推进，且绝不劈裂 UTF-16 Emoji 代理对
+    const burst = "你好世界🚀".repeat(25);
+    const first = syncStreamText("t1:m1", burst, { running: true });
+    assert.ok(first.text.length > 0 && first.text.length < burst.length, "大突发块首帧应只展示第一拍并排队匀吐");
+    assert.equal(first.streaming, true);
+    assert.equal(first.active, true);
+    const lastCode = first.text.charCodeAt(first.text.length - 1);
+    assert.ok(!(lastCode >= 0xd800 && lastCode <= 0xdbff), "切分游标不得停在 UTF-16 高代理项上");
+
+    // 推进若干帧后逐渐追上全文
+    let guard = 0;
+    while (stepStreamPacerForTest(16.67) && guard++ < 60) {}
+    assert.ok(ticks > 0);
+    const caughtUp = syncStreamText("t1:m1", burst, { running: true });
+    assert.equal(caughtUp.text, burst);
+
+    // 2) 收到完成态时若尚有积压，在 <= 8 帧内快排收尾，最终退出流式态
+    const more = burst + "收尾内容".repeat(40);
+    syncStreamText("t1:m1", more, { running: true });
+    const draining = syncStreamText("t1:m1", more, { running: false });
+    assert.equal(draining.streaming, true);
+    let drainFrames = 0;
+    while (stepStreamPacerForTest(16.67) && drainFrames < 20) drainFrames++;
+    assert.ok(drainFrames <= 8, `结束快排应在 <= 8 帧内完成，实际 ${drainFrames}`);
+    const settled = syncStreamText("t1:m1", more, { running: false });
+    assert.equal(settled.text, more);
+    assert.equal(settled.streaming, false);
+    assert.equal(streamPacerRenderState("t1:m1").displayedLength, -1);
+
+    // 3) 切回已在后台流式输出的会话时，seedStreamPacerFromTurns 直接从当前全文起步，绝不重播打字机
+    clearStreamPacer();
+    const existingText = "后台已经累计了很长一段正文。".repeat(20);
+    const restoredTurns = new Map([["t2", {
+      id: "t2",
+      status: "inProgress",
+      items: [
+        { id: "m2", type: "agentMessage", status: "inProgress", text: existingText },
+        { id: "r2", type: "reasoning", status: "inProgress", content: ["折叠态思考不应预种入游标"] }
+      ]
+    }]]);
+    seedStreamPacerFromTurns(restoredTurns);
+    assert.equal(streamPacerRenderState("t2:r2").displayedLength, -1,
+      "折叠态思考不得在 seedStreamPacerFromTurns 中预种入，避免后续展开 seedIfNew 失效");
+    const afterReturn = syncStreamText("t2:m2", existingText, { running: true });
+    assert.equal(afterReturn.text, existingText, "切回活跃会话不得从第 0 字重播打字机");
+    assert.equal(afterReturn.active, false);
+    // 切回后新到达的增量才做平滑推进
+    const appended = existingText + "这是切回后新到的大段补充内容。".repeat(8);
+    const afterDelta = syncStreamText("t2:m2", appended, { running: true });
+    assert.ok(afterDelta.text.length >= existingText.length && afterDelta.text.length < appended.length);
+    // 已展示前缀不变、未展示尾部发生等长修订时必须同步更新 targetText，并透传 dirtyKeys 给 onTick
+    const shownLen = afterDelta.text.length;
+    const sameLenRevised = afterDelta.text + "X".repeat(appended.length - shownLen);
+    syncStreamText("t2:m2", sameLenRevised, { running: true });
+    lastDirtyKeys = null;
+    stepStreamPacerForTest(16.67);
+    assert.deepEqual(lastDirtyKeys, ["t2:m2"], "stepFrame 应向 onTick 传递脏 key 列表以支持局部刷新快路径");
+    assert.equal(flushStreamPacer(), true);
+    assert.equal(syncStreamText("t2:m2", sameLenRevised, { running: true }).text, sameLenRevised,
+      "未展示尾部发生等长修订时必须同步吐出修订后的新文本");
+
+    // 5) 后台标签页（document.hidden = true）接收流式增量时保持游标同步，切回前台绝不从第 0 字重播
+    clearStreamPacer();
+    globalThis.document.hidden = true;
+    const bgText = "后台标签页已经累计的流式内容。".repeat(15);
+    const bgSnap = syncStreamText("t-bg:m1", bgText, { running: true });
+    assert.equal(bgSnap.text, bgText);
+    assert.equal(bgSnap.active, false);
+    globalThis.document.hidden = false;
+    const fgSame = syncStreamText("t-bg:m1", bgText, { running: true });
+    assert.equal(fgSame.text, bgText, "后台切回前台时不得把已展示正文从第 0 字重播");
+    const fgMore = bgText + "回到前台后的新一段增量内容。".repeat(8);
+    const fgDelta = syncStreamText("t-bg:m1", fgMore, { running: true });
+    assert.ok(fgDelta.text.length >= bgText.length && fgDelta.text.length < fgMore.length,
+      "切回前台后仅对新增尾段平滑推进");
+
+    // 6) dropStreamPacerKey 与 pruneStreamPacer 精准清理收起/过期的条目标记
+    syncStreamText("t-keep:m1", "保留条目", { running: true });
+    syncStreamText("t-drop:m2", "收起条目", { running: true });
+    dropStreamPacerKey("t-drop:m2");
+    assert.equal(streamPacerRenderState("t-drop:m2").displayedLength, -1);
+    assert.ok(streamPacerRenderState("t-keep:m1").displayedLength >= 0);
+    pruneStreamPacer(new Set(["t-keep:m1"]));
+    assert.equal(streamPacerRenderState("t-bg:m1").displayedLength, -1);
+    assert.ok(streamPacerRenderState("t-keep:m1").displayedLength >= 0);
+
+    // 7) 系统开启 prefers-reduced-motion: reduce 时自动旁路直出
+    clearStreamPacer();
+    reduced = true;
+    const direct = syncStreamText("t3:m3", burst, { running: true });
+    assert.equal(direct.text, burst, "减少动态效果开启时必须零延迟直出全文");
+    assert.equal(direct.active, false);
+  } finally {
+    clearStreamPacer();
+    setStreamPacerTickHandler(null);
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 流式链接/星号稳定器与顶层分块等价性", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = { addEventListener() {}, querySelectorAll: () => [] };
+  globalThis.window = { dispatchEvent() {}, addEventListener() {} };
+  try {
+    const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+    const { createMarkdownRenderer } = await import("../assets/harness/markdown-renderer.js");
+    const { stabilizeStreamingMarkdown } = await import("../assets/harness/markdown.js");
+    const mockPurify = () => ({ addHook() {}, sanitize: s => s });
+    const { markdown, markdownBlocks } = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: mockPurify });
+
+    // D6：8 类高频中文标点/行内代码/链接/符号相邻 ** 与 ~~ 全部正确渲染，且同句双组不反向加粗
+    assert.equal(markdown("把**`650ms`**改为直推").trim(), "<p>把<strong><code>650ms</code></strong>改为直推</p>");
+    assert.equal(markdown("参见**[DESIGN.md](https://example.com)**文档").trim(),
+      '<p>参见<strong><a href="https://example.com/" target="_blank" rel="noopener noreferrer">DESIGN.md</a></strong>文档</p>');
+    assert.equal(markdown("出现**“卡顿 → 整块跳出”**现象").trim(), "<p>出现<strong>“卡顿 → 整块跳出”</strong>现象</p>");
+    assert.equal(markdown("包括**A（说明）**和**B：**结束").trim(), "<p>包括<strong>A（说明）</strong>和<strong>B：</strong>结束</p>");
+    assert.equal(markdown("支持**100%**兼容，延迟**< 2ms**完成").trim(), "<p>支持<strong>100%</strong>兼容，延迟<strong>&lt; 2ms</strong>完成</p>");
+    assert.equal(markdown("这是**(26.1120)**").trim(), "<p>这是<strong>(26.1120)</strong></p>");
+    assert.equal(markdown("保留~~「旧方案」~~继续").trim(), "<p>保留<del>「旧方案」</del>继续</p>");
+    assert.equal(markdown("这是***三重强调：***后续").trim(), "<p>这是<strong><em>三重强调：</em></strong>后续</p>");
+    // 负向保护：不误伤纯英文数学、中文夹杂幂运算/解包调用、空格星号、行内代码与转义
+    assert.equal(markdown("数学 x**(a+b)**y 保持原样").trim(), "<p>数学 x**(a+b)**y 保持原样</p>");
+    assert.equal(markdown("计算 2**(n) 和 2**(m)").trim(), "<p>计算 2**(n) 和 2**(m)</p>");
+    assert.equal(markdown("求x**(a+b)**的导数").trim(), "<p>求x**(a+b)**的导数</p>");
+    assert.equal(markdown("调用 fn(**a) 和 fn(**b)").trim(), "<p>调用 fn(**a) 和 fn(**b)</p>");
+    assert.equal(markdown("空格 2 ** 3 ** 4 保持原样").trim(), "<p>空格 2 ** 3 ** 4 保持原样</p>");
+    assert.equal(markdown("代码 `**原样**` 保持").trim(), "<p>代码 <code>**原样**</code> 保持</p>");
+    assert.equal(markdown("转义 \\*\\*“原样”\\*\\* 保持").trim(), "<p>转义 **“原样”** 保持</p>");
+    assert.equal(markdown("把**`` `a` ``**改掉").trim(), "<p>把<strong><code>`a`</code></strong>改掉</p>");
+    assert.equal(markdown("这是**“外层 **内层**”**结束").trim(),
+      "<p>这是<strong>“外层 <strong>内层</strong>”</strong>结束</p>");
+    // 第二轮审查静态边界：链接内星号、自动链接、标点后置嵌套强调与非 BMP 扩展 B 区汉字
+    assert.equal(markdown("中文**[a**b](https://a.com)**").trim(),
+      '<p>中文<strong><a href="https://a.com/" target="_blank" rel="noopener noreferrer">a**b</a></strong></p>');
+    assert.equal(markdown("中文**<https://a.com/**>**").trim(),
+      '<p>中文<strong><a href="https://a.com/**" target="_blank" rel="noopener noreferrer">https://a.com/**</a></strong></p>');
+    assert.equal(markdown("测试**(**a**)**").trim(), "<p>测试<strong>(<strong>a</strong>)</strong></p>");
+    assert.equal(markdown("𠀀**(a)**").trim(), "<p>𠀀<strong>(a)</strong></p>");
+
+    // D5 = L1（Codex App 原版）：未闭合网页链接、相对路径、file:/// 路径与行内/行首图片在闭合前暂隐，闭合后放行
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md"), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)"),
+      "查看 [产品规范](https://github.com/junxin367/Elves/blob/main/DESIGN.md)");
+    assert.equal(stabilizeStreamingMarkdown("位于 [items.js](assets/harness/features/messages/items.js#L196"), "位于 ");
+    assert.equal(stabilizeStreamingMarkdown("位于 [media.js](file:///E:/code/junes/github/CodexPlusPlus/assets/harness/features/messages/media.js#L192"), "位于 ");
+    assert.equal(stabilizeStreamingMarkdown("图片\n![alt](https://example.com/a.png"), "图片\n");
+    assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a"), "图标 ");
+    assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a.png)"), "图标 ![alt](https://example.com/a.png)");
+    // 行尾已闭合数组下标与标签不得误裁
+    assert.equal(stabilizeStreamingMarkdown("参见 JSON[0]"), "参见 JSON[0]");
+    assert.equal(stabilizeStreamingMarkdown("注意 [NOTE]"), "注意 [NOTE]");
+    // 裸本地路径尾部不完整行号暂隐防微闪，但不误伤带协议的 HTTP URL
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"),
+      "参见 assets/harness/features/messages/media.js");
+    assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L192"),
+      "参见 assets/harness/features/messages/media.js#L192");
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js:"),
+      "参见 https://example.com/foo/bar.js:");
+    assert.equal(stabilizeStreamingMarkdown("参见 https://example.com/foo/bar.js#L"),
+      "参见 https://example.com/foo/bar.js#L");
+    // 流式未闭合 ** / ~~ 自动补全，同时严格避免把纯文字 **（Glob/幂运算/解包/列举/URL/缩进代码）误判为加粗
+    assert.equal(markdown(stabilizeStreamingMarkdown("出现**“正在生成")).trim(), "<p>出现<strong>“正在生成</strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(), "<p>请看 <strong>粗体 <em>斜体</em></strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体*")).trim(), "<p>请看 <strong>粗体</strong></p>");
+    assert.equal(markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(), "<p>数值 5** 和 <strong>未闭合</strong></p>");
+    for (const literalLine of [
+      "读取 src/**/*.ts 文件",
+      "匹配 **/*.js 目录",
+      "检查 assets/**/media.js",
+      "算力 10**6 次",
+      "公式 a**2 + b",
+      "x**(a+b)**2",
+      "(a+b)**n",
+      "调用 fn(**args)",
+      "fn(a, **k",
+      "fn(a, **kwargs)",
+      "fn(a, **b)",
+      "传入 **kwargs 参数",
+      "中文：**kwargs",
+      "中文：**kwargs_extra",
+      "传入 **args_list",
+      "int **ptr = NULL;",
+      "char **argv",
+      "void **pp = &p;",
+      "中文：int **ptr = NULL;",
+      "| 指针 | int **ptr |",
+      "- int **ptr",
+      "> int **ptr",
+      "常见指针 **p、**q",
+      "这里有 **ptr 和 *r",
+      "约 ~~100",
+      "中文~~100",
+      "说明 **、~~ 等符号",
+      "    const x = a**2",
+      "参见 [glob](https://example.com/**)"
+    ]) {
+      assert.equal(stabilizeStreamingMarkdown(literalLine), literalLine, `流式稳定器不得补全纯文本星号/波浪线: ${literalLine}`);
+      const rendered = markdown(stabilizeStreamingMarkdown(literalLine));
+      assert.ok(!rendered.includes("<strong>") && !rendered.includes("<del>"),
+        `纯文本星号/波浪线不得渲染为加粗或删除线: ${literalLine} => ${rendered}`);
+    }
+    assert.ok(!stabilizeStreamingMarkdown("中文**(a)***").includes("*****"), "末尾已有 *** 时不得拼接为 *****");
+    assert.equal(stabilizeStreamingMarkdown("```js\nconst a = [1, 2"), "```js\nconst a = [1, 2");
+    assert.equal(stabilizeStreamingMarkdown("多行 `code\narr[0"), "多行 `code\narr[0");
+    assert.equal(stabilizeStreamingMarkdown("`multi-line\ncode [unclosed` and done"),
+      "`multi-line\ncode [unclosed` and done", "跨行行内代码在末行闭合后不得误裁代码内部方括号");
+    assert.equal(stabilizeStreamingMarkdown("``multi-line\n[a](b`` ok"),
+      "``multi-line\n[a](b`` ok", "双反引号跨行代码在末行闭合后不得误裁");
+    assert.equal(stabilizeStreamingMarkdown("- [x] 已完成任务"), "- [x] 已完成任务");
+    assert.equal(stabilizeStreamingMarkdown("数组 items[0] 正常"), "数组 items[0] 正常");
+
+    // 顶层分块解析器与整文解析完全等价（含引用式链接与跳过 def 空块）
+    const doc = "第一段含 [参考][ref1]\n\n```js\nconst x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[ref1]: https://example.com";
+    const blockPlan = markdownBlocks(doc);
+    assert.equal(blockPlan.blocks.length, 3);
+    assert.equal(blockPlan.blocks.map(b => b.renderHtml()).join("\n"), markdown(doc).trim().replace(/\n+/g, "\n"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原位增量更新，不销毁 .tool-body 且保护滚动条与分页", async () => {
+  const makeNode = (tag, className = "", text = "") => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      _text: text,
+      children: [],
+      parentNode: null,
+      open: false,
+      hidden: false,
+      isConnected: true,
+      scrollTop: 0,
+      _scrollHeight: null,
+      get scrollHeight() { return this._scrollHeight ?? (100 + this.textContent.length); },
+      set scrollHeight(val) { this._scrollHeight = val; },
+      clientHeight: 100,
+      attrs: new Map(),
+      classList: {
+        add(...names) {
+          const set = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+          for (const name of names) set.add(name);
+          node.className = [...set].join(" ");
+        },
+        contains(name) { return String(node.className || "").split(/\s+/).includes(name); }
+      },
+      get firstChild() { return this.children[0] || null; },
+      get textContent() { return this._text || this.children.map(c => c.textContent).join(""); },
+      set textContent(val) { this._text = String(val ?? ""); this.children = []; this._scrollHeight = null; },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          item.parentNode = this;
+          this.children.push(item);
+        }
+      },
+      insertBefore(newNode, refNode) {
+        newNode.parentNode = this;
+        const idx = refNode ? this.children.indexOf(refNode) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, newNode);
+        else this.children.push(newNode);
+      },
+      replaceWith(next) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) { next.parentNode = this.parentNode; this.parentNode.children[idx] = next; }
+        this.parentNode = null;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      querySelector(sel) {
+        const direct = sel.startsWith(":scope > ");
+        const token = (direct ? sel.slice(9) : sel).trim();
+        const match = el => token.startsWith(".") ? el.classList.contains(token.slice(1)) : el.tagName === token.toUpperCase();
+        for (const child of this.children) {
+          if (match(child)) return child;
+          if (!direct && typeof child.querySelector === "function") {
+            const nested = child.querySelector(sel);
+            if (nested) return nested;
+          }
+        }
+        return null;
+      },
+      setAttribute(k, v) { this.attrs.set(k, String(v)); },
+      getAttribute(k) { return this.attrs.get(k) ?? null; },
+      removeAttribute(k) { this.attrs.delete(k); }
+    };
+    return node;
+  };
+
+  const markdownCalls = [];
+  const syncCalls = [];
+  const droppedKeys = [];
+  const context = vm.createContext({
+    element: (tag, cls = "", txt = "") => makeNode(tag, cls, txt),
+    button: (txt, title, onclick, cls = "") => Object.assign(makeNode("button", cls, txt), { title, onclick }),
+    createButton: ({ label, onClick }) => Object.assign(makeNode("button", "text-button", label), { onclick: onClick }),
+    icon: name => makeNode("span", "ui-icon", name),
+    copyText: () => {},
+    commandText: item => item.command || "cmd",
+    toolResultParts: () => [],
+    messageImage: () => null,
+    dropStreamPacerKey: key => droppedKeys.push(key),
+    syncStreamText: (key, text, opts) => {
+      syncCalls.push({ key, text, ...opts });
+      return { text, streaming: opts?.running };
+    },
+    setMarkdown: (node, text, _imgs, opts) => {
+      node.textContent = text;
+      markdownCalls.push({ node, text, streaming: opts?.streaming });
+    }
+  });
+  const toolOutputSrc = (await readFile(new URL("../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8"))
+    .replace(/^import .*$/gm, "")
+    .replace(/export function /g, "function ");
+  vm.runInContext(`${toolOutputSrc}\nthis.renderToolOutput = renderToolOutput;`, context);
+
+  // 1) 思考过程展开态原位复用：首次展开 seedIfNew=true 不重播已累计思考，贴底跟随，上滑保持 scrollTop，收起时释放游标
+  const reasonDetails = makeNode("details", "tool-item reasoning-item running");
+  reasonDetails.open = true;
+  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考"] }, { streaming: true, streamKey: "t1:r1" });
+  const firstBody = reasonDetails.querySelector(":scope > .tool-body");
+  const firstOutput = firstBody.querySelector(".reasoning-output");
+  assert.ok(firstBody && firstOutput);
+  assert.equal(syncCalls[0].seedIfNew, true, "首次展开运行中思考应直出已累计文本（seedIfNew=true）");
+  assert.equal(firstOutput.scrollTop, firstOutput.scrollHeight, "首次展开运行中思考应贴底");
+
+  // 模拟用户上滑阅读旧思考内容
+  firstOutput.scrollTop = 12;
+  firstOutput.scrollHeight = 260;
+  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
+  assert.equal(syncCalls[1].seedIfNew, false, "原位复用期间的新增量才启用平滑匀吐（seedIfNew=false）");
+  assert.strictEqual(reasonDetails.querySelector(":scope > .tool-body"), firstBody, "流式增量不得销毁重建 .tool-body");
+  assert.strictEqual(firstBody.querySelector(".reasoning-output"), firstOutput, "流式增量不得销毁重建 .reasoning-output");
+  assert.equal(firstOutput.scrollTop, 12, "用户上滑阅读时不得把滚动条弹回顶部或拉到底部");
+
+  // 收起详情后应释放对应的 StreamTextPacer key，防止残留游标导致再次展开重播
+  reasonDetails.open = false;
+  context.renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考\n\n第二段增量思考"] }, { streaming: true, streamKey: "t1:r1" });
+  assert.deepEqual(droppedKeys, ["t1:r1"]);
+
+  // 2) 命令输出展开态原位复用：保留用户点击「显示更多」后的 shown 阈值，并在完成态尾部追加输出时保持贴底
+  const cmdDetails = makeNode("details", "tool-item command-item running");
+  cmdDetails.open = true;
+  const longOut = "a".repeat(25_000);
+  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut }, { streaming: true });
+  const cmdBody = cmdDetails.querySelector(":scope > .tool-body");
+  const cmdPre = cmdBody.querySelector(".command-output");
+  const cmdMore = cmdBody.children.find(el => el.tagName === "BUTTON" && el.textContent === "显示更多输出");
+  assert.equal(cmdMore.hidden, false);
+  cmdMore.onclick(); // 展开至 40,000 字符
+  assert.equal(cmdMore.hidden, true);
+  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line" }, { streaming: true });
+  assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "命令流式增量不得销毁 .command-shell");
+  assert.equal(cmdMore.hidden, true, "流式增量不得把用户已展开的 shown 阈值重置回 20,000");
+  // 完成态（streaming=false）且原位置贴底时收到收尾输出，仍应滚至最新底部
+  cmdPre.scrollTop = cmdPre.scrollHeight - cmdPre.clientHeight;
+  context.renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut + "\nmore line\nfinal background output" }, { streaming: false });
+  assert.equal(cmdPre.scrollTop, cmdPre.scrollHeight, "贴底状态下完成态收尾输出应继续贴底");
+  // backgroundOutputTruncated 切换为 true 时原位更新标题与复制说明，不销毁 .command-shell 或重置 shown 分页
+  context.renderToolOutput(cmdDetails, {
+    id: "c1", type: "commandExecution", command: "cargo test",
+    backgroundOutput: longOut + "\nmore line\ntruncated tail", backgroundOutputTruncated: true
+  }, { streaming: false });
+  assert.strictEqual(cmdDetails.querySelector(":scope > .tool-body"), cmdBody, "截断态切换不得销毁重建 .command-shell");
+  assert.equal(cmdMore.hidden, true, "截断态切换不得重置已展开的 shown 阈值");
+  assert.equal(cmdBody.querySelector(".command-shell-title").firstChild.textContent, "Shell · 输出已截取");
+  assert.equal(cmdBody.querySelector(".command-shell-copy").getAttribute("aria-label"), "复制已显示的命令输出");
+});
+
 test("设置页全部行容器统一使用非交互 div，点击标题与说明不通过 <label> 误触右侧开关或控件", async () => {
   const settingsFiles = [
     "../assets/harness/features/settings/instance-settings.js",

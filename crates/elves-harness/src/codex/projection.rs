@@ -57,6 +57,8 @@ pub(super) struct Projection {
     notification_sequence: u64,
     /// 每个主会话发出过多少次 `remote/relatedThreadsChanged`；关联子智能体缓存据此判断是否过期（见 subagents.rs）。
     related_versions: HashMap<String, u64>,
+    /// 新事件入队时的实时唤醒信号，供 Harness 事件直推循环零等待转发（消除 650ms 轮询攒批）。
+    event_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Default for Projection {
@@ -90,6 +92,7 @@ impl Default for Projection {
             pending_notifications: HashMap::new(),
             notification_sequence: 0,
             related_versions: HashMap::new(),
+            event_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -98,6 +101,17 @@ impl Projection {
     pub fn with_recent_priority(recent_priority: Arc<RecentPriority>) -> Self {
         Self {
             recent_priority: Some(recent_priority),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_recent_priority_and_notify(
+        recent_priority: Arc<RecentPriority>,
+        event_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            recent_priority: Some(recent_priority),
+            event_notify,
             ..Self::default()
         }
     }
@@ -230,6 +244,7 @@ impl Projection {
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
+        self.event_notify.notify_one();
     }
 
     pub fn events(&self, payload: &Value) -> Value {
@@ -2328,5 +2343,34 @@ mod tests {
             item: json!({ "id": "cmp-after", "type": "contextCompaction", "completed": true }),
         });
         assert!(projection.has_unpersisted_latest_turn(thread_id, Some(&latest_done_cmp)));
+    }
+
+    #[tokio::test]
+    async fn push_notifies_event_waiter_immediately_for_streaming_deltas() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut projection = Projection::with_recent_priority_and_notify(
+            Arc::new(RecentPriority::new(&std::env::temp_dir())),
+            notify.clone(),
+        );
+        let initial = projection.events(&json!({"cursor": 0, "epoch": ""}));
+        let epoch = initial["epoch"].as_str().unwrap().to_owned();
+        let cursor = initial["cursor"].as_u64().unwrap();
+
+        let waiter = notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+
+        projection.push(json!({
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "thread-1", "turnId": "turn-1", "itemId": "msg-1", "delta": "你好"}
+        }));
+
+        tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
+            .await
+            .expect("Projection::push 必须立即唤醒直推等待者，不得等待轮询间隔");
+        let drained = projection.events(&json!({"cursor": cursor, "epoch": epoch}));
+        assert_eq!(drained["reset"], false);
+        assert_eq!(drained["events"].as_array().unwrap().len(), 1);
+        assert_eq!(drained["events"][0]["params"]["delta"], "你好");
     }
 }

@@ -1,9 +1,220 @@
 import { videoPreviewMarkup } from "./attachments.js";
 import { localFileReference } from "./file-reference.js";
 
-export function createMarkdownRenderer({ marked, Renderer, createDOMPurify }) {
+export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify }) {
 
   const purifier = createDOMPurify(globalThis.window);
+
+  // 用户确认纳入静态中文 ** / *** / ~~ 渲染修复（D6），并严格避免误渲染纯文字 **：
+  // 严格采用官方 cjk-friendly 最小语义——仅在紧邻定界符外侧为 CJK 非标点字符、而内侧紧贴标点/符号
+  // （导致 CommonMark flanking 失败）时接管解析；绝不检查 inner 内部是否含中文，也不放宽 ASCII 字母/数字外侧
+  // （保证 2**(n) 和 2**(m)、x**(a+b)**的导数、fn(**a) 和 fn(**b) 等数学/代码纯文字 100% 保持原样）。
+  const PUNCT_OR_SYM_RE = /[\p{P}\p{S}]/u;
+  const CJK_NON_PUNCT_CLASS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u30FC\\u3005-\\u3007\\uFF66-\\uFF9F";
+  const CJK_NON_PUNCT_RE = new RegExp(`[${CJK_NON_PUNCT_CLASS}]`, "u");
+  const isCjkFriendlyFlankOuter = ch => !ch || /\s/u.test(ch) || PUNCT_OR_SYM_RE.test(ch) || CJK_NON_PUNCT_RE.test(ch);
+  const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lastCodePoint = str => {
+    if (!str) return "";
+    const last = str.charCodeAt(str.length - 1);
+    if (last >= 0xdc00 && last <= 0xdfff && str.length >= 2) {
+      const prev = str.charCodeAt(str.length - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) return str.slice(-2);
+    }
+    return str.slice(-1);
+  };
+  const firstCodePoint = (str, index) => {
+    if (index >= str.length) return "";
+    const cp = str.codePointAt(index);
+    return cp > 0xffff ? str.slice(index, index + 2) : str[index];
+  };
+  const INLINE_AUTOLINK_OR_TAG_RE = /^<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|!--[\s\S]*?--|\/?[A-Za-z][A-Za-z0-9-]*(?:\s+[^\s"'=<>`]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?)>/;
+
+  const findExactCodeSpanEnd = (src, start, limit) => {
+    let end = start + 1;
+    while (end < limit && src[end] === "`") end++;
+    const tickLen = end - start;
+    let scan = end;
+    while (scan < limit) {
+      if (src[scan] === "`") {
+        let closeEnd = scan + 1;
+        while (closeEnd < limit && src[closeEnd] === "`") closeEnd++;
+        if (closeEnd - scan === tickLen) return closeEnd;
+        scan = closeEnd;
+        continue;
+      }
+      scan++;
+    }
+    return end;
+  };
+
+  // 跳过完整的 Markdown 链接/图片 [label](dest) 与 [label][ref]，避免链接文本或目标中的 ** / ~~ 撕裂外层强调。
+  const skipInlineLink = (src, start, limit) => {
+    let bracketStart = start;
+    if (src[bracketStart] === "!") bracketStart++;
+    if (src[bracketStart] !== "[") return -1;
+    let depth = 0;
+    let closeBracket = -1;
+    for (let j = bracketStart; j < limit; j++) {
+      const c = src[j];
+      if (c === "\\") { j++; continue; }
+      if (c === "`") { j = findExactCodeSpanEnd(src, j, limit) - 1; continue; }
+      if (c === "[") depth++;
+      else if (c === "]" && --depth === 0) { closeBracket = j; break; }
+    }
+    if (closeBracket < 0 || closeBracket + 1 >= limit) return -1;
+    const follow = src[closeBracket + 1];
+    if (follow === "(") {
+      let parenDepth = 1;
+      let quote = null;
+      for (let j = closeBracket + 2; j < limit; j++) {
+        const c = src[j];
+        if (c === "\\") { j++; continue; }
+        if (quote != null) {
+          if (c === quote) quote = null;
+          continue;
+        }
+        if ((c === "<" || c === "\"" || c === "'") && (j === closeBracket + 2 || /\s/u.test(src[j - 1] || ""))) {
+          quote = c === "<" ? ">" : c;
+          continue;
+        }
+        if (c === "(") parenDepth++;
+        else if (c === ")" && --parenDepth === 0) return j + 1;
+      }
+      return -1;
+    }
+    if (follow === "[") {
+      for (let j = closeBracket + 2; j < limit; j++) {
+        if (src[j] === "\\") { j++; continue; }
+        if (src[j] === "]") return j + 1;
+        if (src[j] === "[") return -1;
+      }
+    }
+    return -1;
+  };
+
+  const MAX_CJK_DELIM_SCAN = 2048;
+  const hasCjkCodeUnitInRange = (src, start, end) => {
+    for (let k = start; k < end; k++) {
+      if (src.charCodeAt(k) >= 0x1100) return true;
+    }
+    return false;
+  };
+
+  const makeCjkDelimiterExtension = (name, delim, tokenType, isTriple = false) => {
+    const ch0 = delim[0];
+    const len = delim.length;
+    const escapedDelim = escapeRegExp(delim);
+    const escapedCh0 = escapeRegExp(ch0);
+    const rightHintRe = new RegExp(`[\\p{P}\\p{S}]${escapedDelim}(?!${escapedCh0})[${CJK_NON_PUNCT_CLASS}]`, "u");
+    return {
+      name,
+      level: "inline",
+      start(src) {
+        const idx = src.indexOf(delim);
+        return idx >= 0 ? idx : undefined;
+      },
+      tokenizer(src, tokens) {
+        if (!src.startsWith(delim) || src[len] === ch0) return;
+        const first = firstCodePoint(src, len);
+        if (!first || /\s/u.test(first)) return;
+        const prevChar = lastCodePoint(tokens?.at?.(-1)?.raw || "");
+        const startsPunct = PUNCT_OR_SYM_RE.test(first);
+        // 开定界符左端必须满足 cjk-friendly left-flanking：若内侧起首为标点，外侧只允许空白/标点/CJK 非标点，拒绝 2**( 或 x**(。
+        if (startsPunct && !isCjkFriendlyFlankOuter(prevChar)) return;
+        const rescuedLeft = startsPunct && CJK_NON_PUNCT_RE.test(prevChar);
+        const paraSep = src.indexOf("\n\n", len);
+        const rawParaEnd = paraSep >= 0 ? paraSep : src.length;
+        // 限制单次未闭合定界符前向扫描窗口，并使用纯字符码快速排除无 CJK 片段，避免超长未闭合段落 O(n²) 退化。
+        const paraEnd = Math.min(rawParaEnd, len + MAX_CJK_DELIM_SCAN);
+        if (!rescuedLeft) {
+          if (!hasCjkCodeUnitInRange(src, len, paraEnd)) return;
+          if (!rightHintRe.test(src.slice(len, paraEnd))) return;
+        }
+
+        let i = len;
+        let closeAt = -1;
+        let nestedDepth = 0;
+        while (i < paraEnd) {
+          const ch = src[i];
+          if (ch === "\\") { i += 2; continue; }
+          if (ch === "`") {
+            i = findExactCodeSpanEnd(src, i, paraEnd);
+            continue;
+          }
+          // 跳过 <scheme:...> 自动链接与行内 HTML 标签，避免其 URL/属性中的 ** 或 ~~ 误触发闭合。
+          if (ch === "<") {
+            const tagMatch = INLINE_AUTOLINK_OR_TAG_RE.exec(src.slice(i, paraEnd));
+            if (tagMatch) { i += tagMatch[0].length; continue; }
+          }
+          // 跳过完整的 Markdown 链接/图片 [label](url) / [label][ref]，避免链接文本或 URL 中的星号撕裂外层强调。
+          if (ch === "[" || (ch === "!" && src[i + 1] === "[")) {
+            const linkEnd = skipInlineLink(src, i, paraEnd);
+            if (linkEnd > i) { i = linkEnd; continue; }
+          }
+          if (src.startsWith(delim, i) && src[i + len] !== ch0 && src[i - 1] !== ch0) {
+            const beforeClose = lastCodePoint(src.slice(0, i));
+            const afterClose = firstCodePoint(src, i + len);
+            const beforeIsSpace = !beforeClose || /\s/u.test(beforeClose);
+            const afterIsSpace = !afterClose || /\s/u.test(afterClose);
+            const beforeIsPunct = !!beforeClose && PUNCT_OR_SYM_RE.test(beforeClose);
+            const afterIsPunct = !!afterClose && PUNCT_OR_SYM_RE.test(afterClose);
+            const canCloseHere = i > len && !beforeIsSpace
+              && (!beforeIsPunct || isCjkFriendlyFlankOuter(afterClose));
+            const canOpenHere = !afterIsSpace
+              && (!afterIsPunct || isCjkFriendlyFlankOuter(beforeClose));
+            // 仅能开不能闭的内层定界符（含标点后置如 **(**a**)**）统一压入 nestedDepth，防止内层闭合提前截断外层。
+            if (!canCloseHere && canOpenHere) {
+              nestedDepth++;
+              i += len;
+              continue;
+            }
+            if (canCloseHere) {
+              if (nestedDepth > 0) {
+                nestedDepth--;
+                i += len;
+                continue;
+              }
+              closeAt = i;
+              break;
+            }
+          }
+          i++;
+        }
+        if (closeAt < 0) return;
+        const inner = src.slice(len, closeAt);
+        if (!inner) return;
+        const endsPunct = PUNCT_OR_SYM_RE.test(lastCodePoint(inner));
+        const afterChar = firstCodePoint(src, closeAt + len);
+        const rescuedRight = endsPunct && CJK_NON_PUNCT_RE.test(afterChar);
+        // 仅接管标准 CommonMark 因 CJK 外侧贴边而失败的片段，其余 100% 交还标准解析器，绝不越权误伤纯文字 **。
+        if (!rescuedLeft && !rescuedRight) return;
+        const raw = src.slice(0, closeAt + len);
+        const childTokens = this.lexer.inlineTokens(inner);
+        if (isTriple) {
+          return {
+            type: "strong",
+            raw,
+            text: inner,
+            tokens: [{ type: "em", raw: inner, text: inner, tokens: childTokens }]
+          };
+        }
+        return { type: tokenType, raw, text: inner, tokens: childTokens };
+      }
+    };
+  };
+
+  const MarkedCtor = typeof Marked === "function" ? Marked : marked?.Marked;
+  const markedEngine = typeof MarkedCtor === "function" ? new MarkedCtor() : marked;
+  if (typeof MarkedCtor === "function") {
+    markedEngine.use({
+      extensions: [
+        makeCjkDelimiterExtension("cjkTripleStrongEm", "***", "strong", true),
+        makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
+        makeCjkDelimiterExtension("cjkDel", "~~", "del", false)
+      ]
+    });
+  }
 
   const escapeHtml = value => String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -200,11 +411,11 @@ export function createMarkdownRenderer({ marked, Renderer, createDOMPurify }) {
       renderer.link = function (token) { return inlineContent(this, token); };
       renderer.image = ({ text }) => escapeHtml(text);
       renderer.br = () => " ";
-      return purifier.sanitize(marked.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
+      return purifier.sanitize(markedEngine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
         async: false, gfm: true, renderer
       }), { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] });
     }
-    const html = marked.parse(userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
+    const html = markedEngine.parse(userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
       async: false,
       breaks: userMessage,
       gfm: true,
@@ -212,6 +423,36 @@ export function createMarkdownRenderer({ marked, Renderer, createDOMPurify }) {
       renderer: createRenderer(remoteImages, { userMessage, skills, skillLink, remoteVideos, fileDocument })
     });
     return purifier.sanitize(html, sanitizeOptions);
+  }
+
+  // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
+  // 将长回复流式期的单帧 Markdown 复杂度从 O(N) 降至 O(1)，同时保留引用式链接 tokens.links 一致性。
+  function markdownBlocks(text, remoteImages = [], { userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false } = {}) {
+    const source = String(text ?? "");
+    const cleaned = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
+    const options = { async: false, breaks: userMessage, gfm: true, pedantic: false };
+    const tokens = markedEngine.lexer(cleaned, options);
+    const links = tokens.links || {};
+    const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
+    let renderer = null;
+    const ensureRenderer = () => (renderer ||= createRenderer(remoteImages, {
+      userMessage, skills, skillLink, remoteVideos, fileDocument
+    }));
+    const blocks = [];
+    for (const token of tokens) {
+      if (token.type === "space" || token.type === "def") continue;
+      blocks.push({
+        raw: token.raw,
+        type: token.type,
+        renderHtml: () => {
+          const slice = [token];
+          slice.links = links;
+          const html = markedEngine.parser(slice, { ...options, renderer: ensureRenderer() });
+          return purifier.sanitize(html, sanitizeOptions).trim();
+        }
+      });
+    }
+    return { linksKey, blocks };
   }
 
   const diagramPurifier = createDOMPurify(globalThis.window);
@@ -406,5 +647,5 @@ export function createMarkdownRenderer({ marked, Renderer, createDOMPurify }) {
     });
   }
 
-  return { markdown, renderMermaidBlocks, releaseMermaidBlocks };
+  return { markdown, markdownBlocks, renderMermaidBlocks, releaseMermaidBlocks };
 }

@@ -4,6 +4,7 @@ import { createButton } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { dropStreamPacerKey, syncStreamText } from "../conversation/stream-pacer.js";
 import { messageImage, setMarkdown } from "./media.js";
 import { commandText, toolResultParts } from "./tool-info.js";
 
@@ -47,14 +48,31 @@ function renderGenericToolOutput(body, item) {
   };
   update(); body.append(more);
 }
-export function renderToolOutput(details, item) {
-  details.querySelector(".tool-body")?.remove();
-  if (!details.open) return;
-  const body = element("div", "tool-body");
+function scrollOutputWithFollow(output, streaming, update) {
+  const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight <= 24;
+  const prevTop = output.scrollTop;
+  const prevHeight = output.scrollHeight;
+  update();
+  // 贴底态在流式更新或终态新增末包输出时自然跟随到底部；用户上滑阅读则严格保持原 scrollTop。
+  if (atBottom && (streaming || output.scrollHeight > prevHeight)) output.scrollTop = output.scrollHeight;
+  else output.scrollTop = prevTop;
+}
+
+export function renderToolOutput(details, item, { streaming = false, streamKey = "" } = {}) {
+  if (!details.open) {
+    details.querySelector(":scope > .tool-body")?.remove();
+    if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
+    return;
+  }
+  const existingBody = details.querySelector(":scope > .tool-body");
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
   if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
       || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
-    renderGenericToolOutput(body, item); details.append(body); return;
+    existingBody?.remove();
+    const body = element("div", "tool-body");
+    renderGenericToolOutput(body, item);
+    details.append(body);
+    return;
   }
   // 原命令卡与任务详情共用已确认的最终输出；初次转后台的启动回执不冒充最终 stdout。
   const finalBackground = item.type === "commandExecution" && typeof item.backgroundOutput === "string";
@@ -63,30 +81,140 @@ export function renderToolOutput(details, item) {
     : item.type === "fileChange" ? (item.changes || []).map(change => `${change.path || ""}\n${change.diff || ""}`).join("\n\n")
     : item.type === "error" ? item.message : JSON.stringify(item, null, 2);
   const text = typeof content === "string" ? content : JSON.stringify(content ?? "");
-  let shown = 20_000;
-  const output = element(item.type === "reasoning" ? "div" : "pre", `tool-output${item.type === "reasoning" ? " reasoning-output markdown" : ""}`);
-  let result = output;
-  if (item.type === "commandExecution") {
-    body.classList.add("command-shell");
-    const title = element("div", "command-shell-title");
-    const cut = finalBackground && item.backgroundOutputTruncated === true;
-    const copy = button("", cut ? "复制已显示的命令输出" : "复制完整命令输出", () => void copyText(`$ ${commandText(item)}\n${text}`), "command-shell-copy");
-    copy.append(icon("copy"));
-    title.append(element("span", "", cut ? "Shell · 输出已截取" : "Shell"), copy); body.append(title);
-    output.classList.add("command-output");
-    result = element("span", "command-result");
-    output.append(element("span", "command-prompt", `$ ${commandText(item)}\n`), result);
+
+  // 思考过程展开态（3A 零 UI 变化）：原位复用 .tool-body 与 .reasoning-output，
+  // 保留已展开的 shown 分页量、划词选区与滚动条位置，并接入平滑吐字与增量分块渐显。
+  if (item.type === "reasoning") {
+    // 首次从折叠态点开时传 seedIfNew: true，立即展示此前已累计的思考全文，仅对点开后新增 delta 平滑吐字。
+    const paced = streamKey && typeof syncStreamText === "function"
+      ? syncStreamText(streamKey, text, { running: streaming, seedIfNew: !existingBody }) : { text, streaming };
+    const state = existingBody?._toolOutputState;
+    if (state?.type === "reasoning") {
+      state.visibleText = paced.text;
+      state.streaming = paced.streaming;
+      scrollOutputWithFollow(state.output, paced.streaming, () => {
+        setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], { streaming: state.streaming });
+        state.more.hidden = state.shown >= state.visibleText.length;
+      });
+      return;
+    }
+    existingBody?.remove();
+    const body = element("div", "tool-body");
+    const output = element("div", "tool-output reasoning-output markdown");
+    const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, more: null };
+    const more = createButton({
+      label: "显示更多输出",
+      accessibleLabel: "显示更多输出",
+      variant: "text",
+      size: "sm",
+      onClick: () => {
+        newState.shown += 20_000;
+        setMarkdown(output, newState.visibleText.slice(0, newState.shown), [], { streaming: newState.streaming });
+        more.hidden = newState.shown >= newState.visibleText.length;
+      }
+    });
+    newState.more = more;
+    body._toolOutputState = newState;
+    setMarkdown(output, paced.text.slice(0, newState.shown), [], { streaming: paced.streaming });
+    more.hidden = newState.shown >= paced.text.length;
+    body.append(output, more);
+    details.append(body);
+    if (paced.streaming) output.scrollTop = output.scrollHeight;
+    return;
   }
+
+  // 命令执行展开态：原位复用 .command-shell 与 .command-result，防止每帧重建导致 stdout 滚动条弹顶与 shown 归零。
+  if (item.type === "commandExecution") {
+    const cmd = commandText(item);
+    const cut = finalBackground && item.backgroundOutputTruncated === true;
+    const bgSummary = typeof item.backgroundSummary === "string" && item.backgroundSummary && item.backgroundSummary !== text
+      ? item.backgroundSummary : "";
+    const state = existingBody?._toolOutputState;
+    if (state?.type === "commandExecution" && state.cmd === cmd) {
+      state.fullText = text;
+      if (state.cut !== cut) {
+        state.cut = cut;
+        if (state.titleLabel) state.titleLabel.textContent = cut ? "Shell · 输出已截取" : "Shell";
+        if (state.copy) {
+          const copyTitle = cut ? "复制已显示的命令输出" : "复制完整命令输出";
+          state.copy.title = copyTitle;
+          state.copy.setAttribute("aria-label", copyTitle);
+        }
+      }
+      scrollOutputWithFollow(state.output, streaming, () => {
+        const visible = state.fullText.slice(0, state.shown);
+        if (state.result.textContent !== visible) state.result.textContent = visible;
+        state.more.hidden = state.shown >= state.fullText.length;
+      });
+      if (bgSummary) {
+        if (!state.bgSummaryEl) {
+          state.bgSummaryEl = element("pre", "tool-output", bgSummary);
+          existingBody.append(state.bgSummaryEl);
+        } else if (state.bgSummaryEl.textContent !== bgSummary) {
+          state.bgSummaryEl.textContent = bgSummary;
+        }
+      } else if (state.bgSummaryEl) {
+        state.bgSummaryEl.remove();
+        state.bgSummaryEl = null;
+      }
+      return;
+    }
+    existingBody?.remove();
+    const body = element("div", "tool-body command-shell");
+    const output = element("pre", "tool-output command-output");
+    const result = element("span", "command-result");
+    const titleLabel = element("span", "", cut ? "Shell · 输出已截取" : "Shell");
+    const copy = button("", cut ? "复制已显示的命令输出" : "复制完整命令输出",
+      () => void copyText(`$ ${newState.cmd}\n${newState.fullText}`), "command-shell-copy");
+    const newState = {
+      type: "commandExecution", cmd, cut, output, result, titleLabel, copy,
+      shown: 20_000, fullText: text, more: null, bgSummaryEl: null
+    };
+    const title = element("div", "command-shell-title");
+    copy.append(icon("copy"));
+    title.append(titleLabel, copy);
+    body.append(title);
+    output.append(element("span", "command-prompt", `$ ${cmd}\n`), result);
+    const more = createButton({
+      label: "显示更多输出",
+      accessibleLabel: "显示更多输出",
+      variant: "text",
+      size: "sm",
+      onClick: () => {
+        newState.shown += 20_000;
+        result.textContent = newState.fullText.slice(0, newState.shown);
+        more.hidden = newState.shown >= newState.fullText.length;
+      }
+    });
+    newState.more = more;
+    result.textContent = text.slice(0, newState.shown);
+    more.hidden = newState.shown >= text.length;
+    body.append(output, more);
+    if (bgSummary) {
+      newState.bgSummaryEl = element("pre", "tool-output", bgSummary);
+      body.append(newState.bgSummaryEl);
+    }
+    body._toolOutputState = newState;
+    details.append(body);
+    if (streaming) output.scrollTop = output.scrollHeight;
+    return;
+  }
+
+  // 其他类型（fileChange / error / 默认 JSON）：内容未变时复用现有节点，变化时原地更新。
+  if (existingBody?._toolOutputState?.type === item.type && existingBody._toolOutputState.fullText === text) {
+    return;
+  }
+  existingBody?.remove();
+  const body = element("div", "tool-body");
+  let shown = 20_000;
+  const output = element("pre", "tool-output");
   const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
   const update = () => {
-    if (item.type === "reasoning") setMarkdown(output, text.slice(0, shown));
-    else result.textContent = text.slice(0, shown);
+    output.textContent = text.slice(0, shown);
     more.hidden = shown >= text.length;
   };
-  update(); body.append(output, more);
-  // 后台结束原因随原工具展开；不改写 stdout，也不把原生错误再渲染成一条会话通知。
-  if (item.type === "commandExecution" && typeof item.backgroundSummary === "string"
-      && item.backgroundSummary && item.backgroundSummary !== text)
-    body.append(element("pre", "tool-output", item.backgroundSummary));
+  update();
+  body._toolOutputState = { type: item.type, fullText: text };
+  body.append(output, more);
   details.append(body);
 }
