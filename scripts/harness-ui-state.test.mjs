@@ -24539,6 +24539,177 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
   const oldClaude = c.normalizeComposerMetrics(h.value({ source: "claude-native", billing: null,
     inputTokens: 150, cachedInputTokens: 40, outputTokens: 20, turnTokens: 170 }));
+test("设置页会话实例按上次选择记忆恢复，不再跟随当前选中会话所属实例", async () => {
+  const [
+    badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode,
+    cacheCode, pageCode, dialogCode,
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+  ]);
+  assert.doesNotMatch(dialogCode, /\bactiveInstanceId\b/, "设置页 dialog.js 不再按当前活跃会话所属实例决定默认目标");
+  const stripModule = source => source
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/g, "");
+
+  const storageMap = new Map();
+  const mockStorage = {
+    getItem: key => (storageMap.has(key) ? storageMap.get(key) : null),
+    setItem: (key, value) => storageMap.set(key, String(value)),
+    removeItem: key => storageMap.delete(key),
+  };
+  let activeChatInstance = "antigravity:local";
+  let instanceCatalog = [
+    { id: "codex:local", backend: "codex", label: "Codex 本机", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "codex.exe", error: "" },
+    { id: "claude:wsl-ubuntu", backend: "claude", label: "Claude Ubuntu", environmentId: "wsl:Ubuntu", distribution: "Ubuntu", user: "dev", home: "/home/dev", executable: "claude", error: "" },
+    { id: "antigravity:local", backend: "antigravity", label: "Antigravity 本机", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "agy.exe", error: "" },
+  ];
+
+  const mountFreshSession = async (scope = "scope-a") => {
+    const makeNode = (tag, className = "", text = "") => {
+      const listeners = new Map();
+      const node = {
+        tagName: String(tag).toUpperCase(), className, textContent: text, children: [], parentElement: null,
+        attributes: {}, dataset: {}, style: {}, value: "", checked: false, disabled: false, hidden: false,
+        isConnected: true, id: "", title: "", selectOptions: [],
+        get classList() {
+          const list = () => String(node.className || "").split(/\s+/).filter(Boolean);
+          return {
+            add: (...names) => { const s = new Set(list()); for (const n of names) if (n) s.add(n); node.className = [...s].join(" "); },
+            remove: (...names) => { const s = new Set(list()); for (const n of names) s.delete(n); node.className = [...s].join(" "); },
+            toggle: (n, f) => { const s = new Set(list()); const next = f === undefined ? !s.has(n) : !!f; if (next) s.add(n); else s.delete(n); node.className = [...s].join(" "); return next; },
+            contains: n => list().includes(n),
+          };
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+        getAttribute(k) { return this.attributes[k] ?? null; },
+        removeAttribute(k) { delete this.attributes[k]; },
+        append(...items) { for (const c of items) if (c && typeof c === "object") { c.parentElement = this; this.children.push(c); } },
+        replaceChildren(...items) { this.children = []; this.append(...items); },
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+        removeEventListener() {},
+        focus() {}, blur() {}, contains: () => false, closest: () => null,
+        querySelector: () => null, querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 32, width: 200, height: 32 }),
+      };
+      return node;
+    };
+    const element = (t, c, text) => makeNode(t, c, text);
+    const button = (text, label, onClick, className = "") => Object.assign(makeNode("button", className, text), { title: label, onclick: onClick });
+    const body = makeNode("body");
+    const document = {
+      body, activeElement: null,
+      createElement: t => makeNode(t),
+      createTextNode: text => ({ nodeType: 3, textContent: String(text) }),
+      addEventListener() {}, removeEventListener() {},
+    };
+    const requestedInstances = [];
+    const context = rawVm.createContext({
+      AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+      setTimeout, clearTimeout, localStorage: mockStorage,
+      window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+      navigator: { platform: "Win32", userAgent: "" },
+      document, element, button, icon: name => makeNode("span", "ui-icon", name),
+      confirmAction: async () => true, openSettingsPrompt: () => null,
+      mountInstanceApiSettings: () => ({ dispose() {} }),
+      connected: true, nativeConnectionVersion: 1,
+      session: { scope, readOnly: false },
+      readCache: { remove: async () => {} },
+      loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer: () => {},
+      privateInputScope: s => s?.scope || "",
+      activeInstanceId: () => activeChatInstance,
+      availableSessionInstances: () => instanceCatalog,
+      sessionInstances: instanceCatalog,
+      sessionInstanceEnabled: () => true,
+      loadSessionInstances: async () => instanceCatalog,
+      setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+      selectedEffort: "", setSelectedEffort: () => {},
+      sharedSettingsWritable: () => true,
+      sharedSettingsState: { epoch: 1, instanceRevision: 1 },
+      subscribeSharedSettings: () => () => {},
+      notice: () => {},
+      api: async (path, payload) => {
+        requestedInstances.push(payload.instanceId);
+        const inst = instanceCatalog.find(item => item.id === payload.instanceId) || instanceCatalog[0];
+        return {
+          ok: true, instanceId: inst.id, backend: inst.backend, revision: "r1", preferenceRevision: "p1",
+          readOnly: false, settingsEpoch: 1, instanceRevision: 1, models: [], extraSettings: [],
+          settings: inst.backend === "codex"
+            ? { todo: false, memories: false, multiAgent: false, goals: false, persistentSideThreads: false, ultraReasoningEnabled: false, hiddenModelIds: [] }
+            : inst.backend === "claude"
+              ? { awaySummaryEnabled: false, promptSuggestionEnabled: false, hiddenModelIds: [] }
+              : { hiddenModelIds: [] },
+        };
+      },
+    });
+    rawVm.runInContext(
+      [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      context,
+    );
+    let sharedSelection = "";
+    const page = makeNode("div", "appearance-settings-page");
+    body.append(page);
+    const mounted = context.mountInstanceSettingsPage({
+      page, section: "general",
+      getSelectedInstance: () => sharedSelection,
+      setSelectedInstance: value => { sharedSelection = value; },
+    });
+    await mounted.show();
+    const findSelect = node => {
+      if (node.id === "settings-general-instance") return node;
+      for (const child of node.children || []) {
+        const hit = findSelect(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return { context, mounted, requestedInstances, select: findSelect(page), getShared: () => sharedSelection };
+  };
+
+  // 1) 首次无记忆时，即便当前选中会话是 antigravity:local，进入设置页也选首个可用实例而非跟随当前会话。
+  const first = await mountFreshSession("scope-a");
+  assert.equal(first.getShared(), "codex:local");
+  assert.equal(first.requestedInstances.at(-1), "codex:local");
+
+  // 2) 手动切换到 Claude，退出设置并重建全新模块上下文（模拟刷新/重启），当前会话仍是 Antigravity，再次进入应恢复 Claude。
+  first.select.value = "claude:wsl-ubuntu";
+  first.select.onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.getShared(), "claude:wsl-ubuntu");
+  first.mounted.dispose();
+
+  activeChatInstance = "codex:local";
+  const second = await mountFreshSession("scope-a");
+  assert.equal(second.getShared(), "claude:wsl-ubuntu", "再次进入设置页应恢复上一次选择的 Claude 实例，不跟随当前 Codex 会话");
+  assert.equal(second.requestedInstances.at(-1), "claude:wsl-ubuntu");
+
+  // 3) 页面内已显式选中 Claude 后，若 Claude 从目录中消失并重新检测，仍保留原目标不悄悄改投其他实例。
+  const savedCatalog = instanceCatalog;
+  instanceCatalog = savedCatalog.filter(item => item.id !== "claude:wsl-ubuntu");
+  await second.mounted.show(true);
+  assert.equal(second.select.value, "claude:wsl-ubuntu", "页面内已选实例失效时应保留原目标并停止写入");
+  second.mounted.dispose();
+
+  // 4) 退出后重新进入设置页时，若旧记忆实例已不存在，平滑回退首个可用实例；切换不同授权 scope 时不串用记忆。
+  const third = await mountFreshSession("scope-a");
+  assert.equal(third.getShared(), "codex:local");
+  third.mounted.dispose();
+
+  instanceCatalog = savedCatalog;
+  const otherScope = await mountFreshSession("scope-b");
+  assert.equal(otherScope.getShared(), "codex:local", "不同授权 scope 不应串用另一 scope 的实例记忆");
+  otherScope.mounted.dispose();
+});
+
   const legacyRoot = c.element("div", "");
   c.composerMetricsDetail(oldClaude, []).render(legacyRoot, false, () => {});
   assert.doesNotMatch(legacyRoot.textContent, /输入/, "没有缓存写入明细时不能把含写入的 Token 当成普通输入");

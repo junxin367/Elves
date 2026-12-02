@@ -30,6 +30,37 @@ import { notice } from "../../ui/notice.js";
 const sections = {
   general: "会话实例", models: "模型与思考", skills: "Skills", mcp: "MCP", hooks: "钩子"
 };
+const settingsInstanceIdPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
+const rememberedSettingsInstances = new Map();
+function settingsInstanceStorageKey(scope) {
+  return scope ? `codex-elves-settings-instance:${scope}` : "";
+}
+// 用户要求进入设置页「会话实例」不再跟随当前选中会话所属实例，而是按上一次在设置页选择的实例展示；
+// 按授权 scope 隔离内存与 localStorage 记忆，退出重进设置页及刷新/重启后均恢复上次选择。
+export function readRememberedSettingsInstance(scope = privateInputScope(session)) {
+  if (!scope) return "";
+  const cached = rememberedSettingsInstances.get(scope);
+  if (typeof cached === "string" && settingsInstanceIdPattern.test(cached)) return cached;
+  const key = settingsInstanceStorageKey(scope);
+  if (key && typeof localStorage !== "undefined") {
+    try {
+      const saved = String(localStorage.getItem(key) || "").trim();
+      if (settingsInstanceIdPattern.test(saved)) {
+        rememberedSettingsInstances.set(scope, saved);
+        return saved;
+      }
+    } catch {}
+  }
+  return "";
+}
+export function rememberSettingsInstance(value, scope = privateInputScope(session)) {
+  if (!scope || typeof value !== "string" || !settingsInstanceIdPattern.test(value)) return;
+  rememberedSettingsInstances.set(scope, value);
+  const key = settingsInstanceStorageKey(scope);
+  if (key && typeof localStorage !== "undefined") {
+    try { localStorage.setItem(key, value); } catch {}
+  }
+}
 // 用户要求后续可扩展设置；导航分组、名称和图标集中登记，新增页面不再复制整段侧栏模板。
 export const settingsNavigation = [
   { id: "personal", label: "个人", items: [
@@ -482,6 +513,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       input.type = "number"; input.step = "1"; input.setAttribute("inputmode", "numeric");
       input.id = `settings-${name}-${option.id}`; input.setAttribute("aria-label", option.label);
       input.min = String(option.min); input.max = String(option.max);
+      // 用户要求三端「上下文大小」与「自动压缩阈值」仅回显已配置的合法值，未配置时输入框保持留空并显示 placeholder。
       input.placeholder = option.defaultLabel || "使用原生默认"; input.value = value == null ? "" : String(value);
       const owner = record, ownerId = selected;
       input.onchange = () => {
@@ -513,7 +545,6 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         const wide = option.max > 999;
         const unitField = createUnitInput({
           input,
-      // 用户要求三端「上下文大小」与「自动压缩阈值」仅回显已配置的合法值，未配置时输入框保持留空并显示 placeholder。
           unit,
           width: 120,
           className: wide ? "instance-setting-unit-input is-wide" : "instance-setting-unit-input",
@@ -1240,26 +1271,30 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
     try {
       if (detecting) {
-        if (force) invalidateInstanceSettings(selected || getSelectedInstance() || activeInstanceId());
+        if (force) invalidateInstanceSettings(selected || getSelectedInstance() || readRememberedSettingsInstance(scope));
         await loadSessionInstances(force);
       }
       if (!alive() || generation !== version) return;
       const choices = availableSessionInstances().map(instance =>
         ({ value: instance.id, label: instance.label, icon: instance.backend, disabled: !!instance.error }));
-      // 用户要求按真实实例配置；页面间保留同一选择，实例消失时保留目标，不能悄悄改写其他实例。
-      const preferred = getSelectedInstance() || selected || activeInstanceId();
-      const target = choices.find(option => option.value === preferred);
+      // 用户要求进入设置页不再按当前选中会话所属实例展示，而是恢复上一次在设置页选择的实例；
+      // 页面内已显式选中的目标在目录刷新中失效时仍保留原目标并停止写入，不悄悄改投其他实例；
+      // 首次进入设置页时读取上次记忆的实例，若已不可用或无记忆则回退列表首个可用实例。
+      const explicitTarget = getSelectedInstance() || selected;
+      const rememberedTarget = !explicitTarget ? readRememberedSettingsInstance(scope) : "";
+      const explicitChoice = explicitTarget ? choices.find(option => option.value === explicitTarget) : null;
       detecting = false;
-      if (preferred && (!target || target.disabled)) {
-        if (!target) {
-          const previous = instances.selectOptions.find(option => option.value === preferred);
-          choices.push({ value: preferred, label: previous?.label || preferred,
-            icon: previous?.icon || preferred.split(":")[0], disabled: true });
+      if (explicitTarget && (!explicitChoice || explicitChoice.disabled)) {
+        if (!explicitChoice) {
+          const previous = instances.selectOptions.find(option => option.value === explicitTarget);
+          choices.push({ value: explicitTarget, label: previous?.label || explicitTarget,
+            icon: previous?.icon || explicitTarget.split(":")[0], disabled: true });
         }
-        selected = preferred; emailRevealed = false; setSelectOptions(instances, choices, selected);
+        selected = explicitTarget; emailRevealed = false; setSelectOptions(instances, choices, selected);
         record = null; message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。"; render(); return;
       }
-      const nextSelected = preferred || choices.find(option => !option.disabled)?.value || "";
+      const rememberedChoice = rememberedTarget ? choices.find(option => option.value === rememberedTarget && !option.disabled) : null;
+      const nextSelected = explicitTarget || rememberedChoice?.value || choices.find(option => !option.disabled)?.value || "";
       if (nextSelected !== selected) emailRevealed = false;
       selected = nextSelected;
       setSelectedInstance(selected);
@@ -1278,7 +1313,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
     emailRevealed = false;
-    selected = instances.value; setSelectedInstance(selected); void read();
+    selected = instances.value;
+    rememberSettingsInstance(selected, scope);
+    setSelectedInstance(selected);
+    void read();
   };
   display.onchange = () => {
     setSwitchState(display, { checked: Boolean(display.checked) });
