@@ -649,7 +649,7 @@ impl CacheResponseObserver {
         started_at: Instant,
     ) -> Option<Self> {
         if crate::layered_compaction::is_any_compaction_request(source_request)
-            || request_context.is_conversation_naming(source_request)
+            || request_context.is_isolated_inference(source_request)
         {
             return None;
         }

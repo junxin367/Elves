@@ -22,7 +22,6 @@ pub mod models;
 pub mod paths;
 pub mod ports;
 pub mod process;
-pub mod prompt_optimize;
 pub mod protocol_proxy;
 pub mod protocol_server;
 pub mod proxy;

@@ -24,6 +24,13 @@ pub enum ResponsesRequestOperation {
     Compact,
 }
 
+/// Elves 内部发起的独立无工具推理请求类别（需在网关层剥离 Codex 编码指令与工具并跳过缓存追踪）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IsolatedInferenceKind {
+    ConversationNaming,
+    PromptOptimize,
+}
+
 /// Validated inbound request headers.
 ///
 /// This type intentionally does not implement `Debug` or serialization so
@@ -167,18 +174,27 @@ impl RequestContext {
             .map(ToString::to_string)
     }
 
-    pub(crate) fn is_conversation_naming(&self, request: &serde_json::Value) -> bool {
-        // 仅识别 Elves 独立命名客户端发起的原生 thread_title 请求；不改变 Codex App 及普通会话代理行为。
+    pub(crate) fn isolated_inference_kind(
+        &self,
+        request: &serde_json::Value,
+    ) -> Option<IsolatedInferenceKind> {
+        // 仅识别 Elves 独立无工具推理客户端（会话命名 / 提示词优化）发起的临时请求；不改变 Codex App 及普通会话代理行为。
         // 单请求 client_metadata 存在时绝不回退到可能陈旧的连接头。
-        if self
+        let originator = self
             .headers
             .get("originator")
             .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            != Some(crate::protocol_proxy::CONVERSATION_NAMING_CLIENT)
-        {
-            return false;
-        }
+            .map(str::trim)?;
+        let (kind, expected_source) = match originator {
+            crate::protocol_proxy::CONVERSATION_NAMING_CLIENT => {
+                (IsolatedInferenceKind::ConversationNaming, "thread_title")
+            }
+            crate::protocol_proxy::PROMPT_OPTIMIZE_CLIENT => (
+                IsolatedInferenceKind::PromptOptimize,
+                crate::protocol_proxy::PROMPT_OPTIMIZE_THREAD_SOURCE,
+            ),
+            _ => return None,
+        };
         let metadata =
             if let Some(value) = request.pointer("/client_metadata/x-codex-turn-metadata") {
                 value.as_str()
@@ -189,7 +205,17 @@ impl RequestContext {
             };
         metadata
             .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-            .is_some_and(|metadata| metadata["thread_source"] == "thread_title")
+            .is_some_and(|metadata| metadata["thread_source"] == expected_source)
+            .then_some(kind)
+    }
+
+    pub(crate) fn is_isolated_inference(&self, request: &serde_json::Value) -> bool {
+        self.isolated_inference_kind(request).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_conversation_naming(&self, request: &serde_json::Value) -> bool {
+        self.isolated_inference_kind(request) == Some(IsolatedInferenceKind::ConversationNaming)
     }
 
     pub(crate) fn is_primary_agent_request(&self, request: &serde_json::Value) -> bool {
@@ -503,5 +529,33 @@ mod tests {
         assert!(padded_ctx.is_conversation_naming(&json!({
             "client_metadata": {"x-codex-turn-metadata": title_meta}
         })));
+
+        // 提示词优化独立客户端必须严格匹配 PROMPT_OPTIMIZE_CLIENT + prompt_optimize，不得与会话命名串用
+        let opt_meta = format!(
+            r#"{{"thread_source":"{}"}}"#,
+            crate::protocol_proxy::PROMPT_OPTIMIZE_THREAD_SOURCE
+        );
+        let opt_ctx = RequestContext::from_http_request(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\noriginator: {}\r\n\r\n",
+                crate::protocol_proxy::PROMPT_OPTIMIZE_CLIENT
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            opt_ctx.isolated_inference_kind(&json!({
+                "client_metadata": {"x-codex-turn-metadata": opt_meta}
+            })),
+            Some(super::IsolatedInferenceKind::PromptOptimize)
+        );
+        assert!(opt_ctx.is_isolated_inference(&json!({
+            "client_metadata": {"x-codex-turn-metadata": opt_meta}
+        })));
+        assert_eq!(
+            opt_ctx.isolated_inference_kind(&json!({
+                "client_metadata": {"x-codex-turn-metadata": title_meta}
+            })),
+            None
+        );
     }
 }

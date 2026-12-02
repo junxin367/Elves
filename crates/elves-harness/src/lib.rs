@@ -15,7 +15,6 @@ pub use elves_core::paths;
 pub use input_files::stage_desktop_files;
 pub use elves_core::ports;
 pub use elves_core::process;
-pub use elves_core::prompt_optimize;
 pub use elves_core::protocol_proxy;
 pub use elves_core::proxy_log;
 pub use elves_core::relay_config;
@@ -1755,7 +1754,7 @@ impl HarnessController {
             action,
             "optimizePrompt" | "promptOptimization" | "cancelPromptOptimize"
         ) {
-            // 用户要求优化独立于 Codex/Claude 实例；必须在会话后端路由前处理，不进入会话执行引擎准入。
+            // 提示词优化按设置中选定的 Codex / Claude 实例独立执行，不进入当前会话执行引擎准入。
             return execution::Scope::new(
                 self.harness.audit.clone(),
                 action,
@@ -1763,7 +1762,6 @@ impl HarnessController {
                 Some(authorization),
             )
             .recorded(async {
-                execution::transport("http-model", action, false);
                 self.prompt_optimization
                     .call(action, payload, &self.state_dir, authorization)
                     .await
@@ -5605,22 +5603,18 @@ fn validate_prompt_optimization_payload(payload: &Value) -> Result<(), ApiError>
     let object = payload
         .as_object()
         .ok_or_else(|| ApiError::new(400, "提示词优化参数无效"))?;
+    // 提示词优化统一按设置中的实例与模型执行，不再接受客户端透传 model 或其他设置覆盖字段。
     if object
         .keys()
-        .any(|key| !["input", "model", "recentContext"].contains(&key.as_str()))
+        .any(|key| !["input", "recentContext"].contains(&key.as_str()))
     {
-        return Err(ApiError::new(400, "远程网页不能修改提示词优化设置"));
+        return Err(ApiError::new(400, "提示词优化参数包含不支持的字段"));
     }
     if payload["input"]
         .as_str()
         .is_none_or(|input| input.trim().is_empty() || input.chars().count() > 100_000)
-        || payload.get("model").is_some_and(|model| {
-            model
-                .as_str()
-                .is_none_or(|model| model.chars().count() > 256)
-        })
     {
-        return Err(ApiError::new(400, "提示词为空、过长或模型无效"));
+        return Err(ApiError::new(400, "提示词为空或过长"));
     }
     if let Some(context) = payload.get("recentContext") {
         let context = context
@@ -16843,55 +16837,32 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     #[tokio::test]
-    async fn prompt_optimization_http_works_without_native_or_cli_and_is_device_scoped() {
-        use crate::settings::{BackendSettings, RelayProfile};
+    async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device_scoped() {
         let (directory, state) = login_lock_test_state();
         let controller = state.controller.clone();
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_port = upstream.local_addr().unwrap().port();
-        let router = Router::new().route(
-            "/v1/responses",
-            post({
+        {
+            let captured = captured.clone();
+            controller.prompt_optimization.set_test_runner(Arc::new(move |req| {
                 let captured = captured.clone();
-                move |Json(body): Json<Value>| {
-                    let captured = captured.clone();
-                    async move {
-                        captured.lock().await.push(body.clone());
-                        if body.to_string().contains("cancel-after-start") {
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-                        }
-                        Json(json!({
-                            "id":"optimization-response","object":"response","status":"completed",
-                            "output":[{"type":"message","role":"assistant","content":[
-                                {"type":"output_text","text":"优化结果"}]}],
-                            "usage":{"input_tokens":10,"output_tokens":13,"total_tokens":23}
-                        }))
+                Box::pin(async move {
+                    captured.lock().await.push(json!({
+                        "instanceId": req.instance_id,
+                        "model": req.model,
+                        "reasoningEffort": req.reasoning_effort,
+                        "instructions": req.instructions,
+                        "userInput": req.user_input,
+                    }));
+                    if req.user_input.contains("cancel-after-start") {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
                     }
-                }
-            }),
-        );
-        let upstream_task =
-            tokio::spawn(async move { axum::serve(upstream, router).await.unwrap() });
-        SettingsStore::new(directory.path().join("settings.json"))
-            .save(&BackendSettings {
-                active_relay_id: "optimizer".into(),
-                relay_profiles: vec![RelayProfile {
-                    id: "optimizer".into(),
-                    name: "隔离优化接口".into(),
-                    base_url: format!("http://127.0.0.1:{upstream_port}/v1"),
-                    api_key: "isolated-key".into(),
-                    enabled: true,
-                    weight: 1,
-                    ..RelayProfile::default()
-                }],
-                ..BackendSettings::default()
-            })
-            .unwrap();
-        let mut preferences = crate::prompt_optimize::load_preferences(directory.path()).unwrap();
-        preferences["model"] = json!("gpt-optimizer-fixture");
-        preferences["includeRecentContext"] = json!(true);
-        crate::prompt_optimize::save_preferences(directory.path(), &preferences).unwrap();
+                    Ok(prompt_optimization::OptimizeOutcome {
+                        text: "优化结果".into(),
+                        total_tokens: Some(23),
+                    })
+                })
+            }));
+        }
         {
             let mut auth = controller.auth.lock().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
@@ -16935,26 +16906,55 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         };
         let cookie = "codex_elves_device=optimizer-cookie-a";
         let other_cookie = "codex_elves_device=optimizer-cookie-b";
-        let session = client
-            .get(format!("{base}/api/session"))
-            .header("Cookie", cookie)
+        let start = "/api/action/optimizePrompt";
+        let cancel = "/api/action/cancelPromptOptimize";
+        let status = "/api/read/promptOptimization";
+        let payload = json!({
+            "input": "待优化文本",
+            "recentContext": {"user": "背景输入", "assistant": "背景回复"}
+        });
+
+        // 首次未手动选择模型时必须返回 model_required，通知前端直接弹出设置框，不发起推理
+        let missing_model = post(start, "need-model", payload.clone(), cookie)
             .send()
             .await
             .unwrap()
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(session["serviceConnected"], false);
-        assert_eq!(session["readOnly"], false);
-        assert_eq!(session["capabilities"]["promptOptimization"], true);
-        // Claude 会话模型也可作为浏览器上下文；独立优化仍优先使用桌面保存的模型，不能转入 Claude CLI。
-        let payload = json!({
-            "input":"待优化文本","model":"claude-opus-5-5",
-            "recentContext":{"user":"背景输入","assistant":"背景回复"}
-        });
-        let start = "/api/action/optimizePrompt";
-        let cancel = "/api/action/cancelPromptOptimize";
-        let status = "/api/read/promptOptimization";
+        assert_eq!(missing_model["state"], "failed");
+        assert_eq!(
+            missing_model["result"]["errorCode"],
+            prompt_optimization::ERROR_CODE_MODEL_REQUIRED
+        );
+        assert_eq!(captured.lock().await.len(), 0);
+
+        // 拒绝旧版前端透传 model 或任意系统提示词字段
+        assert_eq!(
+            post(start, "legacy-model-field", json!({"input": "x", "model": "gpt-6"}), cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            post(start, "invalid", json!({"input": "x", "systemPrompt": "not allowed"}), cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+
+        // 保存选定的 Codex 实例与模型
+        let mut preferences = prompt_optimization::load_preferences(directory.path()).unwrap();
+        assert_eq!(preferences.instance_id, "codex:local");
+        preferences.model = "gpt-optimizer-fixture".into();
+        preferences.reasoning_effort = "high".into();
+        preferences.include_recent_context = true;
+        prompt_optimization::save_preferences(directory.path(), &preferences).unwrap();
+
         assert_eq!(
             post(start, "request-1", payload.clone(), "")
                 .send()
@@ -16962,19 +16962,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .unwrap()
                 .status(),
             401
-        );
-        assert_eq!(
-            post(
-                start,
-                "invalid",
-                json!({"input":"x","systemPrompt":"not allowed"}),
-                cookie
-            )
-            .send()
-            .await
-            .unwrap()
-            .status(),
-            400
         );
         controller.publish_access_policy(&RemoteAccessSettings {
             enabled: true,
@@ -16993,6 +16980,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             enabled: true,
             ..RemoteAccessSettings::default()
         });
+
         let accepted = post(start, "request-1", payload.clone(), cookie)
             .send()
             .await
@@ -17003,7 +16991,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(accepted["state"], "completed");
         let completed = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                let result = post(status, "read", json!({"requestId":"request-1"}), cookie)
+                let result = post(status, "read", json!({"requestId": "request-1"}), cookie)
                     .send()
                     .await
                     .unwrap()
@@ -17033,51 +17021,40 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         );
         assert_eq!(captured.lock().await.len(), 1);
         let sent = captured.lock().await[0].clone();
+        assert_eq!(sent["instanceId"], "codex:local");
         assert_eq!(sent["model"], "gpt-optimizer-fixture");
+        assert_eq!(sent["reasoningEffort"], "high");
         assert!(
             sent["instructions"]
                 .as_str()
                 .unwrap()
-                .starts_with(preferences["prompts"]["concise"].as_str().unwrap())
+                .starts_with(preferences.prompts.concise.as_str())
         );
-        assert!(sent["input"].to_string().contains("背景输入"));
+        assert!(sent["userInput"].as_str().unwrap().contains("背景输入"));
         assert_eq!(
-            post(
-                status,
-                "read",
-                json!({"requestId":"request-1"}),
-                other_cookie
-            )
+            post(status, "read", json!({"requestId": "request-1"}), other_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        post(cancel, "cancel-first", json!({"requestId": "cancel-before-start"}), cookie)
+            .send()
+            .await
+            .unwrap();
+        let cancelled = post(start, "cancel-before-start", json!({"input": "不得发送"}), cookie)
             .send()
             .await
             .unwrap()
-            .status(),
-            404
-        );
-        post(
-            cancel,
-            "cancel-first",
-            json!({"requestId":"cancel-before-start"}),
-            cookie,
-        )
-        .send()
-        .await
-        .unwrap();
-        let cancelled = post(
-            start,
-            "cancel-before-start",
-            json!({"input":"不得发送"}),
-            cookie,
-        )
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+            .json::<Value>()
+            .await
+            .unwrap();
         assert_eq!(cancelled["result"]["state"], "cancelled");
         assert_eq!(captured.lock().await.len(), 1);
-        post(start, "slow", json!({"input":"cancel-after-start"}), cookie)
+
+        post(start, "slow", json!({"input": "cancel-after-start"}), cookie)
             .send()
             .await
             .unwrap();
@@ -17088,16 +17065,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         })
         .await
         .unwrap();
-        post(
-            cancel,
-            "cancel-slow",
-            json!({"requestId":"slow"}),
-            other_cookie,
-        )
-        .send()
-        .await
-        .unwrap();
-        let still_running = post(status, "read", json!({"requestId":"slow"}), cookie)
+        post(cancel, "cancel-slow", json!({"requestId": "slow"}), other_cookie)
+            .send()
+            .await
+            .unwrap();
+        let still_running = post(status, "read", json!({"requestId": "slow"}), cookie)
             .send()
             .await
             .unwrap()
@@ -17105,7 +17077,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .await
             .unwrap();
         assert_eq!(still_running["state"], "pending");
-        let cancelled = post(cancel, "cancel-slow", json!({"requestId":"slow"}), cookie)
+        let cancelled = post(cancel, "cancel-slow", json!({"requestId": "slow"}), cookie)
             .send()
             .await
             .unwrap()
@@ -17114,7 +17086,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .unwrap();
         assert_eq!(cancelled["result"]["state"], "cancelled");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let cancelled = post(status, "read", json!({"requestId":"slow"}), cookie)
+        let cancelled = post(status, "read", json!({"requestId": "slow"}), cookie)
             .send()
             .await
             .unwrap()
@@ -17124,7 +17096,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(cancelled["state"], "cancelled");
         controller.auth.lock().await.devices.clear();
         assert_eq!(
-            post(status, "read", json!({"requestId":"request-1"}), cookie)
+            post(status, "read", json!({"requestId": "request-1"}), cookie)
                 .send()
                 .await
                 .unwrap()
@@ -17132,7 +17104,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             401
         );
         server.abort();
-        upstream_task.abort();
     }
 
     #[test]

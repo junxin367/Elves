@@ -12710,8 +12710,7 @@ test("Claude 与 Codex 均显示独立提示词优化，不依赖原生连接并
     assert.equal(prompt.value, "优化后的需求");
     assert.equal(control.dataset.state, "optimized");
     assert.equal(h.calls.length, 1);
-    assert.deepEqual(Object.keys(h.calls[0].payload).sort(), ["input", "model", "recentContext"]);
-    assert.equal(h.calls[0].payload.model, backend === "claude" ? "claude-opus-5-5" : "gpt-fixture");
+    assert.deepEqual(Object.keys(h.calls[0].payload).sort(), ["input", "recentContext"]);
     assert.deepEqual(h.calls[0].payload.recentContext, { user: "先前需求", assistant: "已有解释" });
     await context.activatePromptOptimization();
     assert.equal(prompt.value, "请整理这段需求");
@@ -24850,67 +24849,6 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   mounted.dispose();
 });
 
-test("Token 明细按双列显示整串数量与金额，合计单独一行，悬停与固定均不提供关闭按钮", async () => {
-  const h = composerMetricsHarness(), c = h.context;
-  const billing = { models: ["model-a"], rows: [
-    { kind: "input", tokens: 18400, costUsd: .0368 },
-    { kind: "output", tokens: 4800, costUsd: .048 },
-    { kind: "cacheRead", tokens: 63200, costUsd: .01264 },
-  ], totalTokens: 86400, totalCostUsd: .09744 };
-  const value = c.normalizeComposerMetrics(h.value({ billing }));
-  const content = c.composerMetricsDetail(value, [
-    ["首 Token", "420ms"], ["本轮耗时", "32s"], ["缓存命中", "77.5%"],
-    ["速度", "150tk/s"], ["工具耗时", "31.2s"],
-  ]);
-  const root = c.element("div", "");
-  content.render(root, false, () => {});
-  assert.match(root.textContent, /model-a输入18\.4k \/ \$0\.04输出4\.8k \/ \$0\.05缓存读取63\.2k \/ \$0\.01/);
-  assert.match(root.textContent, /合计86\.4k \/ \$0\.10/);
-  assert.doesNotMatch(root.textContent, /类型|费用 \$|单价|公式|口径|未缓存|其中|每百万|会话累计/);
-  const flatten = node => [node, ...node.children.flatMap(flatten)];
-  const nodes = flatten(root);
-  assert.ok(nodes.every(node => !["table", "thead", "tbody", "tfoot", "tr", "td", "th"].includes(node.tag)));
-  assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 4);
-  assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-item")
-    .map(node => node.textContent), ["速度150tk/s", "首 Token420ms", "缓存命中77.5%", "本轮耗时32s", "工具耗时31.2s"]);
-  assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot), ["input", "output", "read", "total"]);
-  assert.match(nodes.find(node => node.dataset.slot === "input").attributes["aria-label"], /18,400 Token/);
-  assert.equal(nodes.filter(node => node.tag === "button").length, 0, "悬停不显示关闭按钮");
-  const pinned = c.element("div", "");
-  content.render(pinned, true);
-  assert.equal(pinned.textContent, root.textContent);
-  assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
-  // 校验两列等宽网格布局与禁止非合计项跨列，确保奇数末尾项（如无缓存写入时的“缓存读取”）严格留在左列垂直对齐。
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
-  assert.match(css, /\.composer-metrics-detail-usage,\.composer-metrics-detail-timings\{[^}]*grid-template-columns:subgrid/);
-  assert.match(css, /\.composer-metrics-detail-field\[data-slot=total\]\{[^}]*grid-column:1\/-1/);
-  assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
-  assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
-  assert.match(css, /\.composer-anchor>\.composer-metrics\{[^}]*cursor:pointer/);
-});
-
-test("Token 明细保留未知费用，极小非零费用不显示免费，非法快照不能补齐合计", () => {
-  const h = composerMetricsHarness(), c = h.context;
-  const billing = { models: ["model-a"], rows: [
-    { kind: "input", tokens: 10, costUsd: .000001 },
-    { kind: "output", tokens: 5, costUsd: null },
-    { kind: "cacheRead", tokens: 20, costUsd: .00001 },
-  ], totalTokens: 35, totalCostUsd: .000011 };
-  const value = c.normalizeComposerMetrics(h.value({ billing }));
-  assert.equal(value.billing.totalCostUsd, null);
-  const root = c.element("div", "");
-  c.composerMetricsDetail(value, []).render(root, false, () => {});
-  assert.match(root.textContent, /<\$0\.01/);
-  assert.match(root.textContent, /输出5 \/ —/);
-  assert.match(root.textContent, /合计35 \/ —/);
-  const invalid = structuredClone(billing);
-  invalid.rows.push(invalid.rows[0]);
-  assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
-  invalid.rows = [{ kind: "input", tokens: -1, costUsd: 1 }];
-  assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
-  const oldClaude = c.normalizeComposerMetrics(h.value({ source: "claude-native", billing: null,
-    inputTokens: 150, cachedInputTokens: 40, outputTokens: 20, turnTokens: 170 }));
 test("设置页会话实例按上次选择记忆恢复，不再跟随当前选中会话所属实例", async () => {
   const [
     badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode,
@@ -25082,6 +25020,67 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
   otherScope.mounted.dispose();
 });
 
+test("Token 明细按双列显示整串数量与金额，合计单独一行，悬停与固定均不提供关闭按钮", async () => {
+  const h = composerMetricsHarness(), c = h.context;
+  const billing = { models: ["model-a"], rows: [
+    { kind: "input", tokens: 18400, costUsd: .0368 },
+    { kind: "output", tokens: 4800, costUsd: .048 },
+    { kind: "cacheRead", tokens: 63200, costUsd: .01264 },
+  ], totalTokens: 86400, totalCostUsd: .09744 };
+  const value = c.normalizeComposerMetrics(h.value({ billing }));
+  const content = c.composerMetricsDetail(value, [
+    ["首 Token", "420ms"], ["本轮耗时", "32s"], ["缓存命中", "77.5%"],
+    ["速度", "150tk/s"], ["工具耗时", "31.2s"],
+  ]);
+  const root = c.element("div", "");
+  content.render(root, false, () => {});
+  assert.match(root.textContent, /model-a输入18\.4k \/ \$0\.04输出4\.8k \/ \$0\.05缓存读取63\.2k \/ \$0\.01/);
+  assert.match(root.textContent, /合计86\.4k \/ \$0\.10/);
+  assert.doesNotMatch(root.textContent, /类型|费用 \$|单价|公式|口径|未缓存|其中|每百万|会话累计/);
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const nodes = flatten(root);
+  assert.ok(nodes.every(node => !["table", "thead", "tbody", "tfoot", "tr", "td", "th"].includes(node.tag)));
+  assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 4);
+  assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-item")
+    .map(node => node.textContent), ["速度150tk/s", "首 Token420ms", "缓存命中77.5%", "本轮耗时32s", "工具耗时31.2s"]);
+  assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot), ["input", "output", "read", "total"]);
+  assert.match(nodes.find(node => node.dataset.slot === "input").attributes["aria-label"], /18,400 Token/);
+  assert.equal(nodes.filter(node => node.tag === "button").length, 0, "悬停不显示关闭按钮");
+  const pinned = c.element("div", "");
+  content.render(pinned, true);
+  assert.equal(pinned.textContent, root.textContent);
+  assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
+  // 校验两列等宽网格布局与禁止非合计项跨列，确保奇数末尾项（如无缓存写入时的“缓存读取”）严格留在左列垂直对齐。
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(css, /\.composer-metrics-detail-usage,\.composer-metrics-detail-timings\{[^}]*grid-template-columns:subgrid/);
+  assert.match(css, /\.composer-metrics-detail-field\[data-slot=total\]\{[^}]*grid-column:1\/-1/);
+  assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
+  assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
+  assert.match(css, /\.composer-anchor>\.composer-metrics\{[^}]*cursor:pointer/);
+});
+
+test("Token 明细保留未知费用，极小非零费用不显示免费，非法快照不能补齐合计", () => {
+  const h = composerMetricsHarness(), c = h.context;
+  const billing = { models: ["model-a"], rows: [
+    { kind: "input", tokens: 10, costUsd: .000001 },
+    { kind: "output", tokens: 5, costUsd: null },
+    { kind: "cacheRead", tokens: 20, costUsd: .00001 },
+  ], totalTokens: 35, totalCostUsd: .000011 };
+  const value = c.normalizeComposerMetrics(h.value({ billing }));
+  assert.equal(value.billing.totalCostUsd, null);
+  const root = c.element("div", "");
+  c.composerMetricsDetail(value, []).render(root, false, () => {});
+  assert.match(root.textContent, /<\$0\.01/);
+  assert.match(root.textContent, /输出5 \/ —/);
+  assert.match(root.textContent, /合计35 \/ —/);
+  const invalid = structuredClone(billing);
+  invalid.rows.push(invalid.rows[0]);
+  assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
+  invalid.rows = [{ kind: "input", tokens: -1, costUsd: 1 }];
+  assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
+  const oldClaude = c.normalizeComposerMetrics(h.value({ source: "claude-native", billing: null,
+    inputTokens: 150, cachedInputTokens: 40, outputTokens: 20, turnTokens: 170 }));
   const legacyRoot = c.element("div", "");
   c.composerMetricsDetail(oldClaude, []).render(legacyRoot, false, () => {});
   assert.doesNotMatch(legacyRoot.textContent, /输入/, "没有缓存写入明细时不能把含写入的 Token 当成普通输入");
@@ -27477,6 +27476,16 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.match(styleCss, /--settings-model-width:calc\(240 \* var\(--ui-narrow-unit,1px\)\)/);
   assert.match(styleCss, /--settings-instance-width:calc\(200 \* var\(--ui-narrow-unit,1px\)\)/);
   assert.match(styleCss, /--settings-effort-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\)/);
+  assert.match(
+    styleCss,
+    /\.prompt-optimization-settings \.select-trigger:where\(#prompt-optimization-instance,#prompt-optimization-model,#prompt-optimization-effort,#prompt-optimization-style\),\s*\.prompt-optimization-settings \.prompt-optimization-settings-skeleton \.ui-skel--ctrl\{\s*width:var\(--settings-model-width\);max-width:100%\s*\}/,
+    "提示词优化弹窗的 4 个 Select（会话实例、模型、思考深度、优化风格）及对应骨架占位应统一采用 240px（--settings-model-width）特殊宽度",
+  );
+  assert.doesNotMatch(
+    styleCss,
+    /\.prompt-optimization-settings \.select-trigger:where\(#prompt-optimization-effort\)\{width:var\(--settings-effort-width\)\}/,
+    "提示词优化弹窗思考深度 Select 不再沿用 100px 思考深度档位",
+  );
   assert.match(styleCss, /\.appearance-color-control>\.appearance-color-value\{flex:0 1 var\(--settings-input-width,calc\(120 \* var\(--ui-narrow-unit,1px\)\)\);/);
   const instanceSettingsJs = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
   assert.match(instanceSettingsJs, /createSearchInput\(\{[\s\S]*?width:\s*240,[\s\S]*?className:\s*"instance-settings-search-control"/, "Skills / MCP 搜索框应通过 createSearchInput 固定桌面 240px 连续线性收缩");
@@ -29943,6 +29952,7 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
   const eventsSource = await readFile(new URL("../assets/harness/features/conversation/events.js", import.meta.url), "utf8");
   assert.match(eventsSource, /thread\/settings\/updated.*nativeCapabilities/, "前端须响应服务端实时推送的 nativeCapabilities 能力变更");
 });
+
 test("侧栏后台任务实时同步与三实例持久化异常/等待状态映射一致", async () => {
   const { sessionStatusPresentation } = await import("../assets/harness/session-status.js");
   const h = recentSidebarHarness();
@@ -32741,9 +32751,10 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   await new Promise(resolve => setImmediate(resolve));
   instMounted.dispose();
 
-  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：打开不崩溃、骨架→表单渲染完整、读取失败展示带重试的错误态
-  let optApiCall = 0;
+  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：仅开放 Codex/Claude 实例、4 个 240px Select 骨架、实例联动模型与未选模型自动弹窗
+  let optSettingsCall = 0;
   let resolveOpt1, rejectOpt2;
+  const optModelCalls = [];
   const optDoc = {
     body: el("body"),
     activeElement: null,
@@ -32751,37 +32762,74 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
     createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
     querySelectorAll: () => [],
   };
+  const optPromptNode = { value: "帮我优化一下草稿", disabled: false, focus() {}, setSelectionRange() {} };
+  const optBtnNode = el("button", "prompt-optimize-button");
+  optBtnNode.dataset = {};
   const optCtx = rawVm.createContext({
-    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, JSON, Promise, Error,
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, JSON, Promise, Error, setTimeout, clearTimeout,
     document: optDoc,
     window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     matchMedia: () => ({ matches: false }),
-    element: el, $: () => null, button: btn,
+    element: el,
+    $: selector => selector === "#prompt" ? optPromptNode : selector === "#prompt-optimize" ? optBtnNode : null,
+    button: btn,
     icon: n => el("span", "ui-icon", n),
     isAndroidContainer: () => false,
     notice() {}, closeComposerMenus() {}, updateComposer() {},
     busy: false, selectionVersion: 1, stopping: false, turns: new Map(),
-    session: { scope: "local", readOnly: false, capabilities: { promptOptimizationSettings: true } },
+    session: {
+      scope: "local", readOnly: false, device: { id: "dev-opt-1" },
+      capabilities: { promptOptimization: true, promptOptimizationSettings: true },
+    },
     privateInputScope: s => s?.scope || "",
     threadReadOnly: () => false,
+    availableSessionInstances: () => [],
     randomId: () => "id-1",
     draftKey: () => "d-1", rememberDraft() {}, tokenCount: () => 0,
-    currentModelId: () => "gpt-5",
     effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", max: "Max" },
-    setPromptSelection() {}, writePromptContent() {},
+    setPromptSelection() {}, writePromptContent: (node, text) => { node.value = text; },
     selectedSkills: [], setSelectedSkills() {},
-    pending: new Map(), messageCopyText: () => "", editingQueuedMessage: null,
-    api: path => {
-      assert.equal(path, "/api/settings/prompt-optimization");
-      optApiCall += 1;
-      if (optApiCall === 1) return new Promise(resolve => { resolveOpt1 = resolve; });
-      if (optApiCall === 2) return new Promise((_res, reject) => { rejectOpt2 = reject; });
-      return Promise.resolve({
-        revision: "opt-r2", supplier: "TestProvider", defaultModel: "gpt-5",
-        models: [{ value: "gpt-5", label: "GPT-5", efforts: ["low", "medium", "high"] }],
-        defaults: { model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: true, prompts: { concise: "c", structured: "s", coding: "k" } },
-        settings: {},
-      });
+    pending: null, messageCopyText: () => "", editingQueuedMessage: null,
+    api: (path, body) => {
+      if (path === "/api/settings/prompt-optimization") {
+        optSettingsCall += 1;
+        if (optSettingsCall === 1) return new Promise(resolve => { resolveOpt1 = resolve; });
+        if (optSettingsCall === 2) return new Promise((_res, reject) => { rejectOpt2 = reject; });
+        return Promise.resolve({
+          revision: "opt-r2",
+          defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "c", structured: "s", coding: "k" } },
+          settings: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "c", structured: "s", coding: "k" } },
+        });
+      }
+      if (path === "/api/settings/environments") {
+        return Promise.resolve({
+          instances: [
+            { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+            { id: "claude:wsl:test", backend: "claude", label: "Claude · test", ready: true },
+            { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true },
+          ],
+        });
+      }
+      if (path === "/api/read/models") {
+        optModelCalls.push(body);
+        if (body?.instanceId === "claude:wsl:test") {
+          return Promise.resolve({
+            defaultModel: "claude-sonnet-4-6",
+            data: [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "max" }] }],
+          });
+        }
+        return Promise.resolve({
+          defaultModel: "gpt-6-luna",
+          data: [{ model: "gpt-6-luna", displayName: "GPT-6 Luna", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "xhigh" }] }],
+        });
+      }
+      if (path === "/api/action/optimizePrompt") {
+        return Promise.resolve({
+          state: "failed",
+          result: { ok: false, code: 400, errorCode: "model_required", message: "请先在提示词优化设置中选择会话实例和模型" },
+        });
+      }
+      throw new Error(`unexpected api path: ${path}`);
     },
   });
   rawVm.runInContext(
@@ -32791,18 +32839,37 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   const open1 = optCtx.openPromptOptimizationSettings();
   const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
   assert.ok(dialog1, "弹窗应挂载到 body");
-  assert.ok(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), "reserveSubtitle 必须创建副标题 <small> 占位避免空引用崩溃");
-  assert.ok(dialog1.querySelector(".prompt-optimization-settings-skeleton"), "首读期间应渲染完整骨架");
+  assert.equal(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), null, "弹窗头部不再展示旧版供应商副标题");
+  const skel1 = dialog1.querySelector(".prompt-optimization-settings-skeleton");
+  assert.ok(skel1, "首读期间应渲染完整骨架");
+  const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
+  assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
+  for (const ctrl of skelCtrls) {
+    assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
+  }
   resolveOpt1({
-    revision: "opt-r1", supplier: "OpenAI", defaultModel: "gpt-5",
-    models: [{ value: "gpt-5", label: "GPT-5", efforts: ["low", "medium", "high"] }],
-    defaults: { model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: true, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
-    settings: {},
+    revision: "opt-r1",
+    defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
+    settings: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
   });
   await open1;
-  assert.equal(dialog1.querySelector(".prompt-optimization-settings-header").querySelector("small").textContent, "当前供应商：OpenAI");
   assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
-  assert.ok(dialog1.querySelector("textarea"), "真实表单与提示词输入框必须成功渲染");
+  const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
+  const modelSel = dialog1.querySelector("#prompt-optimization-model");
+  const effortSel = dialog1.querySelector("#prompt-optimization-effort");
+  assert.ok(instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"), "真实表单 4 个 Select 与提示词输入框必须成功渲染");
+  assert.equal(instanceSel.value, "codex:local", "默认选中本机 Codex 实例");
+  assert.deepEqual(instanceSel.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:test"], "实例下拉仅开放 Codex 与 Claude，彻底排除 Antigravity");
+  assert.equal(modelSel.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
+  assert.ok(dialog1.querySelector(".prompt-optimization-context-row"), "最近一轮上下文应使用非交互 div 跨行容器");
+  assert.equal(dialog1.querySelector("label.prompt-optimization-context"), null, "不应再使用整行 label 包裹开关避免误触");
+  // 切换至 Claude 实例：自动联动拉取 Claude 模型目录并更新支持 Max 思考深度
+  instanceSel.value = "claude:wsl:test";
+  instanceSel.onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(optModelCalls.at(-1)?.instanceId, "claude:wsl:test");
+  assert.equal(modelSel.value, "claude-sonnet-4-6");
+  assert.ok(effortSel.selectOptions.some(o => o.value === "max"), "切到 Claude 模型后思考深度应支持 Max");
   dialog1.close();
 
   // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
@@ -32818,6 +32885,15 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
   dialog2.close();
+
+  // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
+  await optCtx.activatePromptOptimization();
+  await new Promise(resolve => setImmediate(resolve));
+  const autoDialog = optDoc.body.querySelector("#prompt-optimization-settings");
+  assert.ok(autoDialog, "首次未选模型点击优化时应直接自动打开提示词优化设置弹窗");
+  assert.match(autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "", /请先选择提示词优化的会话实例和模型/);
+  assert.equal(optPromptNode.value, "帮我优化一下草稿", "自动弹出设置框期间不得修改原输入草稿");
+  autoDialog.close();
 });
 
 test("审查回归（运行时）：定时任务、远程会话、文件浏览与变更差异加载态防卡死与样式契约", async () => {

@@ -13,6 +13,12 @@ pub const CONVERSATION_NAMING_INSTRUCTIONS_PREFIX: &str =
     "Conversation naming instructions (metadata only):\n";
 pub const CONVERSATION_NAMING_INPUT_PREFIX: &str = "Conversation naming input (JSON):\n";
 
+pub const PROMPT_OPTIMIZE_CLIENT: &str = "elves-prompt-optimize";
+pub const PROMPT_OPTIMIZE_THREAD_SOURCE: &str = "prompt_optimize";
+pub const PROMPT_OPTIMIZE_INSTRUCTIONS_PREFIX: &str =
+    "Prompt optimization instructions (rewrite only):\n";
+pub const PROMPT_OPTIMIZE_INPUT_PREFIX: &str = "Prompt optimization input:\n";
+
 const STREAM_IDLE_TIMEOUT_HIGH_OR_LOWER: Duration = Duration::from_secs(900);
 const STREAM_IDLE_TIMEOUT_XHIGH: Duration = Duration::from_secs(1500);
 const STREAM_IDLE_TIMEOUT_MAX: Duration = Duration::from_secs(1800);

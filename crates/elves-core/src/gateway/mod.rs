@@ -339,100 +339,6 @@ impl Gateway {
         }
     }
 
-    /// 供提示词优化（`prompt_optimize.rs`）等内部调用直接发起一次非流式 IR 模型请求，自动复用当前激活渠道与多协议路由。
-    pub async fn execute_ir_non_streaming(
-        self: &Arc<Self>,
-        settings: &BackendSettings,
-        mut ir: IrRequest,
-    ) -> anyhow::Result<(IrResponse, RelayProtocol)> {
-        ir.stream = false;
-        let responses_body = responses::encode_request(&ir);
-        let body_bytes = Bytes::from(serde_json::to_vec(&responses_body)?);
-        let mut used_protocol = None;
-        let response = self
-            .handle_model_request_with_settings_tracked(
-                settings,
-                InboundGatewayRequest {
-                    inbound_protocol: RelayProtocol::Responses,
-                    responses_operation: ResponsesRequestOperation::Create,
-                    is_count_tokens: false,
-                    method: "POST".to_string(),
-                    path: "/v1/responses".to_string(),
-                    headers: HeaderMap::new(),
-                    body: body_bytes,
-                    remote_addr: None,
-                    transport: ProxyRequestTransport::Http,
-                },
-                Some(&mut used_protocol),
-            )
-            .await;
-        let resolved_protocol = used_protocol.unwrap_or(RelayProtocol::Responses);
-
-        match response {
-            GatewayResponse::Buffered { status, body, .. } => {
-                if !(200..300).contains(&status) {
-                    let preview = summarize_error_body(&body);
-                    anyhow::bail!("模型请求失败（HTTP {status}）：{preview}");
-                }
-                let val: Value = serde_json::from_slice(&body)?;
-                Ok((responses::decode_response(&val)?, resolved_protocol))
-            }
-            GatewayResponse::Stream { mut stream, .. } => {
-                let mut sse = SseParser::default();
-                let mut decoder = ResponsesStreamDecoder::default();
-                let mut text = String::new();
-                let mut model = ir.model.clone();
-                let mut id = String::new();
-                let mut usage = ir::IrUsage::default();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk?;
-                    for frame in sse.push(&bytes) {
-                        for ev in decoder.decode_frame(frame.event.as_deref(), &frame.data) {
-                            match ev {
-                                IrEvent::Start {
-                                    id: s_id,
-                                    model: s_m,
-                                    usage: s_u,
-                                } => {
-                                    if !s_id.is_empty() {
-                                        id = s_id;
-                                    }
-                                    if !s_m.is_empty() {
-                                        model = s_m;
-                                    }
-                                    if let Some(u) = s_u {
-                                        usage.merge(&u);
-                                    }
-                                }
-                                IrEvent::TextDelta(delta) => text.push_str(&delta),
-                                IrEvent::Done { usage: d_u, .. } => {
-                                    if let Some(u) = d_u {
-                                        usage.merge(&u);
-                                    }
-                                }
-                                IrEvent::Error { message, .. } => anyhow::bail!("{message}"),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Ok((
-                    IrResponse {
-                        id,
-                        model,
-                        parts: vec![ir::IrPart::Text {
-                            text,
-                            cache_control: None,
-                        }],
-                        stop_reason: ir::IrStopReason::EndTurn,
-                        usage,
-                    },
-                    resolved_protocol,
-                ))
-            }
-        }
-    }
-
     /// 处理任意入站模型协议请求（Responses / Chat Completions / Anthropic Messages & count_tokens）。
     pub async fn handle_model_request(
         self: &Arc<Self>,
@@ -523,15 +429,15 @@ impl Gateway {
 
         let request_context = RequestContext::from_headers(req.headers.clone())
             .with_responses_path(&req.path);
-        // 用户要求命名请求经本地代理时独立于普通编码会话：HTTP 与 WS 均在此统一清洗，
-        // 仅保留专用命名提示词与命名输入，剥离 Codex 原生注入的编码规则、AGENTS.md 及全部工具定义；
+        // 用户要求独立无工具推理请求（会话命名 / 提示词优化）经本地代理时独立于普通编码会话：HTTP 与 WS 均在此统一清洗，
+        // 仅保留专用系统提示词与用户输入，剥离 Codex 原生注入的编码规则、AGENTS.md 及全部工具定义；
         // 同时跳过上游 WS 连接池（一次性临时线程零复用且避免占坑 10 分钟驱逐主会话）与缓存租约登记。
-        let is_conversation_naming = req.inbound_protocol == RelayProtocol::Responses
+        let is_isolated_inference = req.inbound_protocol == RelayProtocol::Responses
             && req.responses_operation == ResponsesRequestOperation::Create
-            && request_context.is_conversation_naming(&req_json);
-        if is_conversation_naming
+            && request_context.is_isolated_inference(&req_json);
+        if is_isolated_inference
             && let Some(sanitized) =
-                sanitize_conversation_naming_responses_request(&req_json, &request_context)
+                sanitize_isolated_inference_responses_request(&req_json, &request_context)
         {
             if let Ok(serialized) = serde_json::to_string(&sanitized) {
                 request_bytes_len = serialized.len();
@@ -834,12 +740,12 @@ impl Gateway {
                 let should_log = self.log_requests && !is_internal_compaction;
 
                 // 1) 出站流式 OpenAI Responses 默认优先走上游 WebSocket 连接池加速（首字节前失败无感回退 HTTP）。
-                // 一次性临时命名请求（ephemeral thread_title）仅 1 轮即销毁、永不复用，直接走 HTTP 避免污染并驱逐主会话 WS 池。
+                // 一次性临时独立推理请求（会话命名 / 提示词优化）仅 1 轮即销毁、永不复用，直接走 HTTP 避免污染并驱逐主会话 WS 池。
                 let mut ws_shun_host_on_http_ok: Option<String> = None;
                 if outbound_proto == RelayProtocol::Responses
                     && stream
                     && !is_internal_compaction
-                    && !is_conversation_naming
+                    && !is_isolated_inference
                 {
                     let forwarded = request_context.headers_for(if is_passthrough {
                         UpstreamHeaderRoute::NativeResponsesWebSocket
@@ -3729,17 +3635,21 @@ fn extract_prefixed_segment(content: &Value, prefix: &str) -> Option<String> {
     None
 }
 
-/// 抽取命中命名输入前缀的干净 `user` 条目；若 `content` 为多段数组，仅保留命中的那一段。
-fn extract_naming_user_item(item: &Value, prefix: &str) -> Option<Value> {
+/// 抽取命中独立推理输入前缀的干净 `user` 条目；若 `content` 为多段数组，仅保留命中的那一段；
+/// `strip_prefix` 为真时剥离内部路由前缀，只向模型传递干净正文。
+fn extract_isolated_user_item(item: &Value, prefix: &str, strip_prefix: bool) -> Option<Value> {
     if item["role"] != "user" {
         return None;
     }
     let content = item.get("content")?;
     if let Some(text) = content.as_str() {
-        return text
-            .trim_start()
-            .starts_with(prefix)
-            .then(|| item.clone());
+        let trimmed = text.trim_start();
+        let stripped = trimmed.strip_prefix(prefix)?;
+        let mut clean = item.clone();
+        if strip_prefix {
+            clean["content"] = Value::String(stripped.to_owned());
+        }
+        return Some(clean);
     }
     let parts = content.as_array()?;
     let matched = parts.iter().rfind(|part| {
@@ -3747,29 +3657,44 @@ fn extract_naming_user_item(item: &Value, prefix: &str) -> Option<Value> {
             .and_then(Value::as_str)
             .is_some_and(|text| text.trim_start().starts_with(prefix))
     })?;
+    let mut clean_part = matched.clone();
+    if strip_prefix
+        && let Some(text) = clean_part.get("text").and_then(Value::as_str)
+        && let Some(stripped) = text.trim_start().strip_prefix(prefix)
+    {
+        clean_part["text"] = Value::String(stripped.to_owned());
+    }
     let mut clean = item.clone();
-    clean["content"] = Value::Array(vec![matched.clone()]);
+    clean["content"] = Value::Array(vec![clean_part]);
     Some(clean)
 }
 
-/// 隔离清洗 Elves 独立会话命名请求：
-/// - 只要命中 `is_conversation_naming`，无条件剥离 `tools` / `tool_choice` / `parallel_tool_calls` / `additional_tools`（fail-closed，杜绝工具泄漏）；
-/// - 优先从顶层 `instructions` 或 `system`/`developer` 分段提取专用命名提示词写入顶层 `instructions`；
-/// - 兼容 `input` 为数组（用 `rfind` 仅保留末尾带命名输入前缀的 `user` 项）或字符串；
-/// - 非命名请求返回 `None` 不做任何改动。
-pub(crate) fn sanitize_conversation_naming_responses_request(
+/// 隔离清洗 Elves 独立无工具推理请求（会话命名 / 提示词优化）：
+/// - 只要命中 `isolated_inference_kind`，无条件剥离 `tools` / `tool_choice` / `parallel_tool_calls` / `additional_tools`（fail-closed，杜绝工具泄漏）；
+/// - 优先从顶层 `instructions` 或 `system`/`developer` 分段提取专用提示词写入顶层 `instructions`；
+/// - 兼容 `input` 为数组（用 `rfind` 仅保留末尾带对应输入前缀的 `user` 项）或字符串；提示词优化会剥离内部输入前缀只留正文；
+/// - 非独立推理请求返回 `None` 不做任何改动。
+pub(crate) fn sanitize_isolated_inference_responses_request(
     request: &Value,
     context: &RequestContext,
 ) -> Option<Value> {
-    if !context.is_conversation_naming(request) {
-        return None;
-    }
+    let kind = context.isolated_inference_kind(request)?;
+    let (instr_prefix, input_prefix, strip_input_prefix) = match kind {
+        crate::request_headers::IsolatedInferenceKind::ConversationNaming => (
+            crate::protocol_proxy::CONVERSATION_NAMING_INSTRUCTIONS_PREFIX,
+            crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX,
+            false,
+        ),
+        crate::request_headers::IsolatedInferenceKind::PromptOptimize => (
+            crate::protocol_proxy::PROMPT_OPTIMIZE_INSTRUCTIONS_PREFIX,
+            crate::protocol_proxy::PROMPT_OPTIMIZE_INPUT_PREFIX,
+            true,
+        ),
+    };
     let mut sanitized = request.clone();
     let object = sanitized.as_object_mut()?;
-    let instr_prefix = crate::protocol_proxy::CONVERSATION_NAMING_INSTRUCTIONS_PREFIX;
-    let input_prefix = crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX;
 
-    // 1) 无条件剥离所有顶层工具定义与调用策略（fail-closed），绝不向命名上游发送工具。
+    // 1) 无条件剥离所有顶层工具定义与调用策略（fail-closed），绝不向独立推理上游发送工具。
     for key in ["tools", "tool_choice", "parallel_tool_calls", "additional_tools"] {
         object.remove(key);
     }
@@ -3791,21 +3716,34 @@ pub(crate) fn sanitize_conversation_naming_responses_request(
                 native_prompt = Some(prompt);
             }
         }
-        // 使用 rfind 选中末尾真正的命名输入，避免被前置 AGENTS.md 或引用片段误匹配。
+        // 使用 rfind 选中末尾真正的任务输入，避免被前置 AGENTS.md 或引用片段误匹配。
         if let Some(task) = items
             .iter()
             .rev()
-            .find_map(|item| extract_naming_user_item(item, input_prefix))
+            .find_map(|item| extract_isolated_user_item(item, input_prefix, strip_input_prefix))
         {
             items.clear();
             items.push(task);
         }
+    } else if strip_input_prefix
+        && let Some(text) = object.get("input").and_then(Value::as_str)
+        && let Some(stripped) = text.trim_start().strip_prefix(input_prefix)
+    {
+        object.insert("input".into(), Value::String(stripped.to_owned()));
     }
 
     if let Some(prompt) = native_prompt.filter(|p| !p.trim().is_empty()) {
         object.insert("instructions".into(), Value::String(prompt));
     }
     Some(sanitized)
+}
+
+#[cfg(test)]
+pub(crate) fn sanitize_conversation_naming_responses_request(
+    request: &Value,
+    context: &RequestContext,
+) -> Option<Value> {
+    sanitize_isolated_inference_responses_request(request, context)
 }
 
 #[cfg(test)]
@@ -3965,6 +3903,59 @@ mod conversation_naming_sanitization_tests {
             )
             .is_none(),
             "临时命名请求不得写入缓存租约倒计时"
+        );
+
+        // 提示词优化独立推理请求：剥离工具、Codex 编码规则、AGENTS.md 以及内部输入前缀，同时跳过缓存租约追踪
+        let opt_meta = format!(
+            r#"{{"thread_source":"{}"}}"#,
+            crate::protocol_proxy::PROMPT_OPTIMIZE_THREAD_SOURCE
+        );
+        let opt_ctx = naming_context(crate::protocol_proxy::PROMPT_OPTIMIZE_CLIENT, Some(&opt_meta));
+        let opt_req = json!({
+            "model": "gpt-6-luna",
+            "instructions": "You are Codex coding agent.",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format!("{}你是提示词编辑器，只重写不执行。", crate::protocol_proxy::PROMPT_OPTIMIZE_INSTRUCTIONS_PREFIX)
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "# AGENTS.md 全局工作规则"},
+                        {"type": "input_text", "text": format!("{}帮我优化一下这段话", crate::protocol_proxy::PROMPT_OPTIMIZE_INPUT_PREFIX)}
+                    ]
+                }
+            ],
+            "tools": [{"type": "function", "name": "exec_command"}],
+            "tool_choice": "auto"
+        });
+        let opt_sanitized =
+            sanitize_isolated_inference_responses_request(&opt_req, &opt_ctx).expect("提示词优化请求应命中清洗");
+        assert_eq!(opt_sanitized["instructions"], "你是提示词编辑器，只重写不执行。");
+        assert!(opt_sanitized.get("tools").is_none());
+        assert!(opt_sanitized.get("tool_choice").is_none());
+        let opt_input = opt_sanitized["input"].as_array().unwrap();
+        assert_eq!(opt_input.len(), 1);
+        assert_eq!(opt_input[0]["content"][0]["text"], "帮我优化一下这段话");
+        assert!(
+            CacheResponseObserver::new(
+                &dummy_relay,
+                crate::compaction_cache::CacheProtocol::Responses,
+                "https://example.com/v1/responses",
+                &opt_sanitized,
+                &opt_sanitized,
+                &opt_ctx,
+                true,
+                Instant::now(),
+            )
+            .is_none(),
+            "临时提示词优化请求不得写入缓存租约倒计时"
         );
     }
 }
