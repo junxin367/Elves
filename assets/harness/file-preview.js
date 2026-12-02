@@ -231,8 +231,10 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     const seconds = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   };
+  const MEDIA_LOADING_DELAY_MS = 180;
   const box = video ? tag("div") : null;
   let posterImg = null, overlayPlay = null, controlsBar = null, playButton = null, progress = null, timeLabel = null, muteButton = null, expand = null;
+  let loadingOverlay = null, errorOverlay = null, errorText = null, retryButton = null, status = null;
   let seeking = false, seekReleaseTimer = null;
   const clearSeekReleaseTimer = () => { clearTimeout(seekReleaseTimer); seekReleaseTimer = null; };
   if (box) {
@@ -282,10 +284,44 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       expand.append(icon("fullscreen"));
       controlsBar.append(expand);
     }
+    // 用户确认方案 A（2026-12-02）：缓冲与失败提示均作为画面内脱离文档流的浮层展示（0px 挤压视频盒）；
+    // 缓冲胶囊采用旋转环 + “正在加载…”满足 DESIGN.md 第 13 条与减少动效可读性，pointer-events:none 不阻挡点击暂停；
+    // 失败浮层位于控制栏之上安全区域并隐藏居中播放按钮防止叠层。
+    loadingOverlay = tag("div");
+    loadingOverlay.className = "file-video-loading";
+    loadingOverlay.setAttribute("role", "status");
+    loadingOverlay.setAttribute("aria-live", "polite");
+    loadingOverlay.setAttribute("aria-hidden", "true");
+    const loadingSpinner = tag("span");
+    loadingSpinner.className = "file-video-loading-spinner";
+    loadingSpinner.setAttribute("aria-hidden", "true");
+    const loadingText = tag("span", "正在加载…");
+    loadingText.className = "file-video-loading-text";
+    loadingOverlay.append(loadingSpinner, loadingText);
+    errorOverlay = tag("div");
+    errorOverlay.className = "file-video-error";
+    errorOverlay.setAttribute("role", "status");
+    errorOverlay.setAttribute("aria-live", "polite");
+    errorOverlay.setAttribute("aria-hidden", "true");
+    const errorCard = tag("div");
+    errorCard.className = "file-video-error-card";
+    errorText = tag("p");
+    errorText.className = "file-video-error-text";
+    retryButton = tag("button", "重试");
+    retryButton.type = "button";
+    retryButton.className = "file-video-retry";
+    retryButton.disabled = true;
+    errorCard.append(icon("errorCircle"), errorText, retryButton);
+    errorOverlay.append(errorCard);
+  } else {
+    // 音频状态提示同步脱离普通文档流，避免缓冲或出错时顶偏居中的音频播放条。
+    status = tag("p");
+    status.className = "file-preview-status file-media-floating-status";
+    status.setAttribute("role", "status");
+    status.hidden = true;
   }
-  const status = tag("p"); status.className = "file-preview-status";
-  status.setAttribute("role", "status"); status.hidden = true;
-  let retired = false, suspended = true, probe = null, attempt = 0, waitingTimer = null, activePreview = null;
+  let retired = false, suspended = true, probe = null, attempt = 0, waitingTimer = null, loadingTimer = null, activePreview = null;
+  let loadingVisible = false, failedMessage = "";
   let mediaWidth = 16, mediaHeight = 9, knownDimensions = false;
   if (video && Number.isFinite(v.width) && v.width > 0 && Number.isFinite(v.height) && v.height > 0) {
     mediaWidth = v.width; mediaHeight = v.height; knownDimensions = true;
@@ -316,11 +352,11 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       && Number.isFinite(view.mediaTime) && view.mediaTime > 0 ? view.mediaTime : 0;
     const current = rawCurrent || remembered;
     box.classList.toggle("is-playing", playing);
-    // 封面在未开播或尚未渲染真实视频帧（readyState < 2）时展示；居中播放按钮在未播放（封面、暂停、播完）且未拖动进度时始终展示。
+    // 封面在未开播或尚未渲染真实视频帧（readyState < 2）时展示；居中播放按钮在未播放（封面、暂停、播完）且未拖动进度、无失败浮层时始终展示。
     const showPoster = posterLoaded && !playing && (!hasStartedPlayback || media.readyState < 2)
       && !seeking && !(media.readyState >= 2 && rawCurrent > 0);
     posterImg.hidden = !showPoster;
-    overlayPlay.hidden = playing || seeking;
+    overlayPlay.hidden = playing || seeking || !!failedMessage;
     playButton.replaceChildren(icon(playing ? "pause" : "play"));
     const playText = playing ? "暂停视频" : media.ended ? "重播视频" : "播放视频";
     playButton.setAttribute("aria-label", playText);
@@ -360,9 +396,76 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     view.mediaTime = media.ended ? 0 : media.currentTime; view.mediaVersion = v.fileVersion;
   };
   const clearWaiting = () => { clearTimeout(waitingTimer); waitingTimer = null; };
+  const syncStatusOverlays = () => {
+    if (video) {
+      const showLoading = loadingVisible && !failedMessage && !suspended && !media.paused && !media.ended;
+      loadingOverlay.classList.toggle("is-visible", showLoading);
+      loadingOverlay.setAttribute("aria-hidden", showLoading ? "false" : "true");
+      const showError = !!failedMessage;
+      if (!showError && typeof document !== "undefined" && document.activeElement
+          && (document.activeElement === retryButton || errorOverlay.contains?.(document.activeElement))) {
+        // 隐藏并禁用错误浮层前先将焦点归还播放按钮，避免 aria-hidden 后代保留焦点告警及键盘焦点丢失。
+        playButton?.focus?.({ preventScroll: true });
+      }
+      if (showError) errorText.textContent = failedMessage;
+      errorOverlay.classList.toggle("is-visible", showError);
+      errorOverlay.setAttribute("aria-hidden", showError ? "false" : "true");
+      retryButton.disabled = !showError;
+      return;
+    }
+    if (failedMessage) {
+      status.hidden = false;
+      status.replaceChildren(
+        document.createTextNode(failedMessage),
+        createButton({ label: "重试", variant: "text", size: "sm", onClick: retry })
+      );
+    } else if (loadingVisible && !suspended && !media.paused && !media.ended) {
+      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement))
+        media.focus?.({ preventScroll: true });
+      status.hidden = false;
+      status.replaceChildren(document.createTextNode("正在加载…"));
+    } else {
+      if (typeof document !== "undefined" && document.activeElement && status.contains?.(document.activeElement))
+        media.focus?.({ preventScroll: true });
+      status.hidden = true;
+      status.replaceChildren();
+    }
+  };
+  const clearLoading = () => {
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+    if (!loadingVisible) return;
+    loadingVisible = false;
+    syncStatusOverlays();
+  };
+  const clearFailure = () => {
+    if (!failedMessage) return;
+    failedMessage = "";
+    syncStatusOverlays();
+  };
+  const clearStatus = () => {
+    clearWaiting();
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+    const changed = loadingVisible || !!failedMessage;
+    loadingVisible = false;
+    failedMessage = "";
+    if (changed) syncStatusOverlays();
+    else if (status) { status.hidden = true; status.replaceChildren(); }
+  };
+  const scheduleLoading = () => {
+    if (loadingVisible || loadingTimer !== null) return;
+    // 本地视频秒开或快速 Seek 时 waiting 常仅持续几十毫秒；延后 180ms 再淡入，避免单帧闪现（15s 超时仍立即起算）。
+    loadingTimer = setTimeout(() => {
+      loadingTimer = null;
+      if (retired || suspended || media.paused || failedMessage || media.readyState >= 3) return;
+      loadingVisible = true;
+      syncStatusOverlays();
+    }, MEDIA_LOADING_DELAY_MS);
+  };
   const unload = () => {
     closePreview();
-    ++attempt; probe?.abort(); clearWaiting(); clearSeekReleaseTimer(); remember(); suspended = true;
+    ++attempt; probe?.abort(); clearStatus(); clearSeekReleaseTimer(); remember(); suspended = true;
     seeking = false;
     hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
     media.pause(); media.removeAttribute("src"); media.load();
@@ -370,7 +473,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   };
   const load = () => {
     if (retired || !visible() || !validResource(v) || !suspended) return;
-    ++attempt; suspended = false; status.hidden = true; status.replaceChildren();
+    ++attempt; suspended = false; clearStatus();
     clearSeekReleaseTimer(); seeking = false;
     hasStartedPlayback = false; previewRequested = false; previewSeekPending = false; previewFrameAtZero = false;
     media.preload = "none";
@@ -385,9 +488,12 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   };
   const togglePlay = () => {
     if (!video || retired) return;
+    if (failedMessage) { retry(); return; }
     if (suspended) load();
     if (!media.paused && !media.ended) {
       media.pause();
+      clearWaiting();
+      clearLoading();
       syncControls();
       return;
     }
@@ -397,7 +503,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       if (media.readyState >= 1) media.currentTime = 0;
     }
     hasStartedPlayback = true;
-    status.hidden = true;
+    clearFailure();
     void media.play().catch(error => {
       if (!retired && !suspended && !media.error && error.name !== "AbortError")
         failure("请点击播放器中的播放按钮继续。");
@@ -411,10 +517,17 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       if (!retired && !suspended && !media.error && error.name !== "AbortError")
         failure("请点击播放器中的播放按钮继续。");
     });
+    syncControls();
   };
   const failure = reason => {
-    clearWaiting(); status.textContent = reason; status.hidden = false;
-    status.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: retry }));
+    clearWaiting();
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+    loadingVisible = false;
+    failedMessage = reason;
+    if (!media.paused) media.pause();
+    syncStatusOverlays();
+    syncControls();
   };
   const probeMediaFailure = async code => {
     let reason = code === 4 ? "当前设备不支持这种媒体格式或编码。"
@@ -442,7 +555,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       ? { width: media.videoWidth, height: media.videoHeight }
       : (knownDimensions ? { width: mediaWidth, height: mediaHeight } : null);
     // 打开视频弹窗前暂停页内播放并同步当前位置，避免页内与弹窗双声道同时播放。
-    media.pause(); clearWaiting(); remember(); closePreview(); syncControls();
+    media.pause(); clearStatus(); remember(); closePreview(); syncControls();
     // 仅在服务端封面已加载成功时透传 posterUrl，避免封面失败后打开全屏再次触发无效请求。
     activePreview = openVideoPreview(expand || media, v.resource, posterLoaded ? posterUrl : null, v.path || "视频", {
       position: currentPos,
@@ -550,6 +663,11 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       event.preventDefault(); event.stopPropagation();
       openPopup();
     });
+    errorOverlay.addEventListener("click", event => event.stopPropagation());
+    retryButton.addEventListener("click", event => {
+      event.preventDefault(); event.stopPropagation();
+      retry();
+    });
   }
   const onFullscreenChange = () => {
     if (retired || document.fullscreenElement !== media) return;
@@ -592,33 +710,53 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     hasStartedPlayback = true;
     previewFrameAtZero = false;
     previewSeekPending = false;
-    status.hidden = true;
+    clearFailure();
     syncControls();
   });
-  media.addEventListener("waiting", () => {
-    if (retired || suspended || media.paused) return;
-    status.textContent = "正在加载…"; status.hidden = false; clearWaiting();
-    // 与正文播放器相同：15 秒无进度后提供原地重试，避免网络中断永久停在加载中。
-    waitingTimer = setTimeout(() => {
-      if (!retired && !suspended && !media.paused) failure("播放暂时中断，请检查线路后重试。");
-    }, 15_000);
+  const onBufferWait = () => {
+    if (retired || suspended || media.paused || failedMessage) return;
+    scheduleLoading();
+    // 与正文播放器相同：15 秒无进度后提供原地重试，避免网络中断永久停在加载中；不因重复 stalled 重置超时起点。
+    if (waitingTimer === null) {
+      waitingTimer = setTimeout(() => {
+        waitingTimer = null;
+        if (!retired && !suspended && !media.paused) failure("播放暂时中断，请检查线路后重试。");
+      }, 15_000);
+    }
+  };
+  media.addEventListener("waiting", onBufferWait);
+  media.addEventListener("stalled", () => {
+    if (media.readyState >= 3) return;
+    onBufferWait();
   });
-  media.addEventListener("playing", () => { clearWaiting(); status.hidden = true; syncControls(); });
-  media.addEventListener("pause", () => { clearWaiting(); remember(); syncControls(); });
-  media.addEventListener("timeupdate", () => { remember(); syncControls(); });
-  media.addEventListener("ended", () => { view.mediaTime = 0; syncControls(); });
+  media.addEventListener("canplay", () => {
+    if (media.readyState >= 3) { clearWaiting(); clearLoading(); }
+  });
+  media.addEventListener("playing", () => { clearWaiting(); clearLoading(); clearFailure(); syncControls(); });
+  media.addEventListener("pause", () => { clearWaiting(); clearLoading(); remember(); syncControls(); });
+  media.addEventListener("timeupdate", () => {
+    if ((loadingVisible || loadingTimer !== null || waitingTimer !== null) && media.readyState >= 3) {
+      clearWaiting();
+      clearLoading();
+    }
+    remember();
+    syncControls();
+  });
+  media.addEventListener("ended", () => { clearWaiting(); clearLoading(); view.mediaTime = 0; syncControls(); });
   media.addEventListener("error", async () => {
     if (retired || suspended) return;
-    remember(); clearWaiting();
+    remember(); clearWaiting(); clearLoading();
     const reason = await probeMediaFailure(media.error?.code);
     if (reason) failure(reason);
     syncControls();
   });
   if (box) {
-    box.append(media, posterImg, overlayPlay, controlsBar);
+    box.append(media, posterImg, overlayPlay, controlsBar, loadingOverlay, errorOverlay);
     viewport.append(box);
-  } else viewport.append(media);
-  stage.append(viewport, status); body.append(stage);
+  } else {
+    viewport.append(media, status);
+  }
+  stage.append(viewport); body.append(stage);
   resizeObserver.observe(viewport); resize(); syncControls();
   const visibility = () => {
     if (retired) return;

@@ -2364,6 +2364,542 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.match(styleCss, /\.file-video-poster\{position:absolute;inset:0;/);
   assert.match(styleCss, /\.file-video-overlay-play\[hidden\]\{display:none\}/);
   assert.match(styleCss, /\.file-video-controls\{position:absolute;inset:auto 0 0 0;/);
+  assert.match(styleCss, /\.file-video-loading\{position:absolute;[^}]*pointer-events:none/);
+  assert.match(styleCss, /\.file-video-loading-spinner\{[^}]*animation:thread-spin/);
+  assert.match(styleCss, /\.file-video-error\{position:absolute;inset:0;[^}]*padding:12px 12px 44px/);
+  assert.match(styleCss, /\.file-video-error-card\{[^}]*min-width:0;/);
+  assert.match(styleCss, /\.file-video-retry\{[^}]*max-width:100%;/);
+  assert.match(styleCss, /\.file-video-retry:focus-visible\{outline:1px solid #7b9eff;outline-offset:-1px\}/);
+  assert.match(styleCss, /\.file-preview-status\.file-media-floating-status\{position:absolute;/);
+  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{[^\r\n]*\.file-video-loading-spinner\{animation:none\}/);
+});
+
+test("文件音视频播放加载与失败提示采用脱离文档流浮层（方案 A），防本地秒开闪烁、暂停清理残留且不挤压画面", async () => {
+  const filePreviewSrc = await readFile(new URL("../assets/harness/file-preview.js", import.meta.url), "utf8");
+  let nextTimerId = 1;
+  const timers = new Map();
+  let now = 0;
+  const fakeSetTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
+  const advanceTime = ms => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const item of timers.values()) {
+        if (item.at <= target && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
+          earliest = item;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.at;
+      earliest.fn();
+    }
+    now = target;
+  };
+
+  const makeNode = tag => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      parentElement: null,
+      className: "",
+      classList: {
+        toggle(name, force) {
+          const next = force == null ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name); else classes.delete(name);
+          return next;
+        },
+        contains: name => classes.has(name),
+        add: name => classes.add(name),
+        remove: name => classes.delete(name),
+      },
+      textContent: "",
+      style: {},
+      clientWidth: 480,
+      clientHeight: 624,
+      paused: true,
+      ended: false,
+      readyState: 0,
+      currentTime: 0,
+      duration: 24,
+      videoWidth: 1080,
+      videoHeight: 1920,
+      pause() {
+        const wasPaused = this.paused;
+        this.paused = true;
+        if (!wasPaused) this.dispatch("pause");
+      },
+      load() {},
+      play: async () => { node.paused = false; node.dispatch("play"); },
+      closest: () => null,
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : (k === "src" && this.src ? this.src : null); },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") delete this.src; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      focus() { document.activeElement = this; },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === "object") item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+    };
+    return node;
+  };
+  const document = {
+    hidden: false,
+    activeElement: null,
+    createElement: makeNode,
+    createTextNode: text => ({ text }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const ctx = vm.createContext({
+    AbortController, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    document,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    createButton: ({ label, onClick }) => Object.assign(makeNode("button"), { textContent: label, onClick }),
+    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+    bindImageContextMenu() {},
+    fetch: async () => ({ status: 200 }),
+  });
+  vm.runInContext(
+    filePreviewSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""),
+    ctx
+  );
+
+  // 1) 视频：stage 下不再挂载流式 .file-preview-status，加载胶囊与错误浮层均位于 .file-video-box 内部
+  const body = makeNode("div");
+  const resource = `/api/workspace/media/${"e".repeat(64)}`;
+  const disposeVideo = ctx.mountFileMedia(
+    { kind: "media", mime: "video/mp4", path: "demos/video.mp4", resource, width: 1080, height: 1920, duration: 24, fileVersion: "v1" },
+    body, {}, () => {}, null
+  );
+  const stage = body.children[0], viewport = stage.children[0], box = viewport.children[0];
+  assert.equal(stage.children.length, 1, "视频预览舞台不再在底部插入会挤压画面的普通文档流状态栏");
+  const video = box.children[0], overlayPlay = box.children[2], controlsBar = box.children[3], loadingOverlay = box.children[4], errorOverlay = box.children[5];
+  const playBtn = controlsBar.children[0];
+  const errorCard = errorOverlay.children[0], errorIcon = errorCard.children[0], errorText = errorCard.children[1], retryBtn = errorCard.children[2];
+  assert.equal(loadingOverlay.className, "file-video-loading");
+  assert.equal(loadingOverlay.getAttribute("aria-hidden"), "true");
+  assert.equal(errorOverlay.className, "file-video-error");
+  assert.equal(errorOverlay.getAttribute("aria-hidden"), "true");
+  assert.equal(errorIcon.iconName, "errorCircle");
+  assert.equal(retryBtn.disabled, true);
+  const initialW = box.style.width, initialH = box.style.height;
+
+  // 2) 本地秒开（<180ms 缓冲）：waiting 在 180ms 内恢复 playing 时全程不闪现加载胶囊；timeupdate(readyState>=3) 同样清除 15s 超时
+  overlayPlay.dispatch("click");
+  video.readyState = 1;
+  video.dispatch("waiting");
+  advanceTime(100);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "180ms 防闪烁窗口内不应闪现加载胶囊");
+  video.readyState = 3;
+  video.dispatch("timeupdate");
+  advanceTime(15_500);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "timeupdate 已达 readyState>=3 后不得再弹出加载胶囊");
+  assert.equal(errorOverlay.classList.contains("is-visible"), false, "180ms 内经 timeupdate 恢复后不得遗留 15s 超时误报错");
+  assert.equal(box.style.width, initialW);
+  assert.equal(box.style.height, initialH);
+
+  // 2b) stalled 仅在 readyState < 3 时触发加载与兜底，readyState >= 3 不误报
+  video.readyState = 3;
+  video.dispatch("stalled");
+  advanceTime(300);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "已缓存 readyState>=3 时 stalled 不得误弹加载");
+  video.readyState = 2;
+  video.dispatch("stalled");
+  advanceTime(180);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), true, "停流 readyState<3 时 stalled 超过 180ms 应显示加载胶囊");
+  video.readyState = 3;
+  video.dispatch("canplay");
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "canplay(readyState>=3) 应立即隐藏加载胶囊");
+
+  // 3) 真实缓冲（>=180ms）显示胶囊；缓冲期间暂停立即清理，不残留“正在加载…”
+  video.readyState = 2;
+  video.dispatch("waiting");
+  advanceTime(180);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), true, "超过 180ms 仍在缓冲时应显示画面内加载胶囊");
+  assert.equal(loadingOverlay.getAttribute("aria-hidden"), "false");
+  assert.equal(box.style.width, initialW, "显示加载胶囊不得改变视频盒宽度");
+  assert.equal(box.style.height, initialH, "显示加载胶囊不得改变视频盒高度");
+  video.pause();
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "缓冲期间暂停必须立即隐藏加载胶囊，不得残留");
+  assert.equal(loadingOverlay.getAttribute("aria-hidden"), "true");
+
+  // 4) 缓冲 15s 超时进入失败浮层：隐藏居中播放按钮防叠层、启用重试按钮、不挤压视频盒；键盘激活重试前先转移焦点避免 aria-hidden 告警
+  overlayPlay.dispatch("click");
+  video.readyState = 1;
+  video.dispatch("waiting");
+  advanceTime(15_000);
+  assert.equal(video.paused, true, "超时失败后应暂停卡死拉流");
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false);
+  assert.equal(errorOverlay.classList.contains("is-visible"), true, "15s 无进度后应显示画面内失败浮层");
+  assert.equal(errorOverlay.getAttribute("aria-hidden"), "false");
+  assert.equal(errorText.textContent, "播放暂时中断，请检查线路后重试。");
+  assert.equal(retryBtn.disabled, false);
+  assert.equal(overlayPlay.hidden, true, "失败浮层显示期间必须隐藏居中播放按钮，避免叠层");
+  assert.equal(box.style.width, initialW);
+  assert.equal(box.style.height, initialH);
+
+  retryBtn.focus();
+  assert.equal(document.activeElement, retryBtn);
+  retryBtn.dispatch("click");
+  assert.equal(document.activeElement, playBtn, "隐藏并禁用错误浮层前须先将焦点归还播放按钮");
+  assert.equal(errorOverlay.classList.contains("is-visible"), false, "点击重试应关闭失败浮层");
+  assert.equal(retryBtn.disabled, true);
+  assert.equal(video.paused, false, "点击重试应立即重新发起播放");
+  video.dispatch("ended");
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false);
+  disposeVideo();
+
+  // 5) 音频：状态提示同样脱离文档流挂在 viewport 内，支持 180ms 防闪烁、暂停清理、15s 超时重试及焦点回收
+  const audioBody = makeNode("div");
+  const disposeAudio = ctx.mountFileMedia(
+    { kind: "media", mime: "audio/mpeg", path: "demos/voice.mp3", resource, fileVersion: "v1" },
+    audioBody, {}, () => {}, null
+  );
+  const audioStage = audioBody.children[0], audioViewport = audioStage.children[0];
+  assert.equal(audioStage.children.length, 1, "音频预览舞台底部不再插入流式状态栏");
+  const audio = audioViewport.children[0], audioStatus = audioViewport.children[1];
+  assert.equal(audioStatus.className, "file-preview-status file-media-floating-status");
+  assert.equal(audioStatus.hidden, true);
+  audio.paused = false;
+  audio.readyState = 1;
+  audio.dispatch("waiting");
+  advanceTime(100);
+  assert.equal(audioStatus.hidden, true, "音频同样在 180ms 内防闪烁");
+  advanceTime(100);
+  assert.equal(audioStatus.hidden, false, "超过 180ms 后在音频下方浮层槽位显示正在加载");
+  audio.pause();
+  assert.equal(audioStatus.hidden, true, "音频暂停后立即清理正在加载提示");
+  audio.paused = false;
+  audio.readyState = 1;
+  audio.dispatch("waiting");
+  advanceTime(15_000);
+  assert.equal(audioStatus.hidden, false, "音频 15s 超时后应在浮层槽位显示失败原因与重试按钮");
+  const audioRetryBtn = audioStatus.children[1];
+  audioRetryBtn.focus();
+  audioRetryBtn.onClick();
+  assert.equal(document.activeElement, audio, "音频移除重试按钮前应归还焦点至音频控件");
+  assert.equal(audioStatus.hidden, true);
+  disposeAudio();
+});
+
+test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮层提示，防闪烁、切线文案保留、旧失败不覆写且不误关", async () => {
+  const [attachmentsSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  let nextTimerId = 1, now = 0;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, at: now + Math.max(0, Number(delay) || 0) });
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
+  const advanceTime = ms => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const item of timers.values()) {
+        if (item.at <= target && (!earliest || item.at < earliest.at || (item.at === earliest.at && item.id < earliest.id))) {
+          earliest = item;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.at;
+      earliest.fn();
+    }
+    now = target;
+  };
+
+  const makeNode = tag => {
+    const attrs = new Map(), listeners = new Map(), classes = new Set();
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      children: [],
+      get childElementCount() { return this.children.length; },
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      className: "",
+      classList: {
+        toggle(name, force) {
+          const next = force == null ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name); else classes.delete(name);
+          return next;
+        },
+        contains: name => classes.has(name),
+        add: name => classes.add(name),
+        remove: name => classes.delete(name),
+      },
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      paused: true,
+      ended: false,
+      readyState: 0,
+      currentTime: 0,
+      duration: 24,
+      videoWidth: 1080,
+      videoHeight: 1920,
+      error: null,
+      showModal() { this.open = true; },
+      close() { if (!this.open) return; this.open = false; this.onclose?.(); },
+      click() { this.onclick?.({ preventDefault() {}, stopPropagation() {} }); },
+      focus() { document.activeElement = this; },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
+      },
+      remove() { this.isConnected = false; },
+      pause() { this.paused = true; },
+      load() {},
+      play: async () => { node.paused = false; },
+      querySelector: () => null,
+      closest(sel) {
+        if (sel.includes(".file-video-error") && this.className.includes("file-video-error")) return this;
+        if (sel.includes("button") && this.tagName === "BUTTON") return this;
+        return null;
+      },
+      getBoundingClientRect: () => ({ left: 100, top: 100, width: 320, height: 320, right: 420, bottom: 420 }),
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : (k === "src" && this.src ? this.src : null); },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") delete this.src; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+    };
+    return node;
+  };
+
+  let mountedDialog = null;
+  const bodyClasses = new Set();
+  const docListeners = new Map();
+  let candidateList = [];
+  const document = {
+    visibilityState: "visible",
+    activeElement: null,
+    documentElement: { dataset: {} },
+    body: {
+      append(node) { mountedDialog = node; },
+      classList: {
+        add: name => bodyClasses.add(name),
+        toggle(name, force) { if (force) bodyClasses.add(name); else bodyClasses.delete(name); },
+      },
+    },
+    querySelector: sel => sel.includes("#video-preview-dialog") && mountedDialog?.open ? mountedDialog : null,
+    getElementById: () => null,
+    createElement: makeNode,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+  };
+  const window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+  window.parent = window;
+  const ctx = vm.createContext({
+    URL, Set, Math, Object, Number, Array, Promise, String,
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    document, window,
+    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223" },
+    Image: class { removeAttribute() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({
+      objectFit: "contain",
+      position: "static",
+      display: "block",
+      getPropertyValue(prop) {
+        if (prop === "max-width") return "1152";
+        if (prop === "max-height") return "640";
+        if (prop === "--preview-margin") return "16";
+        if (prop === "padding-top") return "44";
+        if (prop === "padding-bottom") return "12";
+        if (prop === "padding-left" || prop === "padding-right") return "16";
+        return "0";
+      }
+    }),
+    remoteMediaCandidates: url => candidateList.length ? candidateList : [url],
+    icon: name => Object.assign(makeNode("span"), { className: "ui-icon", iconName: name }),
+  });
+  vm.runInContext(
+    attachmentsSrc
+      .slice(attachmentsSrc.indexOf("const remoteVideoPattern ="), attachmentsSrc.indexOf("export function bindMessageVideos("))
+      .replace(/^export /gm, ""),
+    ctx
+  );
+
+  // 1) 文件静帧打开（autoplay: false）：不触发加载胶囊或超时失败
+  const resource = `/api/workspace/media/${"f".repeat(64)}`;
+  const posterResource = `${resource}/poster`;
+  const staticHandle = ctx.openVideoPreview(
+    makeNode("button"), resource, posterResource, "paused.mp4", () => {},
+    { position: 8, dimensions: { width: 1080, height: 1920 }, autoplay: false, onStop() {}, onClose() {} }
+  );
+  const staticStage = mountedDialog.children[0].children[1];
+  advanceTime(16_000);
+  assert.equal(staticStage.children[1].classList.contains("is-visible"), false, "静帧打开不得误弹加载胶囊");
+  assert.equal(staticStage.children[2].classList.contains("is-visible"), false, "静帧打开不得误触发超时错误");
+  staticHandle.close();
+
+  // 2) 文件自动续播（autoplay: true）：180ms 防闪烁、缓冲/暂停/切后台、旧 onFailure 迟到不覆写、焦点归还与点击错误浮层不关窗
+  const failResolvers = [];
+  const handle = ctx.openVideoPreview(
+    makeNode("button"),
+    resource,
+    posterResource,
+    "demo.mp4",
+    () => {},
+    {
+      position: 0,
+      dimensions: { width: 1080, height: 1920 },
+      autoplay: true,
+      onStop() {},
+      onFailure: () => new Promise(resolve => { failResolvers.push(resolve); }),
+      onClose() {},
+    }
+  );
+  assert.ok(mountedDialog && mountedDialog.open);
+  const panel = mountedDialog.children[0];
+  assert.equal(panel.children.length, 4, "弹窗面板仅含关闭按钮、画面舞台、控制栏与标题，不再包含流式 .video-preview-status");
+  const stage = panel.children[1], controls = panel.children[2];
+  const video = stage.children[0], loadingOverlay = stage.children[1], errorOverlay = stage.children[2];
+  const loadingText = loadingOverlay.children[1];
+  const errorCard = errorOverlay.children[0], errorIcon = errorCard.children[0], errorText = errorCard.children[1], retryBtn = errorCard.children[2];
+  const playBtn = controls.children[0];
+  assert.equal(stage.className, "video-preview-stage");
+  assert.equal(loadingOverlay.className, "file-video-loading");
+  assert.equal(errorOverlay.className, "file-video-error");
+  assert.equal(errorIcon.iconName, "errorCircle");
+  assert.equal(retryBtn.disabled, true);
+  const stageW = stage.style.width, stageH = stage.style.height;
+
+  // 2a) 180ms 防闪烁：100ms 内触发 onplaying 不显示胶囊，且清除首播恢复计时
+  advanceTime(100);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "180ms 内不应闪现弹窗加载胶囊");
+  video.readyState = 3;
+  video.onplaying();
+  advanceTime(16_000);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false);
+  assert.equal(errorOverlay.classList.contains("is-visible"), false, "onplaying 应清除旧恢复计时器，避免正常播放期间误触发超时");
+
+  // 2b) 缓冲超过 180ms 显示“正在缓冲…”，切后台 visibilitychange 立即隐藏并停止
+  video.readyState = 2;
+  video.onwaiting();
+  advanceTime(180);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), true, "缓冲超过 180ms 应在画面中央显示毛玻璃胶囊");
+  assert.equal(loadingText.textContent, "正在缓冲…");
+  assert.equal(stage.style.width, stageW);
+  assert.equal(stage.style.height, stageH);
+  document.visibilityState = "hidden";
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "切后台 visibilitychange 必须立即清除加载胶囊");
+  document.visibilityState = "visible";
+
+  // 2c) 暂停立即清除加载胶囊
+  playBtn.click();
+  video.readyState = 2;
+  video.onwaiting();
+  advanceTime(180);
+  assert.equal(loadingOverlay.classList.contains("is-visible"), true);
+  playBtn.click();
+  assert.equal(loadingOverlay.classList.contains("is-visible"), false, "弹窗暂停后必须立即隐藏加载胶囊");
+
+  // 2d) 播放失败：点击错误浮层空白处不误关弹窗；重试后再失败时，旧 onFailure 迟到解析不得覆写新失败原因；键盘重试归还焦点
+  playBtn.click();
+  video.error = { code: 3 };
+  video.onerror();
+  assert.equal(errorOverlay.classList.contains("is-visible"), true);
+  assert.equal(retryBtn.disabled, false);
+  const tapErrorEv = { pointerId: 1, isPrimary: true, button: 0, clientX: 20, clientY: 20, target: errorOverlay, preventDefault() {}, stopPropagation() {} };
+  mountedDialog.dispatch("pointerdown", tapErrorEv);
+  mountedDialog.dispatch("pointerup", tapErrorEv);
+  mountedDialog.dispatch("click", tapErrorEv);
+  assert.equal(mountedDialog.open, true, "点击错误浮层不得触发背景空白关闭弹窗");
+
+  retryBtn.focus();
+  video.error = null;
+  retryBtn.click();
+  assert.equal(document.activeElement, playBtn, "隐藏并禁用弹窗重试按钮前应先将焦点归还播放按钮");
+  assert.equal(errorOverlay.classList.contains("is-visible"), false);
+  video.error = { code: 4 };
+  video.onerror();
+  assert.equal(errorOverlay.classList.contains("is-visible"), true);
+  failResolvers[0]("第1次过期探测原因");
+  await Promise.resolve();
+  assert.notEqual(errorText.textContent, "第1次过期探测原因", "重试前的旧 onFailure 迟到回调不得覆写新失败文案");
+  failResolvers[1]("当前设备不支持这种媒体格式或编码。");
+  await Promise.resolve();
+  assert.equal(errorText.textContent, "当前设备不支持这种媒体格式或编码。");
+  handle.close();
+
+  // 3) 会话多线路视频：recover() 切换线路时，即便紧随 onwaiting 仍保留“正在切换播放线路…”，全部线路耗尽后进入失败浮层
+  const chatVideo = `/api/videos/${"a".repeat(64)}`;
+  const chatPoster = `${chatVideo}/poster`;
+  candidateList = [`http://127.0.0.1:45223${chatVideo}`, `http://127.0.0.1:45224${chatVideo}`];
+  const chatHandle = ctx.openVideoPreview(makeNode("button"), chatVideo, chatPoster, "chat.mp4", () => {}, null);
+  const chatPanel = mountedDialog.children[0];
+  const chatStage = chatPanel.children[1], chatPlayBtn = chatPanel.children[2].children[0];
+  const chatMedia = chatStage.children[0], chatLoading = chatStage.children[1], chatError = chatStage.children[2];
+  const chatLoadingText = chatLoading.children[1];
+  chatPlayBtn.click();
+  chatMedia.readyState = 1;
+  chatMedia.onwaiting();
+  advanceTime(180);
+  assert.equal(chatLoading.classList.contains("is-visible"), true);
+  assert.equal(chatLoadingText.textContent, "正在加载…", "首次切源起播期间 waiting 不得将“正在加载…”覆写为“正在缓冲…”");
+  chatMedia.error = { code: 2 };
+  chatMedia.onerror();
+  chatMedia.error = null;
+  chatMedia.onwaiting();
+  assert.equal(chatLoadingText.textContent, "正在切换播放线路…", "切线后紧随的 waiting 仍须保留“正在切换播放线路…”提示");
+  chatMedia.error = { code: 2 };
+  chatMedia.onerror();
+  assert.equal(chatLoading.classList.contains("is-visible"), false);
+  assert.equal(chatError.classList.contains("is-visible"), true, "全部候选线路耗尽后应显示画面内失败浮层");
+  assert.equal(chatError.children[0].children[1].textContent, "播放线路暂不可用，请重试或在电脑端查看");
+  chatHandle.close();
+
+  assert.match(styleCss, /\.video-preview-stage\{position:relative;/);
+  assert.match(styleCss, /\.video-preview-stage>\.file-video-error\{padding:12px\}/);
+  assert.doesNotMatch(styleCss, /\.video-preview-status\{/);
 });
 
 test("任务记录与详情首次读取渲染等高纯骨架且不显示重复提示，已有记录静默刷新仅亮标题微旋转环", async () => {

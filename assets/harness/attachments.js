@@ -29,6 +29,7 @@ function imageInputFile(file) {
 }
 const remoteVideoPattern = /^\/api\/videos\/[a-f0-9]{64}$/u;
 const MEDIA_RECOVERY_TIMEOUT_MS = 15_000;
+const VIDEO_PREVIEW_LOADING_DELAY_MS = 180;
 
 export function requestWorkspaceMediaPreview(resource) {
   if (document.documentElement.dataset.workspaceSidePanel !== "true" || window.parent === window) return false;
@@ -182,7 +183,7 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   const pointers = new Set();
   let pressed = null;
   // 右键弹层（.ui-popup）挂在 dialog 内部以避开模态 inert；点击菜单自身不视为背景，且菜单展开时首次空白点击仅关闭菜单不连带关闭预览。
-  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.video-preview-status,.media-preview-loading-label")
+  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.media-preview-loading-label")
     && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
   const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup")
     || (typeof document !== "undefined" && document.getElementById?.("active-popup")));
@@ -237,6 +238,8 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   close.append(videoPreviewIcon("close"));
   close.setAttribute("aria-label", "关闭视频预览");
   close.onclick = () => dialog.close();
+  const stage = document.createElement("div");
+  stage.className = "video-preview-stage";
   const video = document.createElement("video");
   video.className = "video-preview-media";
   video.preload = "none";
@@ -246,6 +249,37 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   video.disableRemotePlayback = true;
   const initialPoster = fileAccess ? (poster || null) : remoteMediaCandidates(poster)[0];
   if (initialPoster) video.poster = initialPoster;
+  // 用户确认弹窗视频的加载、缓冲与失败提示与文件页内保持一致（方案 A）：
+  // 均作为画面内脱离文档流的毛玻璃浮层展示，不在控制栏下方增设流式状态行，且延迟 180ms 防本地秒开闪烁。
+  const loadingOverlay = document.createElement("div");
+  loadingOverlay.className = "file-video-loading";
+  loadingOverlay.setAttribute("role", "status");
+  loadingOverlay.setAttribute("aria-live", "polite");
+  loadingOverlay.setAttribute("aria-hidden", "true");
+  const loadingSpinner = document.createElement("span");
+  loadingSpinner.className = "file-video-loading-spinner";
+  loadingSpinner.setAttribute("aria-hidden", "true");
+  const loadingText = document.createElement("span");
+  loadingText.className = "file-video-loading-text";
+  loadingText.textContent = "正在加载…";
+  loadingOverlay.append(loadingSpinner, loadingText);
+  const errorOverlay = document.createElement("div");
+  errorOverlay.className = "file-video-error";
+  errorOverlay.setAttribute("role", "status");
+  errorOverlay.setAttribute("aria-live", "polite");
+  errorOverlay.setAttribute("aria-hidden", "true");
+  const errorCard = document.createElement("div");
+  errorCard.className = "file-video-error-card";
+  const errorText = document.createElement("p");
+  errorText.className = "file-video-error-text";
+  const retryButton = document.createElement("button");
+  retryButton.type = "button";
+  retryButton.className = "file-video-retry";
+  retryButton.textContent = "重试";
+  retryButton.disabled = true;
+  errorCard.append(icon("errorCircle"), errorText, retryButton);
+  errorOverlay.append(errorCard);
+  stage.append(video, loadingOverlay, errorOverlay);
   // 弹窗打开时仍然没有 src。只有下方播放按钮的点击事件可以设置 src。
   const controls = document.createElement("div");
   controls.className = "video-preview-controls";
@@ -267,9 +301,6 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   const time = document.createElement("span");
   time.className = "video-preview-time";
   time.textContent = "0:00 / 0:00";
-  const status = document.createElement("p");
-  status.className = "video-preview-status";
-  status.setAttribute("role", "status");
   const title = document.createElement("p");
   title.className = "image-preview-caption";
   title.textContent = name;
@@ -277,8 +308,8 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   const thumbnail = trigger?.querySelector(".message-video-poster");
   let playbackDimensions = fileAccess?.dimensions?.width > 0 && fileAccess?.dimensions?.height > 0
     ? { width: fileAccess.dimensions.width, height: fileAccess.dimensions.height } : null;
-  // 确认稿保留整页居中的预览壳，画面和控件单独等比适配。先用页内已确认尺寸或封面比例（未知时 16:9），不为测量提前加载视频。
-  const layout = fitMediaPreview(dialog, panel, video, () => {
+  // 确认稿保留整页居中的预览壳，画面容器（含浮层）和控件单独等比适配。先用页内已确认尺寸或封面比例（未知时 16:9），不为测量提前加载视频。
+  const layout = fitMediaPreview(dialog, panel, stage, () => {
     if (playbackDimensions) return playbackDimensions;
     const image = cover.naturalWidth && cover.naturalHeight ? cover : thumbnail;
     return image?.naturalWidth && image.naturalHeight
@@ -290,10 +321,51 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     if (!playbackDimensions) layout.resize();
   });
   let closed = false, seeking = false, failed = false, pendingSeek = fileAccess?.position || null;
-  let wantsPlayback = false, recoveryTimer = null, attempt = 0, playRequest = 0;
+  let wantsPlayback = false, recoveryTimer = null, loadingTimer = null, attempt = 0, playRequest = 0, failureToken = 0;
+  let loadingVisible = false, loadingLabel = "正在加载…", sourceLoadingLabel = "", failedMessage = "";
   let candidates = [], lastMediaTime = 0;
   const attempted = new Set();
   const clearRecovery = () => { clearTimeout(recoveryTimer); recoveryTimer = null; };
+  const syncStatusOverlays = () => {
+    const showLoading = loadingVisible && !failed && wantsPlayback && !closed;
+    if (showLoading) loadingText.textContent = loadingLabel;
+    loadingOverlay.classList.toggle("is-visible", showLoading);
+    loadingOverlay.setAttribute("aria-hidden", showLoading ? "false" : "true");
+    const showError = failed && !!failedMessage && !closed;
+    if (!showError && typeof document !== "undefined" && document.activeElement
+        && (document.activeElement === retryButton || errorOverlay.contains?.(document.activeElement))) {
+      // 隐藏并禁用错误浮层前先将焦点归还播放按钮，避免触发 aria-hidden 后代保留焦点告警或焦点丢失。
+      play.focus?.({ preventScroll: true });
+    }
+    if (showError) errorText.textContent = failedMessage;
+    errorOverlay.classList.toggle("is-visible", showError);
+    errorOverlay.setAttribute("aria-hidden", showError ? "false" : "true");
+    retryButton.disabled = !showError;
+  };
+  const clearLoading = () => {
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
+    if (!loadingVisible) return;
+    loadingVisible = false;
+    syncStatusOverlays();
+  };
+  const scheduleLoading = (label = "正在加载…", { preserveSourceLabel = false } = {}) => {
+    // 首次切源加载或线路切换尚未开始正常播流前，保留阶段文案（如“正在切换播放线路…”），不被紧随的 waiting 覆写。
+    loadingLabel = preserveSourceLabel && sourceLoadingLabel ? sourceLoadingLabel : label;
+    if (loadingVisible) {
+      loadingText.textContent = loadingLabel;
+      syncStatusOverlays();
+      return;
+    }
+    if (loadingTimer !== null) return;
+    loadingTimer = setTimeout(() => {
+      loadingTimer = null;
+      if (closed || !dialog.open || !wantsPlayback || failed || video.readyState >= 3) return;
+      loadingVisible = true;
+      loadingText.textContent = loadingLabel;
+      syncStatusOverlays();
+    }, VIDEO_PREVIEW_LOADING_DELAY_MS);
+  };
   const currentSource = () => {
     const source = video.getAttribute("src");
     return source && (!video.currentSrc || video.currentSrc === new URL(source, location.href).href);
@@ -326,15 +398,22 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     play.title = playLabel;
   };
   const fail = message => {
+    const token = ++failureToken;
     clearRecovery();
+    sourceLoadingLabel = "";
+    clearLoading();
     wantsPlayback = false;
     failed = true;
+    failedMessage = message;
     ++playRequest;
     video.pause();
-    status.textContent = message;
-    if (fileAccess) void fileAccess.onFailure?.(video.error?.code).then(reason=>{
-      if (!closed && failed && reason) status.textContent=reason;
-    });
+    syncStatusOverlays();
+    if (fileAccess) void Promise.resolve(fileAccess.onFailure?.(video.error?.code)).then(reason => {
+      if (!closed && failed && token === failureToken && reason) {
+        failedMessage = reason;
+        syncStatusOverlays();
+      }
+    }).catch(() => {});
     sync();
   };
   const armRecovery = () => {
@@ -360,18 +439,19 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
       fail("无法播放视频，请重试或在电脑端查看");
     });
   };
-  const selectSource = (source, target) => {
+  const selectSource = (source, target, label = "正在加载…") => {
     clearRecovery();
     ++attempt;
     ++playRequest;
     attempted.add(source);
     pendingSeek = target;
     lastMediaTime = target;
+    sourceLoadingLabel = label;
     if (video.getAttribute("src") !== source || video.error) {
       video.src = source;
       video.load();
     }
-    status.textContent = "正在加载视频…";
+    scheduleLoading(label);
     sync();
     requestPlayback();
   };
@@ -379,22 +459,15 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     if (closed || !dialog.open || !wantsPlayback) return;
     const source = candidates.find(value => !attempted.has(value));
     if (!source) { fail("播放线路暂不可用，请重试或在电脑端查看"); return; }
-    selectSource(source, pendingSeek ?? video.currentTime ?? 0);
-    status.textContent = "正在切换播放线路…";
+    selectSource(source, pendingSeek ?? video.currentTime ?? 0, "正在切换播放线路…");
   };
-  play.onclick = () => {
+  const startPlayback = () => {
     if (closed) return;
-    if (wantsPlayback) {
-      wantsPlayback = false;
-      ++playRequest;
-      clearRecovery();
-      video.pause();
-      status.textContent = "已暂停";
-      sync();
-      return;
-    }
+    ++failureToken;
     prepareAccess();
     failed = false;
+    failedMessage = "";
+    syncStatusOverlays();
     candidates = [...new Set(sourceRoutes())];
     attempted.clear();
     const selectedSource = candidates[0];
@@ -405,6 +478,27 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     wantsPlayback = true;
     selectSource(selectedSource, video.ended ? 0 : pendingSeek ?? video.currentTime ?? 0);
   };
+  play.onclick = () => {
+    if (closed) return;
+    if (wantsPlayback) {
+      wantsPlayback = false;
+      ++playRequest;
+      ++failureToken;
+      sourceLoadingLabel = "";
+      clearRecovery();
+      clearLoading();
+      video.pause();
+      sync();
+      return;
+    }
+    startPlayback();
+  };
+  retryButton.onclick = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    startPlayback();
+  };
+  errorOverlay.onclick = event => event.stopPropagation();
   progress.oninput = () => { seeking = true; time.textContent = `${videoTime(Number(progress.value))} / ${videoTime(video.duration)}`; };
   progress.onchange = () => {
     seeking = false;
@@ -434,21 +528,27 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
     if (video.currentTime > lastMediaTime + 0.01) {
       lastMediaTime = video.currentTime;
+      sourceLoadingLabel = "";
+      clearLoading();
       clearRecovery();
       armRecovery();
     }
   });
+  video.addEventListener("canplay", () => {
+    if (closed || !dialog.open || !currentSource()) return;
+    if (video.readyState >= 3) { sourceLoadingLabel = ""; clearLoading(); }
+  });
   video.addEventListener("ended", () => {
     if (closed || !dialog.open || !currentSource() || !video.ended) return;
-    wantsPlayback = false; clearRecovery(); sync();
+    wantsPlayback = false; sourceLoadingLabel = ""; clearRecovery(); clearLoading(); sync();
   });
   video.onplaying = () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
-    status.textContent = ""; sync();
+    sourceLoadingLabel = ""; clearRecovery(); clearLoading(); sync();
   };
   video.onwaiting = video.onstalled = () => {
-    if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
-    status.textContent = "正在缓冲…"; armRecovery();
+    if (closed || !dialog.open || !wantsPlayback || !currentSource() || failed) return;
+    scheduleLoading("正在缓冲…", { preserveSourceLabel: true }); armRecovery();
   };
   video.onerror = () => {
     if (closed || !dialog.open || !video.getAttribute("src") || !video.error || !currentSource()) return;
@@ -457,7 +557,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
       else fail("播放线路暂不可用，请重试或在电脑端查看");
     } else fail(video.error.code === 1 ? "播放已取消，请重试" : "视频无法播放，格式可能不受支持或文件已不可用");
   };
-  const disposeDismiss = bindMediaPreviewDismiss(dialog, video);
+  const disposeDismiss = bindMediaPreviewDismiss(dialog, video, stage);
   dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
   const stop = () => {
     if (closed) return;
@@ -466,7 +566,10 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     wantsPlayback = false;
     ++attempt;
     ++playRequest;
+    ++failureToken;
+    sourceLoadingLabel = "";
     clearRecovery();
+    clearLoading();
     video.pause();
     video.removeAttribute("src");
     video.load();
@@ -475,9 +578,10 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     if (document.visibilityState !== "hidden") return;
     wantsPlayback = false;
     ++playRequest;
+    sourceLoadingLabel = "";
     clearRecovery();
+    clearLoading();
     video.pause();
-    status.textContent = "已暂停";
     sync();
   };
   const leave = () => dialog.close();
@@ -497,7 +601,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     fileAccess?.onClose?.();
   };
   controls.append(play, progress, time);
-  panel.append(close, video, controls, status, title);
+  panel.append(close, stage, controls, title);
   dialog.append(panel);
   document.body.append(dialog);
   document.body.classList.add("modal-open");
