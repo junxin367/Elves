@@ -30,6 +30,7 @@ import { renderSelectedSkills } from "./selected-skills.js";
 import { clearPendingFeedbackTimer } from "./send-state.js";
 import { setSelectedSkills } from "./skill-catalog.js";
 import { compactions } from "../conversation/compaction.js";
+import { clearLiveThreadStores } from "../conversation/live-store.js";
 import {
   pending, setPendingSendRequest, validSkillSelection
 } from "../conversation/pending-state.js";
@@ -69,6 +70,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); setEditingMessage(null);
   assignGoalEditPending(null);
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
+  if (typeof clearLiveThreadStores === "function") clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
   for (const key of ["codex-elves-input-owner",

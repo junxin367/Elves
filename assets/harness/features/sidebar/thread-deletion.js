@@ -18,6 +18,7 @@ import { deleteDraft, failedInputRecoveries, persistQueuedEditDraft, persistQueu
 import { cancelPromptOptimization, promptOptimizations } from "../composer/prompt-optimization.js";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction.js";
 import { clearThreadInlineError } from "../conversation/history-state.js";
+import { removeLiveThreadStore } from "../conversation/live-store.js";
 import { allReceipts, receiptForPayload } from "../conversation/receipt-registry.js";
 import { savePending } from "../conversation/pending-store.js";
 import { persistGoalComposerRecoveries } from "../goal/composer.js";
@@ -28,7 +29,7 @@ import {
 import { readMarkRequests } from "../messages/user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
 import { queuedActionBusy, queuedEditChecks, queuedEdits } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, privateInputScope } from "../session/capabilities.js";
 import {
   cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays
 } from "../session/thread-cache.js";
@@ -41,6 +42,8 @@ import {
 
 export function applyThreadDeletion(id, deviceId = session?.device.id) {
   transcriptCache.remove(deviceId, id);
+  if (session?.device.id === deviceId && typeof removeLiveThreadStore === "function")
+    removeLiveThreadStore(privateInputScope(session), id);
   if (session?.device.id === deviceId) threadDisplays.delete(threadDisplayKey(id));
   if (readScope && session?.device.id === deviceId) {
     void readCache.remove(readScope, "transcript", id).catch(() => {});

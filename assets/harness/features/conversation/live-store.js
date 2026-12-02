@@ -1,0 +1,388 @@
+// 按会话 ID 维护的多会话实时状态池（Per-Thread Live Store）：
+// 1. 已读过或正在执行的会话在后台持续接收实时事件更新纯数据（零后台 DOM 操作），切换时直接零加载显示最新内容；
+// 2. 正在执行的会话永不淘汰，空闲会话按常规设置“快速切换保留会话数”（默认 4 个，范围 1～20 个）执行 LRU 保留并附带 DOM 视图池；
+// 3. 断线重连或全量重同步时标记为 stale，切回后保持现有画面并在后台静默校准，不清空回“加载中”。
+
+import {
+  appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin
+} from "../appearance/theme.js";
+import { completedItem } from "./history-state.js";
+
+const stores = new Map();
+const MAX_PARKED_TURNS = 24;
+const storedTranscriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction", "claudeLocalCommand", "claudeNotice"]);
+
+export function currentLiveThreadLimit() {
+  const raw = appearance?.liveThreadCacheLimit;
+  return Number.isInteger(raw)
+    ? Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, raw))
+    : liveThreadCacheDefault;
+}
+
+function storeKey(scope, threadId) {
+  return scope && threadId ? JSON.stringify([scope, threadId]) : "";
+}
+
+function statusTypeOf(status) {
+  const value = status?.status || status;
+  return typeof value === "string" ? value : value?.type || "";
+}
+
+function isActiveStatusType(type) {
+  return ["active", "inProgress", "running"].includes(type);
+}
+
+function isTerminalStatusType(type) {
+  return ["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(type);
+}
+
+function isVirtualSentTurn(turn) {
+  return !turn || typeof turn.id !== "string" || turn.id.startsWith("remote-confirmed-turn:");
+}
+
+function isEphemeralProjectionItem(item) {
+  if (!item || typeof item.id !== "string") return true;
+  return item.remotePendingInput === true
+    || item._nativePreview === true
+    || item.id.startsWith("native-live-")
+    || item.id.startsWith("native-retry-")
+    || item.id.startsWith("agy-question-reply-");
+}
+
+function reasoningPartsLen(parts) {
+  if (typeof parts === "string") return parts.length;
+  if (!Array.isArray(parts)) return 0;
+  let sum = 0;
+  for (const part of parts) {
+    if (typeof part === "string") sum += part.length;
+    else if (part && typeof part.text === "string") sum += part.text.length;
+  }
+  return sum;
+}
+
+// 与后端 service_history::item_visible_content_len 保持精确 UTF-16 长度一致，
+// 用于检测同一 inProgress 条目流式文本继续增长但前端漏帧的场景。
+function itemVisibleContentLen(item) {
+  if (!item || typeof item !== "object") return 0;
+  let total = (typeof item.text === "string" ? item.text.length : 0)
+    + (typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.length : 0);
+  if (item.type === "reasoning") {
+    total += reasoningPartsLen(item.summary);
+    total += reasoningPartsLen(item.content);
+  }
+  return total;
+}
+
+function normalizeTranscriptEventsMap(input) {
+  const result = new Map();
+  const entries = input instanceof Map ? [...input.values()] : (Array.isArray(input) ? input : []);
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
+        || !storedTranscriptEventTypes.has(item.type)) continue;
+    result.set(`${entry.turnId}:${item.id}`, {
+      turnId: entry.turnId,
+      item,
+      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
+    });
+  }
+  return result;
+}
+
+function keyBelongsToKeptTurns(key, keptIds) {
+  for (const turnId of keptIds) {
+    if (key.startsWith(`${turnId}:`)) return true;
+  }
+  return false;
+}
+
+export function isLiveStoreActive(store) {
+  if (!store) return false;
+  if (store.active === true) return true;
+  if (isActiveStatusType(statusTypeOf(store.thread?.status))) return true;
+  for (const turn of store.turns?.values() || []) {
+    if (turn?.status === "inProgress") return true;
+  }
+  return false;
+}
+
+function disposeStoreView(store) {
+  if (!store?.view) return;
+  for (const entry of store.view.items?.values?.() || []) {
+    try { entry?.node?.messageActionBinding?.dispose?.(); } catch {}
+  }
+  store.view = null;
+}
+
+export function touchLiveThreadStore(store) {
+  if (!store) return;
+  const key = storeKey(store.scope, store.threadId);
+  if (!key || stores.get(key) !== store) return;
+  stores.delete(key);
+  store.touchedAt = Date.now();
+  stores.set(key, store);
+}
+
+// 正在执行的会话始终保留不淘汰，仅对空闲会话按常规设置上限做精确 LRU 回收并释放 DOM 绑定。
+// 统计空闲总数时计入池中的 protectedThreadId（避免上限为 N 却保留 N+1 个），仅在淘汰遍历时跳过受保护会话。
+export function pruneLiveThreadStores(scope = null, protectedThreadId = null) {
+  const limit = currentLiveThreadLimit();
+  let totalIdle = 0;
+  const evictableIdleKeys = [];
+  for (const [key, store] of stores) {
+    if (scope && store.scope !== scope) continue;
+    if (isLiveStoreActive(store)) continue;
+    totalIdle++;
+    if (protectedThreadId && store.threadId === protectedThreadId) continue;
+    evictableIdleKeys.push(key);
+  }
+  let excess = totalIdle - limit;
+  for (let index = 0; index < evictableIdleKeys.length && excess > 0; index++, excess--) {
+    const key = evictableIdleKeys[index];
+    const evicted = stores.get(key);
+    disposeStoreView(evicted);
+    stores.delete(key);
+  }
+}
+
+export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
+  const key = storeKey(scope, threadId);
+  if (!key) return null;
+  const store = stores.get(key) || null;
+  if (store && touch) {
+    stores.delete(key);
+    store.touchedAt = Date.now();
+    stores.set(key, store);
+  }
+  return store;
+}
+
+export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadId = null } = {}) {
+  const key = storeKey(scope, threadId);
+  if (!key || !snapshot) return null;
+  const existing = stores.get(key) || null;
+  const rawTurns = snapshot.turns instanceof Map
+    ? [...snapshot.turns.values()]
+    : (Array.isArray(snapshot.turns) ? snapshot.turns : []);
+  // 过滤前端 sentMessageDisplays 生成的虚拟轮次，防止污染真实轮次集合与 knownTurnCount。
+  let turnsMap = new Map(rawTurns.filter(t => !isVirtualSentTurn(t)).map(t => [t.id, t]));
+  let historyCursor = snapshot.historyCursor ?? null;
+  let view = snapshot.view !== undefined ? snapshot.view : (existing?.view || null);
+  let transcriptEventsMap = normalizeTranscriptEventsMap(snapshot.transcriptEvents);
+  let followMessages = typeof snapshot.followMessages === "boolean" ? snapshot.followMessages : (existing?.followMessages ?? true);
+  let scrollTop = Number.isFinite(snapshot.scrollTop) ? snapshot.scrollTop : (existing?.scrollTop ?? 0);
+  let anchor = snapshot.anchor !== undefined ? snapshot.anchor : (existing?.anchor ?? null);
+
+  const recentWindowTurns = Array.isArray(snapshot.recentWindowTurns) && snapshot.recentWindowTurns.length
+    ? snapshot.recentWindowTurns.filter(t => !isVirtualSentTurn(t))
+    : (existing?.recentWindowTurns || null);
+  const recentWindowCursor = snapshot.recentWindowCursor !== undefined
+    ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
+
+  // 离开上翻了很多旧页的超长会话时，自动裁回服务端最近页窗口以控制内存占用，同时保留最新实时轮次并重置滚动锚点。
+  if (turnsMap.size > MAX_PARKED_TURNS && Array.isArray(recentWindowTurns) && recentWindowTurns.length) {
+    const trimmed = new Map();
+    for (const turn of recentWindowTurns) {
+      if (turn?.id) trimmed.set(turn.id, turnsMap.get(turn.id) || turn);
+    }
+    turnsMap = trimmed;
+    if (recentWindowCursor !== undefined) historyCursor = recentWindowCursor;
+    followMessages = true;
+    scrollTop = 0;
+    anchor = null;
+    const keptIds = new Set(turnsMap.keys());
+    for (const [evKey, ev] of transcriptEventsMap) if (!keptIds.has(ev?.turnId)) transcriptEventsMap.delete(evKey);
+    if (existing?.view && existing.view !== view) disposeStoreView(existing);
+    if (view) {
+      if (view.turns instanceof Map) {
+        for (const turnKey of [...view.turns.keys()]) if (!keptIds.has(turnKey)) view.turns.delete(turnKey);
+      }
+      for (const [itemKey, entry] of [...(view.items || [])]) {
+        if (!keyBelongsToKeptTurns(itemKey, keptIds)) {
+          try { entry?.node?.messageActionBinding?.dispose?.(); } catch {}
+          view.items.delete(itemKey);
+        }
+      }
+      for (const groupKey of [...(view.groups?.keys?.() || [])]) if (!keptIds.has(groupKey)) view.groups.delete(groupKey);
+      for (const actKey of [...(view.activities?.keys?.() || [])]) {
+        if (!keyBelongsToKeptTurns(actKey, keptIds)) view.activities.delete(actKey);
+      }
+    }
+  } else if (existing?.view && existing.view !== view) {
+    disposeStoreView(existing);
+  }
+
+  const nextThread = snapshot.thread !== undefined ? snapshot.thread : (existing?.thread || null);
+  const active = typeof snapshot.active === "boolean"
+    ? snapshot.active
+    : isActiveStatusType(statusTypeOf(nextThread?.status)) || [...turnsMap.values()].some(t => t?.status === "inProgress");
+
+  const knownTurnCount = Number.isInteger(snapshot.knownTurnCount)
+    ? snapshot.knownTurnCount
+    : (historyCursor == null ? turnsMap.size
+      : Number.isInteger(nextThread?.historyFingerprint?.turnCount)
+        ? nextThread.historyFingerprint.turnCount
+        : existing?.knownTurnCount ?? null);
+
+  const entry = {
+    scope,
+    threadId,
+    hydrated: snapshot.hydrated !== false,
+    syncState: snapshot.syncState || existing?.syncState || "live",
+    active,
+    thread: nextThread,
+    turns: turnsMap,
+    transcriptEvents: transcriptEventsMap,
+    historyCursor,
+    recentWindowTurns,
+    recentWindowCursor,
+    sessionPlan: snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : (existing?.sessionPlan ?? null),
+    claudeOrder: Array.isArray(snapshot.claudeOrder) ? [...snapshot.claudeOrder] : (existing?.claudeOrder || null),
+    knownTurnCount,
+    followMessages,
+    scrollTop,
+    anchor,
+    relatedView: snapshot.relatedView !== undefined ? snapshot.relatedView : (existing?.relatedView ?? null),
+    sideHistoryVersion: snapshot.sideHistoryVersion !== undefined ? snapshot.sideHistoryVersion : (existing?.sideHistoryVersion ?? null),
+    ephemeral: typeof snapshot.ephemeral === "boolean" ? snapshot.ephemeral : existing?.ephemeral,
+    touchedTurns: new Set(),
+    touchedItems: new Set(),
+    touchedFields: new Set(),
+    view,
+    touchedAt: Date.now()
+  };
+
+  stores.delete(key);
+  stores.set(key, entry);
+  pruneLiveThreadStores(scope, protectedThreadId || threadId);
+  return entry;
+}
+
+export function takeLiveThreadView(scope, threadId) {
+  const store = getLiveThreadStore(scope, threadId, { touch: true });
+  if (!store?.view) return null;
+  const view = store.view;
+  store.view = null;
+  return view;
+}
+
+export function markLiveThreadStale(scope, threadId = null) {
+  if (threadId) {
+    const store = getLiveThreadStore(scope, threadId);
+    if (store) store.syncState = "stale";
+    return;
+  }
+  for (const store of stores.values()) {
+    if (!scope || store.scope === scope) store.syncState = "stale";
+  }
+}
+
+export function removeLiveThreadStore(scope, threadId) {
+  const key = storeKey(scope, threadId);
+  if (!key) return;
+  const existing = stores.get(key);
+  if (existing) {
+    disposeStoreView(existing);
+    stores.delete(key);
+  }
+}
+
+export function clearLiveThreadStores(scope = null) {
+  for (const [key, store] of [...stores.entries()]) {
+    if (!scope || store.scope === scope) {
+      disposeStoreView(store);
+      stores.delete(key);
+    }
+  }
+}
+
+export function liveThreadStoreCount(scope = null) {
+  let count = 0;
+  for (const store of stores.values()) if (!scope || store.scope === scope) count++;
+  return count;
+}
+
+function subagentCardStatesEqual(localItem, expected) {
+  if (!localItem || localItem.type !== "collabAgentToolCall") return false;
+  const localStatus = statusTypeOf(localItem.status) || null;
+  if ((expected.status || null) !== localStatus) return false;
+  const expectedAgents = Array.isArray(expected.agents) ? expected.agents : [];
+  const localAgents = Object.entries(localItem.agentsStates || {})
+    .map(([id, state]) => [id, statusTypeOf(state?.status) || ""])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  if (expectedAgents.length !== localAgents.length) return false;
+  for (let i = 0; i < expectedAgents.length; i++) {
+    if (expectedAgents[i]?.[0] !== localAgents[i][0] || (expectedAgents[i]?.[1] || "") !== localAgents[i][1]) return false;
+  }
+  return true;
+}
+
+// 用服务端 /api/read/thread 返回的轻量 historyFingerprint 核对本地实时池是否已是最新：
+// - 返回 true：本地完全最新，可彻底免发 /api/read/history；
+// - 返回 false：存在缺帧、流式滞后、非末条完成、自动压缩、子代理终态变更或轮次变化，需要后台静默补拉历史；
+// - 返回 null：旧版服务端未提供指纹或服务端存在未落盘投影轮次（保守触发静默补拉）。
+export function liveThreadMatchesFingerprint(store, serverThread) {
+  const fp = serverThread?.historyFingerprint;
+  if (!fp || typeof fp !== "object") return null;
+  if (!store || !store.hydrated || store.syncState !== "live") return false;
+  const realTurns = [...(store.turns?.values() || [])].filter(turn => !isVirtualSentTurn(turn));
+  const latestLocal = realTurns.at(-1) || null;
+  if (fp.latestTurnId == null) return realTurns.length === 0;
+  if (!latestLocal || latestLocal.id !== fp.latestTurnId) return false;
+  if (Number.isInteger(fp.turnCount) && Number.isInteger(store.knownTurnCount)
+      && fp.turnCount !== store.knownTurnCount) return false;
+  const localTurnStatus = statusTypeOf(latestLocal.status);
+  if (typeof fp.latestTurnStatus === "string" && fp.latestTurnStatus && fp.latestTurnStatus !== localTurnStatus) {
+    // 若本地已收到终态事件而服务端快照仍停在 inProgress，视为本地更新，无需降级重拉。
+    if (!(isTerminalStatusType(localTurnStatus) && fp.latestTurnStatus === "inProgress")) return false;
+  }
+  const realLocalItems = (Array.isArray(latestLocal.items) ? latestLocal.items : [])
+    .filter(item => !isEphemeralProjectionItem(item));
+  const localTruncated = fp.truncatable === true || latestLocal.itemsComplete === false;
+  if (!localTruncated && Number.isInteger(fp.latestItemCount)) {
+    if (fp.latestItemCount > realLocalItems.length) return false;
+    // 终态轮次条目数不一致（例如压缩/编辑/重投影增删项）须触发静默校准；进行中允许本地 SSE 领先。
+    if (fp.latestItemCount !== realLocalItems.length && isTerminalStatusType(fp.latestTurnStatus)) return false;
+  }
+  if (!localTruncated && Number.isInteger(fp.incompleteItemCount)) {
+    const localIncomplete = realLocalItems.filter(item => !completedItem(item)).length;
+    // 服务端未完成条数少于本地（说明有并发非末条已完成）或更多且同为终态时，必须静默校准。
+    if (fp.incompleteItemCount < localIncomplete) return false;
+    if (fp.incompleteItemCount !== localIncomplete && isTerminalStatusType(fp.latestTurnStatus)) return false;
+  }
+  if (Number.isInteger(fp.checkpointCount)) {
+    const localCheckpoints = realLocalItems.filter(item => item.type === "contextCompaction").length;
+    if (fp.checkpointCount > localCheckpoints) return false;
+  }
+  if (Array.isArray(fp.subagentStates) && fp.subagentStates.length) {
+    for (const expected of fp.subagentStates) {
+      const localCard = realLocalItems.find(item => item.id === expected?.id);
+      if (!subagentCardStatesEqual(localCard, expected)) return false;
+    }
+  }
+  if (typeof fp.latestItemId === "string" && fp.latestItemId) {
+    const matched = realLocalItems.find(item => item.id === fp.latestItemId);
+    if (!matched) return false;
+    if (typeof fp.latestItemStatus === "string" && isTerminalStatusType(fp.latestItemStatus)
+        && !completedItem(matched)) return false;
+    if (Number.isInteger(fp.latestItemContentLen) && fp.latestItemContentLen > itemVisibleContentLen(matched)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 合并服务端历史轮次时，对已定稿且内容完全未变的条目复用原 JS 对象引用，
+// 让 renderMessages 的 cached.item === item 短路直接命中，避免校准刷新时全量重建旧消息 DOM 与 Markdown。
+export function preserveUnchangedHistoryItems(previousMap, items) {
+  if (!previousMap || !previousMap.size || !Array.isArray(items) || !items.length) return items;
+  return items.map(item => {
+    const previous = item?.id ? previousMap.get(item.id) : null;
+    if (!previous || previous === item || !completedItem(previous) || !completedItem(item)) return item;
+    if (previous.type !== item.type || previous.status !== item.status) return item;
+    try {
+      if (JSON.stringify(previous) === JSON.stringify(item)) return previous;
+    } catch {}
+    return item;
+  });
+}

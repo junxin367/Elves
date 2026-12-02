@@ -588,7 +588,8 @@ impl HarnessController {
         // pending → unknown 在接收请求前持久化；旧 JSON/journal 只由安装迁移读取。
         let receipt_log =
             receipts::ReceiptLog::start(&state_dir, &receipts, recovered || journal_dirty)?;
-        let (events, _) = broadcast::channel(512);
+        // 扩容实时事件广播缓冲（512 → 2048），避免多会话并行流式输出时触发 Lagged 全量重同步。
+        let (events, _) = broadcast::channel(2048);
         let public_origin = Arc::new(RwLock::new(None));
         let zrok = ZrokTunnelService::new(state_dir.clone(), public_origin.clone());
         let channels = channels::Channels::new();

@@ -29,21 +29,23 @@ export function replaceTranscriptEvents(entries, readVersion = null) {
   }
   mergeTranscriptEvents(live);
 }
+export function mergeTranscriptEventEntry(targetMap, entry) {
+  const item = entry?.item;
+  if (!targetMap || typeof entry?.turnId !== "string" || typeof item?.id !== "string"
+      || !transcriptEventTypes.has(item.type) || item.type === "claudeTaskNotification"
+      || item.type === "backgroundTaskContinuation") return false;
+  const key = `${entry.turnId}:${item.id}`, previous = targetMap.get(key);
+  // 已收到的完成证据不能被迟到的进行中历史覆盖；失败和中断状态也随完成记录一起保留。
+  const merged = item.type === "contextCompaction" ? mergeItemProjection(previous?.item, item) : item;
+  targetMap.set(key, {
+    turnId: entry.turnId,
+    item: merged,
+    beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : (previous?.beforeItemId ?? null)
+  });
+  return true;
+}
 export function mergeTranscriptEvents(entries) {
-  for (const entry of entries || []) {
-    const item = entry?.item;
-    if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
-        || !transcriptEventTypes.has(item.type) || item.type === "claudeTaskNotification"
-        || item.type === "backgroundTaskContinuation") continue;
-    const key = `${entry.turnId}:${item.id}`, previous = transcriptEvents.get(key);
-    // 已收到的完成证据不能被迟到的进行中历史覆盖；失败和中断状态也随完成记录一起保留。
-    const merged = item.type === "contextCompaction" ? mergeItemProjection(previous?.item, item) : item;
-    transcriptEvents.set(key, {
-      turnId: entry.turnId,
-      item: merged,
-      beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
-    });
-  }
+  for (const entry of entries || []) mergeTranscriptEventEntry(transcriptEvents, entry);
 }
 export function compactionAfterTurn(item, items, index) {
   // 用户要求 Claude 起止位置一致：只有原生确认在轮次结束后开始，才放到该轮附属卡片之后。
@@ -59,7 +61,7 @@ export function compactionAfterTurn(item, items, index) {
     && !items.some((candidate, candidateIndex) => candidateIndex > index
       && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext);
 }
-export function enrichTurnTranscriptEvents(turn) {
+export function enrichTurnTranscriptEvents(turn, eventsMap = transcriptEvents) {
   const items = [...(turn.items || [])];
   const turnStatus = typeof turn.status === "string" ? turn.status : turn.status?.type;
   // 切回时可能只读到压缩开始记录；终态轮次不能继续显示压缩中，已有条目完成证据仍优先。
@@ -68,7 +70,7 @@ export function enrichTurnTranscriptEvents(turn) {
     ? { ...item, completed: true, status: turnStatus } : item);
   const pending = [];
   let initialCompaction = null;
-  const events = [...transcriptEvents.values()].filter(entry => entry.turnId === turn.id);
+  const events = [...(eventsMap?.values?.() || [])].filter(entry => entry.turnId === turn.id);
   const eventIds = new Set(events.map(entry => entry.item.id));
   for (const item of items) {
     if (item.type === "modelChanged" && !eventIds.has(item.id))

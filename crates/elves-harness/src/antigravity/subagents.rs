@@ -956,6 +956,31 @@ pub(crate) struct ResolvedSubagent {
 }
 
 impl ResolvedSubagent {
+    #[cfg(test)]
+    pub(crate) fn test_sentinel(
+        parent_thread_id: &str,
+        parent_native_id: &str,
+        status: &'static str,
+        outcome: Option<&'static str>,
+    ) -> Self {
+        Self {
+            thread_id: format!("{parent_thread_id}-sub-sentinel"),
+            parent_thread_id: parent_thread_id.to_owned(),
+            native_id: "sentinel-child".to_owned(),
+            parent_native_id: parent_native_id.to_owned(),
+            name: "测试子代理".to_owned(),
+            model: "gemini-4-neon".to_owned(),
+            effort: "high".to_owned(),
+            status,
+            outcome,
+            started_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            completed_at_ms: outcome.map(|_| 1_700_000_002_000),
+            elapsed_ms: 1_000,
+            token_usage: Value::Null,
+        }
+    }
+
     fn to_list_item(&self) -> Value {
         let mut item = json!({
             "id": self.thread_id,
@@ -982,10 +1007,69 @@ impl ResolvedSubagent {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ResolvedDiscovery {
     pub(crate) resolved: Vec<ResolvedSubagent>,
     pub(crate) complete: bool,
     pub(crate) error: Option<String>,
+}
+
+impl ResolvedDiscovery {
+    pub(crate) fn has_live_subagents(&self) -> bool {
+        // evaluate_child_status 仅返回 "active"(outcome=None) 与 "idle"(outcome=Some)；
+        // 只要存在尚未落定 outcome 或状态非 idle 的子智能体，即视为活跃态并走短 TTL。
+        self.resolved
+            .iter()
+            .any(|item| item.outcome.is_none() || item.status != "idle")
+    }
+}
+
+/// 计算父会话内存轮次中所有子智能体相关条目的轻量签名，
+/// 防止活跃同轮内 ACP 刚写入内存 `invoke_subagent` / `send_message` / `manage_subagents` 但父转录未刷盘时误命中旧缓存。
+pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    turns.len().hash(&mut hasher);
+    for turn in turns {
+        let Some(items) = turn["items"].as_array() else {
+            continue;
+        };
+        for item in items {
+            let item_type = item["type"].as_str().unwrap_or("");
+            let tool = item["tool"].as_str().unwrap_or("");
+            let is_subagent_related = item_type == "collabAgentToolCall"
+                || matches!(tool, "invoke_subagent" | "send_message" | "manage_subagents");
+            if !is_subagent_related {
+                continue;
+            }
+            item["id"].as_str().unwrap_or("").hash(&mut hasher);
+            item_type.hash(&mut hasher);
+            tool.hash(&mut hasher);
+            item["status"].as_str().unwrap_or("").hash(&mut hasher);
+            if let Some(ids) = item["receiverThreadIds"].as_array() {
+                ids.len().hash(&mut hasher);
+                for id in ids {
+                    id.as_str().unwrap_or("").hash(&mut hasher);
+                }
+            }
+            if let Some(states) = item["agentsStates"].as_object() {
+                states.len().hash(&mut hasher);
+                let mut pairs: Vec<(&str, &str)> = states
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v["status"].as_str().unwrap_or("")))
+                    .collect();
+                pairs.sort_unstable();
+                for (k, st) in pairs {
+                    k.hash(&mut hasher);
+                    st.hash(&mut hasher);
+                }
+            }
+            if let Some(content) = item["contentItems"].as_array() {
+                content.len().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 fn summary_covers_latest_activation(
@@ -1385,14 +1469,61 @@ impl Antigravity {
         c: &Conversation,
         gemini_root_override: Option<PathBuf>,
     ) -> anyhow::Result<ResolvedDiscovery> {
+        let use_cache = gemini_root_override.is_none();
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),
             None => self.resolve_gemini_root(&c.config).await,
         };
         let parent_id = c.id.clone();
         let parent_native_id = c.native_id.clone();
-        let parent_turns = c.turns.clone();
+        let parent_turn_count = c.turns.len();
         let parent_active = c.active();
+        let memory_subagents_sig = turns_subagent_signature(&c.turns);
+        let transcript_sig = if use_cache {
+            if let Some(root) = gemini_root.clone() {
+                let native = parent_native_id.clone();
+                tokio::task::spawn_blocking(move || match local_store::probe_local_transcript_file(&root, &native) {
+                    local_store::TranscriptProbe::Found(_, mtime, len) => Some((mtime, len)),
+                    _ => None,
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if use_cache {
+            let mut cache = self.subagent_discovery_cache.lock().await;
+            if let Some(entry) = cache.get_mut(&parent_id)
+                && entry.parent_native_id == parent_native_id
+                && entry.parent_turn_count == parent_turn_count
+                && entry.parent_active == parent_active
+                && entry.transcript_sig == transcript_sig
+                && entry.memory_subagents_sig == memory_subagents_sig
+                && entry.discovery.complete
+            {
+                // 活跃父会话、父转录未落盘或存在运行中子代理时仅走 1500ms 短 TTL；
+                // 即使空闲全终态也设 15s 有限 TTL，避免子转录滞后刷盘导致终态长期滞后。
+                let ttl = if parent_active
+                    || transcript_sig.is_none()
+                    || entry.discovery.has_live_subagents()
+                {
+                    std::time::Duration::from_millis(1500)
+                } else {
+                    std::time::Duration::from_secs(15)
+                };
+                if entry.created_at.elapsed() < ttl {
+                    entry.last_accessed_at = std::time::Instant::now();
+                    return Ok(entry.discovery.clone());
+                }
+            }
+        }
+        // 记录扫描起点，写回时若并发出现了更新鲜的扫描结果则拒绝倒灌旧快照（防 TOCTOU）。
+        let scan_started = std::time::Instant::now();
+        let parent_turns = c.turns.clone();
         let scan_root = gemini_root.clone();
         let mut scanned = tokio::task::spawn_blocking(move || {
             scan_parent_subagents(
@@ -1426,11 +1557,42 @@ impl Antigravity {
             }
         };
         let resolved = finalize_scanned_subagents(scanned.entries, parent_active, &occupancy);
-        Ok(ResolvedDiscovery {
+        let result = ResolvedDiscovery {
             resolved,
             complete: scanned.complete,
             error: scanned.error,
-        })
+        };
+        if use_cache && result.complete {
+            let mut cache = self.subagent_discovery_cache.lock().await;
+            let stale_overwrite = cache.get(&c.id).is_some_and(|existing| {
+                existing.created_at > scan_started || existing.parent_turn_count > parent_turn_count
+            });
+            if !stale_overwrite {
+                if cache.len() >= 64 && !cache.contains_key(&c.id) {
+                    if let Some(lru_key) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_accessed_at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&lru_key);
+                    }
+                }
+                cache.insert(
+                    c.id.clone(),
+                    super::CachedSubagentDiscovery {
+                        created_at: scan_started,
+                        last_accessed_at: std::time::Instant::now(),
+                        parent_native_id: c.native_id.clone(),
+                        parent_turn_count,
+                        parent_active,
+                        transcript_sig,
+                        memory_subagents_sig,
+                        discovery: result.clone(),
+                    },
+                );
+            }
+        }
+        Ok(result)
     }
 
     async fn verify_and_resolve_child_async(
@@ -1823,7 +1985,9 @@ impl Antigravity {
                 .ok_or_else(|| error(400, "Antigravity 子代理历史游标无效"))?,
             _ => return Err(error(400, "Antigravity 子代理历史游标无效")),
         };
-        let start = end.saturating_sub(10);
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let start = end.saturating_sub(page_limit);
         Ok(json!({
             "ok": true,
             "threadId": child,

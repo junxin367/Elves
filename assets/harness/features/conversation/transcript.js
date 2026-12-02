@@ -6,15 +6,16 @@ import { selectedEffort, selectedModel } from "../composer/options-state.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { setNotifiedStatus } from "./event-sync.js";
 import {
-  historyController, historyCursor, historyInitialized, historyLoadFrame, itemVersions,
-  messageFrame, partialItems, recentHistoryPage, renderedItems, renderedTurns, setFollowMessages,
+  currentClaudeHistoryOrder, historyController, historyCursor, historyInitialized, historyLoadFrame, itemVersions,
+  latestHistoryReadFailed, messageFrame, partialItems, recentHistoryPage, renderedItems, renderedTurns, setFollowMessages,
   setHistoryAutoFailed, setHistoryController, setHistoryError, setHistoryLoadFrame,
   setHistoryLoadVisibleItems, setHistoryLoading, setHistoryLoadingOlder, setHistoryLoadingTurnId,
   setHistoryLoadingVersion, setHistoryRequest, setHistoryScrollTop, setLatestHistoryReadFailed,
   sessionPlan, setMessageFrame, setRecentHistoryPage, setSessionPlan, setThreadRequest, setTranscriptChecking,
-  threadRequest,
+  threadRequest, transcriptChecking,
   turnFieldVersions, turnVersions
 } from "./history-state.js";
+import { putLiveThreadStore } from "./live-store.js";
 import {
   selectionController, setRelatedReturnTranscript, setSelectionController, setThreadReadFailed
 } from "./selection-state.js";
@@ -27,7 +28,8 @@ import {
   queueVersion, retiredQueueEpochs, setNotifiedQueue, setNotifiedQueueEdits,
   setQueueSnapshotVersion, setQueueVersion
 } from "../queue/state.js";
-import { normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
+import { isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
+import { refreshTimer } from "../session/connection-state.js";
 import { relatedSessionView } from "../session/related-state.js";
 import {
   cacheDisplayData, readingPosition, rememberReadingPosition, threadEphemeralState
@@ -102,11 +104,63 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
     groups: new Map(renderedTurns), activities: new Map(renderedActivities)
   } : null;
   // 子页仅保留一层返回位置，正文超出普通缓存窗口时也保留主会话原节点。
+  const scope = privateInputScope(session);
   if (retainRelatedParent && view) setRelatedReturnTranscript({
-    scope: privateInputScope(session), threadId: selectedId, snapshot, view,
+    scope, threadId: selectedId, snapshot, view,
     selectedModel, selectedEffort
   });
-  const retained = transcriptCache.put(session.device.id, selectedId, snapshot, view);
+  // 将当前已初始化会话写入多会话实时状态池（Per-Thread Live Store）：
+  // 1. 只写入真实原生 turns Map（不混入 sentMessageDisplays 虚拟轮次），防止污染 knownTurnCount 或留幽灵空轮；
+  // 2. 切走后继续在后台接收实时事件增量更新纯数据，切回时直接零加载显示最新内容；正在执行的会话永不淘汰。
+  const managedByLiveStore = typeof putLiveThreadStore === "function" && !!scope;
+  if (managedByLiveStore) {
+    const active = typeof isActiveThread === "function" ? isActiveThread() : false;
+    const realTurns = [...turns.values()];
+    let knownTurnCount;
+    if (historyCursor == null) {
+      knownTurnCount = realTurns.length;
+    } else if (Number.isInteger(recentHistoryPage?.knownTurnCount)) {
+      const baseTurns = Array.isArray(recentHistoryPage?.turns) ? recentHistoryPage.turns : [];
+      const lastBaseId = baseTurns.at(-1)?.id;
+      const lastBaseIndex = lastBaseId ? realTurns.findIndex(turn => turn.id === lastBaseId) : -1;
+      const addedAfterBase = lastBaseIndex >= 0 ? Math.max(0, realTurns.length - 1 - lastBaseIndex) : 0;
+      knownTurnCount = recentHistoryPage.knownTurnCount + addedAfterBase;
+    } else if (Number.isInteger(thread?.historyFingerprint?.turnCount)) {
+      knownTurnCount = thread.historyFingerprint.turnCount;
+    }
+    const pendingReload = (typeof transcriptChecking === "boolean" && transcriptChecking)
+      || (typeof partialItems !== "undefined" && partialItems.size > 0)
+      || (typeof refreshTimer !== "undefined" && refreshTimer != null)
+      || (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed);
+    const syncState = pendingReload ? "stale" : "live";
+    const baseWindowTurns = Array.isArray(recentHistoryPage?.recentWindowTurns) && recentHistoryPage.recentWindowTurns.length
+      ? recentHistoryPage.recentWindowTurns
+      : (recentTurns ? recentTurns.filter(t => turns.has(t.id)) : recentHistoryPage?.turns || null);
+    const baseWindowCursor = recentHistoryPage?.recentWindowCursor !== undefined
+      ? recentHistoryPage.recentWindowCursor : recentHistoryPage?.historyCursor;
+    putLiveThreadStore(scope, selectedId, {
+      thread: thread?.id === selectedId ? thread : null,
+      turns: realTurns,
+      transcriptEvents: events,
+      historyCursor,
+      sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
+      claudeOrder: typeof currentClaudeHistoryOrder === "function" ? currentClaudeHistoryOrder() : null,
+      followMessages: snapshot.followMessages,
+      scrollTop: snapshot.scrollTop,
+      anchor: snapshot.anchor,
+      relatedView: snapshot.relatedView || null,
+      sideHistoryVersion: snapshot.sideHistoryVersion ?? null,
+      ephemeral,
+      view: retainRelatedParent ? null : view,
+      recentWindowTurns: baseWindowTurns,
+      recentWindowCursor: baseWindowCursor,
+      knownTurnCount,
+      active,
+      syncState,
+      hydrated: true
+    }, { protectedThreadId: selectedId });
+  }
+  const retained = transcriptCache.put(session.device.id, selectedId, snapshot, managedByLiveStore ? null : view);
   if (retained) {
     const completed = retained.turns.filter(turn => ["completed", "failed", "interrupted"].includes(turn.status));
     const completedIds = new Set(completed.map(turn => turn.id));

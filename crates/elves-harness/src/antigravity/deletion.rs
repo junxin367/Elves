@@ -281,6 +281,7 @@ impl Antigravity {
             self.runtimes.lock().await.remove(id);
             self.requests.lock().await.remove(id);
             self.syncing_discovered.lock().await.remove(id);
+            self.subagent_discovery_cache.lock().await.remove(id);
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
         }
         if !partial {

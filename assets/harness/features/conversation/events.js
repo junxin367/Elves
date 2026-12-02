@@ -37,6 +37,8 @@ import {
   followMessages, setMessageVersion, setSessionPlan, turnFieldVersions, turnVersions
 } from "./history-state.js";
 import { retireNativeHistoryTurns } from "./history.js";
+import { ingestBackgroundThreadEvent } from "./live-ingest.js";
+import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
 import { acceptedSendItem } from "./pending-state.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import {
@@ -73,8 +75,13 @@ const reconnectMessagePattern = /^Reconnecting(?:\.{3}|…)?\s+\d+\s*\/\s*\d+$/i
 
 function receiveClaudeHistory(params) {
   const id = params.threadId;
-  // 临时正文不改变其他会话的标题、未读或队列；只让正式快照触发侧栏读取，避免流式片段反复刷新列表。
-  if (id !== selectedId) { if (!params.preview) scheduleSidebarRefresh(); return; }
+  // 临时正文不改变其他会话的标题、未读或队列；但后台已加载会话仍需实时吸收正式快照与预览，确保切回即见最新内容。
+  if (id !== selectedId) {
+    if (typeof ingestBackgroundThreadEvent === "function")
+      ingestBackgroundThreadEvent(privateInputScope(session), { method: "claude/history/updated" }, params, { selectedId });
+    if (!params.preview) scheduleSidebarRefresh();
+    return;
+  }
   if (!params.thread || params.thread.id !== id || !Array.isArray(params.turns)) return;
   const version = setMessageVersion(messageVersion + 1);
   if (!params.preview) {
@@ -235,6 +242,7 @@ export function receive(event) {
     }
     setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
     if (available) {
+      if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
       void withRecoveryErrorSilence(() => refreshConnectedSession()).catch(() => {});
     }
     return;
@@ -243,14 +251,21 @@ export function receive(event) {
     if (!rawParams.threadId) sessionTools?.workspaceChanged?.();
     if (typeof rawParams.threadId === "string") {
       if (rawParams.reason === "antigravity_checkpoint" && Array.isArray(rawParams.transcriptUpdates)) {
-        if (eventThreadId !== selectedId || applyAnchoredCompactions(eventThreadId, rawParams.transcriptUpdates)) return;
+        if (eventThreadId !== selectedId) {
+          if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session), eventThreadId);
+          return;
+        }
+        if (applyAnchoredCompactions(eventThreadId, rawParams.transcriptUpdates)) return;
       }
-      // 单会话重同步只补对应正文，避免重复刷新整个页面。
+      // 单会话重同步只补对应正文，避免重复刷新整个页面；后台已缓存会话标脏待切回静默校准。
+      if (rawParams.threadId !== selectedId && typeof markLiveThreadStale === "function")
+        markLiveThreadStale(privateInputScope(session), rawParams.threadId);
       scheduleSidebarRefresh();
       if (rawParams.threadId === selectedId) scheduleReload();
       return;
     }
-    // 全量重同步可能漏过定时消息变更，即使授权和会话不变，也要在连接核对后重新读取列表。
+    // 全量重同步可能漏过定时消息变更，即使授权和会话不变，也要在连接核对后重新读取列表；所有后台池会话统一标脏。
+    if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
     retireScheduledMessageRead();
     void withRecoveryErrorSilence(() => refreshConnectedSession()).catch(() => {});
     return;
@@ -342,12 +357,15 @@ export function receive(event) {
   }
   if (event.method === "remote/sideIdleReleased") {
     if (eventThreadId === selectedId) scheduleReload();
+    else if (typeof eventThreadId === "string" && typeof ingestBackgroundThreadEvent === "function")
+      ingestBackgroundThreadEvent(privateInputScope(session), event, params, { selectedId });
     return;
   }
   if (event.method === "remote/sidebarChanged" && eventThreadId === selectedId
       && relatedSessionView?.kind === "side" && typeof params.title === "string" && params.title !== thread?.title)
     scheduleReload();
   if (event.method === "thread/deleted" && typeof eventThreadId === "string") {
+    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
     applyThreadDeletion(eventThreadId);
     void loadSidebar(null, { fresh: true }).catch(() => {});
     return;
@@ -355,6 +373,8 @@ export function receive(event) {
   if (typeof eventThreadId === "string" && threadDeleted(eventThreadId)) return;
   if (event.method === "item/started" && rawParams.item?.type === "contextCompaction" && rawParams.afterItemId) {
     if (eventThreadId === selectedId && !applyAnchoredCompactions(eventThreadId, [rawParams])) scheduleReload();
+    else if (eventThreadId !== selectedId && typeof markLiveThreadStale === "function")
+      markLiveThreadStale(privateInputScope(session), eventThreadId);
     return;
   }
   let sidebarChanged = false;
@@ -483,6 +503,9 @@ export function receive(event) {
       // 空闲态阻塞问答/审批表单清空后补一次延迟重载，同步刷新后端 messageEditReady 与 editableMessage。
       scheduleReload();
     }
+    if (typeof id === "string" && id !== selectedId && typeof ingestBackgroundThreadEvent === "function") {
+      ingestBackgroundThreadEvent(privateInputScope(session), event, params, { selectedId });
+    }
     if (typeof id !== "string" || id === selectedId) scheduleMessages();
     scheduleSidebarRefresh();
     return;
@@ -504,6 +527,8 @@ export function receive(event) {
         replaceAsyncQuestions(thread, notifiedQuestions); renderApprovals();
         if (previous.some(request => !notifiedQuestions.some(current => current.id === request.id))) scheduleReload();
       }
+    } else if (typeof params.threadId === "string" && typeof ingestBackgroundThreadEvent === "function") {
+      ingestBackgroundThreadEvent(privateInputScope(session), event, params, { selectedId });
     }
     return;
   }
@@ -513,6 +538,9 @@ export function receive(event) {
   if (event.method === "thread/queue/changed") {
     if (params.threadId === selectedId && !applyQueueSnapshot(params.threadId, params.queuedMessages, params.queuedEdits, params))
       void reloadQueue().catch(error => notice(error.message, true));
+    else if (typeof params.threadId === "string" && params.threadId !== selectedId
+        && typeof ingestBackgroundThreadEvent === "function")
+      ingestBackgroundThreadEvent(privateInputScope(session), event, params, { selectedId });
     if ((!sending || sending.payload !== pending?.payload) && pending?.action === "send" && params.threadId === pending.payload?.threadId
         && typeof pendingClientId === "string" && (params.queuedMessages || []).some(message =>
           (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId
@@ -526,6 +554,7 @@ export function receive(event) {
       retiredSendPayloads.add(pending.payload);
     clearSentMessageDisplays(eventThreadId, { retire: true });
     transcriptCache.remove(session?.device.id, eventThreadId);
+    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
     threadDisplays.delete(threadDisplayKey(eventThreadId));
     if (readScope) {
       void readCache.remove(readScope, "transcript", eventThreadId).catch(() => {});
@@ -782,6 +811,10 @@ export function receive(event) {
       scheduleReload(params.turn?.id && !params.turn.items?.length
         ? { threadId: selectedId, turnId: params.turn.id } : null);
     }
+  } else if (typeof eventThreadId === "string" && eventThreadId !== selectedId
+      && typeof ingestBackgroundThreadEvent === "function") {
+    // 后台会话持续吸收全量实时事件（零后台 DOM 操作），切换回去时直接展示最新思考与回复。
+    ingestBackgroundThreadEvent(privateInputScope(session), event, params, { nativeError, selectedId });
   }
   if (event.method === "skills/changed") {
     void refreshSkillCatalog().catch(() => {});

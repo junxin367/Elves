@@ -8,7 +8,7 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, reloadThread, renderItem, renderQueueArea, selectThread, updateComposer } from "../../core/actions.js";
 import {
-  busy, connected, creating, selectedId, selectionVersion, session, setTurns, stopping, thread,
+  busy, connected, creating, selectedId, selectionVersion, session, setThread, setTurns, stopping, thread,
   turns
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
@@ -19,12 +19,13 @@ import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
   clearThreadInlineError, followMessages, historyCursor, historyError, historyInitialized, historyLoadButton,
-  legacySentDisplayTurn, messageFrame, renderTurnPlan, renderedItems, renderedTurns,
-  setFollowMessages, setHistoryCursor, setHistoryInitialized, setHistoryScrollTop, setMessageFrame,
-  sessionPlan, setRecentHistoryPage, setSessionPlan, setTranscriptChecking, syncHistoryButtons,
-  threadInlineError, turnFieldVersions, updateScrollControl, visibleMessageAnchor
+  itemVersions, legacySentDisplayTurn, messageFrame, messageVersion, renderTurnPlan, renderedItems, renderedTurns,
+  restoreClaudeHistoryOrder, setFollowMessages, setHistoryCursor, setHistoryInitialized, setHistoryScrollTop,
+  setMessageFrame, setMessageVersion, sessionPlan, setRecentHistoryPage, setSessionPlan, setTranscriptChecking,
+  syncHistoryButtons, threadInlineError, turnFieldVersions, turnVersions, updateScrollControl, visibleMessageAnchor
 } from "./history-state.js";
 import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
+import { getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
 import { pending } from "./pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "./receipt-context.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
@@ -425,8 +426,93 @@ export function renderMessages(keepScroll = true) {
   scheduleHistoryLoad();
 }
 export function restoreTranscript(id) {
-  const returning = relatedReturnTranscript?.scope === privateInputScope(session)
+  const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
+  const returning = relatedReturnTranscript?.scope === scope
     && relatedReturnTranscript.threadId === id ? relatedReturnTranscript : null;
+  const liveStore = typeof getLiveThreadStore === "function" && scope
+    ? getLiveThreadStore(scope, id, { touch: true }) : null;
+  if (liveStore?.hydrated) {
+    const cachedView = normalizeRelatedView(liveStore.relatedView, id);
+    if ((relatedSessionView?.kind === "side" || cachedView?.kind === "side") && liveStore.sideHistoryVersion !== 1) {
+      if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(scope, id);
+      transcriptCache.remove(session?.device.id, id);
+      if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});
+      return null;
+    }
+    // 命中多会话实时状态池（Per-Thread Live Store）：直接恢复最新纯数据与 DOM 视图池，实现切换会话零加载展示；
+    // 若同时来自子页返回（returning），沿用父页保留的 DOM 节点并采用后台实时同步后的最新数据。
+    const view = returning?.view || (typeof takeLiveThreadView === "function" ? takeLiveThreadView(scope, id) : null);
+    if (returning) {
+      setSelectedModel(returning.selectedModel); setSelectedEffort(returning.selectedEffort);
+      setRelatedReturnTranscript(null);
+    }
+    if (!relatedSessionView && cachedView) {
+      setRelatedSessionView(cachedView);
+      if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
+      syncRelatedSessionLayout();
+    }
+    const restoredTurns = new Map([...liveStore.turns.entries()].filter(([, turn]) => !legacySentDisplayTurn(turn)));
+    setTurns(restoredTurns);
+    if (liveStore.thread?.id === id && typeof setThread === "function") setThread(liveStore.thread);
+    if (claudeThreadId(id) && Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
+      restoreClaudeHistoryOrder(liveStore.claudeOrder);
+    }
+    // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，防止随后触发的静默历史校准被较慢快照回滚。
+    if ((liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
+        && typeof setMessageVersion === "function" && typeof turnVersions !== "undefined"
+        && typeof itemVersions !== "undefined") {
+      const nextVer = setMessageVersion((typeof messageVersion === "number" ? messageVersion : 0) + 1);
+      for (const turnId of liveStore.touchedTurns || []) turnVersions.set(turnId, nextVer);
+      for (const itemKey of liveStore.touchedItems || []) itemVersions.set(itemKey, nextVer);
+      for (const fieldKey of liveStore.touchedFields || []) turnFieldVersions.set(fieldKey, nextVer);
+    }
+    // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
+    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
+    if (view) {
+      for (const [key, value] of view.items) renderedItems.set(key, value);
+      for (const [key, value] of view.groups) renderedTurns.set(key, value);
+      for (const [key, value] of view.activities) renderedActivities.set(key, value);
+    }
+    const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
+    replaceTranscriptEvents(eventsList);
+    setHistoryCursor(liveStore.historyCursor); setHistoryInitialized(true);
+    const snapshot = {
+      turns: [...restoredTurns.values()],
+      transcriptEvents: eventsList,
+      historyCursor: liveStore.historyCursor,
+      recentWindowTurns: liveStore.recentWindowTurns,
+      recentWindowCursor: liveStore.recentWindowCursor,
+      sessionPlan: liveStore.sessionPlan,
+      followMessages: liveStore.followMessages,
+      scrollTop: liveStore.scrollTop,
+      anchor: liveStore.anchor,
+      relatedView: liveStore.relatedView,
+      sideHistoryVersion: liveStore.sideHistoryVersion,
+      ephemeral: liveStore.ephemeral,
+      knownTurnCount: liveStore.knownTurnCount,
+      title: liveStore.thread?.title || returning?.snapshot?.title || "",
+      cwd: liveStore.thread?.cwd || returning?.snapshot?.cwd || "",
+      _fromLiveStore: true,
+      _liveSyncState: liveStore.syncState
+    };
+    setRecentHistoryPage(snapshot);
+    setFollowMessages(liveStore.followMessages);
+    // live 状态无需进入待校准锁，切入后即可立即上翻加载更早历史；stale 状态保留旧画面同时等待静默补拉。
+    setTranscriptChecking(liveStore.syncState !== "live");
+    renderMessages();
+    const root = $("#messages");
+    if (root) {
+      const beforeTop = root.scrollTop;
+      root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
+      const anchor = liveStore.anchor && renderedItems.get(liveStore.anchor.key)?.node;
+      if (!liveStore.followMessages && anchor?.isConnected)
+        root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
+      if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+      setHistoryScrollTop(root.scrollTop);
+      if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+    }
+    return snapshot;
+  }
   const cached = returning?.snapshot || transcriptCache.get(session?.device.id, id);
   if (!cached) return null;
   const cachedView = normalizeRelatedView(cached.relatedView, id);

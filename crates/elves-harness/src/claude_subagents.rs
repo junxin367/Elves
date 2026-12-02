@@ -283,7 +283,9 @@ impl Claude {
                 .ok_or_else(|| error(400, "Claude 子代理历史游标无效"))?,
             _ => return Err(error(400, "Claude 子代理历史游标无效")),
         };
-        let start = end.saturating_sub(10);
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let start = end.saturating_sub(page_limit);
         Ok(
             json!({"ok":true,"threadId":child,"data":turns[start..end].iter().rev().collect::<Vec<_>>(),
             "turnIds":turns.iter().map(|turn| &turn["id"]).collect::<Vec<_>>(),

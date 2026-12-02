@@ -48,6 +48,7 @@ import {
 } from "./history-state.js";
 import { restoreTranscript } from "./history-view.js";
 import { historyPlaceholder, loadHistory, retireMissingEphemeralTranscript } from "./history.js";
+import { getLiveThreadStore, liveThreadMatchesFingerprint, removeLiveThreadStore } from "./live-store.js";
 import {
   relatedReturnTranscript, relatedSelectionVersion, selectedThreadProjectId, selectionController,
   setRelatedReturnTranscript, setRelatedSelectionVersion, setSelectionController,
@@ -209,6 +210,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (!force) rememberTranscript({ retainView: true,
     retainRelatedParent: !!nextRelatedView
       && selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId) });
+  else if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   if (relatedReturnTranscript && id !== relatedReturnTranscript.threadId
       && (nextRelatedView?.openedFromThreadId || nextRelatedView?.parentThreadId) !== relatedReturnTranscript.threadId)
     setRelatedReturnTranscript(null);
@@ -245,6 +247,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   $("#project-select-slot").hidden = true;
   $("#messages").replaceChildren();
   let cached = force || initialSide || preparedView ? null : restoreTranscript(id);
+  const liveHit = cached?._fromLiveStore === true;
+  const liveFresh = liveHit && cached._liveSyncState === "live";
   if (initialSide) {
     rememberThreadDisplay();
     if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
@@ -257,7 +261,12 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     renderMessages();
   } else if (!cached) $("#messages").replaceChildren(historyPlaceholder());
   const readDisplay = !currentThreadDisplay() && nextRelatedView?.kind !== "side";
-  const readTranscript = !force && !initialSide && !preparedView && !cached;
+  // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
+  // 不先闪现 IndexedDB 里的旧轮次；冷启动 SSE 处于 CONNECTING 握手中仍属在线态，仅明确离线或断连时回退持久化快照。
+  const streamConnecting = typeof EventSource !== "undefined" && stream?.readyState === EventSource.CONNECTING;
+  const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false)
+    || (!connected && !streamConnecting);
+  const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
   updateComposer();
   if (closeSidebar) closeMobileSidebar();
   // 用户要求切换会话后有内容就从末尾续写；普通草稿与排队编辑都恢复完成后再定位，同会话刷新不重置选区。
@@ -291,8 +300,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   // 首次点击尚未缓存详情的会话（例如新发现的 Antigravity 会话）时，立即用侧栏摘要补齐 instanceId 与 backend，
   // 避免等待 /api/read/thread 返回前误判实例未启用或延迟加载模型目录。
   if (summary && !currentThreadDisplay()) rememberThreadDisplay(summary, { persist: false });
-  $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || summary?.title || cached?.title || "正在打开会话";
-  $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
+  $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || thread?.title || summary?.title || cached?.title || "正在打开会话";
+  $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(thread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
   if (typeof renderOutcomeMarker === "function")
     renderOutcomeMarker(initialSide || currentThreadDisplay() || summary || cached || null);
   renderSidebar(); updateComposer();
@@ -311,7 +320,9 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   }
   if (initialSide) return;
   if (pageLeaving || document.hidden) return;
-  const latest = loadHistory(false, version);
+  // 命中多会话实时状态池（liveFresh）时已直接呈现最新内容，不再急发 /api/read/history；
+  // 仍静默请求 /api/read/thread 核对占用、只读、未读与 historyFingerprint，仅在指纹不一致或标脏时补拉历史。
+  let latest = liveFresh ? Promise.resolve() : loadHistory(false, version);
   const controller = new AbortController();
   setSelectionController(controller);
   try {
@@ -349,6 +360,27 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     syncEditableMessageMetadata();
     updateComposer(); renderApprovals();
     if (historyInitialized) scheduleMessages();
+    if (liveFresh) {
+      const currentLive = typeof getLiveThreadStore === "function"
+        ? getLiveThreadStore(privateInputScope(session), id) : null;
+      if (currentLive) currentLive.thread = thread;
+      const addedTurns = currentLive
+        ? [...turns.keys()].filter(turnId => !currentLive.turns?.has(turnId)).length : 0;
+      const effectiveStore = currentLive ? {
+        ...currentLive,
+        turns,
+        knownTurnCount: Number.isInteger(currentLive.knownTurnCount)
+          ? currentLive.knownTurnCount + addedTurns : currentLive.knownTurnCount
+      } : null;
+      const matched = typeof liveThreadMatchesFingerprint === "function"
+        ? liveThreadMatchesFingerprint(effectiveStore, result.thread) : null;
+      if (matched !== true || currentLive?.syncState !== "live") {
+        // 补拉前必须开启 transcriptChecking，确保 readHistoryPage 在跨页更新时清理断层旧缓存并重设 nextCursor，
+        // 同时阻止在途上翻请求继续复用过期游标。
+        setTranscriptChecking(true);
+        latest = loadHistory(false, version);
+      }
+    }
     // 用户要求点击进入后立即清除侧栏未读；会话详情已确认后即可提交，
     // 不等待最新历史读取结束，避免必须切换到其他会话才触发蓝点重绘。
     if (!isActiveThread())

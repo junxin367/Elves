@@ -31,6 +31,7 @@ import {
   setHistoryLoadingOlder, setHistoryLoadingTurnId, setHistoryRequest, setThreadRequest,
   syncHistoryButtons, threadRequest
 } from "../conversation/history-state.js";
+import { markLiveThreadStale } from "../conversation/live-store.js";
 import { allReceipts, stopReceiptChecks } from "../conversation/receipt-registry.js";
 import {
   selectionController, setSelectionController, setThreadReadVersion, suppressAutomaticNewChat,
@@ -120,6 +121,8 @@ function openStream({ suppressErrors = false } = {}) {
     clearTimeout(streamRetry); setStreamRetry(null);
     recordRuntimeDiagnostic("stream.open", { phase: "open" });
     setStreamBackoff(1000);
+    // SharedWorker 重新订阅或流重建时不会下发 remote/resync；将后台池统一标脏以确保切回静默校准。
+    if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
     try {
       const refresh = async () => {
         if (!await syncConnectionState(current)) return;
@@ -146,6 +149,7 @@ function openStream({ suppressErrors = false } = {}) {
     if (!isCurrent()) return;
     recordRuntimeDiagnostic("stream.error", { phase: "failure", reason: event?.reason, errorType: event?.name });
     setConnection(false);
+    if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
     if (streamRetry !== null) return;
     const delay = streamBackoff;
     setStreamBackoff(Math.min(streamBackoff * 2, 30000));
@@ -246,6 +250,7 @@ export function suspendPage() {
   retireForegroundReads();
   stopCatalogRefresh();
   stream?.close(); setStream(null);
+  if (typeof markLiveThreadStale === "function") markLiveThreadStale(privateInputScope(session));
   stopConnectionPoll();
   cancelConnectionProbe();
   clearTimeout(streamRetry); setStreamRetry(null);

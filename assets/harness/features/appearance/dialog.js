@@ -18,7 +18,7 @@ import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popu
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
-import { connected, creating, session } from "../../core/state.js";
+import { connected, creating, selectedId, session } from "../../core/state.js";
 import { api } from "../api.js";
 import {
   applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground
@@ -27,12 +27,14 @@ import {
   appearance, appearanceButtonColor, appearanceContrastMax, appearanceContrastMin, appearanceThemeColors, appearanceThemes,
   backgroundOpacityMax, backgroundOpacityMin, conversationWidthMax, conversationWidthMin,
   currentFileReadingFontSize, defaultAppearance, deleteRemoteBackground, fileReadingFontDefault,
-  fileReadingFontMax, fileReadingFontMin, projectThreadLimits, readRemoteBackgroundFile,
+  fileReadingFontMax, fileReadingFontMin, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin,
+  projectThreadLimits, readRemoteBackgroundFile,
   remoteBackground, remoteBackgroundBusy, remoteBackgroundError, remoteBackgroundOperation,
   setAppearance, setRemoteBackground, setRemoteBackgroundBusy, setRemoteBackgroundError,
   setRemoteBackgroundOperation, setSyncAppearanceThemeControls, syncAppearanceThemeControls,
   validFontFamily, writeRemoteBackground
 } from "./theme.js";
+import { pruneLiveThreadStores } from "../conversation/live-store.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { renderSessionInstances } from "../session/instance-catalog.js";
@@ -375,6 +377,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section class="appearance-section"><h4>会话显示</h4><div class="appearance-card">
     <label class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-conversation-width" class="ui-input-unit-field" type="number" inputmode="numeric" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field appearance-thread-limit-field"><span>每个项目显示会话数</span><div id="appearance-project-thread-limit-slot"></div></div>
+    <!-- 用户要求在常规设置中配置快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。 -->
+    <label class="appearance-field appearance-live-cache-field"><span class="appearance-field-copy"><span>快速切换保留会话数</span><small>默认 ${liveThreadCacheDefault} 个，仅保存于当前客户端。已打开会话在后台持续同步最新内容，切换直接显示；执行中会话始终保留。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-live-thread-limit" class="ui-input-unit-field" type="number" inputmode="numeric" min="${liveThreadCacheMin}" max="${liveThreadCacheMax}" step="1" value="${appearance.liveThreadCacheLimit}" aria-label="快速切换保留会话数"><span class="ui-input-unit-suffix" aria-hidden="true">个</span></span></label>
     </div>
     <!-- 用户要求离线缓存提示置于常规页卡片外底部，消除卡片末行多余底边并避免窄屏挤压重试按钮。 -->
     <div id="appearance-cache-state" class="appearance-cache-banner" role="status" hidden></div>
@@ -884,6 +888,18 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const syncAutomaticLightSetting = mountAutomaticThemeLightSetting(find("#appearance-auto-light-setting"));
   find("#appearance-project-thread-limit-slot").append(selectControl("appearance-project-thread-limit", "每个项目显示会话数",
     projectThreadLimits.map(value => ({ value: String(value), label: `${value}个` })), String(appearance.projectThreadLimit)));
+  const liveThreadLimitInput = find("#appearance-live-thread-limit");
+  const liveThreadLimitCopy = liveThreadLimitInput.closest(".appearance-field").firstElementChild;
+  const syncLiveThreadLimit = bindAppearanceNumberValue(liveThreadLimitInput, liveThreadCacheMin, liveThreadCacheMax,
+    () => appearance.liveThreadCacheLimit,
+    value => {
+      appearance.liveThreadCacheLimit = value;
+      applyAppearance(true);
+      pruneLiveThreadStores(privateInputScope(session), selectedId);
+      sync();
+    }, "个",
+    appearanceInputFeedback(liveThreadLimitInput, liveThreadLimitCopy,
+      `请输入 ${liveThreadCacheMin}～${liveThreadCacheMax} 个的整数。`));
   const backgroundAction = find("#appearance-background-action");
   const backgroundOpacityInput = find("#appearance-background-opacity");
   const backgroundOpacityCopy = backgroundOpacityInput.closest(".appearance-field").firstElementChild;
@@ -961,6 +977,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     syncThemePreviews();
     syncAutomaticLightSetting();
     setSelectValue(find("#appearance-project-thread-limit"), String(appearance.projectThreadLimit));
+    syncLiveThreadLimit();
     find("#appearance-project-thread-limit").disabled = !connected || !sharedSettingsWritable(session);
     find("#appearance-conversation-width").disabled = !connected || !sharedSettingsWritable(session);
     const hasBackground = !!remoteBackground.dataUrl;
@@ -1212,7 +1229,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       await deleteRemoteBackground();
       if (operation !== remoteBackgroundOperation) return;
       setRemoteBackground({ dataUrl: "", name: "" });
-      const shared = Object.fromEntries(["conversationWidth", "projectThreadLimit", "sessionTypes", "sessionInstances", "sessionFilter"]
+      const shared = Object.fromEntries(["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"]
         .map(key => [key, appearance[key]]));
       setAppearance({ ...defaultAppearance(appearance.theme), ...shared });
       applyAppearance(true);

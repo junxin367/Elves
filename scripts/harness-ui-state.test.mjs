@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import rawVm from "node:vm";
 import { loadHarnessAppSource } from "./harness-source.mjs";
-import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
+import { createReadCache, createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
 import { createSelectComponent } from "../assets/harness/ui/select.js";
 import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../assets/harness/permissions.js";
 import { menuHorizontalLeft } from "../assets/harness/ui/position.js";
@@ -27084,7 +27084,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.match(dialogJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
   assert.match(namingJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
   assert.match(instanceJs, /from\s+["']\.\.\/\.\.\/ui\/input\.js["']/);
-  assert.equal((dialogJs.match(/data-unit-input="true"/g) || []).length, 5, "常规与外观 5 处带单位数字框均应接入 ui-input-unit");
+  assert.equal((dialogJs.match(/data-unit-input="true"/g) || []).length, 6, "常规与外观 6 处带单位数字框均应接入 ui-input-unit");
   assert.doesNotMatch(dialogJs, /class="appearance-number"/, "常规与外观页不再使用旧的外置单位 appearance-number 包装");
   assert.doesNotMatch(namingJs, /appearance-number conversation-naming-number/, "会话命名页不再使用旧的外置单位包装");
   assert.match(instanceJs, /createUnitInput\(/, "会话实例设置带单位数字框统一调用 createUnitInput");
@@ -30511,4 +30511,482 @@ test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test("常规设置「快速切换保留会话数」：默认 4 个、1～20 钳位、仅本端持久化且恢复默认外观不重置", async () => {
+  const loaded = await loadHarnessAppSource();
+  const disk = storage();
+  const themeCtx = rawVm.createContext({
+    localStorage: disk,
+    matchMedia: () => ({ matches: false }),
+    defaultSharedSettings,
+    sharedSettingsState: { messageMaxWidth: 950, projectThreadLimit: 8 },
+  });
+  const themeApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/appearance/theme.js")}\nreturn { liveThreadCacheDefault, liveThreadCacheMin, liveThreadCacheMax, defaultAppearance, readAppearance, localAppearance, appearance };\n})()`,
+    themeCtx
+  );
+  assert.equal(themeApi.liveThreadCacheDefault, 4);
+  assert.equal(themeApi.liveThreadCacheMin, 1);
+  assert.equal(themeApi.liveThreadCacheMax, 20);
+  assert.equal(themeApi.defaultAppearance().liveThreadCacheLimit, 4);
+  assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 4, "无本地记录时默认保留 4 个会话");
+
+  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 0 }));
+  assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 1, "下限钳位到 1");
+  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 99 }));
+  assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 20, "上限钳位到 20");
+  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: "abc" }));
+  assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 4, "非法值回退默认 4");
+  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 8 }));
+  const parsed = themeApi.readAppearance();
+  assert.equal(parsed.liveThreadCacheLimit, 8);
+  assert.equal(themeApi.localAppearance(parsed).liveThreadCacheLimit, 8, "应写入本端持久化外观对象");
+
+  // 校验常规设置 DOM 与事件契约：位于常规页“会话显示”分组、带单位“个”、恢复默认外观不重置且调整立即修剪状态池
+  const dialogJs = await readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
+  assert.match(dialogJs, /id="appearance-live-thread-limit"/);
+  assert.match(dialogJs, /快速切换保留会话数/);
+  assert.match(dialogJs, /pruneLiveThreadStores\(privateInputScope\(session\), selectedId\)/);
+  assert.match(dialogJs, /["']liveThreadCacheLimit["']/, "恢复默认外观保留列表应包含常规设置中的快速切换保留会话数");
+});
+
+test("多会话实时状态池（live-store + live-ingest）：后台三端事件纯数据同步、执行中永不淘汰、精确空闲 LRU、事件隔离与抗盲区指纹", async () => {
+  const loaded = await loadHarnessAppSource();
+  const seenEnrichMaps = [];
+  const ctx = rawVm.createContext({
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4,
+    liveThreadCacheMin: 1,
+    liveThreadCacheMax: 20,
+    completedItem: item => !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
+    normalizeDisplayedTurnItems: items => Array.isArray(items) ? items : [],
+    normalizeDisplayedUserMessage: item => item,
+    enrichTurnTranscriptEvents: (turn, eventsMap) => { seenEnrichMaps.push(eventsMap); return turn; },
+    mergeItemProjection: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
+    mergeTranscriptEventEntry: (targetMap, entry) => {
+      if (!targetMap || typeof entry?.turnId !== "string" || typeof entry?.item?.id !== "string") return false;
+      if (!["contextCompaction", "modelChanged"].includes(entry.item.type)) return false;
+      targetMap.set(`${entry.turnId}:${entry.item.id}`, { turnId: entry.turnId, item: entry.item, beforeItemId: entry.beforeItemId ?? null });
+      return true;
+    },
+  });
+  const live = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\n${loaded.moduleText("features/conversation/live-ingest.js")}\nreturn { currentLiveThreadLimit, isLiveStoreActive, pruneLiveThreadStores, getLiveThreadStore, putLiveThreadStore, takeLiveThreadView, markLiveThreadStale, removeLiveThreadStore, clearLiveThreadStores, liveThreadStoreCount, liveThreadMatchesFingerprint, preserveUnchangedHistoryItems, ingestBackgroundThreadEvent };\n})()`,
+    ctx
+  );
+
+  const scope = "device-1:100";
+  let disposed = [];
+  const makeView = id => ({
+    items: new Map([[`${id}:item`, { node: { messageActionBinding: { dispose() { disposed.push(id); } } } }]]),
+    groups: new Map(),
+    activities: new Map(),
+  });
+
+  // 1) 存入 4 个空闲 + 2 个执行中（总计 6 个）：执行中会话永不淘汰，空闲会话刚好达到上限 4
+  for (const id of ["idle-1", "idle-2", "idle-3", "idle-4"]) {
+    live.putLiveThreadStore(scope, id, {
+      thread: { id, title: id, status: { type: "idle" } },
+      turns: [{ id: `t-${id}`, status: "completed", items: [{ id: `m-${id}`, type: "agentMessage", status: "completed", text: "ok" }] }],
+      view: makeView(id),
+      active: false,
+      knownTurnCount: 1,
+    }, { protectedThreadId: id });
+  }
+  for (const id of ["agy-run-1", "codex-run-2"]) {
+    live.putLiveThreadStore(scope, id, {
+      thread: { id, title: id, status: { type: "active" } },
+      turns: [{ id: `t-${id}`, status: "inProgress", items: [{ id: `u-${id}`, type: "userMessage", status: "completed", content: [{ type: "text", text: "run" }] }] }],
+      view: makeView(id),
+      active: true,
+      knownTurnCount: 1,
+    }, { protectedThreadId: id });
+  }
+  assert.equal(live.liveThreadStoreCount(scope), 6, "4 空闲 + 2 执行中应全部保留");
+  assert.deepEqual(disposed, []);
+
+  // 2) 再存入第 5 个空闲会话（且 protectedThreadId = idle-5 在池中）：必须精确保留 4 个空闲（而非 5 个），淘汰最旧的 idle-1
+  live.putLiveThreadStore(scope, "idle-5", {
+    thread: { id: "idle-5", title: "idle-5", status: { type: "idle" } },
+    turns: [{ id: "t-idle-5", status: "completed", items: [] }],
+    view: makeView("idle-5"),
+    active: false,
+    knownTurnCount: 1,
+  }, { protectedThreadId: "idle-5" });
+  assert.equal(live.getLiveThreadStore(scope, "idle-1"), null, "最旧空闲会话应被精确 LRU 淘汰");
+  assert.deepEqual(disposed, ["idle-1"], "淘汰时必须释放旧视图的 messageActionBinding");
+  assert.ok(live.getLiveThreadStore(scope, "agy-run-1"), "后台执行中的 AGY 会话绝不能被淘汰");
+  assert.ok(live.getLiveThreadStore(scope, "codex-run-2"), "后台执行中的 Codex 会话绝不能被淘汰");
+
+  // 3) 调低常规设置上限为 2 并以池内 idle-5 作为 protectedThreadId 修剪：空闲总数精确缩至 2（idle-4, idle-5）
+  ctx.appearance.liveThreadCacheLimit = 2;
+  live.pruneLiveThreadStores(scope, "idle-5");
+  assert.equal(live.getLiveThreadStore(scope, "idle-2"), null);
+  assert.equal(live.getLiveThreadStore(scope, "idle-3"), null);
+  assert.ok(live.getLiveThreadStore(scope, "idle-4"));
+  assert.ok(live.getLiveThreadStore(scope, "idle-5"));
+  assert.ok(live.getLiveThreadStore(scope, "agy-run-1"));
+  assert.ok(live.getLiveThreadStore(scope, "codex-run-2"));
+
+  // 4) 后台 AGY 会话接收事件必须使用自身 store.transcriptEvents（绝不读前台全局），先 item/started 后 delta 保持 live
+  seenEnrichMaps.length = 0;
+  assert.equal(live.ingestBackgroundThreadEvent(scope, { method: "item/started" }, {
+    threadId: "agy-run-1", turnId: "t-agy-run-1",
+    item: { id: "r-1", type: "reasoning", status: "inProgress", summary: [] }
+  }, { selectedId: "idle-5" }), true);
+  live.ingestBackgroundThreadEvent(scope, { method: "item/reasoning/summaryTextDelta" }, {
+    threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "r-1", summaryIndex: 0, delta: "正在深度分析..."
+  }, { selectedId: "idle-5" });
+  live.ingestBackgroundThreadEvent(scope, { method: "item/started" }, {
+    threadId: "agy-run-1", turnId: "t-agy-run-1",
+    item: { id: "a-1", type: "agentMessage", status: "inProgress", text: "" }
+  }, { selectedId: "idle-5" });
+  live.ingestBackgroundThreadEvent(scope, { method: "item/agentMessage/delta" }, {
+    threadId: "agy-run-1", turnId: "t-agy-run-1", itemId: "a-1", delta: "最新回复内容"
+  }, { selectedId: "idle-5" });
+  const runningStore = live.getLiveThreadStore(scope, "agy-run-1");
+  assert.equal(seenEnrichMaps.at(-1), runningStore.transcriptEvents, "后台事件投影必须传入该会话独立的 store.transcriptEvents");
+  assert.equal(runningStore.syncState, "live");
+  assert.equal(runningStore.touchedItems.has("t-agy-run-1:a-1"), true, "后台修改的条目应记录到 touchedItems 供恢复版本保护");
+
+  // 5) 抗盲区指纹核对：流式 UTF-16 长度增长、并发非末条完成、自动压缩、子代理终态变化、Codex 分页 truncatable
+  assert.equal(live.liveThreadMatchesFingerprint(runningStore, {
+    historyFingerprint: {
+      turnCount: 1, latestTurnId: "t-agy-run-1", latestTurnStatus: "inProgress",
+      latestItemCount: 3, latestItemId: "a-1", latestItemStatus: "inProgress",
+      incompleteItemCount: 2, latestItemContentLen: "最新回复内容".length, checkpointCount: 0, truncatable: false
+    }
+  }), true, "完全一致时指纹应命中");
+  assert.equal(live.liveThreadMatchesFingerprint(runningStore, {
+    historyFingerprint: {
+      turnCount: 1, latestTurnId: "t-agy-run-1", latestTurnStatus: "inProgress",
+      latestItemCount: 3, latestItemId: "a-1", latestItemStatus: "inProgress",
+      incompleteItemCount: 2, latestItemContentLen: "最新回复内容（还有更多）".length, checkpointCount: 0, truncatable: false
+    }
+  }), false, "同条 inProgress 流式文本更长时必须判失配触发静默补拉");
+  assert.equal(live.liveThreadMatchesFingerprint(runningStore, {
+    historyFingerprint: {
+      turnCount: 1, latestTurnId: "t-agy-run-1", latestTurnStatus: "inProgress",
+      latestItemCount: 3, latestItemId: "a-1", latestItemStatus: "inProgress",
+      incompleteItemCount: 1, latestItemContentLen: "最新回复内容".length, checkpointCount: 0, truncatable: false
+    }
+  }), false, "非末条并发条目已完成（incompleteItemCount 减少）时必须判失配");
+  assert.equal(live.liveThreadMatchesFingerprint(runningStore, {
+    historyFingerprint: {
+      turnCount: 1, latestTurnId: "t-agy-run-1", latestTurnStatus: "inProgress",
+      latestItemCount: 3, latestItemId: "a-1", latestItemStatus: "inProgress",
+      incompleteItemCount: 2, latestItemContentLen: "最新回复内容".length, checkpointCount: 1, truncatable: false
+    }
+  }), false, "服务端出现新增自动压缩检查点时必须判失配");
+  assert.equal(live.liveThreadMatchesFingerprint(runningStore, {
+    historyFingerprint: {
+      turnCount: null, latestTurnId: "t-agy-run-1", latestTurnStatus: "inProgress",
+      latestItemCount: 80, latestItemId: "a-1", latestItemStatus: "inProgress",
+      incompleteItemCount: 2, latestItemContentLen: "最新回复内容".length, checkpointCount: 0, truncatable: true
+    }
+  }), true, "Codex 超 40 项分页轮次（truncatable=true）不得因总数差误判假阴性");
+
+  // 6) 漏收 item/started 直接收到 delta 必须标 stale；turn/completed 完成后标 stale 并自动 touch 居最新位
+  live.ingestBackgroundThreadEvent(scope, { method: "item/agentMessage/delta" }, {
+    threadId: "codex-run-2", turnId: "t-codex-run-2", itemId: "missing-start-item", delta: "后半段"
+  }, { selectedId: "idle-5" });
+  assert.equal(live.getLiveThreadStore(scope, "codex-run-2").syncState, "stale", "后台漏收 item/started 的残缺 delta 必须标记 stale");
+
+  live.ingestBackgroundThreadEvent(scope, { method: "turn/completed" }, {
+    threadId: "agy-run-1", turnId: "t-agy-run-1",
+    turn: { id: "t-agy-run-1", status: "completed", items: [{ id: "a-1", type: "agentMessage", status: "completed", text: "最新回复内容" }] }
+  }, { selectedId: "idle-5" });
+  const agyDone = live.getLiveThreadStore(scope, "agy-run-1");
+  assert.ok(agyDone, "刚在后台完成任务的会话应置为最新 LRU 位而不被立刻淘汰");
+  assert.equal(agyDone.syncState, "stale", "后台 turn/completed 后应标 stale 以在切回时静默补齐编辑与附件元数据");
+  assert.equal(live.getLiveThreadStore(scope, "idle-4"), null, "旧空闲会话应让位给刚完成任务的后台会话");
+
+  // 7) 后台事件缺口验证：asyncQuestions 与 blocking requests 互不抹除，Claude preview 单调防倒退，plan 防乱序
+  live.ingestBackgroundThreadEvent(scope, { method: "remote/asyncQuestionsChanged" }, {
+    threadId: "codex-run-2", requests: [{ id: "aq-1", method: "remote/requestUserInputAsync" }]
+  }, { selectedId: "idle-5" });
+  live.ingestBackgroundThreadEvent(scope, { method: "remote/requestsChanged" }, {
+    threadId: "codex-run-2", requests: [{ id: "bk-1", method: "item/fileChange/requestApproval" }], requestsEpoch: "e1", requestsRevision: 2
+  }, { selectedId: "idle-5" });
+  assert.deepEqual(
+    Array.from(live.getLiveThreadStore(scope, "codex-run-2").thread.requests, r => r.id),
+    ["bk-1", "aq-1"],
+    "remote/requestsChanged 不得抹掉共存的异步提问"
+  );
+
+  const claudeId = "claude-00000000-0000-4000-8000-000000000009";
+  live.putLiveThreadStore(scope, claudeId, {
+    thread: { id: claudeId, title: "Claude", status: { type: "active" } },
+    turns: [{ id: "ct-1", status: "inProgress", _nativeUserId: "u1", _process: "p1", _nativePreviewBasis: "a".repeat(64), items: [] }],
+    active: true,
+    knownTurnCount: 1,
+  }, { protectedThreadId: "idle-5" });
+  live.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
+    threadId: claudeId, preview: true,
+    thread: { id: claudeId, status: { type: "active" } },
+    turns: [{ id: "ct-1", status: "inProgress", _nativeUserId: "u1", _process: "p1", _nativePreviewBasis: "a".repeat(64),
+      items: [{ id: "native-live-u1", type: "agentMessage", _nativePreview: true, text: "Claude 流式预览更长内容" }] }]
+  }, { selectedId: "idle-5" });
+  live.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
+    threadId: claudeId, preview: true,
+    thread: { id: claudeId, status: { type: "active" } },
+    turns: [{ id: "ct-1", status: "inProgress", _nativeUserId: "u1", _process: "p1", _nativePreviewBasis: "a".repeat(64),
+      items: [{ id: "native-live-u1", type: "agentMessage", _nativePreview: true, text: "Claude 流式" }] }]
+  }, { selectedId: "idle-5" });
+  assert.equal(live.getLiveThreadStore(scope, claudeId).turns.get("ct-1").items[0].text, "Claude 流式预览更长内容", "乱序短预览不得覆盖较长实时预览");
+
+  // 8) 定稿条目对象引用复用
+  const oldDone = { id: "m1", type: "agentMessage", status: "completed", text: "unchanged" };
+  const oldLive = { id: "m2", type: "agentMessage", status: "inProgress", text: "streaming" };
+  const prevMap = new Map([["m1", oldDone], ["m2", oldLive]]);
+  const incomingDone = { id: "m1", type: "agentMessage", status: "completed", text: "unchanged" };
+  const incomingLive = { id: "m2", type: "agentMessage", status: "inProgress", text: "streaming" };
+  const preserved = live.preserveUnchangedHistoryItems(prevMap, [incomingDone, incomingLive]);
+  assert.equal(preserved[0], oldDone, "内容未变的定稿条目应复用原对象引用，避免重建旧 DOM/Markdown");
+  assert.equal(preserved[1], incomingLive, "进行中的流式条目不强制复旧引用");
+});
+
+test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪旧快照、真实指纹联调与失配补拉开启 transcriptChecking", async () => {
+  const loaded = await loadHarnessAppSource();
+  const h = sideCreationNavigationHarness(), { context } = h;
+  const liveCtx = rawVm.createContext({
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+    completedItem: item => !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
+  });
+  const realLive = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\nreturn { getLiveThreadStore, putLiveThreadStore, takeLiveThreadView, markLiveThreadStale, removeLiveThreadStore, liveThreadMatchesFingerprint };\n})()`,
+    liveCtx
+  );
+
+  const scopeOf = s => context.privateInputScope(s);
+  const cacheCalls = [], historyCalls = [], threadCalls = [], checkingAtHistoryLoad = [];
+  let placeholderCount = 0;
+  let nextThreadResponse = null;
+
+  Object.assign(context, {
+    EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+    stream: { readyState: 1 },
+    readScope: scopeOf(context.session),
+    threadEphemeralState: () => false,
+    persistentThreadDisplayAllowed: () => true,
+    optionalCachedRead: task => task,
+    notifiedQueue: null, notifiedQueueEdits: null, isMissingThreadError: () => false,
+    historyPlaceholder: () => { placeholderCount++; return { tag: "div", className: "empty-conversation" }; },
+    loadHistory: async (_older, _version) => {
+      historyCalls.push(context.selectedId);
+      checkingAtHistoryLoad.push(context.transcriptChecking);
+    },
+    api: async (path, payload) => {
+      if (path === "/api/read/thread") {
+        threadCalls.push(payload.threadId);
+        return typeof nextThreadResponse === "function" ? nextThreadResponse(payload.threadId) : { thread: { id: payload.threadId, title: payload.threadId } };
+      }
+      return {};
+    },
+    readCache: {
+      get: async (_owner, kind, id) => {
+        cacheCalls.push([kind, id]);
+        if (kind === "transcript") {
+          return { turns: [{ id: "old-idb-turn", status: "completed", items: [{ id: "old-item", type: "agentMessage", status: "completed", text: "旧两轮内容" }] }], transcriptEvents: [], historyCursor: null, followMessages: true };
+        }
+        return null;
+      },
+      remove: async () => {},
+    },
+    transcriptCache: {
+      _map: new Map(),
+      put(_dev, id, snap) { this._map.set(id, snap); },
+      get(_dev, id) { return this._map.get(id) || null; },
+      takeView() { return null; },
+      remove(_dev, id) { this._map.delete(id); },
+    },
+    getLiveThreadStore: realLive.getLiveThreadStore,
+    takeLiveThreadView: realLive.takeLiveThreadView,
+    removeLiveThreadStore: realLive.removeLiveThreadStore,
+    liveThreadMatchesFingerprint: realLive.liveThreadMatchesFingerprint,
+    setTurns: next => { context.turns = next; },
+    setThread: next => { context.thread = next; },
+    setSessionPlan() {}, setHistoryCursor() {}, setHistoryInitialized: v => { context.historyInitialized = v; },
+    setRecentHistoryPage() {}, setFollowMessages() {}, setTranscriptChecking: v => { context.transcriptChecking = v; },
+    setHistoryScrollTop() {}, claudeThreadId: id => id.startsWith("claude-"),
+    renderedItems: new Map(), renderedTurns: new Map(), renderedActivities: new Map(),
+    turnFieldVersions: new Map(), turnVersions: new Map(), itemVersions: new Map(),
+    setMessageVersion: v => { context.messageVersion = v; return v; },
+    replaceTranscriptEvents() {}, renderMessages() {},
+  });
+  rawVm.runInContext(
+    loaded.section("function legacySentDisplayTurn(", "let historyC") + "\n" + loaded.section("function restoreTranscript("),
+    context
+  );
+
+  // 场景 1：冷启动在线（刚 openStream，SSE 处于 CONNECTING 态、connected 仍为 false）——必须跳过 IndexedDB transcript，绝不闪旧两轮
+  context.connected = false;
+  context.stream = { readyState: 0 };
+  nextThreadResponse = id => ({ thread: { id, title: "冷启动首读会话" } });
+  await context.selectThread("cold-start-online");
+  assert.equal(placeholderCount, 1, "冷启动首次在线阅读应直接显示加载占位");
+  assert.equal(cacheCalls.some(([kind]) => kind === "transcript"), false, "冷启动 SSE CONNECTING 在线态不得从 IndexedDB 读取旧正文");
+  assert.deepEqual(historyCalls, ["cold-start-online"]);
+  assert.deepEqual(threadCalls, ["cold-start-online"]);
+
+  // 场景 1b：校验 restoreReadViews 源码不再预灌 transcript 到 transcriptCache
+  const threadDisplayJs = await readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8");
+  assert.doesNotMatch(threadDisplayJs, /readCache\.get\(scope,\s*"transcript"/, "restoreReadViews 不得在线预读 transcript 造成重启首读闪烁");
+
+  // 场景 2：真正离线（connected=false 且 stream 已 CLOSED/null）——保留 IndexedDB 正文回退
+  cacheCalls.length = 0; historyCalls.length = 0; threadCalls.length = 0; placeholderCount = 0;
+  context.connected = false;
+  context.stream = { readyState: 2 };
+  await context.selectThread("first-offline");
+  assert.equal(cacheCalls.some(([kind, id]) => kind === "transcript" && id === "first-offline"), true, "离线首读应保留 IndexedDB 正文回退");
+
+  // 场景 3：命中 live 状态池且真实指纹完全一致——零占位、零 /api/read/history、仅静默 /api/read/thread
+  cacheCalls.length = 0; historyCalls.length = 0; threadCalls.length = 0; checkingAtHistoryLoad.length = 0; placeholderCount = 0;
+  context.connected = true;
+  context.stream = { readyState: 1 };
+  const scope = scopeOf(context.session);
+  const liveTurn = { id: "turn-latest", status: "inProgress", items: [{ id: "item-thinking", type: "reasoning", status: "inProgress", summary: ["思考中"] }] };
+  realLive.putLiveThreadStore(scope, "agy-live", {
+    thread: { id: "agy-live", title: "AGY 执行中", status: { type: "active" } },
+    turns: [liveTurn],
+    active: true,
+    knownTurnCount: 1,
+    syncState: "live",
+  });
+  nextThreadResponse = id => ({
+    thread: {
+      id, title: "AGY 执行中", status: { type: "active" },
+      historyFingerprint: {
+        turnCount: 1, latestTurnId: "turn-latest", latestTurnStatus: "inProgress",
+        latestItemCount: 1, latestItemId: "item-thinking", latestItemStatus: "inProgress",
+        incompleteItemCount: 1, latestItemContentLen: "思考中".length, checkpointCount: 0, truncatable: false
+      }
+    }
+  });
+  await context.selectThread("agy-live");
+  assert.equal(placeholderCount, 0, "命中 live 状态池切会话不得闪烁加载中占位");
+  assert.deepEqual(threadCalls, ["agy-live"], "仍应静默发起 /api/read/thread 核对状态与指纹");
+  assert.deepEqual(historyCalls, [], "真实指纹一致时应彻底免发 /api/read/history");
+  assert.equal(context.turns.get("turn-latest"), liveTurn);
+  assert.equal(context.transcriptChecking, false, "live 会话切回后不锁分页状态");
+
+  // 场景 4：命中 live 状态池但真实指纹失配——不闪加载中、触发静默补拉且补拉前已置 transcriptChecking = true 防止跨页历史断层
+  historyCalls.length = 0; threadCalls.length = 0; checkingAtHistoryLoad.length = 0; placeholderCount = 0;
+  nextThreadResponse = id => ({
+    thread: {
+      id, title: "AGY 执行中", status: { type: "idle" },
+      historyFingerprint: {
+        turnCount: 8, latestTurnId: "turn-8", latestTurnStatus: "completed",
+        latestItemCount: 2, latestItemId: "item-new-reply", latestItemStatus: "completed",
+        incompleteItemCount: 0, latestItemContentLen: 10, checkpointCount: 0, truncatable: false
+      }
+    }
+  });
+  context.selectedId = "other";
+  await context.selectThread("agy-live");
+  assert.equal(placeholderCount, 0, "指纹失配仍保持当前内容不闪加载中");
+  assert.deepEqual(historyCalls, ["agy-live"], "指纹失配时自动静默补拉历史");
+  assert.deepEqual(checkingAtHistoryLoad, [true], "指纹失配发起补拉前必须置 transcriptChecking = true 以防跨页断层与游标冻结");
+
+  // 场景 5：stale 状态池（断线重连后）——保持现有内容不回退加载中，同时并发补拉历史
+  historyCalls.length = 0; threadCalls.length = 0; checkingAtHistoryLoad.length = 0; placeholderCount = 0;
+  realLive.markLiveThreadStale(scope, "agy-live");
+  context.selectedId = "other";
+  await context.selectThread("agy-live");
+  assert.equal(placeholderCount, 0, "stale 会话切回仍先展示原画面不清空回加载中");
+  assert.deepEqual(historyCalls, ["agy-live"], "stale 会话切回立即触发后台补拉历史");
+  assert.deepEqual(checkingAtHistoryLoad, [true]);
+});
+
+test("readCache.get 走 readonly 事务不阻塞于不相关慢 put()，且严格保障 Read-Your-Own-Writes 与条件过期清理", async () => {
+  // 1) 验证 createReadCache.get 走 readonly 事务 + 删后不复活 + 写后立即可读 + 过期清理不误删新写入
+  const stores = { records: new Map(), meta: new Map() };
+  const modes = [];
+  let holdPutFinish = null;
+  let fakeNow = 1_000_000;
+  const fakeDb = {
+    objectStoreNames: { contains: () => true },
+    transaction(_names, mode) {
+      modes.push(mode);
+      let pendingReqs = 0, settled = false;
+      const gate = mode === "readwrite" && holdPutFinish ? (() => { const g = holdPutFinish; holdPutFinish = null; return g; })() : null;
+      const tryComplete = () => {
+        if (settled || pendingReqs > 0) return;
+        const finish = () => {
+          if (settled || pendingReqs > 0) return;
+          settled = true;
+          tx.oncomplete?.();
+        };
+        if (gate) gate.then(() => queueMicrotask(finish));
+        else queueMicrotask(finish);
+      };
+      const tx = {
+        oncomplete: null, onerror: null, onabort: null,
+        abort() { if (settled) return; settled = true; queueMicrotask(() => tx.onabort?.()); },
+        objectStore(name) {
+          const map = stores[name];
+          return {
+            get(key) {
+              const req = { result: map.get(key), onsuccess: null };
+              pendingReqs++;
+              queueMicrotask(() => {
+                req.onsuccess?.();
+                pendingReqs--;
+                tryComplete();
+              });
+              return req;
+            },
+            put(value, key) {
+              map.set(key, value);
+              return {};
+            },
+            delete(key) { map.delete(key); return {}; },
+            clear() { map.clear(); return {}; },
+          };
+        }
+      };
+      queueMicrotask(tryComplete);
+      return tx;
+    }
+  };
+  const fakeIdb = {
+    open() {
+      const req = { result: fakeDb, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    }
+  };
+  const cache = createReadCache({ indexedDB: fakeIdb, now: () => fakeNow });
+  await cache.activate("scope-a");
+  await cache.put("scope-a", "thread", "t-1", { id: "t-1", title: "缓存标题" });
+
+  // 挂起不相关 key 的 put()，验证并发 get("t-1") 走 readonly 事务立即可读
+  const putGate = deferred();
+  holdPutFinish = putGate.promise;
+  const slowPut = cache.put("scope-a", "transcript", "t-big", { turns: [{ id: "1" }] });
+  const got = await cache.get("scope-a", "thread", "t-1");
+  assert.deepEqual(got, { id: "t-1", title: "缓存标题" }, "get() 必须在慢 put() 尚未提交时立即完成读取");
+  assert.equal(modes.at(-1), "readonly", "get() 必须使用 readonly 事务");
+  // 同 key 挂起中的 put() 应立即可读（Read-Your-Own-Writes）
+  assert.deepEqual(await cache.get("scope-a", "transcript", "t-big"), { turns: [{ id: "1" }] }, "在途 put() 的同 key 读取必须立即返回最新写入");
+  // 删后立刻读不得复活旧缓存（例如 remote/threadReverted 紧跟 selectThread）
+  const pendingDelete = cache.remove("scope-a", "thread", "t-1");
+  assert.equal(await cache.get("scope-a", "thread", "t-1"), null, "在途 remove() 期间同 key 读取必须返回 null，禁止复活旧缓存");
+  putGate.resolve();
+  await slowPut;
+  await pendingDelete;
+
+  // 过期记录触发的后台清理不得误删并发新写入的新鲜数据
+  await cache.put("scope-a", "thread", "t-exp", { id: "t-exp", v: 1 }, { maxAge: 100 });
+  fakeNow += 200;
+  const expiredRead = await cache.get("scope-a", "thread", "t-exp");
+  assert.equal(expiredRead, null);
+  await cache.put("scope-a", "thread", "t-exp", { id: "t-exp", v: 2 }, { maxAge: 10_000 });
+  assert.deepEqual(await cache.get("scope-a", "thread", "t-exp"), { id: "t-exp", v: 2 }, "条件清理不得误删并发新写入的新鲜数据");
+
+  // 2) 校验 history.js 中 AGY/Claude 首屏最新页默认携带 limit: 4
+  const historyJs = await readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8");
+  assert.match(historyJs, /antigravityThreadId\(id\)[\s\S]*?claudeThreadId\(id\)[\s\S]*?limit:\s*4/);
 });

@@ -463,11 +463,43 @@ impl CodexHarness {
         thread["editHistoryHead"] = super::message_edit::history_head(latest.as_ref());
         thread["messageEditReady"] =
             json!(latest.is_some() && self.message_edit_ready(id, &thread).await);
-        self.projection
-            .lock()
-            .await
-            .decorate_compaction(id, &mut thread);
+        let latest_turn_id = latest
+            .as_ref()
+            .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
+            .and_then(Value::as_str);
+        let has_unpersisted = {
+            let proj = self.projection.lock().await;
+            proj.decorate_compaction(id, &mut thread);
+            proj.has_unpersisted_latest_turn(id, latest_turn_id)
+        };
         thread["editableMessage"] = Value::Null;
+        // 对齐 history() 的 normalize_history_turn 归一化后构造轻量指纹；
+        // 当存在尚未落盘的投影轮次（活跃计划/压缩记录）时置 null，由前端静默补拉历史确保一致；
+        // 当末轮为非执行中且条目超过单页上限（40 条）时标 truncatable=true，避免前端分页轮次误判失配。
+        thread["historyFingerprint"] = if has_unpersisted {
+            Value::Null
+        } else {
+            let normalized_latest = latest
+                .as_ref()
+                .map(|turn| crate::service_history::normalize_history_turn(turn.clone()));
+            let truncatable = normalized_latest.as_ref().is_some_and(|turn| {
+                let running = matches!(
+                    turn["status"]
+                        .as_str()
+                        .or_else(|| turn["status"]["type"].as_str()),
+                    Some("inProgress" | "active" | "running")
+                );
+                !running
+                    && turn["items"]
+                        .as_array()
+                        .is_some_and(|items| items.len() > HISTORY_ITEM_PAGE_LIMIT)
+            });
+            crate::service_history::build_history_fingerprint(
+                None,
+                normalized_latest.as_ref(),
+                truncatable,
+            )
+        };
         if let Some(turn) = &latest {
             let turn_id = turn
                 .get("id")

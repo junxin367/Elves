@@ -581,6 +581,20 @@ impl Projection {
         self.compaction_records.iter().rev().find(|r|r.thread_id==id && r.turn_id==turn && r.item["id"]==item).map(|r|&r.item)
     }
 
+    /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录轮次；
+    /// 若存在，则 `/api/read/thread` 不应给出可能误跳过 `/api/read/history` 的指纹。
+    pub(crate) fn has_unpersisted_latest_turn(&self, id: &str, latest_turn_id: Option<&str>) -> bool {
+        if let Some(active_turn_id) = self.active.get(id)
+            && self.plans.contains_key(&(id.to_owned(), active_turn_id.clone()))
+            && latest_turn_id != Some(active_turn_id.as_str())
+        {
+            return true;
+        }
+        self.compaction_records
+            .iter()
+            .any(|record| record.thread_id == id && latest_turn_id != Some(record.turn_id.as_str()))
+    }
+
     pub fn history(&self, id: &str, mut history: Value, latest: bool) -> Value {
         let mut events = history["transcriptEvents"]
             .as_array()

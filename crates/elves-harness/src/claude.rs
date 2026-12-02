@@ -243,6 +243,17 @@ fn claude_backend() -> String {
     "claude".into()
 }
 
+/// 判断 Claude 轮次内单条消息是否对前端可见：与 `displayed_turn()` 和 `detail_authorized` 的
+/// `historyFingerprint` 共用同一过滤谓词，确保隐藏控制类 `claudeTaskNotification` 不会导致指纹假阴性。
+fn is_displayed_claude_item(item: &Value) -> bool {
+    item["type"] != "claudeTaskNotification"
+        || item["statusOnly"] != true
+            && (item["kind"] == "schedule"
+                || item["kind"] == "monitor"
+                    && item["status"].is_null()
+                    && item["event"].is_string())
+}
+
 impl Conversation {
     fn apply_native_settings(&mut self, settings: &Value) {
         if !settings.is_object() {
@@ -279,10 +290,8 @@ impl Conversation {
             fields.remove("_claudeTaskSeed");
         }
         if let Some(items) = value["items"].as_array_mut() {
-            // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取和共享推送走同一出口。
-            items.retain(|item| item["type"] != "claudeTaskNotification"
-                || item["statusOnly"] != true && (item["kind"] == "schedule"
-                    || item["kind"] == "monitor" && item["status"].is_null() && item["event"].is_string()));
+            // 原始控制记录用于轮次归属，不是可见续跑证据；历史读取、共享推送和指纹计算走同一过滤谓词。
+            items.retain(is_displayed_claude_item);
             for item in items
                 .iter_mut()
                 .filter(|item| item["type"] == "userMessage")
@@ -1878,6 +1887,20 @@ impl Claude {
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
+        // 按与 displayed_turn() 一致的可见条目谓词过滤（不含瞬态 live_preview）构造历史校验指纹，
+        // 避免隐藏控制类 claudeTaskNotification 引发假阴性误重拉。
+        let latest_projected = c.turns.last().map(|turn| {
+            let mut filtered = turn.clone();
+            if let Some(items) = filtered["items"].as_array_mut() {
+                items.retain(is_displayed_claude_item);
+            }
+            filtered
+        });
+        thread["historyFingerprint"] = crate::service_history::build_history_fingerprint(
+            Some(c.turns.len()),
+            latest_projected.as_ref(),
+            false,
+        );
         // 用户要求参考 Codex：会话被别的应用持有时输入区原位提示“已在另一个应用中打开”，并只读保护所有输入入口；
         // 草稿和排队消息不清理。核对失败（例如 WSL 暂时不可用）不能挡住历史读取，发送时会再次核对。
         let holders = self.external_holders(&c).await.unwrap_or_default();
@@ -2021,7 +2044,10 @@ impl Claude {
                 .ok_or_else(|| error(400, "Claude 历史游标无效"))?,
             _ => return Err(error(400, "Claude 历史游标无效")),
         };
-        let start = end.saturating_sub(10);
+        // 支持前端首屏按更轻分页（如 limit=4）拉取，未传 limit 保持默认 10 轮兼容旧调用与测试；非法值返回 400。
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let start = end.saturating_sub(page_limit);
         let turns: Vec<_> = c.turns[start..end]
             .iter()
             .rev()
@@ -7347,6 +7373,42 @@ mod tests {
         let id = sidebar["recent"][0]["id"].as_str().unwrap();
         let detail = service.detail(id).await.unwrap();
         assert_eq!(detail["thread"]["nativeId"], native);
+        assert_eq!(detail["thread"]["historyFingerprint"]["turnCount"], 29);
+        assert_eq!(
+            detail["thread"]["historyFingerprint"]["latestTurnStatus"],
+            "completed"
+        );
+        assert!(
+            detail["thread"]["historyFingerprint"]["latestTurnId"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "detail 应返回最新轮次 ID 指纹供前端静默校验"
+        );
+        assert!(
+            detail["thread"]["historyFingerprint"]["latestItemCount"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2
+        );
+        // 支持前端首屏按 limit=4 轻量分页且游标准确衔接，非法 limit=0 返回 400
+        let light_page = service
+            .history(&json!({"threadId":id,"cursor":Value::Null,"limit":4}))
+            .await
+            .unwrap();
+        assert_eq!(light_page["data"].as_array().unwrap().len(), 4);
+        assert_eq!(light_page["nextCursor"], "25");
+        assert!(
+            service
+                .history(&json!({"threadId":id,"cursor":Value::Null,"limit":0}))
+                .await
+                .is_err(),
+            "Claude 历史分页 limit=0 应返回 400"
+        );
+        assert_eq!(
+            detail["thread"]["historyFingerprint"]["latestItemCount"],
+            light_page["data"][0]["items"].as_array().unwrap().len(),
+            "detail 指纹可见条目数须与 history_authorized displayed_turn 完全一致"
+        );
         assert!(
             detail["thread"].get("nativeJobId").is_none(),
             "没有可 attach 的后台任务，不再向网页提供后台任务 ID"

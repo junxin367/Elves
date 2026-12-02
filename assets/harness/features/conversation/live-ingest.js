@@ -1,0 +1,468 @@
+// 后台会话事件纯数据增量更新（Per-Thread Live Ingest）：
+// 不触碰 DOM、不跑 Markdown 解析，直接更新多会话实时状态池（live-store.js）中的数据，
+// 让切回任何后台执行中的 Codex / Claude / Antigravity 会话时直接看到最新一帧。
+
+import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
+import {
+  getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, touchLiveThreadStore
+} from "./live-store.js";
+import {
+  enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry
+} from "./transcript-events.js";
+
+function statusTypeOf(status) {
+  const value = status?.status || status;
+  return typeof value === "string" ? value : value?.type || "";
+}
+
+function isActiveStatusType(type) {
+  return ["active", "inProgress", "running"].includes(type);
+}
+
+function normalizeBackgroundOutcome(turn) {
+  if (!turn) return null;
+  const status = turn.error ? "failed" : (statusTypeOf(turn.status) || "completed");
+  return {
+    turnId: turn.id || null,
+    status,
+    ...(turn.error ? { error: turn.error } : {})
+  };
+}
+
+function dedupAgyAskQuestionOnCompleted(turn) {
+  const items = turn?.items || [];
+  const nativeTitleKeys = new Set(
+    items
+      .filter(entry => entry?.type === "dynamicToolCall" && entry?.source === "antigravity" && entry?.tool === "ask_question"
+        && Array.isArray(entry.questionAnswers) && typeof entry.id === "string" && !entry.id.startsWith("agy-question-reply-"))
+      .map(entry => JSON.stringify(entry.questionAnswers.map(a => String(a?.question || "").trim()).filter(Boolean)))
+      .filter(key => key !== "[]")
+  );
+  if (!nativeTitleKeys.size) return;
+  turn.items = items.filter(entry => {
+    if (typeof entry?.id !== "string" || !entry.id.startsWith("agy-question-reply-") || !Array.isArray(entry.questionAnswers))
+      return true;
+    const key = JSON.stringify(entry.questionAnswers.map(a => String(a?.question || "").trim()).filter(Boolean));
+    return !nativeTitleKeys.has(key);
+  });
+}
+
+function applyItemToTurn(store, turn, method, params) {
+  if (!params?.item) return;
+  let index = turn.items.findIndex(item => item.id === params.item.id);
+  if (index < 0 && params.item.type === "userMessage" && typeof params.item.clientId === "string")
+    index = turn.items.findIndex(item => item.remotePendingInput && item.clientId === params.item.clientId);
+  const previous = index >= 0 ? turn.items[index] : null;
+  if (method === "item/started" && completedItem(previous)) return;
+  let item = {
+    ...mergeItemProjection(previous, params.item),
+    ...(!params.item.status
+      ? method === "item/completed" ? { status: "completed" } : method === "item/started" ? { status: "inProgress" } : {}
+      : {}),
+    ...(method === "item/completed" ? { remoteItemCompleted: true } : {})
+  };
+  if (Number.isFinite(params.startedAtMs)) item.startedAtMs = params.startedAtMs;
+  if (Number.isFinite(params.completedAtMs)) item.completedAtMs = params.completedAtMs;
+  if (method === "item/completed" && completedItem(previous)
+      && Number.isFinite(previous.completedAtMs) && Number.isFinite(item.completedAtMs)
+      && previous.completedAtMs > item.completedAtMs)
+    item = mergeItemProjection(item, previous);
+  const isAgyAskWithAnswers = item.type === "dynamicToolCall" && item.source === "antigravity"
+    && item.tool === "ask_question" && Array.isArray(item.questionAnswers) && typeof item.id === "string";
+  const agyQuestionKey = entry => JSON.stringify(
+    (Array.isArray(entry?.questionAnswers) ? entry.questionAnswers : [])
+      .map(answer => String(answer?.question || "").trim())
+      .filter(Boolean)
+  );
+  let skipInsertFallback = false;
+  if (isAgyAskWithAnswers && item.id.startsWith("agy-question-reply-")) {
+    const key = agyQuestionKey(item);
+    if (key !== "[]" && turn.items.some(candidate =>
+      candidate !== item && candidate?.type === "dynamicToolCall" && candidate?.source === "antigravity"
+      && candidate?.tool === "ask_question" && typeof candidate.id === "string"
+      && !candidate.id.startsWith("agy-question-reply-") && agyQuestionKey(candidate) === key
+    )) skipInsertFallback = true;
+  }
+  if (!skipInsertFallback) {
+    let replacedFallbackInPlace = false;
+    if (isAgyAskWithAnswers && !item.id.startsWith("agy-question-reply-")) {
+      const key = agyQuestionKey(item);
+      if (key !== "[]") {
+        for (let i = turn.items.length - 1; i >= 0; i--) {
+          const candidate = turn.items[i];
+          if (candidate === item) continue;
+          if (typeof candidate?.id === "string" && candidate.id.startsWith("agy-question-reply-")
+              && agyQuestionKey(candidate) === key) {
+            if (index < 0) { turn.items[i] = item; replacedFallbackInPlace = true; }
+            else { turn.items.splice(i, 1); if (i < index) index--; }
+            break;
+          }
+        }
+      }
+    }
+    if (!replacedFallbackInPlace) {
+      if (index < 0) turn.items.push(item); else turn.items[index] = item;
+    }
+  }
+  if (item.type === "error" && typeof item.id === "string" && item.id.startsWith("native-retry-"))
+    turn.items = normalizeDisplayedTurnItems(turn.items);
+  if (typeof item.id === "string") store.touchedItems?.add(`${turn.id}:${item.id}`);
+}
+
+function applyDeltaToTurn(store, turn, method, params) {
+  if (!params?.itemId || (params.delta == null && method !== "item/reasoning/summaryPartAdded" && method !== "item/fileChange/patchUpdated"))
+    return;
+  let index = turn.items.findIndex(item => item.id === params.itemId);
+  let item = index < 0 ? null : turn.items[index];
+  if (!item) {
+    const type = method.includes("commandExecution") ? "commandExecution"
+      : method.includes("reasoning") ? "reasoning"
+      : method.includes("fileChange") ? "fileChange"
+      : method.includes("/plan/") ? "plan" : "agentMessage";
+    item = { id: params.itemId, type, status: "inProgress" };
+    index = turn.items.length; turn.items.push(item);
+    // 漏收 item/started 直接收到后续增量时标记 stale，切回时保留当前画面并在后台静默补齐前半段内容。
+    store.syncState = "stale";
+  } else if (completedItem(item)) return;
+  item = { ...item };
+  if (method.includes("commandExecution")) item.aggregatedOutput = (item.aggregatedOutput || "") + (params.delta || "");
+  else if (method.includes("reasoning")) {
+    const field = method === "item/reasoning/textDelta" ? "content" : "summary";
+    const partIndex = params[field === "content" ? "contentIndex" : "summaryIndex"] || 0;
+    const parts = Array.isArray(item[field]) ? [...item[field]] : item[field] ? [item[field]] : [];
+    while (parts.length <= partIndex) parts.push("");
+    const part = parts[partIndex], text = (typeof part === "string" ? part : part?.text || "") + (params.delta || "");
+    parts[partIndex] = typeof part === "object" && part ? { ...part, text } : text;
+    item[field] = parts;
+  } else if (method === "item/fileChange/patchUpdated") item.changes = params.changes;
+  else item.text = (item.text || "") + (params.delta || "");
+  turn.items[index] = item;
+  store.touchedItems?.add(`${turn.id}:${item.id}`);
+}
+
+function mergeBackgroundRequests(existingRequests, nextBlocking) {
+  const asyncQuestions = (Array.isArray(existingRequests) ? existingRequests : [])
+    .filter(req => req?.method === "remote/requestUserInputAsync");
+  return [...nextBlocking, ...asyncQuestions];
+}
+
+function replaceBackgroundAsyncQuestions(existingRequests, nextAsync) {
+  const blocking = (Array.isArray(existingRequests) ? existingRequests : [])
+    .filter(req => req?.method !== "remote/requestUserInputAsync");
+  return [...blocking, ...nextAsync];
+}
+
+export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeError = null, selectedId = null } = {}) {
+  const params = rawParams || {};
+  const threadId = params.threadId ?? params.conversationId ?? params.thread?.id;
+  if (!scope || typeof threadId !== "string" || !threadId || threadId === selectedId) return false;
+  const store = getLiveThreadStore(scope, threadId);
+  if (!store || !store.hydrated) return false;
+  const method = event?.method;
+  const wasActive = isLiveStoreActive(store);
+
+  if (method === "claude/history/updated") {
+    if (!params.thread || params.thread.id !== threadId || !Array.isArray(params.turns)) return false;
+    if (!params.preview) {
+      if (Array.isArray(params.sessionPlan)) {
+        store.sessionPlan = params.sessionPlan;
+        store.touchedFields?.add("$session:plan");
+      }
+      store.thread = store.thread ? { ...store.thread, ...params.thread } : { ...params.thread };
+      if (Array.isArray(params.turnIds)) {
+        const valid = new Set(params.turnIds);
+        for (const [key, value] of [...store.turns.entries()]) {
+          if (value?._nativeUserId && !valid.has(key)) store.turns.delete(key);
+        }
+        store.claudeOrder = [...params.turnIds];
+        store.knownTurnCount = params.turnIds.length;
+      }
+    }
+    for (const snapshot of [...params.turns].reverse()) {
+      if (!snapshot?.id || !Array.isArray(snapshot.items)) continue;
+      let value = { ...snapshot, items: normalizeDisplayedTurnItems(snapshot.items) };
+      if (!params.preview && value.items.some(i => i.type === "contextCompaction")) {
+        const prior = store.turns.get(value.id)?.items || [];
+        value.items = value.items.map(i => i.type === "contextCompaction"
+          ? mergeItemProjection(prior.find(p => p.id === i.id), i) : i);
+      }
+      if (params.preview) {
+        const current = store.turns.get(value.id), basis = value._nativePreviewBasis;
+        if (!current || current.status !== "inProgress" || !/^[0-9a-f]{64}$/i.test(basis || "")
+            || current._nativePreviewBasis !== basis || !current._process || current._process !== value._process
+            || current._nativeUserId !== value._nativeUserId) continue;
+        const previewId = `native-live-${current._nativeUserId}`;
+        const preview = value.items.find(item => item.id === previewId && item.type === "agentMessage"
+          && item._nativePreview === true && typeof item.text === "string" && item.text.trim());
+        if (!preview) continue;
+        // 与前台 events.js 保持一致的单调前缀校验，防止乱序短预览覆盖较长实时预览。
+        const previous = current.items?.find(item => item.id === previewId && item._nativePreview === true);
+        if (previous) {
+          const before = previous.text.replace(/\s/gu, ""), after = preview.text.replace(/\s/gu, "");
+          if (before === after || !after.startsWith(before)) continue;
+        }
+        value = { ...current, items: [...(current.items || []).filter(item => item.id !== previewId), preview] };
+      }
+      store.turns.set(value.id, enrichTurnTranscriptEvents(value, store.transcriptEvents));
+      if (!params.preview) store.touchedTurns?.add(value.id);
+      for (const item of value.items) {
+        if (params.preview && item._nativePreview !== true) continue;
+        if (typeof item?.id === "string") store.touchedItems?.add(`${value.id}:${item.id}`);
+      }
+    }
+    if (!params.preview && Array.isArray(store.claudeOrder)) {
+      const known = new Set(store.claudeOrder);
+      const ordered = store.claudeOrder.filter(id => store.turns.has(id)).map(id => [id, store.turns.get(id)]);
+      ordered.push(...[...store.turns.entries()].filter(([id]) => !known.has(id)));
+      store.turns = new Map(ordered);
+      let first = store.claudeOrder.length;
+      while (first > 0 && store.turns.has(store.claudeOrder[first - 1])) --first;
+      store.historyCursor = first === 0 ? null : String(first);
+    }
+    store.active = isActiveStatusType(statusTypeOf(store.thread?.status))
+      || [...store.turns.values()].some(t => t?.status === "inProgress");
+    if (wasActive && !isLiveStoreActive(store)) {
+      touchLiveThreadStore(store);
+      pruneLiveThreadStores(scope, selectedId);
+    }
+    return true;
+  }
+
+  if (method === "remote/resync" || method === "remote/sideIdleReleased") {
+    store.syncState = "stale";
+    return true;
+  }
+  if (method === "remote/requestsChanged") {
+    if (Array.isArray(params.requests) && store.thread) {
+      const sameEpoch = !params.requestsEpoch || !store.thread.requestsEpoch || params.requestsEpoch === store.thread.requestsEpoch;
+      const newerRev = !sameEpoch
+        || !Number.isFinite(params.requestsRevision)
+        || !Number.isFinite(store.thread.requestsRevision)
+        || params.requestsRevision >= store.thread.requestsRevision;
+      if (newerRev) {
+        store.thread = {
+          ...store.thread,
+          requests: mergeBackgroundRequests(store.thread.requests, params.requests),
+          ...(params.requestsEpoch ? { requestsEpoch: params.requestsEpoch } : {}),
+          ...(Number.isFinite(params.requestsRevision) ? { requestsRevision: params.requestsRevision } : {})
+        };
+      }
+    } else store.syncState = "stale";
+    return true;
+  }
+  if (method === "remote/asyncQuestionsChanged") {
+    if (store.thread && Array.isArray(params.requests)) {
+      store.thread = {
+        ...store.thread,
+        requests: replaceBackgroundAsyncQuestions(store.thread.requests, params.requests)
+      };
+    }
+    return true;
+  }
+  if (method === "serverRequest/resolved") {
+    if (store.thread && Array.isArray(store.thread.requests) && params.requestId != null) {
+      store.thread = {
+        ...store.thread,
+        requests: store.thread.requests.filter(req => req?.id !== params.requestId)
+      };
+    }
+    return true;
+  }
+  if (method === "thread/queue/changed") {
+    if (store.thread && Array.isArray(params.queuedMessages)) {
+      store.thread = {
+        ...store.thread,
+        queuedMessages: params.queuedMessages,
+        ...(Array.isArray(params.queuedEdits) ? { queuedEdits: params.queuedEdits } : {})
+      };
+    }
+    return true;
+  }
+  if (method === "thread/name/updated" && typeof (params.name ?? params.title) === "string" && store.thread) {
+    store.thread = { ...store.thread, title: params.name ?? params.title };
+    return true;
+  }
+  if (method === "thread/readState/updated" || method === "thread/readState/changed") {
+    if (store.thread) {
+      store.thread = {
+        ...store.thread,
+        readState: params.readState,
+        hasUnreadTurn: params.readState?.firstUnread != null
+      };
+    }
+    return true;
+  }
+  if (method === "thread/settings/updated") {
+    if (store.thread) {
+      const next = { ...store.thread };
+      if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
+      if (typeof params.permissionMode === "string") next.permissionMode = params.permissionMode;
+      if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
+        next.nativeCapabilities = { ...(next.nativeCapabilities || {}), ...params.nativeCapabilities };
+        next.capabilities = {
+          ...(next.capabilities || {}),
+          ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
+          ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {})
+        };
+      }
+      store.thread = next;
+    }
+    return true;
+  }
+  if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+    if (store.thread) store.thread = { ...store.thread, goal: method === "thread/goal/updated" ? params.goal : null };
+    return true;
+  }
+  if (method === "thread/tokenUsage/updated" && store.thread) {
+    store.thread = { ...store.thread, tokenUsage: params.tokenUsage };
+    return true;
+  }
+  if (method === "thread/status/changed") {
+    const statusType = statusTypeOf(params.status);
+    if (store.thread) {
+      const next = { ...store.thread, status: params.status };
+      if (["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) {
+        const { attentionState: _attention, ...priority } = next.priority || {};
+        next.priority = { ...priority, active: isActiveStatusType(statusType) };
+      }
+      store.thread = next;
+    }
+    if (isActiveStatusType(statusType)) store.active = true;
+    else if (["idle", "completed", "failed", "interrupted"].includes(statusType)) {
+      store.active = [...store.turns.values()].some(t => t?.status === "inProgress");
+      if (wasActive && !isLiveStoreActive(store)) {
+        touchLiveThreadStore(store);
+        pruneLiveThreadStores(scope, selectedId);
+      }
+    }
+    return true;
+  }
+
+  const turnId = params.turnId || params.turn?.id;
+  if (!turnId) return false;
+  const normalizedParams = {
+    ...params,
+    ...(params.item ? { item: normalizeDisplayedUserMessage(params.item) } : {}),
+    ...(Array.isArray(params.turn?.items)
+      ? { turn: { ...params.turn, items: normalizeDisplayedTurnItems(params.turn.items) } } : {})
+  };
+  if (nativeError?.item) normalizedParams.item = nativeError.item;
+  if (normalizedParams.item) {
+    mergeTranscriptEventEntry(store.transcriptEvents, {
+      turnId,
+      item: normalizedParams.item,
+      beforeItemId: normalizedParams.item.beforeItemId ?? null
+    });
+  }
+  for (const item of normalizedParams.turn?.items || []) {
+    mergeTranscriptEventEntry(store.transcriptEvents, {
+      turnId,
+      item,
+      beforeItemId: item?.beforeItemId ?? null
+    });
+  }
+  const existed = store.turns.has(turnId);
+  let turn = existed ? { ...store.turns.get(turnId), items: [...(store.turns.get(turnId).items || [])] }
+    : { id: turnId, status: "inProgress", items: [] };
+  if (!existed && Number.isInteger(store.knownTurnCount)) store.knownTurnCount += 1;
+
+  if (method === "turn/started" || method === "turn/completed") {
+    const timing = Object.fromEntries(["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
+      .filter(field => Number.isFinite(turn[field])).map(field => [field, turn[field]]));
+    const preservedTerminalError = method === "turn/completed" && turn.error && !normalizedParams.turn?.error
+      ? turn.error : null;
+    const items = new Map((turn.items || []).map(item => [item.id, item]));
+    for (const item of normalizedParams.turn?.items || []) {
+      const incoming = method === "turn/completed" ? { ...item, remoteItemCompleted: true } : item;
+      items.set(item.id, mergeItemProjection(items.get(item.id), incoming));
+      if (typeof item?.id === "string") store.touchedItems?.add(`${turnId}:${item.id}`);
+    }
+    Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
+    if (preservedTerminalError) { turn.error = preservedTerminalError; turn.status = "failed"; }
+    if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
+    for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
+    if (Number.isFinite(normalizedParams.startedAtMs)) turn.turnStartedAtMs = normalizedParams.startedAtMs;
+    if (Number.isFinite(normalizedParams.completedAtMs)) turn.turnCompletedAtMs = normalizedParams.completedAtMs;
+    turn.status = method === "turn/started" ? "inProgress" : (turn.error ? "failed" : normalizedParams.turn?.status || "completed");
+    store.touchedTurns?.add(turnId);
+    if (store.thread) {
+      if (method === "turn/started") {
+        store.thread = {
+          ...store.thread,
+          status: { type: "active" },
+          lastTurnOutcome: null,
+          priority: { ...(store.thread.priority || {}), active: true, attentionState: "active" },
+          messageEditReady: false,
+          editableMessage: null
+        };
+      } else {
+        const outcome = normalizeBackgroundOutcome(turn);
+        store.thread = {
+          ...store.thread,
+          status: turn.status,
+          lastTurnOutcome: outcome,
+          priority: {
+            ...(store.thread.priority || {}),
+            active: false,
+            attentionState: outcome?.status === "failed" ? "error" : "unread"
+          }
+        };
+      }
+    }
+    store.active = method === "turn/started";
+    // 后台收到空 turn/started 或 turn/completed 后标记 stale：切回时仍 0ms 直接展示最新内容，
+    // 后台静默补齐后端历史接口下发的逐条可编辑元数据、附件 URL 及终态投影（定稿旧节点零重建）。
+    if (method === "turn/completed" || (method === "turn/started" && !(normalizedParams.turn?.items?.length))) {
+      store.syncState = "stale";
+    }
+  }
+  if (normalizedParams.item) {
+    if (normalizedParams.item.type === "contextCompaction" && ["item/started", "item/completed"].includes(method))
+      normalizedParams.item = { ...normalizedParams.item, completed: method === "item/completed" };
+    applyItemToTurn(store, turn, method, normalizedParams);
+  }
+  if (method === "turn/plan/updated" && Array.isArray(normalizedParams.plan)) {
+    const stalePlan = normalizedParams.remotePlanEpoch && normalizedParams.remotePlanEpoch === turn.remotePlanEpoch
+      && Number.isSafeInteger(normalizedParams.remotePlanRevision) && Number.isSafeInteger(turn.remotePlanRevision)
+      && normalizedParams.remotePlanRevision < turn.remotePlanRevision;
+    if (!stalePlan) {
+      turn.plan = normalizedParams.plan;
+      if (normalizedParams.remotePlanEpoch) {
+        turn.remotePlanEpoch = normalizedParams.remotePlanEpoch;
+        turn.remotePlanRevision = normalizedParams.remotePlanRevision;
+      }
+      store.touchedFields?.add(`${turnId}:plan`);
+      if (threadId.startsWith("claude-")) {
+        store.sessionPlan = normalizedParams.plan;
+        store.touchedFields?.add("$session:plan");
+      }
+    }
+  }
+  if (method === "turn/diff/updated") {
+    turn.diff = normalizedParams.diff;
+    store.touchedFields?.add(`${turnId}:diff`);
+  }
+  applyDeltaToTurn(store, turn, method, normalizedParams);
+  if (nativeError?.terminal && nativeError.turnId === turnId) {
+    turn.status = "failed";
+    turn.error = nativeError.turnError;
+    turn.turnCompletedAtMs = Date.now();
+    store.active = false;
+    store.touchedTurns?.add(turnId);
+    if (store.thread) {
+      const outcome = normalizeBackgroundOutcome(turn);
+      store.thread = {
+        ...store.thread,
+        status: "failed",
+        lastTurnOutcome: outcome,
+        priority: { ...(store.thread.priority || {}), active: false, attentionState: "error" }
+      };
+    }
+  }
+  store.turns.set(turnId, enrichTurnTranscriptEvents(turn, store.transcriptEvents));
+  if (wasActive && !isLiveStoreActive(store)) {
+    touchLiveThreadStore(store);
+    pruneLiveThreadStores(scope, selectedId);
+  }
+  return true;
+}

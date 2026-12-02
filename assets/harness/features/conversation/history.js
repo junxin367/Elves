@@ -31,6 +31,7 @@ import {
   transcriptChecking, turnFieldVersions, turnVersions
 } from "./history-state.js";
 import { setThreadReadFailed, setThreadReadVersion, syncThreadHash, threadReadVersion } from "./selection-state.js";
+import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
 import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeRemoteImageProjection,
   mergeTranscriptEvents, refreshTranscriptEvents, replaceTranscriptEvents, transcriptEvents
@@ -42,7 +43,7 @@ import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
 import { notifiedQueue, notifiedQueueEdits, queueVersion, syncEditableMessageMetadata } from "../queue/state.js";
-import { claudeThreadId, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
 import {
   foregroundReadGeneration, recoveryErrorSilenceDepth, refreshTimer, setRefreshTimer
 } from "../session/connection-state.js";
@@ -99,10 +100,19 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
   setHistoryController(controller);
   const cursorAnchor = itemTurn?.itemsCursorAnchor || itemTurn?.items?.[0]?.id;
   try {
+    const lightInitialPage = latestPage && (
+      (typeof antigravityThreadId === "function" && antigravityThreadId(id))
+      || (typeof claudeThreadId === "function" && claudeThreadId(id))
+    );
     const payload = itemsTurnId ? {
       threadId: id, turnId: itemsTurnId, itemCursor: itemTurn.itemsNextCursor,
       turnStatus: itemTurn.status, turnStartedAt: itemTurn.startedAt, turnCompletedAt: itemTurn.completedAt
-    } : { threadId: id, cursor: older ? historyCursor : null };
+    } : {
+      threadId: id,
+      cursor: older ? historyCursor : null,
+      // AGY 与 Claude 首次加载仅拉取最近 4 轮以大幅缩短首屏延迟，上翻更早消息时继续按默认分页无缝补齐。
+      ...(lightInitialPage ? { limit: 4 } : {})
+    };
     let result;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -155,6 +165,8 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     if (latestPage) setRecentHistoryPage({
       turns: [...result.data].reverse(), transcriptEvents: result.transcriptEvents || [],
       historyCursor: result.nextCursor, followMessages: true, scrollTop: 0,
+      ...(Array.isArray(result.turnIds) ? { knownTurnCount: result.turnIds.length }
+        : result.nextCursor == null ? { knownTurnCount: result.data.length } : {}),
       ...(Array.isArray(sessionPlan) ? { sessionPlan } : {}),
       ...(typeof result.ephemeral === "boolean" ? { ephemeral: result.ephemeral }
         : typeof threadEphemeralState(id) === "boolean" ? { ephemeral: threadEphemeralState(id) } : {}),
@@ -345,14 +357,19 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
       }
     }
     if (preview) items.push(preview);
-    return enrichTurnTranscriptEvents(withImages({ ...authoritative, items,
-      itemsCursorAnchor: items.find(item => !item.remoteCompactionInput)?.id || snapshotAnchor }));
+    const previousItems = current ? new Map((current.items || []).map(item => [item.id, item])) : null;
+    const withImg = withImages({ ...authoritative, items,
+      itemsCursorAnchor: items.find(item => !item.remoteCompactionInput)?.id || snapshotAnchor });
+    const stableItems = typeof preserveUnchangedHistoryItems === "function" && previousItems
+      ? preserveUnchangedHistoryItems(previousItems, withImg.items) : withImg.items;
+    return enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems });
   }
   if (!current) return enrichTurnTranscriptEvents(withImages({
     ...snapshot, items: [...contextItems, ...(snapshot.items || [])], itemsCursorAnchor: snapshotAnchor
   }));
   const streaming = snapshot.status === "inProgress" && current.status === "inProgress";
-  const previous = new Map((current.items || []).map(item => [item.id, item]));
+  const originalItems = new Map((current.items || []).map(item => [item.id, item]));
+  const previous = new Map(originalItems);
   let items = (snapshot.items || []).map(item => {
     if (item.remotePendingInput && typeof item.clientId === "string") {
       const delivered = [...previous.values()].find(previous => previous.type === "userMessage"
@@ -453,10 +470,13 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
     }),
     ...items.filter(item => !contextIds.has(item.id))];
   }
-  const merged = enrichTurnTranscriptEvents(withImages({
+  const withImg = withImages({
     ...current, ...snapshot, ...pagination, ...timing, ...liveFields, items,
     ...(newer ? { status: current.status, error: current.error } : {})
-  }));
+  });
+  const stableItems = typeof preserveUnchangedHistoryItems === "function"
+    ? preserveUnchangedHistoryItems(originalItems, withImg.items) : withImg.items;
+  const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems });
   reconcileConfirmedInputOrder(merged, snapshot.items);
   return merged;
 }
@@ -558,6 +578,7 @@ export function retireMissingEphemeralTranscript(id, error) {
   setThread(null);
   threadDisplays.delete(threadDisplayKey(id));
   transcriptCache.remove(session?.device.id, id);
+  if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   discardPersistentThreadDisplay(id);
   turns.clear(); transcriptEvents.clear(); setRecentHistoryPage(null); setHistoryCursor(null);
   setHistoryInitialized(false); setTranscriptChecking(false);

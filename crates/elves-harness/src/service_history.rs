@@ -414,6 +414,129 @@ pub fn normalize_history_turn(mut turn: Value) -> Value {
     turn
 }
 
+/// 统一解析三端历史分页条数参数 `limit`：
+/// - `null` / 缺省返回 `default_limit`（兼容旧调用与测试）；
+/// - 正整数在 `u64` 上先钳位至 `1..=20` 再转 `usize`（防止 32 位截断）；
+/// - `0`、负数、浮点、字符串、布尔、对象一律返回错误（由外层映射为 HTTP 400）。
+pub fn parse_history_page_limit(value: &Value, default_limit: usize) -> Result<usize, &'static str> {
+    match value {
+        Value::Null => Ok(default_limit),
+        Value::Number(n) => match n.as_u64() {
+            Some(v) if v >= 1 => Ok(usize::try_from(v.clamp(1, 20)).unwrap_or(20)),
+            _ => Err("历史分页条数无效"),
+        },
+        _ => Err("历史分页条数无效"),
+    }
+}
+
+fn item_is_completed(item: &Value) -> bool {
+    item["remoteItemCompleted"] == true
+        || matches!(
+            lifecycle_status(&item["status"]),
+            Some("completed" | "failed" | "interrupted" | "declined" | "cancelled" | "canceled")
+        )
+}
+
+fn utf16_len(text: Option<&str>) -> usize {
+    text.map_or(0, |s| s.encode_utf16().count())
+}
+
+fn reasoning_parts_utf16_len(parts: &Value) -> usize {
+    match parts {
+        Value::String(s) => s.encode_utf16().count(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|part| match part {
+                Value::String(s) => s.encode_utf16().count(),
+                Value::Object(map) => utf16_len(map.get("text").and_then(Value::as_str)),
+                _ => 0,
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// 计算单条消息的可见流式文本 UTF-16 长度（与前端 JS `String.length` 精确一致），
+/// 用于检测同一 `inProgress` 条目在后端已继续流式增长但前端漏帧的场景。
+fn item_visible_content_len(item: &Value) -> usize {
+    let mut total = utf16_len(item["text"].as_str()) + utf16_len(item["aggregatedOutput"].as_str());
+    if item["type"] == "reasoning" {
+        total += reasoning_parts_utf16_len(&item["summary"]);
+        total += reasoning_parts_utf16_len(&item["content"]);
+    }
+    total
+}
+
+/// 统一构造三端 `/api/read/thread` 的轻量 `historyFingerprint`，供前端多会话实时状态池静默核对：
+/// - 覆盖轮次数、末轮 ID 与归一化状态、末轮条目数、末条 ID/归一化状态/UTF-16 文本长度；
+/// - 额外携带末轮非终态条数 `incompleteItemCount`（捕捉并发非末条完成）、
+///   压缩条目数 `checkpointCount`（捕捉自动压缩插入）及子代理卡片状态摘要 `subagentStates`；
+/// - `truncatable` 标记末轮是否会被服务端单轮消息分页截断（如 Codex 超过 40 条），防止分页轮次假阴性误重拉。
+pub fn build_history_fingerprint(
+    turn_count: Option<usize>,
+    latest_turn: Option<&Value>,
+    truncatable: bool,
+) -> Value {
+    let latest_items = latest_turn.and_then(|turn| turn["items"].as_array());
+    let last_item = latest_items.and_then(|items| items.last());
+    let incomplete_item_count = latest_items
+        .map(|items| items.iter().filter(|item| !item_is_completed(item)).count())
+        .unwrap_or(0);
+    let checkpoint_count = latest_items
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"] == "contextCompaction")
+                .count()
+        })
+        .unwrap_or(0);
+    let latest_item_content_len = last_item.map_or(0, item_visible_content_len);
+    let subagent_states: Vec<Value> = latest_items
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "collabAgentToolCall")
+        .map(|item| {
+            let mut agents: Vec<(&str, &str)> = item["agentsStates"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| (k.as_str(), lifecycle_status(&v["status"]).unwrap_or("")))
+                .collect();
+            agents.sort_unstable();
+            json!({
+                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "status": lifecycle_status(&item["status"]).map(Value::from).unwrap_or(Value::Null),
+                "agents": agents.into_iter().map(|(k, st)| json!([k, st])).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut fp = json!({
+        "turnCount": turn_count.map(Value::from).unwrap_or(Value::Null),
+        "latestTurnId": latest_turn
+            .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "latestTurnStatus": latest_turn
+            .and_then(|turn| lifecycle_status(&turn["status"]))
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "latestItemCount": latest_items.map_or(0, Vec::len),
+        "latestItemId": last_item.and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),
+        "latestItemStatus": last_item
+            .and_then(|item| lifecycle_status(&item["status"]))
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "incompleteItemCount": incomplete_item_count,
+        "latestItemContentLen": latest_item_content_len,
+        "checkpointCount": checkpoint_count,
+        "truncatable": truncatable,
+    });
+    if !subagent_states.is_empty() {
+        fp["subagentStates"] = Value::Array(subagent_states);
+    }
+    fp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +847,45 @@ mod tests {
             waiting_active_flags_from_requests(&[json!({ "method": "custom/unknownRequest" })])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn history_fingerprint_and_limit_validation() {
+        assert_eq!(parse_history_page_limit(&Value::Null, 10), Ok(10));
+        assert_eq!(parse_history_page_limit(&json!(4), 10), Ok(4));
+        assert_eq!(parse_history_page_limit(&json!(99), 10), Ok(20));
+        assert_eq!(parse_history_page_limit(&json!(1u64 << 33), 10), Ok(20));
+        for bad in [json!(0), json!(-3), json!(4.5), json!("4"), json!(false), json!({})] {
+            assert!(parse_history_page_limit(&bad, 10).is_err(), "应拒绝非法 limit: {bad}");
+        }
+
+        let turn = json!({
+            "id": "turn-1",
+            "status": { "type": "inProgress" },
+            "items": [
+                { "id": "u-1", "type": "userMessage", "status": "completed" },
+                {
+                    "id": "sub-1",
+                    "type": "collabAgentToolCall",
+                    "status": "inProgress",
+                    "agentsStates": { "child-a": { "status": "active" } }
+                },
+                { "id": "cmp-1", "type": "contextCompaction", "status": "completed" },
+                { "id": "a-1", "type": "agentMessage", "status": "inProgress", "text": "中文abc" }
+            ]
+        });
+        let fp = build_history_fingerprint(Some(3), Some(&turn), true);
+        assert_eq!(fp["turnCount"], 3);
+        assert_eq!(fp["latestTurnId"], "turn-1");
+        assert_eq!(fp["latestTurnStatus"], "inProgress");
+        assert_eq!(fp["latestItemCount"], 4);
+        assert_eq!(fp["latestItemId"], "a-1");
+        assert_eq!(fp["latestItemStatus"], "inProgress");
+        assert_eq!(fp["incompleteItemCount"], 2);
+        assert_eq!(fp["checkpointCount"], 1);
+        assert_eq!(fp["latestItemContentLen"], 5);
+        assert_eq!(fp["truncatable"], true);
+        assert_eq!(fp["subagentStates"][0]["id"], "sub-1");
+        assert_eq!(fp["subagentStates"][0]["agents"], json!([["child-a", "active"]]));
     }
 }

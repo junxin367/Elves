@@ -211,6 +211,16 @@ export function orderClaudeHistoryTurns(ids, readVersion = messageVersion) {
   for (const [id, turn] of entries) turns.set(id, turn);
   return order;
 }
+export function currentClaudeHistoryOrder() {
+  return claudeHistoryOrder?.threadId === selectedId
+    && claudeHistoryOrder.selectionVersion === selectionVersion
+    && Array.isArray(claudeHistoryOrder.ids)
+    ? [...claudeHistoryOrder.ids] : null;
+}
+export function restoreClaudeHistoryOrder(ids) {
+  if (!Array.isArray(ids) || !selectedId) return;
+  claudeHistoryOrder = { threadId: selectedId, selectionVersion, version: messageVersion, ids: [...ids] };
+}
 export function claudeHistoryCursor(ids) {
   if (!Array.isArray(ids)) return undefined;
   if (!ids.length) return null;

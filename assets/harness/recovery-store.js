@@ -309,17 +309,28 @@ export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 10
 }
 
 const readCacheKinds = new Set(["sidebar", "view", "thread", "transcript", "models", "skills",
-  "workspace-list", "workspace-detail", "session-menu"]);
+  "workspace-list", "workspace-detail", "session-menu", "instance-settings"]);
 const readCacheDay = 24 * 60 * 60 * 1000;
 
 // 与输入恢复库独立：这里只保存已授权用户的展示数据，不保存 Cookie，也不据此恢复审批或队列执行权限。
 export function createReadCache({ indexedDB = globalThis.indexedDB,
   databaseName = "codex-elves-read-cache-v1", maxBytes = 32 * 1024 * 1024,
   maxRecordBytes = 6 * 1024 * 1024, maxEntries = 64, now = () => Date.now() } = {}) {
-  let database = null, opening = null, owner = null, generation = 0, serial = Promise.resolve();
+  let database = null, opening = null, owner = null, generation = 0, serial = Promise.resolve(), lifecycle = Promise.resolve();
+  let opSeq = 0;
+  // 内存态在途读写叠加层：在 get() 走独立 readonly 事务不阻塞于写队列的同时，
+  // 严格保证同 key / 同 kind 的 Read-Your-Own-Writes（删后不复活旧值、写后立即可读），并保留内存 LRU accessedAt。
+  const pendingWrites = new Map();
+  const pendingKindInvalidations = new Map();
+  const accessedAtOverlay = new Map();
   const enqueue = work => {
     const next = serial.then(work);
     serial = next.catch(() => {});
+    return next;
+  };
+  const enqueueLifecycle = work => {
+    const next = enqueue(work);
+    lifecycle = next.catch(() => {});
     return next;
   };
   function open() {
@@ -345,10 +356,10 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
     }).catch(error => { opening = null; throw error; });
     return opening;
   }
-  async function transaction(work) {
+  async function transaction(work, mode = "readwrite") {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(["records", "meta"], "readwrite");
+      const tx = db.transaction(["records", "meta"], mode);
       let result, failure;
       tx.oncomplete = () => resolve(result);
       tx.onerror = () => reject(failure || tx.error || new Error("只读快照缓存不可用"));
@@ -357,7 +368,7 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
       catch (error) { failure = error; tx.abort(); }
     });
   }
-  function owned(scope, revision, work) {
+  function owned(scope, revision, work, mode = "readwrite") {
     return transaction((tx, done, fail) => {
       const meta = tx.objectStore("meta"), readOwner = meta.get("owner"), readIndex = meta.get("index");
       readIndex.onsuccess = () => {
@@ -367,19 +378,60 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
           work(tx, Array.isArray(readIndex.result) ? readIndex.result : [], done);
         } catch (error) { fail(error); }
       };
-    });
+    }, mode);
   }
   function recordKey(kind, id) {
     if (!readCacheKinds.has(kind) || typeof id !== "string" || id.length > 4096)
       throw new Error("只读快照缓存键无效");
     return JSON.stringify([kind, id]);
   }
+  const clearPendingState = () => {
+    pendingWrites.clear();
+    pendingKindInvalidations.clear();
+    accessedAtOverlay.clear();
+  };
+  const removeRecord = (scope, kind, id) => {
+    const key = recordKey(kind, id), revision = generation, opId = ++opSeq;
+    pendingWrites.set(key, { revision, kind, opId, type: "delete" });
+    accessedAtOverlay.delete(key);
+    return enqueue(() => owned(scope, revision, (tx, index, done) => {
+      tx.objectStore("records").delete(key);
+      tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
+      done();
+    })).finally(() => {
+      if (pendingWrites.get(key)?.opId === opId) pendingWrites.delete(key);
+    });
+  };
+  // 仅在记录仍过期或仍不可解析时执行清理，避免并发新 put() 写入后被过期清理误删。
+  const removeIfStaleOrCorrupt = (scope, kind, id) => {
+    const key = recordKey(kind, id), revision = generation;
+    return enqueue(() => owned(scope, revision, (tx, index, done) => {
+      const record = index.find(entry => entry.key === key), time = now();
+      if (!record) { done(); return; }
+      if (record.expiresAt <= time) {
+        tx.objectStore("records").delete(key);
+        tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
+        done(); return;
+      }
+      const read = tx.objectStore("records").get(key);
+      read.onsuccess = () => {
+        try {
+          if (typeof read.result === "string") JSON.parse(read.result);
+          done();
+        } catch {
+          tx.objectStore("records").delete(key);
+          tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
+          done();
+        }
+      };
+    }));
+  };
   return {
     activate(scope) {
       if (typeof scope !== "string" || !scope) return Promise.reject(new Error("只读快照缺少授权身份"));
-      if (owner !== scope) { owner = scope; generation++; }
+      if (owner !== scope) { owner = scope; generation++; clearPendingState(); }
       const revision = generation;
-      return enqueue(() => transaction((tx, done, fail) => {
+      return enqueueLifecycle(() => transaction((tx, done, fail) => {
         const meta = tx.objectStore("meta"), read = meta.get("owner");
         read.onsuccess = () => {
           if (owner !== scope || generation !== revision) { fail(new Error("授权已变化")); return; }
@@ -394,13 +446,25 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
     },
     get(scope, kind, id) {
       const key = recordKey(kind, id), revision = generation;
-      return enqueue(() => owned(scope, revision, (tx, index, done) => {
+      if (!scope || owner !== scope || revision !== generation)
+        return Promise.reject(new Error("只读快照所属授权已变化"));
+      const pending = pendingWrites.get(key);
+      const kindInvalidatedAt = pendingKindInvalidations.get(kind) || 0;
+      if (pending && pending.revision === revision && pending.opId > kindInvalidatedAt) {
+        if (pending.type === "delete") return Promise.resolve(null);
+        try {
+          accessedAtOverlay.set(key, now());
+          return Promise.resolve(JSON.parse(pending.serialized));
+        } catch {
+          return Promise.resolve(null);
+        }
+      }
+      if (kindInvalidatedAt > 0) return Promise.resolve(null);
+      // 使用独立 readonly 事务读取，避免被后台不相关 key 的 put() 写盘队列和 meta 写锁阻塞切会话热路径。
+      return lifecycle.then(() => owned(scope, revision, (tx, index, done) => {
         const record = index.find(entry => entry.key === key), time = now();
         if (!record || record.expiresAt <= time) {
-          if (record) {
-            tx.objectStore("records").delete(key);
-            tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
-          }
+          if (record) void removeIfStaleOrCorrupt(scope, kind, id).catch(() => {});
           done(null); return;
         }
         const read = tx.objectStore("records").get(key);
@@ -408,15 +472,13 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
           let value;
           try { value = typeof read.result === "string" ? JSON.parse(read.result) : null; }
           catch {
-            tx.objectStore("records").delete(key);
-            tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
+            void removeIfStaleOrCorrupt(scope, kind, id).catch(() => {});
             done(null); return;
           }
-          record.accessedAt = time;
-          tx.objectStore("meta").put(index, "index");
+          if (value !== null) accessedAtOverlay.set(key, time);
           done(value);
         };
-      }));
+      }, "readonly"));
     },
     put(scope, kind, id, value, { maxAge = 7 * readCacheDay } = {}) {
       const key = recordKey(kind, id), revision = generation;
@@ -426,45 +488,55 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
       const bytes = new TextEncoder().encode(serialized).length;
       if (bytes > maxRecordBytes || bytes > maxBytes || !Number.isFinite(maxAge) || maxAge <= 0)
         return Promise.resolve(false);
+      const opId = ++opSeq;
+      pendingWrites.set(key, { revision, kind, opId, type: "put", serialized });
+      accessedAtOverlay.set(key, now());
       return enqueue(() => owned(scope, revision, (tx, index, done) => {
         const time = now(), store = tx.objectStore("records");
         const next = index.filter(entry => {
           const keep = entry.key !== key && entry.expiresAt > time;
-          if (!keep) store.delete(entry.key);
+          if (!keep) { store.delete(entry.key); accessedAtOverlay.delete(entry.key); }
           return keep;
+        }).map(entry => {
+          const touched = accessedAtOverlay.get(entry.key);
+          return Number.isFinite(touched) && touched > entry.accessedAt ? { ...entry, accessedAt: touched } : entry;
         }).sort((left, right) => left.accessedAt - right.accessedAt);
         let total = next.reduce((sum, entry) => sum + entry.bytes, 0);
         while (next.length >= maxEntries || total + bytes > maxBytes) {
           const expired = next.shift();
           if (!expired) break;
-          total -= expired.bytes; store.delete(expired.key);
+          total -= expired.bytes; store.delete(expired.key); accessedAtOverlay.delete(expired.key);
         }
         store.put(serialized, key);
         next.push({ key, kind, bytes, accessedAt: time, expiresAt: time + maxAge });
         tx.objectStore("meta").put(next, "index");
         done(true);
-      }));
+      })).finally(() => {
+        if (pendingWrites.get(key)?.opId === opId) pendingWrites.delete(key);
+      });
     },
-    remove(scope, kind, id) {
-      const key = recordKey(kind, id), revision = generation;
-      return enqueue(() => owned(scope, revision, (tx, index, done) => {
-        tx.objectStore("records").delete(key);
-        tx.objectStore("meta").put(index.filter(entry => entry.key !== key), "index");
-        done();
-      }));
-    },
+    remove: removeRecord,
     invalidate(scope, kind) {
       if (!readCacheKinds.has(kind)) return Promise.reject(new Error("缓存类型无效"));
-      const revision = generation;
+      const revision = generation, opId = ++opSeq;
+      pendingKindInvalidations.set(kind, opId);
+      for (const [key, entry] of pendingWrites) {
+        if (entry.kind === kind && entry.opId < opId) pendingWrites.delete(key);
+      }
       return enqueue(() => owned(scope, revision, (tx, index, done) => {
-        for (const entry of index) if (entry.kind === kind) tx.objectStore("records").delete(entry.key);
+        for (const entry of index) if (entry.kind === kind) {
+          tx.objectStore("records").delete(entry.key);
+          accessedAtOverlay.delete(entry.key);
+        }
         tx.objectStore("meta").put(index.filter(entry => entry.kind !== kind), "index");
         done();
-      }));
+      })).finally(() => {
+        if (pendingKindInvalidations.get(kind) === opId) pendingKindInvalidations.delete(kind);
+      });
     },
     clear(scope = owner) {
-      owner = null; generation++;
-      return enqueue(() => transaction((tx, done) => {
+      owner = null; generation++; clearPendingState();
+      return enqueueLifecycle(() => transaction((tx, done) => {
         const meta = tx.objectStore("meta"), read = meta.get("owner");
         read.onsuccess = () => {
           if (scope && read.result === scope) {

@@ -21,6 +21,7 @@ import { currentEffort, currentModelId } from "../composer/model-choice.js";
 import { permissionWrites } from "../composer/options-state.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import { setHistoryError, setHistoryInitialized, setTranscriptChecking } from "../conversation/history-state.js";
+import { removeLiveThreadStore } from "../conversation/live-store.js";
 import {
   relatedSelectionVersion, setRelatedReturnTranscript, setRelatedSelectionVersion,
   setSuppressAutomaticNewChat, syncThreadHash
@@ -331,6 +332,7 @@ export async function clearMissingThreadSelection(id) {
   if (id !== selectedId || !session) return false;
   const current = normalizeRelatedView(relatedSessionView, id);
   if (current?.kind === "side" && (current.ephemeral === false || thread?.id === id && thread.ephemeral === false)) {
+    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
     await returnToParentSession();
     notice("此持久侧边已不可读取，已返回主会话", true);
     return true;
@@ -338,6 +340,7 @@ export async function clearMissingThreadSelection(id) {
   if (current?.kind === "side")
     return retireExpiredSideThread(id);
   if (normalizeRelatedView(relatedSessionView, id)?.kind === "subagent") {
+    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
     // 只读子智能体已释放时回到原主会话，不能为查看历史重新运行或遗留可编辑输入框。
     await returnToParentSession();
     notice("子智能体已不可读取，已返回主会话", true);
@@ -347,6 +350,7 @@ export async function clearMissingThreadSelection(id) {
   resetRelatedSessions();
   showWelcome({ startNew: false, clearHash: true });
   transcriptCache.remove(session.device.id, id);
+  if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   threadDisplays.delete(threadDisplayKey(id));
   discardPersistentThreadDisplay(id);
   notice("当前会话已不存在，已返回会话列表，请重新选择会话。", true);
@@ -417,6 +421,7 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     sessionMenu?.removeThread(id);
     relatedThreadViews.delete(id);
     transcriptCache.remove(session?.device.id, id);
+    if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
     threadDisplays.delete(threadDisplayKey(id));
     discardPersistentThreadDisplay(id);
     if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});

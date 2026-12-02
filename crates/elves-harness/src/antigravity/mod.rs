@@ -669,6 +669,18 @@ struct CachedUsage {
     response: Value,
 }
 
+#[derive(Clone)]
+struct CachedSubagentDiscovery {
+    created_at: Instant,
+    last_accessed_at: Instant,
+    parent_native_id: String,
+    parent_turn_count: usize,
+    parent_active: bool,
+    transcript_sig: Option<(u64, u64)>,
+    memory_subagents_sig: u64,
+    discovery: subagents::ResolvedDiscovery,
+}
+
 pub(crate) struct Antigravity {
     storage: crate::storage::Database,
     storage_failed: AtomicBool,
@@ -689,6 +701,7 @@ pub(crate) struct Antigravity {
     quota_identities: Mutex<HashMap<String, quota_identity::Identity>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
     local_quota_cache: Mutex<HashMap<String, usage::CachedLocalQuotaMetrics>>,
+    subagent_discovery_cache: Mutex<HashMap<String, CachedSubagentDiscovery>>,
     syncing_discovered: Mutex<HashSet<String>>,
     controller: OnceLock<Weak<HarnessController>>,
     accepting: AtomicBool,
@@ -793,6 +806,7 @@ impl Antigravity {
             quota_identities: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
             local_quota_cache: Mutex::new(HashMap::new()),
+            subagent_discovery_cache: Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
             controller: OnceLock::new(),
             accepting: AtomicBool::new(true),
@@ -2710,6 +2724,25 @@ impl Antigravity {
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
+        // 提供与 history_authorized 展示出口完全对齐的轻量校验指纹（包含 _agyCheckpoints 与子智能体卡片终态核对），
+        // 供前端热切会话静默核对是否需要补拉 /api/read/history。
+        let allow_edit = !has_waiting && !occupied;
+        let latest_projected = if let Some(last) = c.turns.last() {
+            let mut single = vec![c.displayed_turn_with_edit(last, allow_edit)];
+            if subagents::turns_have_subagent_cards(&single)
+                && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
+            {
+                subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+            }
+            single.pop()
+        } else {
+            None
+        };
+        thread["historyFingerprint"] = crate::service_history::build_history_fingerprint(
+            Some(c.turns.len()),
+            latest_projected.as_ref(),
+            false,
+        );
         thread["externalWriter"] = json!(occupied);
         if occupied {
             thread["readOnly"] = json!(true);
@@ -2828,7 +2861,10 @@ impl Antigravity {
                 .ok_or_else(|| error(400, "Antigravity 历史游标无效"))?,
             _ => return Err(error(400, "Antigravity 历史游标无效")),
         };
-        let start = end.saturating_sub(10);
+        // 支持前端首屏按更轻分页（如 limit=4）拉取，未传 limit 保持默认 10 轮兼容旧调用与测试；非法值返回 400。
+        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+            .map_err(|msg| error(400, msg))?;
+        let start = end.saturating_sub(page_limit);
         let mut turns: Vec<Value> = c.turns[start..end]
             .iter()
             .rev()
@@ -11718,5 +11754,200 @@ rl.on('line',line=>{
         assert!(active_row["lastTurnOutcome"].is_null());
         assert_eq!(active_row["priority"]["attentionState"], "active");
         assert_eq!(active_row["priority"]["error"], false);
+    }
+
+    #[tokio::test]
+    async fn antigravity_detail_history_fingerprint_and_page_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        // 隔离宿主机真实 ~/.gemini 目录，避免测试触及开发者本机数据。
+        *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
+        let id = "agy-12345678-1234-4123-8123-123456789abc";
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: r"C:\agy\bin\agy.exe".into(),
+        };
+        let turns: Vec<Value> = (1..=6)
+            .map(|i| {
+                json!({
+                    "id": format!("agy-turn-{i}"),
+                    "status": "completed",
+                    "items": [
+                        {
+                            "id": format!("agy-user-{i}"),
+                            "type": "userMessage",
+                            "status": "completed",
+                            "content": [{ "type": "text", "text": format!("问题 {i}") }]
+                        },
+                        {
+                            "id": format!("agy-msg-{i}"),
+                            "type": "agentMessage",
+                            "status": "completed",
+                            "text": format!("回复 {i}")
+                        }
+                    ]
+                })
+            })
+            .collect();
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.to_owned(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.to_owned(),
+                    native_id: "12345678-1234-4123-8123-123456789abc".to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: cfg,
+                    title: "指纹与轻分页测试".to_owned(),
+                    model: "gemini-4-neon".to_owned(),
+                    effort: "high".to_owned(),
+                    permission_mode: Some("default".to_owned()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".to_owned()],
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_060_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: String::new(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
+                    turns,
+                },
+            );
+        }
+
+        // 1) detail_authorized 返回与展示出口对齐的完整 historyFingerprint（含 UTF-16 长度与非终态计数）
+        let detail = ag.detail_authorized(id, None).await.unwrap();
+        let fp = &detail["thread"]["historyFingerprint"];
+        assert_eq!(fp["turnCount"], 6);
+        assert_eq!(fp["latestTurnId"], "agy-turn-6");
+        assert_eq!(fp["latestTurnStatus"], "completed");
+        assert_eq!(fp["latestItemCount"], 2);
+        assert_eq!(fp["latestItemId"], "agy-msg-6");
+        assert_eq!(fp["latestItemStatus"], "completed");
+        assert_eq!(fp["incompleteItemCount"], 0);
+        assert_eq!(fp["latestItemContentLen"], "回复 6".encode_utf16().count());
+        assert_eq!(fp["truncatable"], false);
+
+        // 2) history_authorized 首屏 limit=4 返回最近 4 轮且游标衔接剩余 2 轮；非法 limit 返回 400
+        let first = ag
+            .history_authorized(&json!({ "threadId": id, "cursor": Value::Null, "limit": 4 }), None)
+            .await
+            .unwrap();
+        let first_ids: Vec<&str> = first["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(first_ids, vec!["agy-turn-6", "agy-turn-5", "agy-turn-4", "agy-turn-3"]);
+        assert_eq!(first["nextCursor"], "2");
+
+        let second = ag
+            .history_authorized(&json!({ "threadId": id, "cursor": "2" }), None)
+            .await
+            .unwrap();
+        let second_ids: Vec<&str> = second["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(second_ids, vec!["agy-turn-2", "agy-turn-1"]);
+        assert!(second["nextCursor"].is_null());
+
+        for bad in [json!(0), json!(-1), json!("4"), json!(true)] {
+            assert!(
+                ag.history_authorized(&json!({ "threadId": id, "cursor": Value::Null, "limit": bad }), None)
+                    .await
+                    .is_err(),
+                "非法 limit {bad} 必须被拒绝"
+            );
+        }
+
+        // 3) 未传 limit 保持默认 10 轮兼容旧调用
+        let default_page = ag
+            .history_authorized(&json!({ "threadId": id, "cursor": Value::Null }), None)
+            .await
+            .unwrap();
+        assert_eq!(default_page["data"].as_array().unwrap().len(), 6);
+        assert!(default_page["nextCursor"].is_null());
+
+        // 4) 子智能体发现缓存真实命中、活跃态 has_live_subagents() 及 1500ms 短 TTL 失效验证
+        let conv = ag.conversation(id).await.unwrap();
+        let mem_sig = subagents::turns_subagent_signature(&conv.turns);
+        let active_sentinel = subagents::ResolvedSubagent::test_sentinel(
+            id,
+            "12345678-1234-4123-8123-123456789abc",
+            "active",
+            None,
+        );
+        let active_discovery = subagents::ResolvedDiscovery {
+            resolved: vec![active_sentinel],
+            complete: true,
+            error: None,
+        };
+        assert!(
+            active_discovery.has_live_subagents(),
+            "status=active 且 outcome=None 的子智能体必须被判定为活跃态"
+        );
+        let done_discovery = subagents::ResolvedDiscovery {
+            resolved: vec![subagents::ResolvedSubagent::test_sentinel(
+                id,
+                "12345678-1234-4123-8123-123456789abc",
+                "idle",
+                Some("completed"),
+            )],
+            complete: true,
+            error: None,
+        };
+        assert!(!done_discovery.has_live_subagents());
+
+        {
+            let mut cache = ag.subagent_discovery_cache.lock().await;
+            cache.insert(
+                id.to_owned(),
+                CachedSubagentDiscovery {
+                    created_at: Instant::now(),
+                    last_accessed_at: Instant::now(),
+                    parent_native_id: "12345678-1234-4123-8123-123456789abc".to_owned(),
+                    parent_turn_count: 6,
+                    parent_active: false,
+                    transcript_sig: None,
+                    memory_subagents_sig: mem_sig,
+                    discovery: active_discovery,
+                },
+            );
+        }
+        // 1500ms 内应真实命中返回 sentinel 子代理
+        let hit = ag.discover_resolved_subagents(&conv, None).await.unwrap();
+        assert_eq!(hit.resolved.len(), 1, "TTL 内应真实命中缓存返回 sentinel 子代理");
+
+        // 超过 1500ms 后活跃态缓存自动失效并触发重扫（测试隔离目录无子转录 -> 空列表）
+        {
+            let mut cache = ag.subagent_discovery_cache.lock().await;
+            cache.get_mut(id).unwrap().created_at = Instant::now() - std::time::Duration::from_secs(2);
+        }
+        let expired = ag.discover_resolved_subagents(&conv, None).await.unwrap();
+        assert!(expired.resolved.is_empty(), "活跃态或无父转录超过 1500ms 后必须失效重扫");
     }
 }

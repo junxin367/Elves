@@ -34,6 +34,8 @@ export const appearanceContrastMin = 0, appearanceContrastMax = 100;
 export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
 // 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～14px、默认 12px、步长 1px；文件列表继续使用原字号。
 export const fileReadingFontMin = 6, fileReadingFontMax = 14, fileReadingFontDefault = 12;
+// 用户要求在常规设置中提供快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
+export const liveThreadCacheMin = 1, liveThreadCacheMax = 20, liveThreadCacheDefault = 4;
 // 用户要求光照阈值范围为 5～40 lux、默认 10 lux、步长 1 lux；存储校验和滑块共用此范围，已保存的有效选择继续保留。
 export const automaticThemeLightLuxMin = 5, automaticThemeLightLuxMax = 40, automaticThemeLightLuxDefault = 10;
 function normalizeAutomaticThemeLightLux(value) {
@@ -49,7 +51,7 @@ export function defaultAppearance(theme = matchMedia("(prefers-color-scheme: dar
     conversationWidth: conversationWidthDefault, sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
     // 首次使用及“恢复默认外观”均选择 Elver；读取时继续保留已保存的主题和自定义配色。
     themePreset: "elver", palettes, colors: palettes.elver,
-    fileReadingFontSize: fileReadingFontDefault, projectThreadLimit: 5, backgroundOpacity: 35, backgroundFit: "cover" };
+    fileReadingFontSize: fileReadingFontDefault, projectThreadLimit: 5, liveThreadCacheLimit: liveThreadCacheDefault, backgroundOpacity: 35, backgroundFit: "cover" };
 }
 export function readAppearance() {
   const value = defaultAppearance();
@@ -74,6 +76,8 @@ export function readAppearance() {
     if (Number.isInteger(saved.fontSize)) value.fontSize = Math.min(20, Math.max(10, saved.fontSize));
     if (Number.isInteger(saved.fileReadingFontSize))
       value.fileReadingFontSize = Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, saved.fileReadingFontSize));
+    if (Number.isInteger(saved.liveThreadCacheLimit))
+      value.liveThreadCacheLimit = Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, saved.liveThreadCacheLimit));
     for (const preset of Object.keys(appearanceThemes)) for (const theme of ["light", "dark"]) {
       for (const name of ["background", "foreground", "accent", "button"]) {
         const color = saved.palettes?.[preset]?.[theme]?.[name]
@@ -93,7 +97,7 @@ export function readAppearance() {
 export function localAppearance(value = appearance) {
   const keys = ["theme", "themeMode", "automaticThemeLightLux", "fontSize", "codeFontSize",
     "uiFont", "codeFont", "uiFontWeight", "codeFontWeight", "themePreset", "palettes", "colors",
-    "fileReadingFontSize", "backgroundOpacity", "backgroundFit"];
+    "fileReadingFontSize", "liveThreadCacheLimit", "backgroundOpacity", "backgroundFit"];
   return Object.fromEntries(keys.map(key => [key, value[key]]));
 }
 export function legacySharedAppearance() {

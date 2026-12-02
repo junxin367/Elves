@@ -2,7 +2,7 @@
 
 import { $, element } from "../../ui/dom.js";
 import { selectedId, session, setSidebar, sidebar, thread } from "../../core/state.js";
-import { readCache, transcriptCache } from "../../core/stores.js";
+import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
 import { modelCatalogCacheVersion, setModelDefaults, setModels, setModelsLoadedAt } from "../composer/options-state.js";
 import { effortLabels } from "../composer/prompt-editor.js";
@@ -16,7 +16,7 @@ import { queueSnapshotIsVersioned } from "../queue/state.js";
 import { conversationBackend, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "./capabilities.js";
 import { relatedHistoryKey, relatedSessionView } from "./related-state.js";
 import {
-  cacheDisplayData, cachedReadingPosition, currentThreadDisplay, discardPersistentThreadDisplay,
+  cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
   optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, setReadGeneration,
   setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState
 } from "./thread-cache.js";
@@ -136,9 +136,11 @@ export async function restoreReadViews(value) {
     ]);
     const requested = new URLSearchParams(location.hash.slice(1)).get("thread");
     const id = requested || view?.threadId;
-    const [snapshot, display] = typeof id === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(id)
-      ? await Promise.all([readCache.get(scope, "transcript", id), readCache.get(scope, "thread", id)]) : [];
-    return { savedSidebar, view, modelCatalog, globalSkills, id, snapshot, display, requested };
+    // 用户明确要求：重启或刷新后的在线首读直接从「加载中」过渡到服务端最新内容，
+    // 此处仅恢复会话选择与展示元数据（thread），不再将旧 IndexedDB transcript 预灌进内存缓存。
+    const display = typeof id === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(id)
+      ? await readCache.get(scope, "thread", id) : null;
+    return { savedSidebar, view, modelCatalog, globalSkills, id, display, requested };
   })().catch(() => null);
   // 缓存损坏、空间不足或旧标签页锁住数据库时，首屏直接走网络，不等待缓存修复。
   const saved = await optionalCachedRead(load);
@@ -174,22 +176,15 @@ export async function restoreReadViews(value) {
     setGlobalSkillsInvalidated(saved.globalSkills.invalidated === true);
   }
   if (typeof saved.id === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(saved.id) && !threadDeleted(saved.id)) {
-    if (!persistentThreadDisplayAllowed(saved.id, saved.snapshot)
-        || !persistentThreadDisplayAllowed(saved.id, saved.display)
-        || !persistentThreadDisplayAllowed(saved.id, saved.view?.threadId === saved.id
-          ? { ...saved.snapshot, ...saved.view } : null)) {
+    if (!persistentThreadDisplayAllowed(saved.id, saved.display)
+        || !persistentThreadDisplayAllowed(saved.id, saved.view?.threadId === saved.id ? saved.view : null)) {
       discardPersistentThreadDisplay(saved.id);
       return;
     }
     if (saved.display?.id === saved.id) rememberThreadDisplay(saved.display, { persist: false });
-    if (Array.isArray(saved.snapshot?.turns) && saved.snapshot.turns.length) {
-      const position = saved.view?.threadId === saved.id ? saved.view : saved.snapshot;
-      transcriptCache.put(value.device.id, saved.id,
-        { ...saved.snapshot, ...cachedReadingPosition(saved.snapshot, position) });
-    }
     if (!saved.requested) {
       const state = { ...(history.state || {}) };
-      const view = normalizeRelatedView(saved.view?.relatedView || saved.snapshot?.relatedView, saved.id);
+      const view = normalizeRelatedView(saved.view?.relatedView, saved.id);
       if (view) state[relatedHistoryKey] = view;
       else delete state[relatedHistoryKey];
       history.replaceState(state, "", `${location.pathname}${location.search}#thread=${encodeURIComponent(saved.id)}`);
