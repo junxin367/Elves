@@ -18947,7 +18947,7 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
       statusCode: 503,
       statusCodeSource: "localFallback",
     }, { canRetry: false });
-    assert.equal(agyNode.className, "turn-error-notice");
+    assert.equal(agyNode.className, "turn-error-notice tone-warning");
     assert.equal(agyNode.attributes.role, "alert");
     assert.equal(findNodes(agyNode, n => n.className === "turn-error-code").length, 0, "AGY 本地兜底 503 不得显示为上游错误码");
     assert.equal(findNodes(agyNode, n => n.tagName === "BUTTON").length, 0, "AGY 不得渲染重试按钮");
@@ -18966,7 +18966,7 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
         error: { message: "You've hit your usage limit. Upgrade at https://chatgpt.com/codex/settings/usage" }
       })
     }, { canRetry: true, onRetry: () => { retried++; } });
-    assert.equal(codex429.className, "turn-error-notice");
+    assert.equal(codex429.className, "turn-error-notice tone-warning");
     const codeSpan = findNodes(codex429, n => n.className === "turn-error-code")[0];
     assert.equal(codeSpan.textContent, "429");
     const tailLinks = findNodes(codex429, n => n.className?.includes("turn-error-tail-link"));
@@ -18991,13 +18991,25 @@ test("三实例会话内错误统一无边框展示：拆壳、真实上游错�
     assert.ok(collectText(claude529).includes("Overloaded"));
     assert.equal(findNodes(claude529, n => n.tagName === "BUTTON").length, 0, "Claude 不支持重试按钮");
 
-    // 5) 地区限制 / 鉴权失效 -> danger 语义且不可重试；网络错误 -> neutral 语义且不可重试
+    // 5) 双级语义直染（取消 neutral）：地区限制/鉴权/404/400/网络/通用失败 -> danger 且不可重试；限流/额度/过载 -> warning
     const regionErr = { statusCode: 403, message: "Country, region, or territory not supported (unsupported_country_region_territory)" };
     assert.equal(parseTurnError(regionErr).tone, "danger");
     assert.equal(isRetryableTurnError(regionErr), false);
     const networkErr = { message: "stream disconnected before completion: connection reset by peer" };
-    assert.equal(parseTurnError(networkErr).tone, "neutral");
+    assert.equal(parseTurnError(networkErr).tone, "danger");
     assert.equal(isRetryableTurnError(networkErr), false);
+    const model404 = { statusCode: 404, message: "model: claude-sonnet-4-99" };
+    assert.equal(parseTurnError(model404).tone, "danger");
+    assert.equal(isRetryableTurnError(model404), false);
+    const context400 = { statusCode: 400, codexErrorInfo: "contextWindowExceeded", message: "Your input exceeds the context window limit." };
+    assert.equal(parseTurnError(context400).tone, "danger");
+    assert.equal(isRetryableTurnError(context400), false);
+    const claudeLimit = { source: "claude", message: "You've hit your limit · resets 11pm (Asia/Shanghai)" };
+    assert.equal(parseTurnError(claudeLimit).tone, "warning");
+    assert.equal(isRetryableTurnError(claudeLimit), false, "非 Codex 可重试白名单文案不开放 Codex 原位重试");
+    const nestedBilling429 = { statusCode: 429, message: JSON.stringify({ error: { type: "insufficient_quota", message: "You exceeded your current quota." } }) };
+    assert.equal(parseTurnError(nestedBilling429).tone, "danger");
+    assert.equal(isRetryableTurnError(nestedBilling429), false, "JSON 壳内 insufficient_quota 即使带 429 也不允许原位重试");
     // XSS 防护：javascript: 协议与 HTML 标签不得被解析为链接或标签
     const xssNode = elementMock();
     appendLinkedText(xssNode, "<img src=x onerror=1> javascript:alert(1) https://example.com/a");
@@ -19120,8 +19132,9 @@ test("代码审查回归：URL 尾标点与平衡括号、多层嵌套 JSON、�
     assert.equal(inline04b.displayCode, "", "场景 04b 本地兜底 503 不得伪造上游前缀");
     assert.equal(inline04b.tone, "danger");
 
-    // 5) 过程错误去重 additionalDetails 并在同签名下复用原 DOM 节点
+    // 5) 过程错误去重 additionalDetails 并在同签名下复用原 DOM 节点；普通过程错误归 tone-danger
     const act1 = renderActivityErrorItem({ message: "Boom", additionalDetails: "Detail A" });
+    assert.equal(act1.className, "activity-error-details tone-danger");
     const act2 = renderActivityErrorItem({ message: "Boom", additionalDetails: "Detail A" }, act1);
     assert.equal(act2, act1, "同签名过程错误应复用原 DOM 节点");
     const dedupAct = renderActivityErrorItem({ source: "antigravity", nativeMessage: "Boom", nativeDetails: ["Detail A"], additionalDetails: "Detail A" });
@@ -19194,7 +19207,7 @@ test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终�
       });
       h.render();
       assert.equal(itemNodes.length, 1);
-      assert.equal(itemNodes[0].className, "activity-error-row");
+      assert.equal(itemNodes[0].className, "activity-error-row tone-warning");
       assert.equal(collectText(itemNodes[0]), raw);
       assert.equal(turn.error, undefined);
       assert.equal(turn.status, "completed", "展示历史过程记录不得更改整轮结果");
@@ -19202,6 +19215,37 @@ test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终�
       assert.equal(visible.indexOf(raw) > visible.indexOf(reply.text), afterReply, "过程错误必须保留原始先后顺序");
     }
   });
+});
+
+test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
+  const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(cssText, /@property --danger-text\{syntax:"<color>";inherits:true;initial-value:#b42318\}/);
+  assert.match(cssText, /\.turn-error-text\{color:var\(--danger-text,var\(--danger\)\);/);
+  assert.match(cssText, /\.turn-error-notice\.tone-warning,[^}]*\.turn-error-notice\.tone-warning \.turn-error-text\{color:var\(--warning-text,var\(--warning\)\)\}/);
+  assert.match(cssText, /\.turn-error-notice\.tone-danger,[^}]*\.turn-error-notice\.tone-danger \.turn-error-text\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(cssText, /\.turn-error-notice\.tone-warning \.turn-error-subdetail\{color:var\(--warning-text,var\(--warning\)\);color:color-mix\(in srgb,var\(--warning-text,var\(--warning\)\) 76%,var\(--muted\)\)\}/);
+  assert.match(cssText, /\.activity-error-row\.tone-warning,\.activity-error-details\.tone-warning\{color:var\(--warning-text,var\(--warning\)\);color:color-mix\(in srgb,var\(--warning-text,var\(--warning\)\) 86%,var\(--muted\)\)\}/);
+  assert.match(cssText, /\.activity-error-row\.tone-danger,\.activity-error-details\.tone-danger\{color:var\(--danger-text,var\(--danger\)\);color:color-mix\(in srgb,var\(--danger-text,var\(--danger\)\) 86%,var\(--muted\)\)\}/);
+  assert.doesNotMatch(cssText, /\.reconnecting-status>summary:hover,\.activity-error-summary:hover\{color:var\(--text\)\}/, "过程错误悬停不得退回正常正文颜色");
+
+  const themeApi = nodeVm.runInNewContext(
+    `(() => {\n${(await loadHarnessAppSource()).moduleText("features/appearance/theme.js").replace(/^import .*$/gmu, "").replace(/^export /gmu, "")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrastRatio };\n})()`,
+    { recordDiagnostic() {}, isAndroidContainer: () => false }
+  );
+  const cases = [
+    ...Object.entries(themeApi.appearanceThemes).flatMap(([name, preset]) =>
+      ["light", "dark"].map(mode => ({ label: `${name}/${mode}`, mode, palette: preset.colors[mode] }))
+    ),
+    { label: "custom-warm-light", mode: "light", palette: { background: "#f5e6d8", foreground: "#2c1f14", accent: "#0078d4", contrast: 45 } },
+    { label: "custom-slate-dark", mode: "dark", palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 } },
+  ];
+  for (const { label, mode, palette } of cases) {
+    const colors = themeApi.appearanceThemeColors(mode, palette);
+    const dangerRatio = themeApi.appearanceContrastRatio(colors["danger-text"], palette.background);
+    const warningRatio = themeApi.appearanceContrastRatio(colors["warning-text"], palette.background);
+    assert.ok(dangerRatio >= 4.5, `${label} 下 --danger-text (${colors["danger-text"]}) 对比度应 >= 4.5:1，实测 ${dangerRatio.toFixed(2)}`);
+    assert.ok(warningRatio >= 4.5, `${label} 下 --warning-text (${colors["warning-text"]}) 对比度应 >= 4.5:1，实测 ${warningRatio.toFixed(2)}`);
+  }
 });
 
 test("Codex turn/completed 通过真实事件入口纠正引导位置", () => {

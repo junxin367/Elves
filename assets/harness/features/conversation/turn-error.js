@@ -1,6 +1,8 @@
 // 会话内错误统一解析与无边框渲染：覆盖 Codex、Claude 与 Antigravity 的终态错误、过程错误及 Codex 重试链收敛。
 // 用户要求全部错误统一采用左图标 + 右原文的无边框扁平样式，保留原始错误文案与真实上游 HTTP 错误码（去重、杜绝伪造码），
 // 末尾独立 URL 单独换行，且仅在支持原生空输入续跑的 Codex 限额/过载失败终态提供内联“重试”按钮。
+// 用户确认（2026-12-03）采用方案 A 双级语义直染：取消中性灰错误，限流/过载归 warning（--warning-text），其余一切失败归 danger（--danger-text），
+// 使图标、错误码与报错正文均一眼区别于正常会话正文（--text）及普通工具/思考记录（--muted）。
 
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -158,51 +160,66 @@ function stripLeadingDuplicateCode(text, httpCode) {
   return sameCode.test(trimmed) ? "" : String(httpCode);
 }
 
+// 明确不可恢复的阻断类错误判定（用于视觉 danger 优先级与重试拦截共用，避免 403/400/余额不足/上下文超限误归为瞬时限流）。
+const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
+// 瞬时受限 / 额度用完 / 服务器过载 / 容量不足 -> warning（琥珀警告，覆盖 Codex/Claude/AGY 原文）。
+const transientLimitOverloadTextPattern = /\b(?:usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted|limit)|resource[\s_-]*exhausted|hit\s+your\s+(?:usage\s+)?limit|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted))\b/iu;
+// 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致的可重试文本白名单。
+const retryableTextPattern = /usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted)|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted)/iu;
+
 function classifyErrorTone(error, httpCode, message, extraDetails, unwrappedType) {
   const variant = codexErrorVariant(error);
   const errorCode = String(error?.errorCode || unwrappedType || "").toLowerCase();
   const combined = `${message}\n${extraDetails.join("\n")}\n${error?.additionalDetails || ""}`.toLowerCase();
 
-  // 1) 优先判定明确的鉴权失效 / 订阅受限 / 计费余额不足 / 地区限制 / 未登录 / CLI 退出失败 -> danger（柔和红）
-  //    优先于模糊过载文本判断，避免 403/401/insufficient_quota 因附带其他关键词被误染为琥珀黄。
-  if ([401, 402, 403].includes(httpCode)
-      || variant === "unauthorized"
+  // 1) 优先判定明确的鉴权/订阅/余额/地区/模型不存在/上下文超限/参数无效/未登录/CLI 退出失败 -> danger（错误红）
+  //    优先于限流/过载文本判断，避免 403/401/400/404/insufficient_quota/context_window 因附带关键词被误染为琥珀黄。
+  if ([400, 401, 402, 403, 404, 413, 422].includes(httpCode)
+      || ["unauthorized", "contextwindowexceeded", "context_window_exceeded", "badrequest", "bad_request",
+        "sandboxerror", "sandbox_error"].includes(variant)
       || ["authentication_failed", "authentication_error", "billing_error", "subscription_required",
         "permission_error", "forbidden", "insufficient_quota"].includes(errorCode)
-      || /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu.test(combined)) {
+      || blockingErrorTextPattern.test(combined)) {
     return "danger";
   }
 
-  // 2) 服务器过载 / 容量不足 -> warning（琥珀黄）
-  if (httpCode === 529
-      || ["serveroverloaded", "server_overloaded", "policycapacityunavailable", "policy_capacity_unavailable"].includes(variant)
-      || ["overloaded_error", "overloaded"].includes(errorCode)
-      || /\b(?:server[\s_-]*overloaded|overloaded_error|capacity[\s_-]*(?:unavailable|exhausted)|temporarily overloaded)\b/iu.test(combined)) {
+  // 2) 瞬时限流 / 额度用完 / 服务器过载 / 容量不足（429 / 529 / usageLimit / overloaded / RESOURCE_EXHAUSTED）-> warning（暖琥珀）
+  if ([429, 529].includes(httpCode)
+      || ["usagelimitexceeded", "usage_limit_exceeded", "serveroverloaded", "server_overloaded",
+        "policycapacityunavailable", "policy_capacity_unavailable"].includes(variant)
+      || ["rate_limit", "rate_limit_error", "overloaded_error", "overloaded", "resource_exhausted"].includes(errorCode)
+      || transientLimitOverloadTextPattern.test(combined)) {
     return "warning";
   }
 
-  // 3) 其余所有终态错误（429 限额、404 模型不存在、上下文超限、网络/TLS 错误、通用 API 失败）-> neutral（中性灰）
-  return "neutral";
+  // 3) 用户确认（2026-12-03）取消中性灰错误：其余一切终态与过程失败（5xx、网络/TLS 断连、通用 API 失败、未知错误）统一归 danger。
+  return "danger";
 }
 
-// 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致。
+// 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致（不与视觉 tone 隐式耦合）。
 export function isRetryableTurnError(error, parsed = null) {
   if (!error || typeof error !== "object") return false;
   const info = parsed || parseTurnError(error);
-  if (info.tone === "danger") return false;
   if ([400, 401, 402, 403, 404, 413, 422].includes(info.httpCode)) return false;
-  if ([429, 529].includes(info.httpCode)) return true;
 
   const variant = codexErrorVariant(error);
+  const errorCode = String(error?.errorCode || info.errorType || error?.error?.type || error?.error?.code || "").toLowerCase();
+  const combined = `${info.message}\n${info.details.join("\n")}\n${error.additionalDetails || ""}\n${errorCode}`.toLowerCase();
+
+  if (["authentication_failed", "authentication_error", "billing_error", "subscription_required",
+    "permission_error", "forbidden", "insufficient_quota"].includes(errorCode)
+      || blockingErrorTextPattern.test(combined)) {
+    return false;
+  }
+
+  if ([429, 529].includes(info.httpCode)) return true;
+
   if (["usagelimitexceeded", "usage_limit_exceeded", "serveroverloaded", "server_overloaded",
     "policycapacityunavailable", "policy_capacity_unavailable"].includes(variant)) return true;
   if (["contextwindowexceeded", "context_window_exceeded", "unauthorized", "badrequest",
     "bad_request", "sandboxerror", "sandbox_error"].includes(variant)) return false;
 
-  if (info.tone === "warning") return true;
-  const combined = `${info.message}\n${error.additionalDetails || ""}`.toLowerCase();
-  if (/context[\s_-]*window|unsupported_country_region_territory/iu.test(combined)) return false;
-  return /usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted)|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted)/iu.test(combined);
+  return retryableTextPattern.test(combined);
 }
 
 export function nativeTurnErrorTexts(error) {
@@ -218,8 +235,9 @@ export function parseTurnError(error, nativeTextsOverride = null) {
     const message = unwrapped ? unwrapped.message : rawFallback;
     const httpCode = unwrapped?.httpCode ?? null;
     const displayCode = stripLeadingDuplicateCode(message, httpCode);
-    const tone = classifyErrorTone({}, httpCode, message, [], unwrapped?.errorType || "");
-    return { message, details: [], httpCode, displayCode, tone, verbatim: false };
+    const errorType = unwrapped?.errorType || "";
+    const tone = classifyErrorTone({}, httpCode, message, [], errorType);
+    return { message, details: [], httpCode, displayCode, errorType, tone, verbatim: false };
   }
 
   const isAntigravity = error?.source === "antigravity";
@@ -250,12 +268,14 @@ export function parseTurnError(error, nativeTextsOverride = null) {
   }
 
   const displayCode = stripLeadingDuplicateCode(message, httpCode);
-  const tone = classifyErrorTone(error || {}, httpCode, message, details, unwrapped?.errorType || "");
+  const errorType = unwrapped?.errorType || "";
+  const tone = classifyErrorTone(error || {}, httpCode, message, details, errorType);
   return {
     message,
     details,
     httpCode,
     displayCode,
+    errorType,
     tone,
     verbatim: verbatim || isAntigravity && !unwrapped
   };
@@ -384,7 +404,7 @@ export function renderTurnErrorNotice(error, {
   onRetry = null
 } = {}) {
   const parsed = parseTurnError(error, nativeTexts);
-  const toneClass = parsed.tone === "warning" ? " tone-warning" : parsed.tone === "danger" ? " tone-danger" : "";
+  const toneClass = parsed.tone === "warning" ? " tone-warning" : " tone-danger";
   const node = element("div", `turn-error-notice${toneClass}`);
   node.setAttribute("role", "alert");
   node.dataset.errorSignature = JSON.stringify([
@@ -442,7 +462,7 @@ export function renderActivityErrorItem(item, previous = null) {
     seenDetails.add(trimmed);
     extraDetail.push(trimmed);
   }
-  const toneClass = parsed.tone === "warning" ? " tone-warning" : parsed.tone === "danger" ? " tone-danger" : "";
+  const toneClass = parsed.tone === "warning" ? " tone-warning" : " tone-danger";
   const signature = JSON.stringify([parsed.tone, parsed.displayCode, parsed.message, parsed.verbatim, extraDetail]);
 
   if (!extraDetail.length) {

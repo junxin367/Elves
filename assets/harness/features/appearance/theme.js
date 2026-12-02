@@ -523,9 +523,12 @@ export function appearanceThemeColors(theme, palette) {
     // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、定时蓝紫、后台青绿。
     // 不改已认可的执行圈、未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
     warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
-    // 用户确认（2026-12-02）：小号警告文字（如编辑框“提交会回退本轮已修改的文件”）须满足 DESIGN.md 4.5:1 对比度，
+    // 用户确认（2026-12-02）：小号警告文字（如编辑框“提交会回退本轮已修改的文件”）与会话限流/过载报错须满足 DESIGN.md 4.5:1 对比度，
     // 在浅色/自定义主题下同时按 side、background、control-bg 与编辑框 hover 实底色校验，深色保持 #f4bb4f。
     "warning-text": appearanceSettingsStroke(dark ? "#f4bb4f" : "#8a5000", [side, background, surfaces["control-bg"], hoverSolid], 4.5),
+    // 用户确认（2026-12-03）：会话终态与过程错误采用双级语义直染（方案 A），失败类正文使用经 4.5:1 校验的错误红语义变量，
+    // 浅色默认 #b42318、深色默认 #ff9c97，自定义主题同步校验各表面对比度；与 style.css 及 turn-error.js 同步核对。
+    "danger-text": appearanceSettingsStroke(danger, [side, background, surfaces["control-bg"], hoverSolid], 4.5),
     ...Object.fromEntries(Object.entries({
       occupied: dark ? "#d68abb" : "#9f4f84",
       reply: dark ? "#e6e8ed" : "#626b77",

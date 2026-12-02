@@ -49,6 +49,7 @@
 @property --warning{syntax:"<color>";inherits:true;initial-value:#a56200}
 @property --warning-text{syntax:"<color>";inherits:true;initial-value:#8a5000}
 @property --danger{syntax:"<color>";inherits:true;initial-value:#b42318}
+@property --danger-text{syntax:"<color>";inherits:true;initial-value:#b42318}
 @property --green{syntax:"<color>";inherits:true;initial-value:#168350}
 @property --info{syntax:"<color>";inherits:true;initial-value:#2563eb}
 @property --session-status-occupied{syntax:"<color>";inherits:true;initial-value:#9f4f84}
@@ -63,7 +64,7 @@ html.theme-transition{
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
-    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--warning-text,--danger,--green,--info,
+    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--warning-text,--danger,--danger-text,--green,--info,
     --session-status-occupied,--session-status-reply,--session-status-scheduled,--session-status-background;
   transition-duration:300ms;
   transition-timing-function:linear
@@ -81,11 +82,11 @@ html.theme-transition{
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
-/* 审批保留琥珀色，信息态与小号警告文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
-:root{--warning:#a56200;--warning-text:#8a5000;--info:#2563eb}
+/* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
+:root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--warning-text:#f4bb4f;--info:#60a5fa}}
-:root[data-theme=dark]{--warning:#f4bb4f;--warning-text:#f4bb4f;--info:#60a5fa}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa}}
+:root[data-theme=dark]{--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -1716,31 +1717,37 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .reconnecting-status{min-width:0;margin:0 0 4px;font-size:.92857rem;line-height:1.55;overflow-wrap:anywhere}
 .reconnecting-status.is-plain{display:flex;align-items:center;min-height:28px;padding:4px 0}
 .reconnecting-status>summary{display:flex;align-items:center;gap:6px;width:fit-content;max-width:100%;min-height:28px;padding:4px 0;border-radius:4px;cursor:pointer;list-style:none;transition:color var(--duration-control,.15s)}
-.reconnecting-status>summary:hover,.activity-error-summary:hover{color:var(--text)}
+.reconnecting-status>summary:hover{color:var(--text)}
 .reconnecting-status>summary:focus-visible,.activity-error-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .reconnecting-status>summary::-webkit-details-marker{display:none}
 .reconnecting-chevron{width:12px;height:12px;flex-shrink:0;opacity:.6;transform:rotate(-90deg);transition:transform var(--duration-control),opacity var(--duration-control)}
 .reconnecting-status>summary:hover>.reconnecting-chevron,.activity-error-summary:hover>.reconnecting-chevron{opacity:1}
 .reconnecting-status[open]>summary>.reconnecting-chevron,.activity-error-details[open]>summary>.reconnecting-chevron{transform:rotate(0deg)}
 .reconnecting-error{max-height:280px;margin:2px 0 8px;padding:2px 0 2px 10px;border-left:2px solid var(--line);color:var(--muted);white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;font-family:inherit;font-size:.85714rem;line-height:1.6}
-/* 用户要求三实例（Codex、Claude、Antigravity）会话内终态错误统一采用无边框扁平样式：
- * 左侧 16px 图标 + 右侧正常可读色原文（含可选真实上游 HTTP 错误码）；无卡片、无边框、无底色填充；
- * 仅过载(529/overloaded)用 --warning、鉴权/订阅/地区/CLI 退出用 --danger 轻度区分图标与错误码，其余保持中性灰；
- * 末尾独立 URL 强制换行独占一行（含尾标点完整保留）；仅 Codex 限额/过载终态在末尾提供内联无边框“重试”按钮。 */
-.turn-error-notice{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:6px 0 4px;color:var(--text);font-size:.92857rem;line-height:1.65;background:transparent;border:0;border-radius:0;box-shadow:none}
-.turn-error-icon{flex:0 0 16px;width:16px;height:16px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--muted)}
+/* 用户要求三实例（Codex、Claude、Antigravity）会话内终态错误统一采用无边框扁平样式，并确认采用方案 A 双级语义直染：
+ * 左侧 16px 图标 + 右侧报错原文（含可选真实上游 HTTP 错误码）；无卡片、无边框、无底色填充；
+ * 取消中性灰错误，杜绝报错正文与正常会话内容（--text）同色混淆：
+ * 1) 限流/额度用完(429)与过载(529/overloaded/capacity)归 tone-warning，图标/错误码/正文统一用 >=4.5:1 的 --warning-text；
+ * 2) 其余一切失败(404/400/401/402/403/5xx/网络/CLI 退出/通用失败)归 tone-danger（及默认兜底），统一用 >=4.5:1 的 --danger-text；
+ * 3) AGY 副详情（.turn-error-subdetail）采用同色系 76% 轻度降阶；外链保持 --accent-text、重试按钮保持中性极轻样式；
+ * 4) 末尾独立 URL 强制换行独占一行（含尾标点完整保留）；仅 Codex 限额/过载终态在末尾提供内联无边框“重试”按钮；
+ * 与 features/conversation/turn-error.js 及 features/appearance/theme.js 的 --danger-text / --warning-text 同步核对。 */
+.turn-error-notice{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:6px 0 4px;color:var(--danger-text,var(--danger));font-size:.92857rem;line-height:1.65;background:transparent;border:0;border-radius:0;box-shadow:none}
+.turn-error-icon{flex:0 0 16px;width:16px;height:16px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
 .turn-error-icon>.ui-icon{width:16px;height:16px}
 .turn-error-body{flex:1;min-width:0}
-.turn-error-text{color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
-.turn-error-code{display:inline;margin-right:6px;font-family:"JetBrains Mono",Consolas,monospace;font-weight:600;font-size:.92em;color:var(--muted)}
-.turn-error-notice.tone-warning .turn-error-icon,.turn-error-notice.tone-warning .turn-error-code{color:var(--warning)}
-.turn-error-notice.tone-danger .turn-error-icon,.turn-error-notice.tone-danger .turn-error-code{color:var(--danger)}
+.turn-error-text{color:var(--danger-text,var(--danger));white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-error-code{display:inline;margin-right:6px;font-family:"JetBrains Mono",Consolas,monospace;font-weight:600;font-size:.92em;color:var(--danger-text,var(--danger))}
+.turn-error-notice.tone-warning,.turn-error-notice.tone-warning .turn-error-icon,.turn-error-notice.tone-warning .turn-error-code,.turn-error-notice.tone-warning .turn-error-text{color:var(--warning-text,var(--warning))}
+.turn-error-notice.tone-danger,.turn-error-notice.tone-danger .turn-error-icon,.turn-error-notice.tone-danger .turn-error-code,.turn-error-notice.tone-danger .turn-error-text{color:var(--danger-text,var(--danger))}
 .turn-error-link{color:var(--accent-text);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}
 .turn-error-link:hover{color:var(--accent-text-hover,var(--text))}
 .turn-error-tail-link{display:block;margin-top:3px;width:fit-content;max-width:100%;overflow-wrap:anywhere}
 .turn-error-tail-link-wrap{display:block;margin-top:3px;max-width:100%;overflow-wrap:anywhere}
 .turn-error-tail-link-wrap>.turn-error-tail-link{display:inline;margin-top:0}
-.turn-error-subdetail{margin-top:4px;color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-error-subdetail{margin-top:4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted));font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.turn-error-notice.tone-warning .turn-error-subdetail{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 76%,var(--muted))}
+.turn-error-notice.tone-danger .turn-error-subdetail{color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted))}
 .turn-error-retry-inline{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:58px;margin-left:8px;padding:1px 6px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:.85714rem;font-weight:500;line-height:1.4;white-space:nowrap;vertical-align:baseline;cursor:pointer;transition:color var(--duration-control,.15s),background-color var(--duration-control,.15s)}
 .turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-left:0;margin-top:4px}
 .turn-error-retry-inline:hover:not(:disabled){color:var(--text);background:var(--hover)}
@@ -1751,18 +1758,26 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-error-retry-inline.is-loading>.ui-icon{animation:thread-spin .85s linear infinite}
 .turn-inline-error{padding-top:2px;padding-bottom:16px}
 @media(max-width:760px),(pointer:coarse){.turn-error-retry-inline{min-height:28px;padding:3px 8px}}
-/* 过程错误条目（Codex/Claude 活动报错与 AGY 历史 ERROR_MESSAGE）统一采用紧凑无边框 muted 行。 */
-.activity-error-row{display:flex;align-items:flex-start;gap:7px;min-width:0;padding:4px 0;color:var(--muted);font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
-.activity-error-details{min-width:0;margin:0 0 4px;color:var(--muted);font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
+/* 过程错误条目（Codex/Claude 活动报错与 AGY 历史 ERROR_MESSAGE）采用紧凑无边框双级语义轻降阶着色（86% 语义色 + 14% muted），
+ * 视觉权重略轻于终态错误但与普通灰字命令/思考清晰区分；瞬态重连条（.reconnecting-status）继续保持柔和 muted。 */
+.activity-error-row{display:flex;align-items:flex-start;gap:7px;min-width:0;padding:4px 0;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
+.activity-error-details{min-width:0;margin:0 0 4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
 .activity-error-summary{display:flex;align-items:flex-start;gap:7px;width:fit-content;max-width:100%;padding:4px 0;border-radius:4px;cursor:pointer;list-style:none;transition:color var(--duration-control,.15s)}
+.activity-error-summary:hover{color:var(--danger-text,var(--danger))}
 .activity-error-summary::-webkit-details-marker{display:none}
 .activity-error-summary>.reconnecting-chevron{margin-top:3px}
-.activity-error-icon{flex:0 0 14px;width:14px;height:14px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--muted)}
+.activity-error-icon{flex:0 0 14px;width:14px;height:14px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
 .activity-error-icon>.ui-icon{width:14px;height:14px}
-.activity-error-row.tone-warning .activity-error-icon,.activity-error-details.tone-warning .activity-error-icon,.activity-error-row.tone-warning .turn-error-code,.activity-error-details.tone-warning .turn-error-code{color:var(--warning)}
-.activity-error-row.tone-danger .activity-error-icon,.activity-error-details.tone-danger .activity-error-icon,.activity-error-row.tone-danger .turn-error-code,.activity-error-details.tone-danger .turn-error-code{color:var(--danger)}
+.activity-error-row.tone-warning,.activity-error-details.tone-warning{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 86%,var(--muted))}
+.activity-error-details.tone-warning .activity-error-summary:hover{color:var(--warning-text,var(--warning))}
+.activity-error-row.tone-warning .activity-error-icon,.activity-error-details.tone-warning .activity-error-icon,.activity-error-row.tone-warning .turn-error-code,.activity-error-details.tone-warning .turn-error-code{color:var(--warning-text,var(--warning))}
+.activity-error-details.tone-warning .activity-error-detail{border-left-color:color-mix(in srgb,var(--warning-text,var(--warning)) 32%,var(--line))}
+.activity-error-row.tone-danger,.activity-error-details.tone-danger{color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted))}
+.activity-error-details.tone-danger .activity-error-summary:hover{color:var(--danger-text,var(--danger))}
+.activity-error-row.tone-danger .activity-error-icon,.activity-error-details.tone-danger .activity-error-icon,.activity-error-row.tone-danger .turn-error-code,.activity-error-details.tone-danger .turn-error-code{color:var(--danger-text,var(--danger))}
+.activity-error-details.tone-danger .activity-error-detail{border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line))}
 .activity-error-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.activity-error-detail{margin:2px 0 6px 21px;padding-left:10px;border-left:2px solid var(--line);color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.activity-error-detail{margin:2px 0 6px 21px;padding-left:10px;border-left:2px solid var(--line);border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line));color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .activity-error-detail-line+.activity-error-detail-line{margin-top:4px}
 @media(prefers-reduced-motion:reduce){.turn-error-retry-inline.is-loading>.ui-icon{animation:none}.reconnecting-chevron{transition:none}}
 .tool-item[open]{border-color:transparent;background:transparent}
