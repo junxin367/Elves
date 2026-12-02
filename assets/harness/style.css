@@ -2645,6 +2645,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-setting-number-control{gap:10px;max-width:65%;min-width:0;justify-content:flex-end}
 .instance-setting-cli-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.85714rem;font-variant-numeric:tabular-nums}
 .instance-setting-unit-input,.instance-setting-unit-input.is-wide{--ui-input-width:120px;--ui-input-responsive-width:calc(120 * var(--ui-narrow-unit,1px))}
+/* 用户要求设置卡片内的只读描述项（如「不支持」「默认开启」）与同位置 Select / Button 行等高：
+ * 右侧只读值对齐 --settings-control-height（36px）与 --control-font-size-md，并与下方 .appearance-card .appearance-field 最小行高（含底边 61px / 无底边 60px）联动。 */
+.instance-setting-readonly-value{display:inline-flex;align-items:center;justify-content:flex-end;min-height:var(--settings-control-height,36px);max-width:65%;min-width:0;flex-shrink:0;font-size:var(--control-font-size-md);line-height:1.4;text-align:right;overflow-wrap:anywhere}
 /* 用户要求「手动压缩模型」增加独立开关（默认关闭）并与 [模型 Select] [策略菜单按钮] 同行排列；PC 靠右齐排，手机首行标题+开关、次行占满。 */
 .instance-setting-compaction-model-row>.appearance-field-copy{flex:1 1 auto;min-width:0}
 .instance-setting-compaction-model-control{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;max-width:65%;min-width:0;flex-shrink:0}
@@ -2730,8 +2733,11 @@ body{font-weight:var(--ui-font-weight,400)}
   html.theme-transition .appearance-nav-item[aria-current=page]{color:contrast-color(var(--appearance-nav-selection))}
 }
 .appearance-card+.appearance-card{margin-top:16px}
-.appearance-card .appearance-field{min-height:54px;gap:16px;margin:0;padding:12px 16px;border-bottom:1px solid var(--line);font-size:1rem;line-height:1.5}
-.appearance-card>.appearance-field:last-child,.appearance-card #appearance-auto-light-setting .appearance-field{border-bottom:0}
+/* 用户要求设置卡片单行基线与 36px 表单控件（Select / Input / Button）严格等高，避免切换实例时只读描述项与控件项发生高度跳动：
+ * 含 1px 底边框时最小高 = 12px×2 上下内边距 + --settings-control-height(36px) + 1px 底边 = 61px；
+ * 无底边框末行（含会话命名阈值末行）最小高 = 12px×2 + 36px = 60px；桌面端与 <=760px 手机端上下内边距均为 12px，同步核对 .instance-setting-readonly-value。 */
+.appearance-card .appearance-field{min-height:calc(var(--settings-control-height,36px) + 25px);gap:16px;margin:0;padding:12px 16px;border-bottom:1px solid var(--line);font-size:1rem;line-height:1.5}
+.appearance-card>.appearance-field:last-child,.appearance-card #appearance-auto-light-setting .appearance-field{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .appearance-card .appearance-field>div{max-width:65%;min-width:0}
 .appearance-card #appearance-cache-state:empty{display:none}
 .appearance-field-copy{display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0}
@@ -2938,7 +2944,7 @@ body{font-weight:var(--ui-font-weight,400)}
    数值控件接入统一公共带单位数字框（100px/120px 宽、36px 高），数值保持默认左对齐、单位靠右内嵌。 */
 .conversation-naming-check-heading{display:flex;align-items:center;gap:12px;margin:0;padding:16px 16px 4px;font-size:.92857rem}
 .conversation-naming-check-heading>small{color:var(--text-secondary);font-size:.85714rem}
-.conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0}
+.conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .conversation-naming-thresholds[aria-disabled=true]{opacity:.45}
 .conversation-naming-thresholds[aria-disabled=true] input:disabled,.conversation-naming-thresholds[aria-disabled=true] .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:1}
 .conversation-naming-failure{display:flex;align-items:center;gap:12px}

@@ -821,10 +821,30 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   ], "antigravity");
   const agyRoRows = agyUnsupportedFixture.context.content.children[0].children;
   assert.equal(agyRoRows[0].children[1].textContent, "不支持");
+  assert.match(agyRoRows[0].children[1].className, /\binstance-setting-readonly-value\b/);
   assert.equal(agyRoRows[0].children[0].description, "建议调小下方“自动压缩阈值”。");
   assert.equal(agyRoRows[1].children[1].textContent, "不支持");
+  assert.match(agyRoRows[1].children[1].className, /\binstance-setting-readonly-value\b/);
   assert.equal(agyRoRows[1].children[0].description, "");
   assert.equal(agyUnsupportedFixture.context.controls.size, 0);
+
+  // 设置卡片单行基线与只读值样式：与 36px Select/Button 严格等高（含底边 61px / 无底边 60px），切换实例不跳动。
+  const style = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(
+    style,
+    /\.appearance-card \.appearance-field\{min-height:calc\(var\(--settings-control-height,36px\) \+ 25px\);/,
+    "设置卡片普通行最小高度应与 36px 控件高度及 1px 底边联动（61px）"
+  );
+  assert.match(
+    style,
+    /\.appearance-card>\.appearance-field:last-child,\.appearance-card #appearance-auto-light-setting \.appearance-field\{border-bottom:0;min-height:calc\(var\(--settings-control-height,36px\) \+ 24px\)\}/,
+    "设置卡片无底边末行最小高度应减去 1px 底边（60px），与带 36px 控件末行完全等高"
+  );
+  assert.match(
+    style,
+    /\.instance-setting-readonly-value\{[^}]*min-height:var\(--settings-control-height,36px\);[^}]*font-size:var\(--control-font-size-md\);/,
+    "只读描述项右侧文本应对齐 36px 控件高度与标准控件字号"
+  );
 
   // 三端（Codex / Claude / Antigravity）未设置上下文大小时，输入框一律保持留空并显示「原生默认」占位符，左侧显示「原生默认（随模型）」。
   for (const backend of ["codex", "claude", "antigravity"]) {

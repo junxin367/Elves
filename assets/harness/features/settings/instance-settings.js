@@ -426,8 +426,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         : option.id === "compactionPrompt" ? "不支持"
         : option.id === "remoteCompactionV2" ? (value === true ? "默认开启" : "已关闭")
         : option.valueInvalid ? "配置值无效" : value == null ? "使用原生默认" : `配置值：${configured}`;
+      // 用户要求只读描述项（如「不支持」）与同位置 Select / Button 行保持完全等高，切换实例不发生高度跳动；
+      // 通过 .instance-setting-readonly-value 对齐 36px 控件高度与 --control-font-size-md（联动 style.css 中 .appearance-card .appearance-field 最小行高）。
       row.append(fieldCopy(option.label, option.readOnlyReason || option.description),
-        element("span", "muted", text));
+        element("span", "muted instance-setting-readonly-value", text));
       card.append(row);
       return;
     }
@@ -881,11 +883,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         controls.add(control); inventoryControls.add(control);
         row.append(control);
       } else if (value.readOnlyReason) {
-        row.append(element("span", "muted", value.readOnlyReason));
+        row.append(element("span", "muted instance-setting-readonly-value", value.readOnlyReason));
       } else if (typeof value.enabled === "boolean" && name !== "mcp") {
-        row.append(element("span", "muted", value.enabled ? "已开启" : "已关闭"));
+        row.append(element("span", "muted instance-setting-readonly-value", value.enabled ? "已开启" : "已关闭"));
       } else if (inherited) {
-        row.append(element("span", "muted", "使用原生默认"));
+        row.append(element("span", "muted instance-setting-readonly-value", "使用原生默认"));
       }
       card.append(row);
     }
