@@ -119,6 +119,9 @@ struct Message {
     steer: bool,
     #[serde(default)]
     reason: String,
+    // 用户要求支持仅暂停/恢复单条排队消息，与整队系统/重启暂停区分（旧存档缺省为 false）。
+    #[serde(default)]
+    manual_paused: bool,
     #[serde(default)]
     native_intent: Option<Value>,
     // 历史编辑仅复用直接发送的在途回执；定位由后端核对生成，不接收网页指定的原生路径。
@@ -179,8 +182,15 @@ impl Message {
             "text":if self.compact {json!("压缩上下文")} else {crate::queue_input::prompt(&self.payload).clone()},
             "createdAt":self.created_at,"remoteQueueSource":"remote",
             "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
+            "manualPaused":self.state=="paused" && self.manual_paused,
             "pausedReason":if self.reason.is_empty() {
-                if paused {json!("队列已暂停")} else {Value::Null}
+                if self.state == "paused" && self.manual_paused {
+                    json!("已暂停自动发送，点击重试恢复")
+                } else if paused {
+                    json!("队列已暂停")
+                } else {
+                    Value::Null
+                }
             } else {json!(self.reason)},
             "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
             "submission":{"status":match self.state.as_str() {
@@ -270,21 +280,32 @@ impl RemoteQueue {
 
     fn pause_with_reason(&mut self, reason: &str) {
         self.paused = true;
-        // 统一将尚未发送的排队消息显式标为 paused，避免后续直接发送或单条引导清除 paused 标志时顺带放行旧消息。
+        // 统一将尚未发送的排队消息（含原单条手动暂停项）显式标为系统暂停，
+        // 避免后续直接发送或单条引导清除 paused 标志时顺带放行旧消息，也不得掩盖真实系统暂停原因。
         for message in &mut self.messages {
-            if !message.direct && message.state == "queued" {
+            if !message.direct
+                && (message.state == "queued" || (message.state == "paused" && message.manual_paused))
+            {
+                let was_manual = message.manual_paused;
                 message.state = "paused".into();
-                if message.reason.is_empty() {
+                message.manual_paused = false;
+                if was_manual || message.reason.is_empty() {
                     message.reason = reason.to_owned();
                 }
             }
         }
-        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused，
-        // 避免后续提交其中一条并清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued。
+        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为系统暂停，
+        // 避免后续提交其中一条并清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
         for edit in self.edits.values_mut() {
-            if edit.state == "editing" && !edit.original.direct && edit.original.state == "queued" {
+            if edit.state == "editing"
+                && !edit.original.direct
+                && (edit.original.state == "queued"
+                    || (edit.original.state == "paused" && edit.original.manual_paused))
+            {
+                let was_manual = edit.original.manual_paused;
                 edit.original.state = "paused".into();
-                if edit.original.reason.is_empty() {
+                edit.original.manual_paused = false;
+                if was_manual || edit.original.reason.is_empty() {
                     edit.original.reason = reason.to_owned();
                 }
             }
@@ -452,12 +473,15 @@ impl RemoteQueue {
         };
         let mut changed = false;
         for message in &mut self.messages {
-            // 有原生派发意图的消息仍需核对送达结果，不能因版本提示覆盖成可重试暂停。
+            // 有原生派发意图的消息仍需核对送达结果，不能因版本提示覆盖成可重试暂停；
+            // 原单条手动暂停项同步升级为系统暂停，确保展示真实版本恢复原因。
             if !message.direct
                 && message.native_intent.is_none()
-                && matches!(message.state.as_str(), "queued" | "sending" | "unknown")
+                && (matches!(message.state.as_str(), "queued" | "sending" | "unknown")
+                    || (message.state == "paused" && message.manual_paused))
             {
                 message.state = "paused".into();
+                message.manual_paused = false;
                 message.reason = reason.into();
                 changed = true;
             }
@@ -654,6 +678,7 @@ impl Claude {
                 direct: false,
                 steer: false,
                 reason: String::new(),
+                manual_paused: false,
                 native_intent: None,
                 native_edit: None,
                 native_command_id: None,
@@ -851,6 +876,7 @@ impl Claude {
                     direct,
                     steer: false,
                     reason: String::new(),
+                    manual_paused: false,
                     native_intent: None,
                     native_edit: native_edit.clone(),
                     native_command_id: None,
@@ -931,6 +957,7 @@ impl Claude {
                 message.state = "sending".into();
                 message.since = now_ms();
                 message.reason.clear();
+                message.manual_paused = false;
                 // 显式重试接管该条操作的后续派发授权；原生暂缓后不能继续绑定已撤销的旧设备而永久滞留。
                 message.device_id = authorization.device.id.clone();
                 message.key_id = authorization.device.key_id.clone();
@@ -1102,6 +1129,7 @@ impl Claude {
                         "queued".into()
                     };
                     m.direct = false;
+                    m.manual_paused = false;
                     m.reason = match manual_version_recovery {
                         true if result
                             .as_ref()
@@ -1144,6 +1172,7 @@ impl Claude {
                 .find(|m| m.id == message.id)
             {
                 m.state = if not_sent { "paused" } else { "unknown" }.into();
+                m.manual_paused = false;
                 if !not_sent {
                     m.since = now_ms();
                 }
@@ -1290,36 +1319,133 @@ impl Claude {
     }
 
     pub(super) async fn edit_remote_queue(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         action: &str,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         authorization.check().await?;
-        let mut response = self
-            .change(|saved| {
+        let noop_message_id = if matches!(action, "pauseQueued" | "resumeQueued")
+            && let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty())
+            && let Ok(current) = self.conversation(id).await
+            && let Some(msg) = current
+                .remote_queue
+                .messages
+                .iter()
+                .find(|m| !m.direct && m.id == message_id)
+            && ((action == "pauseQueued" && msg.state == "paused")
+                || (action == "resumeQueued" && msg.state == "queued" && !msg.manual_paused))
+        {
+            Some(message_id.to_owned())
+        } else {
+            None
+        };
+        let (mut response, mutated) = if let Some(message_id) = noop_message_id {
+            (json!({"ok": true, "messageId": message_id}), false)
+        } else {
+            self.change(|saved| {
                 let c = saved
                     .conversations
                     .get_mut(id)
                     .context("Claude 会话不存在")?;
-                let result = c.remote_queue.edit(action, payload)?;
-                c.remote_queue.compact();
-                c.remote_queue.revision += 1;
-                Ok(result)
+                let (result, changed) =
+                    c.remote_queue
+                        .edit_with_auth(action, payload, Some(authorization))?;
+                if changed {
+                    if action == "resumeQueued"
+                        && !c.active()
+                        && c.queued_messages.is_empty()
+                        && !c.remote_queue.paused
+                        && c.native_status["tempo"] == "idle"
+                        && c.turns
+                            .last()
+                            .is_none_or(|t| t["status"] == "completed" && t["error"].is_null())
+                    {
+                        // 防御性清理空闲安全态下可能残留的 awaiting_turn，避免单条恢复后自动派发被卡死。
+                        c.remote_queue.awaiting_turn = None;
+                        c.remote_queue.awaiting_started = false;
+                    }
+                    c.remote_queue.compact();
+                    c.remote_queue.revision += 1;
+                }
+                Ok((result, changed))
             })
-            .await?;
+            .await?
+        };
         let c = self.conversation(id).await?;
         for (key, value) in c.queue_snapshot(&self.epoch).as_object().unwrap() {
             response[key] = value.clone();
         }
-        self.remote_queue_changed(id).await;
+        if mutated {
+            self.remote_queue_changed(id).await;
+        }
+        // 空闲态恢复队列项后，若目标共享会话当前无存活进程（如冷会话或空闲退出），
+        // 在后台核对无外部占用后安全拉起并同步快照，避免 750ms 队列循环因无进程永久等待。
+        if action == "resumeQueued" && c.can_auto_send() && self.accepting() {
+            let has_live = self
+                .processes
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|p| p.channel.live.load(Ordering::Acquire));
+            if !has_live {
+                let service = Arc::clone(self);
+                let thread_id = id.to_owned();
+                let conv = c.clone();
+                tokio::spawn(async move {
+                    if !service.accepting() {
+                        return;
+                    }
+                    let Ok(holders) = service.external_holders(&conv).await else {
+                        return;
+                    };
+                    if !holders.is_empty() {
+                        return;
+                    }
+                    let lock = service.lock(&thread_id).await;
+                    let _guard = lock.lock().await;
+                    let still_missing = service
+                        .processes
+                        .lock()
+                        .await
+                        .get(&thread_id)
+                        .is_none_or(|p| !p.channel.live.load(Ordering::Acquire));
+                    if !still_missing || !service.accepting() {
+                        return;
+                    }
+                    if let Ok(process) = service.spawn(&conv).await {
+                        if !service.accepting() {
+                            return;
+                        }
+                        service
+                            .processes
+                            .lock()
+                            .await
+                            .insert(thread_id, process.clone());
+                        let _ = process
+                            .control(json!({"subtype":"shared_sync"}), None)
+                            .await;
+                    }
+                });
+            }
+        }
         Ok(response)
     }
 }
 
 impl RemoteQueue {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn edit(&mut self, action: &str, payload: &Value) -> anyhow::Result<Value> {
+        Ok(self.edit_with_auth(action, payload, None)?.0)
+    }
+
+    fn edit_with_auth(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<(Value, bool)> {
         let mut response = json!({"ok":true});
         if action == "reorderQueued" {
             let visible: Vec<_> = self
@@ -1359,7 +1485,7 @@ impl RemoteQueue {
             {
                 *slot = message;
             }
-            return Ok(response);
+            return Ok((response, true));
         }
         if matches!(
             action,
@@ -1377,7 +1503,7 @@ impl RemoteQueue {
                     self.edits.remove(edit_id);
                 }
                 // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等返回。
-                return Ok(json!({"ok":true,"editId":edit_id,"editState":"missing"}));
+                return Ok((json!({"ok":true,"editId":edit_id,"editState":"missing"}), true));
             }
             let edit = self
                 .edits
@@ -1389,7 +1515,7 @@ impl RemoteQueue {
                 if edit.fingerprint.as_deref() != Some(&operation) {
                     return Err(error(409, "此次编辑已按其他内容完成"));
                 }
-                return Ok(edit.result);
+                return Ok((edit.result, true));
             }
             let message = self
                 .messages
@@ -1445,6 +1571,7 @@ impl RemoteQueue {
                 message.payload = edited;
                 message.state = "queued".into();
                 message.reason.clear();
+                message.manual_paused = false;
             }
             let state = if action == "editQueued" {
                 "committed"
@@ -1467,20 +1594,54 @@ impl RemoteQueue {
                 self.freeze_other_queued_if_paused(committed_id);
                 self.paused = false;
             }
-            return Ok(response);
+            return Ok((response, true));
         }
         let message_id = required(payload, "messageId")?;
         let index = self
             .messages
             .iter()
-            .position(|m| m.id == message_id)
+            .position(|m| !m.direct && m.id == message_id)
             .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
         if !matches!(self.messages[index].state.as_str(), "queued" | "paused") {
             return Err(error(409, "消息正在编辑、发送或等待核对"));
         }
         if action == "removeQueued" {
             self.messages.remove(index);
-            return Ok(response);
+            response["messageId"] = json!(message_id);
+            return Ok((response, true));
+        }
+        if action == "pauseQueued" {
+            // 用户要求仅暂停当前这一条排队消息，不影响队列中其他项，也不触发整队级 paused；
+            // 已处于系统/异常暂停的项保留原系统原因不降级。
+            let mut changed = false;
+            if self.messages[index].state == "queued" {
+                self.messages[index].state = "paused".into();
+                self.messages[index].manual_paused = true;
+                self.messages[index].reason = "已暂停自动发送，点击重试恢复".into();
+                changed = true;
+            }
+            response["messageId"] = json!(message_id);
+            return Ok((response, changed));
+        }
+        if action == "resumeQueued" {
+            // 用户要求点击“重试”后仅恢复当前单条手动暂停消息为正常排队状态：
+            // 绝不清整队级 self.paused 或误冻结其他兄弟项；系统/重启/出错暂停项走既有 steerQueued 链路。
+            if self.messages[index].state == "paused" && !self.messages[index].manual_paused {
+                return Err(error(409, "该消息因异常或重启已暂停，请直接重试或引导"));
+            }
+            let mut changed = false;
+            if self.messages[index].state == "paused" && self.messages[index].manual_paused {
+                self.messages[index].state = "queued".into();
+                self.messages[index].manual_paused = false;
+                self.messages[index].reason.clear();
+                if let Some(auth) = authorization {
+                    self.messages[index].device_id = auth.device.id.clone();
+                    self.messages[index].key_id = auth.device.key_id.clone();
+                }
+                changed = true;
+            }
+            response["messageId"] = json!(message_id);
+            return Ok((response, changed));
         }
         if self.messages[index].compact {
             return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
@@ -1523,8 +1684,8 @@ impl RemoteQueue {
                 result: Value::Null,
             },
         );
-        Ok(json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
-            "message":self.edits[edit_id].original.view(self.paused)}))
+        Ok((json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
+            "message":self.edits[edit_id].original.view(self.paused)}), true))
     }
 }
 
@@ -2310,6 +2471,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
         };
@@ -2373,6 +2535,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
         };
@@ -2428,6 +2591,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
         };
@@ -2757,6 +2921,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
             native_command_id: None,
@@ -2789,6 +2954,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
             native_command_id: None,
@@ -3658,6 +3824,7 @@ mod tests {
             direct: false,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: Some(json!({"clientUserMessageId":"C","deliveryConfirmed":false})),
             native_edit: None,
         };
@@ -3720,6 +3887,7 @@ mod tests {
             direct: true,
             steer: false,
             reason: String::new(),
+            manual_paused: false,
             native_intent: None,
             native_edit: None,
             since,
@@ -3888,5 +4056,109 @@ mod tests {
             .unwrap();
         assert_eq!(normal["forced"], false);
         assert_eq!(normal["ok"], true);
+    }
+
+    #[test]
+    fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fifo() {
+        let make = |id: &str, prompt: &str, created_at: u64, compact: bool, direct: bool| Message {
+            native_command_id: None,
+            since: 0,
+            compact,
+            id: id.into(),
+            payload: json!({"prompt": prompt, "clientUserMessageId": id}),
+            created_at,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: "queued".into(),
+            direct,
+            steer: false,
+            reason: String::new(),
+            manual_paused: false,
+            native_intent: None,
+            native_edit: None,
+        };
+        let mut queue = RemoteQueue {
+            messages: vec![
+                make("m1", "第一条", 1, false, false),
+                make("m2", "第二条", 2, false, false),
+                make("c1", "压缩上下文", 3, true, false),
+                make("d1", "直接发送占位", 4, false, true),
+            ],
+            ..Default::default()
+        };
+
+        // 1) 仅暂停第 2 条：第 1 条不受影响，整队级 paused 仍为 false，且响应返回 messageId。
+        let (pause_res, changed) = queue
+            .edit_with_auth("pauseQueued", &json!({"messageId": "m2"}), None)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(pause_res["messageId"], "m2");
+        assert!(!queue.paused, "单条暂停不得置位整队 paused");
+        let views = queue.messages(&[]);
+        assert_eq!(views[0]["manualPaused"], false);
+        assert!(views[0]["pausedReason"].is_null());
+        assert_eq!(views[1]["manualPaused"], true);
+        assert_eq!(views[1]["pausedReason"], "已暂停自动发送，点击重试恢复");
+
+        // 重复 pauseQueued 幂等返回 changed == false，带 messageId。
+        let (dup_pause, dup_changed) = queue
+            .edit_with_auth("pauseQueued", &json!({"messageId": "m2"}), None)
+            .unwrap();
+        assert!(!dup_changed);
+        assert_eq!(dup_pause["messageId"], "m2");
+
+        // 2) 排队压缩项同样支持单条暂停与恢复；direct 占位项不得被命中。
+        let (_, compact_paused) = queue
+            .edit_with_auth("pauseQueued", &json!({"messageId": "c1"}), None)
+            .unwrap();
+        assert!(compact_paused);
+        assert!(queue.messages[2].manual_paused);
+        let (compact_resumed, changed_c) = queue
+            .edit_with_auth("resumeQueued", &json!({"messageId": "c1"}), None)
+            .unwrap();
+        assert!(changed_c);
+        assert_eq!(compact_resumed["messageId"], "c1");
+        assert_eq!(queue.messages[2].state, "queued");
+        assert!(!queue.messages[2].manual_paused);
+        assert!(queue.edit_with_auth("pauseQueued", &json!({"messageId": "d1"}), None).is_err());
+
+        // 3) 恢复单条手动暂停项仅恢复本条，绝不清除整队 paused 或冻结其他项；对已 queued 项重复恢复幂等。
+        let (_, m1_paused) = queue
+            .edit_with_auth("pauseQueued", &json!({"messageId": "m1"}), None)
+            .unwrap();
+        assert!(m1_paused);
+        queue.paused = true;
+        let (resume_res, resumed_changed) = queue
+            .edit_with_auth("resumeQueued", &json!({"messageId": "m1"}), None)
+            .unwrap();
+        assert!(resumed_changed);
+        assert_eq!(resume_res["messageId"], "m1");
+        assert!(queue.paused, "单条 resumeQueued 绝不得越权清除整队系统 paused");
+        assert_eq!(queue.messages[0].state, "queued");
+        assert!(!queue.messages[0].manual_paused);
+        assert_eq!(queue.messages[1].state, "paused");
+        assert!(queue.messages[1].manual_paused);
+        let (_, dup_resume_changed) = queue
+            .edit_with_auth("resumeQueued", &json!({"messageId": "m1"}), None)
+            .unwrap();
+        assert!(!dup_resume_changed);
+
+        // 4) 发生系统整队暂停时，原手动暂停项 m2 同步升级为系统暂停并覆写原因，之后直接调用 resumeQueued 返回 409。
+        queue.pause_with_reason("上一轮执行中断，队列已暂停");
+        assert!(!queue.messages[1].manual_paused);
+        assert_eq!(queue.messages[1].reason, "上一轮执行中断，队列已暂停");
+        let sys_err = queue
+            .edit_with_auth("resumeQueued", &json!({"messageId": "m2"}), None)
+            .unwrap_err();
+        assert_eq!(
+            sys_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409)
+        );
+        // removeQueued 响应同样返回 messageId，保障回执校验不死锁。
+        let (remove_res, removed) = queue
+            .edit_with_auth("removeQueued", &json!({"messageId": "m2"}), None)
+            .unwrap();
+        assert!(removed);
+        assert_eq!(remove_res["messageId"], "m2");
     }
 }

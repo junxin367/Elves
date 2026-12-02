@@ -184,6 +184,8 @@ fn path(value: &str) -> Option<String> {
                 | "compact"
                 | "markRead"
                 | "removeQueued"
+                | "pauseQueued"
+                | "resumeQueued"
                 | "reorderQueued"
                 | "beginQueuedEdit"
                 | "editQueued"

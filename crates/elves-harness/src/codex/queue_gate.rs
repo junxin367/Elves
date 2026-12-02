@@ -23,16 +23,23 @@ impl Data {
         let mut paused = false;
         for message in self.queues.get_mut(id).into_iter().flatten() {
             // 只暂停尚未派发的消息；编辑草稿、发送中和结果未知的原回执不能改写。
-            if message.state == "queued" {
+            // 原单条手动暂停项在遭遇系统失败/停止/重启时同步升级为系统暂停，避免掩盖真实系统原因或漏发广播。
+            if message.state == "queued" || (message.state == "paused" && message.manual_paused) {
                 message.state = "paused".into();
+                message.manual_paused = false;
                 paused = true;
             }
         }
-        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused，
-        // 避免后续提交其中一条并清除 gate.phase 后，撤销另一条（Ctrl+Z）误复活为可执行 queued。
+        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused（并清除手动暂停标记），
+        // 避免后续提交其中一条并清除 gate.phase 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
         for edit in self.edits.values_mut() {
-            if edit.thread_id == id && edit.state == "editing" && edit.original.state == "queued" {
+            if edit.thread_id == id
+                && edit.state == "editing"
+                && (edit.original.state == "queued"
+                    || (edit.original.state == "paused" && edit.original.manual_paused))
+            {
                 edit.original.state = "paused".into();
+                edit.original.manual_paused = false;
                 paused = true;
             }
         }
@@ -799,6 +806,7 @@ mod tests {
             device_id: "device".into(),
             key_id: "key".into(),
             state: state.into(),
+            manual_paused: false,
             request_id: None,
         };
         let mut store = Store::open(directory.path()).unwrap();
@@ -878,6 +886,7 @@ mod tests {
                 device_id: "device".into(),
                 key_id: "key".into(),
                 state: "queued".into(),
+                manual_paused: false,
                 request_id: None,
             }],
         );
@@ -906,6 +915,7 @@ mod tests {
                 device_id: "device".into(),
                 key_id: "key".into(),
                 state: "queued".into(),
+                manual_paused: false,
                 request_id: None,
             }],
         );
@@ -937,6 +947,7 @@ mod tests {
             device_id: "device".into(),
             key_id: "key".into(),
             state: state.into(),
+            manual_paused: false,
             request_id: None,
         };
         let mut data = Data::default();
@@ -963,7 +974,7 @@ mod tests {
         );
         data.edits.insert(
             "e2".into(),
-            Edit {
+            super::super::store::Edit {
                 thread_id: "thread".into(),
                 message_id: "m2".into(),
                 state: "editing".into(),
@@ -985,5 +996,45 @@ mod tests {
         assert_eq!(data.queue_gates["thread"].phase, "ready");
         assert_eq!(data.edits["e1"].original.state, "paused");
         assert_eq!(data.queues["thread"][2].state, "paused");
+    }
+
+    #[test]
+    fn system_pause_upgrades_manual_paused_items_and_reports_change() {
+        let make = |id: &str, state: &str, manual_paused: bool| Queued {
+            id: id.into(),
+            payload: json!({"prompt": id, "clientUserMessageId": id}),
+            compact: false,
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused,
+            request_id: None,
+        };
+        let mut data = Data::default();
+        data.queues.insert(
+            "thread".into(),
+            vec![make("m1", "paused", true), make("m2", "editing", false)],
+        );
+        data.edits.insert(
+            "e2".into(),
+            super::super::store::Edit {
+                thread_id: "thread".into(),
+                message_id: "m2".into(),
+                state: "editing".into(),
+                original: make("m2", "paused", true),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        // 队列中仅剩手动暂停项（含编辑草稿原件）时发生系统暂停，必须返回 true 触发广播并将两者升级为系统暂停。
+        assert!(data.pause_queue("thread", INTERRUPTED_END));
+        assert_eq!(data.queues["thread"][0].state, "paused");
+        assert!(!data.queues["thread"][0].manual_paused);
+        assert!(!data.edits["e2"].original.manual_paused);
+        let view = data.queue("thread", "ep", 2);
+        let item = &view["queuedMessages"][0];
+        assert_eq!(item["manualPaused"], false);
+        assert_eq!(item["pausedReason"], INTERRUPTED_END);
     }
 }

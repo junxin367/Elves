@@ -3523,7 +3523,7 @@ impl Claude {
                 self.dispatch_remote(id, message_id, &process, true, authorization, false)
                     .await
             }
-            "removeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
+            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit"
                 if c.shared =>
             {

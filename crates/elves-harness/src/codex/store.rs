@@ -19,6 +19,10 @@ pub(super) struct Queued {
     pub device_id: String,
     pub key_id: String,
     pub state: String,
+    // 用户要求仅针对单条队列消息手动暂停与恢复：与系统/重启/出错引发的整队暂停区分，
+    // 保留旧存档兼容（缺省为 false），供前端在执行中即时切“重试”并经 resumeQueued 恢复正常队列态。
+    #[serde(default)]
+    pub manual_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }
@@ -40,6 +44,7 @@ impl Queued {
             device_id: authorization.device.id.clone(),
             key_id: authorization.device.key_id.clone(),
             state: "queued".into(),
+            manual_paused: false,
             request_id: authorization.request_id.clone(),
         }
     }
@@ -56,8 +61,13 @@ impl Queued {
             "action":if self.compact {"compact"} else {"send"},
             "text":if self.compact {json!("压缩上下文")} else {self.payload["prompt"].clone()},
             "prompt":self.payload["prompt"],"createdAt":self.created_at,
-            "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),"pausedReason":match self.state.as_str() {
-                "unknown" => json!("消息送达状态待核对"), "paused" => json!("消息已暂停"), _ => Value::Null },
+            "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
+            "manualPaused":self.state=="paused" && self.manual_paused,
+            "pausedReason":match self.state.as_str() {
+                "unknown" => json!("消息送达状态待核对"),
+                "paused" if self.manual_paused => json!("已暂停自动发送，点击重试恢复"),
+                "paused" => json!("消息已暂停"),
+                _ => Value::Null },
             "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
             "submission":{"status":match self.state.as_str(){"unknown"=>"outcome-unknown","sending"=>"sending",_=>"queued"}},
             "context":{"prompt":self.payload["prompt"],"imageAttachments":images,"fileAttachments":files,
@@ -200,11 +210,11 @@ impl Store {
             }
         }
         // 用户要求异常退出后不自动续发：保留上一轮依赖，重启后重新核对正常完成凭据。
-        // 旧版本没有记录依赖轮次的队列也需要核对，不能把恢复后的 idle 当成正常结束。
+        // 旧版本没有记录依赖轮次的队列、以及重启前仅剩手动暂停项的队列也需要核对，不能残留过期的 waiting 门禁。
         for (id, queue) in &data.queues {
             if queue
                 .iter()
-                .any(|message| matches!(message.state.as_str(), "queued" | "editing"))
+                .any(|message| !message.state.starts_with("direct-"))
             {
                 let gate = data
                     .queue_gates
@@ -354,7 +364,7 @@ impl Data {
             .map(|message| {
                 let mut view = message.view();
                 if let Some(gate) = self.queue_gates.get(thread_id)
-                    && (message.state == "paused"
+                    && (message.state == "paused" && !message.manual_paused
                         || message.state == "queued" && gate.phase == "recovering")
                     && !gate.reason.is_empty()
                 {
@@ -387,6 +397,7 @@ mod tests {
             device_id: "device".into(),
             key_id: "key".into(),
             state: "queued".into(),
+            manual_paused: false,
             request_id: None,
         };
         let mut data = Data::default();
@@ -474,6 +485,7 @@ mod tests {
                             device_id: "device-a".into(),
                             key_id: "key-a".into(),
                             state: state.into(),
+                            manual_paused: false,
                             request_id: None,
                         }],
                     );
@@ -598,5 +610,99 @@ mod tests {
         }).unwrap();
         let store = Store::open(directory.path()).unwrap();
         assert_eq!(store.data.generation_timings["thread"].duration(), Some(141));
+    }
+
+    #[test]
+    fn manual_paused_single_codex_message_persists_and_keeps_siblings_normal() {
+        let directory = tempfile::tempdir().unwrap();
+        let make = |id: &str, prompt: &str, state: &str, manual_paused: bool| Queued {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": prompt, "clientUserMessageId": id}),
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused,
+            request_id: None,
+        };
+        let mut store = Store::open(directory.path()).unwrap();
+        store
+            .commit(|data| {
+                data.queues.insert(
+                    "thread-manual".into(),
+                    vec![
+                        make("m1", "第一条暂停", "paused", true),
+                        make("m2", "第二条正常", "queued", false),
+                    ],
+                );
+                data.queue_gates.insert(
+                    "thread-manual".into(),
+                    QueueGate {
+                        turn_id: Some("turn-1".into()),
+                        kind: "turn".into(),
+                        phase: "waiting".into(),
+                        reason: "旧系统原因".into(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        // 运行态：单条手动暂停保留独立原因，同队列其他正常项不受影响。
+        let live_view = store.queue("thread-manual", "ep");
+        let live_items = live_view["queuedMessages"].as_array().unwrap();
+        assert_eq!(live_items.len(), 2);
+        assert_eq!(live_items[0]["manualPaused"], true);
+        assert_eq!(live_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(live_items[1]["manualPaused"], false);
+        assert!(live_items[1]["pausedReason"].is_null(), "运行态其他排队消息不受单条手动暂停影响");
+
+        // 重启后：即使 waiting 门禁转入 recovering，单条手动暂停仍保留自身标记与提示，不被旧系统原因覆盖。
+        let reopened = Store::open(directory.path()).unwrap();
+        let reopened_view = reopened.queue("thread-manual", "ep");
+        let reopened_items = reopened_view["queuedMessages"].as_array().unwrap();
+        assert_eq!(reopened_items[0]["manualPaused"], true);
+        assert_eq!(reopened_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(reopened_items[1]["manualPaused"], false);
+        assert_eq!(reopened_items[1]["pausedReason"], "旧系统原因");
+
+        // 门禁恢复 ready 后重开：m1 仍保持手动暂停，m2 保持正常无暂停原因。
+        store
+            .commit(|data| {
+                data.queue_gates.get_mut("thread-manual").unwrap().phase = "ready".into();
+                Ok(())
+            })
+            .unwrap();
+        let reopened_ready = Store::open(directory.path()).unwrap();
+        let ready_view = reopened_ready.queue("thread-manual", "ep");
+        let ready_items = ready_view["queuedMessages"].as_array().unwrap();
+        assert_eq!(ready_items[0]["manualPaused"], true);
+        assert_eq!(ready_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(ready_items[1]["manualPaused"], false);
+        assert!(ready_items[1]["pausedReason"].is_null(), "ready 状态下其他排队消息不受单条手动暂停影响");
+
+        // 队列仅剩 manual_paused 项且原门禁为 waiting 时，重启后同样须转为 recovering，不能残留过期 waiting 门禁。
+        store
+            .commit(|data| {
+                data.queues
+                    .insert("thread-only-paused".into(), vec![make("p1", "唯一手动暂停", "paused", true)]);
+                data.queue_gates.insert(
+                    "thread-only-paused".into(),
+                    QueueGate {
+                        turn_id: Some("turn-2".into()),
+                        kind: "turn".into(),
+                        phase: "waiting".into(),
+                        reason: String::new(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let reopened_only = Store::open(directory.path()).unwrap();
+        assert_eq!(
+            reopened_only.data.queue_gates["thread-only-paused"].phase,
+            "recovering",
+            "仅剩手动暂停项的队列重启后也必须将 waiting 门禁转入 recovering"
+        );
     }
 }

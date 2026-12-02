@@ -9802,8 +9802,9 @@ test("排队压缩按操作展示，可删除和重排，执行中不能引导�
   const row = context.renderQueuedMessages(messages).children[0];
   assert.equal(row.children.find(node => node.className === "queued-steer-button").disabled, true);
   const menu = row.children.find(node => node.className === "queued-menu-button");
-  assert.equal(menu.menuOptions.length, 1);
-  assert.equal(menu.menuOptions[0].value, "remove");
+  assert.equal(menu.menuOptions.length, 2);
+  assert.equal(menu.menuOptions[0].value, "pause");
+  assert.equal(menu.menuOptions[1].value, "remove");
   assert.equal(context.queueReorderAvailable(), true);
   context.thread.status = "idle";
   assert.equal(context.renderQueuedMessages(messages).children[0].children
@@ -9935,7 +9936,10 @@ test("Claude 远程待发送队列逐条引导并开放编辑删除排序，原�
     assert.equal(action.disabled,false);
     const menu=row.children.find(n=>n.className==="queued-menu-button");
     assert.equal(menu.menuOptions[0].disabled,false);
-    assert.equal(menu.menuOptions[1].label,"删除排队消息");
+    assert.equal(menu.menuOptions[1].label,"暂停排队消息");
+    assert.equal(menu.menuOptions[1].icon,"pauseMenu");
+    assert.equal(menu.menuOptions[1].disabled,false);
+    assert.equal(menu.menuOptions[2].label,"删除排队消息");
     assert.notEqual(row.children[0].hidden,true);
   }
   queue.children[1].children.find(n=>n.className==="queued-steer-button").action();
@@ -9985,6 +9989,182 @@ test("会话恢复执行后，暂停的队列消息显示引导并操作原消�
     action.action();
     assert.deepEqual(calls, [{ threadId: "main", messageId: message.id }]);
   }
+});
+
+test("队列更多菜单在删除项上方提供单条暂停，执行中与空闲均立即切重试并经 resumeQueued 恢复正常态", async () => {
+  const normal = {
+    id: "m1", text: "第一条排队消息", clientUserMessageId: "c1", createdAt: 1,
+    submission: { status: "queued" }, canSendNow: true
+  };
+  const paused = {
+    id: "m2", text: "第二条手动暂停消息", clientUserMessageId: "c2", createdAt: 2,
+    manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复",
+    submission: { status: "queued" }, canSendNow: true
+  };
+  const compactPaused = {
+    id: "m3", action: "compact", text: "压缩上下文", clientUserMessageId: "c3", createdAt: 3,
+    manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复",
+    submission: { status: "queued" }, canSendNow: true
+  };
+
+  for (const activeStatus of [{ type: "active" }, { type: "idle" }]) {
+    const { context } = queueDeliveryHarness([normal, paused, compactPaused]);
+    context.thread.status = activeStatus;
+    const pauseCalls = [], resumeCalls = [], steerCalls = [];
+    context.pauseQueuedMessage = (threadId, messageId) => pauseCalls.push({ threadId, messageId });
+    context.resumeQueuedMessage = (threadId, messageId) => resumeCalls.push({ threadId, messageId });
+    context.steerQueuedMessage = (threadId, messageId) => steerCalls.push({ threadId, messageId });
+
+    const rows = context.renderQueuedMessages([normal, paused, compactPaused]).children;
+
+    // 1) 未暂停消息：更多菜单依次为 编辑消息 -> 暂停排队消息 -> 删除排队消息；引导按钮仍保持正常引导。
+    const normalBtn = rows[0].children.find(n => n.className === "queued-steer-button");
+    const normalMenu = rows[0].children.find(n => n.className === "queued-menu-button");
+    assert.deepEqual(Array.from(normalMenu.menuOptions, o => o.label), ["编辑消息", "暂停排队消息", "删除排队消息"]);
+    assert.equal(normalMenu.menuOptions[1].icon, "pauseMenu");
+    assert.equal(normalMenu.menuOptions[1].disabled, false);
+    assert.equal(normalBtn.children[1].text, "引导");
+    normalMenu.menuOptions[1].action();
+    assert.deepEqual(pauseCalls, [{ threadId: "main", messageId: "m1" }]);
+
+    // 2) 手动暂停消息：无论会话执行中还是空闲，引导按钮立即变为可用“重试”并调用 resumeQueuedMessage；暂停菜单项禁用。
+    const pausedBtn = rows[1].children.find(n => n.className === "queued-steer-button");
+    const pausedMenu = rows[1].children.find(n => n.className === "queued-menu-button");
+    assert.equal(pausedBtn.children[0].className, "retry");
+    assert.equal(pausedBtn.children[1].text, "重试");
+    assert.equal(pausedBtn.attributes["aria-label"], "重试此队列消息");
+    assert.equal(pausedBtn.title, "已暂停自动发送，点击重试恢复");
+    assert.equal(pausedBtn.disabled, false);
+    assert.equal(pausedMenu.menuOptions[1].label, "暂停排队消息");
+    assert.equal(pausedMenu.menuOptions[1].disabled, true);
+    pausedBtn.action();
+    assert.deepEqual(resumeCalls, [{ threadId: "main", messageId: "m2" }]);
+    assert.deepEqual(steerCalls, [], "手动暂停点击重试必须走 resumeQueued 恢复正常态，不得走 steerQueued 强制引导");
+
+    // 3) 排队压缩项：菜单依次为 暂停排队消息 -> 删除排队消息；手动暂停后在执行中同样可点击“重试”恢复。
+    const compactBtn = rows[2].children.find(n => n.className === "queued-steer-button");
+    const compactMenu = rows[2].children.find(n => n.className === "queued-menu-button");
+    assert.deepEqual(Array.from(compactMenu.menuOptions, o => o.label), ["暂停排队消息", "删除排队消息"]);
+    assert.equal(compactBtn.children[1].text, "重试");
+    assert.equal(compactBtn.disabled, false);
+    compactBtn.action();
+    assert.deepEqual(resumeCalls, [{ threadId: "main", messageId: "m2" }, { threadId: "main", messageId: "m3" }]);
+  }
+
+  // 4) 验证实际 pauseQueuedMessage / resumeQueuedMessage 请求载荷与快照应用。
+  const { context } = queueDeliveryHarness([normal]);
+  context.session = { device: { id: "dev-1" } };
+  context.recoveryGeneration = 1;
+  context.privateInputScope = () => "scope-1";
+  context.captureReceiptOwner = owner => owner;
+  context.renderQueueArea = () => {};
+  context.updateComposer = () => {};
+  context.reloadQueue = async () => {};
+  context.reportMutationError = error => { throw error; };
+  context.receiptNotice = () => {};
+  context.applyQueueSnapshot = (_threadId, list) => { context.thread.queuedMessages = list; return true; };
+  vm.runInContext(sourceSection("async function pauseQueuedMessage(", "async function steerQueuedMessage("), context);
+  context.thread.status = { type: "active" };
+  const mutated = [];
+  let reloaded = 0;
+  context.scheduleReload = () => { reloaded++; };
+  context.mutate = async (action, payload, options) => {
+    mutated.push({ action, payload: { ...payload }, reliable: options?.reliable });
+    if (action === "pauseQueued") {
+      return {
+        ok: true, queueEpoch: "ep", queueRevision: 2,
+        queuedMessages: [{ ...normal, manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复" }],
+        queuedEdits: []
+      };
+    }
+    return {
+      ok: true, queueEpoch: "ep", queueRevision: 3,
+      queuedMessages: [{ ...normal, manualPaused: false, pausedReason: null }],
+      queuedEdits: []
+    };
+  };
+  await context.pauseQueuedMessage("main", "m1");
+  assert.equal(mutated[0].action, "pauseQueued");
+  assert.deepEqual(mutated[0].payload, { threadId: "main", messageId: "m1" });
+  assert.equal(mutated[0].reliable, true);
+  assert.equal(context.thread.queuedMessages[0].manualPaused, true);
+  assert.equal(reloaded, 0);
+
+  context.thread.status = { type: "idle" };
+  await context.resumeQueuedMessage("main", "m1");
+  assert.equal(mutated[1].action, "resumeQueued");
+  assert.deepEqual(mutated[1].payload, { threadId: "main", messageId: "m1" });
+  assert.equal(mutated[1].reliable, true);
+  assert.equal(context.thread.queuedMessages[0].manualPaused, false);
+  assert.equal(reloaded, 1, "空闲态恢复暂停后应安排刷新以同步自动派发");
+
+  // 5) 系统暂停项在执行态同样禁用“暂停排队消息”；pauseQueued / resumeQueued 在途显示暂停中/恢复中，异常核对显示待确认。
+  const sysPaused = {
+    id: "m-sys", text: "系统暂停项", clientUserMessageId: "c-sys", createdAt: 4,
+    manualPaused: false, pausedReason: "上一轮执行出错，队列已暂停",
+    submission: { status: "queued" }, canSendNow: true,
+  };
+  const h5 = queueDeliveryHarness([sysPaused, normal]);
+  h5.context.thread.status = { type: "active" };
+  const rows5 = h5.context.renderQueuedMessages([sysPaused, normal]).children;
+  const sysMenu = rows5[0].children.find(n => n.className === "queued-menu-button");
+  assert.equal(sysMenu.menuOptions[1].label, "暂停排队消息");
+  assert.equal(sysMenu.menuOptions[1].disabled, true, "系统暂停项在执行中也必须禁用暂停菜单");
+
+  h5.context.pending = { action: "pauseQueued", payload: { threadId: "main", messageId: "m1" }, receiptState: "pending" };
+  let btnM1 = h5.context.renderQueuedMessages([sysPaused, normal]).children[1].children.find(n => n.className === "queued-steer-button");
+  assert.equal(btnM1.children[0].className, "spinner");
+  assert.equal(btnM1.children[1].text, "暂停中");
+  assert.equal(btnM1.disabled, true);
+
+  h5.context.pending = { action: "resumeQueued", payload: { threadId: "main", messageId: "m1" }, receiptState: "pending" };
+  btnM1 = h5.context.renderQueuedMessages([sysPaused, normal]).children[1].children.find(n => n.className === "queued-steer-button");
+  assert.equal(btnM1.children[0].className, "spinner");
+  assert.equal(btnM1.children[1].text, "恢复中");
+  assert.equal(btnM1.disabled, true);
+
+  h5.context.pending.receiptState = "checking";
+  btnM1 = h5.context.renderQueuedMessages([sysPaused, normal]).children[1].children.find(n => n.className === "queued-steer-button");
+  assert.equal(btnM1.children[1].text, "待确认");
+  assert.equal(btnM1.disabled, true);
+
+  // 6) renderQueueArea 签名包含 pending.receiptState 与 waitingForForm，且重绘前关闭指向队列内的陈旧弹层。
+  const h6 = queueDeliveryHarness([normal]);
+  let replaceCount = 0, popupClosed = 0;
+  const fakeTrigger = { id: "queued-menu-m1" };
+  const fakeRoot = {
+    dataset: {}, hidden: true, children: [],
+    querySelector: () => null,
+    contains: node => node === fakeTrigger,
+    replaceChildren(...items) { replaceCount++; this.children = items; },
+  };
+  h6.context.$ = selector => selector === "#queued-area" ? fakeRoot : null;
+  h6.context.currentThreadDisplay = () => h6.context.thread;
+  h6.context.session = { device: { id: "dev-1" } };
+  h6.context.queueDrag = null;
+  h6.context.queueReorder = false;
+  h6.context.queuedEditCheckVersion = 0;
+  h6.context.queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit"]);
+  h6.context.activePopup = { trigger: fakeTrigger };
+  h6.context.closePopup = () => { popupClosed++; h6.context.activePopup = null; };
+  vm.runInContext(sourceSection("function renderQueueArea(", "async function removeQueuedMessage("), h6.context);
+
+  h6.context.pending = { id: "r1", action: "pauseQueued", payload: { threadId: "main", messageId: "m1" }, receiptState: "pending" };
+  h6.context.renderQueueArea();
+  assert.equal(replaceCount, 1);
+  assert.equal(popupClosed, 1, "队列重绘销毁旧按钮前应先收起队列内展开的旧菜单");
+
+  h6.context.pending.receiptState = "checking";
+  h6.context.renderQueueArea();
+  assert.equal(replaceCount, 2, "同 id 回执从 pending 切至 checking 必须命中签名变更并重绘");
+
+  h6.context.pending = null;
+  h6.context.thread.requests = [{ params: { nativeForm: true } }];
+  h6.context.renderQueueArea();
+  const afterForm = replaceCount;
+  h6.context.thread.requests = [];
+  h6.context.renderQueueArea();
+  assert.equal(replaceCount, afterForm + 1, "waitingForForm 状态变化必须触发队列区重绘");
 });
 
 test("结果未知或正在核对回执时不把队列消息变成可重复提交的重试", () => {
@@ -13254,6 +13434,7 @@ function queuedReceiptHarness({ disk = storage(), refresh = async () => {}, side
     selectionVersion: 1, selectionToken: "selected-a", recoveryGeneration: 0, recoveryScope: null,
     connected: true, busy: false, stopping: false, pending: null, pendingTimer: null, sending: null,
     claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
+    antigravityThreadId: id => typeof id === "string" && id.startsWith("agy-"),
     queuedActionBusy: new Set(), queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit"]),
     pendingSteer: null, turns: new Map(), queueVersion: 0, goalVersion: 0, submittedDrafts: new Map(),
     goalComposerRecoveries: new Map(), editingMessage: null,
@@ -13278,6 +13459,7 @@ function queuedReceiptHarness({ disk = storage(), refresh = async () => {}, side
     },
     reloadThread: () => { refreshes.push("thread"); return refresh(); },
     reloadQueue: () => { refreshes.push("queue"); return refresh(); },
+    scheduleReload: () => { refreshes.push("scheduleReload"); },
     notice: (message, error) => notices.push({ message, error }),
     updateComposer() {}, renderMessages() {}, renderQueueArea() {}, recordDiagnostic() {},
     $: () => area,
@@ -13309,9 +13491,73 @@ function queuedReceiptHarness({ disk = storage(), refresh = async () => {}, side
     queueEpoch: "current", queueRevision: 2, queuedMessages: [],
   });
   const invoke = action => action === "steerQueued"
-    ? context.steerQueuedMessage("main", "queued-a") : context.removeQueuedMessage("main", "queued-a");
+    ? context.steerQueuedMessage("main", "queued-a")
+    : action === "pauseQueued"
+      ? context.pauseQueuedMessage("main", "queued-a")
+      : action === "resumeQueued"
+        ? context.resumeQueuedMessage("main", "queued-a")
+        : context.removeQueuedMessage("main", "queued-a");
   return { context, requests, notices, refreshes, timers, draft, area, disk, clearedDrafts, receipt, completed, invoke };
 }
+
+test("pauseQueued 与 resumeQueued 回执核对校验 messageId、兼容旧快照、空闲恢复补刷且 404 不误判引导成功", async () => {
+  // 1) pauseQueued 走回执恢复（服务端带 messageId）：正常落盘并清除 pending。
+  const h1 = queuedReceiptHarness();
+  const op1 = h1.invoke("pauseQueued");
+  h1.requests[0].reject(Object.assign(new Error("网络中断"), { code: 0 }));
+  await op1;
+  assert.equal(h1.context.pending.action, "pauseQueued");
+  const check1 = h1.context.resolvePending();
+  h1.receipt(1, "completed", {
+    ok: true, threadId: "main", messageId: "queued-a", queueEpoch: "current", queueRevision: 2,
+    queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: true, pausedReason: "已暂停自动发送，点击重试恢复" }],
+  });
+  await check1;
+  assert.equal(h1.context.pending, null);
+  assert.equal(h1.context.thread.queuedMessages[0].manualPaused, true);
+
+  // 2) resumeQueued 走回执恢复（兼容旧版无 messageId 但有 queuedMessages 快照）且空闲态补调 scheduleReload。
+  const h2 = queuedReceiptHarness();
+  h2.context.isActiveThread = () => false;
+  h2.context.thread.queuedMessages = [{ id: "queued-a", text: "原队列正文", manualPaused: true }];
+  const op2 = h2.invoke("resumeQueued");
+  h2.requests[0].reject(Object.assign(new Error("网络中断"), { code: 0 }));
+  await op2;
+  const check2 = h2.context.resolvePending();
+  h2.receipt(1, "completed", {
+    ok: true, threadId: "main", queueEpoch: "current", queueRevision: 3,
+    queuedMessages: [{ id: "queued-a", text: "原队列正文", manualPaused: false, pausedReason: null }],
+  });
+  await check2;
+  assert.equal(h2.context.pending, null, "兼容无 messageId 但含队列快照的旧版 resumeQueued 回执不得死锁");
+  assert.ok(h2.refreshes.includes("scheduleReload"), "空闲态回执恢复 resumeQueued 应触发 scheduleReload");
+
+  // 3) messageId 显式不匹配时仍保持拒绝并保留 pending；steerQueued 缺少 messageId 仍严格拒绝。
+  const h3 = queuedReceiptHarness();
+  const op3 = h3.invoke("pauseQueued");
+  h3.requests[0].reject(Object.assign(new Error("网络中断"), { code: 0 }));
+  await op3;
+  const check3 = h3.context.resolvePending();
+  h3.receipt(1, "completed", {
+    ok: true, threadId: "main", messageId: "other-msg", queueEpoch: "current", queueRevision: 2, queuedMessages: [],
+  });
+  await check3;
+  assert.equal(h3.context.pending?.action, "pauseQueued", "messageId 不匹配必须拒绝放行");
+
+  // 4) Antigravity / Claude 场景下 pauseQueued 查回执 404 时，绝不误走 steerQueued 历史确认。
+  const h4 = queuedReceiptHarness({ side: "agy-thread-1" });
+  let steerConfirmed = 0;
+  h4.context.confirmQueuedSteerDisplay = () => { steerConfirmed++; };
+  const op4 = h4.context.pauseQueuedMessage("agy-thread-1", "queued-a");
+  h4.requests[0].reject(Object.assign(new Error("网络中断"), { code: 0 }));
+  await op4;
+  const check4 = h4.context.resolvePending();
+  h4.requests[1].reject(Object.assign(new Error("not found"), { code: 404 }));
+  await check4;
+  assert.equal(steerConfirmed, 0, "pauseQueued 遇 404 不得误判为引导成功");
+  assert.equal(h4.context.pending?.receiptMissing, true);
+  assert.equal(h4.requests.length, 2, "非 steerQueued 遇 404 不应再发 /api/read/queue 或 /api/read/history");
+});
 
 test("排队压缩仅在空闲时重试，成功回执也不伪造用户正文或引导占位", async () => {
   const h = queuedReceiptHarness();

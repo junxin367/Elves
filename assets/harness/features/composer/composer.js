@@ -563,7 +563,7 @@ export function updateComposer({ followEnd = false } = {}) {
         || !pending.agySending && pendingFeedbackReady(pending))) {
     const unavailable = pending.invalid || (pending.deviceId && pending.deviceId !== session.device.id);
     const pendingGoal = goalComposerAction(pending.action, pending.payload);
-    const pendingQueueItem = ["steerQueued", "removeQueued"].includes(pending.action);
+    const pendingQueueItem = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(pending.action);
     const pendingWithdrawal = pending.action === "withdrawScheduledMessage";
     // 用户要求（2026-11-25、2026-12-02 扩展）：Claude 会话的发送/历史编辑与 Antigravity 会话的普通发送/末条消息编辑
     // 由 Harness 自动判定送达结果，不再让用户“查回执”或“已人工确认”；页面自动轮询，服务端按原生记录结案。
@@ -580,6 +580,8 @@ export function updateComposer({ followEnd = false } = {}) {
       : pendingQueueItem && pending.receiptMissing ? "未找到队列操作回执，请核对原生会话；不会自动重发。"
       : pendingQueueItem ? pending.action === "steerQueued"
         ? "正在确认队列引导结果。"
+        : pending.action === "pauseQueued" ? "正在确认队列暂停结果。"
+        : pending.action === "resumeQueued" ? "正在确认队列恢复结果。"
         : "正在确认队列删除结果。"
       : queuedEditActions.has(pending.action) ? "正在确认队列编辑结果。" : "正在确认消息送达结果。");
     if (!unavailable && queuedEditActions.has(pending.action))
@@ -587,7 +589,7 @@ export function updateComposer({ followEnd = false } = {}) {
     else if (!unavailable && !claudeMessage) box.append(createButton({
       label: "查回执",
       accessibleLabel: pendingGoal ? "查询原目标提交回执，不会再次提交"
-        : pendingQueueItem ? "只查询原队列操作回执，不会重复引导或删除"
+        : pendingQueueItem ? "只查询原队列操作回执，不会重复提交"
         : pendingWithdrawal ? "查询原定时消息撤回回执，不会重复取回"
         : pending.action === "forkThread" ? "查询原分支回执，不会重复创建" : "查询此消息的送达回执",
       variant: "text", size: "sm", onClick: () => void resolvePending(),

@@ -6218,7 +6218,51 @@ impl Antigravity {
                     self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
-                self.queue(id).await
+                let mut view = self.queue(id).await?;
+                view["messageId"] = json!(message_id);
+                Ok(view)
+            }
+            "pauseQueued" => {
+                let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
+                let changed = {
+                    let mut saved = self.saved.lock().await;
+                    let conv = saved
+                        .conversations
+                        .get_mut(id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    let changed = conv.remote_queue.pause_item(message_id)?;
+                    if changed {
+                        self.persist_locked(&mut saved, None).await?;
+                    }
+                    changed
+                };
+                if changed {
+                    self.queue_changed(id).await;
+                }
+                let mut view = self.queue(id).await?;
+                view["messageId"] = json!(message_id);
+                Ok(view)
+            }
+            "resumeQueued" => {
+                let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
+                let changed = {
+                    let mut saved = self.saved.lock().await;
+                    let conv = saved
+                        .conversations
+                        .get_mut(id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    let changed = conv.remote_queue.resume_item(message_id)?;
+                    if changed {
+                        self.persist_locked(&mut saved, None).await?;
+                    }
+                    changed
+                };
+                if changed {
+                    self.queue_changed(id).await;
+                }
+                let mut view = self.queue(id).await?;
+                view["messageId"] = json!(message_id);
+                Ok(view)
             }
             "reorderQueued" => {
                 let ids: Vec<String> = payload["messageIds"]

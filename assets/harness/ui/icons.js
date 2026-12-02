@@ -107,6 +107,8 @@ export function icon(name) {
     wrapText: '<path d="M3 6h18M3 11h14a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/>',
     edit: '<path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m13 6 5 5"/>',
     pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>',
+    // 队列更多菜单暂停项复用标准 1.6px 线宽，与同菜单编辑、删除图标视觉统一。
+    pauseMenu: '<path d="M8 5v14M16 5v14"/>',
     play: '<path d="m8 4 12 8-12 8Z"/>',
     wrench: '<path d="M14.7 6.3a4 4 0 0 0-5-5l2.1 2.1-2.4 2.4-2.1-2.1a4 4 0 0 0 5 5L4 17l3 3 8.3-8.3a4 4 0 0 0 5-5l-2.1 2.1-2.4-2.4 2.1-2.1Z"/>',
     fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',

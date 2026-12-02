@@ -238,6 +238,7 @@ mod tests {
                         device_id: "device".into(),
                         key_id: "key".into(),
                         state: state.into(),
+                        manual_paused: false,
                         request_id: None,
                     })
                     .collect(),
@@ -1409,7 +1410,7 @@ impl CodexHarness {
             "send" => self.send_side(id, payload, authorization).await,
             "retryTurn" => self.retry_side(id, payload, authorization).await,
             "rename" => self.rename_side(id, payload, authorization).await,
-            "removeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
+            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit" => {
                 if self
                     .projection
@@ -1997,6 +1998,7 @@ impl CodexHarness {
         }
         permit.commit(|| {
             queued.state = "sending".into();
+            queued.manual_paused = false;
             side.queue_revision += 1;
             Ok(())
         })?;
@@ -2045,6 +2047,7 @@ impl CodexHarness {
                     .and_then(|queue| queue.iter_mut().find(|queued| queued.id == message.id))
                 {
                     queued.state = state.into();
+                    queued.manual_paused = false;
                 }
                 side.queue
                     .pause_queue(id, "侧边消息未确认送达，待发送消息已暂停");

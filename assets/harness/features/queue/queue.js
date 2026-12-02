@@ -6,7 +6,7 @@ import { performAndroidHapticFeedback } from "../../platform.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import {
   closeComposerMenus, mutate, reloadThread, renderMessages, renderQueuedEditRecoveryControls,
   updateComposer
@@ -342,13 +342,29 @@ function renderQueuedMessages(messages, previous = null) {
     row.dataset.messageId = messageId || "";
     row.setAttribute("role", "listitem");
     const key = `${threadId}:${messageId}`;
+    // 用户要求统一队列写操作确认：HTTP 已返回 pending 仍是正常等待，不能仅因结束同步请求就改成“待确认”；
+    // 真实未知/核对中或原生 outcome-unknown 继续保留“待确认”恢复态，不显示假成功，也不允许重复提交。
+    const pendingForMessage = ["steerQueued", "pauseQueued", "resumeQueued"].includes(pending?.action)
+      && pending.payload?.threadId === threadId && pending.payload?.messageId === messageId;
+    const pendingInFlight = pendingForMessage
+      && (queuedActionBusy.has(key) || pending.receiptState === "pending")
+      && !["checking", "unknown", "failed"].includes(pending.receiptState)
+      && !pending.receiptMissing
+      && message.submission?.status !== "outcome-unknown";
     const awaitingReceipt = message.submission?.status === "outcome-unknown"
-      || pending?.action === "steerQueued" && pending.payload?.threadId === threadId
-        && pending.payload?.messageId === messageId;
-    // 用户要求按钮符合实际操作：暂停消息在会话恢复执行后用于引导，不能沿用旧 pausedReason 显示重试。
-    const retryable = !active && !accepted && !awaitingReceipt
-      && typeof message.pausedReason === "string" && !!message.pausedReason.trim()
+      || (pendingForMessage && !pendingInFlight);
+    const steering = pendingInFlight && pending?.action === "steerQueued";
+    const pausing = pendingInFlight && pending?.action === "pauseQueued";
+    const resuming = pendingInFlight && pending?.action === "resumeQueued";
+    // 用户要求：
+    // 1) 通过队列更多菜单手动暂停的单条消息，不论会话是否执行中均立即变为“重试”按钮，点击后调用 resumeQueued 恢复正常状态；
+    // 2) 非手动的系统/重启/异常暂停沿用既有规则：仅空闲时显示“重试”（走 steerQueued），会话恢复执行后显示“引导”。
+    const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight
+      && message.manualPaused === true
       && (!message.submission?.status || message.submission.status === "queued");
+    const retryable = manualPaused || (!active && !accepted && !awaitingReceipt && !pendingInFlight
+      && typeof message.pausedReason === "string" && !!message.pausedReason.trim()
+      && (!message.submission?.status || message.submission.status === "queued"));
     const queueIcon = button("", "拖动调整排队顺序", event => event.preventDefault(), "queued-message-icon queued-drag-handle");
     queueIcon.title = "拖动消息或左侧手柄排序；手机请长按手柄，也可使用上下方向键";
     queueIcon.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown");
@@ -390,26 +406,29 @@ function renderQueuedMessages(messages, previous = null) {
       || !Array.isArray(thread.queuedMessages) || threadReadOnly(threadId) || !connected
       || busy || stopping || !!pending || queuedActionBusy.has(key)
       || !!message.submission?.status && message.submission.status !== "queued";
-    // 用户要求统一引导确认：HTTP 已返回 pending 仍是正常等待，不能仅因结束同步请求就改成“待确认”。
-    // 真实未知/核对中或原生 outcome-unknown 继续保留恢复状态，不显示假成功，也不允许重复引导。
-    const steering = pending?.action === "steerQueued"
-      && pending.payload?.threadId === threadId && pending.payload?.messageId === messageId
-      && (queuedActionBusy.has(key) || pending.receiptState === "pending")
-      && !["checking", "unknown", "failed"].includes(pending.receiptState)
-      && message.submission?.status !== "outcome-unknown";
-    const steer = button("", compact ? active ? "等待当前任务结束后压缩" : "执行排队压缩" : accepted ? "消息已发送，队列记录待同步"
-      : steering ? "正在引导此队列消息" : awaitingReceipt ? "队列消息结果待确认" : retryable ? "重试此队列消息" : "引导此队列消息",
-      () => void steerQueuedMessage(threadId, messageId), "queued-steer-button");
-    steer.append(steering ? element("span", "spinner") : icon(retryable ? "retry" : compact ? "compactContext" : "steer"),
-      element("span", "", accepted ? "已发送" : steering ? compact ? "执行中" : "引导中" : awaitingReceipt ? "待确认" : retryable ? "重试" : compact ? active ? "等待执行" : "执行" : "引导"));
-    // 异常恢复沿用原有手动重试入口；显示服务端暂停原因，不能因重新打开页面自动恢复或重发。
-    if (retryable) steer.title = message.pausedReason;
+    const steer = button("", accepted ? "消息已发送，队列记录待同步"
+      : steering ? "正在引导此队列消息" : pausing ? "正在暂停此队列消息" : resuming ? "正在恢复此队列消息"
+      : awaitingReceipt ? "队列消息结果待确认"
+      : manualPaused ? "重试此队列消息" : compact ? active ? "等待当前任务结束后压缩" : "执行排队压缩"
+      : retryable ? "重试此队列消息" : "引导此队列消息",
+      () => void (manualPaused ? resumeQueuedMessage(threadId, messageId) : steerQueuedMessage(threadId, messageId)),
+      "queued-steer-button");
+    steer.append(pendingInFlight ? element("span", "spinner") : icon(retryable ? "retry" : compact ? "compactContext" : "steer"),
+      element("span", "", accepted ? "已发送"
+        : steering ? compact ? "执行中" : "引导中"
+        : pausing ? "暂停中"
+        : resuming ? "恢复中"
+        : awaitingReceipt ? "待确认"
+        : retryable ? "重试"
+        : compact ? active ? "等待执行" : "执行" : "引导"));
+    // 异常恢复与手动暂停均展示服务端暂停原因，不能因重新打开页面自动恢复或重发。
+    if (retryable) steer.title = message.pausedReason || "已暂停自动发送，点击重试恢复";
     const waitingForForm = thread?.id === threadId && thread.requests?.some(request => request.params?.nativeForm === true);
-    if (waitingForForm) steer.title = "请先回答或取消当前问题表单";
-    // 用户要求压缩期间仅限制引导；编辑、删除及排序继续按各自的队列状态判断。
-    // 排队压缩不能引导或打断正在执行的轮次；空闲后的手动重试仍使用同一个队列项。
-    steer.disabled = accepted || awaitingReceipt || unavailable || waitingForForm || compactionLocked(threadId) || message.canSendNow === false
-      || compact && active;
+    if (waitingForForm && !manualPaused) steer.title = "请先回答或取消当前问题表单";
+    // 用户要求压缩期间仅限制引导；编辑、删除、暂停/恢复及排序继续按各自的队列状态判断。
+    // 排队压缩不能引导或打断正在执行的轮次；手动暂停后的“重试”仅恢复正常排队状态，执行中亦允许点击。
+    steer.disabled = accepted || awaitingReceipt || unavailable || message.canSendNow === false
+      || (!manualPaused && (waitingForForm || compactionLocked(threadId) || compact && active));
     const menu = button("", "排队消息操作", () => togglePopup(menu), "queued-menu-button");
     menu.id = `queued-menu-${messageId}`;
     menu.append(icon("more"));
@@ -420,6 +439,9 @@ function renderQueuedMessages(messages, previous = null) {
     menu.popupClassName = "queued-message-popup thread-row-popup";
     menu.popupWidth = 112;
     menu.popupAutoWidth = true;
+    // 任意已暂停项（手动暂停或系统/重启/异常暂停）无论会话执行中还是空闲，均禁用“暂停排队消息”，与后端语义一致。
+    const alreadyPaused = manualPaused
+      || (typeof message.pausedReason === "string" && !!message.pausedReason.trim());
     menu.menuOptions = [
       ...(!compact ? [{
         label: "编辑消息",
@@ -432,6 +454,14 @@ function renderQueuedMessages(messages, previous = null) {
           || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(editingQueuedMessage, messageId))
           || typeof message?.clientUserMessageId !== "string" || !Number.isFinite(message?.createdAt),
         action: () => beginQueuedMessageEdit(threadId, message)
+      }] : []),
+      ...(!accepted ? [{
+        label: "暂停排队消息",
+        value: "pause",
+        icon: "pauseMenu",
+        // 用户要求在“消息队列更多”菜单删除项上方提供单条暂停功能；已暂停、待确认或不可操作的消息不再重复暂停。
+        disabled: alreadyPaused || awaitingReceipt || unavailable || message.canSendNow === false,
+        action: () => void pauseQueuedMessage(threadId, messageId)
       }] : []),
       {
         label: accepted ? "移除已发送记录" : "删除排队消息",
@@ -475,15 +505,18 @@ export function renderQueueArea() {
   if (!root) return;
   const messages = currentThreadDisplay()?.queuedMessages;
   const ready = thread?.id === selectedId && Array.isArray(thread.queuedMessages);
-  // 队列内容可保持不变，但停止/恢复会改变按钮文案与图标，必须纳入刷新判断。
-  const signature = JSON.stringify([selectedId, messages, ready, isActiveThread(), thread?.queuedEdits,
+  const waitingForForm = !!(thread?.id === selectedId
+    && thread.requests?.some(request => request.params?.nativeForm === true));
+  // 队列内容可保持不变，但停止/恢复、回执状态切换及原生表单显隐都会改变按钮文案与禁用态，必须纳入刷新判断。
+  const signature = JSON.stringify([selectedId, messages, ready, isActiveThread(), waitingForForm, thread?.queuedEdits,
     thread?.capabilities?.queueSendNow, thread?.capabilities?.remoteQueue, session?.device.id, threadReadOnly(), connected,
     compactionLocked(), [...queuedActionBusy], editingQueuedMessage?.message.id, editingQueuedMessage?.state,
     !!editingQueuedMessage?.hydrating,
     typeof queuedEditChain === "function"
       ? queuedEditChain(editingQueuedMessage).map(edit => [edit.editId, edit.state, edit.message?.id])
       : editingQueuedMessage?.editId,
-    !!editingMessage, busy, stopping, pending?.id, queueReorder, queuedEditCheckVersion,
+    !!editingMessage, busy, stopping, pending?.id, pending?.action, pending?.receiptState,
+    !!pending?.receiptMissing, pending?.payload?.messageId, queueReorder, queuedEditCheckVersion,
     queueDisplayMessages(messages)?.map(message => message.id)]);
   if (root.dataset.queueSignature === signature) return;
   const previous = root.dataset.queueThread === selectedId && root.dataset.queueDevice === session?.device.id
@@ -512,6 +545,8 @@ export function renderQueueArea() {
     renderQueuedEditRecoveryControls(row, selectedId, recovery.editId);
     children.push(row);
   }
+  // 队列重绘将销毁旧行内菜单按钮；若当前弹层挂载于队列区内则先收起，防止陈旧菜单悬挂并触发过时写操作。
+  if (typeof activePopup !== "undefined" && activePopup?.trigger && root.contains?.(activePopup.trigger)) closePopup();
   root.hidden = !children.length;
   root.replaceChildren(...children);
   if (queue) queue.scrollTop = scrollTop;
@@ -530,13 +565,68 @@ async function removeQueuedMessage(threadId, messageId) {
     const request = mutate("removeQueued", { threadId, messageId }, { reliable: true });
     updateComposer();
     const result = await request;
-    if (!currentAuthorization() || selectedId !== threadId || !thread) return;
+    if (!currentAuthorization() || selectedId !== threadId || thread?.id !== threadId) return;
     const applied = (readVersion === queueVersion || queueSnapshotIsVersioned(result))
       && applyQueueSnapshot(threadId, Array.isArray(result?.queuedMessages)
           ? result.queuedMessages
           : (thread.queuedMessages || []).filter(message => message?.id !== messageId), result?.queuedEdits, result);
     if (!applied || result?.queueSyncPending)
       void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+  } catch (error) {
+    if (currentAuthorization()) reportMutationError(error, owner);
+  } finally {
+    queuedActionBusy.delete(key);
+    if (currentAuthorization() && selectedId === threadId) updateComposer();
+  }
+}
+async function pauseQueuedMessage(threadId, messageId) {
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
+  const operationScope = privateInputScope(session), generation = recoveryGeneration;
+  const owner = captureReceiptOwner({ threadId });
+  const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
+  const key = `${threadId}:${messageId}`;
+  if (queuedActionBusy.has(key)) return;
+  queuedActionBusy.add(key);
+  if (selectedId === threadId) renderQueueArea();
+  const readVersion = queueVersion;
+  try {
+    const request = mutate("pauseQueued", { threadId, messageId }, { reliable: true });
+    updateComposer();
+    const result = await request;
+    if (!currentAuthorization() || selectedId !== threadId || thread?.id !== threadId) return;
+    const applied = Array.isArray(result?.queuedMessages)
+      && (readVersion === queueVersion || queueSnapshotIsVersioned(result))
+      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result);
+    if (!applied || result?.queueSyncPending)
+      void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+  } catch (error) {
+    if (currentAuthorization()) reportMutationError(error, owner);
+  } finally {
+    queuedActionBusy.delete(key);
+    if (currentAuthorization() && selectedId === threadId) updateComposer();
+  }
+}
+async function resumeQueuedMessage(threadId, messageId) {
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
+  const operationScope = privateInputScope(session), generation = recoveryGeneration;
+  const owner = captureReceiptOwner({ threadId });
+  const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
+  const key = `${threadId}:${messageId}`;
+  if (queuedActionBusy.has(key)) return;
+  queuedActionBusy.add(key);
+  if (selectedId === threadId) renderQueueArea();
+  const readVersion = queueVersion;
+  try {
+    const request = mutate("resumeQueued", { threadId, messageId }, { reliable: true });
+    updateComposer();
+    const result = await request;
+    if (!currentAuthorization() || selectedId !== threadId || thread?.id !== threadId) return;
+    const applied = Array.isArray(result?.queuedMessages)
+      && (readVersion === queueVersion || queueSnapshotIsVersioned(result))
+      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result);
+    if (!applied || result?.queueSyncPending)
+      void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+    if (!isActiveThread()) scheduleReload();
   } catch (error) {
     if (currentAuthorization()) reportMutationError(error, owner);
   } finally {

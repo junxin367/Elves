@@ -83,7 +83,7 @@ impl CodexHarness {
                     "closed":true,"ephemeral":false,"historyRetained":true}));
             }
             if !matches!(action, "send" | "retryTurn" | "stop" | "compact" | "rename" | "markRead" | "setGoal"
-                | "updateGoal" | "approve" | "answer" | "removeQueued" | "reorderQueued"
+                | "updateGoal" | "approve" | "answer" | "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued"
                 | "beginQueuedEdit" | "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit" | "steerQueued")
             {
                 return Err(error(409, "持久侧边不支持此操作，请返回主会话"));
@@ -229,7 +229,7 @@ impl CodexHarness {
             "updateGoal" => self.update_goal(&id, &payload, authorization).await,
             "editMessage" => self.edit_message(&id, &payload, authorization).await,
             "approve" | "answer" => self.respond(&id, action, &payload, authorization).await,
-            "removeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
+            "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit" => {
                 self.edit_queue(&id, action, &payload, authorization).await
             }
@@ -258,13 +258,14 @@ impl CodexHarness {
                 }
                 let input = inputs(&message.payload)?;
                 self.store.lock().await.commit(|data| {
-                    data.queues
+                    let queued = data.queues
                         .get_mut(&id)
                         .unwrap()
                         .iter_mut()
                         .find(|q| q.id == message_id)
-                        .unwrap()
-                        .state = "sending".into();
+                        .unwrap();
+                    queued.state = "sending".into();
+                    queued.manual_paused = false;
                     Ok(())
                 })?;
                 let result = self
@@ -1260,6 +1261,9 @@ impl CodexHarness {
                     "queued"
                 }
                 .into();
+                if action == "editQueued" {
+                    message.manual_paused = false;
+                }
                 edit.state = if action == "editQueued" {
                     "committed"
                 } else {
@@ -1291,6 +1295,33 @@ impl CodexHarness {
             }
             if action == "removeQueued" {
                 queue.remove(index);
+                response["messageId"] = json!(message_id);
+                return Ok(());
+            }
+            if action == "pauseQueued" {
+                // 用户要求仅暂停当前这一条排队消息，其他排队项保持正常，也不触发整队级 gate 暂停；
+                // 已处于系统/异常暂停的项保持原系统原因不降级。
+                if queue[index].state == "queued" {
+                    queue[index].state = "paused".into();
+                    queue[index].manual_paused = true;
+                }
+                response["messageId"] = json!(message_id);
+                return Ok(());
+            }
+            if action == "resumeQueued" {
+                // 用户要求点击“重试”后仅恢复当前单条手动暂停消息为正常排队状态：
+                // 绝不调用 authorize_queue_edit 覆写现有 waiting/ready/recovering 门禁或冻结兄弟项；
+                // 系统/重启/出错暂停项保持走原有 steerQueued 重试链路，禁止由 resumeQueued 越权放行。
+                if queue[index].state == "paused" && !queue[index].manual_paused {
+                    return Err(error(409, "该消息因异常或重启已暂停，请直接重试或引导"));
+                }
+                if queue[index].state == "paused" && queue[index].manual_paused {
+                    queue[index].state = "queued".into();
+                    queue[index].manual_paused = false;
+                    queue[index].device_id = authorization.device.id.clone();
+                    queue[index].key_id = authorization.device.key_id.clone();
+                }
+                response["messageId"] = json!(message_id);
                 return Ok(());
             }
             if queue[index].compact {
@@ -1339,19 +1370,46 @@ impl CodexHarness {
                 response["message"] = data.edits[edit_id].original.view();
             } else {
                 queue[index].payload["prompt"] = payload["prompt"].clone();
+                queue[index].state = "queued".into();
+                queue[index].manual_paused = false;
                 inputs(&queue[index].payload)?;
             }
             Ok(())
         };
+        let is_noop_pause_resume = |data: &super::store::Data| -> bool {
+            let Some(message_id) = payload["messageId"].as_str().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let Some(msg) = data
+                .queues
+                .get(id)
+                .and_then(|queue| queue.iter().find(|q| q.id == message_id))
+            else {
+                return false;
+            };
+            (action == "pauseQueued" && msg.state == "paused")
+                || (action == "resumeQueued" && msg.state == "queued" && !msg.manual_paused)
+        };
+        let mut mutated = true;
         if self.known_side(id).await {
             let permit = authorization.prepare_dispatch().await?;
             let mut projection = self.projection.write().await;
             let side = projection.sides.threads.get_mut(id).unwrap();
-            permit.commit(|| side.change_queue(change))?;
+            if is_noop_pause_resume(&side.queue) {
+                mutated = false;
+                response["messageId"] = json!(payload["messageId"].as_str().unwrap_or(""));
+            } else {
+                permit.commit(|| side.change_queue(change))?;
+            }
         } else {
             let mut store = self.store.lock().await;
             let permit = authorization.prepare_dispatch().await?;
-            permit.commit(|| store.commit(change))?;
+            if is_noop_pause_resume(&store.data) {
+                mutated = false;
+                response["messageId"] = json!(payload["messageId"].as_str().unwrap_or(""));
+            } else {
+                permit.commit(|| store.commit(change))?;
+            }
         }
         let snapshot = self.queue(id).await;
         for key in [
@@ -1362,7 +1420,9 @@ impl CodexHarness {
         ] {
             response[key] = snapshot[key].clone();
         }
-        self.queue_changed(id).await;
+        if mutated {
+            self.queue_changed(id).await;
+        }
         Ok(response)
     }
 }

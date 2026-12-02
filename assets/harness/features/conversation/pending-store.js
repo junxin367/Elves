@@ -41,7 +41,7 @@ export function restoreStoredPending() {
           && stored.payload.messageIds.every(id => typeof id === "string" && stored.payload.expectedMessageIds.includes(id))
         : queuedEditActions.has(stored.action)
         ? typeof stored.payload?.editId === "string" && typeof stored.payload?.threadId === "string"
-        : ["steerQueued", "removeQueued", "withdrawScheduledMessage"].includes(stored.action)
+        : ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued", "withdrawScheduledMessage"].includes(stored.action)
         ? typeof stored.payload?.threadId === "string" && typeof stored.payload?.messageId === "string"
           && (stored.action !== "withdrawScheduledMessage" || Number.isSafeInteger(stored.payload.expectedUpdatedAtMs))
         : stored.action === "setPermissions" ? typeof stored.payload?.threadId === "string"

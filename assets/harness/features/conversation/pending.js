@@ -24,6 +24,7 @@ import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/com
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState, goalVersion } from "../goal/state.js";
 import { cancelMessageEdit, editingMessage } from "../messages/message-edit.js";
 import { applyQueueReorderResult, applyQueueSnapshot, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
+import { scheduleReload } from "./event-sync.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
 import { completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
 import { clearSentMessageDisplays, sentMessageDisplayFor } from "../queue/sent-display.js";
@@ -36,7 +37,7 @@ import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope,
 export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null, timing = null } = {}) {
   if (payload?.threadId && threadActionReadOnly(action, payload.threadId))
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
-  const queueAction = ["steerQueued", "removeQueued"].includes(action);
+  const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(action);
   const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
   const version = selectionVersion;
   const deviceId = session?.device.id, generation = recoveryGeneration;
@@ -50,7 +51,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   if (reliable) {
     const persistStartedAt = timingNow();
     const release = reserveReceipt(payload);
-    if (!release) throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复引导或删除。"
+    if (!release) throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复提交。"
       : "此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     try {
       const record = {
@@ -291,7 +292,7 @@ async function checkOriginalReceipt(current) {
     return resolvePending(restored);
   }
   const deviceId = session.device.id;
-  const queueAction = ["steerQueued", "removeQueued"].includes(current.action);
+  const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(current.action);
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const version = selectionVersion;
   const queueReadVersion = queueVersion;
@@ -358,12 +359,19 @@ async function checkOriginalReceipt(current) {
       }
     }
     if (!stillCurrent()) return;
-    if (queueAction && receipt.state === "completed"
-        && (receipt.result?.threadId !== current.payload.threadId
-          || receipt.result?.messageId !== current.payload.messageId)) {
-      markReceiptFeedback(current, "unknown");
-      notice("队列操作回执的会话或消息不匹配，原请求标识已保留，请继续核对原回执。", true);
-      updateComposer(); return;
+    if (queueAction && receipt.state === "completed") {
+      const sameThread = receipt.result?.threadId === current.payload.threadId;
+      const sameMessage = receipt.result?.messageId === current.payload.messageId;
+      // 兼容升级前已落盘的无 messageId 非引导回执：仅在会话一致且包含合法队列快照时放行；
+      // 新版三端后端均已返回 messageId，存在时必须严格匹配，steerQueued 始终严格校验 messageId。
+      const legacySnapshotCompatible = current.action !== "steerQueued"
+        && receipt.result?.messageId === undefined
+        && Array.isArray(receipt.result?.queuedMessages);
+      if (!sameThread || (!sameMessage && !legacySnapshotCompatible)) {
+        markReceiptFeedback(current, "unknown");
+        notice("队列操作回执的会话或消息不匹配，原请求标识已保留，请继续核对原回执。", true);
+        updateComposer(); return;
+      }
     }
     if (current.action === "forkThread") {
       if (receipt.state === "completed" && !validForkResult(receipt.result, current.payload.threadId)) {
@@ -392,10 +400,13 @@ async function checkOriginalReceipt(current) {
           confirmQueuedSteerDisplay(id, current.payload.messageId, receipt.result);
         if (selectedId === id && thread?.id === id) {
           const result = receipt.result;
-          if (current.selectionToken === selectionToken && queueReadVersion === queueVersion || queueSnapshotIsVersioned(result))
-            applyQueueSnapshot(id, Array.isArray(result.queuedMessages) ? result.queuedMessages
-              : (thread.queuedMessages || []).filter(message => message?.id !== current.payload.messageId),
-            result.queuedEdits, result);
+          if (current.selectionToken === selectionToken && queueReadVersion === queueVersion || queueSnapshotIsVersioned(result)) {
+            if (Array.isArray(result.queuedMessages))
+              applyQueueSnapshot(id, result.queuedMessages, result.queuedEdits, result);
+            else if (["steerQueued", "removeQueued"].includes(current.action))
+              applyQueueSnapshot(id, (thread.queuedMessages || []).filter(message => message?.id !== current.payload.messageId),
+                result.queuedEdits, result);
+          }
           if (pendingSteer?.threadId === id && pendingSteer.messageId === current.payload.messageId) {
             setPendingSteer(null); renderMessages();
           }
@@ -404,6 +415,7 @@ async function checkOriginalReceipt(current) {
             if (deviceId === session?.device.id && generation === recoveryGeneration
                 && operationScope === privateInputScope(session)) notice(error.message, true);
           });
+          if (current.action === "resumeQueued" && !isActiveThread()) scheduleReload();
         }
       } else notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
       updateComposer(); return;
@@ -512,7 +524,9 @@ async function checkOriginalReceipt(current) {
       }
       if (queueAction) {
         // 旧引导可能根本未派发；不能凭 404 判断成功，只在原生历史确认已接收且队列已移除后结束等待。
-        if (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId)) {
+        // 仅 steerQueued 可按原生历史确认引导落地，pauseQueued/resumeQueued/removeQueued 不得误判为引导成功。
+        if (current.action === "steerQueued"
+            && (claudeThreadId(current.payload.threadId) || antigravityThreadId(current.payload.threadId))) {
           const queue = await api("/api/read/queue", { threadId: current.payload.threadId }).catch(() => null);
           if (!stillCurrent()) return;
           if (queue?.threadId === current.payload.threadId && Array.isArray(queue.queuedMessages)

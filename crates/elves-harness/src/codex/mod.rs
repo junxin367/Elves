@@ -1506,6 +1506,7 @@ impl CodexHarness {
                 })
                 .context("队列消息已变化")?;
             queued.state = "sending".into();
+            queued.manual_paused = false;
             Ok(())
         })?;
         let result = if message.compact {
@@ -1545,6 +1546,7 @@ impl CodexHarness {
                             "unknown"
                         }
                         .into();
+                        queued.manual_paused = false;
                     }
                     // 任何队列消息派发失败或结果未知时均暂停后续队列，不能让后续排队消息越过出错项继续发出。
                     let pause_reason = if message.compact {

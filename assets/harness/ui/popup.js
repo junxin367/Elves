@@ -260,7 +260,7 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
       action: () => {
         const current = node._popupOption || option;
-        if (trigger.disabled || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
+        if (trigger.disabled || trigger.isConnected === false || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
         if (current.submenu) { openPopupSubmenu(node, current, true); return; }
         // 实例多选菜单允许连续选择；旧菜单节点的迟到点击不能覆盖重绘后的选择状态。
         if (trigger.selectOptions || !current.keepOpen) closePopup(true);

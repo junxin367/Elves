@@ -6614,6 +6614,8 @@ async fn action(
             | "markRead"
             | "clearRecentPriority"
             | "removeQueued"
+            | "pauseQueued"
+            | "resumeQueued"
             | "reorderQueued"
             | "beginQueuedEdit"
             | "editQueued"
@@ -6725,7 +6727,9 @@ async fn action(
     }
     if matches!(
         action.as_str(),
-        "reorderQueued"
+        "pauseQueued"
+            | "resumeQueued"
+            | "reorderQueued"
             | "beginQueuedEdit"
             | "editQueued"
             | "cancelQueuedEdit"
