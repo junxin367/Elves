@@ -135,6 +135,7 @@ function receiveClaudeHistory(params) {
   if (params.preview) { if (applied) scheduleMessages(); return; }
   reconcileSentMessageDisplays(id, thread.queuedMessages);
   rememberThreadDisplay(thread);
+  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
   // 只有会话状态或队列变化时不重新序列化整份正文缓存。
   if (!params.metadataOnly) rememberTranscript();
   updateComposer();
@@ -417,6 +418,9 @@ export function receive(event) {
       thread.status = params.turn?.status || { type: "active" };
       thread.lastTurnOutcome = null;
       thread.priority = { ...(thread.priority || {}), active: true, attentionState: "active" };
+      if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
+      if (typeof rememberThreadDisplay === "function")
+        rememberThreadDisplay({ id: eventThreadId, lastTurnOutcome: null });
       sidebarChanged = true;
     }
   }

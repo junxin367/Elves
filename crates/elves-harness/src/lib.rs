@@ -9684,6 +9684,26 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(active["items"][0]["id"],"B");
         assert_eq!(active["items"][0]["canStop"],false);
         assert!(active["items"][0].get("_processId").is_none());
+        let sidebar_running = ctrl.call_authorized("sidebar", json!({}), &auth).await.unwrap();
+        let sidebar_row = sidebar_running["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("Codex 会话应出现在侧栏");
+        assert_eq!(
+            sidebar_row["backgroundTaskItems"].as_array().map(Vec::len),
+            Some(1),
+            "侧栏仅应包含已核对原生转后台回执的运行中任务，不含普通前台命令"
+        );
+        assert_eq!(sidebar_row["backgroundTaskItems"][0]["id"], "B");
+        let detail_running = ctrl.call_authorized("thread", json!({"threadId": id}), &auth).await.unwrap();
+        assert_eq!(
+            detail_running["thread"]["backgroundTaskItems"].as_array().map(Vec::len),
+            Some(1),
+            "详情接口应同步返回 backgroundTaskItems，防止持久侧边 reloadThread 闪烁"
+        );
+        assert_eq!(detail_running["thread"]["backgroundTaskItems"][0]["id"], "B");
         let history = ctrl.call_authorized("backgroundTaskRecords",json!({"threadId":id}),&auth).await.unwrap();
         assert_eq!(history["records"],json!([]));
         let end = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,"turn_id":"turn",
@@ -9703,6 +9723,20 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(detail["task"]["outputKind"],"final");
         let active = ctrl.call_authorized("backgroundTasks",json!({"threadId":id}),&auth).await.unwrap();
         assert_eq!(active["items"],json!([]),"迟到的终端快照不能复活已完成任务");
+        let sidebar_done = ctrl.call_authorized("sidebar", json!({}), &auth).await.unwrap();
+        let sidebar_done_row = sidebar_done["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("Codex 会话应出现在侧栏");
+        assert_eq!(
+            sidebar_done_row["backgroundTaskItems"],
+            json!([]),
+            "后台任务完成后侧栏应撤下运行中任务明细"
+        );
+        let detail_done = ctrl.call_authorized("thread", json!({"threadId": id}), &auth).await.unwrap();
+        assert_eq!(detail_done["thread"]["backgroundTaskItems"], json!([]));
         let requests=harness_engine_requests(directory.path());
         assert!(!requests.iter().any(|q| q["method"]=="thread/backgroundTerminals/terminate" || q["method"]=="turn/interrupt"));
         ctrl.harness.enabled.store(false, Ordering::Release);

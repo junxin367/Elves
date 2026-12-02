@@ -1045,10 +1045,17 @@ impl CodexHarness {
         };
         let (persistent_views, persistent_errors) = self.persistent_views(parent).await;
         let owned = self.loaded.lock().await.clone();
+        let persistent_ids: Vec<String> = persistent_views
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
         let ownership = self.runtime.external_thread_writers(
-            persistent_views.iter().filter_map(|row| row["id"].as_str().map(str::to_owned)).collect(),
+            persistent_ids.clone(),
             &owned,
         ).await.unwrap_or_default();
+        let background_tasks = self
+            .sidebar_background_tasks(&persistent_ids, &owned)
+            .await;
         related["sideThreadsComplete"] = json!(persistent_errors.is_empty());
         related["sideThreadsError"] = if persistent_errors.is_empty() { Value::Null }
             else { json!(persistent_errors.join("；")) };
@@ -1061,7 +1068,11 @@ impl CodexHarness {
                 "hasUnreadTurn":detail["hasUnreadTurn"]}));
             // 侧边列表保留正文真实未读与完整状态，不能把审批合并为蓝点，也不能在执行时丢掉未读记录。
             let row = rows.last_mut().unwrap();
-            row["externalWriter"] = json!(ownership.get(detail["id"].as_str().unwrap_or("")));
+            let detail_id = detail["id"].as_str().unwrap_or("");
+            row["externalWriter"] = json!(ownership.get(detail_id));
+            if let Some(items) = background_tasks.get(detail_id) {
+                row["backgroundTaskItems"] = json!(items);
+            }
             for key in ["status", "priority", "lastTurnOutcome"] {
                 row[key] = detail[key].clone();
             }

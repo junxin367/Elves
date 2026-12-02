@@ -29586,3 +29586,143 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
   const eventsSource = await readFile(new URL("../assets/harness/features/conversation/events.js", import.meta.url), "utf8");
   assert.match(eventsSource, /thread\/settings\/updated.*nativeCapabilities/, "前端须响应服务端实时推送的 nativeCapabilities 能力变更");
 });
+test("侧栏后台任务实时同步与三实例持久化异常/等待状态映射一致", async () => {
+  const { sessionStatusPresentation } = await import("../assets/harness/session-status.js");
+  const h = recentSidebarHarness();
+  h.context.normalizeBackgroundTasks = normalizeBackgroundTasks;
+  loadSidebarStateSources(h);
+  vm.runInContext(
+    sourceSection("function applySidebarThreadBackgroundTasks(", "let clientUnreadBadgeTimer ="),
+    h.context,
+  );
+
+  // 1) 独立克隆对象跨最近/项目列表同步；undefined -> [] 不触发多余重绘，elapsedMs 推进不重绘，1->2/撤旧摘要准确重绘。
+  const mkRow = extra => ({
+    id: "codex-bg-1",
+    title: "后台命令",
+    cwd: "C:/repo",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    updatedAt: Date.now(),
+    ...extra,
+  });
+  h.context.sidebar.recent = [mkRow()];
+  h.context.sidebar.pinnedThreads = [];
+  h.context.sidebar.projects = [{ id: "p1", name: "repo", cwd: "C:/repo", threads: [mkRow()] }];
+  h.context.renderSidebar();
+  assert.equal(h.root.querySelector(".thread-state"), null);
+  assert.equal(
+    h.context.applySidebarThreadBackgroundTasks("codex-bg-1", []),
+    false,
+    "未预热会话首次 undefined -> [] 不得触发多余全侧栏重绘",
+  );
+  assert.equal(
+    h.context.applySidebarThreadBackgroundTasks("codex-bg-1", [{ id: "B", status: "running", elapsedMs: 1000 }]),
+    true,
+  );
+  h.context.renderSidebar();
+  let bgIcon = h.root.querySelector(".thread-state");
+  assert.equal(bgIcon?.dataset.icon, "terminal");
+  assert.match(bgIcon?.title || "", /后台任务运行中 · 1 项/);
+  assert.equal(
+    h.context.applySidebarThreadBackgroundTasks("codex-bg-1", [{ id: "B", status: "running", elapsedMs: 4000 }]),
+    false,
+    "仅 elapsedMs 变化不应触发侧栏重绘",
+  );
+  assert.equal(
+    h.context.applySidebarThreadBackgroundTasks("codex-bg-1", [
+      { id: "B", status: "running", elapsedMs: 4000 },
+      { id: "C", status: "running", elapsedMs: 500 },
+    ]),
+    true,
+    "后台任务从 1 项增至 2 项须触发侧栏刷新",
+  );
+  h.context.renderSidebar();
+  bgIcon = h.root.querySelector(".thread-state");
+  assert.match(bgIcon?.title || "", /后台任务运行中 · 2 项/);
+  assert.equal(h.context.applySidebarThreadBackgroundTasks("codex-bg-1", []), true);
+  h.context.renderSidebar();
+  assert.equal(h.root.querySelector(".thread-state"), null);
+
+  // 旧字符串摘要被空明细撤下须返回 true。
+  h.context.sidebar.recent = [mkRow({ backgroundTasks: "1 shell" })];
+  h.context.sidebar.projects[0].threads = [mkRow({ backgroundTasks: "1 shell" })];
+  assert.equal(h.context.applySidebarThreadBackgroundTasks("codex-bg-1", []), true);
+
+  // 2) PC 侧栏 error 行悬停 title.title 同步展示“触发流量限制”/“执行失败”，已读后仍保留红三角。
+  h.context.sessionTypeVisible = () => true;
+  const failedRow = {
+    id: "claude-1",
+    backend: "claude",
+    title: "限流会话",
+    cwd: "C:/repo",
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    lastTurnOutcome: { turnId: "t1", status: "failed", kind: "rateLimit" },
+    priority: { active: false, attentionState: "error", error: true },
+    updatedAt: Date.now(),
+  };
+  h.context.sidebar.recent = [failedRow];
+  h.context.sidebar.projects[0].threads = [{ ...failedRow }];
+  h.context.renderSidebar();
+  const errLink = h.root.querySelector(".thread-link");
+  const errState = h.root.querySelector(".thread-state");
+  assert.equal(errState?.dataset.icon, "warning");
+  assert.match(errLink?.title || "", /触发流量限制/, "PC 鼠标悬停红三角行须能看见限流/失败文案");
+
+  // 3) normalizeTurnOutcome 与后端 service_history::latest_turn_outcome 口径一致。
+  assert.equal(
+    h.context.normalizeTurnOutcome({ id: "t1", status: "failed", error: { upstreamStatusCode: "429" } }).kind,
+    "rateLimit",
+  );
+  assert.equal(
+    h.context.normalizeTurnOutcome({ id: "t2", status: "failed", error: { nativeMessage: "RESOURCE_EXHAUSTED" } }).kind,
+    "rateLimit",
+  );
+  assert.equal(
+    h.context.normalizeTurnOutcome({ id: "t3", status: "failed", error: { statusCode: 429, message: "insufficient_quota" } }).kind,
+    "failed",
+    "计费余额不足不误判为流量限制",
+  );
+  assert.equal(
+    h.context.normalizeTurnOutcome({ id: "t4", status: "failed", error: { statusCode: 429, statusCodeSource: "localFallback", message: "boom" } }).kind,
+    "failed",
+  );
+  const interrupted = h.context.normalizeTurnOutcome({
+    id: "t5",
+    status: "interrupted",
+    error: { message: "服务曾重启，请核对上下文后继续；未自动重发消息" },
+  });
+  assert.equal(interrupted.status, "interrupted");
+  assert.equal(interrupted.kind, "interrupted");
+
+  // 4) Antigravity 仅凭 status.activeFlags 时准确区分问答回复与未知等待，不再硬编码猜成审批。
+  const agyReply = sessionStatusPresentation({
+    id: "antigravity-2",
+    status: { type: "waiting", activeFlags: ["waitingOnUserInput"] },
+    requests: [],
+    priority: { attentionState: "waiting" },
+  });
+  assert.equal(agyReply.state, "reply");
+  assert.equal(agyReply.icon, "chatMore");
+  const agyUnknown = sessionStatusPresentation({
+    id: "antigravity-3",
+    status: { type: "waiting", activeFlags: [] },
+    requests: [],
+    priority: { attentionState: "waiting" },
+  });
+  assert.equal(agyUnknown.state, "waiting");
+  assert.equal(agyUnknown.icon, "chatMore");
+
+  // 5) 源码契约核对：selectThread / receiveClaudeHistory / turn/started / startNewChat / showWelcome 均同步 renderOutcomeMarker，
+  //    且 reloadThread / selectThread 在详情缺 backgroundTaskItems 时保留当前同会话轮询快照。
+  const selectionSource = await readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
+  const eventsSource = await readFile(new URL("../assets/harness/features/conversation/events.js", import.meta.url), "utf8");
+  const historySource = await readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8");
+  assert.match(selectionSource, /rememberThreadDisplay\(\);\s*if \(typeof renderOutcomeMarker === "function"\) renderOutcomeMarker\(thread\);/);
+  assert.match(selectionSource, /renderOutcomeMarker\(null\)/);
+  assert.match(eventsSource, /rememberThreadDisplay\(thread\);\s*if \(typeof renderOutcomeMarker === "function"\) renderOutcomeMarker\(thread\);/);
+  assert.match(eventsSource, /thread\.lastTurnOutcome = null;[\s\S]*?renderOutcomeMarker\(thread\)/);
+  assert.match(historySource, /!Object\.hasOwn\(latest, "backgroundTaskItems"\)/);
+});
+

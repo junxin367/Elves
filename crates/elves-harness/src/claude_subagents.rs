@@ -178,12 +178,23 @@ impl Claude {
             agent["nativeId"].as_str().is_some_and(valid_native_id),
             "Claude 子代理详情格式无效"
         );
+        let subagent_active = agent["status"] == "active";
+        let subagent_status = json!({"type": if subagent_active { "active" } else { "idle" }});
         let mut view = conversation.view();
+        // 子智能体详情必须与父会话的失败结果和优先事项隔离，避免父会话报错时正常子智能体误挂异常图标。
         for (key, value) in json!({
             "id":child,"nativeId":agent["nativeId"],"nativeParentId":conversation.native_id,
             "parentThreadId":parent,"viewKind":"subagent","readOnly":true,"agentName":agent["name"],
             "title":agent["name"],"model":agent["model"],"reasoningEffort":agent["reasoningEffort"],
-            "status":{"type":if agent["status"] == "active" { "active" } else { "idle" }},
+            "status":subagent_status,
+            "lastTurnOutcome":null,
+            "priority":{
+                "status":subagent_status,
+                "active":subagent_active,
+                "eligible":false,
+                "attentionState":if subagent_active { "active" } else { "idle" },
+                "error":false
+            },
             "createdAt":agent["startedAtMs"],"updatedAt":agent["updatedAtMs"],
             "outcome":agent["outcome"],"hasUnreadTurn":false,"pinned":false,"cliCommand":"",
             "goal":null,"compaction":{"state":"idle"},"nativeCommands":[],

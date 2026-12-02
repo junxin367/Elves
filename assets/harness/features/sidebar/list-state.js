@@ -1,5 +1,6 @@
 // 侧栏列表状态：本地已读、未读角标计时、侧栏读取请求与折叠分组。
 
+import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { selectedId, session, sidebar } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
@@ -70,16 +71,46 @@ export function applySidebarThreadOwnership(detail) {
   if (changed) ++sidebarVersion;
   return changed;
 }
+function parseOutcomeHttpCode(error) {
+  if (!error || typeof error !== "object") return null;
+  const parseCode = value => {
+    const num = typeof value === "number" ? value : typeof value === "string" && /^\s*\d{3}\s*$/u.test(value) ? Number(value.trim()) : NaN;
+    return Number.isInteger(num) && num >= 400 && num <= 599 ? num : null;
+  };
+  const localFallback = error.statusCodeSource === "localFallback";
+  const candidates = localFallback
+    ? [error.upstreamStatusCode]
+    : [error.upstreamStatusCode, error.statusCode, error.status_code, error.httpStatusCode,
+      error.http_status_code, error.status, error.error?.statusCode, error.error?.status_code,
+      error.error?.status, error.error?.code, error.code];
+  for (const candidate of candidates) {
+    const code = parseCode(candidate);
+    if (code != null) return code;
+  }
+  return null;
+}
 export function normalizeTurnOutcome(turn) {
-  const status = turn?.error != null ? "failed" : typeof turn?.status === "string" ? turn.status : "completed";
+  const rawStatus = typeof turn?.status === "string" ? turn.status : "completed";
+  const interrupted = ["interrupted", "cancelled", "canceled"].includes(rawStatus);
+  const hasError = turn?.error != null && turn.error !== false
+    && (typeof turn.error !== "string" || turn.error.trim().length > 0)
+    && (typeof turn.error !== "object" || Object.keys(turn.error).length > 0);
+  const status = interrupted ? "interrupted" : hasError ? "failed" : rawStatus;
   const errorText = JSON.stringify(turn?.error ?? "").toLowerCase();
-  const kind = status === "failed"
-    ? (turn?.error?.statusCode === 429 || turn?.error?.code === 429
-      || /rate\s*limit|ratelimit|too many requests|quota/u.test(errorText) ? "rateLimit" : "failed")
-    : "completed";
+  const httpCode = parseOutcomeHttpCode(turn?.error);
+  const blockedBillingOrAuth = [400, 401, 402, 403].includes(httpCode)
+    || /insufficient_quota|credit balance|billing_not_active|disk quota/u.test(errorText);
+  // 与后端 service_history::latest_turn_outcome 对齐：
+  // 中断轮保持 interrupted，避免重启提示误挂红三角；限流识别排除计费/鉴权错与本地兜底码，避免实时与刷新文案跳变。
+  const kind = interrupted ? "interrupted"
+    : status === "failed"
+      ? (!blockedBillingOrAuth && (httpCode === 429
+        || /rate\s*limit|ratelimit|rate_limit|rate-limit|too many requests|usage[\s_]limit|quota[\s_](?:exceeded|exhausted)|resource_exhausted/u.test(errorText))
+        ? "rateLimit" : "failed")
+      : "completed";
   return {
     turnId: typeof turn?.id === "string" ? turn.id : null,
-    status, kind, error: turn?.error ?? null,
+    status, kind, error: hasError ? turn.error : null,
     ...(Number.isFinite(turn?.completedAtMs) ? { completedAtMs: turn.completedAtMs } : {})
   };
 }
@@ -153,6 +184,20 @@ export function applySidebarThreadTitle(id, title) {
     if (item.title === title) return false;
     item.title = title;
     return true;
+  });
+}
+export function applySidebarThreadBackgroundTasks(id, items) {
+  if (!Array.isArray(items)) return false;
+  const sigFor = (list, summary) => JSON.stringify(
+    normalizeBackgroundTasks(list, summary).map(task => [task.id, task.count ?? null])
+  );
+  const nextSig = sigFor(items, "");
+  return updateSidebarThread(id, item => {
+    const previousSig = sigFor(item.backgroundTaskItems, item.backgroundTasks);
+    item.backgroundTaskItems = items;
+    // 复用 normalizeBackgroundTasks 标准化签名：既过滤 elapsedMs 跳动，又消除 undefined -> [] 的多余全侧栏重绘，
+    // 同时确保旧 backgroundTasks 摘要被空列表撤下或任务增减/ambient 变更时准确刷新。
+    return previousSig !== nextSig;
   });
 }
 export let clientUnreadBadgeTimer = null, clientUnreadBadgeRequest = null;

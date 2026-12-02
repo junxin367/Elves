@@ -1635,6 +1635,9 @@ impl Antigravity {
             "sessionPermissions": false,
             "forkThread": false,
         });
+        let subagent_active = resolved.status == "active";
+        let subagent_status = json!({ "type": if subagent_active { "active" } else { "idle" } });
+        // 子智能体详情必须与父会话的失败结果和优先事项隔离，避免父会话报错时正常子智能体误挂异常图标。
         let overrides = json!({
             "id": resolved.thread_id,
             "nativeId": resolved.native_id,
@@ -1647,7 +1650,15 @@ impl Antigravity {
             "title": resolved.name,
             "model": resolved.model,
             "reasoningEffort": resolved.effort,
-            "status": { "type": if resolved.status == "active" { "active" } else { "idle" } },
+            "status": subagent_status,
+            "lastTurnOutcome": null,
+            "priority": {
+                "status": subagent_status,
+                "active": subagent_active,
+                "eligible": false,
+                "attentionState": if subagent_active { "active" } else { "idle" },
+                "error": false,
+            },
             "createdAt": resolved.started_at_ms,
             "updatedAt": resolved.updated_at_ms,
             "outcome": resolved.outcome,

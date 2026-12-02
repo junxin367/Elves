@@ -309,7 +309,7 @@ export function renderSidebar() {
   // 执行与未读必须以侧栏条目为准：它随 turn/started、turn/completed、readState 事件和已读回执实时更新，
   // 而 thread.priority 只是上一次读取会话详情时的快照，不会跟着更新。用户要求进入会话后蓝点立即消失、
   // 当前会话执行完成不留蓝点；以前这里用 thread.priority 覆盖，已读回执成功后选中会话的蓝点（或执行圈）
-  // 会一直停在旧快照上，直到切换到别的会话才消失。Codex 会话详情带 priority，Claude 没有，所以只有 Codex 复现。
+  // 会一直停在旧快照上，直到切换到别的会话才消失。三实例详情均带服务端 priority，必须统一以侧栏条目为准。
   const attentionItemFor = item => item.id === thread?.id && Array.isArray(thread.requests)
     ? { ...item, requests: thread.requests } : item;
   const attentionFor = item => sidebarAttentionState(attentionItemFor(item));
@@ -499,8 +499,8 @@ export function renderSidebar() {
         entry.state = state;
         entry.stateSig = nextStateSig;
       }
-      // 状态位悬停会让出给“…”按钮；等待类型和定时时间同步到标题提示，鼠标仍可查看。
-      if (["occupied", "waiting", "background", "scheduled"].includes(attention))
+      // 状态位悬停会让出给“…”按钮；占用、等待、异常、后台与定时提示同步到标题提示，鼠标仍可查看。
+      if (["occupied", "waiting", "error", "background", "scheduled"].includes(attention))
         nextTitleTooltip = `${item.title} · ${presentation.label}`;
     } else {
       entry.state = null;

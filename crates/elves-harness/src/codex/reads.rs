@@ -243,6 +243,16 @@ impl CodexHarness {
         ).await.unwrap_or_default();
         let mut recent = Vec::new();
         let (persistent, persistent_errors) = self.persistent_sidebar_rows().await;
+        // 用户要求三端会话列表统一显示已确认的后台任务终端图标：
+        // 在持有 projection 锁之前批量核对当前活跃连接已加载的主会话与持久侧边运行中后台终端。
+        let background_candidates: Vec<String> = rows
+            .iter()
+            .chain(persistent.iter())
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        let background_tasks = self
+            .sidebar_background_tasks(&background_candidates, &owned)
+            .await;
         let projection = self.projection.lock().await;
         let mut side_ids = Vec::new();
         let mut side_parents = serde_json::Map::new();
@@ -256,6 +266,9 @@ impl CodexHarness {
             let active = summary["priority"]["active"] == true;
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = summary["hasUnreadTurn"] == true && !active && !waiting;
+            let has_background = background_tasks
+                .get(id)
+                .is_some_and(|items| !items.is_empty());
             if unread {
                 unread_sides.push(json!({"id":id,"parentThreadId":parent}));
             }
@@ -266,6 +279,7 @@ impl CodexHarness {
             merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
             flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["background"] = json!(flags["background"] == true || has_background);
         }
         for (id, side) in &projection.sides.threads {
             if side.closed {
@@ -304,6 +318,9 @@ impl CodexHarness {
             thread = projection.thread(thread["id"].as_str().unwrap_or(""), thread.clone());
             // 仅后台已核对的外部写入者显示锁；核对失败为 null，不阻断整个目录，也不当作确认释放。
             thread["externalWriter"] = json!(ownership.get(thread["id"].as_str().unwrap_or("")));
+            if let Some(items) = background_tasks.get(thread["id"].as_str().unwrap_or("")) {
+                thread["backgroundTaskItems"] = json!(items);
+            }
             if let Some(attention) = side_attention.get(thread["id"].as_str().unwrap_or("")) {
                 thread["sideThreadAttention"] = attention.clone();
             }
@@ -513,6 +530,16 @@ impl CodexHarness {
         self.decorate_persistent_side(&response["thread"], &mut thread).await;
         self.decorate_idle_release(id, &mut thread).await;
         let owned_generation = self.loaded.lock().await.get(id).cloned();
+        // 详情接口与侧栏/关联列表保持同口径返回 backgroundTaskItems，避免持久侧边每 2 秒 reloadThread 抹除后台终端图标。
+        if let Some(generation) = owned_generation.as_ref() {
+            let owned_single = std::collections::HashMap::from([(id.to_owned(), generation.clone())]);
+            let bg = self
+                .sidebar_background_tasks(&[id.to_owned()], &owned_single)
+                .await;
+            if let Some(items) = bg.get(id) {
+                thread["backgroundTaskItems"] = json!(items);
+            }
+        }
         let external_writer = self
             .runtime
             .external_thread_writer(id, owned_generation.as_deref())

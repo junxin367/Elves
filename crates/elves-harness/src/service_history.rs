@@ -49,7 +49,236 @@ fn turn_started_at_ms(turn: &Value) -> Option<u64> {
 }
 
 fn turn_completed_at_ms(turn: &Value) -> Option<u64> {
-    milliseconds_value(&turn["turnCompletedAtMs"]).or_else(|| timestamp_ms(&turn["completedAt"]))
+    milliseconds_value(&turn["turnCompletedAtMs"])
+        .or_else(|| timestamp_ms(&turn["completedAt"]))
+        .or_else(|| milliseconds_value(&turn["completedAtMs"]))
+}
+
+fn is_meaningful_error(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+fn parse_http_status_value(value: &Value) -> Option<u16> {
+    let code = value
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .or_else(|| value.as_str()?.trim().parse::<u16>().ok())?;
+    (400..=599).contains(&code).then_some(code)
+}
+
+fn parse_http_status_from_text(raw: &str, depth: u8) -> Option<u16> {
+    if depth >= 3 {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("API Error:")
+        .or_else(|| trimmed.strip_prefix("api error:"))
+    {
+        let token = rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?;
+        if let Ok(code) = token.parse::<u16>()
+            && (400..=599).contains(&code)
+        {
+            return Some(code);
+        }
+    }
+    if let Some(start) = trimmed.find('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(&trimmed[start..])
+        && let Some(code) = extract_error_http_status_inner(&parsed, depth + 1)
+    {
+        return Some(code);
+    }
+    None
+}
+
+fn extract_error_http_status_inner(error: &Value, depth: u8) -> Option<u16> {
+    if depth >= 3 {
+        return None;
+    }
+    if let Some(text) = error.as_str() {
+        return parse_http_status_from_text(text, depth);
+    }
+    let is_local_fallback = error["statusCodeSource"].as_str() == Some("localFallback");
+    // 本地兜底状态码（如 AGY -32603 本地映射的 503）不得当作真实上游 HTTP 码，
+    // 仅允许读取显式 upstreamStatusCode 或继续解包内层原文。
+    let pointers: &[&str] = if is_local_fallback {
+        &["/upstreamStatusCode"]
+    } else {
+        &[
+            "/upstreamStatusCode",
+            "/statusCode",
+            "/status_code",
+            "/httpStatusCode",
+            "/http_status_code",
+            "/status",
+            "/error/statusCode",
+            "/error/status_code",
+            "/error/status",
+            "/error/code",
+            "/code",
+        ]
+    };
+    for ptr in pointers {
+        if let Some(code) = error.pointer(ptr).and_then(parse_http_status_value) {
+            return Some(code);
+        }
+    }
+    for ptr in ["/nativeMessage", "/message", "/error/message"] {
+        if let Some(text) = error.pointer(ptr).and_then(Value::as_str)
+            && let Some(code) = parse_http_status_from_text(text, depth)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn extract_error_http_status(error: &Value) -> Option<u16> {
+    extract_error_http_status_inner(error, 0)
+}
+
+fn is_rate_limit_error(error: &Value) -> bool {
+    let status = extract_error_http_status(error);
+    if matches!(status, Some(400 | 401 | 402 | 403)) {
+        return false;
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    // 计费余额不足/鉴权受限即使带 429 或 quota 字样，也不得误标为“触发流量限制”。
+    if text.contains("insufficient_quota")
+        || text.contains("credit balance")
+        || text.contains("billing_not_active")
+        || text.contains("disk quota")
+    {
+        return false;
+    }
+    status == Some(429)
+        || text.contains("rate limit")
+        || text.contains("ratelimit")
+        || text.contains("rate_limit")
+        || text.contains("rate-limit")
+        || text.contains("too many requests")
+        || text.contains("usage limit")
+        || text.contains("usage_limit")
+        || text.contains("quota exceeded")
+        || text.contains("quota_exceeded")
+        || text.contains("quota exhausted")
+        || text.contains("resource_exhausted")
+}
+
+fn compact_outcome_error(error: &Value) -> Value {
+    if !is_meaningful_error(error) {
+        return Value::Null;
+    }
+    if serde_json::to_vec(error).is_ok_and(|bytes| bytes.len() <= 1024) {
+        return error.clone();
+    }
+    let message = error
+        .as_str()
+        .or_else(|| error["nativeMessage"].as_str())
+        .or_else(|| error["message"].as_str())
+        .unwrap_or("");
+    let truncated: String = message.chars().take(240).collect();
+    let mut summary = json!({ "message": truncated });
+    for field in [
+        "source",
+        "statusCode",
+        "statusCodeSource",
+        "upstreamStatusCode",
+        "code",
+        "errorCode",
+    ] {
+        if let Some(val) = error.get(field).filter(|v| !v.is_null()) {
+            summary[field] = val.clone();
+        }
+    }
+    summary
+}
+
+/// 三实例（Codex、Claude、Antigravity）共用的末轮结果投影：
+/// 仅在会话空闲且末轮已退出流式态时返回 `lastTurnOutcome`，用于左侧列表红三角（执行失败/触发流量限制）与顶栏错误标记持久化；
+/// 新一轮开始、活动态或未知终态返回 `Null`；服务重启或用户取消产生的 `interrupted` 轮保留中断语义，不因提示性 `error` 强挂红三角。
+pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
+    if active {
+        return Value::Null;
+    }
+    let Some(turn) = turns.last() else {
+        return Value::Null;
+    };
+    let raw_status = lifecycle_status(&turn["status"]).unwrap_or("completed");
+    if matches!(
+        raw_status,
+        "inProgress" | "pending" | "active" | "running" | "unknown"
+    ) {
+        return Value::Null;
+    }
+    let has_error = turn.get("error").is_some_and(is_meaningful_error);
+    let is_interrupted = matches!(raw_status, "interrupted" | "cancelled" | "canceled");
+    let effective_status = if is_interrupted {
+        "interrupted"
+    } else if has_error {
+        "failed"
+    } else {
+        raw_status
+    };
+    let kind = if is_interrupted {
+        "interrupted"
+    } else if effective_status != "failed" {
+        "completed"
+    } else if is_rate_limit_error(&turn["error"]) {
+        "rateLimit"
+    } else {
+        "failed"
+    };
+    let mut outcome = json!({
+        "turnId": turn["id"].as_str().or_else(|| turn["turnId"].as_str()),
+        "status": effective_status,
+        "kind": kind,
+        "error": if has_error { compact_outcome_error(&turn["error"]) } else { Value::Null },
+    });
+    if let Some(completed_at_ms) = turn_completed_at_ms(turn) {
+        outcome["completedAtMs"] = json!(completed_at_ms);
+    }
+    outcome
+}
+
+pub(crate) fn turn_outcome_is_failed(outcome: &Value) -> bool {
+    matches!(outcome["kind"].as_str(), Some("failed" | "rateLimit"))
+        || outcome["status"] == "failed"
+}
+
+/// 按挂起请求的原生方法名精确派生 `status.activeFlags`（`waitingOnApproval` / `waitingOnUserInput`），
+/// 避免把问答回复或未知类型请求硬编码猜成审批。
+pub(crate) fn waiting_active_flags_from_requests(requests: &[Value]) -> Vec<&'static str> {
+    let mut approval = false;
+    let mut reply = false;
+    for request in requests {
+        match request["method"].as_str() {
+            Some(
+                "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval",
+            ) => approval = true,
+            Some("item/tool/requestUserInput" | "remote/requestUserInputAsync") => reply = true,
+            _ => {}
+        }
+    }
+    let mut flags = Vec::new();
+    if approval {
+        flags.push("waitingOnApproval");
+    }
+    if reply {
+        flags.push("waitingOnUserInput");
+    }
+    flags
 }
 
 fn is_streaming_item(item: &Value) -> bool {
@@ -314,5 +543,186 @@ mod tests {
             }]
         }));
         assert_eq!(explicit["items"][0]["status"], "inProgress");
+    }
+
+    #[test]
+    fn latest_turn_outcome_and_waiting_flags_align_across_instances() {
+        // 1) 普通失败与 429/RESOURCE_EXHAUSTED 限流分类。
+        let failed = latest_turn_outcome(
+            &[json!({
+                "id": "turn-fail",
+                "status": "failed",
+                "turnCompletedAtMs": 5000,
+                "error": { "source": "claude", "statusCode": 500, "message": "upstream failed" }
+            })],
+            false,
+        );
+        assert_eq!(failed["turnId"], "turn-fail");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["kind"], "failed");
+        assert_eq!(failed["completedAtMs"], 5000);
+        assert!(turn_outcome_is_failed(&failed));
+
+        let rate_limited = latest_turn_outcome(
+            &[json!({
+                "id": "turn-quota",
+                "status": "failed",
+                "turnCompletedAtMs": 6000,
+                "error": { "source": "antigravity", "nativeMessage": "RESOURCE_EXHAUSTED" }
+            })],
+            false,
+        );
+        assert_eq!(rate_limited["kind"], "rateLimit");
+        assert!(turn_outcome_is_failed(&rate_limited));
+
+        // 2) 新一轮开始或活动态立即清除旧异常标志。
+        assert!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "turn-fail",
+                    "status": "failed",
+                    "error": { "message": "boom" }
+                })],
+                true,
+            )
+            .is_null()
+        );
+        assert!(
+            latest_turn_outcome(
+                &[json!({ "id": "turn-live", "status": "inProgress" })],
+                false,
+            )
+            .is_null()
+        );
+
+        // 3) 末轮成功不再标记失败；超长 error 仅保留精简摘要防止撑爆侧栏。
+        let ok = latest_turn_outcome(
+            &[
+                json!({ "id": "t1", "status": "failed", "error": { "message": "old" } }),
+                json!({ "id": "t2", "status": "completed", "turnCompletedAtMs": 7000 }),
+            ],
+            false,
+        );
+        assert_eq!(ok["status"], "completed");
+        assert_eq!(ok["kind"], "completed");
+        assert!(!turn_outcome_is_failed(&ok));
+
+        let huge = "x".repeat(4096);
+        let compact = latest_turn_outcome(
+            &[json!({
+                "id": "t-huge",
+                "status": "failed",
+                "error": {
+                    "source": "antigravity",
+                    "statusCode": 503,
+                    "statusCodeSource": "localFallback",
+                    "message": huge
+                }
+            })],
+            false,
+        );
+        assert_eq!(compact["kind"], "failed");
+        assert_eq!(compact["error"]["statusCodeSource"], "localFallback");
+        assert!(serde_json::to_vec(&compact["error"]).unwrap().len() < 1024);
+
+        // 4) 嵌套 JSON 壳、API Error 前缀、计费余额不足不误判限流、空错误过滤与重启中断轮语义。
+        assert_eq!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "t-nested",
+                    "status": "failed",
+                    "error": { "message": "{\"error\":{\"status\":429,\"message\":\"slow down\"}}" }
+                })],
+                false,
+            )["kind"],
+            "rateLimit"
+        );
+        assert_eq!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "t-api-prefix",
+                    "status": "failed",
+                    "error": { "message": "API Error: 429 overloaded" }
+                })],
+                false,
+            )["kind"],
+            "rateLimit"
+        );
+        assert_eq!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "t-local-429",
+                    "status": "failed",
+                    "error": { "statusCode": 429, "statusCodeSource": "localFallback", "message": "internal error" }
+                })],
+                false,
+            )["kind"],
+            "failed"
+        );
+        assert_eq!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "t-billing",
+                    "status": "failed",
+                    "error": { "statusCode": 429, "message": "You exceeded your current quota: insufficient_quota" }
+                })],
+                false,
+            )["kind"],
+            "failed"
+        );
+        assert_eq!(
+            latest_turn_outcome(
+                &[json!({
+                    "id": "t-403",
+                    "status": "failed",
+                    "error": { "statusCode": 403, "message": "quota forbidden" }
+                })],
+                false,
+            )["kind"],
+            "failed"
+        );
+        let empty_err = latest_turn_outcome(
+            &[json!({ "id": "t-empty-err", "status": "completed", "error": {} })],
+            false,
+        );
+        assert_eq!(empty_err["status"], "completed");
+        assert!(empty_err["error"].is_null());
+        assert!(latest_turn_outcome(&[json!({ "id": "t-unk", "status": "unknown" })], false).is_null());
+        let restarted = latest_turn_outcome(
+            &[json!({
+                "id": "t-restart",
+                "status": "interrupted",
+                "error": { "message": "服务曾重启，请核对上下文后继续；未自动重发消息" }
+            })],
+            false,
+        );
+        assert_eq!(restarted["status"], "interrupted");
+        assert_eq!(restarted["kind"], "interrupted");
+        assert!(!turn_outcome_is_failed(&restarted));
+
+        // 5) 挂起请求精确派生审批/回复 activeFlags，未知方法不猜成审批。
+        assert_eq!(
+            waiting_active_flags_from_requests(&[json!({ "method": "item/tool/requestUserInput" })]),
+            vec!["waitingOnUserInput"]
+        );
+        assert_eq!(
+            waiting_active_flags_from_requests(&[json!({ "method": "remote/requestUserInputAsync" })]),
+            vec!["waitingOnUserInput"]
+        );
+        assert_eq!(
+            waiting_active_flags_from_requests(&[json!({ "method": "item/permissions/requestApproval" })]),
+            vec!["waitingOnApproval"]
+        );
+        assert_eq!(
+            waiting_active_flags_from_requests(&[
+                json!({ "method": "item/tool/requestUserInput" }),
+                json!({ "method": "item/commandExecution/requestApproval" }),
+            ]),
+            vec!["waitingOnApproval", "waitingOnUserInput"]
+        );
+        assert!(
+            waiting_active_flags_from_requests(&[json!({ "method": "custom/unknownRequest" })])
+                .is_empty()
+        );
     }
 }

@@ -125,6 +125,7 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
   $("#thread-title").textContent = "新建会话"; $("#thread-path").textContent = "在本机创建会话";
   $("#project-select-slot").hidden = false;
+  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(null);
   renderSidebar(); updateComposer();
   rememberReadingPosition();
   if (focus) $("#prompt").focus();
@@ -292,7 +293,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (summary && !currentThreadDisplay()) rememberThreadDisplay(summary, { persist: false });
   $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || summary?.title || cached?.title || "正在打开会话";
   $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
-  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(initialSide || cached || null);
+  if (typeof renderOutcomeMarker === "function")
+    renderOutcomeMarker(initialSide || currentThreadDisplay() || summary || cached || null);
   renderSidebar(); updateComposer();
   if (exitTransition) {
     const scope = privateInputScope(session);
@@ -316,6 +318,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     const result = await api("/api/read/thread", { threadId: id }, undefined, controller.signal);
     if (version !== selectionVersion || read !== threadReadVersion || selectedId !== id || threadDeleted(id)) return;
     if (runtimeVersion !== statusVersion) preserveBackgroundTaskSnapshot(result.thread, thread);
+    else if (thread?.id === id && !Object.hasOwn(result.thread, "backgroundTaskItems")
+        && Array.isArray(thread.backgroundTaskItems)) {
+      result.thread.backgroundTaskItems = thread.backgroundTaskItems;
+    }
     setThread(reconcileRemoteFastPreference(result.thread, fastReadVersion));
     if (thread?.id !== id) throw new Error("会话返回内容与当前会话不一致");
     setThreadReadFailed(false);
@@ -337,6 +343,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     if (compactionReadVersion === compactionVersion) reconcileCompaction(id, thread.compaction);
     else thread.compaction = normalizeCompaction(currentCompaction(id));
     rememberThreadDisplay();
+    if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
     $("#thread-title").textContent = thread.viewKind === "subagent" ? thread.agentName || thread.title || "子代理" : thread.title;
     $("#thread-path").textContent = threadLocation(thread);
     syncEditableMessageMetadata();
@@ -394,6 +401,7 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   void reloadScheduledMessages(null);
   $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
   $("#project-select-slot").hidden = true;
+  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(null);
   $("#messages").replaceChildren(welcomeNode());
   renderSelectedSkills(); renderApprovals(); renderSidebar(); updateComposer();
   rememberReadingPosition();

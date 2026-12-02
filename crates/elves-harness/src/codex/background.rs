@@ -1,36 +1,25 @@
 //! 原生转后台回执确认身份，运行终端列表只核对已确认任务的实时状态。
 use super::{CodexHarness, background_receipts, error};
 use crate::HarnessAuthorization;
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 const UNAVAILABLE: &str = "此 Codex 会话暂无可核对的原生后台任务回执，暂时无法提供任务列表和记录；普通命令仍可在会话正文查看。";
 const STOP_UNAVAILABLE: &str = "当前 Codex 单任务停止尚未验证，不会按普通命令的进程标识终止任务。";
 
 impl CodexHarness {
-    pub(super) async fn read_background_tasks(
+    async fn read_cached_background_records(
         &self,
-        action: &str,
-        payload: &Value,
-    ) -> anyhow::Result<Value> {
-        let thread = super::required(payload, "threadId")?;
-        if self.known_side(thread).await {
-            return Err(error(409, "临时侧边会话不保留后台任务记录"));
-        }
-        let detail = (action == "backgroundTaskDetail")
-            .then(|| payload["taskId"].as_str())
-            .flatten();
-        let home = self.codex_home_dir().await;
-        let generation = self
-            .runtime
-            .existing_task_connection()
-            .await
-            .filter(|connection| connection.codex_home.as_ref() == Some(&home))
-            .map(|connection| connection.generation.clone());
+        home: &Path,
+        thread: &str,
+        detail: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>> {
         let native_thread = thread.to_owned();
-        let native_home = home.clone();
+        let native_home = home.to_path_buf();
         let source = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let Some(path) = crate::context_usage::rollout_path(&native_home, &native_thread)
             else {
@@ -78,7 +67,103 @@ impl CodexHarness {
                 .await?
             })
             .await?;
-        let mut records = parsed.as_array().cloned().unwrap_or_default();
+        Ok(parsed.as_array().cloned().unwrap_or_default())
+    }
+
+    /// 侧栏、详情与关联列表轻量核对 Codex 运行中原生后台终端：
+    /// 仅对已加载到当前活跃连接且具备明确 `connection.codex_home` 的非临时会话查询（绝不冷启动或重连引擎），
+    /// 并发度限制为 4 以避免持久侧边被串行超时饿死；终端为空时零磁盘读取直接返回 `[]`，
+    /// 非空时使用同一 `connection.codex_home` 的缓存 rollout 严格核对原生转后台回执，不把普通前台命令误标为后台任务。
+    pub(super) async fn sidebar_background_tasks(
+        &self,
+        thread_ids: &[String],
+        owned: &HashMap<String, String>,
+    ) -> HashMap<String, Vec<Value>> {
+        let Some(connection) = self.runtime.existing_task_connection().await else {
+            return HashMap::new();
+        };
+        let Some(home) = connection.codex_home.clone() else {
+            return HashMap::new();
+        };
+        let generation = connection.generation.clone();
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for id in thread_ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if owned.get(id).map(String::as_str) != Some(generation.as_str())
+                || self.known_side(id).await
+            {
+                continue;
+            }
+            candidates.push(id.clone());
+        }
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let generation_ref = generation.as_str();
+        let home_ref = home.as_path();
+        let fetched: Vec<(String, Vec<Value>)> = stream::iter(candidates)
+            .map(|id| async move {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                let per_thread_budget = remaining.min(Duration::from_millis(800));
+                let terminals = tokio::time::timeout(
+                    per_thread_budget,
+                    self.background_terminals(&id, Some(generation_ref)),
+                )
+                .await
+                .ok()?
+                .ok()??;
+                if terminals.is_empty() {
+                    return Some((id, Vec::new()));
+                }
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                let mut records = tokio::time::timeout(
+                    remaining.min(Duration::from_millis(800)),
+                    self.read_cached_background_records(home_ref, &id, None),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                background_receipts::confirm_running(&mut records, &terminals, crate::now_ms());
+                let running: Vec<Value> = records
+                    .into_iter()
+                    .map(background_receipts::public)
+                    .filter(|item| item["status"] == "running")
+                    .collect();
+                Some((id, running))
+            })
+            .buffer_unordered(4)
+            .filter_map(|entry| async move { entry })
+            .collect()
+            .await;
+        fetched.into_iter().collect()
+    }
+
+    pub(super) async fn read_background_tasks(
+        &self,
+        action: &str,
+        payload: &Value,
+    ) -> anyhow::Result<Value> {
+        let thread = super::required(payload, "threadId")?;
+        if self.known_side(thread).await {
+            return Err(error(409, "临时侧边会话不保留后台任务记录"));
+        }
+        let detail = (action == "backgroundTaskDetail")
+            .then(|| payload["taskId"].as_str())
+            .flatten();
+        let home = self.codex_home_dir().await;
+        let generation = self
+            .runtime
+            .existing_task_connection()
+            .await
+            .filter(|connection| connection.codex_home.as_ref() == Some(&home))
+            .map(|connection| connection.generation.clone());
+        let mut records = self
+            .read_cached_background_records(&home, thread, detail)
+            .await?;
         let mut reason = None;
         if action == "backgroundTasks"
             || detail.is_some_and(|id| {

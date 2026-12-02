@@ -90,7 +90,7 @@ import {
   ownsRelatedOperation, rememberTransientHistory, restoreRelatedOperations, returnToParentSession,
   runRelatedOperation, syncRelatedSessionLayout
 } from "./session/related.js";
-import { workspaceSidePanel } from "./session/side-panel.js";
+import { syncWorkspaceSidePanelState, workspaceSidePanel } from "./session/side-panel.js";
 import { relatedMenuCache, scheduleReadingPosition, workspaceViewCache } from "./session/thread-cache.js";
 import {
   announceAppReady, closeMobileSidebar, composerScroll, desktopSidebarOpen, messagesResizeObserver,
@@ -101,7 +101,7 @@ import {
 } from "./shell-state.js";
 import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
-import { markSidebarThreadReadLocally, setSearch } from "./sidebar/list-state.js";
+import { applySidebarThreadBackgroundTasks, markSidebarThreadReadLocally, setSearch } from "./sidebar/list-state.js";
 
 export function shell() {
   disposeMainNavigation();
@@ -493,8 +493,23 @@ export function shell() {
   const taskList=watchTaskList(taskContext,(id,signal)=>api("/api/read/backgroundTasks",{threadId:id},null,signal,
     {resourcePriority:"background"}),()=>{
       const had=sessionMenu?.hasBackgroundTasks?.()===true;
+      const probed=taskList.value();
+      let sidebarChanged=false;
+      if(taskContext().poll && Array.isArray(probed?.items) && selectedId){
+        if(thread?.id===selectedId) thread.backgroundTaskItems=probed.items;
+        sidebarChanged=applySidebarThreadBackgroundTasks(selectedId, probed.items);
+      } else if(!connected && selectedId){
+        // 断线时同步清理当前会话过期后台任务态，避免编辑框/菜单已熄灭但侧栏或侧边标签仍保留旧终端图标；
+        // 在线时的单次瞬时轮询失败（probed.items === null）则保留最后确认态，防止网络抖动引起闪烁。
+        if(thread?.id===selectedId) thread.backgroundTaskItems=[];
+        sidebarChanged=applySidebarThreadBackgroundTasks(selectedId, []);
+      }
       sessionMenu?.updateContext();
-      // 用户要求当前会话存在后台任务时同步更新编辑框强调色发光描边与提示文字前缀；轮询结果变化时立即刷新输入区。
+      // 用户要求当前会话存在后台任务时同步更新编辑框强调色发光描边、提示文字前缀与侧栏/侧边标签后台终端图标。
+      if(sidebarChanged) renderSidebar();
+      else if((workspaceSidePanel || relatedSessionView?.kind==="side") && selectedId
+          && (!connected || taskContext().poll && Array.isArray(probed?.items)))
+        syncWorkspaceSidePanelState();
       if(had!==(sessionMenu?.hasBackgroundTasks?.()===true)) updateComposer();
     });
   setSessionTools(mountSessionTools({

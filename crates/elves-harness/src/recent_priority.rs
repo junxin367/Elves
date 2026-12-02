@@ -88,10 +88,15 @@ fn clearable(sidebar: &Value) -> HashSet<&str> {
     for item in rows(sidebar) {
         let Some(id) = main_id(item) else { continue };
         // 用户要求安卓打开时不清出优先事项。只有点击清除时才使用这组条件，
-        // 且必须有明确的空闲和已读证据；侧边关系未读完整时不能判为没有待处理事项。
+        // 且必须有明确的空闲、已读且无异常证据；侧边关系未读完整时不能判为没有待处理事项。
+        let has_error = item["priority"]["attentionState"] == "error"
+            || item["priority"]["error"] == true
+            || crate::service_history::turn_outcome_is_failed(&item["lastTurnOutcome"])
+            || item["sideThreadAttention"]["error"] == true;
         if matches!(status(item), Some("idle" | "notLoaded"))
             && item["hasUnreadTurn"] == false
             && item["requestsKnown"] != false
+            && !has_error
             && attention(item).is_none()
             && (matches!(item["backend"].as_str(), Some("claude" | "antigravity"))
                 || sidebar["sideThreadsComplete"] != false)
@@ -267,5 +272,48 @@ impl RecentPriority {
             })?;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearable_blocks_error_attention_and_failed_outcomes_without_auto_promoting() {
+        let sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": [
+                {
+                    "id": "claude-failed",
+                    "backend": "claude",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "lastTurnOutcome": { "status": "failed", "kind": "failed" },
+                    "priority": { "attentionState": "error", "error": true }
+                },
+                {
+                    "id": "codex-side-failed",
+                    "backend": "codex",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "sideThreadAttention": { "error": true }
+                },
+                {
+                    "id": "agy-clean",
+                    "backend": "antigravity",
+                    "status": { "type": "idle" },
+                    "hasUnreadTurn": false,
+                    "lastTurnOutcome": { "status": "completed", "kind": "completed" },
+                    "priority": { "attentionState": "idle", "error": false }
+                }
+            ]
+        });
+        assert!(attention(&sidebar["recent"][0]).is_none(), "历史失败态不自动拉入优先事项");
+        let eligible = clearable(&sidebar);
+        assert!(!eligible.contains("claude-failed"), "已读但失败的会话禁止一键清除/移出优先事项");
+        assert!(!eligible.contains("codex-side-failed"), "侧边异常的会话禁止一键清除/移出优先事项");
+        assert!(eligible.contains("agy-clean"), "空闲已读无异常的会话允许移出优先事项");
     }
 }

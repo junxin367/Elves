@@ -359,15 +359,49 @@ impl Conversation {
             "remoteQueue":self.shared,"queueEditRecovery":self.shared,
             "queuedImageEditing":self.shared,"queuedImageRemoval":self.shared,"queuedDraftEditing":self.shared,
             "compact":self.shared && self.native_control["capabilities"]["compact"] == true});
+        let waiting = self.shared && self.native_status["sessionStatus"] == "waiting";
+        let active = self.active();
+        let status = if waiting {
+            // 仅对原生明确声明的等待类型填入审批/回复标记，未知 needs 保留空数组交由前端兜底，不猜成审批。
+            let flags: Vec<&'static str> = match self.native_status["needs"].as_str() {
+                Some("input needed") => vec!["waitingOnUserInput"],
+                Some("permission prompt" | "permission" | "dialog open" | "approval") => {
+                    vec!["waitingOnApproval"]
+                }
+                _ => Vec::new(),
+            };
+            json!({"type":"waiting","activeFlags":flags})
+        } else {
+            json!({"type":if active {"active"} else {"idle"}})
+        };
+        // 用户要求三端会话列表与顶栏状态图标一致：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
+        // 使执行失败/触发流量限制在刷新侧栏或重启服务后仍持续显示红三角，新轮次开始后自动清除。
+        let last_turn_outcome = crate::service_history::latest_turn_outcome(&self.turns, active);
+        let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);
+        let priority = json!({
+            "status": status,
+            "active": active,
+            "eligible": true,
+            "attentionState": if waiting {
+                "waiting"
+            } else if active {
+                "active"
+            } else if failed {
+                "error"
+            } else if self.unread {
+                "unread"
+            } else {
+                "idle"
+            },
+            "error": failed,
+        });
         json!({"id":self.id,"backend":self.backend,"title":self.title,"cwd":self.cwd,
             "projectId":self.project_id,"model":self.model,"reasoningEffort":self.effort,
             "createdAt":self.created_at,"updatedAt":self.updated_at,"recencyAt":self.updated_at,
             "pinned":self.pinned,"hasUnreadTurn":self.unread,"hostId":"local","ephemeral":false,
-            "status":if self.shared && self.native_status["sessionStatus"] == "waiting" {
-                json!({"type":"waiting","activeFlags":[if self.native_status["needs"] == "input needed" {
-                    "waitingOnUserInput"
-                } else {"waitingOnApproval"}]})
-            } else {json!({"type":if self.active() {"active"} else {"idle"}})},
+            "status":status,
+            "lastTurnOutcome":last_turn_outcome,
+            "priority":priority,
             "editableMessage":null,"editHistoryHead":self.native_history_head,
             "messageEditReady":self.shared && self.native_status["tempo"]=="idle"
                 && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting",
@@ -422,6 +456,21 @@ fn background_task_items(status: &Value, now: u64) -> Value {
         }
         item
     }).collect::<Vec<_>>())
+}
+
+fn apply_claude_waiting_requests(view: &mut Value, requests: Vec<Value>) {
+    if !requests.is_empty() {
+        let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
+        let waiting_status = json!({"type":"waiting","activeFlags":flags});
+        view["status"] = waiting_status.clone();
+        if !view["priority"].is_object() {
+            view["priority"] = json!({});
+        }
+        view["priority"]["status"] = waiting_status;
+        // 保留 waiting 执行/删除保护；网页再按请求方法选择审批或回复图标。
+        view["priority"]["attentionState"] = json!("waiting");
+    }
+    view["requests"] = json!(requests);
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -1696,29 +1745,32 @@ impl Claude {
     }
 
     pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
-        // 用户要求列表区分审批与回复；只投影请求方法，不把命令、文件内容或问题正文带入目录。
+        // 先读取会话快照再紧接读取挂起请求，缩小两者间的状态竞态窗口；只投影请求方法，不把正文带入目录。
+        let (rows, instances) = {
+            let saved = self.saved.lock().await;
+            let mut instances = BTreeMap::<String, (WslConfig, Vec<String>)>::new();
+            let rows: Vec<_> = saved
+                .conversations
+                .values()
+                .filter(|c| {
+                    !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                        && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                })
+                .map(|c| {
+                    if c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
+                        instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
+                            .1.push(c.native_id.clone());
+                    }
+                    c.view()
+                })
+                .collect();
+            (rows, instances)
+        };
         let waiting: HashMap<String, Vec<Value>> = self.requests.lock().await.iter()
             .filter(|(_, requests)| !requests.is_empty())
             .map(|(id, requests)| (id.clone(), requests.values()
                 .map(|request| json!({"method":request["method"]})).collect())).collect();
-        let saved = self.saved.lock().await;
-        let mut instances = BTreeMap::<String, (WslConfig, Vec<String>)>::new();
-        let mut rows: Vec<_> = saved
-            .conversations
-            .values()
-            .filter(|c| {
-                !c.deleted && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
-                    && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
-            })
-            .map(|c| {
-                if c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok() {
-                    instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
-                        .1.push(c.native_id.clone());
-                }
-                c.view()
-            })
-            .collect();
-        drop(saved);
+        let mut rows = rows;
         // 用户要求列表无需先打开正文即可显示占用；每实例批量只读核对，不持有会话存储锁等待 WSL。
         let mut ownership = HashMap::new();
         for (instance, (config, ids)) in instances {
@@ -1734,11 +1786,8 @@ impl Claude {
                 row["instanceId"].as_str().unwrap_or("").to_owned(),
                 row["nativeId"].as_str().unwrap_or("").to_owned(),
             )));
-            row["requests"] = json!(waiting.get(row["id"].as_str().unwrap_or("")).cloned().unwrap_or_default());
-            if row["requests"].as_array().is_some_and(|requests| !requests.is_empty()) {
-                // 保留 waiting 执行/删除保护；网页再按请求方法选择审批或回复图标。
-                row["priority"]["attentionState"] = json!("waiting");
-            }
+            let row_requests = waiting.get(row["id"].as_str().unwrap_or("")).cloned().unwrap_or_default();
+            apply_claude_waiting_requests(&mut row, row_requests);
             // 用户要求共享 App 添加的项目；历史 Claude 记录中的 App 项目 ID 映射到同一目录的原生 ID。
             if let Some(project) =
                 sidebar["projects"]
@@ -1817,13 +1866,15 @@ impl Claude {
                 thread[key] = value.clone();
             }
         }
-        let requests = self.requests.lock().await;
-        thread["requests"] = json!(
+        // 克隆请求列表后立即释放 self.requests 锁，严禁跨越后续 WSL 异步占用检测持锁。
+        let req_list: Vec<Value> = {
+            let requests = self.requests.lock().await;
             requests
                 .get(id)
                 .map(|r| r.values().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
-        );
+        };
+        apply_claude_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
@@ -4003,6 +4054,7 @@ impl Claude {
         for (request_id, raw) in frame["requests"].as_object().into_iter().flatten() {
             requests.insert(request_id.clone(), permission_request(id, request_id, raw)?);
         }
+        let snapshot_requests: Vec<Value> = requests.values().cloned().collect();
         let mut all_requests = self.requests.lock().await;
         let requests_changed = all_requests.get(id) != Some(&requests);
         all_requests.insert(id.into(), requests);
@@ -4015,7 +4067,9 @@ impl Claude {
             // 显式原生回退沿用已有缓存失效事件；已确认消息的防丢逻辑不能把被回退的旧分支补回来。
             self.publish(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
         }
-        if let Some(params) = update {
+        if let Some(mut params) = update {
+            // 将本帧挂起请求同步写入 thread 视图，避免晚于 remote/requestsChanged 发送的快照覆盖精确等待状态。
+            apply_claude_waiting_requests(&mut params["thread"], snapshot_requests);
             self.publish(json!({"method":"claude/history/updated","params":params}));
             self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
         }
@@ -10594,6 +10648,77 @@ mod tests {
                 .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": "bad"}))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags() {
+        let (_directory, service, mut c) = fixture();
+        c.unread = false;
+        c.turns = vec![json!({
+            "id": "claude-turn-err",
+            "status": "failed",
+            "turnCompletedAtMs": 1_700_000_005_000u64,
+            "error": { "source": "claude", "statusCode": 429, "message": "rate_limit_error" }
+        })]
+        .into();
+        service
+            .change(|saved| {
+                saved.conversations.insert(c.id.clone(), c.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let mut sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+        service.merge_sidebar(&mut sidebar).await;
+        let row = &sidebar["recent"][0];
+        assert_eq!(row["lastTurnOutcome"]["status"], "failed");
+        assert_eq!(row["lastTurnOutcome"]["kind"], "rateLimit");
+        assert_eq!(row["priority"]["attentionState"], "error");
+        assert_eq!(row["priority"]["error"], true);
+
+        // 挂起问答请求时，侧栏优先级切换为 waiting 且 activeFlags 精确为 waitingOnUserInput。
+        service.requests.lock().await.insert(
+            c.id.clone(),
+            BTreeMap::from([(
+                "req-1".into(),
+                json!({ "id": "req-1", "method": "item/tool/requestUserInput" }),
+            )]),
+        );
+        let mut waiting_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+        service.merge_sidebar(&mut waiting_sidebar).await;
+        let waiting_row = &waiting_sidebar["recent"][0];
+        assert_eq!(waiting_row["status"]["type"], "waiting");
+        assert_eq!(waiting_row["status"]["activeFlags"], json!(["waitingOnUserInput"]));
+        assert_eq!(waiting_row["priority"]["attentionState"], "waiting");
+        service.requests.lock().await.remove(&c.id);
+
+        // 新一轮运行中时立即清除旧异常标志。
+        service
+            .change(|saved| {
+                let conv = saved.conversations.get_mut(&c.id).unwrap();
+                conv.turns.push(json!({ "id": "claude-turn-live", "status": "inProgress" }));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut live_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+        service.merge_sidebar(&mut live_sidebar).await;
+        let live_row = &live_sidebar["recent"][0];
+        assert!(live_row["lastTurnOutcome"].is_null());
+        assert_eq!(live_row["priority"]["attentionState"], "active");
+        assert_eq!(live_row["priority"]["error"], false);
+
+        // 未知 native_status.needs 保留空 activeFlags，不猜成审批；明确 permission prompt 才标 waitingOnApproval。
+        let mut unknown_waiting = c.clone();
+        unknown_waiting.shared = true;
+        unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "mystery" });
+        assert_eq!(unknown_waiting.view()["status"]["activeFlags"], json!([]));
+        unknown_waiting.native_status = json!({ "sessionStatus": "waiting", "needs": "permission prompt" });
+        assert_eq!(
+            unknown_waiting.view()["status"]["activeFlags"],
+            json!(["waitingOnApproval"])
         );
     }
 }

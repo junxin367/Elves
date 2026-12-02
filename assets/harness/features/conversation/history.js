@@ -509,6 +509,12 @@ export async function reloadThread() {
       if (usageVersion !== tokenUsageVersion) latest.tokenUsage = notifiedTokenUsage;
       if (runtimeVersion !== statusVersion && notifiedStatus) latest.status = notifiedStatus;
       if (runtimeVersion !== statusVersion) preserveBackgroundTaskSnapshot(latest, thread);
+      // 详情响应未携带 backgroundTaskItems（如 Codex 临时超时或未回填）时保留当前同会话轮询快照，
+      // 防止持久侧边每 2 秒 reloadThread 把 watchTaskList 点亮的后台终端图标周期性抹除。
+      else if (thread?.id === id && !Object.hasOwn(latest, "backgroundTaskItems")
+          && Array.isArray(thread.backgroundTaskItems)) {
+        latest.backgroundTaskItems = thread.backgroundTaskItems;
+      }
       if (goalReadVersion !== goalVersion) latest.goal = notifiedGoal;
       applyQueueRead(id, latest, queueReadVersion);
       if (notifiedQueue) {

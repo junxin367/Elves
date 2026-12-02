@@ -376,15 +376,38 @@ impl Conversation {
             "sessionPermissions": true,
             "forkThread": false,
         });
+        let active = self.active();
         let status = if has_waiting_request {
-            json!({ "type": "waiting", "activeFlags": ["waitingOnApproval"] })
-        } else if self.active() {
+            // 用户要求审批与回复图标精准区分，未知类型不猜成审批；具体 activeFlags 由 apply_waiting_requests 按请求方法写入。
+            json!({ "type": "waiting", "activeFlags": [] })
+        } else if active {
             json!({ "type": "active" })
         } else {
             json!({ "type": "idle" })
         };
+        // 用户要求三端会话列表与顶栏状态图标一致：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
+        // 使执行失败/触发流量限制在刷新侧栏或重启服务后仍持续显示红三角，新轮次开始后自动清除。
+        let last_turn_outcome = crate::service_history::latest_turn_outcome(&self.turns, active);
+        let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);
+        let priority = json!({
+            "status": status,
+            "active": active,
+            "eligible": true,
+            "attentionState": if has_waiting_request {
+                "waiting"
+            } else if active {
+                "active"
+            } else if failed {
+                "error"
+            } else if self.unread {
+                "unread"
+            } else {
+                "idle"
+            },
+            "error": failed,
+        });
         // 单轮运行态目标仅在当前轮次执行中展示；空闲或历史旧脏状态统一投影为 null。
-        let active_goal = if self.active()
+        let active_goal = if active
             && !self.goal.is_null()
             && self.goal["status"] == "active"
         {
@@ -393,7 +416,7 @@ impl Conversation {
             Value::Null
         };
         let queue = self.remote_queue.snapshot(&self.id, queue_epoch);
-        let mut view = json!({
+        let view = json!({
             "id": self.id,
             "nativeId": self.native_id,
             "backend": self.backend,
@@ -417,6 +440,8 @@ impl Conversation {
             "hostId": "local",
             "ephemeral": false,
             "status": status,
+            "lastTurnOutcome": last_turn_outcome,
+            "priority": priority,
             "editableMessage": null,
             "editHistoryHead": null,
             "messageEditReady": false,
@@ -443,11 +468,22 @@ impl Conversation {
             "queueRevision": queue["queueRevision"],
             "queuePaused": queue["queuePaused"],
         });
-        if has_waiting_request {
-            view["priority"] = json!({ "attentionState": "waiting" });
-        }
         view
     }
+}
+
+fn apply_waiting_requests(view: &mut Value, requests: Vec<Value>) {
+    if !requests.is_empty() {
+        let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
+        let status = json!({ "type": "waiting", "activeFlags": flags });
+        view["status"] = status.clone();
+        if !view["priority"].is_object() {
+            view["priority"] = json!({});
+        }
+        view["priority"]["status"] = status;
+        view["priority"]["attentionState"] = json!("waiting");
+    }
+    view["requests"] = json!(requests);
 }
 
 struct ActiveRuntime {
@@ -1172,16 +1208,6 @@ impl Antigravity {
         sidebar: &mut Value,
         enabled: Option<&[String]>,
     ) {
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, map)| !map.is_empty())
-            // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
-            .map(|(id, map)| (id.clone(), map.values()
-                .map(|pending| json!({"method":pending.view()["method"]})).collect()))
-            .collect();
         let live: HashSet<_> = self.runtimes.lock().await.iter()
             .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
         let configured_windows =
@@ -1194,6 +1220,17 @@ impl Antigravity {
             .iter()
             .filter(|(_, cmds)| cmds.at.elapsed() < CATALOG_TTL)
             .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
+            .collect();
+        // 先完成无锁/读盘准备，再紧凑读取 requests 与 saved 缩小两者状态竞态窗口。
+        let waiting: HashMap<String, Vec<Value>> = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, map)| !map.is_empty())
+            // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
+            .map(|(id, map)| (id.clone(), map.values()
+                .map(|pending| json!({"method":pending.view()["method"]})).collect()))
             .collect();
         let saved = self.saved.lock().await;
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
@@ -1217,7 +1254,7 @@ impl Antigravity {
                     configured_windows.get(&inst_id).copied(),
                     command_goal_support.get(&cmd_key).copied(),
                 );
-                view["requests"] = json!(waiting.get(&c.id).cloned().unwrap_or_default());
+                apply_waiting_requests(&mut view, waiting.get(&c.id).cloned().unwrap_or_default());
                 view
             })
             .collect();
@@ -2304,11 +2341,14 @@ impl Antigravity {
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
-        let requests = self.requests.lock().await;
-        let req_list: Vec<Value> = requests
-            .get(id)
-            .map(|map| map.values().map(|p| p.view().clone()).collect())
-            .unwrap_or_default();
+        // 克隆后立即释放 self.requests 锁，避免跨越 cached_goal_support().await 嵌套持锁。
+        let req_list: Vec<Value> = {
+            let requests = self.requests.lock().await;
+            requests
+                .get(id)
+                .map(|map| map.values().map(|p| p.view().clone()).collect())
+                .unwrap_or_default()
+        };
         let has_waiting = !req_list.is_empty();
         let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
         let mut thread = c.view(
@@ -2317,7 +2357,7 @@ impl Antigravity {
             self.configured_context_window(&c.config.instance_id()),
             catalog_goal_support,
         );
-        thread["requests"] = json!(req_list);
+        apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
@@ -10594,5 +10634,113 @@ mod tests {
         assert!(displayed_replay.get("_agyReplayedWithoutTimestamps").is_none());
         assert!(displayed_replay["items"][0].get("sentAtMs").is_none());
         assert!(displayed_replay["items"][1].get("sentAtMs").is_none());
+    }
+
+    #[tokio::test]
+    async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let id = "antigravity-status-sync";
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: r"C:\agy\bin\agy.exe".into(),
+        };
+        let inst_id = cfg.instance_id();
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.to_owned(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.to_owned(),
+                    native_id: "native-status-sync".to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: cfg,
+                    title: "状态图标测试".to_owned(),
+                    model: "gemini-3-pro".to_owned(),
+                    effort: String::new(),
+                    permission_mode: Some("default".to_owned()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".to_owned()],
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_010_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: String::new(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    turns: vec![json!({
+                        "id": "agy-turn-failed",
+                        "status": "failed",
+                        "turnCompletedAtMs": 1_700_000_010_000u64,
+                        "error": {
+                            "source": "antigravity",
+                            "nativeMessage": "RESOURCE_EXHAUSTED",
+                            "message": "Weekly quota exhausted"
+                        }
+                    })],
+                },
+            );
+        }
+
+        // 1) 空闲失败轮次即使已读，侧栏也持续投影 lastTurnOutcome(rateLimit) 与 priority.attentionState = error。
+        let mut sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+        ag.merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
+            .await;
+        let row = &sidebar["recent"][0];
+        assert_eq!(row["lastTurnOutcome"]["status"], "failed");
+        assert_eq!(row["lastTurnOutcome"]["kind"], "rateLimit");
+        assert_eq!(row["priority"]["attentionState"], "error");
+        assert_eq!(row["priority"]["error"], true);
+
+        // 2) apply_waiting_requests 精确区分问答与审批，未知方法不猜成审批。
+        let conv = ag.conversation(id).await.unwrap();
+        let mut reply_view = conv.view(true, "audit", None, None);
+        assert_eq!(reply_view["status"]["activeFlags"], json!([]));
+        apply_waiting_requests(
+            &mut reply_view,
+            vec![json!({ "method": "item/tool/requestUserInput" })],
+        );
+        assert_eq!(reply_view["status"]["type"], "waiting");
+        assert_eq!(reply_view["status"]["activeFlags"], json!(["waitingOnUserInput"]));
+        assert_eq!(reply_view["priority"]["attentionState"], "waiting");
+
+        let mut approval_view = conv.view(true, "audit", None, None);
+        apply_waiting_requests(
+            &mut approval_view,
+            vec![json!({ "method": "item/fileChange/requestApproval" })],
+        );
+        assert_eq!(approval_view["status"]["activeFlags"], json!(["waitingOnApproval"]));
+
+        // 3) 新一轮运行中时立即清除旧异常标志。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.active_turn_id = Some("agy-turn-next".into());
+            c.turns.push(json!({ "id": "agy-turn-next", "status": "inProgress" }));
+        }
+        let mut active_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+        ag.merge_sidebar_instances(&mut active_sidebar, Some(&[inst_id]))
+            .await;
+        let active_row = &active_sidebar["recent"][0];
+        assert!(active_row["lastTurnOutcome"].is_null());
+        assert_eq!(active_row["priority"]["attentionState"], "active");
+        assert_eq!(active_row["priority"]["error"], false);
     }
 }
