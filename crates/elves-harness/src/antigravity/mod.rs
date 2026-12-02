@@ -3644,10 +3644,10 @@ impl Antigravity {
                     && conv.active() == expected_active
                     && subagents::turns_subagent_signature(&conv.turns) == expected_sig
             }) {
-                let changed =
+                let outcome =
                     subagents::reconcile_turn_subagent_cards_with_changes(&mut conv.turns, resolved);
-                if !changed.is_empty() {
-                    for &(t_idx, i_idx) in &changed {
+                if outcome.persisted_any {
+                    for &(t_idx, i_idx) in &outcome.visible_changes {
                         if let Some(turn) = conv.turns.get(t_idx)
                             && let Some(item) =
                                 turn["items"].as_array().and_then(|arr| arr.get(i_idx))

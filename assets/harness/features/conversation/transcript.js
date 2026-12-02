@@ -92,10 +92,12 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   const recentTurns = recentStart >= 0 ? currentTurns.slice(recentStart) : null;
   const recentIds = new Set(recentTurns?.map(turn => turn.id));
   const plan = Array.isArray(sessionPlan) ? { sessionPlan } : {};
+  const historyOrder = typeof currentClaudeHistoryOrder === "function" ? currentClaudeHistoryOrder() : null;
   const recentWindow = recentTurns ? { ...recentHistoryPage, ...plan, turns: recentTurns,
     transcriptEvents: events.filter(event => recentIds.has(event.turnId)) } : recentHistoryPage;
   const snapshot = {
     turns: currentTurns, transcriptEvents: events, historyCursor, ...plan,
+    ...(Array.isArray(historyOrder) ? { claudeOrder: historyOrder } : {}),
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
     ...readingPosition(), recentWindow,
     recentPage: recentHistoryPage ? { ...recentHistoryPage, ...plan } : null,
@@ -160,7 +162,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       transcriptEvents: events,
       historyCursor,
       sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
-      claudeOrder: typeof currentClaudeHistoryOrder === "function" ? currentClaudeHistoryOrder() : null,
+      claudeOrder: historyOrder,
       followMessages: snapshot.followMessages,
       scrollTop: snapshot.scrollTop,
       anchor: snapshot.anchor,

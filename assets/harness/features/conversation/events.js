@@ -32,8 +32,8 @@ import {
   setStatusVersion, setTokenUsageVersion, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
-  claudeHistoryCursor, clearThreadInlineError, completedItem, itemVersions, messageVersion, normalizeDisplayedTurnItems,
-  normalizeDisplayedUserMessage, orderClaudeHistoryTurns, partialItems, setHistoryCursor,
+  claudeHistoryCursor, clearThreadInlineError, completedItem, isKnownUnloadedHistoryTurn, itemVersions, messageVersion,
+  normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, orderClaudeHistoryTurns, partialItems, setHistoryCursor,
   followMessages, setMessageVersion, setSessionPlan, turnFieldVersions, turnVersions
 } from "./history-state.js";
 import { retireNativeHistoryTurns } from "./history.js";
@@ -621,7 +621,14 @@ export function receive(event) {
         scheduleReload();
     }
     const turnId = params.turnId || params.turn?.id;
-    if (turnId) {
+    // 统一分页窗口准入不变量：
+    // 1. 若 turnId 已在权威全量轮次顺序（turnIds）中但尚未翻页加载，任何实时事件均不得将其尾插建壳；
+    // 2. 纯修补类更新事件（item/updated、turn/plan/updated、turn/diff/updated）仅原位更新已加载轮次，不得凭空创建空壳轮次。
+    const skipUnloadedTurn = !!turnId && !turns.has(turnId) && (
+      (typeof isKnownUnloadedHistoryTurn === "function" && isKnownUnloadedHistoryTurn(turnId))
+      || ["item/updated", "turn/plan/updated", "turn/diff/updated"].includes(event.method)
+    );
+    if (turnId && !skipUnloadedTurn) {
       if (transcriptEventTypes.has(params.item?.type))
         mergeTranscriptEvents([{ turnId, item: params.item }]);
       mergeTranscriptEvents((params.turn?.items || []).filter(item => transcriptEventTypes.has(item?.type))

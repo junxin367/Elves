@@ -34537,3 +34537,304 @@ test("设置页全部行容器统一使用非交互 div，点击标题与说明�
   assert.match(namingSrc, /tag\s*=\s*"div"/, "会话命名行辅助函数默认容器必须为 div");
   assert.doesNotMatch(namingSrc, /row\([^)]*,\s*["']label["']/, "会话命名行不得显式传入 label 容器");
 });
+
+test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新不尾插空壳，旧缓存自动自愈，已翻页轮次照常原位更新", async () => {
+  const loaded = await loadHarnessAppSource();
+  const agyId = "antigravity-5ca964f6-d965-4c83-ac71-e85ca7beac89";
+  const allIds = Array.from({ length: 10 }, (_, i) => `agy-turn-${i}`);
+  const makeTurn = (idx, extraItems = []) => ({
+    id: `agy-turn-${idx}`,
+    status: "completed",
+    turnStartedAtMs: 1_700_000_000_000 + idx * 10_000,
+    turnCompletedAtMs: 1_700_000_005_000 + idx * 10_000,
+    items: [
+      { id: `u-${idx}`, type: "userMessage", content: [{ type: "text", text: `第 ${idx} 轮提问` }] },
+      ...extraItems,
+      { id: `a-${idx}`, type: "agentMessage", text: `第 ${idx} 轮答复`, status: "completed" },
+    ],
+  });
+  const subCard = (id, name, childId, status = "inProgress", displayStatus = "active") => ({
+    id,
+    type: "collabAgentToolCall",
+    source: "antigravity",
+    tool: "spawn_agent",
+    displayName: name,
+    status,
+    displayStatus,
+    ...(childId ? { agentThreadId: childId } : {}),
+  });
+
+  // 1) 前台 events.js + history-state.js：首屏仅加载最后 4 轮 [6..9]，收到旧轮 [2]/[4] 各类事件均不得尾插建壳
+  const fgTurns = new Map([6, 7, 8, 9].map(i => [
+    `agy-turn-${i}`,
+    makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : []),
+  ]));
+  const fgTranscriptEvents = new Map();
+  const fgCtx = rawVm.createContext({
+    Map, Set, Array, Object, Number, String, JSON, Math, Date, Promise, Error, structuredClone,
+    selectedId: agyId,
+    selectionVersion: 1,
+    session: { device: { id: "dev-1" } },
+    thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
+    turns: fgTurns,
+    setTurns(next) {
+      fgTurns.clear();
+      for (const [k, v] of next) fgTurns.set(k, v);
+    },
+    claudeHistoryOrder: null,
+    historyCursor: "6",
+    setHistoryCursor(v) { fgCtx.historyCursor = v; },
+    messageVersion: 0,
+    setMessageVersion(v) { return fgCtx.messageVersion = v; },
+    statusVersion: 0,
+    setStatusVersion(v) { return fgCtx.statusVersion = v; },
+    goalVersion: 0,
+    setGoalVersion(v) { return fgCtx.goalVersion = v; },
+    tokenUsageVersion: 0,
+    setTokenUsageVersion(v) { return fgCtx.tokenUsageVersion = v; },
+    notifiedStatus: null,
+    setNotifiedStatus(v) { fgCtx.notifiedStatus = v; },
+    notifiedGoal: null,
+    setNotifiedGoal(v) { fgCtx.notifiedGoal = v; },
+    notifiedTokenUsage: null,
+    setNotifiedTokenUsage(v) { fgCtx.notifiedTokenUsage = v; },
+    sessionPlan: null,
+    setSessionPlan(v) { fgCtx.sessionPlan = v; },
+    itemVersions: new Map(),
+    turnVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
+    transcriptEvents: fgTranscriptEvents,
+    transcriptEventTypes: new Set(["contextCompaction", "modelChanged", "modelRerouted"]),
+    sidebarReadRefreshSuppressions: new Set(),
+    recentPrioritySelectionSuppressions: new Set(),
+    connected: true,
+    pending: null,
+    sending: false,
+    relatedSessionView: null,
+    relatedMenuTimer: null,
+    sessionMenu: { invalidate: () => null },
+    privateInputScope: () => "scope-1",
+    isActiveThread: () => false,
+    claudeThreadId: id => typeof id === "string" && id.startsWith("claude-"),
+    threadDeleted: () => false,
+    handleRemoteChannelEvent: () => false,
+    scheduleRelatedMenuRefresh() {},
+    rememberBackgroundThreadDisplay() {},
+    receiveCompactionLifecycle() {},
+    reconcileCompaction() {},
+    mergeTranscriptEvents(list) {
+      for (const e of list || []) if (e?.turnId && e?.item?.id) fgTranscriptEvents.set(`${e.turnId}:${e.item.id}`, e);
+    },
+    reconcileConfirmedInputOrder() {},
+    mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
+    enrichTurnTranscriptEvents: value => value,
+    updateComposer() {},
+    scheduleReload() {},
+    markVisibleThreadRead: async () => {},
+    scheduleMessages() {},
+    rememberTranscript() {},
+    scheduleSidebarRefresh() {},
+    applySidebarThreadStarted() {},
+    applySidebarThreadOutcome() {},
+    applySidebarThreadReadState() {},
+    applySidebarThreadTitle() {},
+    normalizeTurnOutcome: () => null,
+    renderOutcomeMarker() {},
+    syncEditableMessageMetadata() {},
+    reconcileSentMessageDisplays() {},
+    renderSidebar() {},
+    renderQueueArea() {},
+    clearThreadInlineError() {},
+    syncWorkspaceSidePanelState() {},
+    renderGoalStatus() {},
+    rememberThreadDisplay() {},
+    currentThreadDisplay: () => fgCtx.thread,
+    updateContextUsage() {},
+    refreshSkillCatalog: async () => {},
+    reloadScheduledMessages: async () => {},
+    retireScheduledMessageRead() {},
+    rememberPermissionSelection() {},
+    retireNativeHistoryTurns() {},
+    ingestBackgroundThreadEvent: () => false,
+    markLiveThreadStale() {},
+    removeLiveThreadStore() {},
+    flushStreamPacer() {},
+    acceptedSendItem: () => null,
+    receiptForPayload: () => null,
+    resolvePending: async () => {},
+    reloadQueue: async () => {},
+    applyQueueSnapshot: () => true,
+    clearSentMessageDisplays() {},
+    transcriptCache: { remove() {} },
+    threadDisplays: new Map(),
+    threadDisplayKey: id => id,
+    readScope: null,
+    readCache: { remove: async () => {} },
+    editingMessage: null,
+    setEditingMessage() {},
+    recoverFailedInput: async () => {},
+    notice() {},
+    selectThread: async () => {},
+    retiredSendPayloads: new Set(),
+    busy: false,
+    randomId: () => "rnd",
+    nativeConnectionVersion: 1,
+    followMessages: true,
+    setRelatedMenuTimer() {},
+    isSubagentItem: item => item?.type === "collabAgentToolCall",
+    completedItem: item => item?.status === "completed" || item?.displayStatus === "completed",
+    $: () => null,
+    button: () => ({}),
+    element: () => ({}),
+    icon: () => ({}),
+    setTimeout,
+    clearTimeout,
+  });
+  const hsApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/history-state.js")}\nreturn { orderClaudeHistoryTurns, claudeHistoryCursor, isKnownUnloadedHistoryTurn, restoreClaudeHistoryOrder, currentClaudeHistoryOrder, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, completedItem };\n})()`,
+    fgCtx,
+  );
+  Object.assign(fgCtx, hsApi);
+  const evApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/events.js")}\nreturn { receive };\n})()`,
+    fgCtx,
+  );
+  const fgApi = { ...hsApi, ...evApi };
+
+  // 冷启动竞态：尚未写入 claudeHistoryOrder 时，纯修补事件 item/updated、turn/plan/updated、turn/diff/updated 也不得凭空建壳
+  fgApi.receive({
+    method: "item/updated",
+    params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
+  });
+  fgApi.receive({
+    method: "turn/plan/updated",
+    params: { threadId: agyId, turnId: "agy-turn-4", plan: [{ step: "旧计划", status: "completed" }] },
+  });
+  fgApi.receive({
+    method: "turn/diff/updated",
+    params: { threadId: agyId, turnId: "agy-turn-4", diff: "old diff" },
+  });
+  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+    "冷启动尚未收到 turnIds 时，未加载轮次的修补更新事件不得尾插空壳轮次");
+
+  // 写入权威全量 turnIds 后，即便收到旧轮次的 item/completed 或带 transcriptEvent 的更新也不得尾插建壳
+  fgApi.orderClaudeHistoryTurns(allIds, 1, { pruneNonContiguous: true });
+  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-2"), true);
+  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-8"), false);
+  fgApi.receive({
+    method: "item/completed",
+    params: { threadId: agyId, turnId: "agy-turn-2", item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed") },
+  });
+  fgApi.receive({
+    method: "item/updated",
+    params: { threadId: agyId, turnId: "agy-turn-4", item: { id: "cmp-4", type: "contextCompaction", completed: true } },
+  });
+  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+    "已知未加载历史轮次收到任何实时事件均不得追加到会话末尾");
+  assert.equal(fgTranscriptEvents.has("agy-turn-4:cmp-4"), false, "被忽略的未加载旧轮次不得污染 transcriptEvents");
+
+  // 已加载在首屏的 turn[8] 收到 item/updated 时照常原位更新 agentThreadId 与 completed 终态
+  fgApi.receive({
+    method: "item/updated",
+    params: {
+      threadId: agyId,
+      turnId: "agy-turn-8",
+      item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
+    },
+  });
+  const updatedCard8 = fgTurns.get("agy-turn-8").items.find(it => it.id === "card-8");
+  assert.equal(updatedCard8.agentThreadId, "antigravity-agent-parent__child8");
+  assert.equal(updatedCard8.displayStatus, "completed");
+
+  // 用户上翻加载旧页（将 turn[2..5] 补入连续窗口）后，turn[2] 收到 item/updated 应立即原位更新
+  for (let i = 2; i <= 5; i++) {
+    fgTurns.set(`agy-turn-${i}`, makeTurn(i, i === 2 ? [subCard("card-2", "Old Reviewer", null)] : []));
+  }
+  fgApi.orderClaudeHistoryTurns(allIds, 2, { pruneNonContiguous: false });
+  assert.deepEqual([...fgTurns.keys()], allIds.slice(2));
+  assert.equal(fgApi.isKnownUnloadedHistoryTurn("agy-turn-2"), false);
+  fgApi.receive({
+    method: "item/updated",
+    params: {
+      threadId: agyId,
+      turnId: "agy-turn-2",
+      item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
+    },
+  });
+  const updatedCard2 = fgTurns.get("agy-turn-2").items.find(it => it.id === "card-2");
+  assert.equal(updatedCard2.agentThreadId, "antigravity-agent-parent__child2");
+  assert.equal(updatedCard2.displayStatus, "completed");
+
+  // 新发起的实时轮次（turn/started -> item/updated 确认用户消息）仍正常追加在末尾并生效
+  fgApi.receive({ method: "turn/started", params: { threadId: agyId, turn: { id: "agy-turn-live", status: "inProgress", items: [] } } });
+  fgApi.receive({
+    method: "item/updated",
+    params: { threadId: agyId, turnId: "agy-turn-live", item: { id: "u-live", type: "userMessage", content: [{ type: "text", text: "新提问" }] } },
+  });
+  assert.equal(fgTurns.get("agy-turn-live").items[0].id, "u-live");
+
+  // 2) 连续后缀裁剪自愈：模拟旧缓存沾染底部空壳 [agy-turn-1, agy-turn-3] 且同时存在尚未入库的本地新轮 agy-turn-live
+  fgTurns.clear();
+  for (const idx of [6, 7, 8, 9]) fgTurns.set(`agy-turn-${idx}`, makeTurn(idx));
+  fgTurns.set("agy-turn-1", { id: "agy-turn-1", status: "inProgress", items: [subCard("c1", "Ghost 1", "antigravity-agent-parent__c1", "completed", "completed")] });
+  fgTurns.set("agy-turn-3", { id: "agy-turn-3", status: "inProgress", items: [subCard("c3", "Ghost 3", "antigravity-agent-parent__c3", "completed", "completed")] });
+  fgTurns.set("agy-turn-live", { id: "agy-turn-live", status: "inProgress", items: [{ id: "u-live", type: "userMessage" }] });
+  const ordered = fgApi.orderClaudeHistoryTurns(allIds, 3, { pruneNonContiguous: true });
+  assert.deepEqual([...fgTurns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9", "agy-turn-live"],
+    "最新页按连续后缀裁剪必须自动清掉空洞之前的孤立旧轮次，同时保留尚未进入权威列表的新实时轮次");
+  assert.equal(fgApi.claudeHistoryCursor(ordered), "6");
+
+  // 3) 后台实时状态池（live-store + live-ingest）同构防线：未加载旧轮事件不建壳、不污染 knownTurnCount，已加载轮次正常原位更新
+  const bgCtx = rawVm.createContext({
+    Map, Set, Array, Object, Number, String, JSON, Math, Date, Promise, Error, structuredClone,
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4,
+    liveThreadCacheMin: 1,
+    liveThreadCacheMax: 20,
+    completedItem: item => item?.status === "completed" || item?.displayStatus === "completed",
+    normalizeDisplayedTurnItems: items => items,
+    normalizeDisplayedUserMessage: item => item,
+    enrichTurnTranscriptEvents: turn => turn,
+    mergeItemProjection: (prev, incoming) => ({ ...prev, ...incoming }),
+    mergeTranscriptEventEntry() {},
+  });
+  const bgApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\n${loaded.moduleText("features/conversation/live-ingest.js")}\nreturn { putLiveThreadStore, getLiveThreadStore, ingestBackgroundThreadEvent };\n})()`,
+    bgCtx,
+  );
+  bgApi.putLiveThreadStore("scope-bg", agyId, {
+    thread: { id: agyId, backend: "antigravity", status: { type: "idle" } },
+    turns: [6, 7, 8, 9].map(i => makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])),
+    historyCursor: "6",
+    knownTurnCount: 10,
+    claudeOrder: allIds,
+    hydrated: true,
+    syncState: "live",
+  });
+  const ignoredBg = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
+    threadId: agyId,
+    turnId: "agy-turn-2",
+    item: subCard("card-2", "Old Reviewer", "antigravity-agent-parent__child2", "completed", "completed"),
+  }, { selectedId: "other-thread" });
+  const ignoredBgCompleted = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/completed" }, {
+    threadId: agyId,
+    turnId: "agy-turn-4",
+    item: subCard("card-4", "Old Reviewer 4", "antigravity-agent-parent__child4", "completed", "completed"),
+  }, { selectedId: "other-thread" });
+  const bgStore = bgApi.getLiveThreadStore("scope-bg", agyId);
+  assert.equal(ignoredBg, false);
+  assert.equal(ignoredBgCompleted, false);
+  assert.deepEqual([...bgStore.turns.keys()], ["agy-turn-6", "agy-turn-7", "agy-turn-8", "agy-turn-9"],
+    "后台状态池不得把未加载历史轮次的事件尾插为新轮次");
+  assert.equal(bgStore.knownTurnCount, 10, "忽略未加载旧轮次不得误增 knownTurnCount");
+
+  const updatedBg = bgApi.ingestBackgroundThreadEvent("scope-bg", { method: "item/updated" }, {
+    threadId: agyId,
+    turnId: "agy-turn-8",
+    item: subCard("card-8", "Recent Reviewer", "antigravity-agent-parent__child8", "completed", "completed"),
+  }, { selectedId: "other-thread" });
+  assert.equal(updatedBg, true);
+  assert.equal(bgStore.turns.get("agy-turn-8").items.find(it => it.id === "card-8").displayStatus, "completed");
+  assert.equal(bgStore.knownTurnCount, 10);
+});

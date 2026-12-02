@@ -202,10 +202,21 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
       }
       if (older || !historyInitialized) setHistoryCursor(result.nextCursor);
     }
-    if (!itemsTurnId && claudeThreadId(id)) {
-      const order = orderClaudeHistoryTurns(result.turnIds, readVersion);
+    // 统一对所有返回权威全量 turnIds 的后端（Claude 与 Antigravity）按权威顺序校准已加载轮次；
+    // 拉取最新页（!older）时启用连续后缀裁剪，按结构不变量自动清理旧缓存或未加载空洞前的孤立轮次，并同步正确游标。
+    if (!itemsTurnId && Array.isArray(result.turnIds)) {
+      const beforeIds = !older ? new Set(turns.keys()) : null;
+      const order = orderClaudeHistoryTurns(result.turnIds, readVersion, { pruneNonContiguous: !older });
+      if (beforeIds) {
+        for (const prunedId of beforeIds) {
+          if (turns.has(prunedId)) continue;
+          for (const [key, event] of transcriptEvents) if (event.turnId === prunedId) transcriptEvents.delete(key);
+        }
+      }
       const cursor = claudeHistoryCursor(order);
-      if (cursor !== undefined) setHistoryCursor(cursor);
+      if (cursor !== undefined && (!older || (Array.isArray(order) && order.length > 0 && turns.has(order.at(-1))))) {
+        setHistoryCursor(cursor);
+      }
     }
     const wasInitialized = historyInitialized;
     setHistoryInitialized(true);

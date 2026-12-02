@@ -350,6 +350,14 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
   if (!turnId) return false;
   const existed = store.turns.has(turnId);
   const existingTurn = existed ? store.turns.get(turnId) : null;
+  // 与前台 events.js 对齐的统一分页窗口准入不变量：
+  // 未加载的历史轮次（命中 store.claudeOrder）或纯修补类更新事件不得在后台状态池尾插空壳轮次或误增 knownTurnCount。
+  if (!existed && (
+    (Array.isArray(store.claudeOrder) && store.claudeOrder.includes(turnId))
+    || ["item/updated", "turn/plan/updated", "turn/diff/updated"].includes(method)
+  )) {
+    return false;
+  }
   // 迟到 turn/started 若命中已终态轮次（无论仍在 turns 中还是已记录于 lastTurnOutcome），
   // 必须先直接返回，禁止递增 knownTurnCount 或向 turns 写入幽灵 inProgress 空轮。
   if (method === "turn/started" && (

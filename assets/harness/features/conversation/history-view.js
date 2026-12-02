@@ -515,7 +515,7 @@ export function restoreTranscript(id) {
     const restoredTurns = new Map([...liveStore.turns.entries()].filter(([, turn]) => !legacySentDisplayTurn(turn)));
     setTurns(restoredTurns);
     if (liveStore.thread?.id === id && typeof setThread === "function") setThread(liveStore.thread);
-    if (claudeThreadId(id) && Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
+    if (Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
       restoreClaudeHistoryOrder(liveStore.claudeOrder);
     }
     // 仅 Claude 恢复会话级 sessionPlan；须在登记 turnFieldVersions 之前执行，避免刚写入 "$session:plan" 后把自己拦截清空。
@@ -599,6 +599,9 @@ export function restoreTranscript(id) {
     syncRelatedSessionLayout();
   }
   setTurns(view?.turns || new Map(cached.turns.filter(turn => !legacySentDisplayTurn(turn)).map(turn => [turn.id, turn])));
+  if (Array.isArray(cached.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
+    restoreClaudeHistoryOrder(cached.claudeOrder);
+  }
   // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
   if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
   if (view) {

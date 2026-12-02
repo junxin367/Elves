@@ -1406,20 +1406,28 @@ pub(crate) fn reconcile_turn_subagent_cards(turns: &mut [Value], resolved: &[Res
     let _ = reconcile_turn_subagent_cards_with_changes(turns, resolved);
 }
 
-/// 同 `reconcile_turn_subagent_cards`，额外返回实际发生状态或完成时间变更的 `(turn_idx, item_idx)` 位置列表，
-/// 供实时同步按需向前端推送 `item/updated`。
+/// 子代理卡片终态核对结果：将“需要写盘持久化的字段变更（含静默对齐 completedAtMs）”
+/// 与“需要通过 SSE 推送给前端的可见状态变更”解耦，避免老会话仅对齐时间戳时触发全历史 SSE 广播。
+#[derive(Debug, Default)]
+pub(crate) struct ReconcileSubagentCardsOutcome {
+    pub persisted_any: bool,
+    pub visible_changes: Vec<(usize, usize)>,
+}
+
+/// 同 `reconcile_turn_subagent_cards`，区分持久化变更与前端可见状态变更，
+/// 供实时同步按需写盘并仅对真实可见状态跃迁向前端推送 `item/updated`。
 pub(crate) fn reconcile_turn_subagent_cards_with_changes(
     turns: &mut [Value],
     resolved: &[ResolvedSubagent],
-) -> Vec<(usize, usize)> {
+) -> ReconcileSubagentCardsOutcome {
     if resolved.is_empty() {
-        return Vec::new();
+        return ReconcileSubagentCardsOutcome::default();
     }
     let by_native: std::collections::HashMap<&str, &ResolvedSubagent> = resolved
         .iter()
         .map(|item| (item.native_id.as_str(), item))
         .collect();
-    let mut changed = Vec::new();
+    let mut outcome = ReconcileSubagentCardsOutcome::default();
     for (turn_idx, turn) in turns.iter_mut().enumerate() {
         let Some(items) = turn["items"].as_array_mut() else {
             continue;
@@ -1455,21 +1463,25 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes(
                 "interrupted" => "interrupted",
                 _ => "completed",
             };
-            let mut item_changed = false;
+            let mut persisted_changed = false;
+            let mut visible_changed = false;
             if item["displayStatus"].as_str() != Some(display_status) {
                 item["displayStatus"] = json!(display_status);
-                item_changed = true;
+                persisted_changed = true;
+                visible_changed = true;
             }
             if item["status"].as_str() != Some(next_status) {
                 item["status"] = json!(next_status);
-                item_changed = true;
+                persisted_changed = true;
+                visible_changed = true;
             }
             if display_status == "active" {
                 // 活跃或续跑唤醒中的子代理不保留旧终态 completedAtMs，保持与前后端完成态判定一致。
                 if let Some(obj) = item.as_object_mut()
                     && obj.remove("completedAtMs").is_some()
                 {
-                    item_changed = true;
+                    persisted_changed = true;
+                    visible_changed = true;
                 }
             } else if let Some(done) = info.completed_at_ms {
                 let existing_done = item["completedAtMs"].as_u64().unwrap_or(0);
@@ -1480,15 +1492,18 @@ pub(crate) fn reconcile_turn_subagent_cards_with_changes(
                 };
                 if item["completedAtMs"].as_u64() != Some(effective_done) {
                     item["completedAtMs"] = json!(effective_done);
-                    item_changed = true;
+                    persisted_changed = true;
                 }
             }
-            if item_changed {
-                changed.push((turn_idx, item_idx));
+            if persisted_changed {
+                outcome.persisted_any = true;
+            }
+            if visible_changed {
+                outcome.visible_changes.push((turn_idx, item_idx));
             }
         }
     }
-    changed
+    outcome
 }
 
 /// 扫描父会话内存 `turns` 中的实时 ACP 工具条目，提取尚未落盘或正在运行的子智能体。
@@ -3310,7 +3325,7 @@ mod tests {
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
                 rewound_transcript_len: None,
-                turns: Vec::new(),
+                turns: Vec::new().into(),
             };
             saved.conversations.insert(parent_tid.clone(), conv);
         }
@@ -3738,7 +3753,7 @@ mod tests {
                             "status": "inProgress",
                             "_agySubagentNativeId": mem_child,
                         }]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -4044,7 +4059,7 @@ mod tests {
                             "sentAtMs": base_ms,
                             "content": [{ "type": "text", "text": "帮我检查子代理" }]
                         }]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -4161,6 +4176,149 @@ mod tests {
             .cloned();
         assert!(done_event.is_some(), "会话菜单核对出子代理终态后应同步推送正文卡片 completed 状态");
         assert!(done_event.unwrap()["params"]["item"]["completedAtMs"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn reconcile_subagent_cards_persists_completed_timestamp_without_redundant_sse_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = "aaaaaaaa-1111-4111-8111-111111111111";
+        let child_done_native = "bbbbbbbb-2222-4222-8222-222222222222";
+        let child_active_native = "cccccccc-3333-4333-8333-333333333333";
+        let parent_tid = format!("antigravity-{parent_native}");
+        let ts = |secs: u64| {
+            chrono::DateTime::from_timestamp(1_796_150_000 + secs as i64, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let done_ts_ms = (1_796_150_000 + 20) * 1000;
+        let active_done_ts_ms = (1_796_150_000 + 40) * 1000;
+
+        write_jsonl(
+            &gemini_root,
+            child_done_native,
+            "transcript.jsonl",
+            &[json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": ts(20), "model": "gemini-4-neon-xhigh",
+                "content": "已完成"
+            })],
+        );
+        write_jsonl(
+            &gemini_root,
+            child_active_native,
+            "transcript.jsonl",
+            &[json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": ts(40), "model": "gemini-4-neon-xhigh",
+                "content": "刚刚完成"
+            })],
+        );
+
+        let mut turns = vec![
+            // 旧历史轮次：卡片早已处于 completed，仅缺 completedAtMs 时间戳对齐
+            json!({
+                "id": "agy-turn-old",
+                "status": "completed",
+                "items": [{
+                    "id": "agy-tool-old",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Historical Auditor",
+                    "status": "completed",
+                    "displayStatus": "completed",
+                    "_agySubagentNativeId": child_done_native
+                }]
+            }),
+            // 活跃跃迁轮次：卡片仍停在 active/inProgress，需要推送可见终态跃迁
+            json!({
+                "id": "agy-turn-recent",
+                "status": "completed",
+                "items": [{
+                    "id": "agy-tool-recent",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Recent Auditor",
+                    "status": "inProgress",
+                    "displayStatus": "active",
+                    "_agySubagentNativeId": child_active_native
+                }]
+            }),
+        ];
+
+        let resolved = vec![
+            ResolvedSubagent {
+                thread_id: child_id(&parent_tid, child_done_native).unwrap(),
+                parent_thread_id: parent_tid.clone(),
+                native_id: child_done_native.to_owned(),
+                parent_native_id: parent_native.to_owned(),
+                name: "Historical Auditor".to_owned(),
+                model: String::new(),
+                effort: String::new(),
+                status: "completed",
+                outcome: Some("completed"),
+                started_at_ms: done_ts_ms - 5_000,
+                updated_at_ms: done_ts_ms,
+                completed_at_ms: Some(done_ts_ms),
+                elapsed_ms: 5_000,
+                token_usage: Value::Null,
+            },
+            ResolvedSubagent {
+                thread_id: child_id(&parent_tid, child_active_native).unwrap(),
+                parent_thread_id: parent_tid.clone(),
+                native_id: child_active_native.to_owned(),
+                parent_native_id: parent_native.to_owned(),
+                name: "Recent Auditor".to_owned(),
+                model: String::new(),
+                effort: String::new(),
+                status: "completed",
+                outcome: Some("completed"),
+                started_at_ms: active_done_ts_ms - 5_000,
+                updated_at_ms: active_done_ts_ms,
+                completed_at_ms: Some(active_done_ts_ms),
+                elapsed_ms: 5_000,
+                token_usage: Value::Null,
+            },
+        ];
+
+        let outcome = reconcile_turn_subagent_cards_with_changes(&mut turns, &resolved);
+        assert!(outcome.persisted_any, "时间戳对齐与状态跃迁均须触发持久化");
+        assert_eq!(
+            turns[0]["items"][0]["completedAtMs"].as_u64(),
+            Some(done_ts_ms),
+            "旧轮次 completedAtMs 仍须准确写回落盘数据"
+        );
+        assert_eq!(
+            turns[1]["items"][0]["displayStatus"], "completed",
+            "新跃迁轮次必须更新为 completed"
+        );
+        assert_eq!(
+            outcome.visible_changes,
+            vec![(1, 0)],
+            "仅对发生可见状态跃迁的卡片推送 SSE，不得对纯 completedAtMs 对齐的旧轮次广播冗余 item/updated"
+        );
+
+        // 仅含纯 completedAtMs 对齐的场景：persisted_any=true，visible_changes 为空
+        let mut only_timestamp = vec![json!({
+            "id": "agy-turn-old-only",
+            "status": "completed",
+            "items": [{
+                "id": "agy-tool-old-only",
+                "type": "collabAgentToolCall",
+                "source": "antigravity",
+                "tool": "spawn_agent",
+                "displayName": "Historical Auditor",
+                "status": "completed",
+                "displayStatus": "completed",
+                "_agySubagentNativeId": child_done_native
+            }]
+        })];
+        let ts_only = reconcile_turn_subagent_cards_with_changes(&mut only_timestamp, &resolved);
+        assert!(ts_only.persisted_any);
+        assert!(ts_only.visible_changes.is_empty());
+        assert_eq!(only_timestamp[0]["items"][0]["completedAtMs"].as_u64(), Some(done_ts_ms));
     }
 
     #[tokio::test]
@@ -4290,7 +4448,7 @@ mod tests {
                             "_agySpawnAccepted": true,
                             "arguments": { "Role": "Active Auditor", "Prompt": prompt }
                         }]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -4475,7 +4633,7 @@ mod tests {
                             "status": "inProgress",
                             "_agySubagentNativeId": child_native
                         }]
-                    })],
+                    })].into(),
                 },
             );
         }

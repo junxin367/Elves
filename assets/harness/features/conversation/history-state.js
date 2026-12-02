@@ -196,7 +196,10 @@ export function setHistoryRequest(value) { return historyRequest = value; }
 export const itemVersions = new Map(), turnVersions = new Map();
 export const turnFieldVersions = new Map();
 export const partialItems = new Set();
-export function orderClaudeHistoryTurns(ids, readVersion = messageVersion) {
+// 统一维护后端返回的权威全量轮次顺序（Claude 与 Antigravity 共用，沿用 claudeHistoryOrder 内部名称兼容既有测试沙箱）：
+// 1. 保持已加载轮次严格按权威顺序排列，未进入权威列表的本地新发起实时轮次继续保留在末尾；
+// 2. pruneNonContiguous=true 时按“连续已加载后缀”不变量裁掉空洞之前的孤立历史轮次，自动阻断并自愈未加载旧轮次掉底，不依赖字段启发式猜测。
+export function orderClaudeHistoryTurns(ids, readVersion = messageVersion, { pruneNonContiguous = false } = {}) {
   const sameSelection = claudeHistoryOrder?.threadId === selectedId
     && claudeHistoryOrder.selectionVersion === selectionVersion;
   // 用户要求长历史与实时消息保持原生顺序；较早 HTTP 回包不能撤回新通知给出的顺序。
@@ -204,12 +207,28 @@ export function orderClaudeHistoryTurns(ids, readVersion = messageVersion) {
     claudeHistoryOrder = { threadId: selectedId, selectionVersion, version: readVersion, ids: [...ids] };
   } else if (!sameSelection) return ids;
   const order = claudeHistoryOrder.ids, known = new Set(order);
-  const entries = order.filter(id => turns.has(id)).map(id => [id, turns.get(id)]);
+  let keepFrom = 0;
+  if (pruneNonContiguous && order.length) {
+    let first = order.length;
+    while (first > 0 && turns.has(order[first - 1])) --first;
+    // 只有命中最新末轮形成有效连续后缀时才按连续后缀裁剪，避免尚无末尾交集时误删。
+    if (first < order.length) keepFrom = first;
+  }
+  const entries = order.slice(keepFrom).filter(id => turns.has(id)).map(id => [id, turns.get(id)]);
   // 原生列表尚未包含的实时输入或本地预览继续保留，不能把补历史等同删除。
   entries.push(...[...turns].filter(([id]) => !known.has(id)));
   turns.clear();
   for (const [id, turn] of entries) turns.set(id, turn);
   return order;
+}
+export function isKnownUnloadedHistoryTurn(turnId) {
+  if (!turnId || turns.has(turnId)) return false;
+  if (claudeHistoryOrder?.threadId !== selectedId
+      || claudeHistoryOrder.selectionVersion !== selectionVersion
+      || !Array.isArray(claudeHistoryOrder.ids)) {
+    return false;
+  }
+  return claudeHistoryOrder.ids.includes(turnId);
 }
 export function currentClaudeHistoryOrder() {
   return claudeHistoryOrder?.threadId === selectedId
