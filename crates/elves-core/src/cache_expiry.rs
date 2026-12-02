@@ -132,14 +132,21 @@ pub(crate) fn request_ttl(request: &Value) -> Option<Option<u64>> {
     Some(shortest)
 }
 
-fn model_default(model: &str) -> Option<u64> {
+fn model_default(protocol: &str, model: &str) -> Option<u64> {
     let model = model.trim().to_ascii_lowercase().replace([' ', '_'], "-");
     if model.starts_with("claude-") {
         // CLI 的订阅 1h 分支受配置、模型和超额用量影响；无原生明细时只采用 Claude 的默认 5m，不能凭登录方式推断 1h。
         return Some(5 * MINUTE);
     }
     if model.starts_with("gemini-") || model.starts_with("orchestrator") {
-        // Gemini / Antigravity 隐式上下文缓存无显式 TTL 返回时采用保守的 5m 默认窗口。
+        // 用户明确要求：仅 Antigravity 实例（protocol == "antigravity"）的 Gemini 模型（含 Gemini 驱动的 orchestrator）
+        // 按实测稳态命中窗口将默认缓存倒计时从 5 分钟调整为 15 分钟；
+        // 非 Antigravity 路径的 Gemini 保持保守 5 分钟，且 Claude / GPT 模型不做调整。
+        // 同步联动位置：`crates/elves-harness/src/antigravity/projection.rs`（compute_session_metrics）。
+        if protocol.eq_ignore_ascii_case("antigravity") {
+            return Some(15 * MINUTE);
+        }
+        // 非 Antigravity 路径的 Gemini 隐式上下文缓存无显式 TTL 返回时仍采用保守的 5m 默认窗口。
         return Some(5 * MINUTE);
     }
     if let Some(version) = model.strip_prefix("gpt-") {
@@ -276,7 +283,7 @@ pub(crate) fn infer_cache_expiry_with_hint(
         ],
     );
     let automatic_write = protocol != "anthropic"
-        && model_default(model).is_some()
+        && model_default(protocol, model).is_some()
         && number(usage, &["/input_tokens", "/prompt_tokens", "/inputTokens"]) >= 1024;
     if response_ttl.is_none() && read == 0 && written == 0 && !automatic_write {
         return None;
@@ -288,7 +295,7 @@ pub(crate) fn infer_cache_expiry_with_hint(
     } else if let Some(previous) = previous.filter(|_| read > 0 && written == 0) {
         (previous.ttl_ms, previous.source)
     } else {
-        (model_default(model)?, CacheExpirySource::ModelDefault)
+        (model_default(protocol, model)?, CacheExpirySource::ModelDefault)
     };
     let expires_at_ms = if duration == 12 * HOUR && read > 0 && written == 0 {
         // OpenAI 12h 命中只延长到“原截止时间”和“本次读取后 30m”较晚者，不重新发放 12h。
@@ -480,6 +487,54 @@ mod tests {
                 None
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_expiry_antigravity_gemini_uses_15m_while_other_paths_and_families_stay_unchanged() {
+        let usage = json!({"inputTokens": 2048, "cachedInputTokens": 1024});
+        for model in [
+            "gemini-4-neon-xhigh",
+            "gemini-4-hydrogen-low",
+            "gemini-pro-orchestrator-neon",
+            "orchestrator",
+        ] {
+            let expiry =
+                infer_cache_expiry("antigravity", model, &Value::Null, &usage, 1000, None).unwrap();
+            assert_eq!(expiry.ttl_ms, 15 * MINUTE, "AGY Gemini 模型 {model} 应使用 15m");
+            assert_eq!(expiry.expires_at_ms, 1000 + 15 * MINUTE);
+            assert_eq!(expiry.source, CacheExpirySource::ModelDefault);
+        }
+        // 非 Antigravity 路径调用 Gemini 保持原有保守 5m 窗口。
+        for protocol in ["gemini", "responses", "chatCompletions"] {
+            let expiry = infer_cache_expiry(
+                protocol,
+                "gemini-4-neon-xhigh",
+                &Value::Null,
+                &usage,
+                1000,
+                None,
+            )
+            .unwrap();
+            assert_eq!(expiry.ttl_ms, 5 * MINUTE, "非 AGY 路径 {protocol} 应保持 5m");
+        }
+        // AGY 上的 Claude 与 GPT 模型不做调整，沿用原有规则。
+        for model in ["claude-sonnet-5-5-high", "claude-opus-5-5-high", "gpt-5.5"] {
+            let expiry =
+                infer_cache_expiry("antigravity", model, &Value::Null, &usage, 1000, None).unwrap();
+            assert_eq!(expiry.ttl_ms, 5 * MINUTE, "AGY 模型 {model} 应保持 5m");
+        }
+        assert!(
+            infer_cache_expiry(
+                "antigravity",
+                "gpt-oss-120b-medium",
+                &Value::Null,
+                &usage,
+                1000,
+                None
+            )
+            .is_none(),
+            "未确认默认窗口的 gpt-oss 模型保持未知，不强行套用 15m"
         );
     }
 }

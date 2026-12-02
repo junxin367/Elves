@@ -2909,6 +2909,8 @@ pub(crate) fn compute_session_metrics(
                     .or_else(|| u["cachedInputTokens"].as_u64())
                     .unwrap_or(0),
             });
+            // 传入 `"antigravity"` 协议标识以启用 `elves_core::cache_expiry` 中 AGY Gemini 15 分钟默认窗口
+            // （Claude 与 GPT 沿用原默认规则不做调整）。
             if let Some(expiry) = elves_core::cache_expiry::infer_cache_expiry(
                 "antigravity",
                 model,
@@ -3027,7 +3029,16 @@ mod metrics_tests {
         assert_eq!(first["tokensPerSecond"], 30.0);
         assert_eq!(later["tokensPerSecond"], first["tokensPerSecond"], "等待工具或轮询不能改变已观测速度");
         assert_eq!(first["cacheObservedAtMs"], 3000);
+        assert_eq!(first["cacheTtlMs"], 900_000, "AGY Gemini 缓存倒计时应为 15 分钟");
+        assert_eq!(first["cacheExpiresAtMs"], 3000 + 900_000);
         assert_eq!(later["cacheExpiresAtMs"], first["cacheExpiresAtMs"], "轮询不能延长缓存倒计时");
+
+        let claude_turn = json!({"id":"current-claude","status":"inProgress","turnStartedAtMs":1000,
+            "_acpUsage":{"inputTokens":2048,"outputTokens":60,
+                "cachedReadTokens":20,"lastObservedAtMs":3000,"model":"claude-sonnet-5-5-high","steps":1}});
+        let claude_metrics = compute_session_metrics(&[claude_turn], &Value::Null, "", 4000);
+        assert_eq!(claude_metrics["cacheTtlMs"], 300_000, "AGY Claude 缓存倒计时保持 5 分钟不变");
+        assert_eq!(claude_metrics["cacheExpiresAtMs"], 3000 + 300_000);
     }
 
     #[test]
