@@ -24,13 +24,6 @@ const CLAUDE_FIXED_ROLES = [
   { role: "haiku", label: "Haiku" }
 ];
 
-function brandIcon(backend) {
-  const node = icon(backend);
-  node.classList.add("instance-settings-brand");
-  node.dataset.backend = backend;
-  return node;
-}
-
 function strip1mSuffix(raw) {
   const trimmed = String(raw ?? "").trim();
   if (trimmed.length >= 4 && trimmed.slice(-4).toLowerCase() === "[1m]") {
@@ -116,6 +109,7 @@ export function mountInstanceApiSettings({
   instanceId,
   instanceLabel,
   backend,
+  titleElement = null,
   onBack = () => {},
   onSaved = () => {}
 }) {
@@ -139,7 +133,10 @@ export function mountInstanceApiSettings({
 
   container.replaceChildren();
   const page = element("section", "instance-api-settings-page");
-  page.setAttribute("aria-labelledby", "instance-api-settings-title");
+  // 用户确认方案 B：顶部主标题「API 设置」与当前实例标识由外层会话实例页原位承载，
+  // 子页不再重复渲染内部标题与副标题，仅保留顶部面包屑及底部分割线直入表单。
+  if (titleElement?.id) page.setAttribute("aria-labelledby", titleElement.id);
+  else page.setAttribute("aria-label", "API 设置");
 
   // 顶部面包屑：返回按钮回到会话实例主页，有未保存改动时先弹确认弹窗。
   const breadcrumb = element("nav", "instance-api-breadcrumb");
@@ -155,25 +152,6 @@ export function mountInstanceApiSettings({
     element("span", "instance-api-crumb-sep", "/"),
     currentCrumb
   );
-
-  const heading = element("header", "instance-api-heading");
-  const titleBox = element("div", "");
-  const title = element("h3", "", "API 设置");
-  title.id = "instance-api-settings-title";
-  title.tabIndex = -1;
-  titleBox.append(
-    title,
-    element(
-      "p",
-      "",
-      isClaude
-        ? "配置当前 Claude 实例的 API 接入、四档角色映射与自定义可选模型。"
-        : "配置当前实例的 API 接入与可用模型。"
-    )
-  );
-  const instanceTag = element("span", "instance-api-instance-tag");
-  instanceTag.append(brandIcon(backend), document.createTextNode(instanceLabel || instanceId));
-  heading.append(titleBox, instanceTag);
 
   const form = element("form", "instance-api-form");
   form.noValidate = true;
@@ -411,7 +389,7 @@ export function mountInstanceApiSettings({
   const loadErrorReason = loadErrorBlock.descNode;
   loadErrorState.hidden = true;
 
-  page.append(breadcrumb, heading, loadErrorState, form);
+  page.append(breadcrumb, loadErrorState, form);
   container.append(page);
 
   // 实际请求模型内联搜索下拉菜单（挂载到 document.body，避免被卡片或表格裁切）。
@@ -1149,7 +1127,7 @@ export function mountInstanceApiSettings({
       initialSnapshot = serializeDraft(draft, isClaude);
       loading = false;
       renderModels();
-      title.focus({ preventScroll: true });
+      (titleElement || backButton).focus?.({ preventScroll: true });
     } catch (error) {
       if (disposed || gen !== loadGeneration) return;
       loading = false;

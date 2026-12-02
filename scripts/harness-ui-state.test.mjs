@@ -25088,7 +25088,15 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
     );
     const page = makeNode("div", "appearance-settings-page");
     body.append(page);
-    const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+    const apiHeaderEvents = [];
+    const apiTitleElement = makeNode("h3", "appearance-panel-title", "会话实例");
+    apiTitleElement.id = "appearance-types-title";
+    const mounted = context.mountInstanceSettingsPage({
+      page,
+      section: "general",
+      apiTitleElement,
+      onApiSettingsChange: target => apiHeaderEvents.push(target ? { backend: target.backend, label: target.label } : null),
+    });
     await mounted.show();
     const findById = id => {
       const stack = [page];
@@ -25099,7 +25107,7 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
       }
       return null;
     };
-    return { page, mounted, apiCalls, confirms, mountedApiViews, findById };
+    return { page, mounted, apiCalls, confirms, mountedApiViews, apiHeaderEvents, apiTitleElement, findById };
   }
 
   // 1. 远程网页端 API 模式（有名称时优先显示名称），绝不显示「设置」入口；官方接入 WebSocket 开关只读。
@@ -25142,17 +25150,30 @@ test("会话实例接入方式、WebSocket 开关、删除 Codex 记忆与本机
   assert.equal(desktopUnnamed.confirms[0].danger, true);
   assert.ok(desktopUnnamed.apiCalls.some(call => call.payload.operation === "resetMemories"));
 
-  // 点击本机端「设置」按钮进入独立 API 设置页，隐藏主视图并挂载 API 视图。
+  // 点击本机端「设置」按钮进入独立 API 设置页，隐藏主视图、同步外层顶部标题并挂载 API 视图。
   const entryBtn = desktopUnnamed.findById("settings-general-api-entry");
   assert.ok(entryBtn && !entryBtn.disabled);
   entryBtn.click();
   assert.equal(desktopUnnamed.mountedApiViews.length, 1);
+  assert.equal(desktopUnnamed.mountedApiViews[0].titleElement, desktopUnnamed.apiTitleElement);
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }]);
   assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, true);
   assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, false);
   desktopUnnamed.mountedApiViews[0].onBack();
   assert.equal(desktopUnnamed.page.querySelector(".instance-settings-main-view")?.hidden, false);
   assert.equal(desktopUnnamed.page.querySelector(".instance-settings-api-view")?.hidden, true);
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents, [{ backend: "codex", label: "Codex" }, null]);
+
+  // 再次进入后点击保存或销毁页面，均应同步还原外层标题状态。
+  entryBtn.click();
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
+  desktopUnnamed.mountedApiViews[1].onSaved();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
+  desktopUnnamed.findById("settings-general-api-entry").click();
+  assert.deepEqual(desktopUnnamed.apiHeaderEvents.at(-1), { backend: "codex", label: "Codex" });
   desktopUnnamed.mounted.dispose();
+  assert.equal(desktopUnnamed.apiHeaderEvents.at(-1), null);
 
   // 3. Antigravity 不支持 API 模式接入与设置：即使本机端且收到异常 API 响应，仍绝不展示 API 接入行或「设置」按钮。
   const agyDesktop = await mountScenario({
@@ -25342,16 +25363,26 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   });
 
   rawVm.runInContext([badgeCode, buttonCode, checkboxCode, inputCode, segmentedCode, stateBlockCode, apiPageCode].map(stripModule).join("\n"), context);
+  let focusedOuterTitle = false;
+  const outerTitle = makeNode("h3", "appearance-panel-title", "API 设置");
+  outerTitle.id = "appearance-types-title";
+  outerTitle.focus = () => { focusedOuterTitle = true; };
   const view = context.mountInstanceApiSettings({
     container,
     instanceId: "claude:wsl:test",
     instanceLabel: "Claude · WSL",
     backend: "claude",
+    titleElement: outerTitle,
     onSaved: res => savedResults.push(res),
   });
   await new Promise(resolve => setTimeout(resolve, 10));
 
-  // 1. 渲染验证：4 行固定角色（无删除按钮），标题为「模型映射」，API 请求地址与 Key 下方无描述。
+  // 1. 渲染验证：方案 B 子页不再渲染重复内部标题与副标题，直接由面包屑进入表单；4 行固定角色（无删除按钮），标题为「模型映射」。
+  assert.equal(container.querySelector(".instance-api-heading"), null, "子页不再渲染重复的内部 API 设置标题区");
+  assert.equal(container.querySelector("h3"), null, "子页内部不得出现第二个 API 设置标题");
+  assert.ok(container.querySelector(".instance-api-breadcrumb"), "子页保留顶部返回面包屑");
+  assert.equal(container.querySelector(".instance-api-settings-page")?.getAttribute("aria-labelledby"), "appearance-types-title");
+  assert.equal(focusedOuterTitle, true, "读取完成后焦点应移至外层顶部主标题");
   const tbody = container.querySelector("tbody");
   const initialRows = tbody.querySelectorAll("tr");
   assert.equal(initialRows.length, 4);
@@ -25540,6 +25571,16 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assert.match(apiPageCode, /createCheckbox\(/, "Claude 1M 勾选框应复用 ui/checkbox.js createCheckbox");
   assert.match(styleCss, /\.ui-checkbox:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent\}/);
   assert.match(styleCss, /@media\(max-width:520px\)\{\.instance-api-connection-grid\{grid-template-columns:1fr\}\}/);
+  assert.match(styleCss, /\.instance-settings-panel-heading\{margin:0 0 30px\}/);
+  assert.match(styleCss, /\.instance-settings-panel-heading\.is-api-subpage\{margin:0 0 12px\}/);
+  assert.match(styleCss, /\.appearance-hint\[hidden\],\.instance-api-instance-tag\[hidden\]\{display:none\}/);
+  assert.match(styleCss, /\.instance-api-breadcrumb\{[^}]*padding-bottom:12px;border-bottom:1px solid var\(--line\);/);
+  assert.doesNotMatch(styleCss, /\.instance-api-heading\{/);
+  const dialogCode = await readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
+  assert.match(dialogCode, /id="appearance-types-heading"/);
+  assert.match(dialogCode, /id="appearance-types-description"/);
+  assert.match(dialogCode, /typesPageTitle\.textContent = active \? "API 设置" : "会话实例"/);
+  assert.match(dialogCode, /typesPageDescription\.hidden = active/);
 });
 
 test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {

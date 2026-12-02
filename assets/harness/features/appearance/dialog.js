@@ -362,8 +362,11 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户要求设置页不再提供“应用”及“应用信息”；Android 专属工具仅保留通知与诊断。 -->
     </section>
     ${instanceSettingPages.map(page => `<section id="appearance-${page.id}-page" class="appearance-body appearance-settings-page" hidden>
-    <h3 class="appearance-panel-title">${page.label}</h3>
-    <p class="appearance-hint">${page.description}</p>
+    ${page.id === "types"
+      ? `<header id="appearance-types-heading" class="appearance-panel-heading instance-settings-panel-heading"><h3 id="appearance-types-title" class="appearance-panel-title" tabindex="-1">${page.label}</h3><span id="appearance-types-instance-tag" class="instance-api-instance-tag" hidden></span></header>
+    <p id="appearance-types-description" class="appearance-hint">${page.description}</p>`
+      : `<h3 class="appearance-panel-title">${page.label}</h3>
+    <p class="appearance-hint">${page.description}</p>`}
     <div id="appearance-${page.id}-settings"></div>
     </section>`).join("")}
     <section id="appearance-naming-page" class="appearance-body appearance-settings-page" hidden>
@@ -997,9 +1000,46 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     onLoaded: rememberInstancePermissionCatalog,
     onSaved(id, result) { rememberInstancePermissionCatalog(id, result); updateComposer(); }
   });
+  const typesPageSection = find("#appearance-types-page");
+  const typesPageHeading = find("#appearance-types-heading");
+  const typesPageTitle = find("#appearance-types-title");
+  const typesPageInstanceTag = find("#appearance-types-instance-tag");
+  const typesPageDescription = find("#appearance-types-description");
+  // 用户要求按方案 B：从会话实例进入 API 设置子页时，外层顶部主标题原地切为「API 设置」（右侧附当前实例标识）
+  // 并隐藏「按实例管理…」说明块；返回会话实例页、保存完成或销毁页面时同步还原。
+  const syncTypesApiHeader = apiTarget => {
+    const active = !!apiTarget;
+    typesPageHeading?.classList.toggle("is-api-subpage", active);
+    if (typesPageTitle) typesPageTitle.textContent = active ? "API 设置" : "会话实例";
+    if (typesPageDescription) typesPageDescription.hidden = active;
+    if (typesPageSection) {
+      typesPageSection.setAttribute("aria-label", active ? "API 设置" : "会话实例");
+      if (active) typesPageSection.scrollTop = 0;
+    }
+    if (typesPageInstanceTag) {
+      if (active) {
+        const glyph = icon(apiTarget.backend);
+        glyph.classList.add("instance-settings-brand");
+        glyph.dataset.backend = apiTarget.backend;
+        typesPageInstanceTag.replaceChildren(glyph, document.createTextNode(apiTarget.label || ""));
+        typesPageInstanceTag.hidden = false;
+      } else {
+        typesPageInstanceTag.replaceChildren();
+        typesPageInstanceTag.hidden = true;
+      }
+    }
+  };
   const instancePages = new Map(instanceSettingPages.map(page => [page.id,
-    mountInstanceSettingsPage({ page: find(`#appearance-${page.id}-settings`), section: page.section,
-      getSelectedInstance: () => settingsInstance, setSelectedInstance: value => { settingsInstance = value; } })]));
+    mountInstanceSettingsPage({
+      page: find(`#appearance-${page.id}-settings`),
+      section: page.section,
+      getSelectedInstance: () => settingsInstance,
+      setSelectedInstance: value => { settingsInstance = value; },
+      ...(page.id === "types" ? {
+        apiTitleElement: typesPageTitle,
+        onApiSettingsChange: syncTypesApiHeader
+      } : {})
+    })]));
   mountShortcuts(find("#appearance-shortcuts-settings"));
   const namingSettings = mountConversationNaming(find("#appearance-naming-settings"));
   // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。

@@ -138,7 +138,7 @@ const boolValue = value => value == null ? "" : String(value);
 const apiValue = value => value === "" ? null : value === "true" ? true : value === "false" ? false : value;
 
 export function mountInstanceSettingsPage({ page, section: name, getSelectedInstance = () => "",
-  setSelectedInstance = () => {} }) {
+  setSelectedInstance = () => {}, apiTitleElement = null, onApiSettingsChange = () => {} }) {
   const scope = privateInputScope(session);
   let disposed = false, selected = "", record = null, detecting = false, loading = false, saving = false, needsRead = false;
   let resettingMemories = false, emailRevealed = false;
@@ -220,12 +220,17 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   };
   const controls = new Set(), promptControls = new Set();
 
+  function syncApiSubpageHeader(target = null) {
+    if (name === "general") onApiSettingsChange(target);
+  }
+
   function closeApiSettings({ restoreFocus = true } = {}) {
     if (!apiSettingsView) return;
     apiSettingsView.dispose();
     apiSettingsView = null;
     apiView.hidden = true;
     mainView.hidden = false;
+    syncApiSubpageHeader(null);
     if (restoreFocus && apiReturnFocus?.isConnected && !apiReturnFocus.disabled) {
       apiReturnFocus.focus({ preventScroll: true });
     }
@@ -244,15 +249,18 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     const targetId = selected;
     const targetBackend = record.backend;
     const targetLabel = currentInstance()?.label || targetId;
+    syncApiSubpageHeader({ backend: targetBackend, label: targetLabel });
     apiSettingsView = mountInstanceApiSettings({
       container: apiView,
       instanceId: targetId,
       instanceLabel: targetLabel,
       backend: targetBackend,
+      titleElement: apiTitleElement,
       onBack() {
         apiSettingsView = null;
         apiView.hidden = true;
         mainView.hidden = false;
+        syncApiSubpageHeader(null);
         if (apiReturnFocus?.isConnected && !apiReturnFocus.disabled) {
           apiReturnFocus.focus({ preventScroll: true });
         }
@@ -262,6 +270,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         apiSettingsView = null;
         apiView.hidden = true;
         mainView.hidden = false;
+        syncApiSubpageHeader(null);
         invalidateInstanceSettings(targetId);
         const removed = readCache.remove(scope, "models", targetId === "codex:local" ? "global" : targetId).catch(() => {});
         if (targetId === activeInstanceId()) {
