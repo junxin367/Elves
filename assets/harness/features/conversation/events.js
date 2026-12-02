@@ -9,15 +9,17 @@ import {
   resolvePending, scheduleMessages, selectThread, updateComposer
 } from "../../core/actions.js";
 import {
-  connected, nativeConnectionVersion, selectedId, session, setNativeConnectionVersion, setThread,
+  busy, connected, nativeConnectionVersion, selectedId, session, setNativeConnectionVersion, setThread,
   thread, turns
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
+import { randomId } from "../../core/util.js";
 import { applyBlockingRequestsSnapshot, invalidateBlockingRequests } from "../approval-requests.js";
 import {
   blockingRequestState, notifiedQuestions, questionVersion, replaceAsyncQuestions,
   setNotifiedQuestions, setQuestionVersion
 } from "../approval-state.js";
+import { recoverFailedInput } from "../composer/draft-restore.js";
 import { updateContextUsage } from "../composer/metrics.js";
 import { rememberRemoteFastPreference } from "../composer/model-catalog.js";
 import { rememberPermissionSelection } from "../composer/options-state.js";
@@ -42,12 +44,15 @@ import {
 } from "./transcript-events.js";
 import { rememberTranscript } from "./transcript.js";
 import { goalVersion, notifiedGoal, setGoalVersion, setNotifiedGoal } from "../goal/state.js";
+import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { isSubagentItem } from "../messages/subagents.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueSnapshot, reloadQueue } from "../queue/queue.js";
 import { clearSentMessageDisplays, reconcileConfirmedInputOrder, reconcileSentMessageDisplays, retiredSendPayloads } from "../queue/sent-display.js";
-import { queueVersion, setNotifiedQueue, setNotifiedQueueEdits, setQueueVersion } from "../queue/state.js";
-import { backendAvailable, claudeThreadId, privateInputScope } from "../session/capabilities.js";
+import {
+  queueVersion, setNotifiedQueue, setNotifiedQueueEdits, setQueueVersion, syncEditableMessageMetadata
+} from "../queue/state.js";
+import { backendAvailable, claudeThreadId, isActiveThread, privateInputScope } from "../session/capabilities.js";
 import { stream, withRecoveryErrorSilence } from "../session/connection-state.js";
 import { refreshConnectedSession, setConnection } from "../session/connection.js";
 import { relatedMenuTimer, relatedSessionView, setRelatedMenuTimer } from "../session/related-state.js";
@@ -421,6 +426,10 @@ export function receive(event) {
       if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
       if (typeof rememberThreadDisplay === "function")
         rememberThreadDisplay({ id: eventThreadId, lastTurnOutcome: null });
+      // 新轮次启动瞬间立即撤下旧末轮编辑能力，避免 < 450ms 快轮次结束时与旧末轮同时出现两个编辑按钮。
+      thread.messageEditReady = false;
+      thread.editableMessage = null;
+      syncEditableMessageMetadata();
       sidebarChanged = true;
     }
   }
@@ -453,6 +462,8 @@ export function receive(event) {
       if (state.retiredEpochs.has(params.requestsEpoch)) return;
       if (state.epoch && params.requestsEpoch !== state.epoch) resolved = false;
     }
+    const hadBlockingRequests = typeof id === "string" && id === selectedId
+      && thread?.id === selectedId && (thread.requests?.length || 0) > 0;
     const snapshot = event.method === "remote/requestsChanged"
       && applyBlockingRequestsSnapshot(id, params.requests, params);
     if (!snapshot && (typeof id !== "string" || id === selectedId)) {
@@ -461,6 +472,9 @@ export function receive(event) {
       scheduleReload();
     } else if (!snapshot && typeof id === "string") {
       invalidateBlockingRequests(id, params.requestId, resolved);
+    } else if (snapshot && hadBlockingRequests && (thread?.requests?.length || 0) === 0 && !isActiveThread()) {
+      // 空闲态阻塞问答/审批表单清空后补一次延迟重载，同步刷新后端 messageEditReady 与 editableMessage。
+      scheduleReload();
     }
     if (typeof id !== "string" || id === selectedId) scheduleMessages();
     scheduleSidebarRefresh();
@@ -469,7 +483,8 @@ export function receive(event) {
   // 实时接受证据跟随事件的线程，不借用当前输入框；同请求的慢核对不能挡住已经到达的原生消息。
   const pending = params.threadId ? receiptForPayload({ threadId: params.threadId }) : null;
   const pendingClientId = pending?.payload?.clientUserMessageId ?? pending?.confirmationClientUserMessageId;
-  if ((!sending || sending.payload !== pending?.payload) && pending?.action === "send" && params.threadId === pending.payload?.threadId
+  if ((!sending || sending.payload !== pending?.payload) && ["send", "editMessage"].includes(pending?.action)
+      && params.threadId === pending.payload?.threadId
       && typeof pendingClientId === "string" && params.item && acceptedSendItem([params.item], pendingClientId))
     void resolvePending(pending, true);
   if (event.method === "remote/asyncQuestionsChanged") {
@@ -509,8 +524,26 @@ export function receive(event) {
       void readCache.remove(readScope, "transcript", eventThreadId).catch(() => {});
       void readCache.remove(readScope, "thread", eventThreadId).catch(() => {});
     }
-    if (eventThreadId === selectedId)
+    const localEditInFlight = pending?.action === "editMessage" && pending.payload?.threadId === eventThreadId
+      || busy && editingMessage?.threadId === eventThreadId;
+    if (eventThreadId === selectedId && !localEditInFlight) {
+      // 其他端回退当前会话时，若本页编辑框已有未提交的修改内容，先保留草稿再重载，避免静默丢稿。
+      if (editingMessage?.threadId === eventThreadId
+          && editingMessage.text.trim()
+          && editingMessage.text !== editingMessage.originalText) {
+        const unsavedText = editingMessage.text;
+        setEditingMessage(null);
+        void recoverFailedInput({
+          id: `reverted-edit-${randomId()}`,
+          action: "editMessage",
+          deviceId: session?.device.id,
+          payload: { threadId: eventThreadId, prompt: unsavedText },
+          draft: { text: unsavedText, skills: [], attachments: [], goalMode: null },
+        }).catch(() => {});
+        notice("其他端已回退该会话，你未提交的编辑文字已保留。", true);
+      }
       void selectThread(selectedId, { closeSidebar: false, force: true }).catch(error => notice(error.message, true));
+    }
     return;
   }
   receiveCompactionLifecycle(event, params);

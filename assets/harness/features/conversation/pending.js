@@ -497,9 +497,15 @@ async function checkOriginalReceipt(current) {
       }
       if (queuedEditActions.has(current.action) && session.capabilities?.queueEditRecovery === true)
         await checkQueuedMessageEdit(current.payload.threadId, current.payload.editId);
-      else if (current.action === "send" && current.payload?.clientUserMessageId) {
+      else if (["send", "editMessage"].includes(current.action) && current.payload?.clientUserMessageId) {
+        const isEdit = current.action === "editMessage";
+        const closeInlineEditForRecovery = () => {
+          if (isEdit && editingMessage?.threadId === current.payload?.threadId)
+            cancelMessageEdit({ focus: false });
+        };
         const confirmed = await confirmPendingSend(current).catch(() => null);
         if (confirmed?.ok === false && stillCurrent()) {
+          closeInlineEditForRecovery();
           try { await recoverFailedInput(current); }
           catch (failure) { notice(failure.message, true); retry(5000); return; }
           if (!stillCurrent()) return;
@@ -507,15 +513,24 @@ async function checkOriginalReceipt(current) {
           notice(confirmed.message, true);
         } else if (confirmed && stillCurrent()) {
           savePending(null, current);
-          applyQueuedSendResult(current.payload.threadId, confirmed,
-            current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
-          clearSubmittedDraft(current.payload,
-            selectedId === current.payload.threadId && current.selectionToken === selectionToken);
-          updateComposer();
-          if (selectedId === current.payload.threadId) await reloadThread();
+          if (isEdit) {
+            clearSentMessageDisplays(current.payload.threadId, { retire: true });
+            if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+            updateComposer();
+            if (selectedId === current.payload.threadId)
+              await selectThread(selectedId, { closeSidebar: false, force: true });
+          } else {
+            applyQueuedSendResult(current.payload.threadId, confirmed,
+              current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
+            clearSubmittedDraft(current.payload,
+              selectedId === current.payload.threadId && current.selectionToken === selectionToken);
+            updateComposer();
+            if (selectedId === current.payload.threadId) await reloadThread();
+          }
         } else if (stillCurrent()) {
           // 回执已丢失时同样只认服务端按原生证据的结案；否则继续只读核对。
           if (await sendNotDelivered(current).catch(() => false) && stillCurrent()) {
+            closeInlineEditForRecovery();
             try { await recoverFailedInput(current); }
             catch (failure) {
               notice(failure.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);

@@ -10,6 +10,7 @@ pub(crate) mod projection;
 pub(crate) mod queue;
 mod quota_identity;
 mod quota_tui;
+mod rewind_tui;
 mod steering;
 pub(crate) mod subagents;
 mod task_notices;
@@ -37,8 +38,10 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
 // （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次，
 //  v6 补齐本地转录 ask_question 用户问答气泡投影与托管前缀回填，
-//  v7 补齐本地转录 userMessage/agentMessage 原生 created_at 时间戳）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 7;
+//  v7 补齐本地转录 userMessage/agentMessage 原生 created_at 时间戳，
+//  v8 补齐官方 `/rewind` 后追加转录的 step_index 倒退截断语义，
+//  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 9;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -136,6 +139,13 @@ struct Conversation {
     compaction: Value,
     #[serde(default)]
     compaction_model_restore: Option<CompactionModelRestore>,
+    /// 单轮会话经官方 `/rewind` 清空后改建新原生会话时，记录被替代的旧原生 ID，防止历史发现重复导入。
+    #[serde(default)]
+    superseded_native_ids: Vec<String>,
+    /// 多轮会话经官方 `/rewind` 原位回退后记录当下本地转录文件长度；
+    /// 在新一轮实际追加写入（文件增长）前忽略该旧尾部的增量同步，避免重发失败窗口期把已回退轮次补回。
+    #[serde(default)]
+    rewound_transcript_len: Option<u64>,
     #[serde(default, skip_serializing)]
     turns: Vec<Value>,
 }
@@ -195,9 +205,62 @@ impl Conversation {
         }
     }
 
+    /// 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑。
+    /// 仅当会话未删除、历史已加载、空闲、非压缩、无排队/队列编辑且存在有效原生 ID，
+    /// 同时末轮为已完成且无错误、无未落盘挂起输入、非继承快照、非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
+    fn editable_last_message(&self) -> Option<(String, String)> {
+        if self.deleted
+            || self.native_id.is_empty()
+            || (self.discovered && !self.history_loaded)
+            || self.active()
+            || self.compacting()
+            || !self.remote_queue.messages.is_empty()
+            || self.remote_queue.edits.values().any(|e| e.state == "editing")
+        {
+            return None;
+        }
+        let last = self.turns.last()?;
+        if last["status"] != "completed"
+            || !last["error"].is_null()
+            || last.get("_pendingUserItem").is_some()
+            || last["_pendingPrompts"].as_u64().unwrap_or(0) > 0
+            || last["_agyInheritedHistory"] == true
+            || last.get("_rejectedInputId").is_some()
+            || last["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("agy-compact-turn-"))
+        {
+            return None;
+        }
+        let items = last["items"].as_array()?;
+        if items.iter().any(|i| i["type"] == "steeringUserMessage") {
+            return None;
+        }
+        let mut user_items = items.iter().filter(|i| i["type"] == "userMessage");
+        let only_user = user_items.next()?;
+        if user_items.next().is_some() {
+            return None;
+        }
+        let turn_id = last["id"].as_str()?.trim();
+        let message_id = only_user["id"].as_str()?.trim();
+        if turn_id.is_empty() || message_id.is_empty() {
+            return None;
+        }
+        Some((turn_id.to_owned(), message_id.to_owned()))
+    }
+
     fn displayed_turn(&self, turn: &Value) -> Value {
+        self.displayed_turn_with_edit(turn, true)
+    }
+
+    fn displayed_turn_with_edit(&self, turn: &Value, allow_edit: bool) -> Value {
         let mut value = turn.clone();
         let skip_timestamps = value["_agyReplayedWithoutTimestamps"] == true;
+        let editable_target = if allow_edit {
+            self.editable_last_message()
+        } else {
+            None
+        };
         checkpoints::display(&mut value);
         if let Some(obj) = value.as_object_mut() {
             obj.remove("_acpUsage");
@@ -230,14 +293,19 @@ impl Conversation {
                     obj.remove("_acpRawInput");
                     obj.remove("_acpRawOutput");
                     obj.remove("_acpDiffFromContent");
+                    obj.remove("_agyExternalMedia");
                 }
                 if item["type"] == "userMessage" {
-                    // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；
-                    // 因此下线 Antigravity 历史消息编辑，统一返回 editable: false，不再使用有损的 session/new 文本重放模拟。
+                    // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
+                    // 较早历史轮次、运行中、等待审批、外部占用或含引导/队列时保持 editable: false。
+                    let is_editable = editable_target.as_ref().is_some_and(|(t_id, m_id)| {
+                        turn["id"].as_str() == Some(t_id.as_str())
+                            && item["id"].as_str() == Some(m_id.as_str())
+                    });
                     item["messageMetadata"] = json!({
                         "turnId": turn["id"],
                         "messageId": item["id"],
-                        "editable": false,
+                        "editable": is_editable,
                     });
                 }
             }
@@ -353,6 +421,11 @@ impl Conversation {
         // 且原生 agy acp 仅支持单轮 `/goal <objective>`，不支持暂停、恢复、编辑或清除，不能在宿主侧伪造。
         let known_goal_support = self.supports_native_goal.or(catalog_supports_goal);
         let supports_native_goal = known_goal_support.unwrap_or(false);
+        let editable_target = if has_waiting_request {
+            None
+        } else {
+            self.editable_last_message()
+        };
         let capabilities = json!({
             "sideThreads": false,
             "subagents": true,
@@ -361,10 +434,12 @@ impl Conversation {
             "goalResume": false,
             "goalClear": false,
             "goalEdit": false,
-            // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，下线 Antigravity 历史消息编辑。
-            "messageEdit": false,
+            // 用户要求（2026-12-02）：Antigravity 仅开放最后一条消息经官方 `/rewind` 编辑；
+            // messageEditHistory 保持 false（不支持任意历史轮次），messageEditRevertsFiles 为 true 以在前端按钮行左侧提示会回退文件。
+            "messageEdit": true,
             "messageEditHistory": false,
-            "messageEditModelSettings": false,
+            "messageEditRevertsFiles": true,
+            "messageEditModelSettings": true,
             "queue": true,
             "queueSendNow": true,
             "remoteQueue": true,
@@ -442,9 +517,17 @@ impl Conversation {
             "status": status,
             "lastTurnOutcome": last_turn_outcome,
             "priority": priority,
-            "editableMessage": null,
-            "editHistoryHead": null,
-            "messageEditReady": false,
+            "editableMessage": editable_target.as_ref().map(|(turn_id, message_id)| json!({
+                "turnId": turn_id,
+                "messageId": message_id,
+                "editable": true,
+            })).unwrap_or(Value::Null),
+            "editHistoryHead": if self.edit_history_head.is_empty() {
+                Value::Null
+            } else {
+                json!(self.edit_history_head)
+            },
+            "messageEditReady": editable_target.is_some(),
             "compaction": if self.compaction.is_object() {
                 self.compaction.clone()
             } else {
@@ -617,6 +700,10 @@ pub(crate) struct Antigravity {
     published_events: std::sync::Mutex<Vec<Value>>,
     #[cfg(test)]
     test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    test_rewind_override: std::sync::Mutex<
+        Option<Arc<dyn Fn(&Conversation, &str) -> anyhow::Result<rewind_tui::RewindOutcome> + Send + Sync>>,
+    >,
 }
 
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
@@ -717,6 +804,8 @@ impl Antigravity {
             published_events: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_gemini_root: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_rewind_override: std::sync::Mutex::new(None),
         }))
     }
 
@@ -1116,6 +1205,13 @@ impl Antigravity {
             return false;
         };
         let instance_id = config.instance_id();
+        // 单轮 `/rewind` 清空后新建原生会话接续时，旧原生 ID 已记入 superseded_native_ids，禁止历史发现重复导入。
+        if saved.conversations.values().any(|c| {
+            c.config.instance_id() == instance_id
+                && c.superseded_native_ids.iter().any(|old| old == native_id)
+        }) {
+            return false;
+        }
         // 用户要求历史编辑后仍只有原 Elves 会话：内部 ID 保持不变，发现时须按同一实例的原生 ID 复用。
         // 已移出的记录仍阻止重复导入；其他实例中恰好同名的原生 ID 不能接替本实例的会话。
         let id = saved.conversations.values()
@@ -1198,6 +1294,8 @@ impl Antigravity {
             active_turn_id: None,
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
             turns: Vec::new(),
         });
         true
@@ -1762,11 +1860,27 @@ impl Antigravity {
         &self, mut c: Conversation, root: Option<PathBuf>,
     ) -> anyhow::Result<Value> {
         // 与其他实例共用 2 秒刷新：执行中只读当前会话追加的统计记录，不同步正文、不取得发送锁。
+        // 若刚完成 `/rewind` 且原生转录文件尚未增长超过回退水位，跳过旧尾部统计避免把已回退轮次用量写回。
         let snapshot = if let Some(root) = root {
             let native_id = c.native_id.clone();
-            tokio::task::spawn_blocking(move || transcript_metrics::read(&root, &native_id))
-                .await.ok().and_then(Result::ok).flatten()
-        } else { None };
+            let rewound_len = c.rewound_transcript_len;
+            tokio::task::spawn_blocking(move || {
+                if let Some(min_len) = rewound_len
+                    && let Some((_, _, file_len)) =
+                        local_store::find_metrics_transcript_file(&root, &native_id)
+                    && file_len <= min_len
+                {
+                    return Ok(None);
+                }
+                transcript_metrics::read(&root, &native_id)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+        } else {
+            None
+        };
         if let Some(snapshot) = &snapshot {
             if c.turns.is_empty() {
                 c.turns = snapshot.turns.clone();
@@ -1969,6 +2083,230 @@ impl Antigravity {
         super::preferences::wsl_path(&config.distribution, &fallback_home).ok()
     }
 
+    async fn probe_transcript_file_len(&self, c: &Conversation) -> Option<u64> {
+        if c.native_id.is_empty() {
+            return None;
+        }
+        let root = self.resolve_gemini_root(&c.config).await?;
+        let native_id = c.native_id.clone();
+        tokio::task::spawn_blocking(move || {
+            local_store::find_local_transcript_file(&root, &native_id).map(|(_, _, len)| len)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn rewind_last_message_via_tui(
+        &self,
+        c: &Conversation,
+        expected_text: &str,
+    ) -> anyhow::Result<rewind_tui::RewindOutcome> {
+        #[cfg(test)]
+        if let Some(handler) = self.test_rewind_override.lock().unwrap().clone() {
+            return handler(c, expected_text);
+        }
+        rewind_tui::rewind_last_message(
+            &c.config,
+            &c.native_id,
+            &c.cwd,
+            &c.linux_cwd,
+            expected_text,
+        )
+        .await
+    }
+
+    /// 末条消息执行不可逆 `/rewind` 前强制核对并同步最新本地原生转录（Fail-Closed）：
+    /// 转录缺失、超 32 MiB、损坏或不含可回退用户轮次时一律拒绝，避免把外部新增轮次或上一轮误回退。
+    async fn sync_local_transcript_strict_for_edit(
+        &self,
+        id: &str,
+        c: &Conversation,
+    ) -> anyhow::Result<()> {
+        let gemini_root = self
+            .resolve_gemini_root(&c.config)
+            .await
+            .ok_or_else(|| error(503, "无法定位该实例的 Antigravity 本地目录，已取消 /rewind 编辑"))?;
+        let native_id = c.native_id.clone();
+        let probe_root = gemini_root.clone();
+        let probe_id = native_id.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            local_store::find_local_transcript_file(&probe_root, &probe_id)
+        })
+        .await
+        .context("本地转录预检任务异常")?;
+        if let Some((_, _, file_len)) = found
+            && c.rewound_transcript_len
+                .is_some_and(|rewound_len| file_len <= rewound_len)
+        {
+            // 文件尚未增长超过上次 `/rewind` 水位，无外部新追加内容，保留当前托管轮次视图继续校验。
+            return Ok(());
+        }
+        let read_root = gemini_root.clone();
+        let read_id = native_id.clone();
+        let parsed = match tokio::task::spawn_blocking(move || {
+            local_store::read_local_transcript_checked(&read_root, &read_id)
+        })
+        .await
+        .context("本地转录读取任务异常")?
+        {
+            local_store::LocalTranscriptRead::Ok(parsed) => parsed,
+            local_store::LocalTranscriptRead::NotFound => {
+                return Err(error(
+                    503,
+                    "未找到该 Antigravity 会话的本地转录记录，无法确认末条消息已落盘，已取消 /rewind 编辑",
+                ));
+            }
+            local_store::LocalTranscriptRead::TooLarge => {
+                return Err(error(
+                    413,
+                    "该 Antigravity 会话的本地转录超过 32 MiB，无法确认末条消息同步状态，已取消 /rewind 编辑",
+                ));
+            }
+            local_store::LocalTranscriptRead::Unreadable => {
+                return Err(error(
+                    422,
+                    "该 Antigravity 会话的本地转录损坏或无法解析，已取消 /rewind 编辑",
+                ));
+            }
+        };
+        if parsed.turns.is_empty() {
+            return Err(error(
+                409,
+                "Antigravity 原生转录中尚未记录可回退的用户消息，已取消 /rewind 编辑",
+            ));
+        }
+        let tail_changed = {
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved.conversations.get_mut(id)
+                && !conv.deleted
+                && !conv.active()
+                && conv.native_id == c.native_id
+                && conv.edit_history_head == c.edit_history_head
+            {
+                let outcome = conv.sync_local_turns(parsed.turns, &parsed.checkpoints);
+                if let Some(last) = parsed.checkpoints.last() {
+                    conv.observed_checkpoint_step = Some(
+                        conv.observed_checkpoint_step
+                            .unwrap_or_default()
+                            .max(last.signature()),
+                    );
+                }
+                conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+                conv.history_loaded = true;
+                conv.local_transcript_mtime_ms = parsed.mtime_ms;
+                conv.local_transcript_len = parsed.file_len;
+                if conv
+                    .rewound_transcript_len
+                    .is_some_and(|rewound_len| parsed.file_len > rewound_len)
+                {
+                    conv.rewound_transcript_len = None;
+                }
+                if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
+                    conv.updated_at = outcome.latest_external_at_ms;
+                }
+                let _ = self.persist_locked(&mut saved, Some(id)).await;
+                outcome.tail_changed
+            } else {
+                false
+            }
+        };
+        if tail_changed {
+            self.publish(json!({
+                "method": "remote/resync",
+                "params": { "threadId": id, "reason": "antigravity_external_turns_synced" }
+            }));
+        }
+        Ok(())
+    }
+
+    /// 为外部/本地转录同步而来的带图用户消息安全还原 `.user_uploaded/` 下的图片 data URL；
+    /// 任一外部图片无法安全读取时 Fail-Closed 拒绝编辑，防止编辑后静默丢图。
+    async fn resolve_external_media_images(
+        &self,
+        c: &Conversation,
+        original: &Value,
+    ) -> anyhow::Result<Vec<Value>> {
+        let Some(media) = original["_agyExternalMedia"].as_array() else {
+            return Ok(Vec::new());
+        };
+        if media.is_empty() {
+            return Ok(Vec::new());
+        }
+        let gemini_root = self
+            .resolve_gemini_root(&c.config)
+            .await
+            .ok_or_else(|| error(409, "无法访问该外部消息的图片附件，已取消编辑以避免丢失图片"))?;
+        let native_id = c.native_id.clone();
+        let entries: Vec<(String, String)> = media
+            .iter()
+            .map(|entry| {
+                (
+                    entry["mimeType"].as_str().unwrap_or("").to_owned(),
+                    entry["fileName"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+            use base64::Engine;
+            const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+            let mut images = Vec::with_capacity(entries.len());
+            for (mime, file_name) in entries {
+                if !mime.starts_with("image/")
+                    || mime.len() <= "image/".len()
+                    || file_name.is_empty()
+                    || file_name.contains(['/', '\\', '\0'])
+                    || matches!(file_name.as_str(), "." | "..")
+                {
+                    return Err(error(
+                        409,
+                        "该外部消息包含无法识别或越界的图片附件，已取消编辑以避免丢失图片",
+                    ));
+                }
+                let mut resolved_path = None;
+                for dir in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+                    let candidate = gemini_root
+                        .join(dir)
+                        .join("brain")
+                        .join(&native_id)
+                        .join(".user_uploaded")
+                        .join(&file_name);
+                    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_IMAGE_BYTES {
+                        return Err(error(
+                            409,
+                            "该外部消息包含受限或过大的图片附件，已取消编辑以避免丢失图片",
+                        ));
+                    }
+                    resolved_path = Some(candidate);
+                    break;
+                }
+                let Some(path) = resolved_path else {
+                    return Err(error(
+                        409,
+                        "该外部消息附带的本地图片已缺失，已取消编辑以避免丢失图片",
+                    ));
+                };
+                let bytes = std::fs::read(&path).map_err(|_| {
+                    error(409, "无法读取该外部消息附带的本地图片，已取消编辑以避免丢失图片")
+                })?;
+                if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                    return Err(error(
+                        409,
+                        "该外部消息包含过大的图片附件，已取消编辑以避免丢失图片",
+                    ));
+                }
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                images.push(json!({ "dataUrl": format!("data:{mime};base64,{encoded}") }));
+            }
+            Ok(images)
+        })
+        .await
+        .context("外部图片读取任务异常")?
+    }
+
     /// 优先直接读取本地 Antigravity JSONL 转录文件（毫秒级完成），避免打开历史会话时阻塞在 `agy acp session/load` 冷启动上。
     /// 返回 `true` 表示本次同步实际新增或更新了外部轮次正文。
     async fn sync_local_transcript_if_available(&self, id: &str) -> bool {
@@ -2014,6 +2352,11 @@ impl Antigravity {
         let Some((_path, mtime_ms, file_len)) = found else {
             return false;
         };
+        if c.rewound_transcript_len
+            .is_some_and(|rewound_len| file_len <= rewound_len)
+        {
+            return false;
+        }
         let needs_read = c.local_projection_version != TRANSCRIPT_PROJECTION_VERSION
             || !c.history_loaded
             || c.turns.is_empty()
@@ -2054,6 +2397,12 @@ impl Antigravity {
                 conv.history_loaded = true;
                 conv.local_transcript_mtime_ms = parsed.mtime_ms;
                 conv.local_transcript_len = parsed.file_len;
+                if conv
+                    .rewound_transcript_len
+                    .is_some_and(|rewound_len| parsed.file_len > rewound_len)
+                {
+                    conv.rewound_transcript_len = None;
+                }
                 if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
                     conv.updated_at = outcome.latest_external_at_ms;
                 }
@@ -2365,6 +2714,8 @@ impl Antigravity {
         if occupied {
             thread["readOnly"] = json!(true);
             thread["readOnlyReason"] = json!("请先在那边关闭会话，才能在这里继续。");
+            thread["messageEditReady"] = json!(false);
+            thread["editableMessage"] = Value::Null;
         } else {
             thread["readOnly"] = json!(false);
         }
@@ -2418,9 +2769,17 @@ impl Antigravity {
         }
         self.sync_local_transcript_if_available(id).await;
         let c = self.conversation(id).await?;
-        if c.discovered && !c.history_loaded && !self.is_externally_occupied(&c).await {
+        let occupied = self.is_externally_occupied(&c).await;
+        if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
+        let has_waiting = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|m| !m.is_empty());
+        let allow_edit = !has_waiting && !occupied;
         // 用户要求服务重启后可单轮重试恢复历史图片：与 Codex 对齐支持按 turnId 返回 scope="items"，
         // 由外层 attach_history_images 按原消息重新向内存 ImageRegistry 注册图片。
         if !payload["turnId"].is_null() {
@@ -2436,7 +2795,7 @@ impl Antigravity {
                 .iter()
                 .find(|turn| turn["id"] == turn_id)
                 .ok_or_else(|| error(404, "Antigravity 会话轮次不存在"))?;
-            let mut single = vec![c.displayed_turn(turn)];
+            let mut single = vec![c.displayed_turn_with_edit(turn, allow_edit)];
             if subagents::turns_have_subagent_cards(&single)
                 && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
             {
@@ -2473,7 +2832,7 @@ impl Antigravity {
         let mut turns: Vec<Value> = c.turns[start..end]
             .iter()
             .rev()
-            .map(|turn| c.displayed_turn(turn))
+            .map(|turn| c.displayed_turn_with_edit(turn, allow_edit))
             .collect();
         // 仅当本页包含子智能体卡片时，按子转录实时核对终态，避免未发回信的子智能体卡片长期停留“开始工作”。
         if subagents::turns_have_subagent_cards(&turns)
@@ -2690,6 +3049,22 @@ impl Antigravity {
         let (runtime, setup, channels, initial_commands) = self
             .start_runtime(c, create_new)
             .await?;
+        if c.native_id.is_empty() && !runtime.native_session_id.is_empty() {
+            // 单轮 `/rewind` 清空后若首次拉起新会话失败导致 native_id 为空，后续正常发送成功建连后即刻落盘新 native_id。
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved
+                .conversations
+                .get_mut(&c.id)
+                .filter(|conv| !conv.deleted && conv.native_id.is_empty())
+            {
+                conv.native_id = runtime.native_session_id.clone();
+                if let Err(err) = self.persist_locked(&mut saved, None).await {
+                    let _ = runtime.client.session_close(&runtime.native_session_id).await;
+                    runtime.client.close().await;
+                    return Err(err);
+                }
+            }
+        }
         self.runtimes
             .lock()
             .await
@@ -3717,6 +4092,8 @@ impl Antigravity {
             active_turn_id: None,
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
             turns: Vec::new(),
         };
 
@@ -3952,7 +4329,7 @@ impl Antigravity {
             "messageMetadata": {
                 "turnId": turn_id,
                 "messageId": format!("{turn_id}-user"),
-                // 用户确认方案 A（2026-12-01）：Antigravity ACP 暂不支持原生历史回退，消息统一标记不可编辑。
+                // 执行中的轮次不可编辑；仅在轮次完成且空闲时由 displayed_turn_with_edit 对末条原始用户消息开放 `/rewind` 编辑。
                 "editable": false,
             }
         });
@@ -3971,7 +4348,7 @@ impl Antigravity {
             "_generationTiming": crate::generation_metrics::GenerationTiming::new(&turn_id),
         });
 
-        let (first, expected_input, native_at_start) = {
+        let (first, allow_rewind_step_reset, expected_input, native_at_start) = {
             let saved = self.saved.lock().await;
             let c = saved.conversations.get(thread_id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
@@ -3979,18 +4356,22 @@ impl Antigravity {
                 return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
             }
             let first = c.turns.is_empty();
+            let allow_rewind_step_reset = c.rewound_transcript_len.is_some();
             let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
                 .and_then(|_| input_receipt::matchable_input(&blocks, &c.turns))
                 // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认。
                 .filter(|expected| !c.remote_queue.messages.iter().any(|m| m.id != client_msg_id
                     && matches!(m.state.as_str(), "unknown" | "sending")
                     && m.payload["prompt"].as_str() == Some(expected.text.as_str())));
-            (first, expected, c.native_id.clone())
+            (first, allow_rewind_step_reset, expected, c.native_id.clone())
         };
         let proof = {
             let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
             match (runtime.receipt_source.clone(), expected_input) {
-                (Some(source), Some(expected)) => source.baseline(first).await.map(|cursor| (cursor, expected)),
+                (Some(source), Some(expected)) => source
+                    .baseline(first, allow_rewind_step_reset)
+                    .await
+                    .map(|cursor| (cursor, expected)),
                 _ => None,
             }
         };
@@ -4009,7 +4390,7 @@ impl Antigravity {
                 c.goal = goal.clone();
             }
             c.updated_at = now;
-            c.edit_history_head = format!("agy-head-{}", c.turns.len());
+            c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
             self.prompt_confirmations.lock().await.insert(turn_id.clone(), confirmation);
         }
@@ -4314,6 +4695,8 @@ impl Antigravity {
             if c.active_turn_id.as_deref() == Some(turn_id) {
                 c.active_turn_id = None;
             }
+            // 不在 finish_turn 提前清零 rewound_transcript_len：ACP PromptResponse 可能先于 JSONL 落盘，
+            // 仅在 sync_local_transcript_from_root 确认文件长度严格增长超过回退水位后才解除保护。
             c.updated_at = now;
             c.unread = true;
             if failed || interrupted || !turn["error"].is_null() {
@@ -4329,7 +4712,13 @@ impl Antigravity {
                 c.goal = Value::Null;
             }
             let turn_snapshot = turn.clone();
-            let displayed = c.displayed_turn(&turn_snapshot);
+            let has_waiting = self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|m| !m.is_empty());
+            let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting);
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
             (displayed, usage_ev, goal_cleared)
         };
@@ -4667,7 +5056,7 @@ impl Antigravity {
         };
         let mut c = self.conversation(id).await?;
         crate::send_timing::set_instance_id(&c.config.instance_id());
-        // 若该会话正被 Antigravity App 或外部 agy CLI 占用，禁止 Harness 发起任何发送/压缩/目标/权限/删除写操作。
+        // 若该会话正被 Antigravity App 或外部 agy CLI 占用，禁止 Harness 发起任何发送/压缩/目标/编辑/权限/删除写操作。
         // updateGoal 已按方案 A 固定返回 409 拒绝，无需先触发外部占用探测。
         if matches!(
             action,
@@ -4675,6 +5064,7 @@ impl Antigravity {
                 | "steerQueued"
                 | "compact"
                 | "setGoal"
+                | "editMessage"
                 | "setPermissions"
                 | "deleteThread"
         ) {
@@ -4965,9 +5355,261 @@ impl Antigravity {
                 Err(error(409, AGY_GOAL_UPDATE_UNSUPPORTED_MSG))
             }
             "editMessage" => {
-                // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；
-                // 不再使用 session/new + systemPrompt.append 文本重放模拟历史消息编辑。
-                Err(error(409, "Antigravity ACP 暂不支持编辑历史消息"))
+                // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑，
+                // 并连带回退本轮工作区已修改文件（由前端编辑框按钮行左侧明示）。
+                let parsed_goal = match parse_antigravity_goal_prompt(payload) {
+                    Some(AgyGoalCommand::UnsupportedControl) => {
+                        return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
+                    }
+                    other => other,
+                };
+                if c.active() || c.compacting() {
+                    return Err(error(409, "请等待 Antigravity 结束当前执行后再编辑最后一条消息"));
+                }
+                if !c.remote_queue.messages.is_empty()
+                    || c.remote_queue.edits.values().any(|e| e.state == "editing")
+                    || self.requests.lock().await.get(id).is_some_and(|r| !r.is_empty())
+                {
+                    return Err(error(409, "请先处理待发送消息、队列编辑和审批，再编辑最后一条消息"));
+                }
+                // 回退前强制校验并同步最新本地转录（Fail-Closed），避免外部新增轮次或未落盘轮次导致误回退上一轮。
+                self.sync_local_transcript_strict_for_edit(id, &c).await?;
+                c = self.conversation(id).await?;
+                if c.active() || c.compacting() {
+                    return Err(error(409, "请等待 Antigravity 结束当前执行后再编辑最后一条消息"));
+                }
+                if !c.remote_queue.messages.is_empty()
+                    || c.remote_queue.edits.values().any(|e| e.state == "editing")
+                    || self.requests.lock().await.get(id).is_some_and(|r| !r.is_empty())
+                {
+                    return Err(error(409, "请先处理待发送消息、队列编辑和审批，再编辑最后一条消息"));
+                }
+                if !c.edit_history_head.is_empty()
+                    && payload["historyHead"].as_str() != Some(c.edit_history_head.as_str())
+                {
+                    return Err(error(409, "最后一条消息已变化，请取消后重新编辑。"));
+                }
+                let Some((editable_turn_id, editable_msg_id)) = c.editable_last_message() else {
+                    return Err(error(409, "当前仅支持编辑 Antigravity 空闲会话的最后一条原始用户消息"));
+                };
+                if payload["turnId"].as_str() != Some(editable_turn_id.as_str())
+                    || payload["messageId"].as_str() != Some(editable_msg_id.as_str())
+                {
+                    return Err(error(409, "Antigravity 仅支持编辑最后一条消息，请取消后重新编辑。"));
+                }
+                let target_idx = c.turns.len() - 1;
+                let original = c.turns[target_idx]["items"]
+                    .as_array()
+                    .and_then(|items| {
+                        items.iter().find(|item| {
+                            item["type"] == "userMessage"
+                                && item["id"].as_str() == Some(editable_msg_id.as_str())
+                        })
+                    })
+                    .ok_or_else(|| error(409, "最后一条消息已变化，请取消后重新编辑。"))?;
+                let original_text = original["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut edited_payload =
+                    crate::input_files::retain_history_files(&self.directory, original, payload)?;
+                // 保留原消息附带图片（含外部本地转录同步而来的图片；外部图片无法安全还原时 Fail-Closed 拦截，绝不静默丢图）。
+                let mut preserved_images: Vec<Value> = original["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "image")
+                    .filter_map(|part| {
+                        part["url"]
+                            .as_str()
+                            .or_else(|| part["dataUrl"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|url| json!({ "dataUrl": url }))
+                    })
+                    .collect();
+                if preserved_images.is_empty() {
+                    preserved_images = self.resolve_external_media_images(&c, original).await?;
+                }
+                edited_payload["images"] = json!(preserved_images);
+                // 在触发不可逆 `/rewind` 前按当前实例已知图片能力完成提示词块校验，避免无效载荷先回退磁盘与历史。
+                let known_supports_image = self
+                    .runtimes
+                    .lock()
+                    .await
+                    .get(id)
+                    .map(|rt| rt.supports_image)
+                    .unwrap_or(true);
+                projection::build_prompt_blocks(&edited_payload, known_supports_image)?;
+
+                let active_goal = match parsed_goal {
+                    Some(AgyGoalCommand::Set(objective))
+                        if self
+                            .native_goal_supported(&c.config, &c.cwd, c.supports_native_goal)
+                            .await =>
+                    {
+                        Some(build_antigravity_turn_goal(&objective, now_ms()))
+                    }
+                    _ => None,
+                };
+                if let Some(mode) = edited_payload["permissionMode"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| matches!(*m, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+                {
+                    c.permission_mode = Some(mode.to_owned());
+                }
+
+                // 遵守 `lifecycle_gate -> thread_lock -> discover:<inst_id>` 严格锁序：
+                // 优雅关闭自身持有的空闲 ACP 连接后，再做一次无豁免 Fail-Closed 外部占用复核，确认无外部客户端持有句柄后才执行 `/rewind`。
+                let discovery_gate =
+                    self.lock(&format!("discover:{}", c.config.instance_id())).await;
+                let discovery_guard = discovery_gate.lock().await;
+                self.close_idle_runtime_for_maintenance(id, &c.native_id)
+                    .await?;
+                self.ensure_maintenance_unoccupied(None, &c.config, &c.native_id, "目标会话")
+                    .await?;
+
+                let before_transcript_len = self.probe_transcript_file_len(&c).await;
+                let outcome = self.rewind_last_message_via_tui(&c, &original_text).await?;
+
+                let dispatch_payload = if active_goal.is_some() {
+                    normalize_leading_goal_prompt_payload(&edited_payload)
+                } else {
+                    edited_payload.clone()
+                };
+
+                let runtime = match outcome {
+                    rewind_tui::RewindOutcome::RewoundInPlace => {
+                        {
+                            let mut saved = self.saved.lock().await;
+                            let conv = saved
+                                .conversations
+                                .get_mut(id)
+                                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                            conv.turns.truncate(target_idx);
+                            conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
+                            conv.updated_at = now_ms();
+                            conv.rewound_transcript_len =
+                                before_transcript_len.or(Some(conv.local_transcript_len));
+                            conv.observed_checkpoint_step = None;
+                            conv.observed_usage_step = None;
+                            conv.token_usage = Value::Null;
+                            conv.goal = Value::Null;
+                            conv.permission_mode = c.permission_mode.clone();
+                            self.persist_locked(&mut saved, Some(id)).await?;
+                        }
+                        drop(discovery_guard);
+                        self.publish(json!({
+                            "method": "remote/threadReverted",
+                            "params": { "threadId": id }
+                        }));
+                        c = self.conversation(id).await?;
+                        let (rt, _) = self.ensure_runtime(&c, false).await?;
+                        Self::apply_acp_options(&rt, &mut c, &edited_payload).await?;
+                        self.save_options(&c).await?;
+                        rt
+                    }
+                    rewind_tui::RewindOutcome::ClearedToNewSession => {
+                        // 单轮会话回退已不可逆地还原工作区并清空官方 TUI 会话（原磁盘轨迹仍保留旧首轮）：
+                        // 先立即把旧 native_id 移入 superseded_native_ids 并清空轮次与指标落盘，
+                        // 确保即便后续建连/派发失败，会话也已与工作区事实一致且无法触发二次 `/rewind`。
+                        {
+                            let mut saved = self.saved.lock().await;
+                            let conv = saved
+                                .conversations
+                                .get_mut(id)
+                                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                            let old_native = conv.native_id.clone();
+                            if !old_native.is_empty()
+                                && !conv.superseded_native_ids.iter().any(|s| s == &old_native)
+                            {
+                                conv.superseded_native_ids.push(old_native);
+                            }
+                            conv.native_id.clear();
+                            conv.turns.clear();
+                            conv.local_transcript_len = 0;
+                            conv.local_transcript_mtime_ms = 0;
+                            conv.local_projection_version = 0;
+                            conv.rewound_transcript_len = None;
+                            conv.observed_checkpoint_step = None;
+                            conv.observed_usage_step = None;
+                            conv.token_usage = Value::Null;
+                            conv.goal = Value::Null;
+                            conv.supports_native_goal = None;
+                            conv.compaction_model_restore = None;
+                            conv.history_loaded = true;
+                            conv.permission_mode = c.permission_mode.clone();
+                            conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
+                            conv.updated_at = now_ms();
+                            self.persist_locked(&mut saved, Some(id)).await?;
+                        }
+                        self.publish(json!({
+                            "method": "remote/threadReverted",
+                            "params": { "threadId": id }
+                        }));
+                        c = self.conversation(id).await?;
+                        let (new_runtime, _, channels, initial_commands) =
+                            self.start_runtime(&c, true).await?;
+                        let prepared = async {
+                            Self::apply_acp_options(&new_runtime, &mut c, &edited_payload).await?;
+                            projection::build_prompt_blocks(
+                                &dispatch_payload,
+                                new_runtime.supports_image,
+                            )?;
+                            let mut saved = self.saved.lock().await;
+                            let conv = saved
+                                .conversations
+                                .get_mut(id)
+                                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                            conv.native_id = new_runtime.native_session_id.clone();
+                            conv.model = c.model.clone();
+                            conv.effort = c.effort.clone();
+                            conv.permission_mode = c.permission_mode.clone();
+                            conv.permission_revision = c.permission_revision;
+                            conv.compaction_model_restore = c.compaction_model_restore.clone();
+                            conv.updated_at = now_ms();
+                            self.persist_locked(&mut saved, None).await?;
+                            Ok::<_, anyhow::Error>(())
+                        }
+                        .await;
+                        if let Err(err) = prepared {
+                            let _ = new_runtime
+                                .client
+                                .session_close(&new_runtime.native_session_id)
+                                .await;
+                            new_runtime.client.close().await;
+                            return Err(err);
+                        }
+                        drop(discovery_guard);
+                        self.runtimes
+                            .lock()
+                            .await
+                            .insert(id.into(), new_runtime.clone());
+                        if let Some((commands, supports_goal)) = initial_commands {
+                            self.record_available_commands(id, commands, supports_goal)
+                                .await;
+                        }
+                        self.spawn_runtime_pumps(id.into(), new_runtime.clone(), channels);
+                        new_runtime
+                    }
+                };
+
+                let mut sent = self
+                    .dispatch_turn_releasing(
+                        id,
+                        &runtime,
+                        &dispatch_payload,
+                        active_goal,
+                        Some(_guard),
+                        Some(lifecycle),
+                    )
+                    .await?;
+                sent["edited"] = json!(true);
+                Ok(sent)
             }
             "setPermissions" => {
                 // 用户要求 Antigravity 去除计划模式，增加无限制模式（bypassPermissions）；
@@ -5658,6 +6300,7 @@ impl Antigravity {
         conv.history_loaded = true;
         conv.local_transcript_mtime_ms = parsed.mtime_ms;
         conv.local_transcript_len = parsed.file_len;
+        conv.rewound_transcript_len = None;
         conv.goal = Value::Null;
         conv.edit_history_head = "agy-head-0".into();
         if latest_external_at_ms > conv.updated_at {
@@ -6004,6 +6647,7 @@ impl Antigravity {
             conv.goal = Value::Null;
             conv.token_usage = Value::Null;
             conv.observed_usage_step = None;
+            conv.rewound_transcript_len = None;
             conv.edit_history_head = "agy-head-0".into();
             conv.updated_at = now;
             if let Some(parsed) = preloaded_transcript {
@@ -9144,33 +9788,349 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn antigravity_disables_message_edit_capability_and_rejects_edit_command() {
+    async fn antigravity_last_message_edit_via_rewind_enforces_gates_and_handles_both_outcomes() {
         let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let fake_gemini = tempfile::tempdir().unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+        // 构造真实可启动的伪 ACP CLI 垫片，验证 editMessage 关闭旧连接后重新起进程执行 session/resume 与 session/new。
+        let fake_acp_js = fake_gemini.path().join("fake-acp.js");
+        std::fs::write(
+            &fake_acp_js,
+            r#"const readline=require('readline');
+let n=0;
+const rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
+rl.on('line',line=>{
+  if(!line.trim())return;
+  const q=JSON.parse(line);
+  if(q.method==='initialize'){
+    console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{
+      protocolVersion:1,
+      agentCapabilities:{loadSession:true,sessionCapabilities:{resume:{}},promptCapabilities:{image:true}}
+    }}));
+  }else if(q.method==='session/resume'||q.method==='session/load'){
+    console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{sessionId:q.params.sessionId}}));
+  }else if(q.method==='session/new'){
+    n+=1;
+    console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{sessionId:'native-new-after-rewind-'+n}}));
+  }else if(q.method==='session/prompt'){
+    console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{stopReason:'end_turn'}}));
+  }else if(q.id!==undefined){
+    console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{}}));
+  }
+});
+"#,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        let fake_exe = {
+            let cmd = fake_gemini.path().join("fake-agy.cmd");
+            std::fs::write(&cmd, format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display())).unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let fake_exe = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = fake_gemini.path().join("fake-agy.sh");
+            std::fs::write(&sh, format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display())).unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sh
+        };
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut("antigravity-audit").unwrap().config.executable =
+                fake_exe.to_string_lossy().into_owned();
+        }
+        let old_native_id = ag.conversation("antigravity-audit").await.unwrap().native_id;
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let logs_dir = fake_gemini
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&old_native_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let initial_transcript = [
+            json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:50:00Z", "content": "<USER_REQUEST>\nturn1\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:50:02Z", "content": "ok1"
+            }),
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:51:00Z", "content": "<USER_REQUEST>\nturn2\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:51:02Z", "content": "ok2"
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(logs_dir.join("transcript_full.jsonl"), format!("{initial_transcript}\n")).unwrap();
+
         {
             let mut saved = ag.saved.lock().await;
             let c = saved.conversations.get_mut("antigravity-audit").unwrap();
-            c.turns = vec![json!({"id":"original","items":[{"id":"user","type":"userMessage",
-                "content":[{"type":"text","text":"original"}]}]})];
+            c.turns = vec![
+                json!({
+                    "id": "turn-1", "status": "completed",
+                    "items": [{"id": "user-1", "type": "userMessage", "content": [{"type": "text", "text": "turn1"}]}]
+                }),
+                json!({
+                    "id": "turn-2", "status": "completed",
+                    "items": [{"id": "user-2", "type": "userMessage", "content": [
+                        {"type": "text", "text": "turn2"},
+                        {"type": "image", "url": tiny_png}
+                    ]}]
+                }),
+            ];
+            c.edit_history_head = "agy-head-2".into();
         }
+
+        // 1. 仅最后一条已正常完成消息标记 editable: true，较早轮次与异常/未落盘/继承轮次均不可编辑。
         let c = ag.conversation("antigravity-audit").await.unwrap();
         let view = c.view(false, "audit", None, None);
-        assert_eq!(view["capabilities"]["messageEdit"], false);
+        assert_eq!(view["capabilities"]["messageEdit"], true);
         assert_eq!(view["capabilities"]["messageEditHistory"], false);
-        assert_eq!(view["capabilities"]["messageEditModelSettings"], false);
-        assert_eq!(view["messageEditReady"], false);
-        assert!(view["editHistoryHead"].is_null());
+        assert_eq!(view["capabilities"]["messageEditRevertsFiles"], true);
+        assert_eq!(view["capabilities"]["messageEditModelSettings"], true);
+        assert_eq!(view["messageEditReady"], true);
+        assert_eq!(view["editableMessage"]["turnId"], "turn-2");
+        assert_eq!(view["editableMessage"]["messageId"], "user-2");
         assert_eq!(c.displayed_turn(&c.turns[0])["items"][0]["messageMetadata"]["editable"], false);
+        assert_eq!(c.displayed_turn(&c.turns[1])["items"][0]["messageMetadata"]["editable"], true);
+        assert_eq!(c.displayed_turn_with_edit(&c.turns[1], false)["items"][0]["messageMetadata"]["editable"], false);
+        // 存在等待审批时 messageEditReady 必须为 false。
+        assert_eq!(c.view(true, "audit", None, None)["messageEditReady"], false);
+        // 失败/中断/未落盘/历史继承轮次一律禁止进入 /rewind 编辑，防止误回退上一轮。
+        for bad_turn in [
+            json!({"id":"t-fail","status":"failed","items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-int","status":"interrupted","items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-err","status":"completed","error":{"message":"boom"},"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-pend","status":"completed","_pendingUserItem":{"id":"u"},"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-cnt","status":"completed","_pendingPrompts":1,"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-inh","status":"completed","_agyInheritedHistory":true,"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+        ] {
+            let mut probe = c.clone();
+            probe.turns = vec![bad_turn];
+            assert!(probe.editable_last_message().is_none());
+        }
 
-        let result = ag.command("editMessage", &json!({
-            "threadId":"antigravity-audit","turnId":"original","messageId":"user","prompt":"edited"
-        }), &auth).await;
-        let still_original = ag.runtimes.lock().await.get("antigravity-audit")
-            .is_some_and(|current| Arc::ptr_eq(current, &rt));
-        let after = ag.conversation("antigravity-audit").await.unwrap();
+        // 2. 缺省/过期 historyHead 及尝试编辑第一条（非最后一条）消息必须在触发 /rewind 前直接被拒，且不关闭现有 ACP 连接。
+        let rewind_calls = Arc::new(AtomicU64::new(0));
+        let seen_expected_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_for_hook = rewind_calls.clone();
+        let texts_for_hook = seen_expected_texts.clone();
+        *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, expected_text| {
+            calls_for_hook.fetch_add(1, Ordering::SeqCst);
+            texts_for_hook.lock().unwrap().push(expected_text.to_owned());
+            Ok(rewind_tui::RewindOutcome::RewoundInPlace)
+        }));
+        let err_missing_head = ag.command("editMessage", &json!({
+            "threadId": "antigravity-audit", "turnId": "turn-2", "messageId": "user-2", "prompt": "edited-no-head"
+        }), &auth).await.unwrap_err();
+        assert!(err_missing_head.to_string().contains("最后一条消息已变化"));
+        let err_first = ag.command("editMessage", &json!({
+            "threadId": "antigravity-audit", "turnId": "turn-1", "messageId": "user-1",
+            "historyHead": "agy-head-2", "prompt": "edited-1"
+        }), &auth).await.unwrap_err();
+        assert!(err_first.to_string().contains("仅支持编辑最后一条消息"));
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 0);
+        assert!(ag.runtimes.lock().await.get("antigravity-audit").is_some_and(|cur| Arc::ptr_eq(cur, &rt)));
+
+        // 2.5 实例运行态 supports_image == false 时，带图末条消息必须在触发 `/rewind` 前被预检拦截。
+        let err_no_image = ag.command("editMessage", &json!({
+            "threadId": "antigravity-audit",
+            "turnId": "turn-2",
+            "messageId": "user-2",
+            "historyHead": "agy-head-2",
+            "prompt": "edited-2-no-image-cap"
+        }), &auth).await.unwrap_err();
+        assert!(err_no_image.to_string().contains("图片"));
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 0);
+        // 替换为支持图片输入的空闲运行态继续验证多轮原位回退。
+        ag.runtimes.lock().await.insert(
+            "antigravity-audit".into(),
+            Arc::new(ActiveRuntime {
+                client: rt.client.clone(),
+                native_session_id: rt.native_session_id.clone(),
+                receipt_source: rt.receipt_source.clone(),
+                initialize_result: rt.initialize_result.clone(),
+                supports_image: true,
+                supports_steering: rt.supports_steering,
+                dangerously_skip_permissions: rt.dangerously_skip_permissions,
+            }),
+        );
+
+        // 3. 多轮原位回退（RewoundInPlace）：优雅释放旧连接 -> 无豁免占用校验 -> 执行 /rewind -> 截断末轮并设置 rewound_transcript_len -> 续接原 native_id 重发且保留原图。
+        ag.published_events.lock().unwrap().clear();
+        let res_in_place = ag.command("editMessage", &json!({
+            "threadId": "antigravity-audit",
+            "turnId": "turn-2",
+            "messageId": "user-2",
+            "historyHead": "agy-head-2",
+            "prompt": "edited-2"
+        }), &auth).await.unwrap();
+        assert_eq!(res_in_place["edited"], true);
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen_expected_texts.lock().unwrap().as_slice(), ["turn2"]);
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let after_in_place = ag.conversation("antigravity-audit").await.unwrap();
+        assert_eq!(after_in_place.native_id, old_native_id, "多轮原位回退应继续复用原 native_id");
+        assert_ne!(after_in_place.edit_history_head, "agy-head-2", "重发后 historyHead 必须更新为唯一标识");
+        assert!(after_in_place.rewound_transcript_len.is_some(), "转录文件未增长前 finish_turn 不得提前清除 rewound_transcript_len");
+        assert_eq!(after_in_place.turns.len(), 2, "原 turn-1 保留 + 编辑后新 turn-2");
+        assert_eq!(after_in_place.turns[0]["id"], "turn-1");
+        assert_ne!(after_in_place.turns[1]["id"], "turn-2");
+        let new_user_content = after_in_place.turns[1]["items"][0]["content"].as_array().unwrap();
+        assert!(new_user_content.iter().any(|p| p["type"] == "text" && p["text"] == "edited-2"));
+        assert!(new_user_content.iter().any(|p| p["type"] == "image" && p["url"] == tiny_png), "编辑必须保留原消息附带图片");
+        assert!(
+            ag.published_events.lock().unwrap().iter().any(|e| e["method"] == "remote/threadReverted"),
+            "回退后必须广播 remote/threadReverted"
+        );
+        // 验证 rewound_transcript_len 保护：在文件未增长时，sync_local_transcript_if_available 与 session_metrics 均不得把旧磁盘尾部补回。
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+            conv.turns.truncate(1);
+            conv.rewound_transcript_len = Some(std::fs::metadata(logs_dir.join("transcript_full.jsonl")).unwrap().len());
+            conv.local_transcript_len = 0;
+        }
+        assert!(!ag.sync_local_transcript_if_available("antigravity-audit").await);
+        assert_eq!(ag.conversation("antigravity-audit").await.unwrap().turns.len(), 1);
+        let metrics_while_rewound = ag.session_metrics("antigravity-audit").await.unwrap();
+        assert!(metrics_while_rewound["totalTokens"].is_null(), "rewound 水位未突破前轮询指标不得读回旧尾部用量");
+
+        // 4. 单轮清空回退（ClearedToNewSession）：先落盘旧 native_id 到 superseded_native_ids 并清空状态，再新建原生会话接续。
+        let sole_conv = ag.conversation("antigravity-audit").await.unwrap();
+        let sole_turn_id = sole_conv.turns[0]["id"].as_str().unwrap().to_owned();
+        let sole_msg_id = sole_conv.turns[0]["items"][0]["id"].as_str().unwrap().to_owned();
+        let sole_head = sole_conv.edit_history_head.clone();
+        let calls_for_single = rewind_calls.clone();
+        let texts_for_single = seen_expected_texts.clone();
+        *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, expected_text| {
+            calls_for_single.fetch_add(1, Ordering::SeqCst);
+            texts_for_single.lock().unwrap().push(expected_text.to_owned());
+            Ok(rewind_tui::RewindOutcome::ClearedToNewSession)
+        }));
+        let res_single = ag.command("editMessage", &json!({
+            "threadId": "antigravity-audit",
+            "turnId": sole_turn_id,
+            "messageId": sole_msg_id,
+            "historyHead": sole_head,
+            "prompt": "edited-sole"
+        }), &auth).await.unwrap();
+        assert_eq!(res_single["edited"], true);
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(seen_expected_texts.lock().unwrap().as_slice(), ["turn2", "turn1"]);
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            while ag.conversation("antigravity-audit").await.unwrap().active() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let after_single = ag.conversation("antigravity-audit").await.unwrap();
+        assert_eq!(after_single.id, "antigravity-audit");
+        assert_eq!(after_single.native_id, "native-new-after-rewind-1");
+        assert!(after_single.superseded_native_ids.iter().any(|s| s == &old_native_id));
+        assert_eq!(after_single.turns.len(), 1);
+        assert_eq!(after_single.turns[0]["items"][0]["content"][0]["text"], "edited-sole");
+        // superseded_native_ids 中的旧原生 ID 不得被历史发现重新导入。
+        {
+            let mut saved = ag.saved.lock().await;
+            let (cfg_clone, cwd_clone) = {
+                let conv = saved.conversations.get("antigravity-audit").unwrap();
+                (conv.config.clone(), conv.cwd.clone())
+            };
+            let imported = Antigravity::merge_discovered_session(
+                &mut saved,
+                &cfg_clone,
+                &json!({"sessionId": old_native_id, "cwd": cwd_clone}),
+                &json!({"projects": []}),
+            );
+            assert!(!imported, "superseded_native_ids 中的旧原生 ID 不得被历史发现重新导入");
+        }
+
+        // 5. 外部带图用户消息编辑时须安全还原 .user_uploaded 图片；若图片缺失则 Fail-Closed 拒绝避免静默丢图。
+        let ext_native = "11111111-2222-4333-8444-555555555555";
+        let ext_upload_dir = fake_gemini
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join(ext_native)
+            .join(".user_uploaded");
+        std::fs::create_dir_all(&ext_upload_dir).unwrap();
+        std::fs::write(ext_upload_dir.join("pic.png"), [137u8, 80, 78, 71]).unwrap();
+        let ext_row = json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-12-02T01:00:00Z", "content": "<USER_REQUEST>\n带图外部消息\n</USER_REQUEST>",
+            "media": [{"mime_type": "image/png", "uri": format!("file:///C:/Users/demo/.gemini/antigravity-cli/brain/{ext_native}/.user_uploaded/pic.png")}]
+        });
+        let ext_parsed = local_store::parse_transcript_jsonl(&format!("{ext_row}\n"), ext_native);
+        let ext_user_item = &ext_parsed.turns[0]["items"][0];
+        let mut ext_conv = ag.conversation("antigravity-audit").await.unwrap();
+        ext_conv.native_id = ext_native.into();
+        let restored = ag.resolve_external_media_images(&ext_conv, ext_user_item).await.unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(restored[0]["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        std::fs::remove_file(ext_upload_dir.join("pic.png")).unwrap();
+        assert!(ag.resolve_external_media_images(&ext_conv, ext_user_item).await.is_err(), "外部图片缺失时必须 Fail-Closed 拒绝编辑");
+
+        // 6. 永久删除计划（session_deletion::agy::call）同步纳入 extraNativeIds（superseded_native_ids）一并清理。
+        let del_root = tempfile::tempdir().unwrap();
+        let prod_dir = del_root.path().join("antigravity-cli");
+        let conv_dir = prod_dir.join("conversations");
+        let brain_dir = prod_dir.join("brain");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let cur_uuid = "22222222-2222-4222-8222-222222222222";
+        let old_uuid = "33333333-3333-4333-8333-333333333333";
+        let gone_uuid = "44444444-4444-4444-8444-444444444444";
+        std::fs::write(conv_dir.join(format!("{cur_uuid}.pb")), b"cur").unwrap();
+        std::fs::write(conv_dir.join(format!("{old_uuid}.pb")), b"old").unwrap();
+        std::fs::create_dir_all(brain_dir.join(old_uuid)).unwrap();
+        let summary_db = rusqlite::Connection::open(prod_dir.join("conversation_summaries.db")).unwrap();
+        summary_db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, app_data_dir TEXT);"
+        ).unwrap();
+        summary_db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
+            [cur_uuid],
+        ).unwrap();
+        summary_db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
+            [old_uuid],
+        ).unwrap();
+        drop(summary_db);
+        let prepared = crate::session_deletion::agy::call(del_root.path(), json!({
+            "backend": "antigravity", "action": "prepare", "nativeId": cur_uuid,
+            "extraNativeIds": [old_uuid, gone_uuid]
+        }));
+        assert_eq!(prepared["ok"], true, "应兼容已不在磁盘的旧 ID 并纳入尚存的 superseded ID：{prepared}");
+        let plan_ids: Vec<&str> = prepared["plan"]["ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(plan_ids.contains(&cur_uuid) && plan_ids.contains(&old_uuid) && !plan_ids.contains(&gone_uuid));
+        let deleted = crate::session_deletion::agy::call(del_root.path(), json!({
+            "backend": "antigravity", "action": "delete", "plan": prepared["plan"]
+        }));
+        assert_eq!(deleted["ok"], true);
+        assert_eq!(deleted["deleted"], true);
+        assert!(!conv_dir.join(format!("{cur_uuid}.pb")).exists());
+        assert!(!conv_dir.join(format!("{old_uuid}.pb")).exists());
+        assert!(!brain_dir.join(old_uuid).exists());
+
+        if let Some(live_rt) = ag.runtimes.lock().await.remove("antigravity-audit") {
+            live_rt.client.close().await;
+        }
         rt.client.close().await;
-        assert!(result.unwrap_err().to_string().contains("Antigravity ACP 暂不支持编辑历史消息"));
-        assert!(still_original);
-        assert_eq!(after.turns[0]["id"], "original");
     }
 
     #[tokio::test]
@@ -9590,6 +10550,8 @@ mod tests {
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: Vec::new(),
                 },
             );
@@ -9705,6 +10667,8 @@ mod tests {
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": "t1",
                         "status": "completed",
@@ -9797,6 +10761,8 @@ mod tests {
                     active_turn_id: Some("agy-turn-1".into()),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": "agy-turn-1",
                         "status": "inProgress",
@@ -10115,6 +11081,8 @@ mod tests {
             active_turn_id: None,
             compaction: json!({"state":"idle"}),
             compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
             turns,
         };
 
@@ -10352,6 +11320,8 @@ mod tests {
                     active_turn_id: Some(turn_id.into()),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": turn_id,
                         "status": "inProgress",
@@ -10466,6 +11436,8 @@ mod tests {
                     active_turn_id: Some("agy-turn-active".into()),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": "agy-turn-active",
                         "status": "inProgress",
@@ -10574,6 +11546,8 @@ mod tests {
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![],
                 },
             );
@@ -10685,6 +11659,8 @@ mod tests {
                     active_turn_id: None,
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": "agy-turn-failed",
                         "status": "failed",

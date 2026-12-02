@@ -47,6 +47,7 @@
 @property --notice-error-text{syntax:"<color>";inherits:true;initial-value:#991b1b}
 @property --notice-error-border{syntax:"<color>";inherits:true;initial-value:#dc2626}
 @property --warning{syntax:"<color>";inherits:true;initial-value:#a56200}
+@property --warning-text{syntax:"<color>";inherits:true;initial-value:#8a5000}
 @property --danger{syntax:"<color>";inherits:true;initial-value:#b42318}
 @property --green{syntax:"<color>";inherits:true;initial-value:#168350}
 @property --info{syntax:"<color>";inherits:true;initial-value:#2563eb}
@@ -62,7 +63,7 @@ html.theme-transition{
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
-    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--danger,--green,--info,
+    --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--warning-text,--danger,--green,--info,
     --session-status-occupied,--session-status-reply,--session-status-scheduled,--session-status-background;
   transition-duration:300ms;
   transition-timing-function:linear
@@ -80,11 +81,11 @@ html.theme-transition{
   --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
-/* 审批保留琥珀色，信息态在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
-:root{--warning:#a56200;--info:#2563eb}
+/* 审批保留琥珀色，信息态与小号警告文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
+:root{--warning:#a56200;--warning-text:#8a5000;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--info:#60a5fa}}
-:root[data-theme=dark]{--warning:#f4bb4f;--info:#60a5fa}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--warning-text:#f4bb4f;--info:#60a5fa}}
+:root[data-theme=dark]{--warning:#f4bb4f;--warning-text:#f4bb4f;--info:#60a5fa}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -1741,7 +1742,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .message-editor-cancel:hover:not(:disabled){background:color-mix(in srgb,var(--text) 12%,transparent)}
 .message-editor-send,.message-editor-send:disabled:hover{background:var(--text);color:var(--bg)}
 .message-editor-send:hover:not(:disabled){background:var(--text);opacity:.85}
-.message-editor-status{display:block;flex:1;min-width:0;margin:0;line-height:1.5;overflow-wrap:anywhere}
+.message-editor-status{display:block;flex:1;min-width:0;margin:0;font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere}
+/* 用户要求（2026-12-02）：当对接引擎编辑提交会回退工作区文件（如 Antigravity /rewind）时，在按钮行左侧明确提示；
+   操作行始终保持单行不折行（不加 flex-wrap），使用 >=4.5:1 对比度的 --warning-text，
+   并与 .message-editor-status 统一字号/行高（1.45）消除切换跳动；图标固定 1em，由 1.45em 独立首行槽位对齐首行文字。 */
+.message-editor-hint{display:inline-flex;align-items:flex-start;gap:5px;flex:1;min-width:0;margin:0;color:var(--warning-text,var(--warning));font-size:var(--control-font-size-sm,.85714rem);line-height:1.45;overflow-wrap:anywhere}
+.message-editor-hint[hidden]{display:none}
+.message-editor-hint-icon{display:inline-flex;align-items:center;justify-content:center;height:1.45em;flex-shrink:0}
+.message-editor-hint-icon>.ui-icon{width:1em;height:1em;flex-shrink:0}
 .message-editor:focus-within{outline:1px solid var(--line)}
 @media(max-width:760px){.message-editor-actions>button{min-height:32px}}
 .message-time{white-space:nowrap}

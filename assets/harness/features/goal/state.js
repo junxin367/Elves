@@ -4,6 +4,25 @@ import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { connected, pageLeaving, selectedId, session, thread } from "../../core/state.js";
+import { isAntigravity } from "../session/capabilities.js";
+
+const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
+export function antigravityUnsupportedGoalControl(text, { goalMode = false } = {}) {
+  // 用户确认方案 A（2026-12-01）：参考 T3 Code，在前端提前拦截发往 agy 的非法 /goal 控制子命令，
+  // 保留原草稿并给出清晰提示，防止 agy 将 clear/pause/resume/edit 当作新目标执行。
+  // 图片/文件附件不会改写发往 agy acp 的文本块前缀，带附件与 goalMode 嵌套 `/goal ...` 同样须校验，与后端精确 `/goal` 规则一致。
+  if (!isAntigravity()) return "";
+  const trimmed = String(text ?? "").trim();
+  const prefixed = /^\/goal(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (goalMode) {
+    const arg = prefixed ? (prefixed[1] ?? "").trim() : trimmed;
+    if (prefixed && !arg) return antigravityGoalControlHint;
+    return /^(?:clear|pause|resume|edit)$/i.test(arg) ? antigravityGoalControlHint : "";
+  }
+  if (!prefixed) return "";
+  const arg = (prefixed[1] ?? "").trim();
+  return !arg || /^(?:clear|pause|resume|edit)$/i.test(arg) ? antigravityGoalControlHint : "";
+}
 
 let goalEditorBaseViewport = {
   width: window.innerWidth,

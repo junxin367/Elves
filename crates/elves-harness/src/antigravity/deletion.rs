@@ -9,8 +9,14 @@ impl Antigravity {
             .get(id)
             .filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
-        self.deletions
-            .barrier(&c.config.instance_id(), &c.native_id)
+        let inst_id = c.config.instance_id();
+        if !c.native_id.is_empty() {
+            self.deletions.barrier(&inst_id, &c.native_id)?;
+        }
+        for old_id in &c.superseded_native_ids {
+            self.deletions.barrier(&inst_id, old_id)?;
+        }
+        Ok(())
     }
 
     async fn native_delete_call(
@@ -34,11 +40,23 @@ impl Antigravity {
     }
 
     async fn deletion_plan(&self, c: &Conversation, check_idle: bool) -> anyhow::Result<Value> {
+        let (primary_id, extra_ids): (String, Vec<String>) = if !c.native_id.is_empty() {
+            (c.native_id.clone(), c.superseded_native_ids.clone())
+        } else if let Some((first, rest)) = c.superseded_native_ids.split_first() {
+            (first.clone(), rest.to_vec())
+        } else {
+            return Err(error(409, "原生会话尚未建立有效磁盘标识，本次未删除"));
+        };
+        let mut request = json!({
+            "backend": "antigravity",
+            "action": if check_idle { "prepare" } else { "discover" },
+            "nativeId": primary_id,
+        });
+        if !extra_ids.is_empty() {
+            request["extraNativeIds"] = json!(extra_ids);
+        }
         let reply = self
-            .native_delete_call(
-                &c.config,
-                json!({"backend":"antigravity","action":if check_idle {"prepare"} else {"discover"},"nativeId":c.native_id}),
-            )
+            .native_delete_call(&c.config, request)
             .await
             .map_err(|e| error(503, format!("无法准备原生会话删除，本次未删除：{e}")))?;
         permanent::checked(reply)
@@ -92,7 +110,12 @@ impl Antigravity {
             .filter(|child| {
                 !child.deleted
                     && child.config.instance_id() == c.config.instance_id()
-                    && native_ids.contains(&child.native_id)
+                    && (child.id == c.id
+                        || native_ids.contains(&child.native_id)
+                        || child
+                            .superseded_native_ids
+                            .iter()
+                            .any(|old_id| native_ids.contains(old_id)))
             })
             .cloned()
             .collect();
@@ -228,7 +251,11 @@ impl Antigravity {
             .values()
             .filter(|c| {
                 c.config.instance_id() == record.instance_id
-                    && record.native_ids.contains(&c.native_id)
+                    && (c.id == record.thread_id
+                        || record.native_ids.contains(&c.native_id)
+                        || c.superseded_native_ids
+                            .iter()
+                            .any(|old_id| record.native_ids.contains(old_id)))
             })
             .map(|c| c.id.clone())
             .collect();
@@ -236,6 +263,8 @@ impl Antigravity {
             let c = saved.conversations.get_mut(id).unwrap();
             c.deleted = true;
             c.turns.clear();
+            c.superseded_native_ids.clear();
+            c.rewound_transcript_len = None;
             c.remote_queue = queue::AntigravityQueue::default();
             c.goal = Value::Null;
             c.active_turn_id = None;

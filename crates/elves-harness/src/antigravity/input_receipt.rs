@@ -120,7 +120,7 @@ impl Source {
         File::open(path)
     }
 
-    pub async fn baseline(self, first: bool) -> Option<Cursor> {
+    pub async fn baseline(self, first: bool, allow_rewind_step_reset: bool) -> Option<Cursor> {
         // WSL 路径不可用时及时降级，不能为了提速反而让普通派发等待慢磁盘。
         tokio::time::timeout(
             Duration::from_millis(100),
@@ -161,6 +161,7 @@ impl Source {
                     offset,
                     step,
                     anchor,
+                    allow_rewind_step_reset,
                 })
             }),
         )
@@ -175,6 +176,7 @@ pub(super) struct Cursor {
     offset: u64,
     step: Option<u64>,
     anchor: Vec<u8>,
+    allow_rewind_step_reset: bool,
 }
 
 impl Cursor {
@@ -250,6 +252,7 @@ impl Cursor {
         }
         let mut matched = false;
         let mut previous = self.step;
+        let mut first_row = true;
         for line in appended[..appended.len() - 1].split(|&b| b == b'\n') {
             let Ok(row) = serde_json::from_slice::<Value>(line) else {
                 return Some(false);
@@ -257,9 +260,20 @@ impl Cursor {
             let Some(step) = row["step_index"].as_u64() else {
                 return Some(false);
             };
-            if previous.is_some_and(|s| step <= s) || previous.is_none() && step != 0 {
+            // 多轮原位 `/rewind` 后首次重发会复用被回退轮次的较低 step_index（step > 0）；
+            // 仅在显式标记 allow_rewind_step_reset 且为本次追加首条 USER_INPUT 时放行步骤号回落，
+            // 仍须通过锚点、时间戳、媒体与完整正文核对，且后续行恢复严格递增校验。
+            let rewind_reset_allowed = first_row
+                && !steering
+                && self.allow_rewind_step_reset
+                && row["type"] == "USER_INPUT"
+                && step > 0;
+            if !rewind_reset_allowed
+                && (previous.is_some_and(|s| step <= s) || previous.is_none() && step != 0)
+            {
                 return Some(false);
             }
+            first_row = false;
             previous = Some(step);
             if !matched {
                 // 用户要求运行中引导收到即确认：原任务仍可追加模型/工具记录，
@@ -354,7 +368,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.baseline(false).await.unwrap();
+        let cursor = source.baseline(false, false).await.unwrap();
         let now = super::super::now_ms();
         let model = json!({"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE"});
         let input = json!({"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
@@ -416,7 +430,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.baseline(false).await.unwrap();
+        let cursor = source.baseline(false, false).await.unwrap();
         let now = super::super::now_ms();
         let row = json!({
             "source": "USER_EXPLICIT",
@@ -468,14 +482,21 @@ mod tests {
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(
-            source.clone().baseline(false).await.is_none(),
+            source.clone().baseline(false, false).await.is_none(),
             "旧会话缺文件不允许从零核对"
         );
-        let fresh = source.clone().baseline(true).await.unwrap();
+        let fresh = source.clone().baseline(true, false).await.unwrap();
         let base = "{\"step_index\":5,\"type\":\"GENERIC\"}\n";
         fs::write(&path, base).unwrap();
-        let cursor = source.baseline(false).await.unwrap();
+        let cursor = source.clone().baseline(false, false).await.unwrap();
+        let rewind_cursor = source.baseline(false, true).await.unwrap();
         let now = super::super::now_ms();
+        let rewound_row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":2,
+            "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n编辑重发\n</USER_REQUEST>"});
+        fs::write(&path, format!("{base}{rewound_row}\n")).unwrap();
+        assert_eq!(cursor.inspect(&text_input("编辑重发"), now), Some(false), "普通发送仍拒绝步骤号回退");
+        assert_eq!(rewind_cursor.inspect(&text_input("编辑重发"), now), Some(true), "原位 /rewind 后首次重发允许步骤号回退到 step > 0");
+        fs::write(&path, base).unwrap();
         let row = json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","step_index":6,
             "created_at":chrono::Utc::now().to_rfc3339(), "content":"<USER_REQUEST>\n完整内容\n</USER_REQUEST>"});
         let expected = text_input("完整内容");

@@ -528,6 +528,59 @@ pub(crate) fn parse_transcript_jsonl(text: &str, native_id: &str) -> LocalTransc
     parse_transcript_jsonl_internal(text, native_id, None)
 }
 
+/// 统一判定追加写入的 `USER_INPUT` 是否属于官方 `/rewind` 后的步骤号倒退截断：
+/// 多轮回退时 `step > 0` 必为原位回退分支；单轮 `step == 0` 仅当新记录时间戳严格晚于既有 `step == 0` 才截断，
+/// 避免把重复的合成测试条目误裁掉。供 `local_store` 与 `transcript_metrics` 共同复用以保持口径一致。
+pub(super) fn is_user_input_rewind(
+    step: u64,
+    existing_ts_ms: Option<u64>,
+    new_ts_ms: Option<u64>,
+) -> bool {
+    step > 0
+        || match (existing_ts_ms, new_ts_ms) {
+            (Some(old), Some(new)) => new > old,
+            _ => false,
+        }
+}
+
+/// 从追加写入的 Antigravity JSONL 转录中收敛出当前生效分支：
+/// 当官方 `/rewind` 回退后重新发送消息时，`transcript_full.jsonl` 会继续追加且新 `USER_INPUT` 的 `step_index`
+/// 回到被回退的位置（`<=` 既有最大步骤号），此时截断掉该步骤号及之后的失效尾部记录，保留此前有效轮次与损坏行边界。
+fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, Value)>> {
+    let parse_ts = |entry: &Value| {
+        entry["created_at"]
+            .as_str()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+    };
+    let mut rows: Vec<Option<(usize, Value)>> = Vec::new();
+    for (line_idx, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            rows.push(None);
+            continue;
+        };
+        if entry["type"].as_str() == Some("USER_INPUT")
+            && let Some(step) = entry["step_index"].as_u64()
+            && let Some(cut_idx) = rows.iter().position(|row| {
+                row.as_ref()
+                    .and_then(|(_, e)| e["step_index"].as_u64())
+                    .is_some_and(|existing| existing >= step)
+            })
+        {
+            let existing_ts = rows[cut_idx].as_ref().and_then(|(_, e)| parse_ts(e));
+            if is_user_input_rewind(step, existing_ts, parse_ts(&entry)) {
+                rows.truncate(cut_idx);
+            }
+        }
+        rows.push(Some((line_idx, entry)));
+    }
+    rows
+}
+
 fn parse_transcript_jsonl_internal(
     text: &str,
     native_id: &str,
@@ -553,12 +606,8 @@ fn parse_transcript_jsonl_internal(
     }
     let mut pending_ask_batch: Option<PendingAskBatch> = None;
 
-    for (line_idx, raw) in text.lines().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+    for row in collect_active_transcript_rows(text) {
+        let Some((line_idx, entry)) = row else {
             notices.interrupt();
             subagent_observer.interrupt();
             origin.invalidate_input();
@@ -629,16 +678,48 @@ fn parse_transcript_jsonl_internal(
                 pending_ask_batch = None;
                 let raw_content = entry["content"].as_str().unwrap_or("");
                 let user_text = extract_user_request_text(raw_content);
+                // 提取外部本地转录用户消息自带的 media 元数据（`.user_uploaded/<file>`），供编辑重发时安全保留或 Fail-Closed 拦截静默丢图。
+                let external_media: Vec<Value> = entry["media"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        let mime = item["mime_type"].as_str().unwrap_or("").trim();
+                        let uri = item["uri"].as_str().unwrap_or("").replace('\\', "/");
+                        let marker = format!("/brain/{native_id}/.user_uploaded/");
+                        let file_name = uri
+                            .split_once(&marker)
+                            .map(|(_, rest)| rest.trim())
+                            .filter(|rest| {
+                                !rest.is_empty()
+                                    && !rest.contains('/')
+                                    && !rest.contains('\\')
+                                    && !matches!(*rest, "." | "..")
+                            })
+                            .unwrap_or("");
+                        json!({
+                            "mimeType": mime,
+                            "fileName": file_name,
+                        })
+                    })
+                    .collect();
                 // 原生 /compact 会记录一条仅含 `/compact` 的 USER_INPUT 与紧随的 CHECKPOINT；
                 // 重读本地轨迹时不将控制命令伪装成普通用户消息泡。
-                if user_text.is_empty() || user_text.trim() == "/compact" {
+                if (user_text.is_empty() && external_media.is_empty()) || user_text.trim() == "/compact" {
                     continue;
+                }
+                let mut content = Vec::new();
+                if !user_text.is_empty() {
+                    content.push(json!({ "type": "text", "text": user_text }));
                 }
                 let mut user_item = json!({
                     "type": "userMessage",
                     "id": format!("agy-local-user-{step_index}"),
-                    "content": [{ "type": "text", "text": user_text }],
+                    "content": content,
                 });
+                if !external_media.is_empty() {
+                    user_item["_agyExternalMedia"] = json!(external_media);
+                }
                 if ts_ms > 0 {
                     user_item["sentAtMs"] = json!(ts_ms);
                 }
@@ -2627,5 +2708,58 @@ mod tests {
         assert_eq!(sub.turns[0]["items"][0]["sentAtMs"], ts("2026-12-02T01:05:00Z"));
         assert_eq!(sub.turns[0]["items"][1]["type"], "agentMessage");
         assert_eq!(sub.turns[0]["items"][1]["sentAtMs"], ts("2026-12-02T01:05:08Z"));
+    }
+
+    #[test]
+    fn parse_transcript_truncates_rewound_branch_when_user_input_step_index_resets() {
+        let rewound = [
+            json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:52:49Z",
+                "content": "<USER_REQUEST>\n第一轮保留问题\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:52:50Z",
+                "model": "gemini-4-hydrogen-low", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10,
+                "content": "第一轮回答"
+            }),
+            // 旧第二轮（随后被 /rewind 回退）
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:53:18Z",
+                "content": "<USER_REQUEST>\n被回退的旧第二轮\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:53:22Z",
+                "model": "gemini-4-hydrogen-low", "input_tokens": 200, "cache_read_tokens": 50, "output_tokens": 20,
+                "content": "旧第二轮回答"
+            }),
+            // /rewind 后重发的新第二轮：step_index 回到 2
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T01:00:43Z",
+                "content": "<USER_REQUEST>\n编辑后的新第二轮\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T01:00:44Z",
+                "model": "gemini-4-hydrogen-low", "input_tokens": 150, "cache_read_tokens": 80, "output_tokens": 15,
+                "content": "新第二轮回答"
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&rewound, "native-rewound");
+        assert_eq!(parsed.turns.len(), 2, "被 /rewind 截断的旧第二轮不得继续出现在轮次列表中");
+        assert_eq!(parsed.turns[0]["items"][0]["content"][0]["text"], "第一轮保留问题");
+        assert_eq!(parsed.turns[1]["items"][0]["content"][0]["text"], "编辑后的新第二轮");
+        assert_eq!(parsed.turns[1]["items"][1]["text"], "新第二轮回答");
+        // 仅累计生效分支（step 1 + 新 step 3），不含被回退旧 step 3。
+        assert_eq!(parsed.token_usage["total"]["outputTokens"], 25);
     }
 }

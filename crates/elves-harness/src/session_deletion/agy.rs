@@ -29,6 +29,8 @@ struct Index {
 struct Plan {
     root: PathBuf,
     ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "extraIds")]
+    extra_ids: Vec<String>,
     paths: Vec<String>,
     files: BTreeMap<String, Stamp>,
     directories: Vec<String>,
@@ -420,8 +422,16 @@ fn collect(root: &Path, relative: &str, plan: &mut Plan) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
+fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> anyhow::Result<Plan> {
     identity(id)?;
+    let mut normalized_extras = Vec::new();
+    for extra in extra_ids {
+        identity(extra)?;
+        if extra != id && !normalized_extras.contains(extra) {
+            normalized_extras.push(extra.clone());
+        }
+    }
+    normalized_extras.sort();
     ensure!(
         !link(&fs::symlink_metadata(root)?),
         "原生数据根目录是链接，未删除"
@@ -433,6 +443,38 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
         "缺少原生会话索引，无法核对关联子会话"
     );
     let mut ids = vec![id.to_owned()];
+    // 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划；
+    // 若旧原生会话已被用户从外部删除且磁盘无任何残留文件则跳过，若磁盘仍有残留却缺索引则 Fail-Closed 拦截。
+    for extra in &normalized_extras {
+        if rows.contains_key(extra) {
+            if !ids.contains(extra) {
+                ensure!(ids.len() < 4096, "原生子会话关联重复、循环或过多");
+                ids.push(extra.clone());
+            }
+        } else {
+            let mut residual = false;
+            for product in PRODUCTS {
+                for relative in [
+                    format!("{product}/conversations/{extra}.db"),
+                    format!("{product}/conversations/{extra}.pb"),
+                    format!("{product}/brain/{extra}"),
+                    format!("{product}/annotations/{extra}.pbtxt"),
+                ] {
+                    if safe(&root, &relative)?.try_exists()? {
+                        residual = true;
+                        break;
+                    }
+                }
+                if residual {
+                    break;
+                }
+            }
+            ensure!(
+                !residual,
+                "被替代的旧原生会话缺少索引，无法确认状态，本次未删除"
+            );
+        }
+    }
     let mut cursor = 0;
     while cursor < ids.len() {
         let parent = ids[cursor].clone();
@@ -451,6 +493,7 @@ fn prepare(root: &Path, id: &str, check_idle: bool) -> anyhow::Result<Plan> {
     let mut plan = Plan {
         root: root.clone(),
         ids: ids.clone(),
+        extra_ids: normalized_extras,
         paths: vec![],
         files: BTreeMap::new(),
         directories: vec![],
@@ -620,7 +663,7 @@ fn verify(plan: &Plan) -> anyhow::Result<bool> {
 
 fn execute(plan: &Plan, changed: &mut bool) -> anyhow::Result<()> {
     ensure!(
-        &prepare(&plan.root, &plan.ids[0], true)? == plan,
+        &prepare(&plan.root, &plan.ids[0], &plan.extra_ids, true)? == plan,
         "删除前会话数据已变化，本次未删除"
     );
     let mut presence = Vec::new();
@@ -721,17 +764,21 @@ pub(crate) fn call(root: &Path, request: Value) -> Value {
     let answer = (|| -> anyhow::Result<Value> {
         let action = request["action"].as_str().context("缺少删除操作")?;
         if matches!(action, "prepare" | "discover") {
+            let extra_ids: Vec<String> = match request.get("extraNativeIds") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(raw) => serde_json::from_value(raw.clone())?,
+            };
             return Ok(
-                json!({"ok":true,"plan":prepare(root, request["nativeId"].as_str().context("缺少原生会话 ID")?, action == "prepare")?}),
+                json!({"ok":true,"plan":prepare(root, request["nativeId"].as_str().context("缺少原生会话 ID")?, &extra_ids, action == "prepare")?}),
             );
         }
         let plan: Plan = serde_json::from_value(request["plan"].clone())?;
         ensure!(plan.root == root.canonicalize()?, "删除目标所属环境已变化");
         ensure!(
-            !plan.ids.is_empty() && plan.ids.len() <= 4096,
+            !plan.ids.is_empty() && plan.ids.len() <= 4096 && plan.extra_ids.len() <= 4096,
             "删除目标数量无效"
         );
-        for id in &plan.ids {
+        for id in plan.ids.iter().chain(plan.extra_ids.iter()) {
             identity(id)?;
         }
         if action == "verify" {

@@ -1625,6 +1625,7 @@ impl Antigravity {
             "queuedImageRemoval": false,
             "messageEdit": false,
             "messageEditHistory": false,
+            "messageEditRevertsFiles": false,
             "messageEditModelSettings": false,
             "goalComposer": false,
             "goalPause": false,
@@ -2171,6 +2172,8 @@ mod tests {
                 active_turn_id: Some("agy-turn-live".to_owned()),
                 compaction: json!({ "state": "idle" }),
                 compaction_model_restore: None,
+                superseded_native_ids: Vec::new(),
+                rewound_transcript_len: None,
                 turns: Vec::new(),
             };
             saved.conversations.insert(parent_tid.clone(), conv);
@@ -2586,6 +2589,8 @@ mod tests {
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
                     turns: vec![json!({
                         "id": "agy-turn-live",
                         "turnStartedAtMs": 2000,

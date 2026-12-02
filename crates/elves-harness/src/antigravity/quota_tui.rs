@@ -587,11 +587,16 @@ fn settings(windows: bool) -> String {
     json!({"statusLine":{"type":"command","enabled":true,"command":command}}).to_string()
 }
 
+/// 统一收口 Antigravity 后台无窗口 ConPTY / PTY 命令构造（供额度采集与 `/rewind` 共享，保持单一审计入口）。
+pub(super) fn hidden_conpty_command(program: &str) -> CommandBuilder {
+    CommandBuilder::new(program)
+}
+
 fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilder> {
     config.validate()?;
     let mut cmd;
     if config.is_local() {
-        cmd = CommandBuilder::new(&config.executable);
+        cmd = hidden_conpty_command(&config.executable);
         cmd.cwd(
             directories::BaseDirs::new()
                 .context("无法确定 AGY 用户主目录")?
@@ -605,7 +610,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
             .context("AGY 监控目录无效")?
             .to_string_lossy();
         let linux_directory = format!("/tmp/{name}");
-        cmd = CommandBuilder::new("wsl.exe");
+        cmd = hidden_conpty_command("wsl.exe");
         // 目标发行版、用户、Home 与登录环境必须一致；WSL 回调也在该环境运行，不借用宿主机的 CLI 或账号。
         cmd.args(["--distribution", &config.distribution, "--user", &config.user,
             "--cd", "~", "--exec", "/bin/bash", "-lc",
@@ -617,13 +622,13 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
     Ok(cmd)
 }
 
-struct WslTempDirCleanup<'a> {
+pub(super) struct WslTempDirCleanup<'a> {
     config: &'a EnvConfig,
     linux_directory: Option<String>,
 }
 
 impl<'a> WslTempDirCleanup<'a> {
-    fn new(config: &'a EnvConfig, directory: &Path) -> Self {
+    pub(super) fn new(config: &'a EnvConfig, directory: &Path) -> Self {
         Self {
             config,
             linux_directory: (!config.is_local())
@@ -632,7 +637,7 @@ impl<'a> WslTempDirCleanup<'a> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.linux_directory = None;
     }
 }
@@ -645,12 +650,12 @@ impl Drop for WslTempDirCleanup<'_> {
     }
 }
 
-fn wsl_temp_directory(directory: &Path) -> Option<String> {
+pub(super) fn wsl_temp_directory(directory: &Path) -> Option<String> {
     let name = directory.file_name()?.to_string_lossy();
     (!name.is_empty()).then(|| format!("/tmp/{name}"))
 }
 
-fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<Vec<u8>> {
+pub(super) fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<Vec<u8>> {
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
@@ -683,7 +688,7 @@ fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<
     (output.status.success() && output.stdout.len() <= MAX_OUTPUT + 256).then_some(output.stdout)
 }
 
-fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
+pub(super) fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
     if config.is_local() || path.is_empty() {
         return;
     }
@@ -1091,10 +1096,10 @@ impl Drop for Terminal {
 }
 
 #[cfg(windows)]
-struct ProcessJob(windows::Win32::Foundation::HANDLE);
+pub(super) struct ProcessJob(windows::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl ProcessJob {
-    fn attach(process: Option<std::os::windows::io::RawHandle>) -> anyhow::Result<Self> {
+    pub(super) fn attach(process: Option<std::os::windows::io::RawHandle>) -> anyhow::Result<Self> {
         use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
         let process = process.context("AGY 后台进程句柄不可用")?;
         unsafe {
@@ -1111,7 +1116,7 @@ impl ProcessJob {
             Ok(job)
         }
     }
-    fn terminate(&self) {
+    pub(super) fn terminate(&self) {
         unsafe {
             let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 0);
         }

@@ -38,12 +38,11 @@ export function antigravityCommandSupported(name) {
   return !creating && thread?.id === selectedId && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 export function threadSentMessageEditAllowed(id = selectedId) {
-  // 用户确认方案 A（2026-12-01）：官方 agy acp 暂不支持原生历史回退/分支，且 CLI 的 /rewind 会强制回滚文件且无无头接口；
-  // 因此 Antigravity 会话不开放历史消息编辑。
-  if (antigravityThreadId(id)) return false;
-  if (claudeThreadId(id) || thread?.id === id && thread.capabilities?.messageEditHistory === true)
+  // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑，
+  // 与 Claude 一样由服务端 `capabilities.messageEdit`、`messageEditReady` 及 `editableMessage` 严格门控。
+  if (antigravityThreadId(id) || claudeThreadId(id) || thread?.id === id && thread.capabilities?.messageEditHistory === true)
     return thread?.id === id && thread.capabilities?.messageEdit === true
-    && thread.messageEditReady === true && !threadReadOnly(id);
+    && thread.messageEditReady === true && !(thread.requests?.length) && !threadReadOnly(id);
   if (!id) return false;
   const view = relatedViewForThread(id);
   return view?.kind !== "side" && !(thread?.id === id && thread.viewKind === "side");

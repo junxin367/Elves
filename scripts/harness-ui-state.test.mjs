@@ -1702,25 +1702,169 @@ test(`${backend} 历史编辑的未知回执只核对同一新消息，排队证
 });
 }
 
-test("Antigravity 会话不开放历史消息编辑，即使收到旧版能力位也拒绝进入编辑", () => {
+test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按钮行左侧提示会回退文件", async () => {
   const id = "antigravity-11111111-2222-4333-8444-555555555555";
-  const first = { id: "first-message", type: "userMessage", text: "旧问题",
-    messageMetadata: { turnId: "first-turn", messageId: "first-message", editable: true } };
-  const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    selectedId: id, thread: { id, editableMessage: null, editHistoryHead: "agy-head-1", messageEditReady: true,
-      capabilities: { messageEdit: true, messageEditHistory: true } },
-    turns: new Map([["first-turn", { id: "first-turn", items: [first] }]]),
+  const earlier = { id: "first-message", type: "userMessage", text: "旧问题",
+    messageMetadata: { turnId: "first-turn", messageId: "first-message", editable: false } };
+  const latest = { id: "last-message", type: "userMessage", text: "最后问题",
+    messageMetadata: { turnId: "last-turn", messageId: "last-message", editable: true } };
+  const fakeEl = (tag, className = "", text = "") => {
+    const node = {
+      tagName: tag.toUpperCase(), className, textContent: text, value: "", rows: 0, id: "",
+      hidden: false, disabled: false, readOnly: false, children: [], attrs: {},
+      style: { height: "" },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      removeAttribute(k) { delete this.attrs[k]; },
+      append(...items) { this.children.push(...items); },
+      focus() {},
+    };
+    return node;
+  };
+  let seq = 0;
+  const mutated = [];
+  const context = nodeVm.createContext({
+    nativeConnectionVersion: 1,
+    selectionVersion: 1,
+    selectedId: id,
+    thread: {
+      id,
+      editableMessage: { turnId: "last-turn", messageId: "last-message", editable: true },
+      editHistoryHead: "agy-head-2",
+      messageEditReady: true,
+      requests: [],
+      capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true },
+    },
+    turns: new Map([
+      ["first-turn", { id: "first-turn", items: [earlier] }],
+      ["last-turn", { id: "last-turn", items: [latest] }],
+    ]),
     claudeThreadId: () => false, antigravityThreadId: value => value === id, threadReadOnly: () => false, relatedViewForThread: () => null,
+    antigravityUnsupportedGoalControl: prompt => prompt === "/goal clear" ? "Antigravity 不支持 /goal clear" : "",
     connected: true, busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
     compactionLocked: () => false, isActiveThread: () => false, rememberDraft() {},
-    messageCopyText: item => item.text, randomId: () => "edit-client", closeComposerMenus() {},
-    updateComposer() {}, renderMessages() {},
+    messageCopyText: item => item.text, randomId: () => `edit-client-${++seq}`, closeComposerMenus() {},
+    updateComposer() {}, renderMessages() {}, scheduleMessages() {}, resizeEditorInput() {},
+    currentModelId: () => "", captureReceiptOwner: payload => ({ payload }), beginReceiptActivity: () => () => {},
+    clearSentMessageDisplays() {}, selectThread: async () => {}, loadSidebar: async () => {}, notice() {},
+    reportMutationError() {},
+    mutate: async (action, payload, opts) => { mutated.push({ action, payload, opts }); return { ok: true, edited: true }; },
+    selectedModel: "", selectedEffort: "", session: { capabilities: { queueSendRecovery: true } },
+    element: fakeEl,
+    icon: name => fakeEl("span", `ui-icon ui-icon-${name}`),
+    createButton: ({ label, className }) => fakeEl("button", className, label),
+    $: () => ({ focus() {} }),
   });
-  nodeVm.runInContext(sourceSection("function threadS")
-    + sourceSection("function beginMessageEdit(", "function updateMessageEditor("), context);
-  assert.equal(context.threadSentMessageEditAllowed(id), false);
-  context.beginMessageEdit(id, first);
-  assert.equal(context.editingMessage, null);
+  nodeVm.runInContext(
+    sourceSection("function threadSentMessageEditAllowed(")
+    + sourceSection("function beginMessageEdit(", "function queuedEditSubmittingAction(")
+    + sourceSection("async function submitMessageEdit("),
+    context,
+  );
+  // 1. 仅最后一条可编辑，较早消息不能进入编辑；未就绪或存在阻塞问答请求时拦截。
+  assert.equal(context.threadSentMessageEditAllowed(id), true);
+  context.beginMessageEdit(id, earlier);
+  assert.equal(context.editingMessage, null, "较早轮次不可进入编辑");
+  context.thread.requests = [{ id: "req-1" }];
+  assert.equal(context.threadSentMessageEditAllowed(id), false, "存在待处理审批/问答请求时禁止编辑");
+  context.thread.requests = [];
+  context.thread.messageEditReady = false;
+  assert.equal(context.threadSentMessageEditAllowed(id), false, "非空闲/未就绪状态禁止编辑");
+  context.thread.messageEditReady = true;
+
+  // 2. 进入最后一条消息编辑，按钮行左侧展示“提交会回退本轮已修改的文件”警告提示并建立 aria-describedby 关联。
+  context.beginMessageEdit(id, latest);
+  assert.equal(context.editingMessage?.turnId, "last-turn");
+  assert.equal(context.editingMessage?.historyHead, "agy-head-2");
+  assert.ok(context.editingMessage?.clientUserMessageId, "必须独立生成 clientUserMessageId");
+  const form = context.messageEditor();
+  const actions = form.children[1];
+  assert.equal(actions.className, "message-editor-actions");
+  assert.equal(actions.children[0].className, "message-editor-hint");
+  assert.equal(actions.children[0].hidden, false, "AGY 回退文件提示应在按钮行左侧可见");
+  assert.equal(actions.children[0].children[1].textContent, "提交会回退本轮已修改的文件");
+  assert.equal(context.editingMessage.input.attrs["aria-describedby"], context.editingMessage.hint.id);
+  assert.equal(context.editingMessage.send.attrs["aria-describedby"], context.editingMessage.hint.id);
+  assert.equal(actions.children[2].className, "message-editor-cancel");
+  assert.equal(actions.children[3].className, "message-editor-send");
+
+  // 3. 出现错误或状态提示时，左侧让位于 status 文本并切换 aria-describedby。
+  context.editingMessage.error = "回退失败";
+  context.updateMessageEditor();
+  assert.equal(context.editingMessage.status.hidden, false);
+  assert.equal(context.editingMessage.hint.hidden, true);
+  assert.equal(context.editingMessage.input.attrs["aria-describedby"], context.editingMessage.status.id);
+  context.editingMessage.error = "";
+  context.updateMessageEditor();
+  assert.equal(context.editingMessage.hint.hidden, false);
+  assert.equal(context.editingMessage.input.attrs["aria-describedby"], context.editingMessage.hint.id);
+
+  // 4. 非法 /goal 控制子命令在前端预拦截，不发往后端。
+  context.editingMessage.text = "/goal clear";
+  await context.submitMessageEdit();
+  assert.equal(mutated.length, 0);
+  assert.match(context.editingMessage.error, /不支持 \/goal clear/);
+  context.editingMessage.error = "";
+
+  // 5. editHistoryHead 变化时提前判陈旧拦截，防止提交过期目标。
+  context.thread.editHistoryHead = "agy-head-3";
+  context.updateMessageEditor();
+  assert.equal(context.editingMessage.send.disabled, true, "editHistoryHead 变化后应判陈旧禁用发送");
+  context.thread.editHistoryHead = "agy-head-2";
+  context.editingMessage.text = "修改后的问题";
+  context.updateMessageEditor();
+  assert.equal(context.editingMessage.send.disabled, false);
+
+  // 6. 正常提交携带 historyHead 与 clientUserMessageId；无 editHistoryHead 时仍独立携带 clientUserMessageId。
+  await context.submitMessageEdit();
+  assert.equal(mutated.length, 1);
+  assert.equal(mutated[0].action, "editMessage");
+  assert.equal(mutated[0].payload.historyHead, "agy-head-2");
+  assert.ok(mutated[0].payload.clientUserMessageId);
+
+  // 7. 不回退文件的引擎（如 Codex/Claude）隐藏该提示且移除 aria-describedby。
+  context.thread.editHistoryHead = null;
+  context.beginMessageEdit(id, latest);
+  assert.ok(context.editingMessage.clientUserMessageId, "即使 editHistoryHead 为空也必须生成 clientUserMessageId");
+  context.messageEditor();
+  context.thread.capabilities.messageEditRevertsFiles = false;
+  context.updateMessageEditor();
+  assert.equal(context.editingMessage.hint.hidden, true);
+  assert.equal(context.editingMessage.input.attrs["aria-describedby"], undefined);
+
+  // 8. 视觉与排版契约：始终单行不折行、--warning-text 满足 4.5:1、图标首行等高槽位与 status/hint 字号行高统一。
+  assert.equal(actions.children[0].children[0].className, "message-editor-hint-icon");
+  const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const actionsCss = cssText.match(/\.message-editor-actions\{[^}]*\}/)?.[0] || "";
+  assert.doesNotMatch(actionsCss, /flex-wrap\s*:\s*wrap/, "用户要求编辑框按钮行始终保持单行不折行");
+  assert.match(cssText, /\.message-editor-status\{[^}]*font-size:var\(--control-font-size-sm,\.85714rem\);line-height:1\.45/);
+  assert.match(cssText, /\.message-editor-hint\{[^}]*align-items:flex-start;[^}]*color:var\(--warning-text,var\(--warning\)\);font-size:var\(--control-font-size-sm,\.85714rem\);line-height:1\.45/);
+  assert.match(cssText, /\.message-editor-hint-icon\{[^}]*height:1\.45em/);
+  const themeCtx = nodeVm.createContext({
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem() {} },
+    recordDiagnostic() {},
+    isAndroidContainer: () => false,
+  });
+  const themeApi = nodeVm.runInContext(
+    `(() => {\n${(await loadHarnessAppSource()).moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrast, appearanceContrastRatio, mixColor };\n})()`,
+    themeCtx,
+  );
+  for (const [mode, palette, label] of [
+    ["light", themeApi.appearanceThemes.elver.colors.light, "Elver 浅色"],
+    ["light", themeApi.appearanceThemes.chatgpt.colors.light, "ChatGPT 浅色"],
+    ["light", themeApi.appearanceThemes["vscode-plus"].colors.light, "VS Code Plus 浅色"],
+    ["light", { ...themeApi.appearanceThemes.elver.colors.light, contrast: 100 }, "Elver 浅色 100%"],
+    ["light", { background: "#e5e7eb", foreground: "#1f2328", accent: "#16a34a", contrast: 45 }, "自定义浅灰"],
+    ["dark", themeApi.appearanceThemes.elver.colors.dark, "Elver 深色"],
+  ]) {
+    const colors = themeApi.appearanceThemeColors(mode, palette);
+    const dark = mode === "dark";
+    const c = themeApi.appearanceContrast(mode, palette.contrast);
+    const alpha = Number(Math.min(1, Math.max(0, dark ? .06 + .03 * c : .04 + .03 * c)).toFixed(3));
+    const hoverSolid = themeApi.mixColor(palette.background, palette.foreground, alpha);
+    const ratio = themeApi.appearanceContrastRatio(colors["warning-text"], hoverSolid);
+    assert.ok(ratio >= 4.5, `${label} 下 --warning-text (${colors["warning-text"]}) 在编辑框底色 ${hoverSolid} 对比度应 >= 4.5:1，实测 ${ratio.toFixed(2)}`);
+  }
 });
 
 test("设置 Select 的调试代理只放行固定设置接口，不扩大到任意路径", () => {
@@ -23065,6 +23209,64 @@ test("AGY 迟到的原生拒绝只提示原文一次，不重复查询送达或�
   assert.deepEqual(h.requests.map(r => r.path), ["/api/receipts/send-receipt-1", "/api/read/sendState"]);
 });
 
+test("AGY editMessage 回执 404 时继续走 sendState 自动核对，确认后关闭行内编辑并强刷会话", async () => {
+  const h = claudeSendReceiptHarness(), { context } = h;
+  const id = "antigravity-11111111-1111-4111-8111-111111111111";
+  let canceled = 0, selected = 0, cleared = 0;
+  context.selectedId = id;
+  context.antigravityThreadId = value => value === id;
+  context.editingMessage = { threadId: id, turnId: "t1", messageId: "m1", text: "修改稿" };
+  context.cancelMessageEdit = () => { canceled += 1; context.editingMessage = null; };
+  context.clearSentMessageDisplays = () => { cleared += 1; };
+  context.selectThread = async () => { selected += 1; };
+  context.pending = h.pendingSend("editMessage", id, 6000);
+  const resolving = context.resolvePending();
+  h.requests[0].reject(Object.assign(new Error("not found"), { code: 404 }));
+  await h.settle();
+  assert.equal(h.requests[1].path, "/api/read/sendState", "editMessage 遇 404 必须自动调用 /api/read/sendState 核对");
+  h.answer(1, {
+    threadId: id, clientUserMessageId: "client-1", confirmed: true,
+    deliveryState: "accepted", messageId: "native-edited-msg",
+  });
+  await resolving;
+  assert.equal(context.pending, null);
+  assert.equal(canceled, 1, "核对成功后必须退出行内编辑态");
+  assert.equal(cleared, 1);
+  assert.equal(selected, 1, "核对成功后必须强制重选会话刷新正文");
+
+  // 404 且 sendState 暂未确认时应继续 5 秒轮询，不得静默卡死。
+  const h2 = claudeSendReceiptHarness(), c2 = h2.context;
+  c2.selectedId = id;
+  c2.antigravityThreadId = value => value === id;
+  c2.pending = h2.pendingSend("editMessage", id, 6000);
+  const resolving2 = c2.resolvePending();
+  h2.requests[0].reject(Object.assign(new Error("not found"), { code: 404 }));
+  await h2.settle();
+  h2.answer(1, { threadId: id, clientUserMessageId: "client-1", confirmed: false, deliveryState: "unknown" });
+  await resolving2;
+  assert.equal(c2.pending?.id, "send-receipt-1");
+  assert.deepEqual([...h2.timers.values()].map(timer => timer.delay), [5000]);
+
+  // 超过 3 分钟后展示“放弃等待”，点击后须先退出行内编辑再恢复输入，避免正文无法回填主输入框。
+  c2.pending.receiptState = "unknown";
+  c2.pending.time -= 180000;
+  c2.editingMessage = { threadId: id, turnId: "t1", messageId: "m1", text: "修改稿" };
+  c2.setEditingMessage = value => { c2.editingMessage = value; };
+  c2.scheduleMessages = () => {};
+  c2.confirmAction = async () => true;
+  let editingDuringRecover = "unset";
+  c2.recoverFailedInput = async record => { editingDuringRecover = c2.editingMessage; h2.recovered.push(record); };
+  h2.area.children.length = 0;
+  c2.renderPending();
+  const giveUp = h2.area.children[0].children.find(node => node.label === "放弃等待");
+  assert.ok(giveUp, "AGY editMessage 超时后应提供放弃等待入口");
+  (giveUp.action || giveUp.onClick)();
+  await h2.settle();
+  assert.equal(editingDuringRecover, null, "放弃等待恢复输入前必须先退出行内编辑态");
+  assert.equal(h2.recovered.length, 1);
+  assert.equal(c2.pending, null);
+});
+
 test("A 的送达回执不会出现在 B 的输入框", () => {
   const h = claudeSendReceiptHarness(), { context } = h;
   context.pending = h.pendingSend("send", h.threadId, 6000);
@@ -29538,7 +29740,12 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
     goalComposerRecoveries: new Map(),
     selectedSkills: [],
   });
-  vm.runInContext(sourceSection("const antigravityGoalControlHint =", "function selectGoalCommand("), composerCtx);
+  vm.runInContext(
+    sourceSection("const antigravityGoalControlHint =", "let goalEditorBaseViewport =")
+    + "\n"
+    + sourceSection("function goalComposerReason(", "function selectGoalCommand("),
+    composerCtx,
+  );
   for (const blocked of ["/goal", "/goal clear", "/goal PAUSE", "/goal resume", "/goal edit"]) {
     assert.ok(composerCtx.antigravityUnsupportedGoalControl(blocked), `应拦截 ${blocked}`);
     assert.equal(composerCtx.goalPrefix(blocked), null, `${blocked} 不应被当作有效目标前缀`);

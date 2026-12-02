@@ -21,7 +21,7 @@ impl Antigravity {
         }) {
             return None;
         }
-        Some((source.baseline(false).await?, expected))
+        Some((source.baseline(false, false).await?, expected))
     }
 
     pub(super) async fn deliver_steering(
@@ -159,7 +159,7 @@ impl Antigravity {
         let item_id = format!("{turn_id}-steer-{}", message.id);
         let item = json!({"id":item_id,"clientId":message.id,"type":"userMessage",
             "content":content,"sentAtMs":message.created_at,
-            // 用户确认方案 A（2026-12-01）：Antigravity ACP 暂不支持原生历史回退，消息统一标记不可编辑。
+            // 引导消息不属于单条原始用户末轮，保持不可编辑（仅空闲末轮原始用户消息允许经 `/rewind` 编辑）。
             "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":false}});
         let inserted = {
             let mut saved = self.saved.lock().await;

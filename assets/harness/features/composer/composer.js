@@ -99,7 +99,9 @@ import {
   goalComposerAction, goalComposerPlaceholder,
   goalRecordThreadId, goalVersion, selectedGoal
 } from "../goal/state.js";
-import { editingMessage, queuedEditSubmittingAction, updateMessageEditor } from "../messages/message-edit.js";
+import {
+  editingMessage, queuedEditSubmittingAction, setEditingMessage, updateMessageEditor
+} from "../messages/message-edit.js";
 import { restoreUnfinishedQueuedMessageEdit, submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, queueVersion, queuedEditActions } from "../queue/state.js";
@@ -247,8 +249,8 @@ export function syncPendingFeedbackTimer() {
   if (!session || pageLeaving || document.hidden || !record || !receiptInView(record)
       || record.deviceId !== session.device.id || record.invalid || record.recoveryUnavailable
       || !pendingFeedbackReady(record)
-      || !(["send", "editMessage"].includes(record.action) && claudeThreadId(record.payload?.threadId)
-        || record.action === "send" && antigravityThreadId(record.payload?.threadId))) return;
+      || !(["send", "editMessage"].includes(record.action)
+        && (claudeThreadId(record.payload?.threadId) || antigravityThreadId(record.payload?.threadId)))) return;
   // 只更新已经出现的异常提示上的“放弃等待”按钮，不为正常在途的请求设置界面计时器。
   const remaining = record.time + claudeGiveUpDelayMs - Date.now();
   if (!Number.isFinite(remaining) || remaining <= 0) return;
@@ -557,11 +559,11 @@ export function updateComposer({ followEnd = false } = {}) {
     const pendingGoal = goalComposerAction(pending.action, pending.payload);
     const pendingQueueItem = ["steerQueued", "removeQueued"].includes(pending.action);
     const pendingWithdrawal = pending.action === "withdrawScheduledMessage";
-    // 用户要求（2026-11-25）：Claude 会话的发送/历史编辑与 Antigravity 会话的普通发送由 Harness 自己判定送达结果，
-    // 不再让用户“查回执”或“已人工确认”；页面自动轮询，服务端按原生记录结案。
+    // 用户要求（2026-11-25、2026-12-02 扩展）：Claude 会话的发送/历史编辑与 Antigravity 会话的普通发送/末条消息编辑
+    // 由 Harness 自动判定送达结果，不再让用户“查回执”或“已人工确认”；页面自动轮询，服务端按原生记录结案。
     const claudeMessage = !unavailable && (
-      ["send", "editMessage"].includes(pending.action) && claudeThreadId(pending.payload?.threadId)
-      || pending.action === "send" && antigravityThreadId(pending.payload?.threadId)
+      ["send", "editMessage"].includes(pending.action)
+        && (claudeThreadId(pending.payload?.threadId) || antigravityThreadId(pending.payload?.threadId))
     );
     const box = element("div", "pending-banner", unavailable ? "回执损坏或属于旧授权。请检查原生会话后人工解除锁定，不会自动重发。"
       : claudeMessage ? "正在确认消息送达，确认后会自动更新，无需操作。"
@@ -612,8 +614,15 @@ export function updateComposer({ followEnd = false } = {}) {
           const current = pending;
           if (!await confirmAction("放弃等待送达结果", "等待较久仍无法确认这条消息是否送达。放弃后内容会恢复到输入框，不会自动重发；"
               + "如果它其实已经送达，再次发送会重复。", "放弃并恢复输入", true) || pending !== current) return;
+          const previousEdit = current.action === "editMessage"
+            && editingMessage?.threadId === current.payload?.threadId ? editingMessage : null;
+          if (previousEdit) setEditingMessage(null);
           try { await recoverFailedInput(current); }
-          catch (error) { notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true); return; }
+          catch (error) {
+            if (previousEdit) setEditingMessage(previousEdit);
+            notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true); return;
+          }
+          if (previousEdit) scheduleMessages();
           if (pending === current) savePending(null);
           updateComposer();
         },

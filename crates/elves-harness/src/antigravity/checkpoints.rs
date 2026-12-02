@@ -46,6 +46,19 @@ impl Origin {
         self.pending_duration = None;
     }
 
+    /// 官方 `/rewind` 后新派发的 `USER_INPUT` 会复用被回退轮次的 `step_index`；
+    /// 同步回卷检查点去重水位与归属锚点，防止后续新产生的检查点因 `step <= old_last_checkpoint` 被静默丢弃。
+    pub fn rewind_to(&mut self, step: u64, latest_checkpoint_step: Option<u64>) {
+        if self.owner.as_ref().is_some_and(|owner| owner.step >= step) {
+            self.owner = None;
+        }
+        self.manual = false;
+        self.last_checkpoint = latest_checkpoint_step;
+        self.last_model = None;
+        self.pending_model = None;
+        self.pending_duration = None;
+    }
+
     pub fn observe(&mut self, row: &Value) -> Option<Boundary> {
         if row["type"] == "ERROR_MESSAGE"
             || matches!(row["status"].as_str(), Some("ERROR" | "INVALID"))

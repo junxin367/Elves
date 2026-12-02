@@ -2,6 +2,7 @@
 
 import { createButton } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
+import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import {
   closeComposerMenus, loadSidebar, mutate, renderMessages, scheduleMessages, selectThread,
@@ -21,8 +22,9 @@ import { beginReceiptActivity, captureReceiptOwner } from "../conversation/recei
 import { messageCopyText } from "./user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
 import { editingQueuedMessage, queuedActionBusy } from "../queue/state.js";
+import { antigravityUnsupportedGoalControl } from "../goal/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
-import { isActiveThread, threadReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isActiveThread, threadReadOnly } from "../session/capabilities.js";
 
 export let editingMessage = null;
 export function setEditingMessage(value) { return editingMessage = value; }
@@ -33,11 +35,15 @@ export function beginMessageEdit(threadId, item) {
       || !connected || busy || stopping || pending || compactionLocked() || isActiveThread()) return;
   if (editingMessage || editingQueuedMessage) { (editingMessage?.input || $("#prompt")).focus(); return; }
   rememberDraft();
+  const text = messageCopyText(item);
+  const needsClientId = thread.capabilities?.messageEditHistory === true
+    || session?.capabilities?.queueSendRecovery === true
+    || antigravityThreadId(threadId) || claudeThreadId(threadId);
   editingMessage = {
     threadId, turnId: metadata.turnId, messageId: metadata.messageId,
-    text: messageCopyText(item), error: "",
-    ...(thread.capabilities?.messageEditHistory === true
-      ? { historyHead: thread.editHistoryHead, clientUserMessageId: randomId() } : {})
+    text, originalText: text, error: "",
+    ...(thread.editHistoryHead ? { historyHead: thread.editHistoryHead } : {}),
+    ...(needsClientId ? { clientUserMessageId: randomId() } : {})
   };
   closeComposerMenus(); updateComposer(); renderMessages();
   editingMessage.input?.focus({ preventScroll: true });
@@ -54,8 +60,9 @@ function messageEditStale(edit) {
     const item = turns.get(edit.turnId)?.items?.find(item => item.id === edit.messageId && item.type === "userMessage");
     return !edit.historyHead || edit.historyHead !== thread.editHistoryHead || item?.messageMetadata?.editable !== true;
   }
-  return Object.hasOwn(thread || {}, "editableMessage")
-    && (thread.editableMessage?.turnId !== edit.turnId || thread.editableMessage?.messageId !== edit.messageId);
+  return (Object.hasOwn(thread || {}, "editableMessage")
+      && (thread.editableMessage?.turnId !== edit.turnId || thread.editableMessage?.messageId !== edit.messageId))
+    || Boolean(edit.historyHead && thread?.editHistoryHead && edit.historyHead !== thread.editHistoryHead);
 }
 export function updateMessageEditor({ followEnd = false } = {}) {
   const edit = editingMessage;
@@ -76,6 +83,20 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     || (unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
       : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : "");
   edit.status.hidden = !edit.status.textContent;
+  // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
+  // 服务端声明 messageEditRevertsFiles: true），须在编辑框按钮行左侧明确提示；存在状态/错误提示时让位于状态文本。
+  if (edit.hint) {
+    edit.hint.hidden = thread?.capabilities?.messageEditRevertsFiles !== true || !!edit.status.textContent;
+  }
+  // 无障碍关联：仅在提示或状态可见时通过 aria-describedby 指向当前可见节点，确保键盘/读屏提交前可感知文件回退风险。
+  const describedBy = !edit.status.hidden && edit.status.id
+    ? edit.status.id
+    : edit.hint && !edit.hint.hidden && edit.hint.id
+      ? edit.hint.id : "";
+  for (const control of [edit.input, edit.send]) {
+    if (describedBy) control.setAttribute("aria-describedby", describedBy);
+    else control.removeAttribute("aria-describedby");
+  }
 }
 export function messageEditor() {
   const edit = editingMessage;
@@ -93,10 +114,19 @@ export function messageEditor() {
       type: "submit", className: "message-editor-send",
     });
     const actions = element("div", "message-editor-actions");
+    // 用户要求（2026-12-02）：当所对接引擎编辑提交会回退工作区文件时，在按钮行左侧给出明确提示；
+    // Codex/Claude 等不回退文件的引擎默认隐藏该节点，保持原有简洁布局。
+    // 图标由独立首行等高容器 .message-editor-hint-icon 承载，不给 .ui-icon 自身加边距（遵循 DESIGN.md 第 12.1 条）。
+    const hint = element("small", "message-editor-hint");
+    hint.id = `message-editor-hint-${randomId()}`;
+    const hintIcon = element("span", "message-editor-hint-icon");
+    hintIcon.append(icon("warning"));
+    hint.append(hintIcon, element("span", "", "提交会回退本轮已修改的文件"));
+    hint.hidden = true;
     const status = element("small", "message-editor-status error-text");
+    status.id = `message-editor-status-${randomId()}`;
     status.setAttribute("role", "status"); status.hidden = true;
-    actions.append(status, cancel, send);
-    // 用户要求编辑框不显示历史回退提示；提交和取消仍沿用原有历史与工作区文件边界。
+    actions.append(hint, status, cancel, send);
     form.append(input, actions);
     form.onsubmit = event => { event.preventDefault(); void submitMessageEdit(); };
     // 历史消息编辑与主输入框共用滚动约束：实际输入才跟随末尾，状态刷新及撤销不改变阅读位置。
@@ -111,7 +141,7 @@ export function messageEditor() {
         event.preventDefault(); void submitMessageEdit();
       }
     };
-    Object.assign(edit, { form, input, send, cancel, status });
+    Object.assign(edit, { form, input, send, cancel, status, hint });
   }
   updateMessageEditor();
   return edit.form;
@@ -135,6 +165,14 @@ async function submitMessageEdit() {
   }
   const prompt = edit.text.trim(), version = selectionVersion;
   if (!prompt) { notice("请输入修改后的消息"); return; }
+  const agyGoalControlError = antigravityThreadId(edit.threadId)
+    && typeof antigravityUnsupportedGoalControl === "function"
+    ? antigravityUnsupportedGoalControl(prompt) : "";
+  if (agyGoalControlError) {
+    edit.error = agyGoalControlError;
+    updateMessageEditor();
+    return;
+  }
   const model = selectedModel || (selectedEffort ? currentModelId() : ""), reasoningEffort = selectedEffort;
   const modelSettingsSupported = thread.capabilities?.messageEditModelSettings === true
     || session.capabilities?.messageEditModelSettings === true;
@@ -152,7 +190,8 @@ async function submitMessageEdit() {
       throw new Error("会话状态已变化，请重新核对后编辑");
     await mutate("editMessage", {
       threadId: edit.threadId, turnId: edit.turnId, messageId: edit.messageId, prompt,
-      ...(edit.historyHead ? { historyHead: edit.historyHead, clientUserMessageId: edit.clientUserMessageId } : {}),
+      ...(edit.historyHead ? { historyHead: edit.historyHead } : {}),
+      ...(edit.clientUserMessageId ? { clientUserMessageId: edit.clientUserMessageId } : {}),
       ...(modelSettingsSupported && model ? { model } : {}),
       ...(modelSettingsSupported && reasoningEffort ? { reasoningEffort } : {})
     }, { reliable: true });

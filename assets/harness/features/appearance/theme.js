@@ -468,6 +468,7 @@ export function appearanceThemeColors(theme, palette) {
   const settingsSurfaces = [background, card, surfaces["composer-bg"], surfaces["composer-hover"], surfaces["control-bg"]];
   // 与 appearanceTextColors / appearanceAlphaColor 的侧栏选中层同步，以实际三位 alpha 合成底色。
   const sidebarHighlight = Number(Math.min(1, Math.max(0, dark ? .06 + .03 * contrast : .04 + .03 * contrast)).toFixed(3));
+  const hoverSolid = mixColor(background, foreground, sidebarHighlight);
   const sessionStatusSurfaces = [side, background, surfaces["control-bg"], mixColor(side, foreground, sidebarHighlight)];
   const buttons = {};
   // 与 style.css 的审批/设置卡片及管理页的 card/popover 表面对齐；不改变发送、危险、强调按钮和无自定义色主题。
@@ -509,6 +510,9 @@ export function appearanceThemeColors(theme, palette) {
     // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、定时蓝紫、后台青绿。
     // 不改已认可的执行圈、未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
     warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
+    // 用户确认（2026-12-02）：小号警告文字（如编辑框“提交会回退本轮已修改的文件”）须满足 DESIGN.md 4.5:1 对比度，
+    // 在浅色/自定义主题下同时按 side、background、control-bg 与编辑框 hover 实底色校验，深色保持 #f4bb4f。
+    "warning-text": appearanceSettingsStroke(dark ? "#f4bb4f" : "#8a5000", [side, background, surfaces["control-bg"], hoverSolid], 4.5),
     ...Object.fromEntries(Object.entries({
       occupied: dark ? "#d68abb" : "#9f4f84",
       reply: dark ? "#e6e8ed" : "#626b77",

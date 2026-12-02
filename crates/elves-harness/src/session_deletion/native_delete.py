@@ -240,8 +240,16 @@ def agy_rows(root):
     return rows, databases
 
 
-def prepare(backend, root, sid, check_idle=True):
+def prepare(backend, root, sid, check_idle=True, extra_ids=None):
     identity(sid)
+    normalized_extras = []
+    if backend == "antigravity" and extra_ids:
+        require(isinstance(extra_ids, list) and len(extra_ids) <= LIMIT, "删除目标数量无效")
+        for extra in extra_ids:
+            identity(extra)
+            if extra != sid and extra not in normalized_extras:
+                normalized_extras.append(extra)
+        normalized_extras.sort()
     paths, indexes, ids, busy_ids = [], [], [sid], []
     if backend == "claude":
         projects = safe(root, "projects")
@@ -259,6 +267,25 @@ def prepare(backend, root, sid, check_idle=True):
     else:
         rows, databases = agy_rows(root)
         require(sid in rows, "缺少原生会话索引，无法核对关联子会话")
+        # 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划；
+        # 若旧原生会话已从外部删除且磁盘无残留文件则跳过，有残留却缺索引则拒绝删除。
+        for extra in normalized_extras:
+            if extra in rows:
+                if extra not in ids:
+                    require(len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
+                    ids.append(extra)
+            else:
+                residual = any(
+                    safe(root, product + tail).exists()
+                    for product in PRODUCTS
+                    for tail in (
+                        "/conversations/" + extra + ".db",
+                        "/conversations/" + extra + ".pb",
+                        "/brain/" + extra,
+                        "/annotations/" + extra + ".pbtxt",
+                    )
+                )
+                require(not residual, "被替代的旧原生会话缺少索引，无法确认状态，本次未删除")
         for current in ids:
             for child, copies in sorted(rows.items()):
                 if any(row["parent"] == current for row in copies):
@@ -301,6 +328,8 @@ def prepare(backend, root, sid, check_idle=True):
                     indexes.append({"path": str(path.relative_to(root)), "kind": kind})
     plan = {"backend": backend, "root": str(root), "ids": ids, "paths": paths,
             "indexes": indexes, "databases": databases, "files": {}, "directories": [], "busyIds": busy_ids}
+    if normalized_extras:
+        plan["extraIds"] = normalized_extras
     for relative in paths:
         path = safe(root, relative)
         if not path.exists():
@@ -388,7 +417,7 @@ def verify(root, plan):
 
 
 def execute(root, plan, progress, executable=None):
-    current = prepare(plan["backend"], root, plan["ids"][0])
+    current = prepare(plan["backend"], root, plan["ids"][0], True, plan.get("extraIds") or [])
     require(current == plan, "删除前会话数据已变化，本次未删除")
     holders(root, plan, executable)
     with contextlib.ExitStack() as stack:
@@ -483,12 +512,25 @@ def main():
                     if backend == "claude" else Path.home() / ".gemini").resolve()
         require(root.is_dir(), "原生会话目录不存在，未删除")
         if request["action"] in ("prepare", "discover"):
-            plan = prepare(backend, root, request["nativeId"], request["action"] == "prepare")
+            plan = prepare(
+                backend,
+                root,
+                request["nativeId"],
+                request["action"] == "prepare",
+                request.get("extraNativeIds") or [],
+            )
             print(json.dumps({"ok": True, "plan": plan}))
             return
         plan = request["plan"]
         require(plan["backend"] == backend and Path(plan["root"]) == root, "原生会话所属环境已变化")
-        require(0 < len(plan["ids"]) <= LIMIT and all(identity(sid) for sid in plan["ids"]), '原生会话清理条件未满足')
+        extra_ids = plan.get("extraIds") or []
+        require(isinstance(extra_ids, list) and len(extra_ids) <= LIMIT, "删除目标数量无效")
+        require(
+            0 < len(plan["ids"]) <= LIMIT
+            and all(identity(sid) for sid in plan["ids"])
+            and all(identity(sid) for sid in extra_ids),
+            '原生会话清理条件未满足',
+        )
         if request["action"] == "verify":
             print(json.dumps({"ok": True, "deleted": verify(root, plan)}))
             return
