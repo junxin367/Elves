@@ -29933,3 +29933,274 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
   assert.match(historySource, /!Object\.hasOwn\(latest, "backgroundTaskItems"\)/);
 });
 
+test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次、按压期延后后台重绘并释放补绘、整行消除右侧死区", async () => {
+  const { button: realDomButton } = await import("../assets/harness/ui/dom.js");
+  const disk = storage();
+  class EventNode {
+    constructor(tag, className = "", text = "") {
+      Object.assign(this, {
+        tag, tagName: tag.toUpperCase(), nodeType: 1, className, ownText: text ?? "", children: [],
+        attributes: new Map(), dataset: {}, style: {}, disabled: false, hidden: false,
+        isConnected: true, scrollTop: 0, parentElement: null, parentNode: null,
+        _listeners: [], _onclick: null
+      });
+      this.classList = {
+        contains: name => this.className.split(/\s+/).includes(name),
+        add: (...names) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+        remove: (...names) => { this.className = this.className.split(/\s+/).filter(n => n && !names.includes(n)).join(" "); },
+        toggle: (name, on) => (on ?? !this.classList.contains(name)) ? this.classList.add(name) : this.classList.remove(name),
+      };
+    }
+    get textContent() { return this.ownText + this.children.map(c => c.textContent).join(""); }
+    set textContent(v) { this.ownText = v ?? ""; this.children = []; }
+    set onclick(fn) { this._onclick = fn; }
+    get onclick() { return this._onclick; }
+    addEventListener(type, fn, opts) {
+      if (typeof fn !== "function") return;
+      const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
+      const signal = typeof opts === "object" ? opts?.signal : null;
+      if (signal?.aborted) return;
+      const entry = { type, fn, capture };
+      this._listeners.push(entry);
+      signal?.addEventListener("abort", () => {
+        const idx = this._listeners.indexOf(entry);
+        if (idx >= 0) this._listeners.splice(idx, 1);
+      }, { once: true });
+    }
+    dispatch(type, init = {}) {
+      const event = { type, target: this, isPrimary: true, button: 0, pointerId: 1, ...init };
+      const path = [];
+      for (let cur = this; cur; cur = cur.parentElement) path.push(cur);
+      for (let i = path.length - 1; i >= 0; i--) {
+        for (const entry of [...path[i]._listeners]) {
+          if (entry.type === type && entry.capture) entry.fn.call(path[i], event);
+        }
+      }
+      for (let i = 0; i < path.length; i++) {
+        for (const entry of [...path[i]._listeners]) {
+          if (entry.type === type && !entry.capture) entry.fn.call(path[i], event);
+        }
+        if (type === "click" && typeof path[i]._onclick === "function") path[i]._onclick.call(path[i], event);
+      }
+    }
+    click() { this.dispatch("click"); }
+    append(...items) {
+      for (const child of items) {
+        if (child.parentElement && child.parentElement !== this) child.parentElement.removeChild(child);
+        child.parentElement = child.parentNode = this;
+        this.children.push(child);
+      }
+    }
+    insertBefore(child, ref) {
+      if (child.parentElement) {
+        const oldIdx = child.parentElement.children.indexOf(child);
+        if (oldIdx >= 0) child.parentElement.children.splice(oldIdx, 1);
+      }
+      child.parentElement = child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentElement = child.parentNode = null;
+      }
+      return child;
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    replaceChildren(...items) {
+      for (const c of [...this.children]) this.removeChild(c);
+      this.ownText = "";
+      this.append(...items);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    contains(node) { return this === node || this.children.some(c => c.contains(node)); }
+    matches(selector) {
+      return selector.split(",").some(part => {
+        const s = part.trim();
+        if (s === "*") return true;
+        if (s.startsWith(".")) return s.slice(1).split(".").every(n => this.classList.contains(n));
+        if (s.startsWith("#")) return this.id === s.slice(1);
+        return this.tag === s;
+      });
+    }
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; }
+    querySelectorAll(selector) {
+      const out = [];
+      for (const c of this.children) {
+        if (c.matches(selector)) out.push(c);
+        out.push(...c.querySelectorAll(selector));
+      }
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    focus() { document.activeElement = this; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 200, bottom: 48, width: 200, height: 48 }; }
+  }
+
+  const element = (tag, className, text) => new EventNode(tag, className, text);
+  const root = element("div", "sidebar-content"); root.id = "sidebar-content";
+  const controls = new Map([
+    ["#sidebar-content", root],
+    ["#sidebar-view-toggle", element("button")],
+    ["#project-select", element("select")],
+  ]);
+  const document = {
+    body: element("body"),
+    createElement: tag => new EventNode(tag),
+    getElementById: id => [document.body, ...document.body.querySelectorAll("*")].find(n => n.id === id) || null
+  };
+  document.body.append(root); document.activeElement = document.body;
+  const win = new EventNode("window");
+  const prevDoc = globalThis.document;
+  globalThis.document = document;
+  try {
+    const now = Date.now();
+    const t1 = { id: "t1", title: "会话一", backend: "codex", instanceId: "codex:local", projectId: "p1", createdAt: now - 5000, updatedAt: now - 1000 };
+    const t2 = { id: "t2", title: "会话二", backend: "codex", instanceId: "codex:local", projectId: "p1", createdAt: now - 4000, updatedAt: now - 2000 };
+    const t3 = { id: "t3", title: "会话三", backend: "codex", instanceId: "codex:local", projectId: "p1", createdAt: now - 3000, updatedAt: now - 3000 };
+    const p1 = { id: "p1", name: "项目一", cwd: "E:/repo", pinned: false, threads: [t1, t2, t3] };
+    const selectedCalls = [];
+    const loadCalls = [];
+    const timers = new Map();
+    let nextTimerId = 1;
+    const context = vm.createContext({
+      document, window: win, AbortController, element, Date, Set, Map, JSON,
+      setTimeout: (fn, delay) => { const id = nextTimerId++; timers.set(id, { fn, delay }); return id; },
+      clearTimeout: id => { timers.delete(id); },
+      selectedId: "t1", thread: { id: "t1" }, sidebarBusy: false,
+      session: { device: { id: "device-a", createdAtMs: 1 }, readOnly: false },
+      sidebar: {
+        recent: [t1, t2, t3], pinnedThreads: [], projects: [p1], nextCursor: "cursor-2",
+        recentPriorityIds: [], recentPriorityClearableIds: [],
+        preferences: { mode: "project", chats: "updated_at", pinned: "manual", projects: "manual" }
+      },
+      sidebarFilters: { mode: null, chats: null, pinned: null, projects: null, showPinned: false },
+      sidebarPreferenceScope: '["device-a",1]',
+      sidebarPreferenceStore: createSidebarPreferenceStore({ storage: disk }), connected: true,
+      privateInputScope: value => value?.device ? JSON.stringify([value.device.id, value.device.createdAtMs]) : null,
+      $: selector => controls.get(selector),
+      icon: name => { const n = element("span", "ui-icon"); n.dataset.icon = name; return n; },
+      // 直接使用生产 ui/dom.js 的 button()（内部调用 addEventListener("click", action)），确保真实事件双触发语义被校验。
+      button: realDomButton,
+      renderSessionFilter() {}, syncSideThreadUnread() {}, syncClientUnreadBadge() {}, filterDeletedSidebar() {},
+      filterSideThreadSidebar() {}, setSelectOptions() {}, changeCreationProject() {}, newChatProjectOptions: () => [],
+      restoreSidebarPreferences() {}, appearance: { projectThreadLimit: 5 }, search: "",
+      sessionTypeVisible: () => true, projectTypeVisible: () => true, collapsed: new Set(),
+      collapsedSidebarSections: new Set(), projectVisibleThreadCounts: new Map(), recentLimit: 40,
+      threadDeletions: new Map(), threadDeletionKey: id => `dev:${id}`, threadDeletionChecks: new Set(),
+      threadDeletionConflict: () => false, independentThreadWindowAvailable: () => false, threadOpenInMenu: () => [],
+      threadMenuOptions: () => [{ value: "rename", label: "重命名" }],
+      projectMenuOptions: () => [{ value: "newChat", label: "在此项目新建会话" }],
+      bindSidebarRowMenu() {},
+      rowMenu: (id, label, options) => Object.assign(element("button", "row-menu-button"), { id, title: label, menuOptions: options }),
+      priorityClearRequest: null, enabledInstanceIds: () => ["codex:local"],
+      loadSidebar: async cursor => { loadCalls.push(cursor); },
+      activePopup: null, fitPopup() {}, renderPopup() {}, closePopup() {}, togglePopup() {}, openPopup() {},
+      claudeThreadId: () => false, antigravityThreadId: () => false, threadReadOnly: () => false,
+      selectThread: async id => { selectedCalls.push(id); context.selectedId = id; context.thread = { id }; context.renderSidebar(); },
+      startNewChat() {}, changeSidebar() {}, notice() {}, markVisibleThreadRead() {}, syncWorkspaceSidePanelState() {},
+    });
+    vm.runInContext([
+      sidebarPreferenceSource,
+      sourceSection("function sidebarThreadActive(", "function clientUnreadThreadCount("),
+      sourceSection("function sidebarTimestamp(", "function markSidebarThreadReadLocally("),
+      sourceSection("function scheduledTimeLabel("),
+      sourceSection("function sidebarAttentionState("),
+      sourceSection("function captureSidebarPopup(", "function renderSidebar("),
+      sourceSection("function renderSidebar("),
+    ].join("\n"), context);
+
+    // 1) 经过多次重绘（触发节点复用）后，真实 EventTarget 语义下每个复用按钮点击均只执行一次。
+    context.renderSidebar();
+    context.renderSidebar();
+    const t2Link = root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t2").querySelector(".thread-link");
+    t2Link.click();
+    assert.deepEqual(selectedCalls, ["t2"], "复用后的会话行点击必须仅触发一次 selectThread");
+
+    const sectionToggle = root.querySelector(".section-toggle");
+    assert.equal(sectionToggle.getAttribute("aria-expanded"), "true");
+    sectionToggle.click();
+    assert.equal(sectionToggle.getAttribute("aria-expanded"), "false", "复用后的分组折叠按钮单击必须成功收起而非双触发抵消");
+    sectionToggle.click();
+    assert.equal(sectionToggle.getAttribute("aria-expanded"), "true", "再次单击必须展开分组");
+
+    const projectToggle = root.querySelector(".project-title");
+    assert.equal(projectToggle.getAttribute("aria-expanded"), "true");
+    projectToggle.click();
+    assert.equal(projectToggle.getAttribute("aria-expanded"), "false", "复用后的项目折叠按钮单击必须成功收起而非双触发抵消");
+    projectToggle.click();
+    assert.equal(projectToggle.getAttribute("aria-expanded"), "true");
+
+    const loadMore = root.querySelector(".load-more");
+    loadMore.click();
+    assert.deepEqual(loadCalls, ["cursor-2"], "复用后的加载更多按钮单击必须仅触发一次 loadSidebar");
+
+    // 2) 指针按压行期间后台 renderSidebar() 不得改写 DOM 顺序；click 命中后立即解锁并完成切换。
+    selectedCalls.length = 0;
+    const t3Link = root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t3").querySelector(".thread-link");
+    t3Link.dispatch("pointerdown", { pointerId: 7, button: 0 });
+    // 模拟按压瞬间后台刷新把 t3 标题改名并把 t3 挪到最前
+    t3.title = "会话三（后台更新）";
+    p1.threads = [t3, t1, t2];
+    context.renderSidebar();
+    assert.deepEqual(
+      root.querySelectorAll(".thread-row").map(n => n.dataset.threadId),
+      ["t1", "t2", "t3"],
+      "按压期间后台 renderSidebar() 必须延后，不得在 mouseup 前移动行导致浏览器吞掉 click",
+    );
+    win.dispatch("pointerup", { pointerId: 7 });
+    // pointerup 当帧尚未进入下一次宏任务，DOM 仍稳定以保护同步 click 派发
+    assert.deepEqual(root.querySelectorAll(".thread-row").map(n => n.dataset.threadId), ["t1", "t2", "t3"]);
+    t3Link.click();
+    assert.deepEqual(selectedCalls, ["t3"], "click 须稳定命中原节点并切换会话");
+    assert.deepEqual(
+      root.querySelectorAll(".thread-row").map(n => n.dataset.threadId),
+      ["t3", "t1", "t2"],
+      "click 解锁后触发的 renderSidebar 须同步呈现最新后台顺序",
+    );
+    assert.equal(t3Link.querySelector(".thread-label").textContent, "会话三（后台更新）");
+
+    // 3) 按压后拖出释放（未产生 click）时，下一宏任务补绘须自动落盘后台更新。
+    t1.title = "会话一（拖出释放后补绘）";
+    p1.threads = [t1, t3, t2];
+    t3Link.dispatch("pointerdown", { pointerId: 8, button: 0 });
+    context.renderSidebar();
+    assert.deepEqual(root.querySelectorAll(".thread-row").map(n => n.dataset.threadId), ["t3", "t1", "t2"]);
+    win.dispatch("pointerup", { pointerId: 8 });
+    for (const [id, entry] of [...timers]) {
+      if (entry.delay === 0) { timers.delete(id); entry.fn(); }
+    }
+    assert.deepEqual(
+      root.querySelectorAll(".thread-row").map(n => n.dataset.threadId),
+      ["t1", "t3", "t2"],
+      "无 click 的 pointerup 释放后须在下一宏任务补绘延后的后台侧栏更新",
+    );
+
+    // 4) 右键（button === 2）按压不得阻塞侧栏重绘。
+    t2.title = "会话二（右键不阻塞）";
+    t3Link.dispatch("pointerdown", { pointerId: 9, button: 2 });
+    context.renderSidebar();
+    assert.equal(
+      root.querySelectorAll(".thread-row").find(n => n.dataset.threadId === "t2").querySelector(".thread-label").textContent,
+      "会话二（右键不阻塞）",
+    );
+
+    // 5) CSS 契约：.thread-link 横跨整行两列并按右侧列宽预留内边距，消除右侧 34px/42px 点击死区。
+    const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+    assert.match(css, /\.thread-row\{--thread-row-action-width:34px;display:grid;grid-template-columns:minmax\(0,1fr\) var\(--thread-row-action-width\)/);
+    assert.match(css, /\.thread-row>\.thread-link\{grid-area:1\/1\/2\/-1;align-self:stretch;position:relative;z-index:0\}/);
+    assert.match(css, /\.thread-row>\.thread-state\{z-index:1;pointer-events:none\}/);
+    assert.match(css, /\.thread-row>\.row-menu-button\{z-index:2\}/);
+    assert.match(css, /\.thread-link\{min-height:32px;padding:4px calc\(var\(--thread-row-action-width,34px\) \+ 8px\) 4px 8px;/);
+    assert.match(css, /\.thread-row-recent>\.thread-link\{min-height:48px;padding:6px calc\(var\(--thread-row-action-width,34px\) \+ 8px\) 6px 8px;/);
+    assert.match(css, /@media\(hover:none\),\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.thread-row\{--thread-row-action-width:42px;/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

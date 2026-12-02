@@ -305,6 +305,96 @@ export function renderSidebar() {
   syncSideThreadUnread();
   const root = $("#sidebar-content");
   if (!root || !sidebar) return;
+  // 点击会话行或分组头期间（pointerdown 至 pointerup/click）若后台 SSE、轮询或切回窗口触发 renderSidebar()
+  // 引起上方行增删位移或节点搬运，浏览器会把 click 派发给公共祖先而吞掉切换点击；
+  // 在 #sidebar-content 上安装一次性按压守卫，按压期延后后台重绘，并在释放后下一宏任务补绘（click 命中后立即解锁）。
+  let pressGuard = root._sidebarPressGuard;
+  if (!pressGuard && typeof root.addEventListener === "function"
+      && typeof window !== "undefined" && typeof window.addEventListener === "function"
+      && typeof setTimeout === "function" && typeof clearTimeout === "function") {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const listenerOpts = (capture = false) => controller
+      ? (capture ? { capture: true, signal: controller.signal } : { signal: controller.signal })
+      : capture;
+    pressGuard = {
+      active: false,
+      pointerId: null,
+      deferred: false,
+      safetyTimer: null,
+      flushTimer: null,
+      dispose() {
+        clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
+        clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
+        pressGuard.active = false; pressGuard.pointerId = null; pressGuard.deferred = false;
+        controller?.abort();
+      }
+    };
+    const clearTimers = () => {
+      clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
+      clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
+    };
+    const flushDeferred = () => {
+      clearTimers();
+      pressGuard.active = false;
+      pressGuard.pointerId = null;
+      if (!root.isConnected) { pressGuard.dispose(); return; }
+      if (!pressGuard.deferred) return;
+      pressGuard.deferred = false;
+      renderSidebar();
+    };
+    const scheduleFlush = () => {
+      if (!pressGuard.active) return;
+      clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
+      clearTimeout(pressGuard.flushTimer);
+      // 必须延后到下一个宏任务补绘，保证同一输入任务内的 pointerup -> mouseup -> click 完整落回原节点。
+      pressGuard.flushTimer = setTimeout(flushDeferred, 0);
+    };
+    root.addEventListener("pointerdown", event => {
+      if (!root.isConnected) { pressGuard.dispose(); return; }
+      if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
+      const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+      if (!target?.closest?.(".thread-row, .project-header, .section-label, .load-more")) return;
+      clearTimers();
+      pressGuard.active = true;
+      pressGuard.pointerId = event.pointerId ?? null;
+      // 兜底 1500ms 自动释放，防止极端情况丢失 pointerup/cancel/blur 导致侧栏长期停更。
+      pressGuard.safetyTimer = setTimeout(flushDeferred, 1500);
+    }, listenerOpts(true));
+    root.addEventListener("click", () => {
+      if (!root.isConnected) { pressGuard.dispose(); return; }
+      // click 已落入侧栏：立即释放按压锁，让本次点击触发的 selectThread/折叠等同步 renderSidebar 立即生效。
+      if (pressGuard.active) {
+        clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
+        pressGuard.active = false;
+        pressGuard.pointerId = null;
+      }
+    }, listenerOpts(true));
+    const onPointerRelease = event => {
+      if (!root.isConnected) { pressGuard.dispose(); return; }
+      if (!pressGuard.active) return;
+      if (pressGuard.pointerId != null && event.pointerId != null && event.pointerId !== pressGuard.pointerId) return;
+      scheduleFlush();
+    };
+    window.addEventListener("pointerup", onPointerRelease, listenerOpts(true));
+    window.addEventListener("pointercancel", onPointerRelease, listenerOpts(true));
+    window.addEventListener("blur", () => {
+      if (!root.isConnected) { pressGuard.dispose(); return; }
+      if (pressGuard.active) scheduleFlush();
+    }, listenerOpts(false));
+    root._sidebarPressGuard = pressGuard;
+  }
+  if (pressGuard?.active) {
+    if (!root.isConnected) {
+      pressGuard.dispose();
+    } else {
+      pressGuard.deferred = true;
+      return;
+    }
+  }
+  if (pressGuard) {
+    pressGuard.deferred = false;
+    clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
+  }
   // 用户要求当前主会话收到审批或问答立即提醒；正文里的新请求优先于尚未刷新的目录快照，所以选中会话只借用 thread.requests。
   // 执行与未读必须以侧栏条目为准：它随 turn/started、turn/completed、readState 事件和已读回执实时更新，
   // 而 thread.priority 只是上一次读取会话详情时的快照，不会跟着更新。用户要求进入会话后蓝点立即消失、
@@ -360,15 +450,16 @@ export function renderSidebar() {
     usedLoadMores.add(key);
     let node = domCache.loadMores.get(key);
     if (!node) {
-      node = button(label, label, action, className);
+      // 复用按钮创建时传空回调、统一由 onclick 持有可变动作，避免与 ui/dom.js 的 addEventListener("click") 叠加双触发。
+      node = button(label, label, () => {}, className);
       domCache.loadMores.set(key, node);
     } else {
       if (node.textContent !== label) node.textContent = label;
       if (node.title !== label) node.title = label;
       if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
       if (node.className !== className) node.className = className;
-      node.onclick = action;
     }
+    node.onclick = action;
     return node;
   };
   const reuseEmpty = (key, tag, className, text) => {
@@ -435,10 +526,12 @@ export function renderSidebar() {
     const backend = item.backend === "claude" || claudeThreadId(item.id) ? "claude"
       : item.backend === "antigravity" || antigravityThreadId(item.id) ? "antigravity" : "codex";
     const projectName = recentView ? threadProjectName(item) : "";
+    const openRow = () => void openThread(item).catch(error => notice(error.message, true));
     if (!entry) {
       const container = element("div", nextRowClass);
       container.dataset.threadId = item.id;
-      const title = button(item.title, item.title, () => void openThread(item).catch(error => notice(error.message, true)), "thread-link");
+      // 复用行统一由 title.onclick 持有最新点击动作，避免与 ui/dom.js 的 addEventListener("click") 叠加触发两次 selectThread。
+      const title = button(item.title, item.title, () => {}, "thread-link");
       title.id = domId("thread", rowKey);
       entry = {
         container, title, readOnly, recentView: null, backend: null,
@@ -448,9 +541,9 @@ export function renderSidebar() {
     } else {
       if (entry.container.className !== nextRowClass) entry.container.className = nextRowClass;
       entry.container.dataset.threadId = item.id;
-      entry.title.onclick = () => void openThread(item).catch(error => notice(error.message, true));
       if (entry.title.getAttribute("aria-label") !== item.title) entry.title.setAttribute("aria-label", item.title);
     }
+    entry.title.onclick = openRow;
     const { container, title } = entry;
     if (entry.recentView !== recentView || entry.backend !== backend) {
       const labelSpan = element("span", "thread-label", item.title);
@@ -562,7 +655,8 @@ export function renderSidebar() {
     };
     if (!entry) {
       const heading = element("div", headingClass);
-      const toggle = button("", `${label}分组`, toggleAction, "section-toggle");
+      // 复用分组折叠按钮统一由 toggle.onclick 维护，避免复用后单次点击触发两次反转导致折叠失效。
+      const toggle = button("", `${label}分组`, () => {}, "section-toggle");
       toggle.id = `${bodyId}-toggle`;
       toggle.setAttribute("aria-controls", bodyId);
       const labelSpan = element("span", "section-label-text", label);
@@ -573,12 +667,12 @@ export function renderSidebar() {
       domCache.sections.set(key, entry);
     } else {
       if (entry.heading.className !== headingClass) entry.heading.className = headingClass;
-      entry.toggle.onclick = toggleAction;
       if (entry.labelSpan.textContent !== label) entry.labelSpan.textContent = label;
       const toggleLabel = `${label}分组`;
       if (entry.toggle.title !== toggleLabel) entry.toggle.title = toggleLabel;
       if (entry.toggle.getAttribute("aria-label") !== toggleLabel) entry.toggle.setAttribute("aria-label", toggleLabel);
     }
+    entry.toggle.onclick = toggleAction;
     if (entry.toggle.getAttribute("aria-expanded") !== String(expanded))
       entry.toggle.setAttribute("aria-expanded", String(expanded));
     reconcileDomChildren(entry.heading, action ? [entry.toggle, action] : [entry.toggle]);
@@ -611,7 +705,8 @@ export function renderSidebar() {
     if (!entry) {
       const group = element("div", "project-group");
       const header = element("div", "project-header");
-      const projectTitle = button("", project.name, toggleProject, "project-title");
+      // 复用项目折叠按钮统一由 projectTitle.onclick 维护，避免复用后单次点击触发两次反转导致折叠失效。
+      const projectTitle = button("", project.name, () => {}, "project-title");
       projectTitle.id = domId("project", project.id);
       const folderIcon = icon(projectExpanded ? "folder" : "folderClosed");
       const labelSpan = element("span", "project-label", project.name);
@@ -620,7 +715,6 @@ export function renderSidebar() {
       entry = { group, header, projectTitle, folderIcon, labelSpan, expanded: projectExpanded, readOnly, menu: null };
       if (canReuse) domCache.projects.set(projectKey, entry);
     } else {
-      entry.projectTitle.onclick = toggleProject;
       if (entry.labelSpan.textContent !== project.name) entry.labelSpan.textContent = project.name;
       if (entry.projectTitle.getAttribute("aria-label") !== project.name)
         entry.projectTitle.setAttribute("aria-label", project.name);
@@ -631,6 +725,7 @@ export function renderSidebar() {
         entry.expanded = projectExpanded;
       }
     }
+    entry.projectTitle.onclick = toggleProject;
     if (entry.projectTitle.getAttribute("aria-expanded") !== String(projectExpanded))
       entry.projectTitle.setAttribute("aria-expanded", String(projectExpanded));
     if (!readOnly) {
