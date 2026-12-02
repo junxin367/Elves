@@ -3143,6 +3143,17 @@ impl HarnessController {
             match event["method"].as_str() {
                 Some("thread/deleted") => priority.forget(id),
                 Some("thread/started" | "turn/started") => priority.promote(id),
+                Some("thread/status/changed") => {
+                    let status_type = event["params"]["status"]["type"]
+                        .as_str()
+                        .or_else(|| event["params"]["status"].as_str())
+                        .unwrap_or("");
+                    if matches!(status_type, "active" | "inProgress" | "running") {
+                        priority.promote(id);
+                    } else {
+                        priority.runtime_changed();
+                    }
+                }
                 Some("remote/requestsChanged")
                     if event["params"]["requests"]
                         .as_array()

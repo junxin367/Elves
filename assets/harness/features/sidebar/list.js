@@ -226,8 +226,12 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
         cacheDisplayData("sidebar", "main", sidebarSnapshot(result));
         renderSidebar();
       }
-      // 侧栏没有变化时，会话也可能刚完成加载或恢复连接。
-      const selected = [...sidebar.recent, ...sidebar.pinnedThreads].find(item => item.id === selectedId);
+      // 侧栏没有变化时，会话也可能刚完成加载或恢复连接；同时覆盖项目分组内未出现在 recent/pinned 的会话。
+      const selected = [
+        ...sidebar.recent,
+        ...sidebar.pinnedThreads,
+        ...(sidebar.projects || []).flatMap(project => project.threads || [])
+      ].find(item => item.id === selectedId);
       if (selected?.hasUnreadTurn && !isActiveThread())
         void markVisibleThreadRead().catch(error => notice(error.message, true));
     } while (request.again && deviceId === session?.device.id && version === sidebarVersion);

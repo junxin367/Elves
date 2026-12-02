@@ -554,6 +554,7 @@ mod tests {
     #[tokio::test]
     async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the_old_turn() {
         let (_dir, service, _auth, runtime, _) = fixture(false).await;
+        let lifecycle = service.lifecycle_gate.read().await;
         let guard = service.lock("antigravity-audit").await.lock_owned().await;
         service
             .finish_turn(
@@ -582,7 +583,7 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             AUDIT_ACTION_TIMEOUT,
-            service.deliver_queued("antigravity-audit", message, true, guard),
+            service.deliver_queued("antigravity-audit", message, true, guard, lifecycle),
         )
         .await
         .unwrap()

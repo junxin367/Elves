@@ -163,6 +163,36 @@ export function applySidebarThreadStarted(id, turn) {
     return changed;
   });
 }
+export function applySidebarThreadStatus(id, status, { unread = false } = {}) {
+  const raw = status?.status || status;
+  const statusType = typeof raw === "string" ? raw : raw?.type;
+  if (!["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType))
+    return false;
+  const isActive = ["active", "inProgress", "running"].includes(statusType);
+  return updateSidebarThread(id, item => {
+    const previousAttention = sessionAttentionState(item);
+    const previousStatus = item.status;
+    const previousActive = item.priority?.active;
+    const previousUnread = item.hasUnreadTurn === true;
+    const nextUnread = unread ? true : previousUnread;
+    item.status = status;
+    item.hasUnreadTurn = nextUnread;
+    // 与前台 events.js / 后台 live-ingest.js 保持同一投影口径：
+    // 去掉旧 attentionState，交由 sessionAttentionState 结合 status.activeFlags、requests、active、lastTurnOutcome 与未读重新投影，
+    // 避免 Codex 的 { type: "active", activeFlags: ["waitingOnApproval"|"waitingOnUserInput"] } 等待态被硬写成 active。
+    const { attentionState: _staleAttention, ...priority } = item.priority || {};
+    item.priority = {
+      ...priority,
+      status,
+      active: isActive
+    };
+    const nextAttention = sessionAttentionState(item);
+    return previousUnread !== nextUnread
+      || previousActive !== isActive
+      || previousAttention !== nextAttention
+      || JSON.stringify(previousStatus) !== JSON.stringify(item.status);
+  });
+}
 export function applySidebarThreadReadState(id, readState) {
   if (!readState || typeof readState !== "object" || !Object.hasOwn(readState, "firstUnread")) return false;
   const unread = readState.firstUnread !== null;

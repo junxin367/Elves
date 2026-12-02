@@ -327,16 +327,37 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
   }
   if (method === "thread/status/changed") {
     const statusType = statusTypeOf(params.status);
+    const becomingIdle = ["idle", "completed", "failed", "interrupted"].includes(statusType);
     if (store.thread) {
       const next = { ...store.thread, status: params.status };
+      if (Object.hasOwn(params, "passiveActiveTurnId")) {
+        next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
+          ? params.passiveActiveTurnId : null;
+        next.passiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
+        if (next.passiveActiveTurnId) {
+          next.messageEditReady = false;
+          next.editableMessage = null;
+        }
+      } else if (becomingIdle) {
+        next.passiveActiveTurnId = null;
+        next.passiveStartedAtMs = null;
+      }
+      if (becomingIdle && params.passiveSettled === true) {
+        next.hasUnreadTurn = true;
+      }
       if (["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) {
         const { attentionState: _attention, ...priority } = next.priority || {};
         next.priority = { ...priority, active: isActiveStatusType(statusType) };
       }
       store.thread = next;
     }
+    if (becomingIdle && params.passiveSettled === true) {
+      // 后端 settle_passive_active 清零本地转录水位以供重读时回填后台命令终态回执；
+      // 后台 live-store 标为 stale，切回时零白屏展示正文并静默补拉最新历史，与前台 scheduleReload 对齐。
+      store.syncState = "stale";
+    }
     if (isActiveStatusType(statusType)) store.active = true;
-    else if (["idle", "completed", "failed", "interrupted"].includes(statusType)) {
+    else if (becomingIdle) {
       store.active = [...store.turns.values()].some(t => t?.status === "inProgress");
       if (wasActive && !isLiveStoreActive(store)) {
         touchLiveThreadStore(store);
@@ -425,6 +446,8 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
         store.thread = {
           ...store.thread,
           status: { type: "active" },
+          passiveActiveTurnId: null,
+          passiveStartedAtMs: null,
           lastTurnOutcome: null,
           priority: { ...(store.thread.priority || {}), active: true, attentionState: "active" },
           messageEditReady: false,
@@ -435,6 +458,8 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
         store.thread = {
           ...store.thread,
           status: turn.status,
+          passiveActiveTurnId: null,
+          passiveStartedAtMs: null,
           lastTurnOutcome: outcome,
           priority: {
             ...(store.thread.priority || {}),

@@ -2672,7 +2672,7 @@ impl Antigravity {
         let mut c = self.conversation(id).await?;
         // 会话菜单刷新时若主会话仍有未绑定 ID 的托管子代理卡片，顺手从同源本地转录补齐并推给前端；
         // emit_related_changed=false 避免菜单自身刷新触发多余的二次刷新。
-        if turns_have_completed_unbound_subagent_cards(&c.turns, c.active_turn_id.as_deref()) {
+        if turns_have_completed_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(
                     id,
@@ -2801,6 +2801,8 @@ impl Antigravity {
             "model": resolved.model,
             "reasoningEffort": resolved.effort,
             "status": subagent_status,
+            "passiveActiveTurnId": null,
+            "passiveStartedAtMs": null,
             "lastTurnOutcome": null,
             "priority": {
                 "status": subagent_status,
@@ -3321,6 +3323,7 @@ mod tests {
                 remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                 // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
                 active_turn_id: Some("agy-turn-live".to_owned()),
+                passive_wakeup: Default::default(),
                 compaction: json!({ "state": "idle" }),
                 compaction_model_restore: None,
                 superseded_native_ids: Vec::new(),
@@ -3738,6 +3741,7 @@ mod tests {
                     supports_native_goal: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
+                    passive_wakeup: Default::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -4045,6 +4049,7 @@ mod tests {
                     supports_native_goal: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
+                    passive_wakeup: Default::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -4429,6 +4434,7 @@ mod tests {
                     supports_native_goal: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: Default::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -4618,6 +4624,7 @@ mod tests {
                     supports_native_goal: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: Default::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),

@@ -860,6 +860,457 @@ pub(super) fn find_metrics_transcript_file(gemini_root: &Path, native_id: &str) 
     find_transcript_file(gemini_root, native_id, None)
 }
 
+/// 尾部只读核对结果：供 Antigravity 空闲态被动唤醒（Reactive Wakeup）判断当前轮段是否已自然结束。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranscriptTailState {
+    /// 末条有效记录为 `PLANNER_RESPONSE(status="DONE")` 且无 `tool_calls`，表示模型已交出控制权。
+    IdleYielded,
+    /// 末条有效记录仍在执行、等待工具/系统回执，或处于 `ERROR` / `ERROR_MESSAGE`（可能 4 秒重试中）。
+    ActiveOrPending,
+    /// 未找到转录文件、读取失败或单行超出有界尾读窗口。
+    Unknown,
+}
+
+/// 本地原生转录尾部的可比对游标，用于确认当前观测到的 `PLANNER_RESPONSE(DONE)`
+/// 严格推进于进入本次被动唤醒之前的旧终态，避免误把旧轮结果当成本次完成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TranscriptTailCursor {
+    pub step_index: Option<u64>,
+    pub file_len: u64,
+    pub mtime_ms: u64,
+    pub is_compact: bool,
+    /// 为 true 时表示该游标仅来自 DB 持久化的 `local_transcript_mtime_ms/len`（与 `find_local_transcript_file` 同源），
+    /// 只能与 `TranscriptTailSnapshot::canonical_mtime_ms/canonical_file_len` 同源比对，
+    /// 绝不跨文件拿紧凑版 `transcript.jsonl` 的晚 1~2ms 修改时间与完整版 `transcript_full.jsonl` 水位比较。
+    pub from_canonical_watermark: bool,
+}
+
+impl TranscriptTailCursor {
+    pub(super) const fn from_canonical_watermark(mtime_ms: u64, file_len: u64) -> Self {
+        Self {
+            step_index: None,
+            file_len,
+            mtime_ms,
+            is_compact: false,
+            from_canonical_watermark: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TranscriptTailSnapshot {
+    pub state: TranscriptTailState,
+    pub step_index: Option<u64>,
+    pub file_len: u64,
+    pub mtime_ms: u64,
+    pub is_compact: bool,
+    /// 与 `find_local_transcript_file`（优先 `<= MAX_TRANSCRIPT_BYTES` 的 `transcript_full.jsonl`，否则 `transcript.jsonl`）
+    /// 同源的文件修改时间与长度，供重启后无内存尾游标时做同源比对。
+    pub canonical_mtime_ms: Option<u64>,
+    pub canonical_file_len: u64,
+}
+
+impl TranscriptTailSnapshot {
+    pub(super) const fn unknown() -> Self {
+        Self {
+            state: TranscriptTailState::Unknown,
+            step_index: None,
+            file_len: 0,
+            mtime_ms: 0,
+            is_compact: true,
+            canonical_mtime_ms: None,
+            canonical_file_len: 0,
+        }
+    }
+
+    pub(super) const fn cursor(&self) -> TranscriptTailCursor {
+        TranscriptTailCursor {
+            step_index: self.step_index,
+            file_len: self.file_len,
+            mtime_ms: self.mtime_ms,
+            is_compact: self.is_compact,
+            from_canonical_watermark: false,
+        }
+    }
+
+    /// 核对当前 `IdleYielded` 尾快照是否严格推进于本次被动唤醒前的基线（Fail-Closed）：
+    /// - 若基线来自 DB 持久化同源水位（`from_canonical_watermark`），仅与 `canonical_mtime_ms/len` 同源比对，
+    ///   彻底消除双文件先后落盘 1~2ms 偏差导致的旧 `DONE` 误判；
+    /// - 若基线来自真实尾快照，有 `step_index` 时要求严格递增，无 `step_index` 时仅在同文件下比对长度/修改时间，跨文件保守返回 `false`；
+    /// - 无基线游标且为本机实例时，要求有效 `mtime_ms > 0` 且不早于唤醒起点（容忍 50ms 时钟粒度）；
+    /// - 若两者皆无（如重启后从未同步过且尚无基线的 WSL 实例），保守返回 `false` 交由看门狗兜底，绝不误判旧 `DONE`。
+    pub(super) fn is_advanced_past(
+        &self,
+        baseline: Option<TranscriptTailCursor>,
+        local_started_at_ms: Option<u64>,
+    ) -> bool {
+        if self.state != TranscriptTailState::IdleYielded {
+            return false;
+        }
+        if let Some(base) = baseline {
+            if base.from_canonical_watermark {
+                return self.canonical_mtime_ms.is_some_and(|cur_mtime| {
+                    cur_mtime > base.mtime_ms
+                        || (base.file_len > 0
+                            && self.canonical_file_len > 0
+                            && cur_mtime >= base.mtime_ms
+                            && self.canonical_file_len != base.file_len)
+                });
+            }
+            let progressed = match (self.step_index, base.step_index) {
+                (Some(cur), Some(prev)) => cur > prev,
+                _ if base.file_len > 0 && self.is_compact == base.is_compact => {
+                    self.file_len != base.file_len || self.mtime_ms > base.mtime_ms
+                }
+                _ if self.is_compact == base.is_compact => self.mtime_ms > base.mtime_ms,
+                _ => false,
+            };
+            return progressed;
+        }
+        if let Some(started_ms) = local_started_at_ms {
+            return self.mtime_ms > 0 && self.mtime_ms.saturating_add(50) >= started_ms;
+        }
+        false
+    }
+}
+
+enum SingleTailRead {
+    Parsed {
+        state: TranscriptTailState,
+        step_index: Option<u64>,
+        effective_len: u64,
+        actual_mtime_ms: u64,
+        actual_file_len: u64,
+    },
+    Oversized {
+        actual_mtime_ms: u64,
+    },
+    EmptyOrUnreadable,
+}
+
+fn read_single_transcript_tail_file(path: &Path) -> SingleTailRead {
+    const INITIAL_TAIL_WINDOW_BYTES: u64 = 256 * 1024;
+    const MAX_TAIL_WINDOW_BYTES: u64 = 1024 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return SingleTailRead::EmptyOrUnreadable;
+    };
+    let Ok(meta) = file.metadata() else {
+        return SingleTailRead::EmptyOrUnreadable;
+    };
+    let actual_len = meta.len();
+    if actual_len == 0 {
+        return SingleTailRead::EmptyOrUnreadable;
+    }
+    let actual_mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut oversized_tail = false;
+    let mut parsed_line: Option<(Vec<u8>, u64)> = None;
+    for window in [INITIAL_TAIL_WINDOW_BYTES, MAX_TAIL_WINDOW_BYTES] {
+        let start_offset = actual_len.saturating_sub(window);
+        if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start_offset)).is_err() {
+            break;
+        }
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut file, &mut buf).is_err() || buf.is_empty() {
+            break;
+        }
+        let effective_len = start_offset.saturating_add(buf.len() as u64);
+        let slice = if start_offset > 0 {
+            // 从非 0 偏移开始读取时跳过首段可能截断的残行，只解析完整行。
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => {
+                    if window < MAX_TAIL_WINDOW_BYTES && actual_len > window {
+                        continue;
+                    }
+                    oversized_tail = true;
+                    break;
+                }
+            }
+        } else {
+            &buf[..]
+        };
+        let Some(last_line) = slice
+            .rsplit(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .find(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
+        else {
+            if start_offset > 0 && window < MAX_TAIL_WINDOW_BYTES && actual_len > window {
+                continue;
+            }
+            if start_offset > 0 {
+                oversized_tail = true;
+            }
+            break;
+        };
+        parsed_line = Some((last_line.to_vec(), effective_len));
+        break;
+    }
+    let Some((last_line, effective_len)) = parsed_line else {
+        if oversized_tail {
+            return SingleTailRead::Oversized { actual_mtime_ms };
+        }
+        return SingleTailRead::EmptyOrUnreadable;
+    };
+    // 末行非完整 JSON 说明原生 CLI 正在半途落盘，保守按活跃中处理，不得跳过并误用上一条旧 DONE。
+    let Ok(row) = serde_json::from_slice::<Value>(&last_line) else {
+        return SingleTailRead::Parsed {
+            state: TranscriptTailState::ActiveOrPending,
+            step_index: None,
+            effective_len,
+            actual_mtime_ms,
+            actual_file_len: actual_len,
+        };
+    };
+    let row_type = row["type"].as_str().unwrap_or("");
+    let status = row["status"].as_str().unwrap_or("");
+    let has_tool_calls = row["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty());
+    let state = if row_type == "PLANNER_RESPONSE" && status == "DONE" && !has_tool_calls {
+        TranscriptTailState::IdleYielded
+    } else {
+        TranscriptTailState::ActiveOrPending
+    };
+    SingleTailRead::Parsed {
+        state,
+        step_index: row["step_index"].as_u64(),
+        effective_len,
+        actual_mtime_ms,
+        actual_file_len: actual_len,
+    }
+}
+
+/// O(1) 有界尾读原生转录（默认 256 KiB，单行超窗时最多扩大一次至 1 MiB），
+/// 优先检查最新修改的转录（同时间戳优先紧凑版 `transcript.jsonl`，并在同毫秒存在对端文件时联合核验避免误读旧 `DONE`）；
+/// 打开文件后以句柄自身 `metadata()` 计算偏移消除 TOCTOU，且最新文件单行超上限时绝不回退到更旧时间戳文件。
+pub(super) fn read_local_transcript_tail_snapshot(
+    gemini_root: &Path,
+    native_id: &str,
+) -> TranscriptTailSnapshot {
+    if !valid_native_id(native_id) || !gemini_root.is_absolute() {
+        return TranscriptTailSnapshot::unknown();
+    }
+    let mut candidates: Vec<(PathBuf, u64, bool)> = Vec::new();
+    // 优先按与 `find_local_transcript_file` 一致的 `<= MAX_TRANSCRIPT_BYTES` 规则记录同源规范文件水位；
+    // 当该会话所有转录文件均已越过 32 MiB 上限时，回退到同源无上限文件（`find_metrics_transcript_file` 规则），
+    // 防止早先 `<= 32 MiB` 留下的 `from_canonical_watermark` 基线在文件越过 32 MiB 后永久锁死 `dirty_since_sync`。
+    let mut canonical_within_limit: Option<(PathBuf, u64, u64)> = None;
+    let mut canonical_any: Option<(PathBuf, u64, u64)> = None;
+    for dir in PRODUCT_DATA_DIRS {
+        let mut dir_within_limit_found = false;
+        let mut dir_any_found = false;
+        for (filename, is_compact) in [("transcript_full.jsonl", false), ("transcript.jsonl", true)] {
+            let Some((candidate, meta)) = safe_descendant_path(
+                gemini_root,
+                &[dir, "brain", native_id, ".system_generated", "logs", filename],
+            ) else {
+                continue;
+            };
+            let file_len = meta.len();
+            if !meta.is_file() || file_len == 0 {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if !dir_any_found {
+                dir_any_found = true;
+                if canonical_any
+                    .as_ref()
+                    .is_none_or(|(_, prev_mtime, _)| mtime_ms > *prev_mtime)
+                {
+                    canonical_any = Some((candidate.clone(), mtime_ms, file_len));
+                }
+            }
+            if !dir_within_limit_found && file_len <= MAX_TRANSCRIPT_BYTES {
+                dir_within_limit_found = true;
+                if canonical_within_limit
+                    .as_ref()
+                    .is_none_or(|(_, prev_mtime, _)| mtime_ms > *prev_mtime)
+                {
+                    canonical_within_limit = Some((candidate.clone(), mtime_ms, file_len));
+                }
+            }
+            candidates.push((candidate, mtime_ms, is_compact));
+        }
+    }
+    let canonical = canonical_within_limit.or(canonical_any);
+    let canonical_path = canonical.as_ref().map(|(p, _, _)| p.clone());
+    let mut canonical_mtime_ms = canonical.as_ref().map(|(_, m, _)| *m);
+    let mut canonical_file_len = canonical.as_ref().map_or(0, |(_, _, l)| *l);
+    // 优先核对最新修改的转录；时间相同时优先紧凑版。
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    for (idx, (path, _, is_compact)) in candidates.iter().enumerate() {
+        match read_single_transcript_tail_file(path) {
+            SingleTailRead::EmptyOrUnreadable | SingleTailRead::Oversized { .. } => {
+                // 最新（或同毫秒优先）的候选非空转录文件不可读、仅空白或末行超 1 MiB 无法确认状态，
+                // 必须直接 Fail-Closed 返回 Unknown，绝不回退或把其预扫的新 canonical 水位嫁接到旧对端文件上。
+                return TranscriptTailSnapshot::unknown();
+            }
+            SingleTailRead::Parsed {
+                state,
+                step_index,
+                effective_len,
+                actual_mtime_ms,
+                actual_file_len,
+            } => {
+                if canonical_path.as_deref() == Some(path.as_path()) {
+                    canonical_mtime_ms = Some(actual_mtime_ms);
+                    canonical_file_len = actual_file_len;
+                }
+                let mut best = TranscriptTailSnapshot {
+                    state,
+                    step_index,
+                    file_len: effective_len,
+                    mtime_ms: actual_mtime_ms,
+                    is_compact: *is_compact,
+                    canonical_mtime_ms,
+                    canonical_file_len,
+                };
+                // 同毫秒下若另一个转录文件已推进到 `ActiveOrPending`（新轮刚开始落盘）、超 1 MiB 无法确认、
+                // 或更高 `step_index` / 更晚 `mtime_ms`，不得被仍停留旧轮的同毫秒 `transcript.jsonl` 遮蔽。
+                if best.state == TranscriptTailState::IdleYielded {
+                    for (peer_path, peer_stat_mtime, peer_is_compact) in &candidates[idx + 1..] {
+                        if *peer_stat_mtime < best.mtime_ms {
+                            continue;
+                        }
+                        match read_single_transcript_tail_file(peer_path) {
+                            SingleTailRead::Parsed {
+                                state: peer_state,
+                                step_index: peer_step,
+                                effective_len: peer_eff_len,
+                                actual_mtime_ms: peer_mtime,
+                                actual_file_len: peer_file_len,
+                            } => {
+                                if canonical_path.as_deref() == Some(peer_path.as_path()) {
+                                    canonical_mtime_ms = Some(peer_mtime);
+                                    canonical_file_len = peer_file_len;
+                                    best.canonical_mtime_ms = canonical_mtime_ms;
+                                    best.canonical_file_len = canonical_file_len;
+                                }
+                                if peer_state == TranscriptTailState::ActiveOrPending {
+                                    return TranscriptTailSnapshot {
+                                        state: TranscriptTailState::ActiveOrPending,
+                                        step_index: peer_step,
+                                        file_len: peer_eff_len,
+                                        mtime_ms: peer_mtime,
+                                        is_compact: *peer_is_compact,
+                                        canonical_mtime_ms,
+                                        canonical_file_len,
+                                    };
+                                }
+                                if peer_state == TranscriptTailState::IdleYielded
+                                    && (matches!((peer_step, best.step_index), (Some(p), Some(b)) if p > b)
+                                        || peer_mtime > best.mtime_ms)
+                                {
+                                    best = TranscriptTailSnapshot {
+                                        state: peer_state,
+                                        step_index: peer_step,
+                                        file_len: peer_eff_len,
+                                        mtime_ms: peer_mtime,
+                                        is_compact: *peer_is_compact,
+                                        canonical_mtime_ms,
+                                        canonical_file_len,
+                                    };
+                                }
+                            }
+                            SingleTailRead::Oversized {
+                                actual_mtime_ms: peer_mtime,
+                                ..
+                            } => {
+                                // 同毫秒或更晚的对端文件单行超 1 MiB 无法确认状态，直接 Fail-Closed 返回 Unknown，
+                                // 绝不把超限对端的新 canonical 水位覆写到旧 `IdleYielded` 快照上造成 Fail-Open。
+                                if peer_mtime >= best.mtime_ms {
+                                    return TranscriptTailSnapshot::unknown();
+                                }
+                            }
+                            SingleTailRead::EmptyOrUnreadable => {
+                                // 同毫秒或更晚的对端文件突然不可读/截断/仅空白，直接 Fail-Closed 返回 Unknown，
+                                // 绝不携带该对端的预扫新 canonical 水位返回旧 IdleYielded。
+                                return TranscriptTailSnapshot::unknown();
+                            }
+                        }
+                    }
+                }
+                return best;
+            }
+        }
+    }
+    TranscriptTailSnapshot::unknown()
+}
+
+/// 严格核实 `gemini_root` 当前实际可达、非符号链接且对应 `native_id` 在所有官方产品目录下确实不存在转录文件。
+/// 当根目录不可达（如 WSL 停机、`\\wsl.localhost` 瞬时不可用、9P I/O 错）或路径经符号链接/Junction 时返回 `false`（Fail-Closed）。
+pub(super) fn confirm_transcript_absent(gemini_root: &Path, native_id: &str) -> bool {
+    if !valid_native_id(native_id) || !gemini_root.is_absolute() {
+        return false;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(gemini_root) else {
+        return false;
+    };
+    if !root_meta.is_dir() || is_symlink_or_reparse(&root_meta) {
+        return false;
+    }
+    if std::fs::canonicalize(gemini_root).is_err() || std::fs::read_dir(gemini_root).is_err() {
+        return false;
+    }
+    for dir in PRODUCT_DATA_DIRS {
+        let mut current = gemini_root.to_path_buf();
+        let mut dir_missing = false;
+        for part in [dir, "brain", native_id, ".system_generated", "logs"] {
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return false;
+                    }
+                    if !meta.is_dir() {
+                        dir_missing = true;
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    dir_missing = true;
+                    break;
+                }
+                Err(_) => return false,
+            }
+        }
+        if dir_missing {
+            continue;
+        }
+        for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let candidate = current.join(filename);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) || meta.is_file() {
+                        return false;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(super) fn read_local_transcript_tail_state(
+    gemini_root: &Path,
+    native_id: &str,
+) -> TranscriptTailState {
+    read_local_transcript_tail_snapshot(gemini_root, native_id).state
+}
+
 fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u64>) -> Option<(PathBuf, u64, u64)> {
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
         return None;
@@ -3392,6 +3843,286 @@ mod tests {
         assert!(
             !cli_dir.join("conversation_summaries.db-shm").exists(),
             "无活跃 WAL/SHM 时以 immutable=1 只读打开不得残留新建 -shm 文件"
+        );
+    }
+
+    #[test]
+    fn read_local_transcript_tail_state_distinguishes_yielded_active_error_partial_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_id = "3231748b-4dfc-4bf0-b1cb-ec3d076ecf56";
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::Unknown
+        );
+
+        let logs = dir
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join(native_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+
+        // 1) PLANNER_RESPONSE(DONE, tool_calls=[]) => IdleYielded
+        std::fs::write(
+            &compact,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"已完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::IdleYielded
+        );
+
+        // 2) 带 tool_calls 的 PLANNER_RESPONSE => ActiveOrPending
+        std::fs::write(
+            &compact,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::ActiveOrPending
+        );
+
+        // 3) ERROR_MESSAGE（如 4s EOF 重试中）=> ActiveOrPending
+        std::fs::write(
+            &compact,
+            concat!(
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"ERROR"}"#,
+                "\n",
+                r#"{"step_index":5,"type":"ERROR_MESSAGE","status":"DONE","error":"EOF"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::ActiveOrPending
+        );
+
+        // 4) 末尾存在半途未落盘残行 => ActiveOrPending（不得跳过并误用上一条旧 DONE）
+        std::fs::write(
+            &compact,
+            concat!(
+                r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧完成"}"#,
+                "\n",
+                r#"{"step_index":7,"type":"SYSTEM_MESSAGE","status":"DO"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::ActiveOrPending
+        );
+
+        // 5) 完整版末行超 256 KiB 但未超 1 MiB 上限时可由扩展窗口直接解析
+        std::fs::write(
+            &compact,
+            r#"{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"已收尾"}"#,
+        )
+        .unwrap();
+        let huge = format!(
+            r#"{{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"{}"}}"#,
+            "x".repeat(300 * 1024)
+        );
+        std::fs::write(&full, huge).unwrap();
+        let snap8 = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(snap8.state, TranscriptTailState::IdleYielded);
+        assert_eq!(snap8.step_index, Some(8));
+        assert!(!snap8.is_advanced_past(Some(snap8.cursor()), None));
+        let prev_cursor = TranscriptTailCursor {
+            step_index: Some(7),
+            file_len: 100,
+            mtime_ms: snap8.mtime_ms.saturating_add(60_000),
+            is_compact: true,
+            from_canonical_watermark: false,
+        };
+        assert!(
+            snap8.is_advanced_past(Some(prev_cursor), None),
+            "同文件系统 step_index 严格递增时必须免疫跨时钟偏移"
+        );
+
+        // 6) 完整版严格晚于紧凑版且末行超 1 MiB 无法解析时，返回 Unknown 且绝不回退读旧紧凑版的历史 DONE
+        let older_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::write(
+            &compact,
+            r#"{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧完成"}"#,
+        )
+        .unwrap();
+        let compact_file = std::fs::OpenOptions::new().write(true).open(&compact).unwrap();
+        compact_file.set_modified(older_time).unwrap();
+        drop(compact_file);
+        let giant_generic = format!(
+            r#"{{"step_index":9,"type":"GENERIC","status":"DONE","content":"{}"}}"#,
+            "y".repeat(1200 * 1024)
+        );
+        std::fs::write(&full, giant_generic).unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), native_id),
+            TranscriptTailState::Unknown,
+            "更新时间戳更晚的完整版单行超上限时，绝不能回退旧紧凑版误报 IdleYielded"
+        );
+
+        // 7) Fail-Closed：无基线且无本机起点（如重启后尚未建基线的 WSL 会话）或 mtime_ms=0 时，is_advanced_past 必须返回 false
+        assert!(
+            !snap8.is_advanced_past(None, None),
+            "WSL 无基线时不得放行旧 DONE 造成假空闲"
+        );
+        let zero_mtime = TranscriptTailSnapshot {
+            mtime_ms: 0,
+            ..snap8
+        };
+        assert!(
+            !zero_mtime.is_advanced_past(None, Some(1_000)),
+            "mtime_ms=0 无法证明推进，不得跳过时间核对"
+        );
+
+        // 8) R8-2：同轮 transcript.jsonl 比 transcript_full.jsonl 晚落盘数毫秒时，
+        //    基于 local_transcript_mtime_ms（来自 transcript_full.jsonl）的同源水位不得把同一旧轮误判为已推进；
+        //    同时同毫秒下 transcript_full.jsonl 已写入 ActiveOrPending 时不得被旧 transcript.jsonl 遮蔽。
+        let t_full = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        let t_compact = t_full + std::time::Duration::from_millis(50);
+        std::fs::write(
+            &full,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完整版"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &compact,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮紧凑版"}"#,
+        )
+        .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_full).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&compact).unwrap().set_modified(t_compact).unwrap();
+        let (_, persisted_mtime, persisted_len) =
+            find_local_transcript_file(dir.path(), native_id).unwrap();
+        let persisted_watermark =
+            TranscriptTailCursor::from_canonical_watermark(persisted_mtime, persisted_len);
+        let skewed_snap = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(skewed_snap.state, TranscriptTailState::IdleYielded);
+        assert!(skewed_snap.is_compact);
+        assert!(
+            skewed_snap.mtime_ms > persisted_mtime,
+            "紧凑版时间戳确实晚于完整版"
+        );
+        assert!(
+            !skewed_snap.is_advanced_past(Some(persisted_watermark), None),
+            "同源 canonical 水位比对必须拒绝因 transcript.jsonl 晚落盘导致的旧 DONE 误判"
+        );
+        // 同毫秒下 full 写入新轮 ActiveOrPending 而 compact 仍停留旧 DONE 时，必须识别为 ActiveOrPending。
+        std::fs::write(
+            &full,
+            concat!(
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完整版"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"新轮开始"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_compact).unwrap();
+        let same_ms_active = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(
+            same_ms_active.state,
+            TranscriptTailState::ActiveOrPending,
+            "同毫秒下 transcript_full.jsonl 的新轮 ActiveOrPending 不得被旧 transcript.jsonl 遮蔽"
+        );
+        // 新轮完成落盘后（full 与 compact 均更新），同源水位比对放行。
+        let t_new_full = t_compact + std::time::Duration::from_secs(1);
+        let t_new_compact = t_new_full + std::time::Duration::from_millis(50);
+        std::fs::write(
+            &full,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"新轮完整版"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &compact,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"新轮紧凑版"}"#,
+        )
+        .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&full).unwrap().set_modified(t_new_full).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&compact).unwrap().set_modified(t_new_compact).unwrap();
+        let advanced_snap = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert!(
+            advanced_snap.is_advanced_past(Some(persisted_watermark), None),
+            "新轮完整版推进后，同源水位比对必须放行"
+        );
+
+        // 9) R9-1：同毫秒下 transcript_full.jsonl 写入超 1 MiB 尾行（Oversized）而 transcript.jsonl 仍停旧 DONE 时，
+        //    必须 Fail-Closed 返回 Unknown，绝不把超限对端的新 canonical 水位贴到旧 IdleYielded 上误判推进。
+        let giant_peer = format!(
+            r#"{{"step_index":5,"type":"USER_INPUT","status":"DONE","content":"{}"}}"#,
+            "z".repeat(1200 * 1024)
+        );
+        std::fs::write(&full, giant_peer).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(t_new_compact)
+            .unwrap();
+        let same_ms_oversized = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(
+            same_ms_oversized.state,
+            TranscriptTailState::Unknown,
+            "同毫秒对端出现超 1 MiB 尾行时必须返回 Unknown，杜绝 Fail-Open"
+        );
+        assert!(
+            !same_ms_oversized.is_advanced_past(Some(persisted_watermark), None),
+            "同毫秒超限对端不得误判为已推进"
+        );
+
+        // 10) R9-3：confirm_transcript_absent 对不可达根目录必须返回 false，对真实可读且确无文件的目录返回 true。
+        let missing_root = dir.path().join("unreachable-wsl-root");
+        assert!(
+            !confirm_transcript_absent(&missing_root, native_id),
+            "不可达根目录（模拟 WSL 停机）不得误判为确认无转录"
+        );
+        assert!(
+            !confirm_transcript_absent(dir.path(), native_id),
+            "存在转录文件时 confirm_transcript_absent 必须返回 false"
+        );
+        assert!(
+            confirm_transcript_absent(dir.path(), "absent-native-id"),
+            "根目录可读且目标会话确无转录文件时 confirm_transcript_absent 应返回 true"
+        );
+
+        // 11) R10-1：更晚或同毫秒的 transcript_full.jsonl 返回 EmptyOrUnreadable（如写入中仅含空白）时，
+        //     必须直接 Fail-Closed 返回 Unknown，绝不回退旧 transcript.jsonl 并携带新 canonical 水位误判推进。
+        std::fs::write(&full, "   \n  ").unwrap();
+        let t_ws_newer = t_new_compact + std::time::Duration::from_secs(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(t_ws_newer)
+            .unwrap();
+        let newer_ws_snap = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(
+            newer_ws_snap.state,
+            TranscriptTailState::Unknown,
+            "更晚的新文件返回 EmptyOrUnreadable 时必须返回 Unknown，不得回退旧 compact 并嫁接新水位"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_modified(t_new_compact)
+            .unwrap();
+        let same_ms_ws_snap = read_local_transcript_tail_snapshot(dir.path(), native_id);
+        assert_eq!(
+            same_ms_ws_snap.state,
+            TranscriptTailState::Unknown,
+            "同毫秒对端返回 EmptyOrUnreadable 时必须返回 Unknown，不得携带新 canonical 长度误判推进"
         );
     }
 }

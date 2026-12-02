@@ -11,8 +11,26 @@ export let tokenUsageVersion = 0, notifiedTokenUsage = null;
 export function setTokenUsageVersion(value) { return tokenUsageVersion = value; }
 export function setNotifiedTokenUsage(value) { return notifiedTokenUsage = value; }
 export let statusVersion = 0, notifiedStatus = null;
+export let notifiedPassiveTurnId = undefined, notifiedPassiveStartedAtMs = undefined;
+export let pendingPassiveReadThreadId = null, pendingOpenReadVersion = null;
 export function setStatusVersion(value) { return statusVersion = value; }
 export function setNotifiedStatus(value) { return notifiedStatus = value; }
+export function setPendingPassiveReadThreadId(value) {
+  return pendingPassiveReadThreadId = typeof value === "string" && value ? value : null;
+}
+export function setPendingOpenReadVersion(value) {
+  return pendingOpenReadVersion = Number.isInteger(value) ? value : null;
+}
+export function setNotifiedPassiveState(turnId, startedAtMs = null) {
+  notifiedPassiveTurnId = typeof turnId === "string" && turnId ? turnId : null;
+  notifiedPassiveStartedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : null;
+}
+export function resetNotifiedPassiveState() {
+  notifiedPassiveTurnId = undefined;
+  notifiedPassiveStartedAtMs = undefined;
+  pendingPassiveReadThreadId = null;
+  pendingOpenReadVersion = null;
+}
 let emptyTurnReload = null;
 export function scheduleReload(emptyTurn = null) {
   if (refreshTimer) {

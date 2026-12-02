@@ -28,13 +28,14 @@ import { refreshSkillCatalog } from "../composer/skills.js";
 import { reloadScheduledMessages, retireScheduledMessageRead } from "../composer/scheduled-message.js";
 import { receiveCompactionLifecycle, reconcileCompaction } from "./compaction.js";
 import {
-  notifiedStatus, scheduleReload, scheduleSidebarRefresh, setNotifiedStatus, setNotifiedTokenUsage,
-  setStatusVersion, setTokenUsageVersion, statusVersion, tokenUsageVersion
+  notifiedStatus, scheduleReload, scheduleSidebarRefresh, setNotifiedPassiveState, setNotifiedStatus,
+  setNotifiedTokenUsage, setPendingPassiveReadThreadId, setStatusVersion, setTokenUsageVersion, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
-  claudeHistoryCursor, clearThreadInlineError, completedItem, isKnownUnloadedHistoryTurn, itemVersions, messageVersion,
-  normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, orderClaudeHistoryTurns, partialItems, setHistoryCursor,
-  followMessages, setMessageVersion, setSessionPlan, turnFieldVersions, turnVersions
+  claudeHistoryCursor, clearThreadInlineError, completedItem, historyAutoFailed, historyError, historyInitialized, isKnownUnloadedHistoryTurn,
+  itemVersions, messageVersion, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, orderClaudeHistoryTurns,
+  partialItems, setHistoryCursor, followMessages, setMessageVersion, setSessionPlan, transcriptChecking,
+  turnFieldVersions, turnVersions
 } from "./history-state.js";
 import { retireNativeHistoryTurns } from "./history.js";
 import { ingestBackgroundThreadEvent } from "./live-ingest.js";
@@ -63,8 +64,8 @@ import { retireNativeSideThreads } from "../session/related.js";
 import { syncWorkspaceSidePanelState, workspaceSidePanel } from "../session/side-panel.js";
 import { currentThreadDisplay, readScope, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import {
-  applySidebarThreadOutcome, applySidebarThreadReadState, applySidebarThreadStarted, applySidebarThreadTitle,
-  normalizeTurnOutcome,
+  applySidebarThreadOutcome, applySidebarThreadReadState, applySidebarThreadStarted, applySidebarThreadStatus,
+  applySidebarThreadTitle, normalizeTurnOutcome,
   sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 import { rememberBackgroundThreadDisplay, rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
@@ -348,7 +349,13 @@ export function receive(event) {
     receiveDiagnosticRequest(params);
     return;
   }
-  if (typeof eventThreadId === "string" && ["thread/started", "turn/started", "turn/completed"].includes(event.method))
+  const rawEventStatus = event.method === "thread/status/changed" ? (params.status?.status || params.status) : null;
+  const eventStatusType = typeof rawEventStatus === "string" ? rawEventStatus : rawEventStatus?.type;
+  if (typeof eventThreadId === "string" && (
+    ["thread/started", "turn/started", "turn/completed"].includes(event.method)
+    || event.method === "thread/status/changed"
+      && (["active", "inProgress", "running"].includes(eventStatusType) || params.passiveSettled === true)
+  ))
     sidebarReadRefreshSuppressions.delete(eventThreadId);
   if (event.method === "remote/relatedThreadsChanged") {
     void retireNativeSideThreads(Array.isArray(params.closedThreadIds) ? params.closedThreadIds : [])
@@ -460,6 +467,24 @@ export function receive(event) {
       thread.messageEditReady = false;
       thread.editableMessage = null;
       syncEditableMessageMetadata();
+      sidebarChanged = true;
+    }
+  }
+  if (event.method === "thread/status/changed" && typeof eventThreadId === "string") {
+    const becomingIdle = ["idle", "completed", "failed", "interrupted"].includes(eventStatusType);
+    // 被动唤醒收敛回 idle 时与 turn/completed 对齐：仅当未停留在当前会话底部可见区时才记未读，
+    // 并即时刷新侧栏状态图标，避免等待 1200ms 侧栏防抖或误闪未读蓝点。
+    const unread = becomingIdle && params.passiveSettled === true && (
+      eventThreadId !== selectedId
+      || !followMessages
+      || typeof document !== "undefined" && (document.hidden
+        || document.documentElement?.dataset?.workspaceSidePanelVisible === "false")
+    );
+    sidebarChanged = (typeof applySidebarThreadStatus === "function"
+      && applySidebarThreadStatus(eventThreadId, params.status, { unread })) || sidebarChanged;
+    if (eventThreadId === selectedId && thread && thread.viewKind === "side"
+        && becomingIdle && params.passiveSettled === true) {
+      thread.hasUnreadTurn = unread;
       sidebarChanged = true;
     }
   }
@@ -608,18 +633,63 @@ export function receive(event) {
     }
     if (event.method === "thread/status/changed") {
       setNotifiedStatus(params.status); setStatusVersion(statusVersion + 1);
-      if (thread) thread.status = notifiedStatus;
       const status = params.status?.status || params.status;
       const statusType = typeof status === "string" ? status : status?.type;
+      const becomingIdle = ["idle", "completed", "failed", "interrupted"].includes(statusType);
+      if (Object.hasOwn(params, "passiveActiveTurnId")) {
+        const passiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
+          ? params.passiveActiveTurnId : null;
+        const passiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
+        if (typeof setNotifiedPassiveState === "function") setNotifiedPassiveState(passiveTurnId, passiveStartedAtMs);
+        if (thread) {
+          thread.passiveActiveTurnId = passiveTurnId;
+          thread.passiveStartedAtMs = passiveStartedAtMs;
+          if (passiveTurnId) {
+            // 进入被动唤醒后原末轮会继续追加内容或积压队列，立即撤下旧编辑入口，待收尾重读后由权威快照重新判定。
+            thread.messageEditReady = false;
+            thread.editableMessage = null;
+            if (typeof syncEditableMessageMetadata === "function") syncEditableMessageMetadata();
+          }
+        }
+        if (passiveTurnId && typeof setPendingPassiveReadThreadId === "function") {
+          setPendingPassiveReadThreadId(null);
+        }
+        if (passiveTurnId && ((typeof historyInitialized === "boolean" && !historyInitialized)
+            || !turns.has(passiveTurnId))) {
+          // 冷切会话在途期间进入被动唤醒时，末轮尚未载入 `turns` 会导致首段 `item/updated` 被 `skipUnloadedTurn` 丢弃；
+          // 立即调度一次补拉，确保新思考/工具卡片与流光不会在旧快照上长时间缺失。
+          scheduleReload();
+        }
+      } else if (becomingIdle) {
+        if (typeof setNotifiedPassiveState === "function") setNotifiedPassiveState(null, null);
+        if (thread) {
+          thread.passiveActiveTurnId = null;
+          thread.passiveStartedAtMs = null;
+        }
+      }
+      if (thread) thread.status = notifiedStatus;
       if (thread && ["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) {
         // 原生状态事件比详情快照新；去掉旧 attentionState，让共用判断结合当前请求、结果及未读重新投影。
         const { attentionState, ...priority } = thread.priority || {};
         thread.priority = { ...priority, active: ["active", "inProgress", "running"].includes(statusType) };
       }
+      if (thread && typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
       updateComposer(); scheduleMessages();
       syncWorkspaceSidePanelState();
-      if (!["active", "inProgress", "running", "pending"].includes(statusType))
+      if (!["active", "inProgress", "running", "pending"].includes(statusType)) {
         scheduleReload();
+        if (params.passiveSettled === true && becomingIdle) {
+          // 若 passiveSettled 恰好在冷切（thread 尚为 null 或 !historyInitialized）/历史失败/校验期间到达，
+          // markVisibleThreadRead 会早退；改用模块级 pendingPassiveReadThreadId 挂起，待详情/历史落位后补交已读。
+          if (!thread || (typeof historyInitialized === "boolean" && !historyInitialized)
+              || (typeof historyError === "string" && !!historyError)
+              || (typeof transcriptChecking === "boolean" && transcriptChecking)) {
+            if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(selectedId);
+            if (thread) thread._passiveReadPending = true;
+          }
+          void markVisibleThreadRead().catch(error => notice(error.message, true));
+        }
+      }
     }
     const turnId = params.turnId || params.turn?.id;
     // 统一分页窗口准入不变量：
@@ -629,6 +699,12 @@ export function receive(event) {
       (typeof isKnownUnloadedHistoryTurn === "function" && isKnownUnloadedHistoryTurn(turnId))
       || ["item/updated", "turn/plan/updated", "turn/diff/updated"].includes(event.method)
     );
+    if (skipUnloadedTurn && typeof historyInitialized === "boolean" && !historyInitialized
+        && !(typeof historyAutoFailed === "boolean" && historyAutoFailed)) {
+      // 冷切会话首次历史页尚在途中时，已进入活跃/被动活跃态会话的实时更新会被跳过；
+      // 触发一次补拉，防止初始快照返回旧内容后丢失在途新增的思考/工具卡片（已触发自动失败熔断时尊重手动重试按钮，避免 450ms 循环闪烁）。
+      scheduleReload();
+    }
     if (turnId && !skipUnloadedTurn) {
       if (transcriptEventTypes.has(params.item?.type))
         mergeTranscriptEvents([{ turnId, item: params.item }]);
@@ -682,7 +758,12 @@ export function receive(event) {
           : (turn.error ? "failed" : params.turn?.status || "completed");
         turnVersions.set(turnId, version);
         setNotifiedStatus({ type: event.method === "turn/started" ? "active" : "idle" }); setStatusVersion(statusVersion + 1);
-        if (thread) thread.status = notifiedStatus;
+        if (typeof setNotifiedPassiveState === "function") setNotifiedPassiveState(null, null);
+        if (thread) {
+          thread.status = notifiedStatus;
+          thread.passiveActiveTurnId = null;
+          thread.passiveStartedAtMs = null;
+        }
         updateComposer();
         if (event.method === "turn/completed") {
           if (["failed", "interrupted", "cancelled", "canceled"].includes(turn.status)
@@ -823,7 +904,12 @@ export function receive(event) {
         turn.turnCompletedAtMs = Date.now();
         turnVersions.set(turnId, version);
         setNotifiedStatus({ type: "idle" }); setStatusVersion(statusVersion + 1);
-        if (thread) thread.status = notifiedStatus;
+        if (typeof setNotifiedPassiveState === "function") setNotifiedPassiveState(null, null);
+        if (thread) {
+          thread.status = notifiedStatus;
+          thread.passiveActiveTurnId = null;
+          thread.passiveStartedAtMs = null;
+        }
         updateComposer();
         pureStreamDelta = null;
       }

@@ -39,7 +39,8 @@ import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction } from "./compaction.js";
 import {
-  notifiedStatus, notifiedTokenUsage, setNotifiedTokenUsage, statusVersion, tokenUsageVersion
+  notifiedPassiveStartedAtMs, notifiedPassiveTurnId, notifiedStatus, notifiedTokenUsage,
+  setNotifiedTokenUsage, setPendingOpenReadVersion, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
   clearThreadInlineError, historyController, historyError, historyInitialized, historyLoading,
@@ -240,6 +241,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   setNotifiedTokenUsage(null); setNotifiedGoal(null);
   setNotifiedQuestions(null);
   let read = setThreadReadVersion(threadReadVersion + 1);
+  if (!initialSide && typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(version);
   const usageVersion = tokenUsageVersion, fastReadVersion = fastModeVersion,
     runtimeVersion = statusVersion, transcriptReadVersion = messageVersion,
     questionReadVersion = questionVersion,
@@ -400,7 +402,21 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     refreshTranscriptEvents();
     if (!$("#model-settings").hidden) renderModelMenu();
     if (usageVersion !== tokenUsageVersion) thread.tokenUsage = notifiedTokenUsage;
-    if (runtimeVersion !== statusVersion && notifiedStatus) thread.status = notifiedStatus;
+    if (runtimeVersion !== statusVersion && notifiedStatus) {
+      thread.status = notifiedStatus;
+      const rawNotified = notifiedStatus?.status || notifiedStatus;
+      const notifiedType = typeof rawNotified === "string" ? rawNotified : rawNotified?.type;
+      if (typeof notifiedPassiveTurnId !== "undefined") {
+        thread.passiveActiveTurnId = notifiedPassiveTurnId;
+        thread.passiveStartedAtMs = notifiedPassiveStartedAtMs;
+      }
+      if ((typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId)
+          || ["active", "inProgress", "running"].includes(notifiedType)) {
+        // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
+        thread.messageEditReady = false;
+        thread.editableMessage = null;
+      }
+    }
     if (goalReadVersion !== goalVersion) thread.goal = notifiedGoal;
     applyQueueRead(id, thread, queueReadVersion);
     if (notifiedQueue) {
@@ -451,6 +467,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     }
     // 用户要求点击进入后立即清除侧栏未读；会话详情已确认后即可提交，
     // 不等待最新历史读取结束，避免必须切换到其他会话才触发蓝点重绘。
+    if (typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(null);
     if (!isActiveThread())
       void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
   } catch (error) {

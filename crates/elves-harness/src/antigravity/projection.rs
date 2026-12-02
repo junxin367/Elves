@@ -452,6 +452,9 @@ pub(crate) fn build_prompt_blocks(
 #[derive(Default)]
 pub(crate) struct UpdateEffect {
     pub changed_items: Vec<Value>,
+    /// 本帧切入新文本或工具时顺带收尾的前序 `inProgress` 文本项（`agentMessage`/`reasoning`），
+    /// 须同步通过 `item/updated` 下发前端，避免中间思考卡片持续转圈直到整轮结束重载。
+    pub closed_items: Vec<Value>,
     pub plan_changed: Option<Vec<Value>>,
     pub token_usage: Option<Value>,
     pub title_updated: Option<String>,
@@ -481,19 +484,7 @@ pub(crate) fn apply_session_update(
                 // 此处先收尾前序进行中正文/思考项，再拆分为独立 error 项（不计入生成速率，回放帧不伪造时间）。
                 let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
                 let items = ensure_items_array(turn);
-                let closing_indices: Vec<usize> = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| {
-                        (matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
-                            && item["status"] == "inProgress")
-                        .then_some(i)
-                    })
-                    .collect();
-                close_in_progress_text_items(items);
-                for i in closing_indices {
-                    effect.changed_items.push(items[i].clone());
-                }
+                effect.closed_items.extend(close_in_progress_text_items(items));
                 let mut item = json!({
                     "id": format!("agy-error-{}", items.len() + 1),
                     "type": "error",
@@ -526,7 +517,7 @@ pub(crate) fn apply_session_update(
                 last["text"] = json!(current);
                 effect.changed_items.push(last.clone());
             } else {
-                close_in_progress_text_items(items);
+                effect.closed_items.extend(close_in_progress_text_items(items));
                 let item_id = format!("agy-msg-{}", items.len() + 1);
                 let item = json!({
                     "id": item_id,
@@ -567,7 +558,7 @@ pub(crate) fn apply_session_update(
                 last["content"] = json!([current]);
                 effect.changed_items.push(last.clone());
             } else {
-                close_in_progress_text_items(items);
+                effect.closed_items.extend(close_in_progress_text_items(items));
                 let item_id = format!("agy-thought-{}", items.len() + 1);
                 let item = json!({
                     "id": item_id,
@@ -590,7 +581,7 @@ pub(crate) fn apply_session_update(
                 crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
             }
             let items = ensure_items_array(turn);
-            close_in_progress_text_items(items);
+            effect.closed_items.extend(close_in_progress_text_items(items));
             let item_id = format!("agy-tool-{tool_call_id}");
             let existing_idx = items.iter().position(|item| item["id"] == item_id);
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
@@ -711,6 +702,95 @@ pub(crate) fn apply_session_update(
     effect
 }
 
+/// 停止后短冷却窗内的残余帧投影：
+/// 连续流式文本/思考分片直接追加到同类型末项并维持 `completed`，避免逐分片裂变成大量碎片气泡且不遗留 `inProgress`；
+/// 独立 ACP 错误帧与工具更新沿用常规投影。
+pub(crate) fn apply_session_update_in_cooldown(
+    turn: &mut Value,
+    update: &Value,
+    now_ms: u64,
+) -> UpdateEffect {
+    let mut effect = UpdateEffect::default();
+    let kind = update["sessionUpdate"].as_str().unwrap_or("");
+    match kind {
+        "agent_message_chunk" | "agent_message" => {
+            let text = extract_content_text(&update["content"]);
+            if text.is_empty() {
+                return effect;
+            }
+            if extract_acp_error_chunk(&text).is_some() {
+                return apply_session_update(turn, update, now_ms);
+            }
+            let items = ensure_items_array(turn);
+            if items.last().is_some_and(|item| item["type"] == "agentMessage") {
+                let last = items.last_mut().unwrap();
+                let mut current = last["text"].as_str().unwrap_or("").to_owned();
+                current.push_str(&text);
+                last["text"] = json!(current);
+                last["status"] = json!("completed");
+                if last["sentAtMs"].is_null() {
+                    let ts = last["startedAtMs"].as_u64().filter(|&v| v > 0).unwrap_or(now_ms);
+                    if ts > 0 {
+                        last["sentAtMs"] = json!(ts);
+                    }
+                }
+                effect.changed_items.push(last.clone());
+            } else {
+                effect.closed_items.extend(close_in_progress_text_items(items));
+                let item_id = format!("agy-msg-{}", items.len() + 1);
+                let mut item = json!({
+                    "id": item_id,
+                    "type": "agentMessage",
+                    "text": text,
+                    "status": "completed",
+                    "startedAtMs": now_ms,
+                });
+                if now_ms > 0 {
+                    item["sentAtMs"] = json!(now_ms);
+                }
+                items.push(item.clone());
+                effect.changed_items.push(item);
+            }
+            effect
+        }
+        "agent_thought_chunk" | "agent_thought" => {
+            let text = extract_content_text(&update["content"]);
+            if text.is_empty() {
+                return effect;
+            }
+            let items = ensure_items_array(turn);
+            if items.last().is_some_and(|item| item["type"] == "reasoning") {
+                let last = items.last_mut().unwrap();
+                let mut current = last["content"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                current.push_str(&text);
+                last["content"] = json!([current]);
+                last["status"] = json!("completed");
+                effect.changed_items.push(last.clone());
+            } else {
+                effect.closed_items.extend(close_in_progress_text_items(items));
+                let item_id = format!("agy-thought-{}", items.len() + 1);
+                let item = json!({
+                    "id": item_id,
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [text],
+                    "status": "completed",
+                    "startedAtMs": now_ms,
+                });
+                items.push(item.clone());
+                effect.changed_items.push(item);
+            }
+            effect
+        }
+        _ => apply_session_update(turn, update, now_ms),
+    }
+}
+
 fn extract_acp_error_chunk(text: &str) -> Option<&str> {
     // 严格匹配官方 `agy acp` `(*Server).sendStepUpdatesForGen` 的 `fmt.Sprintf("\n⚠ %s\n", msg)` 包装，
     // 保留错误正文内部的原始空白与换行，避免误拆普通回复中夹带的 `⚠`。
@@ -725,7 +805,8 @@ fn ensure_items_array(turn: &mut Value) -> &mut Vec<Value> {
     turn["items"].as_array_mut().unwrap()
 }
 
-pub(crate) fn close_in_progress_text_items(items: &mut [Value]) {
+pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
+    let mut closed = Vec::new();
     for item in items.iter_mut() {
         if matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
             && item["status"] == "inProgress"
@@ -739,8 +820,10 @@ pub(crate) fn close_in_progress_text_items(items: &mut [Value]) {
             {
                 item["sentAtMs"] = json!(started);
             }
+            closed.push(item.clone());
         }
     }
+    closed
 }
 
 pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: bool, now_ms: u64) {
@@ -3404,15 +3487,15 @@ mod metrics_tests {
             }),
             1_700_000_460_000,
         );
-        assert_eq!(err_effect.changed_items.len(), 2);
-        assert_eq!(err_effect.changed_items[0]["id"], "agy-msg-2");
-        assert_eq!(err_effect.changed_items[0]["status"], "completed");
-        assert_eq!(err_effect.changed_items[0]["sentAtMs"], 1_700_000_001_000u64);
+        assert_eq!(err_effect.closed_items.len(), 1);
+        assert_eq!(err_effect.closed_items[0]["id"], "agy-msg-2");
+        assert_eq!(err_effect.closed_items[0]["status"], "completed");
+        assert_eq!(err_effect.closed_items[0]["sentAtMs"], 1_700_000_001_000u64);
         assert_eq!(
             turn["items"][1]["text"],
             "\n\n第 1 轮后端与前端双路对抗审查 subagent 已并行启动，等待审查结果返回。"
         );
-        assert_eq!(err_effect.changed_items[1]["id"], "agy-error-3");
+        assert_eq!(err_effect.changed_items.len(), 1);
         assert_eq!(turn["items"][2]["id"], "agy-error-3");
         assert_eq!(turn["items"][2]["type"], "error");
         assert_eq!(turn["items"][2]["source"], "antigravity");

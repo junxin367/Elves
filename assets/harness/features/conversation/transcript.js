@@ -4,7 +4,7 @@ import { connected, selectedId, session, sidebar, thread, turns } from "../../co
 import { transcriptCache } from "../../core/stores.js";
 import { selectedEffort, selectedModel } from "../composer/options-state.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
-import { setNotifiedStatus } from "./event-sync.js";
+import { resetNotifiedPassiveState, setNotifiedStatus } from "./event-sync.js";
 import {
   currentClaudeHistoryOrder, historyController, historyCursor, historyInitialized, historyLoadFrame,
   historyRequest, itemVersions,
@@ -72,6 +72,7 @@ export function resetMessages() {
   setTranscriptChecking(false);
   setRecentHistoryPage(null);
   setNotifiedStatus(null);
+  if (typeof resetNotifiedPassiveState === "function") resetNotifiedPassiveState();
   setNotifiedQueue(null); setNotifiedQueueEdits(null); setQueueSnapshotVersion(null); retiredQueueEpochs.clear(); setQueueVersion(queueVersion + 1);
 }
 const pendingTranscriptPersists = new Map();

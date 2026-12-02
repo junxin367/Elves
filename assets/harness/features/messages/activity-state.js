@@ -9,7 +9,7 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 
 let activityTimer = null;
 export const renderedActivities = new Map();
-export function finalMessageIndex(turn, { ignoreItem = null } = {}) {
+export function finalMessageIndex(turn, { ignoreItem = null, running = turn.status === "inProgress" } = {}) {
   const items = turn.items || [];
   let trailingCompletedWork = false;
   for (let index = items.length - 1; index >= 0; index--) {
@@ -24,7 +24,7 @@ export function finalMessageIndex(turn, { ignoreItem = null } = {}) {
       if (item.phase === "commentary") return -1;
       return !trailingCompletedWork || item.phase === "final_answer" ? index : -1;
     }
-    if (turn.status !== "inProgress" && (item.type === "reasoning"
+    if (!running && (item.type === "reasoning"
         || ["commandExecution", "dynamicToolCall"].includes(item.type) && !["inProgress", "running"].includes(item.status))) {
       trailingCompletedWork = true; continue;
     }
@@ -43,7 +43,7 @@ function activityTimestamp(value, milliseconds = false) {
   if (!Number.isFinite(value) || value <= 0) return null;
   return milliseconds || value >= 100_000_000_000 ? value : value * 1000;
 }
-export function activityPresentation(turn, running, now = Date.now()) {
+export function activityPresentation(turn, running, now = Date.now(), { passiveStartedAtMs = null } = {}) {
   if (claudeTurnAwaitingStart(turn)) {
     // 原生确认等待须与执行区分；保留消息已接收事实，不假报执行中、停止或要求重发。
     const dialog = currentThreadDisplay()?.nativeDialog;
@@ -55,10 +55,15 @@ export function activityPresentation(turn, running, now = Date.now()) {
   }
   const final = (turn.items || []).findLast(item => item.type === "agentMessage" && item.phase === "final_answer"
     && item.delivery !== "async" && item.requestUserInputAsync == null && textContent(item).trim());
-  const started = activityTimestamp(turn.turnStartedAtMs, true) ?? activityTimestamp(turn.startedAt);
+  // Antigravity 原生被动唤醒复用旧终态末轮时，仅以本次被动唤醒起点 passiveStartedAtMs 计时，
+  // 绝不沿用数小时前的旧 turnStartedAtMs 制造“已处理数小时”后瞬间回跳的错觉。
+  const passiveRunning = running && turn.status !== "inProgress";
+  const started = passiveRunning
+    ? activityTimestamp(passiveStartedAtMs, true)
+    : (activityTimestamp(turn.turnStartedAtMs, true) ?? activityTimestamp(turn.startedAt));
   const live = running && !final;
   let duration = null;
-  if (turn.status !== "interrupted") {
+  if (live || turn.status !== "interrupted") {
     if (live && started != null) duration = Math.max(now - started, 0);
     else if (!live && Number.isFinite(turn.durationMs) && turn.durationMs >= 0) duration = turn.durationMs;
     else if (!live && started != null) {
@@ -75,7 +80,9 @@ export function activityPresentation(turn, running, now = Date.now()) {
   return { text: `${prefix} ${time}`, ticking: live, live };
 }
 export function updateActivitySummary(activity) {
-  const presentation = activityPresentation(activity.turn, activity.running);
+  const presentation = activityPresentation(activity.turn, activity.running, Date.now(), {
+    passiveStartedAtMs: activity.passiveStartedAtMs ?? null
+  });
   activity.ticking = activity.showSummary && presentation.ticking;
   activity.summary.setAttribute("aria-label", `${presentation.text}${activity.workCount ? `，${activity.workCount} 条记录` : ""}${activity.running ? "，仍在处理" : ""}`);
   activity.summary.title = presentation.text;

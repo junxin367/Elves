@@ -168,34 +168,57 @@ impl Antigravity {
                 "关联范围存在执行中或状态未知的原生会话，本次未删除",
             ));
         }
-        // 只关闭本服务持有、已确认空闲的连接。关闭失败不进入历史删除；不使用官方 clean 的工作区清理副作用。
+        // 只关闭本服务持有、并在 saved 写锁内原子确认空闲的连接。关闭失败不进入历史删除；不使用官方 clean 的工作区清理副作用。
         let close_started = Instant::now();
         for child in &affected {
-            let runtime = self.runtimes.lock().await.get(&child.id).cloned();
-            if let Some(runtime) = runtime {
-                if runtime.native_session_id != child.native_id {
-                    return Err(error(409, "原生连接身份已变化，本次未删除"));
+            let runtime = {
+                let saved = self.saved.lock().await;
+                let conv = saved
+                    .conversations
+                    .get(&child.id)
+                    .filter(|c| !c.deleted)
+                    .ok_or_else(|| error(409, "会话状态已变化，本次未删除"))?;
+                if conv.native_id != child.native_id || conv.active() || conv.compacting() {
+                    return Err(error(409, "会话当前正在执行，本次未删除"));
                 }
-                if runtime.client.is_live() {
-                    runtime
+                if self
+                    .requests
+                    .lock()
+                    .await
+                    .get(&child.id)
+                    .is_some_and(|map| !map.is_empty())
+                {
+                    return Err(error(409, "会话存在待处理审批或提问，本次未删除"));
+                }
+                let mut runtimes = self.runtimes.lock().await;
+                match runtimes.get(&child.id) {
+                    Some(rt) if rt.native_session_id != child.native_id => {
+                        return Err(error(409, "原生连接身份已变化，本次未删除"));
+                    }
+                    Some(_) => runtimes.remove(&child.id),
+                    None => None,
+                }
+            };
+            if let Some(runtime) = runtime {
+                if runtime.client.is_live()
+                    && let Err(e) = runtime
                         .client
                         .session_close(&runtime.native_session_id)
                         .await
-                        .map_err(|e| {
-                            error(503, format!("无法关闭空闲原生连接，本次未删除：{e}"))
-                        })?;
+                {
+                    // 已从 self.runtimes 摘除的空闲连接若 session/close 失败，须强制收尾防止孤儿进程永久占用会话，
+                    // 同时仍 Fail-Closed 返回 503 取消本次删除。
+                    runtime.client.close().await;
+                    return Err(error(503, format!("无法关闭空闲原生连接，本次未删除：{e}")));
                 }
-                runtime
-                    .client
-                    .close_idle_for_deletion()
-                    .await
-                    .map_err(|e| {
-                        error(
-                            503,
-                            format!("无法确认空闲原生连接已保存退出，本次未删除：{e}"),
-                        )
-                    })?;
-                self.runtimes.lock().await.remove(&child.id);
+                if let Err(e) = runtime.client.close_idle_for_deletion().await {
+                    // stdin EOF 后 10s 未正常退出时强制终止卡死子进程以防孤儿泄露与永久自锁，仍 Fail-Closed 取消本次删除。
+                    runtime.client.close().await;
+                    return Err(error(
+                        503,
+                        format!("无法确认空闲原生连接已保存退出，本次未删除：{e}"),
+                    ));
+                }
             }
         }
         let close_idle_ms = close_started.elapsed().as_millis() as u64;

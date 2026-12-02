@@ -37041,6 +37041,396 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
     globalThis.WebSocket = origWs;
   }
 });
+test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态流光、finalMessageIndex 与流式打底", async () => {
+  const historyViewSrc = await readFile(
+    new URL("../assets/harness/features/conversation/history-view.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    historyViewSrc,
+    /const passiveAgyRunning = turn === lastRealTurn[\s\S]*currentBackend === "antigravity"[\s\S]*thread\.viewKind !== "subagent"[\s\S]*thread\.passiveActiveTurnId === turn\.id[\s\S]*isActiveThread\(\)[\s\S]*turn\.status !== "inProgress"[\s\S]*!compactionLocked\(\)/,
+    "history-view.js 必须通过权威 passiveActiveTurnId 精准命中非子代理末轮，避免并发读或子代理视图误把旧末轮复活"
+  );
+  assert.match(
+    historyViewSrc,
+    /const finalIndex = finalMessageIndex\(turn,\s*\{\s*ignoreItem:\s*isDuplicateAgyErrorMessage,\s*running:\s*turnRunning\s*\}\)/,
+    "history-view.js 必须将 turnRunning 传入 finalMessageIndex"
+  );
+  assert.match(
+    historyViewSrc,
+    /if \(turn\.status === "interrupted" && !turnRunning/,
+    "被唤醒续跑中的 interrupted 末轮不得同时展示“已停止”"
+  );
+
+  // 1) finalMessageIndex 与 activityPresentation 行为验证
+  const activitySrc = await readFile(
+    new URL("../assets/harness/features/messages/activity-state.js", import.meta.url),
+    "utf8"
+  );
+  const start = activitySrc.indexOf("export function finalMessageIndex(");
+  const end = activitySrc.indexOf("export function updateActivitySummary(", start);
+  assert.ok(start >= 0 && end > start);
+  const activityCtx = rawVm.createContext({
+    textContent: item => String(item?.text || ""),
+    currentThreadDisplay: () => null,
+    formatDurationMs: ms => `${Math.max(1, Math.round(ms / 1000))}秒`
+  });
+  rawVm.runInContext(
+    activitySrc.slice(start, end).replaceAll("export function ", "function "),
+    activityCtx
+  );
+  const passiveTurn = {
+    id: "agy-turn-passive",
+    status: "completed",
+    turnStartedAtMs: 1_000,
+    turnCompletedAtMs: 13_000,
+    items: [
+      { id: "m1", type: "agentMessage", status: "completed", phase: "final_answer", text: "中间汇报" },
+      { id: "c1", type: "commandExecution", status: "completed", command: "cargo test" }
+    ]
+  };
+  assert.equal(activityCtx.finalMessageIndex(passiveTurn, { running: true }), -1);
+  assert.equal(activityCtx.finalMessageIndex(passiveTurn, { running: false }), 0);
+
+  // 被动唤醒复用旧终态末轮时，仅按 passiveStartedAtMs 计时，绝不沿用数小时前的 turnStartedAtMs
+  const passiveOldTurn = {
+    id: "agy-turn-old",
+    status: "completed",
+    turnStartedAtMs: 1_000,
+    turnCompletedAtMs: 13_000,
+    items: [{ id: "m1", type: "agentMessage", status: "completed", text: "旧输出" }]
+  };
+  const now = 7_200_000; // 2 小时后
+  const withStart = activityCtx.activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: now - 5_000 });
+  assert.equal(withStart.text, "已处理 5秒");
+  assert.equal(withStart.ticking, true);
+  assert.equal(withStart.live, true);
+  const withoutStart = activityCtx.activityPresentation(passiveOldTurn, true, now, { passiveStartedAtMs: null });
+  assert.equal(withoutStart.text, "活动");
+  assert.equal(withoutStart.ticking, false);
+  assert.equal(withoutStart.live, true);
+  const settledPres = activityCtx.activityPresentation(passiveOldTurn, false, now);
+  assert.equal(settledPres.text, "用时 12秒");
+  assert.equal(settledPres.live, false);
+
+  // 2) seedStreamPacerFromTurns 对 completed 末轮内的 inProgress 流式消息同样打底，切回不从第 0 字重播。
+  const {
+    clearStreamPacer,
+    seedStreamPacerFromTurns,
+    syncStreamText
+  } = await import("../assets/harness/features/conversation/stream-pacer.js");
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  globalThis.document = { hidden: false, addEventListener() {} };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    clearStreamPacer();
+    const seededTurn = {
+      id: "agy-turn-passive-seed",
+      status: "completed",
+      items: [
+        { id: "agy-msg-99", type: "agentMessage", status: "inProgress", text: "后端 88 项单测通过" }
+      ]
+    };
+    seedStreamPacerFromTurns([seededTurn]);
+    const res = syncStreamText("agy-turn-passive-seed:agy-msg-99", "后端 88 项单测通过", { running: true });
+    assert.equal(res.text, "后端 88 项单测通过");
+    clearStreamPacer();
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+
+  // 3) 协议联动与防未读闪点、防历史回退、侧栏即时刷新核验
+  const eventsSrc = await readFile(
+    new URL("../assets/harness/features/conversation/events.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    eventsSrc,
+    /applySidebarThreadStatus\(eventThreadId,\s*params\.status,\s*\{\s*unread\s*\}\)/,
+    "events.js 收到 thread/status/changed 必须即时更新侧栏状态，不等待 1200ms 防抖"
+  );
+  assert.match(
+    eventsSrc,
+    /params\.passiveSettled === true && becomingIdle[\s\S]*markVisibleThreadRead\(\)/,
+    "被动唤醒退出回 idle 时必须对当前可见会话立即调用 markVisibleThreadRead 防止蓝点闪现与切走残留"
+  );
+  const historySrc = await readFile(
+    new URL("../assets/harness/features/conversation/history.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    historySrc,
+    /const passiveStreaming = thread\?\.viewKind !== "subagent"[\s\S]*!!thread\?\.passiveActiveTurnId && thread\.passiveActiveTurnId === snapshot\.id/,
+    "mergeHistoryTurn 必须仅为非子代理视图的被动唤醒末轮启用流式防回退保护"
+  );
+  assert.match(
+    historySrc,
+    /thread\._passiveReadPending === true/,
+    "history.js 必须在历史页与 reloadThread 落位后补发挂起的 _passiveReadPending 已读"
+  );
+  const liveIngestSrc = await readFile(
+    new URL("../assets/harness/features/conversation/live-ingest.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    liveIngestSrc,
+    /Object\.hasOwn\(params,\s*"passiveActiveTurnId"\)/,
+    "live-ingest.js 必须在后台会话同步维护 passiveActiveTurnId 与 passiveStartedAtMs"
+  );
+  const sidebarListSrc = await readFile(
+    new URL("../assets/harness/features/sidebar/list.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    sidebarListSrc,
+    /\.\.\.\(sidebar\.projects \|\| \[\]\)\.flatMap\(project => project\.threads \|\| \[\]\)/,
+    "sidebar/list.js 自动已读检查必须同时覆盖项目分组内的会话"
+  );
+
+  // 4) Round-2 行为验证：applySidebarThreadStatus 绝不破坏 Codex activeFlags 等待态，renderOutcomeMarker 活跃期隐藏红三角
+  const listStateSrc = await readFile(
+    new URL("../assets/harness/features/sidebar/list-state.js", import.meta.url),
+    "utf8"
+  );
+  const { sessionAttentionState, sessionStatusPresentation } = await import("../assets/harness/session-status.js");
+  const statusFnStart = listStateSrc.indexOf("export function applySidebarThreadStatus(");
+  const statusFnEnd = listStateSrc.indexOf("export function applySidebarThreadReadState(", statusFnStart);
+  assert.ok(statusFnStart >= 0 && statusFnEnd > statusFnStart);
+  const mockRows = [
+    {
+      id: "codex-1",
+      status: { type: "idle" },
+      hasUnreadTurn: false,
+      priority: { status: { type: "idle" }, active: false, attentionState: "idle" },
+      requests: []
+    },
+    {
+      id: "agy-1",
+      status: { type: "idle" },
+      hasUnreadTurn: false,
+      lastTurnOutcome: { status: "failed", kind: "failed" },
+      priority: { status: { type: "idle" }, active: false, attentionState: "error" },
+      requests: []
+    }
+  ];
+  const statusCtx = rawVm.createContext({
+    sessionAttentionState,
+    updateSidebarThread(id, cb) {
+      const row = mockRows.find(item => item.id === id);
+      return row ? Boolean(cb(row)) : false;
+    }
+  });
+  rawVm.runInContext(
+    listStateSrc.slice(statusFnStart, statusFnEnd).replace("export function ", "function "),
+    statusCtx
+  );
+  assert.equal(
+    statusCtx.applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnApproval"] }),
+    true
+  );
+  assert.equal(
+    sessionStatusPresentation(mockRows[0]).state,
+    "approval",
+    "Codex activeFlags=waitingOnApproval 必须保持 approval 图标，绝不能被硬写成 active"
+  );
+  assert.equal(
+    statusCtx.applySidebarThreadStatus("codex-1", { type: "active", activeFlags: ["waitingOnUserInput"] }),
+    true
+  );
+  assert.equal(sessionStatusPresentation(mockRows[0]).state, "reply");
+  assert.equal(statusCtx.applySidebarThreadStatus("agy-1", { type: "active" }), true);
+  assert.equal(sessionStatusPresentation(mockRows[1]).state, "active");
+  assert.equal(statusCtx.applySidebarThreadStatus("agy-1", { type: "idle" }, { unread: true }), true);
+  assert.equal(sessionStatusPresentation(mockRows[1]).state, "error");
+
+  const threadDisplaySrc = await readFile(
+    new URL("../assets/harness/features/session/thread-display.js", import.meta.url),
+    "utf8"
+  );
+  const markerStart = threadDisplaySrc.indexOf("export function renderOutcomeMarker(");
+  const markerEnd = threadDisplaySrc.indexOf("export function rememberThreadDisplay(", markerStart);
+  assert.ok(markerStart >= 0 && markerEnd > markerStart);
+  const markerNode = {
+    hidden: false,
+    title: "",
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    removeAttribute(k) { this.attrs.delete(k); }
+  };
+  const markerCtx = rawVm.createContext({
+    document: {},
+    thread: null,
+    $: selector => (selector === "#thread-state" ? markerNode : null)
+  });
+  rawVm.runInContext(
+    threadDisplaySrc.slice(markerStart, markerEnd).replace("export function ", "function "),
+    markerCtx
+  );
+  markerCtx.renderOutcomeMarker({
+    status: { type: "active" },
+    priority: { active: true },
+    lastTurnOutcome: { status: "failed", kind: "failed" }
+  });
+  assert.equal(markerNode.hidden, true, "失败末轮进入被动唤醒 active 时顶栏红三角必须隐藏");
+  markerCtx.renderOutcomeMarker({
+    status: { type: "idle" },
+    priority: { active: false },
+    lastTurnOutcome: { status: "failed", kind: "failed" }
+  });
+  assert.equal(markerNode.hidden, false, "退出被动唤醒回 idle 后顶栏红三角应按 lastTurnOutcome 恢复");
+
+  // 5) Round-3 行为验证：history.js 保留结算前快照的 _passiveReadPending，并在重连/刷新时采纳冷却期追加的更长正文
+  assert.match(
+    historySrc,
+    /carryPassiveReadPending && \(thread\.hasUnreadTurn === true \|\| runtimeVersion !== statusVersion\)/,
+    "被动结算与 /api/read/thread 并发时，旧快照（runtimeVersion !== statusVersion）不得过早清掉 _passiveReadPending"
+  );
+  const mergeStart = historySrc.indexOf("function mergeHistoryTurn(");
+  const mergeEnd = historySrc.indexOf("export async function reloadThread(", mergeStart);
+  assert.ok(mergeStart >= 0 && mergeEnd > mergeStart);
+  const currentCooldownTurn = {
+    id: "t1",
+    status: "completed",
+    items: [
+      { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考"] },
+      { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余" }
+    ]
+  };
+  const mergeCtx = rawVm.createContext({
+    Map, Set, Number, String, Array, Object, JSON, RegExp,
+    thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
+    turns: new Map([["t1", currentCooldownTurn]]),
+    itemVersions: new Map([["t1:agy-msg-1", 5], ["t1:agy-thought-1", 5]]),
+    turnVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
+    normalizeDisplayedTurnItems: items => items,
+    completedItem: item => item?.status === "completed" || item?.status === "failed" || item?.status === "interrupted",
+    mergeItemProjection: (prev, next) => ({ ...prev, ...next }),
+    mergeLiveText: (snap, live) => (String(live || "").length >= String(snap || "").length ? live : snap),
+    mergeRemoteImageProjection: (_prev, _snap, item) => item,
+    enrichTurnTranscriptEvents: turn => turn,
+    preserveUnchangedHistoryItems: (_prev, items) => items,
+    reconcileConfirmedInputOrder: () => {},
+  });
+  rawVm.runInContext(historySrc.slice(mergeStart, mergeEnd), mergeCtx);
+  const serverCooldownSnapshot = {
+    id: "t1",
+    status: "completed",
+    items: [
+      { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考+完整补全"] },
+      { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" }
+    ]
+  };
+  // readVersion=6 > itemVersion=5 (!newer)：服务端快照严格更长时必须采纳更完整正文与思考
+  const mergedGrew = mergeCtx.mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false });
+  assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
+  assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
+  // readVersion=4 < itemVersion=5 (newer)：实时 SSE 领先于本次读取时仍必须保留本地更新
+  const mergedNewer = mergeCtx.mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false });
+  assert.equal(mergedNewer.items[1].text, "残余", "本地在本次读取后有更新（newer）时不得被旧快照覆盖");
+  // 服务端快照更短时（旧快照）不得截断本地已收到正文
+  const staleShorter = {
+    id: "t1",
+    status: "completed",
+    items: [
+      { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前"] },
+      { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残" }
+    ]
+  };
+  const mergedStale = mergeCtx.mergeHistoryTurn(staleShorter, 6, { cached: false });
+  assert.equal(mergedStale.items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
+
+  // 6) Round-4 契约验证：passiveSettled=true 清除 5s 已读抑制窗防蓝点闪灭；进入被动唤醒撤下旧编辑入口
+  assert.match(
+    eventsSrc,
+    /event\.method === "thread\/status\/changed"[\s\S]*params\.passiveSettled === true[\s\S]*sidebarReadRefreshSuppressions\.delete\(eventThreadId\)/,
+    "passiveSettled=true 必须清除 sidebarReadRefreshSuppressions，防止未读蓝点 1.2s 后闪灭"
+  );
+  assert.match(
+    eventsSrc,
+    /if \(passiveTurnId\) \{[\s\S]*thread\.messageEditReady = false;[\s\S]*thread\.editableMessage = null;[\s\S]*syncEditableMessageMetadata/,
+    "前台进入被动唤醒时必须撤下旧 messageEditReady / editableMessage 防止队列暂停后编辑按钮误闪现"
+  );
+  assert.match(
+    liveIngestSrc,
+    /if \(next\.passiveActiveTurnId\) \{[\s\S]*next\.messageEditReady = false;[\s\S]*next\.editableMessage = null;/,
+    "后台进入被动唤醒时必须同步撤下旧 messageEditReady / editableMessage"
+  );
+
+  // 7) Round-5 契约验证：在途 /api/read/thread 不得复活编辑入口；冷切在途进入被动唤醒或跳过实时更新必须触发补拉
+  const selectionSrc = await readFile(
+    new URL("../assets/harness/features/conversation/selection.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    historySrc,
+    /runtimeVersion !== statusVersion && notifiedStatus[\s\S]*latest\.messageEditReady = false;[\s\S]*latest\.editableMessage = null;/,
+    "reloadThread 在途旧快照撞上新活跃/被动唤醒状态时不得复活 messageEditReady"
+  );
+  assert.match(
+    selectionSrc,
+    /runtimeVersion !== statusVersion && notifiedStatus[\s\S]*thread\.messageEditReady = false;[\s\S]*thread\.editableMessage = null;/,
+    "selectThread 在途旧快照撞上新活跃/被动唤醒状态时不得复活 messageEditReady"
+  );
+  assert.match(
+    eventsSrc,
+    /if \(passiveTurnId && \(\(typeof historyInitialized === "boolean" && !historyInitialized\)[\s\S]*!turns\.has\(passiveTurnId\)\)\)[\s\S]*scheduleReload\(\)/,
+    "冷切在途进入被动唤醒时必须调度补拉避免末轮首段实时内容永久缺失"
+  );
+  assert.match(
+    eventsSrc,
+    /if \(skipUnloadedTurn && typeof historyInitialized === "boolean" && !historyInitialized[\s\S]*historyAutoFailed[\s\S]*scheduleReload\(\)/,
+    "冷切未初始化阶段跳过实时 item/updated 时须触发补拉，同时尊重 historyAutoFailed 熔断避免 450ms 循环闪烁"
+  );
+
+  // 8) Round-6 契约验证：模块级 pendingPassiveReadThreadId / pendingOpenReadVersion 防冷切漏交 markRead；后台 passiveSettled 标 stale
+  const eventSyncSrc = await readFile(
+    new URL("../assets/harness/features/conversation/event-sync.js", import.meta.url),
+    "utf8"
+  );
+  assert.match(
+    eventSyncSrc,
+    /export let pendingPassiveReadThreadId = null, pendingOpenReadVersion = null;[\s\S]*pendingPassiveReadThreadId = null;[\s\S]*pendingOpenReadVersion = null;/,
+    "event-sync.js 必须维护并在 resetNotifiedPassiveState 中清理模块级 pendingPassiveReadThreadId / pendingOpenReadVersion"
+  );
+  assert.match(
+    eventsSrc,
+    /!thread \|\| \(typeof historyInitialized === "boolean" && !historyInitialized\)[\s\S]*historyError[\s\S]*setPendingPassiveReadThreadId\(selectedId\)/,
+    "passiveSettled 在 thread===null / !historyInitialized / historyError / transcriptChecking 时必须登记模块级 pendingPassiveReadThreadId"
+  );
+  assert.match(
+    selectionSrc,
+    /!initialSide && typeof setPendingOpenReadVersion === "function"[\s\S]*setPendingOpenReadVersion\(version\)/,
+    "selectThread 冷切发起读取前必须登记 pendingOpenReadVersion"
+  );
+  assert.match(
+    historySrc,
+    /pendingOpenReadVersion === version[\s\S]*markVisibleThreadRead\(id,\s*\{\s*opened:\s*true\s*\}\)/,
+    "reloadThread 接管冷切后必须按原契约补交 opened: true 已读，防止空闲会话永久残留未读蓝点"
+  );
+  assert.match(
+    liveIngestSrc,
+    /if \(becomingIdle && params\.passiveSettled === true\) \{[\s\S]*store\.syncState = "stale";/,
+    "后台 live-store 收到 passiveSettled=true 必须标为 stale，确保切回静默补拉后台命令终态回执"
+  );
+
+  // 9) Round-7 契约验证：reloadThread 在 await historyRead 后仅在当前读次有效、可见且历史成功落位时才消费挂起被动已读
+  assert.match(
+    historySrc,
+    /await historyRead;[\s\S]*isCurrentRead\(\) && !document\.hidden[\s\S]*historyInitialized[\s\S]*historyError[\s\S]*transcriptChecking[\s\S]*latestHistoryReadFailed[\s\S]*pendingPassiveReadThreadId === id/,
+    "reloadThread 不得在历史失败或短暂切后台中止时提前销毁 pendingPassiveReadThreadId / _passiveReadPending"
+  );
+});
+
 test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
   const { gzipSync } = await import("node:zlib");
   const channelsMod = await import(`../assets/harness/channels.js?stage1=${Date.now()}`);

@@ -18,11 +18,15 @@ import { renderModelMenu } from "../composer/composer-menus.js";
 import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { fastModeVersion } from "../composer/options-state.js";
 import { compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction } from "./compaction.js";
-import { notifiedStatus, notifiedTokenUsage, statusVersion, tokenUsageVersion } from "./event-sync.js";
+import {
+  notifiedPassiveStartedAtMs, notifiedPassiveTurnId, notifiedStatus, notifiedTokenUsage,
+  pendingOpenReadVersion, pendingPassiveReadThreadId, setPendingOpenReadVersion, setPendingPassiveReadThreadId,
+  statusVersion, tokenUsageVersion
+} from "./event-sync.js";
 import {
   claudeHistoryCursor, completedItem, historyAutoFailed, historyController, historyCursor,
   historyError, historyInitialized, historyLoadFrame, historyLoadVisibleItems, historyLoading,
-  historyRequest, itemVersions, mergeLiveText, messageVersion, normalizeDisplayedTurnItems,
+  historyRequest, itemVersions, latestHistoryReadFailed, mergeLiveText, messageVersion, normalizeDisplayedTurnItems,
   orderClaudeHistoryTurns, partialItems, setHistoryAutoFailed, setHistoryController,
   setHistoryCursor, setHistoryError, setHistoryInitialized, setHistoryLoadFrame,
   setHistoryLoadVisibleItems, setHistoryLoading, setHistoryLoadingOlder, setHistoryLoadingTurnId,
@@ -44,7 +48,7 @@ import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
 import { notifiedQueue, notifiedQueueEdits, queueVersion, syncEditableMessageMetadata } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
 import {
   foregroundReadGeneration, recoveryErrorSilenceDepth, refreshTimer, setRefreshTimer
 } from "../session/connection-state.js";
@@ -232,7 +236,15 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
       phase: "complete", durationMs: performance.now() - historyStartedAt
     });
     rememberTranscript({ markFresh: latestPage, finishingHistoryRead: true });
-    if (latestPage && sideThreadExpired(id) && (thread?.hasUnreadTurn === true
+    const passiveReadPending = latestPage && thread?.id === id
+      && (thread._passiveReadPending === true
+        || (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === id))
+      && (typeof isActiveThread !== "function" || !isActiveThread());
+    if (passiveReadPending) {
+      delete thread._passiveReadPending;
+      if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(null);
+      void markVisibleThreadRead(id).catch(error => notice(error.message, true));
+    } else if (latestPage && sideThreadExpired(id) && (thread?.hasUnreadTurn === true
         || sidebar?.unreadSideThreads?.some(item => item.id === id)))
       void markVisibleThreadRead(id).catch(error => notice(error.message, true));
   } catch (error) {
@@ -385,7 +397,12 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
   if (!current) return enrichTurnTranscriptEvents(withImages({
     ...snapshot, items: [...contextItems, ...(snapshot.items || [])], itemsCursorAnchor: snapshotAnchor
   }));
-  const streaming = snapshot.status === "inProgress" && current.status === "inProgress";
+  // Antigravity 原生被动唤醒复用原终态末轮壳体；当非子代理视图且权威 passiveActiveTurnId 命中当前轮次时，
+  // 赋予与常规 inProgress 轮次同等的流式防回退与缺失条目保留保护。
+  const passiveStreaming = thread?.viewKind !== "subagent"
+    && !!thread?.passiveActiveTurnId && thread.passiveActiveTurnId === snapshot.id;
+  const streaming = (snapshot.status === "inProgress" && current.status === "inProgress")
+    || passiveStreaming;
   const originalItems = new Map((current.items || []).map(item => [item.id, item]));
   const previous = new Map(originalItems);
   let items = (snapshot.items || []).map(item => {
@@ -410,9 +427,19 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
       let keepLive = liveComplete && !snapshotComplete;
       if (liveComplete && snapshotComplete) {
         const comparable = Number.isFinite(live.completedAtMs) && Number.isFinite(item.completedAtMs);
+        const snapshotTextLen = item.type === "agentMessage" ? String(item.text || "").length
+          : item.type === "reasoning" ? (item.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
+          : -1;
+        const liveTextLen = live.type === "agentMessage" ? String(live.text || "").length
+          : live.type === "reasoning" ? (live.content || []).map(part => String(part?.text ?? part ?? "")).join("").length
+          : -1;
+        // 停止冷却期或本地转录重投影会对已 completed 的同 ID 文本/思考项补充更完整尾段内容；
+        // 当本地在本次历史读取后未收到新更新（!newer）、双方时间戳不可比且服务端快照正文严格更长时，必须采纳更完整的服务端快照。
+        const snapshotTextGrew = !newer && !comparable
+          && liveTextLen >= 0 && snapshotTextLen > liveTextLen;
         keepLive = comparable && live.completedAtMs !== item.completedAtMs
           ? live.completedAtMs > item.completedAtMs
-          : newer || !comparable && (itemVersions.has(key) || Number.isFinite(live.completedAtMs));
+          : newer || !comparable && !snapshotTextGrew && (itemVersions.has(key) || Number.isFinite(live.completedAtMs));
       }
       partialItems.delete(key);
       // 完成记录的正文、分段、phase 和状态必须来自同一份权威内容。
@@ -558,7 +585,21 @@ export async function reloadThread() {
         continue;
       }
       if (usageVersion !== tokenUsageVersion) latest.tokenUsage = notifiedTokenUsage;
-      if (runtimeVersion !== statusVersion && notifiedStatus) latest.status = notifiedStatus;
+      if (runtimeVersion !== statusVersion && notifiedStatus) {
+        latest.status = notifiedStatus;
+        const rawNotified = notifiedStatus?.status || notifiedStatus;
+        const notifiedType = typeof rawNotified === "string" ? rawNotified : rawNotified?.type;
+        if (typeof notifiedPassiveTurnId !== "undefined") {
+          latest.passiveActiveTurnId = notifiedPassiveTurnId;
+          latest.passiveStartedAtMs = notifiedPassiveStartedAtMs;
+        }
+        if ((typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId)
+            || ["active", "inProgress", "running"].includes(notifiedType)) {
+          // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
+          latest.messageEditReady = false;
+          latest.editableMessage = null;
+        }
+      }
       if (runtimeVersion !== statusVersion) preserveBackgroundTaskSnapshot(latest, thread);
       // 详情响应未携带 backgroundTaskItems（如 Codex 临时超时或未回填）时保留当前同会话轮询快照，
       // 防止持久侧边每 2 秒 reloadThread 把 watchTaskList 点亮的后台终端图标周期性抹除。
@@ -572,8 +613,13 @@ export async function reloadThread() {
         latest.queuedMessages = notifiedQueue;
         if (notifiedQueueEdits) latest.queuedEdits = notifiedQueueEdits;
       }
+      const carryPassiveReadPending = thread?.id === id && thread._passiveReadPending === true;
       setThread(reconcileRemoteFastPreference(latest, fastReadVersion));
       if (thread?.id !== id) throw new Error("会话返回内容与当前会话不一致");
+      // 若 /api/read/thread 返回滞后快照（早于在途 passiveSettled 状态事件），其 hasUnreadTurn 仍可能为旧的 false；
+      // 须同时在 runtimeVersion !== statusVersion 时保留 _passiveReadPending，避免历史落位后漏交 markRead。
+      if (carryPassiveReadPending && (thread.hasUnreadTurn === true || runtimeVersion !== statusVersion))
+        thread._passiveReadPending = true;
       setThreadReadFailed(false);
       rememberThreadDisplay();
       if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
@@ -591,7 +637,34 @@ export async function reloadThread() {
       $("#thread-title").textContent = thread.viewKind === "subagent" ? thread.agentName || thread.title || "子代理" : thread.title;
       $("#thread-path").textContent = threadLocation(thread); syncThreadHash(id);
       updateComposer(); renderApprovals();
+      // 若冷切 selectThread 在途被 reloadThread 接管（推进了 threadReadVersion 导致原 selectThread 早退），
+      // 须由接管方按原契约在详情落位后立即补交 opened: true 已读，防止空闲会话永久残留未读蓝点。
+      if (typeof pendingOpenReadVersion === "number" && pendingOpenReadVersion === version) {
+        if (typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(null);
+        if (typeof isActiveThread !== "function" || !isActiveThread()) {
+          delete thread._passiveReadPending;
+          if (typeof setPendingPassiveReadThreadId === "function" && pendingPassiveReadThreadId === id) {
+            setPendingPassiveReadThreadId(null);
+          }
+          void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
+        }
+      }
       await historyRead;
+      // 必须核对当前读次仍有效、页面可见且历史确实落位成功（未失败/未中止/未处于校验态），
+      // 才消费挂起的被动已读标记，避免瞬时历史失败点击重试或短暂切后台切回后漏交 markRead。
+      if (isCurrentRead() && !document.hidden
+          && (typeof historyInitialized !== "boolean" || historyInitialized)
+          && !(typeof historyError === "string" && !!historyError)
+          && !(typeof transcriptChecking === "boolean" && transcriptChecking)
+          && !(typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed)
+          && thread?.id === id
+          && (thread._passiveReadPending === true
+            || (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === id))
+          && (typeof isActiveThread !== "function" || !isActiveThread())) {
+        delete thread._passiveReadPending;
+        if (typeof setPendingPassiveReadThreadId === "function") setPendingPassiveReadThreadId(null);
+        void markVisibleThreadRead(id).catch(error => notice(error.message, true));
+      }
     } while (request.again && isCurrentRead());
   })();
   setThreadRequest(request);

@@ -373,9 +373,24 @@ export function renderMessages(keepScroll = true) {
           && typeof item.id === "string" && item.id.startsWith("agy-error-")
           && !!nativeErrorTexts?.includes(item.nativeMessage ?? item.message));
     const turnItems = turn.items || [];
-    const finalIndex = finalMessageIndex(turn, { ignoreItem: isDuplicateAgyErrorMessage });
-    const turnRunning = turn === lastRealTurn && turn.status === "inProgress"
+    // 用户要求兼容 Antigravity 原生异步唤醒（主 session/prompt 返回后由后台任务/子代理唤醒续跑）：
+    // 后端保留末轮原终态，经 Conversation::view 与 thread/status/changed 下发权威 passiveActiveTurnId / passiveStartedAtMs；
+    // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。
+    const passiveAgyRunning = turn === lastRealTurn
+      && currentBackend === "antigravity"
+      && thread != null
+      && thread.viewKind !== "subagent"
+      && thread.passiveActiveTurnId === turn.id
+      && isActiveThread()
+      && turn.status !== "inProgress"
+      && !compactionLocked();
+    const turnRunning = turn === lastRealTurn
+      && (turn.status === "inProgress" || passiveAgyRunning)
       && (thread == null || isActiveThread());
+    const finalIndex = finalMessageIndex(turn, {
+      ignoreItem: isDuplicateAgyErrorMessage,
+      running: turnRunning
+    });
     for (const item of turnItems) itemKeys.add(`${turn.id}:${item.id}`);
     const renderMessage = (item, inActivity = false) => {
       const key = `${turn.id}:${item.id}`, cached = renderedItems.get(key);
@@ -415,7 +430,7 @@ export function renderMessages(keepScroll = true) {
           editSupported: !item.remoteDirectSend && thread?.id === selectedId && connected && !busy && !stopping && !pending
             && !editingMessage && !editingQueuedMessage && !compactionLocked()
             && threadSentMessageEditAllowed(threadId),
-          completed: turn.status !== "inProgress" || item.status === "completed",
+          completed: !turnRunning || item.status === "completed",
           turnId: turn.id,
           forkSupported: threadForkAllowed(threadId) && !inActivity
             && ["completed", "failed", "interrupted"].includes(turn.status),
@@ -441,7 +456,7 @@ export function renderMessages(keepScroll = true) {
     const flushActivity = () => {
       if (!work.length) return;
       const collapsible = finalIndex >= 0 && turn.status !== "interrupted" && turnItems[finalIndex].phase !== "commentary"
-        && (turn.status !== "inProgress" || turnItems[finalIndex].phase === "final_answer");
+        && (!turnRunning || turnItems[finalIndex].phase === "final_answer");
       content.push({ work, collapsible });
       work = [];
     };
@@ -493,18 +508,19 @@ export function renderMessages(keepScroll = true) {
       activity.historyLoad = historyLoad;
     }
     const activities = content.filter(part => part.work);
-    const live = activityPresentation(turn, turnRunning).live;
+    const passiveStartedAtMs = passiveAgyRunning ? thread.passiveStartedAtMs ?? null : null;
+    const live = activityPresentation(turn, turnRunning, Date.now(), { passiveStartedAtMs }).live;
     const header = live ? activities[0] : activities.at(-1);
     for (const part of content) {
       if (part.item) { items.push(renderMessage(part.item)); continue; }
-      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad);
+      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad, passiveStartedAtMs);
       activityKeys.add(activity.dataset.activityKey); items.push(activity);
     }
     if (finalIndex >= 0) {
       items.push(renderMessage(turnItems[finalIndex]));
       for (const item of afterFinalEvents) items.push(renderMessage(item));
     }
-    if (finalIndex >= 0 && (turn.status !== "inProgress" || turnItems[finalIndex].phase === "final_answer")) {
+    if (finalIndex >= 0 && (!turnRunning || turnItems[finalIndex].phase === "final_answer")) {
       const editedFiles = renderEditedFiles(turn, group.querySelector(":scope > .edited-files-card"));
       if (editedFiles) items.push(editedFiles);
     }
@@ -523,7 +539,7 @@ export function renderMessages(keepScroll = true) {
       items.push(element("small", "turn-end muted", turn._nativeWithdrawn === true
         ? "已撤回：Claude 在开始回复前停止，原文已放回原版终端输入框，不会进入对话"
         : "本轮已结束，未生成回复"));
-    if (turn.status === "interrupted" && (!turn._claudeAutoTurn || items.length || turn.nativeInterruption)) {
+    if (turn.status === "interrupted" && !turnRunning && (!turn._claudeAutoTurn || items.length || turn.nativeInterruption)) {
       // 用户要求 Claude 与 Codex 的轮次中断统一显示“已停止”；原生原文仅保留在悬浮说明，工具状态独立展示。
       // 仅使用已确认的中断状态，不伪装成用户正文，也不据此推断用户按了哪个按钮。
       const native = turn.nativeInterruption?.source === "claude";

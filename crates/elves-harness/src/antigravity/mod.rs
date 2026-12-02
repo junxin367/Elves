@@ -54,6 +54,43 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(10);
 const WSL_DISCOVERY_TTL: Duration = Duration::from_secs(30);
 const DISCOVERY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const USAGE_TTL: Duration = Duration::from_secs(60);
+// 用户要求最小化兼容 Antigravity 原生异步唤醒（后台任务/子代理回信在主 session/prompt 返回后继续推送）：
+// `usage_update` 触发短防抖只读转录尾行收敛，用户点停止后经短静默收敛，看门狗兜底防止无转录时永久卡死执行中。
+#[cfg(not(test))]
+const PASSIVE_USAGE_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+#[cfg(test)]
+const PASSIVE_USAGE_SETTLE_DELAY: Duration = Duration::from_millis(60);
+#[cfg(not(test))]
+const PASSIVE_USAGE_RECHECK_DELAY: Duration = Duration::from_millis(3500);
+#[cfg(test)]
+const PASSIVE_USAGE_RECHECK_DELAY: Duration = Duration::from_millis(80);
+#[cfg(not(test))]
+const PASSIVE_STOP_SETTLE_DELAY: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const PASSIVE_STOP_SETTLE_DELAY: Duration = Duration::from_millis(80);
+#[cfg(not(test))]
+const PASSIVE_STOP_MAX_DELAY: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const PASSIVE_STOP_MAX_DELAY: Duration = Duration::from_millis(220);
+// 被动唤醒经用户手动停止收敛后，短冷却窗内屏蔽同一连接残余尾帧立即复活被动活跃态，并继续自动取消迟到审批。
+#[cfg(not(test))]
+const PASSIVE_POST_STOP_REENTRY_COOLDOWN: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const PASSIVE_POST_STOP_REENTRY_COOLDOWN: Duration = Duration::from_millis(350);
+const PASSIVE_WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// 被动唤醒中存在进行中非子代理工具且无任何新 ACP 帧时的最大看门狗顺延次数（生产 10×60s=10 分钟），
+// 防止漏发工具完成帧、超长转录尾行或 WSL 无基线场景下永久卡死在 active。
+#[cfg(not(test))]
+const PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS: u32 = 10;
+#[cfg(test)]
+const PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassiveSettleMode {
+    UsageBoundary,
+    AfterStop(Duration),
+    ActivityWatchdog,
+}
 // 用户确认方案 A（2026-12-01）：参考 T3 Code / Orca，Antigravity 原生仅支持 `/goal <objective>` 启动单轮目标，
 // 不支持 clear/pause/resume/edit 控制子命令；必须显式拦截以免被 agy 当作新目标词执行。
 const AGY_GOAL_UNSUPPORTED_CONTROL_MSG: &str = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标";
@@ -151,6 +188,22 @@ impl std::ops::DerefMut for SavedGuard<'_> {
     }
 }
 
+impl SavedGuard<'_> {
+    /// 在释放 `saved` 写锁前主动将当前内存态发布给只读快照（尊重 `suppress_drop_publish` 且清除 `dirty` 避免 Drop 重复克隆），
+    /// 以便随后的同步 SSE 广播与 `saved` 提交顺序完全一致且读者立即看到最新状态。
+    fn publish_now(&mut self) {
+        if self.dirty
+            && !self
+                .slot
+                .suppress_drop_publish
+                .load(Ordering::Acquire)
+        {
+            self.slot.publish(&self.guard);
+            self.dirty = false;
+        }
+    }
+}
+
 impl Drop for SavedGuard<'_> {
     fn drop(&mut self) {
         if self.dirty
@@ -226,6 +279,10 @@ struct Conversation {
     remote_queue: AntigravityQueue,
     #[serde(default)]
     active_turn_id: Option<String>,
+    /// 纯内存运行态：当 `active_turn_id` 为空（`session/prompt` 已返回）但存活 ACP 连接因原生 Reactive Wakeup
+    /// 继续推来真实执行流时，记录被动唤醒状态（与旧末轮持久化终态解耦，服务重启天然归零）。
+    #[serde(skip)]
+    passive_wakeup: PassiveWakeupState,
     #[serde(default)]
     compaction: Value,
     #[serde(default)]
@@ -335,13 +392,355 @@ fn antigravity_backend() -> String {
     "antigravity".into()
 }
 
+/// 纯内存被动唤醒（Reactive Wakeup）状态机：与旧末轮历史终态（completed/failed/interrupted/_stopRequested）解耦。
+#[derive(Clone, Default)]
+struct PassiveWakeupState {
+    turn_id: Option<String>,
+    started_at_ms: Option<u64>,
+    stop_requested: bool,
+    stop_deadline_ms: Option<u64>,
+    /// 最近一次因用户手动停止收敛退出被动活跃态的时间戳（ms），用于在短冷却窗内屏蔽残余尾帧复活及取消迟到审批。
+    recent_stopped_at_ms: Option<u64>,
+    baseline_tail: Option<local_store::TranscriptTailCursor>,
+    last_known_tail: Option<local_store::TranscriptTailCursor>,
+    /// 自上次本地转录同步或捕获最新 `IdleYielded` 尾游标以来是否启动过新受管轮次/压缩/原位回退：
+    /// 为 true 时禁止拿更早轮次的 `local_transcript_mtime_ms` 当回退基线，防止跨轮误判旧 DONE。
+    dirty_since_sync: bool,
+    /// 启动新受管轮次/压缩前记录的上一轮尾游标：异步尾读仅采纳严格推进于该游标的新 `IdleYielded`，
+    /// 防止 ACP `PromptResponse` 先于 JSONL 刷盘时误把旧轮 DONE 写回 `last_known_tail` 击穿 `dirty_since_sync`。
+    pre_dirty_baseline: Option<local_store::TranscriptTailCursor>,
+    /// 当 `dirty_since_sync == true && pre_dirty_baseline.is_none()` 时，
+    /// 明确标记磁盘上不存在可能被误采的旧轮 `IdleYielded`（如尚未观测到任何本地转录的新会话、
+    /// 原位 `/rewind` 已有 `rewound_transcript_len` 守门、或刚在磁盘观测到非旧 DONE 的 `ActiveOrPending`），
+    /// 允许后续首次落盘的 `IdleYielded` 建基线并清脏，防止多轮重试或半途刷盘后永久锁死脏态。
+    allow_unbaselined_idle_capture: bool,
+    /// 本轮/本波脏态放行授权（无论是 `pre_dirty_baseline` 还是 `allow_unbaselined_idle_capture`）是否已被当前工作单元消费：
+    /// 一旦尚未清脏即再次进入下一轮受管写入（`mark_dirty_for_new_work`）或下一波被动唤醒（`on_enter_passive_wave` / `settle_passive_active(None)`），
+    /// 必须立即撤销已消费的旧基线/一次性许可并清零 `last_canonical_watermark`，回退 `(dirty=true, pre=None, allow=false)` 维持 Fail-Closed。
+    dirty_authorization_consumed: bool,
+    /// 本 `native_id` 尚未在磁盘观测到任何非空本地转录文件（新建会话、单轮回退清空或预检确认磁盘无文件）；
+    /// 一旦任意只读同步/尾读见到转录文件即置为 false。
+    confirmed_no_transcript_on_disk: bool,
+    /// `handle_session_update` 等路径为强制重读清零 `local_transcript_mtime_ms/len` 前缓存的同源规范水位 `(mtime_ms, file_len)`，
+    /// 防止清零后遇到半途刷盘或新一轮受管写入时丢失原有回退基线。
+    last_canonical_watermark: Option<(u64, u64)>,
+}
+
+impl PassiveWakeupState {
+    fn new_without_transcript() -> Self {
+        Self {
+            confirmed_no_transcript_on_disk: true,
+            ..Self::default()
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.turn_id.is_some()
+    }
+
+    fn turn_id(&self) -> Option<&str> {
+        self.turn_id.as_deref()
+    }
+
+    fn in_post_stop_cooldown(&self, now: u64) -> bool {
+        self.recent_stopped_at_ms.is_some_and(|stopped| {
+            now.saturating_sub(stopped) < PASSIVE_POST_STOP_REENTRY_COOLDOWN.as_millis() as u64
+        })
+    }
+
+    fn on_enter_passive_wave(&mut self) {
+        self.confirmed_no_transcript_on_disk = false;
+        if self.dirty_since_sync && self.dirty_authorization_consumed {
+            self.pre_dirty_baseline = None;
+            self.allow_unbaselined_idle_capture = false;
+            self.dirty_authorization_consumed = false;
+            self.last_canonical_watermark = None;
+        }
+    }
+
+    fn effective_canonical_watermark(
+        &self,
+        local_transcript_mtime_ms: u64,
+        local_transcript_len: u64,
+    ) -> Option<(u64, u64)> {
+        if local_transcript_mtime_ms > 0 {
+            Some((local_transcript_mtime_ms, local_transcript_len))
+        } else {
+            self.last_canonical_watermark
+        }
+    }
+
+    fn effective_baseline(
+        &self,
+        local_transcript_mtime_ms: u64,
+        local_transcript_len: u64,
+    ) -> Option<local_store::TranscriptTailCursor> {
+        let canonical = self.effective_canonical_watermark(
+            local_transcript_mtime_ms,
+            local_transcript_len,
+        );
+        self.last_known_tail.or_else(|| {
+            (!self.dirty_since_sync)
+                .then_some(canonical)
+                .flatten()
+                .map(|(mtime_ms, file_len)| {
+                    local_store::TranscriptTailCursor::from_canonical_watermark(mtime_ms, file_len)
+                })
+        })
+    }
+
+    fn clear_active(&mut self) {
+        self.turn_id = None;
+        self.started_at_ms = None;
+        self.stop_requested = false;
+        self.stop_deadline_ms = None;
+        self.baseline_tail = None;
+    }
+
+    /// 轨迹切换/回退/重载或启动新受管轮次时彻底清空运行态与旧转录尾游标，防止旧分支较大 `step_index` 污染后续收敛判断。
+    fn reset_all(&mut self) {
+        self.clear_active();
+        self.recent_stopped_at_ms = None;
+        self.last_known_tail = None;
+        self.dirty_since_sync = false;
+        self.pre_dirty_baseline = None;
+        self.allow_unbaselined_idle_capture = false;
+        self.dirty_authorization_consumed = false;
+        self.confirmed_no_transcript_on_disk = false;
+        self.last_canonical_watermark = None;
+    }
+
+    /// 新受管轮次或手动压缩启动时保留旧轮基线并标脏，供结束后异步尾读核验磁盘确已推进再清脏。
+    /// 若上一脏态工作单元已消费过基线/一次性许可且尚未清脏，则绝不把更早轮次的旧基线或 `RewoundInPlace` 许可继续续借给本轮。
+    fn mark_dirty_for_new_work(
+        &mut self,
+        local_transcript_mtime_ms: u64,
+        local_transcript_len: u64,
+    ) {
+        let was_dirty = self.dirty_since_sync;
+        let was_consumed = self.dirty_authorization_consumed;
+        let was_confirmed_absent = self.confirmed_no_transcript_on_disk;
+        let was_fresh_unbaselined = self.allow_unbaselined_idle_capture && !was_consumed;
+        let fresh_pre_dirty = (!was_consumed).then_some(self.pre_dirty_baseline).flatten();
+        // 与 `effective_baseline()` 保持同一不变式：仅在非脏态允许参考 `local_transcript_mtime_ms/len`，
+        // 一旦进入脏态绝不再拿旧水位复活 `pre_dirty_baseline` 或 `last_canonical_watermark`。
+        let canonical = (!was_dirty)
+            .then(|| {
+                self.effective_canonical_watermark(
+                    local_transcript_mtime_ms,
+                    local_transcript_len,
+                )
+            })
+            .flatten();
+        let prev = self
+            .last_known_tail
+            .or(fresh_pre_dirty)
+            .or_else(|| {
+                canonical.map(|(mtime_ms, file_len)| {
+                    local_store::TranscriptTailCursor::from_canonical_watermark(
+                        mtime_ms, file_len,
+                    )
+                })
+            });
+        let allow_unbaselined = prev.is_none() && (was_confirmed_absent || was_fresh_unbaselined);
+        self.reset_all();
+        self.dirty_since_sync = true;
+        self.pre_dirty_baseline = prev;
+        self.allow_unbaselined_idle_capture = allow_unbaselined;
+        // 消费一次性脏态放行授权且不再跨轮透传 `confirmed_no_transcript_on_disk`：
+        // 若后续未清脏即进入下一轮受管写入或被动唤醒波次即刻撤销；
+        // 若本轮确未落盘失败，下次发消息前的 sync 会经 `confirm_transcript_absent` 实测重设。
+        self.dirty_authorization_consumed = prev.is_some() || allow_unbaselined;
+        self.last_canonical_watermark = canonical;
+    }
+
+    fn can_capture_idle_tail(&self, tail_snap: &local_store::TranscriptTailSnapshot) -> bool {
+        if tail_snap.state != local_store::TranscriptTailState::IdleYielded
+            || tail_snap.file_len == 0
+        {
+            return false;
+        }
+        if !self.dirty_since_sync {
+            return true;
+        }
+        match self.pre_dirty_baseline {
+            Some(prev) => tail_snap.is_advanced_past(Some(prev), None),
+            None => self.allow_unbaselined_idle_capture,
+        }
+    }
+
+    /// 统一将只读同步观测到的磁盘尾快照收敛到被动唤醒基线状态机：
+    /// - 满足推进门禁的 `IdleYielded` 立即更新 `last_known_tail` 并清脏；
+    /// - 脏态且 `pre_dirty_baseline == None` 时：遇到 `ActiveOrPending` 放开下一份 `IdleYielded` 清脏（且挂一次性撤销守卫）；
+    ///   遇到来源不明的 `IdleYielded` 本次保守维持脏态，同时以该游标锚定未消费的 `pre_dirty_baseline`，
+    ///   确保后续磁盘再推进时即可清脏自愈，彻底消除 `(dirty=true, pre=None, allow=false)` 永久锁死；
+    /// - 非脏状态遇到半途落盘（`ActiveOrPending` / `Unknown`）置脏前保留旧基线到 `pre_dirty_baseline` 并标记已挂一次性消费守卫。
+    fn record_observed_tail(
+        &mut self,
+        tail_snap: &local_store::TranscriptTailSnapshot,
+        prev_canonical_watermark: Option<(u64, u64)>,
+        current_canonical_watermark: Option<(u64, u64)>,
+    ) {
+        self.confirmed_no_transcript_on_disk = false;
+        if self.can_capture_idle_tail(tail_snap) {
+            self.last_known_tail = Some(tail_snap.cursor());
+            self.dirty_since_sync = false;
+            self.pre_dirty_baseline = None;
+            self.allow_unbaselined_idle_capture = false;
+            self.dirty_authorization_consumed = false;
+            self.last_canonical_watermark = None;
+            return;
+        }
+        if self.dirty_since_sync {
+            self.last_known_tail = None;
+            if self.pre_dirty_baseline.is_none() {
+                if tail_snap.state == local_store::TranscriptTailState::ActiveOrPending {
+                    self.allow_unbaselined_idle_capture = true;
+                    // 空闲态半途刷盘授予的一次性放行许可在进入新一波被动唤醒或新受管轮次时必须撤销，
+                    // 防止前序轮次随后刷完旧 DONE 却被后续新工作误采。
+                    self.dirty_authorization_consumed = true;
+                } else if tail_snap.state == local_store::TranscriptTailState::IdleYielded
+                    && tail_snap.file_len > 0
+                    && !self.allow_unbaselined_idle_capture
+                {
+                    self.pre_dirty_baseline = Some(tail_snap.cursor());
+                    self.dirty_authorization_consumed = false;
+                }
+            }
+            return;
+        }
+        if tail_snap.state != local_store::TranscriptTailState::IdleYielded {
+            let preserved_prev = self
+                .last_known_tail
+                .or(self.pre_dirty_baseline)
+                .or_else(|| {
+                    prev_canonical_watermark.and_then(|(mtime_ms, file_len)| {
+                        (mtime_ms > 0).then_some(
+                            local_store::TranscriptTailCursor::from_canonical_watermark(
+                                mtime_ms, file_len,
+                            ),
+                        )
+                    })
+                });
+            self.last_known_tail = None;
+            self.dirty_since_sync = true;
+            if let Some(prev) = preserved_prev {
+                self.pre_dirty_baseline = Some(prev);
+                self.allow_unbaselined_idle_capture = false;
+                self.dirty_authorization_consumed = true;
+            } else if tail_snap.state == local_store::TranscriptTailState::ActiveOrPending {
+                self.pre_dirty_baseline = None;
+                self.allow_unbaselined_idle_capture = true;
+                self.dirty_authorization_consumed = true;
+            } else {
+                self.pre_dirty_baseline =
+                    current_canonical_watermark.and_then(|(mtime_ms, file_len)| {
+                        (mtime_ms > 0).then_some(
+                            local_store::TranscriptTailCursor::from_canonical_watermark(
+                                mtime_ms, file_len,
+                            ),
+                        )
+                    });
+                self.allow_unbaselined_idle_capture = false;
+                self.dirty_authorization_consumed = self.pre_dirty_baseline.is_some();
+            }
+        }
+    }
+}
+
+/// 若末轮最后一条即为官方 `agy acp` 拆分出的实时错误项，返回该条错误专属的去重暂停键
+///（`<turn_id>:<error_item_id>`），使同一末轮在被动唤醒期间再次出现新错误时仍可重新暂停队列。
+fn turn_ended_with_acp_error_key(turn: &Value, fallback_index: usize) -> Option<String> {
+    let last_item = turn["items"].as_array()?.last()?;
+    if last_item["type"] != "error" || last_item["source"] != "antigravity" {
+        return None;
+    }
+    let turn_id = turn["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("turn-index-{fallback_index}"));
+    let item_id = last_item["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("error");
+    Some(format!("{turn_id}:{item_id}"))
+}
+
+/// 收尾被动唤醒末轮中残留的进行中条目（排除独立生命周期的 `collabAgentToolCall` 与用户消息），
+/// 返回状态发生变更的条目快照列表，供 `settle_passive_active` 广播与 `Antigravity::new` 启动自愈共用。
+fn finalize_lingering_passive_items(turn: &mut Value, now: u64) -> Vec<Value> {
+    let mut updated = Vec::new();
+    let Some(items) = turn["items"].as_array_mut() else {
+        return updated;
+    };
+    for item in items.iter_mut() {
+        if matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
+            && item["status"] == "inProgress"
+        {
+            item["status"] = json!("completed");
+            if item["type"] == "agentMessage"
+                && item["sentAtMs"].is_null()
+                && let Some(started) = item["startedAtMs"].as_u64().filter(|&v| v > 0)
+            {
+                item["sentAtMs"] = json!(started);
+            }
+            updated.push(item.clone());
+        } else if !matches!(
+            item["type"].as_str(),
+            Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
+        ) && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
+        {
+            item["status"] = json!("interrupted");
+            if item["completedAtMs"].is_null() {
+                item["completedAtMs"] = json!(now);
+            }
+            updated.push(item.clone());
+        }
+    }
+    updated
+}
+
 impl Conversation {
     fn active(&self) -> bool {
         self.active_turn_id.is_some()
+            || self.passive_wakeup.is_active()
             || self
                 .turns
                 .last()
                 .is_some_and(|t| t["status"] == "inProgress")
+    }
+
+    fn effective_active_turn_id(&self) -> Option<&str> {
+        self.active_turn_id
+            .as_deref()
+            .or(self.passive_wakeup.turn_id())
+    }
+
+    /// 检查被动活跃末轮中是否仍有在途非子代理工具调用（排除独立生命周期的 `collabAgentToolCall` 与文本项）。
+    fn has_active_passive_tool(&self) -> bool {
+        let Some(turn_id) = self.passive_wakeup.turn_id() else {
+            return false;
+        };
+        let Some(turn) = self
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t["id"].as_str() == Some(turn_id))
+            .or_else(|| self.turns.last())
+        else {
+            return false;
+        };
+        turn["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| {
+                !matches!(
+                    item["type"].as_str(),
+                    Some("agentMessage" | "reasoning" | "collabAgentToolCall" | "userMessage" | "steeringUserMessage")
+                ) && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
+            })
     }
 
     fn compacting(&self) -> bool {
@@ -566,7 +965,9 @@ impl Conversation {
             &mut self.turns[..protected_len],
             &turns,
             subagent_spawns,
-            self.active_turn_id.as_deref(),
+            self.active_turn_id
+                .as_deref()
+                .or(self.passive_wakeup.turn_id()),
         );
         task_notices::merge_managed(&mut self.turns[..protected_len], &turns);
         checkpoints::merge(&mut self.turns[..protected_len], checkpoints);
@@ -715,6 +1116,8 @@ impl Conversation {
             "hostId": "local",
             "ephemeral": false,
             "status": status,
+            "passiveActiveTurnId": self.passive_wakeup.turn_id,
+            "passiveStartedAtMs": self.passive_wakeup.started_at_ms,
             "lastTurnOutcome": last_turn_outcome,
             "priority": priority,
             "editableMessage": editable_target.as_ref().map(|(turn_id, message_id)| json!({
@@ -941,10 +1344,14 @@ pub(crate) struct Antigravity {
     epoch: String,
     request_revision: AtomicU64,
     prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<&'static str, ApiError>>>>,
+    /// 每个会话的被动唤醒收敛代次（严格在 `saved` 锁内递增并在收敛前复核，消除与新到 `session/update` 的竞态）。
+    passive_settle_gen: std::sync::Mutex<HashMap<String, u64>>,
     #[cfg(test)]
     published_events: std::sync::Mutex<Vec<Value>>,
     #[cfg(test)]
     test_gemini_root: std::sync::Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    test_passive_watchdog_override: std::sync::Mutex<Option<Duration>>,
     #[cfg(test)]
     test_rewind_override: std::sync::Mutex<
         Option<Arc<dyn Fn(&Conversation, &str) -> anyhow::Result<rewind_tui::RewindOutcome> + Send + Sync>>,
@@ -988,27 +1395,47 @@ impl Antigravity {
                 crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
             }
             conversation.active_turn_id = None;
+            conversation.passive_wakeup.clear_active();
             conversation.compaction = json!({ "state": "idle" });
-            if let Some(last) = conversation.turns.last_mut()
-                && last["status"] == "inProgress"
-            {
-                last["status"] = json!("interrupted");
-                last["error"] = json!({
-                    "source": "antigravity",
-                    "statusCodeSource": "localFallback",
-                    "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
-                });
-                projection::finalize_turn_items(last, false, true, now_ms());
-                let interrupted_id = last["id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("turn-index-{}", conversation.turns.len().saturating_sub(1)));
-                if !conversation.remote_queue.messages.is_empty() {
-                    conversation.remote_queue.pause_for_error(
-                        &interrupted_id,
-                        "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试",
-                    );
+            if let Some(last) = conversation.turns.last_mut() {
+                if last["status"] == "inProgress" {
+                    last["status"] = json!("interrupted");
+                    last["error"] = json!({
+                        "source": "antigravity",
+                        "statusCodeSource": "localFallback",
+                        "message": "服务曾重启，请核对上下文后继续；未自动重发消息"
+                    });
+                    projection::finalize_turn_items(last, false, true, now_ms());
+                    let interrupted_id = last["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("turn-index-{}", conversation.turns.len().saturating_sub(1)));
+                    if !conversation.remote_queue.messages.is_empty() {
+                        conversation.remote_queue.pause_for_error(
+                            &interrupted_id,
+                            "服务曾重启，上一轮已中断，队列已暂停；请核对后手动重试",
+                        );
+                    }
+                } else {
+                    // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
+                    // 启动恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
+                    let finalized = finalize_lingering_passive_items(last, now_ms());
+                    if let Some(interrupted_item) =
+                        finalized.iter().find(|it| it["status"] == "interrupted")
+                        && !conversation.remote_queue.messages.is_empty()
+                    {
+                        let turn_key = last["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("passive");
+                        let item_key = interrupted_item["id"].as_str().unwrap_or("tool");
+                        let pause_key = format!("{turn_key}:passive-restart-interrupted:{item_key}");
+                        conversation.remote_queue.pause_for_error(
+                            &pause_key,
+                            "服务曾重启，被动续跑中的工具未确认完成，队列已暂停；请核对后手动重试",
+                        );
+                    }
                 }
             }
             if conversation.edit_history_head.is_empty() {
@@ -1054,10 +1481,13 @@ impl Antigravity {
             epoch: format!("antigravity-{}", uuid::Uuid::new_v4()),
             request_revision: AtomicU64::new(0),
             prompt_confirmations: Mutex::new(HashMap::new()),
+            passive_settle_gen: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             published_events: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_gemini_root: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_passive_watchdog_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_rewind_override: std::sync::Mutex::new(None),
         }))
@@ -1164,24 +1594,30 @@ impl Antigravity {
             let Ok(_guard) = lock.try_lock() else {
                 continue;
             };
-            let still_idle = {
-                let has_request = self
-                    .requests
-                    .lock()
-                    .await
-                    .get(&id)
-                    .is_some_and(|map| !map.is_empty());
+            let runtime = {
+                // 严格遵循全局锁序 `saved -> requests / runtimes`，在 saved 写锁内原子核对空闲并摘除旧连接，
+                // 避免释放 saved 锁后刚进入被动唤醒的 ACP 连接被误杀。
                 let saved = self.saved.lock().await;
-                !has_request
-                    && saved
-                        .conversations
+                let idle = saved
+                    .conversations
+                    .get(&id)
+                    .is_some_and(|c| !c.deleted && !c.active() && !c.compacting());
+                if !idle {
+                    None
+                } else {
+                    let has_request = self
+                        .requests
+                        .lock()
+                        .await
                         .get(&id)
-                        .is_some_and(|c| !c.deleted && !c.active() && !c.compacting())
+                        .is_some_and(|map| !map.is_empty());
+                    if has_request {
+                        None
+                    } else {
+                        self.runtimes.lock().await.remove(&id)
+                    }
+                }
             };
-            if !still_idle {
-                continue;
-            }
-            let runtime = self.runtimes.lock().await.remove(&id);
             if let Some(rt) = runtime {
                 rt.client.close().await;
             }
@@ -1215,6 +1651,7 @@ impl Antigravity {
                 if let Some(current) = saved.conversations.get_mut(id) {
                     old.turns = std::mem::take(&mut current.turns);
                     old.active_turn_id = current.active_turn_id.clone();
+                    old.passive_wakeup = current.passive_wakeup.clone();
                     old.compaction = current.compaction.clone();
                     old.observed_checkpoint_step = current.observed_checkpoint_step;
                     old.observed_usage_step = current.observed_usage_step;
@@ -1253,6 +1690,7 @@ impl Antigravity {
                 if let Some(current) = saved.conversations.get_mut(id) {
                     old.turns = std::mem::take(&mut current.turns);
                     old.active_turn_id = current.active_turn_id.clone();
+                    old.passive_wakeup = current.passive_wakeup.clone();
                     old.compaction = current.compaction.clone();
                     old.observed_checkpoint_step = current.observed_checkpoint_step;
                     old.observed_usage_step = current.observed_usage_step;
@@ -1708,6 +2146,7 @@ impl Antigravity {
             supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::default(),
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
@@ -2545,7 +2984,7 @@ impl Antigravity {
         let root = self.resolve_gemini_root(&c.config).await?;
         let native_id = c.native_id.clone();
         tokio::task::spawn_blocking(move || {
-            local_store::find_local_transcript_file(&root, &native_id).map(|(_, _, len)| len)
+            local_store::find_metrics_transcript_file(&root, &native_id).map(|(_, _, len)| len)
         })
         .await
         .ok()
@@ -2578,6 +3017,7 @@ impl Antigravity {
         id: &str,
         c: &Conversation,
     ) -> anyhow::Result<()> {
+        let start_settle_gen = self.current_passive_settle_gen(id);
         let gemini_root = self
             .resolve_gemini_root(&c.config)
             .await
@@ -2586,7 +3026,7 @@ impl Antigravity {
         let probe_root = gemini_root.clone();
         let probe_id = native_id.clone();
         let found = tokio::task::spawn_blocking(move || {
-            local_store::find_local_transcript_file(&probe_root, &probe_id)
+            local_store::find_metrics_transcript_file(&probe_root, &probe_id)
         })
         .await
         .context("本地转录预检任务异常")?;
@@ -2599,12 +3039,14 @@ impl Antigravity {
         }
         let read_root = gemini_root.clone();
         let read_id = native_id.clone();
-        let parsed = match tokio::task::spawn_blocking(move || {
-            local_store::read_local_transcript_checked(&read_root, &read_id)
+        let (read_result, tail_snap) = tokio::task::spawn_blocking(move || {
+            let read_result = local_store::read_local_transcript_checked(&read_root, &read_id);
+            let tail = local_store::read_local_transcript_tail_snapshot(&read_root, &read_id);
+            (read_result, tail)
         })
         .await
-        .context("本地转录读取任务异常")?
-        {
+        .context("本地转录读取任务异常")?;
+        let parsed = match read_result {
             local_store::LocalTranscriptRead::Ok(parsed) => parsed,
             local_store::LocalTranscriptRead::NotFound => {
                 return Err(error(
@@ -2633,12 +3075,23 @@ impl Antigravity {
         }
         let tail_changed = {
             let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(id)
-                && !conv.deleted
-                && !conv.active()
-                && conv.native_id == c.native_id
-                && conv.edit_history_head == c.edit_history_head
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .filter(|conv| !conv.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            // 编辑前严格同步读盘期间若并发发生被动唤醒激活/收敛或新受管执行，
+            // 严禁拿过期读盘覆写刚清零的转录水位并放行不可逆 /rewind，立即返回 409。
+            if conv.active()
+                || conv.compacting()
+                || self.current_passive_settle_gen(id) != start_settle_gen
             {
+                return Err(error(
+                    409,
+                    "Antigravity 会话在核对期间发生了新的原生执行，请取消后重新编辑",
+                ));
+            }
+            if conv.native_id == c.native_id && conv.edit_history_head == c.edit_history_head {
                 let outcome = conv.sync_local_turns_with_spawns(
                     parsed.turns,
                     &parsed.checkpoints,
@@ -2651,14 +3104,22 @@ impl Antigravity {
                             .max(last.signature()),
                     );
                 }
+                let prev_canonical_watermark = conv.passive_wakeup.effective_canonical_watermark(
+                    conv.local_transcript_mtime_ms,
+                    conv.local_transcript_len,
+                );
                 conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
                 conv.history_loaded = true;
                 conv.local_transcript_mtime_ms = parsed.mtime_ms;
                 conv.local_transcript_len = parsed.file_len;
-                if conv
-                    .rewound_transcript_len
-                    .is_some_and(|rewound_len| parsed.file_len > rewound_len)
-                {
+                conv.passive_wakeup.record_observed_tail(
+                    &tail_snap,
+                    prev_canonical_watermark,
+                    Some((parsed.mtime_ms, parsed.file_len)),
+                );
+                if conv.rewound_transcript_len.is_some_and(|rewound_len| {
+                    found.map_or(parsed.file_len, |(_, _, len)| len) > rewound_len
+                }) {
                     conv.rewound_transcript_len = None;
                 }
                 if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
@@ -2846,20 +3307,112 @@ impl Antigravity {
         c: Conversation,
         gemini_root: PathBuf,
     ) -> bool {
+        let start_settle_gen = self.current_passive_settle_gen(id);
         let native_id = c.native_id.clone();
         let probe_root = gemini_root.clone();
         let probe_id = native_id.clone();
         let found = tokio::task::spawn_blocking(move || {
-            local_store::find_local_transcript_file(&probe_root, &probe_id)
+            let local = local_store::find_local_transcript_file(&probe_root, &probe_id);
+            let metrics_len = local_store::find_metrics_transcript_file(&probe_root, &probe_id)
+                .map(|(_, _, len)| len);
+            let confirmed_absent = local.is_none()
+                && metrics_len.is_none()
+                && local_store::confirm_transcript_absent(&probe_root, &probe_id);
+            (local, metrics_len, confirmed_absent)
         })
         .await
-        .ok()
-        .flatten();
-        let Some((_path, mtime_ms, file_len)) = found else {
+        .ok();
+        let Some((local, metrics_len, confirmed_absent)) = found else {
             return false;
         };
+        let Some((_path, mtime_ms, file_len)) = local else {
+            if let Some(large_len) = metrics_len {
+                // 转录超过 32 MiB 跳过全量重读，但仍走 O(1) 有界尾读统一驱动 `record_observed_tail`
+                // 并在越过 `/rewind` 水位后清除 `rewound_transcript_len`，杜绝大文件永久卡脏或失效。
+                if c.rewound_transcript_len
+                    .is_some_and(|rewound_len| large_len <= rewound_len)
+                {
+                    return false;
+                }
+                let need_tail = c.passive_wakeup.last_known_tail.is_none()
+                    && !c.active()
+                    && !c.compacting();
+                let need_clear_rewind = c
+                    .rewound_transcript_len
+                    .is_some_and(|rewound_len| large_len > rewound_len)
+                    && !c.active()
+                    && !c.compacting();
+                if need_tail || need_clear_rewind {
+                    let tail_snap = if need_tail {
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                local_store::read_local_transcript_tail_snapshot(
+                                    &gemini_root,
+                                    &native_id,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown()),
+                        )
+                    } else {
+                        None
+                    };
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
+                        !conv.deleted
+                            && !conv.active()
+                            && !conv.compacting()
+                            && conv.native_id == c.native_id
+                            && conv.edit_history_head == c.edit_history_head
+                            && conv.rewound_transcript_len == c.rewound_transcript_len
+                            && self.current_passive_settle_gen(id) == start_settle_gen
+                    }) {
+                        if let Some(snap) = tail_snap
+                            && conv.passive_wakeup.last_known_tail.is_none()
+                        {
+                            let prev_canonical =
+                                conv.passive_wakeup.effective_canonical_watermark(
+                                    conv.local_transcript_mtime_ms,
+                                    conv.local_transcript_len,
+                                );
+                            conv.passive_wakeup
+                                .record_observed_tail(&snap, prev_canonical, None);
+                        }
+                        if conv
+                            .rewound_transcript_len
+                            .is_some_and(|rewound_len| large_len > rewound_len)
+                        {
+                            conv.rewound_transcript_len = None;
+                            let _ = self.persist_locked(&mut saved, Some(id)).await;
+                        }
+                    }
+                }
+            } else if confirmed_absent {
+                // 仅在严格核实 `gemini_root` 可达、非符号链接且确无转录文件时置位，
+                // 杜绝 WSL 停机/9P 瞬时不可达将已有历史会话误判为无转录并放行旧 DONE。
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
+                    !conv.deleted
+                        && !conv.active()
+                        && !conv.compacting()
+                        && conv.native_id == c.native_id
+                        && conv.edit_history_head == c.edit_history_head
+                        && conv.rewound_transcript_len == c.rewound_transcript_len
+                        && conv.local_transcript_mtime_ms == 0
+                        && conv.local_transcript_len == 0
+                        && conv.passive_wakeup.last_known_tail.is_none()
+                        && conv.passive_wakeup.pre_dirty_baseline.is_none()
+                        && conv.passive_wakeup.last_canonical_watermark.is_none()
+                        && self.current_passive_settle_gen(id) == start_settle_gen
+                }) {
+                    conv.passive_wakeup.confirmed_no_transcript_on_disk = true;
+                }
+            }
+            return false;
+        };
+        let canonical_len = metrics_len.unwrap_or(file_len);
         if c.rewound_transcript_len
-            .is_some_and(|rewound_len| file_len <= rewound_len)
+            .is_some_and(|rewound_len| canonical_len <= rewound_len)
         {
             return false;
         }
@@ -2869,17 +3422,82 @@ impl Antigravity {
             || mtime_ms != c.local_transcript_mtime_ms
             || file_len != c.local_transcript_len;
         if !needs_read {
+            // 内存缺少 `last_known_tail`（服务重启后，或脏态等待清脏自愈，例如 `editMessage` 预同步推进水位后 409、
+            // 或 `transcript_full.jsonl` 先落盘而 `transcript.jsonl` 随后补全）时执行 O(1) 有界尾读，
+            // 同时若 `canonical_len` 已严格越过 `/rewind` 水位则一并清零 `rewound_transcript_len`，
+            // 并校验 `passive_settle_gen` 防并发被动唤醒 TOCTOU。
+            let need_tail =
+                c.passive_wakeup.last_known_tail.is_none() && !c.active() && !c.compacting();
+            let need_clear_rewind = c
+                .rewound_transcript_len
+                .is_some_and(|rewound_len| canonical_len > rewound_len)
+                && !c.active()
+                && !c.compacting();
+            if need_tail || need_clear_rewind {
+                let tail_snap = if need_tail {
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            local_store::read_local_transcript_tail_snapshot(
+                                &gemini_root,
+                                &native_id,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown()),
+                    )
+                } else {
+                    None
+                };
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
+                    !conv.deleted
+                        && !conv.active()
+                        && !conv.compacting()
+                        && conv.native_id == c.native_id
+                        && conv.edit_history_head == c.edit_history_head
+                        && conv.rewound_transcript_len == c.rewound_transcript_len
+                        && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+                        && conv.local_transcript_len == c.local_transcript_len
+                        && self.current_passive_settle_gen(id) == start_settle_gen
+                }) {
+                    conv.passive_wakeup.confirmed_no_transcript_on_disk = false;
+                    if let Some(tail_snap) = tail_snap
+                        && conv.passive_wakeup.last_known_tail.is_none()
+                    {
+                        if conv.passive_wakeup.dirty_since_sync {
+                            conv.passive_wakeup
+                                .record_observed_tail(&tail_snap, None, None);
+                        } else if conv.passive_wakeup.can_capture_idle_tail(&tail_snap) {
+                            conv.passive_wakeup.last_known_tail = Some(tail_snap.cursor());
+                            conv.passive_wakeup.dirty_since_sync = false;
+                            conv.passive_wakeup.pre_dirty_baseline = None;
+                            conv.passive_wakeup.allow_unbaselined_idle_capture = false;
+                            conv.passive_wakeup.dirty_authorization_consumed = false;
+                            conv.passive_wakeup.last_canonical_watermark = None;
+                        }
+                    }
+                    if conv
+                        .rewound_transcript_len
+                        .is_some_and(|rewound_len| canonical_len > rewound_len)
+                    {
+                        conv.rewound_transcript_len = None;
+                        let _ = self.persist_locked(&mut saved, Some(id)).await;
+                    }
+                }
+            }
             return false;
         }
         // 读盘前捕获当前空闲旧 ACP runtime 指针：只有磁盘确有外部新增且 persist_locked 成功时，
         // 才在同一 saved 锁内按 Arc::ptr_eq 精准摘除该旧连接，绝不误杀写路径刚通过 ensure_runtime 建好的新连接。
         let captured_stale_runtime = self.runtimes.lock().await.get(id).cloned();
-        let parsed = tokio::task::spawn_blocking(move || {
-            local_store::read_local_transcript(&gemini_root, &native_id)
+        let (parsed, tail_snap) = tokio::task::spawn_blocking(move || {
+            let parsed = local_store::read_local_transcript(&gemini_root, &native_id);
+            let tail = local_store::read_local_transcript_tail_snapshot(&gemini_root, &native_id);
+            (parsed, tail)
         })
         .await
         .ok()
-        .flatten();
+        .unwrap_or((None, local_store::TranscriptTailSnapshot::unknown()));
         let Some(parsed) = parsed else {
             return false;
         };
@@ -2901,6 +3519,7 @@ impl Antigravity {
                     && conv.local_projection_version == c.local_projection_version
                     && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
                     && conv.local_transcript_len == c.local_transcript_len
+                    && service.current_passive_settle_gen(&thread_id_owned) == start_settle_gen
                 {
                     let outcome = conv.sync_local_turns_with_spawns(
                         parsed.turns,
@@ -2914,14 +3533,22 @@ impl Antigravity {
                                 .max(last.signature()),
                         );
                     }
+                    let prev_canonical_watermark = conv.passive_wakeup.effective_canonical_watermark(
+                        conv.local_transcript_mtime_ms,
+                        conv.local_transcript_len,
+                    );
                     conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
                     conv.history_loaded = true;
                     conv.local_transcript_mtime_ms = parsed.mtime_ms;
                     conv.local_transcript_len = parsed.file_len;
-                    if conv
-                        .rewound_transcript_len
-                        .is_some_and(|rewound_len| parsed.file_len > rewound_len)
-                    {
+                    conv.passive_wakeup.record_observed_tail(
+                        &tail_snap,
+                        prev_canonical_watermark,
+                        Some((parsed.mtime_ms, parsed.file_len)),
+                    );
+                    if conv.rewound_transcript_len.is_some_and(|rewound_len| {
+                        metrics_len.unwrap_or(parsed.file_len) > rewound_len
+                    }) {
                         conv.rewound_transcript_len = None;
                     }
                     if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
@@ -3296,7 +3923,7 @@ impl Antigravity {
         // 详情接口同样先按需静默回填已受理但未绑 ID 的托管子代理卡片，使 historyFingerprint 反映真实 agentThreadId 与终态。
         if subagents::turns_have_completed_unbound_subagent_cards(
             &c.turns,
-            c.active_turn_id.as_deref(),
+            c.effective_active_turn_id(),
         ) {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
@@ -3429,7 +4056,7 @@ impl Antigravity {
         // 避免在 reconcile_turn_subagent_cards 核对真实终态前经 SSE 抢发 active 事件；紧接着随本次 HTTP 响应返回真实终态。
         if subagents::turns_have_completed_unbound_subagent_cards(
             &c.turns,
-            c.active_turn_id.as_deref(),
+            c.effective_active_turn_id(),
         ) {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
@@ -3708,9 +4335,36 @@ impl Antigravity {
                 return Ok((existing, Value::Null));
             }
             // 切入或切出“无限制模式”需调整官方 `--dangerously-skip-permissions` 启动参数：
-            // 仅在会话空闲时优雅关闭旧连接并用 session/resume 接回，不中断正在执行的任务。
-            let _close_stage = crate::send_timing::stage("agyRuntimeReuseCloseMs");
-            if let Some(old_rt) = self.runtimes.lock().await.remove(&c.id) {
+            // 在 saved 写锁内按 `saved -> requests / runtimes` 锁序核对 !active() 且无待处理审批/表单后再原子摘除旧连接。
+            let old_rt = {
+                let saved = self.saved.lock().await;
+                let live_active = saved
+                    .conversations
+                    .get(&c.id)
+                    .is_some_and(Conversation::active);
+                let has_requests = self
+                    .requests
+                    .lock()
+                    .await
+                    .get(&c.id)
+                    .is_some_and(|map| !map.is_empty());
+                if live_active || has_requests {
+                    drop(saved);
+                    crate::send_timing::set_cold_start(false);
+                    return Ok((existing, Value::Null));
+                }
+                let mut runtimes = self.runtimes.lock().await;
+                if runtimes
+                    .get(&c.id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
+                {
+                    runtimes.remove(&c.id)
+                } else {
+                    None
+                }
+            };
+            if let Some(old_rt) = old_rt {
+                let _close_stage = crate::send_timing::stage("agyRuntimeReuseCloseMs");
                 let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
                 old_rt.client.close().await;
             }
@@ -3719,6 +4373,51 @@ impl Antigravity {
         if !create_new && !c.native_id.is_empty() {
             let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
             self.ensure_not_externally_occupied(c).await?;
+            // 冷启动恢复 ACP 连接前，若内存尚未缓存 `last_known_tail` 且非脏，先以 O(1) 有界尾读捕获精确 `step_index` 基线，
+            // 防止 `deliver_queued` 等路径在 `sync_local_transcript_before_write` 前建连触发即时被动唤醒时回退到单水位比较。
+            if !c.active()
+                && !c.compacting()
+                && !c.passive_wakeup.dirty_since_sync
+                && c.passive_wakeup.last_known_tail.is_none()
+            {
+                let start_settle_gen = self.current_passive_settle_gen(&c.id);
+                let snap = self.probe_passive_transcript_tail(&c.id).await;
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(&c.id).filter(|conv| {
+                    !conv.deleted
+                        && !conv.active()
+                        && !conv.compacting()
+                        && !conv.passive_wakeup.dirty_since_sync
+                        && conv.passive_wakeup.last_known_tail.is_none()
+                        && conv.native_id == c.native_id
+                        && conv.edit_history_head == c.edit_history_head
+                        && conv.rewound_transcript_len == c.rewound_transcript_len
+                        && self.current_passive_settle_gen(&c.id) == start_settle_gen
+                }) {
+                    let prev_canonical = conv.passive_wakeup.effective_canonical_watermark(
+                        conv.local_transcript_mtime_ms,
+                        conv.local_transcript_len,
+                    );
+                    if matches!(
+                        snap.state,
+                        local_store::TranscriptTailState::IdleYielded
+                            | local_store::TranscriptTailState::ActiveOrPending
+                    ) {
+                        conv.passive_wakeup
+                            .record_observed_tail(&snap, prev_canonical, None);
+                    } else if prev_canonical.is_some() {
+                        // 冷启动预读返回 Unknown（如 WSL 停机 / 瞬时 9P 错误 / 超 1 MiB 尾行）时，
+                        // 不得继续沿用 DB 遗留的旧轮水位当权威基线，立即失效旧水位并置脏维持 Fail-Closed。
+                        conv.local_transcript_mtime_ms = 0;
+                        conv.local_transcript_len = 0;
+                        conv.passive_wakeup.dirty_since_sync = true;
+                        conv.passive_wakeup.pre_dirty_baseline = None;
+                        conv.passive_wakeup.allow_unbaselined_idle_capture = false;
+                        conv.passive_wakeup.dirty_authorization_consumed = false;
+                        conv.passive_wakeup.last_canonical_watermark = None;
+                    }
+                }
+            }
         }
         let (runtime, setup, channels, initial_commands) = self
             .start_runtime(c, create_new)
@@ -3796,6 +4495,20 @@ impl Antigravity {
                     service.handle_session_update(&tid_updates, update).await;
                 }
             }
+            if let Some(service) = weak_updates.upgrade() {
+                let is_still_owner = {
+                    let runtimes = service.runtimes.lock().await;
+                    runtimes
+                        .get(&tid_updates)
+                        .is_none_or(|cur| Arc::ptr_eq(cur, &update_runtime))
+                };
+                if is_still_owner {
+                    let abnormal = service.is_accepting();
+                    service
+                        .settle_passive_active(&tid_updates, None, true, None, abnormal)
+                        .await;
+                }
+            }
         });
 
         let weak_reqs = Arc::downgrade(self);
@@ -3814,6 +4527,9 @@ impl Antigravity {
                     .await;
             }
             if let Some(service) = weak_reqs.upgrade() {
+                // `update_tx` 与 `request_tx` 由同一 stdout 读取任务在退出时一并 drop；
+                // 仅由 `updates` 泵排空全部缓冲 `session/update` 后执行 `settle_passive_active`，
+                // 防止 `requests` 泵抢跑提前结算导致死连接复活被动活跃态与消息撕裂。
                 service.expire_runtime_requests(&tid_reqs, &runtime).await;
             }
         });
@@ -3875,8 +4591,9 @@ impl Antigravity {
         }
         let now = now_ms();
         let mut events = Vec::new();
-        let mut usage_context: Option<(String, String)> = None;
+        let mut usage_context: Option<(String, String, Value)> = None;
         let mut needs_live_subagent_bind = false;
+        let mut passive_settle: Option<(u64, PassiveSettleMode)> = None;
         if update["sessionUpdate"] == "available_commands_update"
             && let Some(list) = update["availableCommands"].as_array()
         {
@@ -3892,18 +4609,120 @@ impl Antigravity {
                 return;
             };
             let turn_idx = c
-                .active_turn_id
-                .as_deref()
+                .effective_active_turn_id()
                 .and_then(|aid| c.turns.iter().position(|t| t["id"] == aid))
                 .or_else(|| c.turns.len().checked_sub(1));
             let Some(idx) = turn_idx else {
                 return;
             };
             let turn_id = c.turns[idx]["id"].clone();
-            let effect = projection::apply_session_update(&mut c.turns[idx], update, now);
+            let in_cooldown = c.active_turn_id.is_none()
+                && !c.compacting()
+                && !c.passive_wakeup.is_active()
+                && c.passive_wakeup.in_post_stop_cooldown(now);
+            let mut effect = if in_cooldown {
+                projection::apply_session_update_in_cooldown(&mut c.turns[idx], update, now)
+            } else {
+                projection::apply_session_update(&mut c.turns[idx], update, now)
+            };
             c.updated_at = now;
+            if c.active_turn_id.is_none() && !c.compacting() {
+                let has_error_chunk = effect.changed_items.iter().any(|item| item["type"] == "error");
+                let is_active_passive_update = match update["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought") => {
+                        effect.changed_items.iter().any(|item| item["type"] != "error")
+                    }
+                    Some("tool_call" | "tool_call_update") => effect.changed_items.iter().any(|item| {
+                        item["type"] != "collabAgentToolCall"
+                            && matches!(item["status"].as_str(), Some("inProgress" | "running" | "pending"))
+                    }),
+                    _ => false,
+                };
+                if !c.passive_wakeup.is_active() {
+                    // 用户要求最小化兼容 Antigravity 原生异步唤醒（后台任务/子代理回信在主 session/prompt 返回后继续推送）：
+                    // 仅在空闲态收到真实执行流（非空思考/正文或进行中非子代理工具）且未处于手动停止后的残余尾帧冷却期时，
+                    // 才进入被动活跃态并广播 active；冷却期内的残余尾帧就地合并定稿，绝不复活被动活跃态或遗留 inProgress 项。
+                    if is_active_passive_update {
+                        if in_cooldown {
+                            for finalized in finalize_lingering_passive_items(&mut c.turns[idx], now) {
+                                if let Some(slot) = effect
+                                    .changed_items
+                                    .iter_mut()
+                                    .find(|it| it["id"] == finalized["id"])
+                                {
+                                    *slot = finalized;
+                                } else {
+                                    effect.changed_items.push(finalized);
+                                }
+                            }
+                        } else if let Some(tid_str) = turn_id.as_str().filter(|s| !s.is_empty()) {
+                            c.passive_wakeup.on_enter_passive_wave();
+                            c.passive_wakeup.turn_id = Some(tid_str.to_owned());
+                            c.passive_wakeup.started_at_ms = Some(now);
+                            c.passive_wakeup.stop_requested = false;
+                            c.passive_wakeup.stop_deadline_ms = None;
+                            c.passive_wakeup.recent_stopped_at_ms = None;
+                            // 若内存尚未捕获 last_known_tail 且未经历未同步的新受管轮次/回退，
+                            // 则以同源规范水位 `(local_transcript_mtime_ms, local_transcript_len)` 作为回退基线，兼顾 WSL 跨时钟场景。
+                            c.passive_wakeup.baseline_tail = c.passive_wakeup.effective_baseline(
+                                c.local_transcript_mtime_ms,
+                                c.local_transcript_len,
+                            );
+                            let settle_gen = self.bump_passive_settle_gen(thread_id);
+                            passive_settle = Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
+                            events.push(json!({
+                                "method": "thread/status/changed",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "status": { "type": "active" },
+                                    "passiveActiveTurnId": tid_str,
+                                    "passiveStartedAtMs": now,
+                                }
+                            }));
+                        }
+                    }
+                } else if c.passive_wakeup.stop_requested {
+                    // 被动唤醒期间点击停止后，原生取消回推的残余帧不得作废 AfterStop 退化回 60 秒看门狗；
+                    // 仅在绝对截止上限内做短静默防抖，到达截止上限后不再递增代次，确保立即收敛并收尾残留工具。
+                    if effect.token_usage.is_some()
+                        || is_active_passive_update
+                        || has_error_chunk
+                        || matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update" | "plan" | "plan_update")
+                        )
+                    {
+                        let remaining_ms = c
+                            .passive_wakeup
+                            .stop_deadline_ms
+                            .map(|deadline| deadline.saturating_sub(now))
+                            .unwrap_or(0);
+                        if remaining_ms > 0 {
+                            let delay = Duration::from_millis(remaining_ms).min(PASSIVE_STOP_SETTLE_DELAY);
+                            let settle_gen = self.bump_passive_settle_gen(thread_id);
+                            passive_settle = Some((settle_gen, PassiveSettleMode::AfterStop(delay)));
+                        }
+                    }
+                } else if effect.token_usage.is_some() {
+                    let settle_gen = self.bump_passive_settle_gen(thread_id);
+                    passive_settle = Some((settle_gen, PassiveSettleMode::UsageBoundary));
+                } else if is_active_passive_update
+                    || has_error_chunk
+                    || matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update" | "plan" | "plan_update")
+                    )
+                {
+                    let settle_gen = self.bump_passive_settle_gen(thread_id);
+                    passive_settle = Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
+                }
+            }
             // ACP 空闲后送来的用量边界仅触发现有的历史刷新，不能用它伪造续跑。只核对本会话仍待收尾的后台命令。
             if effect.token_usage.is_some() && !c.active() && task_notices::has_unsettled_command(&c.turns[idx], &c.native_id) {
+                if !c.passive_wakeup.dirty_since_sync && c.local_transcript_mtime_ms > 0 {
+                    c.passive_wakeup.last_canonical_watermark =
+                        Some((c.local_transcript_mtime_ms, c.local_transcript_len));
+                }
                 c.local_transcript_mtime_ms = 0;
                 c.local_transcript_len = 0;
                 events.push(json!({"method":"remote/resync","params":{"threadId":thread_id}}));
@@ -3952,13 +4771,13 @@ impl Antigravity {
                     // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
                     c.turns[idx]["_acpUsage"] = actual;
                 }
-                usage_context = Some((c.model.clone(), c.config.instance_id()));
-                events.push(json!({
-                    "method": "thread/tokenUsage/updated",
-                    "params": { "threadId": thread_id, "tokenUsage": merged }
-                }));
+                usage_context = Some((c.model.clone(), c.config.instance_id(), merged));
             }
-            for item in effect.changed_items {
+            let should_persist_idle_turn = c.active_turn_id.is_none()
+                && !c.passive_wakeup.is_active()
+                && !c.compacting()
+                && (!effect.closed_items.is_empty() || !effect.changed_items.is_empty());
+            for item in effect.closed_items.into_iter().chain(effect.changed_items) {
                 if item["type"] == "collabAgentToolCall"
                     && item["source"] == "antigravity"
                     && item["_agySubagentNativeId"].is_null()
@@ -3985,24 +4804,577 @@ impl Antigravity {
                     "params": { "threadId": thread_id, "turnId": turn_id, "plan": plan }
                 }));
             }
-        }
-        if let Some((model, inst_id)) = usage_context {
-            let configured_window = self.configured_context_window(&inst_id);
-            for event in &mut events {
-                if event["method"] == "thread/tokenUsage/updated" {
-                    event["params"]["tokenUsage"] = projection::apply_configured_context_window(
-                        &event["params"]["tokenUsage"],
-                        &model,
-                        configured_window,
-                    );
-                }
+            // 空闲态收到的孤立错误帧、迟到工具完成更新或停止冷却期残余条目不会再走 settle_passive_active，
+            // 此处同步落盘 turns/<id>.json，确保用户已看到的内容跨服务重启不丢失。
+            if should_persist_idle_turn
+                && self.is_accepting()
+                && let Ok(_gate) = self.lifecycle_gate.try_read()
+            {
+                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            }
+            // 在释放 saved 写锁前同步发布快照与状态/条目 SSE 事件，保证与 settle_passive_active / dispatch_turn_releasing 严格按提交序串行。
+            saved.publish_now();
+            for event in events {
+                self.publish(event);
             }
         }
-        for event in events {
-            self.publish(event);
+        if let Some((model, inst_id, merged)) = usage_context {
+            let configured_window = self.configured_context_window(&inst_id);
+            let effective = projection::apply_configured_context_window(
+                &merged,
+                &model,
+                configured_window,
+            );
+            self.publish(json!({
+                "method": "thread/tokenUsage/updated",
+                "params": { "threadId": thread_id, "tokenUsage": effective }
+            }));
+        }
+        if let Some((settle_gen, mode)) = passive_settle {
+            self.spawn_passive_settle(thread_id, settle_gen, mode);
         }
         if needs_live_subagent_bind {
             self.spawn_live_subagent_bind(thread_id);
+        }
+    }
+
+    fn bump_passive_settle_gen(&self, thread_id: &str) -> u64 {
+        let mut gens = self
+            .passive_settle_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = gens
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        gens.insert(thread_id.to_owned(), next);
+        next
+    }
+
+    fn current_passive_settle_gen(&self, thread_id: &str) -> u64 {
+        self.passive_settle_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn passive_settle_gen_matches(&self, thread_id: &str, expected: u64) -> bool {
+        self.passive_settle_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .copied()
+            == Some(expected)
+    }
+
+    async fn probe_passive_transcript_tail(
+        &self,
+        thread_id: &str,
+    ) -> local_store::TranscriptTailSnapshot {
+        let Ok(c) = self.conversation(thread_id).await else {
+            return local_store::TranscriptTailSnapshot::unknown();
+        };
+        if !local_store::valid_native_id(&c.native_id) {
+            return local_store::TranscriptTailSnapshot::unknown();
+        }
+        let Some(root) = self.resolve_gemini_root(&c.config).await else {
+            return local_store::TranscriptTailSnapshot::unknown();
+        };
+        let native_id = c.native_id.clone();
+        let rewound_len = c.rewound_transcript_len;
+        let snap = tokio::task::spawn_blocking(move || {
+            // 多轮 `/rewind` 原位回退按 `find_metrics_transcript_file`（优先 `transcript_full.jsonl` 且无 32 MiB 截断）
+            // 同源核对是否严格越过旧水位，既避免拿紧凑版长度误拦，也避免文件越过 32 MiB 后永久返回 Unknown。
+            if let Some(rewound) = rewound_len {
+                let Some((_path, _mtime, canonical_len)) =
+                    local_store::find_metrics_transcript_file(&root, &native_id)
+                else {
+                    return local_store::TranscriptTailSnapshot::unknown();
+                };
+                if canonical_len <= rewound {
+                    return local_store::TranscriptTailSnapshot::unknown();
+                }
+            }
+            local_store::read_local_transcript_tail_snapshot(&root, &native_id)
+        })
+        .await
+        .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown());
+        snap
+    }
+
+    async fn probe_advanced_idle_tail(
+        &self,
+        thread_id: &str,
+    ) -> Option<local_store::TranscriptTailCursor> {
+        let (baseline, local_started_at_ms) = {
+            let snap = self.saved.read_snapshot();
+            let c = snap.conversations.get(thread_id)?;
+            if !c.passive_wakeup.is_active() {
+                return None;
+            }
+            // 一旦处于脏态且缺少 `baseline_tail`，本机实例同样必须 Fail-Closed 禁传 `local_started_at_ms`，
+            // 防止上一轮/上一波延迟落盘的旧 DONE 命中 50ms 容忍窗将当前被动唤醒提前结算为空闲。
+            let local_started = (c.config.is_local() && !c.passive_wakeup.dirty_since_sync)
+                .then_some(c.passive_wakeup.started_at_ms)
+                .flatten();
+            (c.passive_wakeup.baseline_tail, local_started)
+        };
+        let tail = self.probe_passive_transcript_tail(thread_id).await;
+        tail.is_advanced_past(baseline, local_started_at_ms)
+            .then_some(tail.cursor())
+    }
+
+    /// 受管轮次或手动压缩结束后异步记录当前本地原生转录的 `IdleYielded` 尾游标：
+    /// - 仅采纳严格推进于本轮启动前 `pre_dirty_baseline` 的 `IdleYielded`（新会话首轮或已越过 `/rewind` 水位除外），
+    ///   遇异步刷盘滞后时短等重试一次，仍未推进则保持 Fail-Closed（`dirty_since_sync = true`），绝不回填旧轮 DONE；
+    /// - 写回前严格核对 `native_id` / `edit_history_head` / `rewound_transcript_len` / `pre_dirty_baseline`，防并发污染。
+    fn spawn_capture_idle_transcript_tail(&self, thread_id: &str) {
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        // 派发前同步抓取 `passive_settle_gen`，防止后台重试期间并发发生被动唤醒激活/收敛导致旧尾游标反向清脏。
+        let expected_settle_gen = self.current_passive_settle_gen(thread_id);
+        let tid = thread_id.to_owned();
+        tokio::spawn(async move {
+            let expected = {
+                let snap = service.saved.read_snapshot();
+                snap.conversations
+                    .get(&tid)
+                    .filter(|c| !c.deleted && !c.active() && !c.compacting())
+                    .map(|c| {
+                        (
+                            c.native_id.clone(),
+                            c.edit_history_head.clone(),
+                            c.rewound_transcript_len,
+                            c.local_transcript_mtime_ms,
+                            c.local_transcript_len,
+                            c.passive_wakeup.pre_dirty_baseline,
+                            c.passive_wakeup.allow_unbaselined_idle_capture,
+                        )
+                    })
+            };
+            let Some((
+                expected_native_id,
+                expected_edit_head,
+                expected_rewound_len,
+                expected_local_mtime,
+                expected_local_len,
+                pre_dirty_baseline,
+                allow_initial_capture,
+            )) = expected
+            else {
+                return;
+            };
+            #[cfg(not(test))]
+            const RETRY_DELAY: Duration = Duration::from_millis(180);
+            #[cfg(test)]
+            const RETRY_DELAY: Duration = Duration::from_millis(20);
+            let mut captured = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                if service.current_passive_settle_gen(&tid) != expected_settle_gen {
+                    return;
+                }
+                let snap = service.probe_passive_transcript_tail(&tid).await;
+                if snap.state == local_store::TranscriptTailState::IdleYielded && snap.file_len > 0 {
+                    let progressed = match pre_dirty_baseline {
+                        Some(prev) => snap.is_advanced_past(Some(prev), None),
+                        None => allow_initial_capture,
+                    };
+                    if progressed {
+                        captured = Some(snap);
+                        break;
+                    }
+                    // 磁盘尚未将刚结束轮次的新 DONE 刷盘（仍停留在旧轮 DONE），短等一次重试；仍未推进则保持 dirty_since_sync。
+                    continue;
+                }
+                if snap.state != local_store::TranscriptTailState::ActiveOrPending
+                    && !(allow_initial_capture
+                        && snap.state == local_store::TranscriptTailState::Unknown)
+                {
+                    break;
+                }
+            }
+            let Some(snap) = captured else {
+                return;
+            };
+            let mut saved = service.saved.lock().await;
+            if let Some(c) = saved.conversations.get_mut(&tid).filter(|c| {
+                !c.deleted
+                    && !c.active()
+                    && !c.compacting()
+                    && c.native_id == expected_native_id
+                    && c.edit_history_head == expected_edit_head
+                    && c.rewound_transcript_len == expected_rewound_len
+                    && c.local_transcript_mtime_ms == expected_local_mtime
+                    && c.local_transcript_len == expected_local_len
+                    && c.passive_wakeup.pre_dirty_baseline == pre_dirty_baseline
+                    && service.current_passive_settle_gen(&tid) == expected_settle_gen
+                    && c.passive_wakeup.can_capture_idle_tail(&snap)
+            }) {
+                c.passive_wakeup.last_known_tail = Some(snap.cursor());
+                c.passive_wakeup.dirty_since_sync = false;
+                c.passive_wakeup.pre_dirty_baseline = None;
+                c.passive_wakeup.allow_unbaselined_idle_capture = false;
+                c.passive_wakeup.dirty_authorization_consumed = false;
+                c.passive_wakeup.confirmed_no_transcript_on_disk = false;
+                c.passive_wakeup.last_canonical_watermark = None;
+            }
+        });
+    }
+
+    /// 调度 Antigravity 被动唤醒态的收敛检查：
+    /// - `UsageBoundary`：每次模型步骤结束的 `usage_update` 触发短防抖，在确认无待审批/提问、无进行中非子代理工具且
+    ///   本地原生转录尾行严格推进至 `PLANNER_RESPONSE(DONE, tool_calls=[])` 后立即退出；若处于重试/未推进则交看门狗兜底。
+    /// - `AfterStop`：用户对被动活跃会话下发 `session/cancel` 后经短静默（受绝对截止上限约束）即退出并收尾残留进行中条目。
+    /// - `ActivityWatchdog`：无本地转录或异常中断时的防卡死兜底；若存在待审批/提问或活跃非子代理工具且转录未推进至交回控制权则顺延。
+    fn passive_watchdog_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = *self
+            .test_passive_watchdog_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return timeout;
+        }
+        PASSIVE_WATCHDOG_IDLE_TIMEOUT
+    }
+
+    fn spawn_passive_settle(&self, thread_id: &str, settle_gen: u64, mode: PassiveSettleMode) {
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        let watchdog_timeout = self.passive_watchdog_timeout();
+        let tid = thread_id.to_owned();
+        tokio::spawn(async move {
+            match mode {
+                PassiveSettleMode::UsageBoundary => {
+                    for delay in [PASSIVE_USAGE_SETTLE_DELAY, PASSIVE_USAGE_RECHECK_DELAY] {
+                        tokio::time::sleep(delay).await;
+                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
+                            return;
+                        }
+                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                            continue;
+                        }
+                        let has_running_tool = service
+                            .saved
+                            .read_snapshot()
+                            .conversations
+                            .get(&tid)
+                            .is_some_and(Conversation::has_active_passive_tool);
+                        if has_running_tool {
+                            continue;
+                        }
+                        if let Some(cursor) = service.probe_advanced_idle_tail(&tid).await {
+                            service
+                                .settle_passive_active(&tid, Some(settle_gen), false, Some(cursor), false)
+                                .await;
+                            return;
+                        }
+                    }
+                    let mut wait = watchdog_timeout
+                        .saturating_sub(PASSIVE_USAGE_SETTLE_DELAY + PASSIVE_USAGE_RECHECK_DELAY);
+                    let mut tool_silent_rounds: u32 = 0;
+                    loop {
+                        tokio::time::sleep(wait).await;
+                        wait = watchdog_timeout;
+                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
+                            return;
+                        }
+                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                            continue;
+                        }
+                        let (has_running_tool, has_error_tail) = {
+                            let snap = service.saved.read_snapshot();
+                            snap.conversations
+                                .get(&tid)
+                                .map(|c| {
+                                    let error_tail = c
+                                        .passive_wakeup
+                                        .turn_id()
+                                        .and_then(|pt| {
+                                            c.turns
+                                                .iter()
+                                                .enumerate()
+                                                .rev()
+                                                .find(|(_, t)| t["id"].as_str() == Some(pt))
+                                        })
+                                        .is_some_and(|(idx, t)| {
+                                            turn_ended_with_acp_error_key(t, idx).is_some()
+                                        });
+                                    (c.has_active_passive_tool(), error_tail)
+                                })
+                                .unwrap_or((false, false))
+                        };
+                        let advanced_cursor = service.probe_advanced_idle_tail(&tid).await;
+                        if has_running_tool
+                            && advanced_cursor.is_none()
+                            && !has_error_tail
+                            && tool_silent_rounds < PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS
+                        {
+                            tool_silent_rounds += 1;
+                            continue;
+                        }
+                        service
+                            .settle_passive_active(&tid, Some(settle_gen), true, advanced_cursor, false)
+                            .await;
+                        return;
+                    }
+                }
+                PassiveSettleMode::AfterStop(delay) => {
+                    tokio::time::sleep(delay).await;
+                    if !service.passive_settle_gen_matches(&tid, settle_gen) {
+                        return;
+                    }
+                    service
+                        .settle_passive_active(&tid, Some(settle_gen), true, None, false)
+                        .await;
+                }
+                PassiveSettleMode::ActivityWatchdog => {
+                    let mut tool_silent_rounds: u32 = 0;
+                    loop {
+                        tokio::time::sleep(watchdog_timeout).await;
+                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
+                            return;
+                        }
+                        if service.requests.lock().await.get(&tid).is_some_and(|m| !m.is_empty()) {
+                            continue;
+                        }
+                        let (has_running_tool, has_error_tail) = {
+                            let snap = service.saved.read_snapshot();
+                            snap.conversations
+                                .get(&tid)
+                                .map(|c| {
+                                    let error_tail = c
+                                        .passive_wakeup
+                                        .turn_id()
+                                        .and_then(|pt| {
+                                            c.turns
+                                                .iter()
+                                                .enumerate()
+                                                .rev()
+                                                .find(|(_, t)| t["id"].as_str() == Some(pt))
+                                        })
+                                        .is_some_and(|(idx, t)| {
+                                            turn_ended_with_acp_error_key(t, idx).is_some()
+                                        });
+                                    (c.has_active_passive_tool(), error_tail)
+                                })
+                                .unwrap_or((false, false))
+                        };
+                        let advanced_cursor = service.probe_advanced_idle_tail(&tid).await;
+                        if has_running_tool
+                            && advanced_cursor.is_none()
+                            && !has_error_tail
+                            && tool_silent_rounds < PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS
+                        {
+                            tool_silent_rounds += 1;
+                            continue;
+                        }
+                        service
+                            .settle_passive_active(&tid, Some(settle_gen), true, advanced_cursor, false)
+                            .await;
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn settle_passive_active(
+        &self,
+        thread_id: &str,
+        expected_gen: Option<u64>,
+        allow_with_running_tools: bool,
+        settled_tail: Option<local_store::TranscriptTailCursor>,
+        abnormal_disconnect: bool,
+    ) {
+        if self.deletions.confirmed_thread(thread_id) {
+            return;
+        }
+        let now = now_ms();
+        let (settled, cancel_stopped_turn_id) = {
+            let mut saved = self.saved.lock().await;
+            if let Some(settle_gen) = expected_gen
+                && !self.passive_settle_gen_matches(thread_id, settle_gen)
+            {
+                return;
+            }
+            let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else {
+                return;
+            };
+            if c.active_turn_id.is_some() {
+                c.passive_wakeup.clear_active();
+                return;
+            }
+            if !c.passive_wakeup.is_active() {
+                return;
+            }
+            // 在 saved 锁内做最终 TOCTOU 防护：非停止/断连路径若刚到达待审批/提问或工具调用，立即放弃收敛。
+            if expected_gen.is_some() && !c.passive_wakeup.stop_requested {
+                if self.requests.lock().await.get(thread_id).is_some_and(|m| !m.is_empty()) {
+                    return;
+                }
+                if !allow_with_running_tools && c.has_active_passive_tool() {
+                    return;
+                }
+            }
+            let was_stop_requested = c.passive_wakeup.stop_requested;
+            let turn_id = c.passive_wakeup.turn_id.clone().unwrap();
+            if let Some(cursor) = settled_tail {
+                c.passive_wakeup.last_known_tail = Some(cursor);
+                c.passive_wakeup.dirty_since_sync = false;
+                c.passive_wakeup.pre_dirty_baseline = None;
+                c.passive_wakeup.allow_unbaselined_idle_capture = false;
+                c.passive_wakeup.dirty_authorization_consumed = false;
+                c.passive_wakeup.confirmed_no_transcript_on_disk = false;
+                c.passive_wakeup.last_canonical_watermark = None;
+            } else {
+                // 无新游标收敛（AfterStop/看门狗/断连）时，先将进入本波前的未消费基线保留到 pre_dirty_baseline，
+                // 若上一脏态工作单元已消费过旧基线/一次性许可则同步撤销并置脏，确保后续同步拒绝回填更早轮次旧 DONE。
+                let was_consumed_dirty =
+                    c.passive_wakeup.dirty_since_sync && c.passive_wakeup.dirty_authorization_consumed;
+                // 与 `effective_baseline()` 保持同一不变式：仅在非脏态允许参考 `local_transcript_mtime_ms/len`，
+                // 防止脏态经 `on_enter_passive_wave()` 撤销授权后在 `settle_passive_active(None)` 复活旧水位。
+                let canonical = (!c.passive_wakeup.dirty_since_sync)
+                    .then(|| {
+                        c.passive_wakeup.effective_canonical_watermark(
+                            c.local_transcript_mtime_ms,
+                            c.local_transcript_len,
+                        )
+                    })
+                    .flatten();
+                let preserved_prev = if was_consumed_dirty {
+                    None
+                } else {
+                    c.passive_wakeup
+                        .baseline_tail
+                        .or(c.passive_wakeup.last_known_tail)
+                        .or(c.passive_wakeup.pre_dirty_baseline)
+                        .or_else(|| {
+                            canonical.map(|(mtime_ms, file_len)| {
+                                local_store::TranscriptTailCursor::from_canonical_watermark(
+                                    mtime_ms, file_len,
+                                )
+                            })
+                        })
+                };
+                let allow_unbaselined = !was_consumed_dirty
+                    && preserved_prev.is_none()
+                    && (c.passive_wakeup.confirmed_no_transcript_on_disk
+                        || c.passive_wakeup.allow_unbaselined_idle_capture);
+                c.passive_wakeup.last_known_tail = None;
+                c.passive_wakeup.dirty_since_sync = true;
+                c.passive_wakeup.pre_dirty_baseline = preserved_prev;
+                c.passive_wakeup.allow_unbaselined_idle_capture = allow_unbaselined;
+                // 所有经 settle_passive_active(None) 透传给事后同步的脏态授权（含 pre_dirty_baseline 与 allow_unbaselined）
+                // 均为一次性：若事后同步清脏前再次进入新一波被动唤醒或新受管轮次，立即撤销回退 Fail-Closed。
+                c.passive_wakeup.dirty_authorization_consumed =
+                    preserved_prev.is_some() || allow_unbaselined;
+                c.passive_wakeup.confirmed_no_transcript_on_disk = false;
+                c.passive_wakeup.last_canonical_watermark = canonical;
+            }
+            c.passive_wakeup.clear_active();
+            if was_stop_requested {
+                c.passive_wakeup.recent_stopped_at_ms = Some(now);
+            }
+            let _ = self.bump_passive_settle_gen(thread_id);
+            let mut events = Vec::new();
+            let target_idx = c
+                .turns
+                .iter()
+                .rposition(|t| t["id"].as_str() == Some(turn_id.as_str()))
+                .or_else(|| c.turns.len().checked_sub(1));
+            let mut paused_for_error = false;
+            if let Some(idx) = target_idx
+                && let Some(turn) = c.turns.get_mut(idx)
+            {
+                let actual_turn_id = turn["id"].clone();
+                let actual_turn_id_str = actual_turn_id.as_str().unwrap_or("passive").to_owned();
+                let mut interrupted_item_id: Option<String> = None;
+                // 退出回空闲并落盘前统一收尾所有非子代理的残留进行中条目，绝不将进行中卡片留在已空闲轮次中。
+                for item in finalize_lingering_passive_items(turn, now) {
+                    if item["status"] == "interrupted" && interrupted_item_id.is_none() {
+                        interrupted_item_id = item["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    let clean = decorate_emitted_item(thread_id, &c.native_id, item);
+                    events.push(json!({
+                        "method": "item/updated",
+                        "params": { "threadId": thread_id, "turnId": actual_turn_id, "item": clean }
+                    }));
+                }
+                // 被动唤醒以实时 ACP 错误项、被强行中断的运行中工具或意外断连异常收尾时，
+                // 暂停后续排队消息并等待人工核对；若旧错误键已去重返回 false，不得吞掉本波新发生的断连或工具中断。
+                if let Some(error_key) = turn_ended_with_acp_error_key(turn, idx) {
+                    paused_for_error = c.remote_queue.pause_for_error(
+                        &error_key,
+                        "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                    );
+                }
+                if !paused_for_error && !was_stop_requested && !c.remote_queue.messages.is_empty() {
+                    if let Some(item_id) = interrupted_item_id {
+                        let pause_key = format!("{actual_turn_id_str}:passive-interrupted:{item_id}");
+                        paused_for_error = c.remote_queue.pause_for_error(
+                            &pause_key,
+                            "被动续跑中的工具调用未正常结束，队列已暂停；请核对后手动重试",
+                        );
+                    } else if abnormal_disconnect {
+                        let pause_key = format!("{actual_turn_id_str}:passive-disconnect:{now}");
+                        paused_for_error = c.remote_queue.pause_for_error(
+                            &pause_key,
+                            "Antigravity 连接在被动续跑期间意外断开，队列已暂停；请核对后手动重试",
+                        );
+                    }
+                }
+            }
+            let _ = paused_for_error;
+            // 清零本地转录水位，使前端收到 idle 后的 scheduleReload 自动回填最新统计、后台命令回执与子代理身份。
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.updated_at = now;
+            c.unread = true;
+            if self.is_accepting()
+                && let Ok(_gate) = self.lifecycle_gate.try_read()
+            {
+                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            }
+            events.push(json!({
+                "method": "thread/status/changed",
+                "params": {
+                    "threadId": thread_id,
+                    "status": { "type": "idle" },
+                    "passiveActiveTurnId": Value::Null,
+                    "passiveStartedAtMs": Value::Null,
+                    "passiveSettled": true,
+                }
+            }));
+            // 在释放 saved 锁（及跨异步 cancel_turn_requests().await）前立即发布快照与 SSE，防止与后续新轮次或新一波唤醒事件倒挂。
+            saved.publish_now();
+            for event in events {
+                self.publish(event);
+            }
+            (true, was_stop_requested.then_some(turn_id))
+        };
+        if settled {
+            if let Some(stopped_turn_id) = cancel_stopped_turn_id {
+                let current_rt = self.runtimes.lock().await.get(thread_id).cloned();
+                if let Some(rt) = current_rt.filter(|rt| rt.client.is_live()) {
+                    let _ = self
+                        .cancel_turn_requests(thread_id, &rt, Some(stopped_turn_id.as_str()))
+                        .await;
+                }
+            }
+            self.queue_changed(thread_id).await;
         }
     }
 
@@ -4026,7 +5398,7 @@ impl Antigravity {
             || !local_store::valid_native_id(&c.native_id)
             || !subagents::turns_have_completed_unbound_subagent_cards(
                 &c.turns,
-                c.active_turn_id.as_deref(),
+                c.effective_active_turn_id(),
             )
         {
             return 0;
@@ -4045,7 +5417,10 @@ impl Antigravity {
         let probed = tokio::task::spawn_blocking(move || {
             match local_store::probe_local_transcript_file(&probe_root, &probe_native) {
                 local_store::TranscriptProbe::Found(_, mtime_ms, file_len) => {
-                    Some((mtime_ms, file_len))
+                    let metrics_len =
+                        local_store::find_metrics_transcript_file(&probe_root, &probe_native)
+                            .map(|(_, _, len)| len);
+                    Some((mtime_ms, file_len, metrics_len))
                 }
                 _ => None,
             }
@@ -4053,17 +5428,18 @@ impl Antigravity {
         .await
         .ok()
         .flatten();
-        let Some((mtime_ms, file_len)) = probed else {
+        let Some((mtime_ms, file_len, metrics_len)) = probed else {
             return 0;
         };
-        // 与 sync_local_transcript_from_root 对齐：/rewind 原位回退后磁盘尚未超过旧水位时严禁回填旧分支子代理。
+        // 与 sync_local_transcript_from_root 对齐：/rewind 原位回退后按无上限同源文件核对是否已越过旧水位，
+        // 避免 transcript_full.jsonl 越过 32 MiB 降级读紧凑版时误拦实时子代理绑定。
         if c.rewound_transcript_len
-            .is_some_and(|rewound_len| file_len <= rewound_len)
+            .is_some_and(|rewound_len| metrics_len.unwrap_or(file_len) <= rewound_len)
         {
             return 0;
         }
         let unbound_sig =
-            subagents::unbound_subagent_cards_signature(&c.turns, c.active_turn_id.as_deref());
+            subagents::unbound_subagent_cards_signature(&c.turns, c.effective_active_turn_id());
         let scan_key = (native_id.clone(), mtime_ms, file_len, unbound_sig);
         if use_scan_cache
             && self
@@ -4110,7 +5486,7 @@ impl Antigravity {
                         && conv.edit_history_head == expected_edit_head
                         && conv.rewound_transcript_len == expected_rewound_len
                 }) {
-                    let active_turn_id = conv.active_turn_id.clone();
+                    let active_turn_id = conv.effective_active_turn_id().map(str::to_owned);
                     let bound = subagents::bind_managed_turn_subagents(
                         &conv.native_id,
                         &mut conv.turns,
@@ -4136,7 +5512,7 @@ impl Antigravity {
                     }
                     let next_sig = subagents::unbound_subagent_cards_signature(
                         &conv.turns,
-                        conv.active_turn_id.as_deref(),
+                        conv.effective_active_turn_id(),
                     );
                     let should_persist = !bound.is_empty() && !conv.active();
                     let bound_len = bound.len();
@@ -4311,7 +5687,7 @@ impl Antigravity {
                     let has_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
                         subagents::turns_have_completed_unbound_subagent_cards(
                             &c.turns,
-                            c.active_turn_id.as_deref(),
+                            c.effective_active_turn_id(),
                         )
                     });
                     if !has_pending {
@@ -4326,7 +5702,7 @@ impl Antigravity {
                     let still_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
                         subagents::turns_have_completed_unbound_subagent_cards(
                             &c.turns,
-                            c.active_turn_id.as_deref(),
+                            c.effective_active_turn_id(),
                         )
                     });
                     if !still_pending {
@@ -4397,11 +5773,15 @@ impl Antigravity {
             requests.values().any(|pending| pending.rpc_id == req.id && Arc::ptr_eq(&pending.runtime, runtime))) {
             return;
         }
-        let turn_id = self.conversation(thread_id).await.ok().and_then(|c|
-            c.active_turn_id.or_else(|| c.turns.last().and_then(|turn| turn["id"].as_str()).map(str::to_owned)));
+        let turn_id = self.conversation(thread_id).await.ok().and_then(|c| {
+            c.effective_active_turn_id()
+                .map(str::to_owned)
+                .or_else(|| c.turns.last().and_then(|turn| turn["id"].as_str()).map(str::to_owned))
+        });
         if let Some(turn_id) = &turn_id {
             self.confirm_matching_turn_message(thread_id, turn_id, Some(&runtime.native_session_id), "approval_or_form").await;
         }
+        let request_id_key = request_id.clone();
         self.requests
             .lock()
             .await
@@ -4418,22 +5798,106 @@ impl Antigravity {
                 },
             );
         // 用户要求停止以原生结果为准；取消通知之后迟到的审批也须答复取消，不能让原生轮次继续等用户。
-        let should_cancel = |c: &Conversation| c.turns.iter().any(|turn|
-            turn_id.as_deref().is_some_and(|id| turn["id"] == id)
-                && (turn["_stopRequested"] == true || matches!(turn["status"].as_str(), Some("interrupted" | "failed"))));
+        // 受管轮次仍在途时按原轮次 `_stopRequested`/终态判定；非受管状态下，已进入被动唤醒只看独立 `stop_requested`，
+        // 尚未收到 updates 激活帧时仅在手动停止后的短冷却窗内取消，绝不因历史 400 failed 末轮误取消新一轮 Reactive Wakeup 审批。
+        let now = now_ms();
+        let should_cancel = |c: &Conversation| {
+            if c.active_turn_id.is_some() {
+                return c.turns.iter().any(|turn| {
+                    turn_id.as_deref().is_some_and(|id| turn["id"] == id)
+                        && (turn["_stopRequested"] == true
+                            || matches!(turn["status"].as_str(), Some("interrupted" | "failed")))
+                });
+            }
+            if c.passive_wakeup.is_active() {
+                return c.passive_wakeup.stop_requested;
+            }
+            c.passive_wakeup.in_post_stop_cooldown(now)
+        };
+        let mut cancelled_incoming = false;
         if self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c)) {
             let lock = self.lock(thread_id).await;
             let _guard = lock.lock().await;
             let current = self.runtimes.lock().await.get(thread_id).cloned();
             if current.is_some_and(|rt| Arc::ptr_eq(&rt, runtime))
                 && self.conversation(thread_id).await.is_ok_and(|c| should_cancel(&c))
-                && let Err(failure) = self.cancel_turn_requests(thread_id, runtime, turn_id.as_deref()).await
             {
-                // 写入失败保留审批和执行状态；现有等待提示仍可操作，不伪造取消完成。
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "harness.antigravity_cancel_permission_failed",
-                    json!({"threadId":thread_id,"error":failure.to_string()}),
-                );
+                cancelled_incoming = true;
+                if let Err(failure) = self.cancel_turn_requests(thread_id, runtime, turn_id.as_deref()).await {
+                    // 写入失败保留审批和执行状态；现有等待提示仍可操作，不伪造取消完成。
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "harness.antigravity_cancel_permission_failed",
+                        json!({"threadId":thread_id,"error":failure.to_string()}),
+                    );
+                }
+            }
+        }
+        if !cancelled_incoming {
+            // 若存活 ACP 在空闲态抢先经 requests 通道发来合法审批/提问（早于 updates 通道的 tool_call），
+            // 在 saved 锁内二次核对连接仍存活且仍为当前连接、本请求未被并发 stop/cancel 移除且未落入最新停止冷却窗，
+            // 再拉起被动活跃态或刷新看门狗，彻底杜绝已停/死连接幽灵复活 60s。
+            let passive_gen = {
+                let mut saved = self.saved.lock().await;
+                let fresh_now = now_ms();
+                let still_valid_live = runtime.client.is_live()
+                    && self
+                        .runtimes
+                        .lock()
+                        .await
+                        .get(thread_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, runtime))
+                    && self
+                        .requests
+                        .lock()
+                        .await
+                        .get(thread_id)
+                        .is_some_and(|map| map.contains_key(&request_id_key));
+                if still_valid_live
+                    && let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted)
+                    && c.active_turn_id.is_none()
+                    && !c.compacting()
+                {
+                    if !c.passive_wakeup.is_active() {
+                        if !c.passive_wakeup.in_post_stop_cooldown(fresh_now)
+                            && let Some(tid_str) = turn_id.as_deref().filter(|s| !s.is_empty())
+                        {
+                            c.passive_wakeup.on_enter_passive_wave();
+                            c.passive_wakeup.turn_id = Some(tid_str.to_owned());
+                            c.passive_wakeup.started_at_ms = Some(fresh_now);
+                            c.passive_wakeup.stop_requested = false;
+                            c.passive_wakeup.stop_deadline_ms = None;
+                            c.passive_wakeup.recent_stopped_at_ms = None;
+                            c.passive_wakeup.baseline_tail = c.passive_wakeup.effective_baseline(
+                                c.local_transcript_mtime_ms,
+                                c.local_transcript_len,
+                            );
+                            let settle_gen = self.bump_passive_settle_gen(thread_id);
+                            let ev = json!({
+                                "method": "thread/status/changed",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "status": { "type": "active" },
+                                    "passiveActiveTurnId": tid_str,
+                                    "passiveStartedAtMs": fresh_now,
+                                }
+                            });
+                            saved.publish_now();
+                            self.publish(ev);
+                            Some(settle_gen)
+                        } else {
+                            None
+                        }
+                    } else if !c.passive_wakeup.stop_requested {
+                        Some(self.bump_passive_settle_gen(thread_id))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(settle_gen) = passive_gen {
+                self.spawn_passive_settle(thread_id, settle_gen, PassiveSettleMode::ActivityWatchdog);
             }
         }
         self.requests_changed(thread_id).await;
@@ -4459,7 +5923,25 @@ impl Antigravity {
         let _response = pending.response_gate.lock().await;
         if !self.pending_request_exists(thread_id, id, pending).await { return Ok(()); }
         pending.runtime.client.respond_result(pending.rpc_id.clone(), pending.cancelled_response()).await?;
-        if let Some(requests) = self.requests.lock().await.get_mut(thread_id) { requests.remove(id); }
+        // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
+        // 若 Agent 经 `$/cancel_request` 主动取消被动唤醒中的待处理请求（非用户手动停止），
+        // 在移除请求前先原子递增 passive_settle_gen 并重挂看门狗，防止旧周期看门狗趁 requests 变空瞬间误判空闲。
+        let passive_gen = {
+            let saved = self.saved.lock().await;
+            let next_gen = saved.conversations.get(thread_id).and_then(|conv| {
+                (conv.active_turn_id.is_none()
+                    && conv.passive_wakeup.is_active()
+                    && !conv.passive_wakeup.stop_requested)
+                    .then(|| self.bump_passive_settle_gen(thread_id))
+            });
+            if let Some(requests) = self.requests.lock().await.get_mut(thread_id) {
+                requests.remove(id);
+            }
+            next_gen
+        };
+        if let Some(settle_gen) = passive_gen {
+            self.spawn_passive_settle(thread_id, settle_gen, PassiveSettleMode::ActivityWatchdog);
+        }
         self.publish(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":id}}));
         self.requests_changed(thread_id).await;
         Ok(())
@@ -4544,6 +6026,16 @@ impl Antigravity {
         payload: &Value,
     ) -> anyhow::Result<()> {
         let _apply_stage = crate::send_timing::stage("agyApplyOptionsMs");
+        // 先校验无限制模式与当前存活连接的启动参数是否兼容，避免后续报 409 前先半途篡改模型/思考深度。
+        if let Some(mode) = payload["permissionMode"]
+            .as_str()
+            .or(c.permission_mode.as_deref())
+            .map(str::trim)
+            .filter(|s| matches!(*s, "default" | "accept-edits" | "auto" | "bypassPermissions"))
+            && (mode == "bypassPermissions") != runtime.dangerously_skip_permissions
+        {
+            return Err(error(409, "权限模式将在当前任务结束并重新连接后生效"));
+        }
         if let Some(restore) = c.compaction_model_restore.take() {
             // 若上次手动压缩切模型后尚未切回（例如服务重启或连接中断），下次发送前先按原模型恢复。
             if c.model.is_empty() && !restore.original_model.is_empty() {
@@ -4626,6 +6118,33 @@ impl Antigravity {
         }
     }
 
+    async fn restore_acp_options(
+        runtime: &Arc<ActiveRuntime>,
+        prev_model: &str,
+        prev_effort: &str,
+        prev_mode: Option<&str>,
+        applied: &Conversation,
+    ) {
+        if !prev_model.is_empty() && prev_model != applied.model {
+            let _ = runtime
+                .client
+                .session_set_config_option(&runtime.native_session_id, "model", prev_model)
+                .await;
+        }
+        if !prev_effort.is_empty() && (prev_effort != applied.effort || prev_model != applied.model) {
+            let _ = runtime
+                .client
+                .session_set_config_option(&runtime.native_session_id, "thought_level", prev_effort)
+                .await;
+        }
+        if let Some(mode) = prev_mode
+            && mode != "bypassPermissions"
+            && Some(mode) != applied.permission_mode.as_deref()
+        {
+            let _ = Self::set_native_mode(runtime, mode).await;
+        }
+    }
+
     async fn save_options(&self, c: &Conversation) -> anyhow::Result<()> {
         let mut saved = self.saved.lock().await;
         let current = saved.conversations.get_mut(&c.id)
@@ -4654,10 +6173,56 @@ impl Antigravity {
         }
         self.sync_local_transcript_before_write(thread_id).await;
         c = self.conversation(thread_id).await?;
+        if c.compacting() {
+            return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
+        }
+        if c.active() {
+            return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
+        }
         let (runtime, _) = self.ensure_runtime(&c, false).await?;
+        c = self.conversation(thread_id).await?;
+        if c.compacting() {
+            return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
+        }
+        if c.active() {
+            return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
+        }
         // 确保原会话模型与残留的恢复状态先就位。
+        let (prev_model, prev_effort, prev_mode) = (
+            c.model.clone(),
+            c.effort.clone(),
+            c.permission_mode.clone(),
+        );
         Self::apply_acp_options(&runtime, &mut c, payload).await?;
-        self.save_options(&c).await?;
+        let active_after_options = {
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(thread_id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if conv.compacting() || conv.active() {
+                true
+            } else {
+                conv.model = c.model.clone();
+                conv.effort = c.effort.clone();
+                conv.permission_mode = c.permission_mode.clone();
+                conv.permission_revision = c.permission_revision;
+                conv.compaction_model_restore = c.compaction_model_restore.clone();
+                self.persist_locked(&mut saved, None).await?;
+                false
+            }
+        };
+        if active_after_options {
+            Self::restore_acp_options(
+                &runtime,
+                &prev_model,
+                &prev_effort,
+                prev_mode.as_deref(),
+                &c,
+            )
+            .await;
+            return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
+        }
 
         let original_model = c.model.clone();
         let original_effort = c.effort.clone();
@@ -4685,10 +6250,18 @@ impl Antigravity {
                 };
                 {
                     let mut saved = self.saved.lock().await;
-                    if let Some(conv) = saved.conversations.get_mut(thread_id) {
-                        conv.compaction_model_restore = Some(restore.clone());
-                        self.persist_locked(&mut saved, None).await?;
+                    let conv = saved
+                        .conversations
+                        .get_mut(thread_id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if conv.compacting() {
+                        return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
                     }
+                    if conv.active() {
+                        return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
+                    }
+                    conv.compaction_model_restore = Some(restore.clone());
+                    self.persist_locked(&mut saved, None).await?;
                 }
                 if let Err(failure) = runtime
                     .client
@@ -4737,36 +6310,98 @@ impl Antigravity {
             "turnId": turn_id,
             "itemId": item_id,
         });
-        {
+        let abort_compaction_due_to_active = {
             let mut saved = self.saved.lock().await;
             let conv = saved
                 .conversations
                 .get_mut(thread_id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-            conv.turns.push(turn.clone());
-            conv.active_turn_id = Some(turn_id.clone());
-            conv.compaction = compaction_state.clone();
-            conv.updated_at = now;
-            conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
-            self.persist_locked(&mut saved, Some(thread_id)).await?;
+            if conv.compacting() || conv.active() {
+                true
+            } else {
+                conv.turns.push(turn.clone());
+                conv.active_turn_id = Some(turn_id.clone());
+                let prev_mtime = conv.local_transcript_mtime_ms;
+                let prev_len = conv.local_transcript_len;
+                conv.passive_wakeup
+                    .mark_dirty_for_new_work(prev_mtime, prev_len);
+                // 失效持久化到 DB 的旧轮水位（运行期同源水位已保留在 passive_wakeup 中），
+                // 避免服务重启且冷启动预读返回 Unknown 时误将更早轮次的水位当作最新基线造成 Fail-Open。
+                conv.local_transcript_mtime_ms = 0;
+                conv.local_transcript_len = 0;
+                let _ = self.bump_passive_settle_gen(thread_id);
+                conv.compaction = compaction_state.clone();
+                conv.updated_at = now;
+                conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
+                self.persist_locked(&mut saved, Some(thread_id)).await?;
+                // 在释放 saved 写锁前同步发布快照与 turn/started / item/started，确保与后续流式帧和被动唤醒严格按提交序串行。
+                saved.publish_now();
+                self.publish(json!({
+                    "method": "turn/started",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "turn": turn,
+                        "startedAtMs": now,
+                    }
+                }));
+                self.publish(json!({
+                    "method": "item/started",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": item,
+                    }
+                }));
+                false
+            }
+        };
+        if abort_compaction_due_to_active {
+            // 与 finish_compaction 对齐：必须先切回原模型/思考深度并确认成功（或连接已断开重连后会重设）再清除 compaction_model_restore。
+            if let Some(restore) = switched_restore {
+                let mut restored_cleanly = restore.original_model.is_empty() || !runtime.client.is_live();
+                if !restore.original_model.is_empty() && runtime.client.is_live() {
+                    if let Ok(updated) = runtime
+                        .client
+                        .session_set_config_option(
+                            &runtime.native_session_id,
+                            "model",
+                            &restore.original_model,
+                        )
+                        .await
+                    {
+                        let supports_thought = updated["configOptions"]
+                            .as_array()
+                            .is_some_and(|opts| {
+                                opts.iter().any(|o| {
+                                    o["id"] == "thought_level" || o["category"] == "thought_level"
+                                })
+                            });
+                        if supports_thought && !restore.original_effort.is_empty() {
+                            let _ = runtime
+                                .client
+                                .session_set_config_option(
+                                    &runtime.native_session_id,
+                                    "thought_level",
+                                    &restore.original_effort,
+                                )
+                                .await;
+                        }
+                        restored_cleanly = true;
+                    }
+                }
+                if restored_cleanly {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(thread_id)
+                        && conv.compaction_model_restore.as_ref() == Some(&restore)
+                    {
+                        conv.compaction_model_restore = None;
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                }
+            }
+            return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
         }
-        self.publish(json!({
-            "method": "turn/started",
-            "params": {
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "turn": turn,
-                "startedAtMs": now,
-            }
-        }));
-        self.publish(json!({
-            "method": "item/started",
-            "params": {
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "item": item,
-            }
-        }));
 
         let service = self.clone();
         let tid = thread_id.to_owned();
@@ -4882,7 +6517,7 @@ impl Antigravity {
             ),
         };
 
-        let (final_item, final_turn, token_usage_event) = {
+        let token_usage_event = {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else {
                 return;
@@ -4911,7 +6546,10 @@ impl Antigravity {
             }
             let mut item_snapshot = Value::Null;
             let mut turn_snapshot = Value::Null;
+            let mut stop_requested = false;
             if let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) {
+                stop_requested = turn["_stopRequested"] == true;
+                turn.as_object_mut().unwrap().remove("_stopRequested");
                 turn["status"] = json!(status);
                 turn["turnCompletedAtMs"] = json!(now);
                 turn["completedAt"] = json!(now);
@@ -4940,6 +6578,10 @@ impl Antigravity {
                 turn_snapshot = turn.clone();
             }
             c.updated_at = now;
+            if interrupted || stop_requested {
+                // 使用释放 active_turn_id 当下的新鲜时间戳而非切回压缩模型前的旧 now，避免模型恢复耗时提前耗尽冷却窗。
+                c.passive_wakeup.recent_stopped_at_ms = Some(now_ms());
+            }
             if failed || interrupted {
                 c.remote_queue.pause_for_error(
                     turn_id,
@@ -4952,7 +6594,30 @@ impl Antigravity {
                 Value::Null
             };
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
-            (item_snapshot, displayed, usage_ev)
+            // 在释放 saved 写锁前同步发布快照与压缩完成事件，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
+            saved.publish_now();
+            if item_snapshot.is_object() {
+                self.publish(json!({
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": item_snapshot,
+                    }
+                }));
+            }
+            if displayed.is_object() {
+                self.publish(json!({
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "turn": displayed,
+                        "completedAtMs": now,
+                    }
+                }));
+            }
+            usage_ev
         };
 
         if let Some((usage, model, inst_id)) = token_usage_event {
@@ -4966,27 +6631,7 @@ impl Antigravity {
                 "params": { "threadId": thread_id, "tokenUsage": effective }
             }));
         }
-        if final_item.is_object() {
-            self.publish(json!({
-                "method": "item/completed",
-                "params": {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "item": final_item,
-                }
-            }));
-        }
-        if final_turn.is_object() {
-            self.publish(json!({
-                "method": "turn/completed",
-                "params": {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "turn": final_turn,
-                    "completedAtMs": now,
-                }
-            }));
-        }
+        self.spawn_capture_idle_transcript_tail(thread_id);
         self.queue_changed(thread_id).await;
     }
 
@@ -5106,6 +6751,7 @@ impl Antigravity {
             supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
             compaction: json!({ "state": "idle" }),
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
@@ -5253,14 +6899,16 @@ impl Antigravity {
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller.conversation_naming.remember_owner(&id, &authorization.device.id);
         }
+        let mut no_guard = None;
+        let mut lifecycle_slot = Some(lifecycle);
         let mut started = self
             .dispatch_turn_releasing(
                 &id,
                 &runtime,
                 &dispatch_payload,
                 active_goal.clone(),
-                None,
-                Some(lifecycle),
+                &mut no_guard,
+                &mut lifecycle_slot,
             )
             .await?;
         started["conversationId"] = json!(id);
@@ -5298,8 +6946,17 @@ impl Antigravity {
         runtime: &Arc<ActiveRuntime>,
         payload: &Value,
     ) -> anyhow::Result<Value> {
-        self.dispatch_turn_releasing(thread_id, runtime, payload, None, None, None)
-            .await
+        let mut no_guard = None;
+        let mut no_lifecycle = None;
+        self.dispatch_turn_releasing(
+            thread_id,
+            runtime,
+            payload,
+            None,
+            &mut no_guard,
+            &mut no_lifecycle,
+        )
+        .await
     }
 
     async fn dispatch_turn_releasing(
@@ -5308,8 +6965,8 @@ impl Antigravity {
         runtime: &Arc<ActiveRuntime>,
         payload: &Value,
         turn_goal: Option<Value>,
-        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-        lifecycle: Option<tokio::sync::RwLockReadGuard<'_, ()>>,
+        guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        lifecycle: &mut Option<tokio::sync::RwLockReadGuard<'_, ()>>,
     ) -> anyhow::Result<Value> {
         if self.has_pending_form(thread_id).await {
             return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
@@ -5353,7 +7010,7 @@ impl Antigravity {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
             user_item["_namingPrompt"] = crate::queue_input::prompt(payload).clone();
         }
-        let mut turn = json!({
+        let turn = json!({
             "id": turn_id,
             "status": "inProgress",
             "turnStartedAtMs": now,
@@ -5402,6 +7059,15 @@ impl Antigravity {
             }
             c.turns.push(turn.clone());
             c.active_turn_id = Some(turn_id.clone());
+            let prev_mtime = c.local_transcript_mtime_ms;
+            let prev_len = c.local_transcript_len;
+            c.passive_wakeup
+                .mark_dirty_for_new_work(prev_mtime, prev_len);
+            // 失效持久化到 DB 的旧轮水位（运行期同源水位已保留在 passive_wakeup 中），
+            // 避免服务重启且冷启动预读返回 Unknown 时误将更早轮次的水位当作最新基线造成 Fail-Open。
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            let _ = self.bump_passive_settle_gen(thread_id);
             if let Some(goal) = turn_goal.as_ref() {
                 c.goal = goal.clone();
             }
@@ -5409,30 +7075,32 @@ impl Antigravity {
             c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
             self.prompt_confirmations.lock().await.insert(turn_id.clone(), confirmation);
-        }
-        turn.as_object_mut().unwrap().remove("_pendingUserItem");
-        turn.as_object_mut().unwrap().remove("_pendingPrompts");
-        turn.as_object_mut().unwrap().remove("_generationTiming");
-
-        self.publish(json!({
-            "method": "turn/started",
-            "params": {
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "turn": turn,
-                "startedAtMs": now,
-            }
-        }));
-        if let Some(goal) = turn_goal {
-            // 严格在 spawn session/prompt 之前广播 thread/goal/updated，
-            // 确保绝对早于 finish_turn 的 thread/goal/cleared，避免极快结束的轮次复活残留目标条。
+            let mut emitted_turn = turn.clone();
+            emitted_turn.as_object_mut().unwrap().remove("_pendingUserItem");
+            emitted_turn.as_object_mut().unwrap().remove("_pendingPrompts");
+            emitted_turn.as_object_mut().unwrap().remove("_generationTiming");
+            // 在释放 saved 写锁前同步发布快照与 turn/started，杜绝与前序 settle_passive_active 或后续通知乱序。
+            saved.publish_now();
             self.publish(json!({
-                "method": "thread/goal/updated",
+                "method": "turn/started",
                 "params": {
                     "threadId": thread_id,
-                    "goal": goal,
+                    "turnId": turn_id,
+                    "turn": emitted_turn,
+                    "startedAtMs": now,
                 }
             }));
+            if let Some(goal) = turn_goal {
+                // 严格在 spawn session/prompt 之前广播 thread/goal/updated，
+                // 确保绝对早于 finish_turn 的 thread/goal/cleared，避免极快结束的轮次复活残留目标条。
+                self.publish(json!({
+                    "method": "thread/goal/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "goal": goal,
+                    }
+                }));
+            }
         }
 
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
@@ -5483,9 +7151,9 @@ impl Antigravity {
                 .await;
         });
 
-        // 轮次已持久化并交给原生 ACP：释放会话锁与生命周期锁，等待首段输出期间仍可停止、审批、入队或关闭服务。
-        drop(guard);
-        drop(lifecycle);
+        // 轮次已持久化并交给原生 ACP：此时才释放会话锁与生命周期锁（pre-commit 失败路径保持持锁供调用方原子回滚）。
+        guard.take();
+        lifecycle.take();
 
         // 遵循产品规范“等待时长本身不触发回执提示”：15 秒仅限制本地转录快速核对预算，
         // 超预算后继续等待原 ACP 首段输出、审批/问答、完成或真正断线（由外层回执 40 秒窗口返回 pending），
@@ -5715,19 +7383,25 @@ impl Antigravity {
             if c.active_turn_id.as_deref() == Some(turn_id) {
                 c.active_turn_id = None;
             }
+            // 受管轮次由用户手动停止结束时同步写入停止冷却时间戳，阻止紧随其后的迟到审批被误放行。
+            if interrupted || turn["_stopRequested"] == true {
+                c.passive_wakeup.recent_stopped_at_ms = Some(now);
+            }
             // 不在 finish_turn 提前清零 rewound_transcript_len：ACP PromptResponse 可能先于 JSONL 落盘，
             // 仅在 sync_local_transcript_from_root 确认文件长度严格增长超过回退水位后才解除保护。
             c.updated_at = now;
             c.unread = true;
             // 官方 `agy acp` 经 agent_message_chunk 下发错误后常以 end_turn 收尾；若本轮末项本身即为实时错误，
-            // 同样视为执行出错并暂停队列，绝不把报错当正常回复继续派发后续排队消息。
-            let ended_with_acp_error = turn["items"]
-                .as_array()
-                .and_then(|items| items.last())
-                .is_some_and(|item| item["type"] == "error" && item["source"] == "antigravity");
-            if failed || interrupted || !turn["error"].is_null() || ended_with_acp_error {
+            // 同样视为执行出错并按错误项专属键暂停队列，绝不把报错当正常回复继续派发后续排队消息。
+            let acp_error_key = turn_ended_with_acp_error_key(turn, 0);
+            if failed || interrupted || !turn["error"].is_null() {
                 c.remote_queue.pause_for_error(
                     turn_id,
+                    "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
+                );
+            } else if let Some(error_key) = acp_error_key {
+                c.remote_queue.pause_for_error(
+                    &error_key,
                     "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
                 );
             }
@@ -5746,8 +7420,26 @@ impl Antigravity {
                 .is_some_and(|m| !m.is_empty());
             let displayed = c.displayed_turn_with_edit(&turn_snapshot, !has_waiting);
             let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            // 在释放 saved 写锁前同步发布快照与 turn/completed，确保紧随其后的被动唤醒 thread/status/changed(active) 绝不抢先到达。
+            saved.publish_now();
+            if goal_cleared {
+                self.publish(json!({
+                    "method": "thread/goal/cleared",
+                    "params": { "threadId": thread_id }
+                }));
+            }
+            self.publish(json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "turn": displayed,
+                    "completedAtMs": now,
+                }
+            }));
             (displayed, usage_ev, goal_cleared)
         };
+        let _ = goal_event;
 
         if let Some((usage, model, inst_id)) = token_usage_event {
             let effective = projection::apply_configured_context_window(
@@ -5760,26 +7452,12 @@ impl Antigravity {
                 "params": { "threadId": thread_id, "tokenUsage": effective }
             }));
         }
-        if goal_event {
-            self.publish(json!({
-                "method": "thread/goal/cleared",
-                "params": { "threadId": thread_id }
-            }));
-        }
         let needs_post_turn_subagent_bind =
             subagents::turns_have_unbound_subagent_cards(std::slice::from_ref(&final_turn));
-        self.publish(json!({
-            "method": "turn/completed",
-            "params": {
-                "threadId": thread_id,
-                "turnId": turn_id,
-                "turn": final_turn,
-                "completedAtMs": now,
-            }
-        }));
         if needs_post_turn_subagent_bind {
             self.spawn_live_subagent_bind(thread_id);
         }
+        self.spawn_capture_idle_transcript_tail(thread_id);
         self.queue_changed(thread_id).await;
     }
 
@@ -5789,18 +7467,24 @@ impl Antigravity {
         msg: queue::QueuedMessage,
         allow_steering: bool,
         guard: tokio::sync::OwnedMutexGuard<()>,
+        lifecycle: tokio::sync::RwLockReadGuard<'_, ()>,
     ) -> anyhow::Result<Value> {
         if self.has_pending_form(id).await {
             return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
         }
         let mut steering_dispatched = false;
         let mut waiting_for_form = false;
+        let mut deferred_for_active = false;
+        // 严格遵守全局锁序 `lifecycle_gate -> thread_lock`：调用方已先取 lifecycle 再取 guard，
+        // 在真正提交轮次或移交 steering 前始终保持两者持锁，确保 pre-commit 409 回滚原子且与关停/并发命令互斥。
+        let mut guard_slot = Some(guard);
+        let mut lifecycle_slot = Some(lifecycle);
         let result = async {
-            let lifecycle = self.lifecycle_gate.read().await;
             anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
             let mut c = self.conversation(id).await?;
             if msg.compact {
                 if c.active() || c.compacting() {
+                    deferred_for_active = true;
                     return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
                 }
                 {
@@ -5809,11 +7493,31 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if conv.active() || conv.compacting() {
+                        deferred_for_active = true;
+                        return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
+                    }
                     conv.remote_queue.mark_sending(&msg.id)?;
                     self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
-                let mut response = self.start_compaction(id, &msg.payload).await?;
+                let mut response = match self.start_compaction(id, &msg.payload).await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if err
+                            .downcast_ref::<ApiError>()
+                            .is_some_and(|e| e.code == 409 && !e.outcome_unknown)
+                        {
+                            let mut saved = self.saved.lock().await;
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                conv.remote_queue.requeue_sending(&msg.id);
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                            deferred_for_active = true;
+                        }
+                        return Err(err);
+                    }
+                };
                 {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
@@ -5838,6 +7542,11 @@ impl Antigravity {
             if !c.active() && let Some(mode) = effective_queued_payload["permissionMode"].as_str() {
                 c.permission_mode = Some(mode.to_owned());
             }
+            // 被动唤醒态下并无受管 session/prompt 在途，提前拒绝立即引导并保留队列为 queued，不得误触发 delivery_failed 暂停整条队列。
+            if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                deferred_for_active = true;
+                return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+            }
             let (runtime, _) = self.ensure_runtime(&c, false).await?;
             let blocks =
                 projection::build_prompt_blocks(&effective_queued_payload, runtime.supports_image)?;
@@ -5847,7 +7556,11 @@ impl Antigravity {
                 waiting_for_form = true;
                 return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
             }
-            let proof = if c.active() && allow_steering && runtime.supports_steering {
+            if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                deferred_for_active = true;
+                return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+            }
+            let proof = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
                 self.steering_receipt(&c, &runtime, &blocks, &msg.id).await
             } else { None };
             let active = {
@@ -5855,10 +7568,18 @@ impl Antigravity {
                 let c = saved.conversations.get_mut(id).ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                 let active_turn_idx = if c.active() {
                     if !allow_steering || !runtime.supports_steering {
+                        deferred_for_active = true;
                         return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
                     }
-                    let idx = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref())
-                        .ok_or_else(|| error(409, "当前轮次状态待核对，消息已保留"))?;
+                    // 被动唤醒态下并无受管 session/prompt 在途，不能递增 _pendingPrompts 走常规引导，避免计数永不归零。
+                    if c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
+                        deferred_for_active = true;
+                        return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
+                    }
+                    let Some(idx) = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref()) else {
+                        deferred_for_active = true;
+                        return Err(error(409, "当前轮次状态待核对，消息已保留"));
+                    };
                     Some(idx)
                 } else { None };
                 // 先通过 mark_sending 校验后再修改 turn 字段，避免 mark_sending 失败留下半成品内存态。
@@ -5878,8 +7599,8 @@ impl Antigravity {
             let mut response = if let Some((turn_id, position)) = active {
                 // 用户要求统一引导：收到本条原生输入证据即可返回送达，原 RPC 继续处理执行终态。
                 // 释放会话锁与生命周期锁，等待接收或最终回执期间审批、停止及服务退出仍可使用。
-                drop(guard);
-                drop(lifecycle);
+                guard_slot.take();
+                lifecycle_slot.take();
                 steering_dispatched = true;
                 return self.deliver_steering(id.to_owned(), runtime, msg.clone(), turn_id, position, blocks, proof).await;
             } else {
@@ -5887,6 +7608,15 @@ impl Antigravity {
                 // 再按最新空闲状态重新应用这条消息的模型和权限，避免中间轮次被后续托管轮次越过。
                 self.sync_local_transcript_before_write(id).await;
                 let mut current = self.conversation(id).await?;
+                if current.active() {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                    deferred_for_active = true;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
                 let queued_goal = match parse_antigravity_goal_prompt(&msg.payload) {
                     Some(AgyGoalCommand::UnsupportedControl) => {
                         return Err(error(400, AGY_GOAL_UNSUPPORTED_CONTROL_MSG));
@@ -5900,26 +7630,128 @@ impl Antigravity {
                     }
                     _ => None,
                 };
+                let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
+                    current.model.clone(),
+                    current.effort.clone(),
+                    current.permission_mode.clone(),
+                    current.permission_revision,
+                    current.compaction_model_restore.clone(),
+                );
                 if let Some(mode) = msg.payload["permissionMode"].as_str() {
                     current.permission_mode = Some(mode.to_owned());
                 }
                 let (runtime, _) = self.ensure_runtime(&current, false).await?;
-                Self::apply_acp_options(&runtime, &mut current, &msg.payload).await?;
-                self.save_options(&current).await?;
+                if self.conversation(id).await?.active() {
+                    let mut saved = self.saved.lock().await;
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                    deferred_for_active = true;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
+                if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
+                    if err
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|e| e.code == 409 && !e.outcome_unknown)
+                    {
+                        Self::restore_acp_options(
+                            &runtime,
+                            &prev_model,
+                            &prev_effort,
+                            prev_mode.as_deref(),
+                            &current,
+                        )
+                        .await;
+                        let mut saved = self.saved.lock().await;
+                        if let Some(conv) = saved.conversations.get_mut(id) {
+                            conv.remote_queue.requeue_sending(&msg.id);
+                            let _ = self.persist_locked(&mut saved, None).await;
+                        }
+                        deferred_for_active = true;
+                    }
+                    return Err(err);
+                }
+                let became_active_before_dispatch = {
+                    let mut saved = self.saved.lock().await;
+                    let conv = saved
+                        .conversations
+                        .get_mut(id)
+                        .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+                    if conv.active() {
+                        conv.remote_queue.requeue_sending(&msg.id);
+                        let _ = self.persist_locked(&mut saved, None).await;
+                        true
+                    } else {
+                        conv.model = current.model.clone();
+                        conv.effort = current.effort.clone();
+                        conv.permission_mode = current.permission_mode.clone();
+                        conv.permission_revision = current.permission_revision;
+                        conv.compaction_model_restore = current.compaction_model_restore.clone();
+                        self.persist_locked(&mut saved, None).await?;
+                        false
+                    }
+                };
+                if became_active_before_dispatch {
+                    Self::restore_acp_options(
+                        &runtime,
+                        &prev_model,
+                        &prev_effort,
+                        prev_mode.as_deref(),
+                        &current,
+                    )
+                    .await;
+                    deferred_for_active = true;
+                    return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
+                }
                 let dispatch_payload = if queued_goal.is_some() {
                     normalize_leading_goal_prompt_payload(&msg.payload)
                 } else {
                     msg.payload.clone()
                 };
-                self.dispatch_turn_releasing(
-                    id,
-                    &runtime,
-                    &dispatch_payload,
-                    queued_goal,
-                    Some(guard),
-                    Some(lifecycle),
-                )
-                .await?
+                match self
+                    .dispatch_turn_releasing(
+                        id,
+                        &runtime,
+                        &dispatch_payload,
+                        queued_goal,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        // guard_slot 仍为 Some 即精确证明尚未提交轮次且全程持有 thread_lock 与 lifecycle_gate：
+                        // 在持锁状态下原子恢复 ACP 选项、会话配置与队列状态，绝不误暂停整条队列或与并发命令竞态。
+                        let pre_commit_409 = guard_slot.is_some()
+                            && err
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        if pre_commit_409 {
+                            Self::restore_acp_options(
+                                &runtime,
+                                &prev_model,
+                                &prev_effort,
+                                prev_mode.as_deref(),
+                                &current,
+                            )
+                            .await;
+                            let mut saved = self.saved.lock().await;
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                conv.model = prev_model;
+                                conv.effort = prev_effort;
+                                conv.permission_mode = prev_mode;
+                                conv.permission_revision = prev_perm_rev;
+                                conv.compaction_model_restore = prev_compaction_restore;
+                                conv.remote_queue.requeue_sending(&msg.id);
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                            deferred_for_active = true;
+                        }
+                        return Err(err);
+                    }
+                }
             };
             {
                 let mut saved = self.saved.lock().await;
@@ -5941,7 +7773,7 @@ impl Antigravity {
             }
             Ok(response)
         }.await;
-        if let Err(failure) = &result && !steering_dispatched && !waiting_for_form {
+        if let Err(failure) = &result && !steering_dispatched && !waiting_for_form && !deferred_for_active {
             let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
             let mut saved = self.saved.lock().await;
             if let Some(c) = saved.conversations.get_mut(id) {
@@ -5949,6 +7781,8 @@ impl Antigravity {
                 let _ = self.persist_locked(&mut saved, None).await;
             }
         }
+        guard_slot.take();
+        lifecycle_slot.take();
         self.queue_changed(id).await;
         result
     }
@@ -5973,7 +7807,11 @@ impl Antigravity {
                 .collect()
         };
         for id in candidates {
-            if self.storage_failed.load(Ordering::Acquire) { return; }
+            // 严格遵守全局锁序 `lifecycle_gate -> thread_lock`，杜绝与关停/并发命令形成 AB-BA 死锁。
+            let lifecycle = self.lifecycle_gate.read().await;
+            if !self.is_accepting() || self.storage_failed.load(Ordering::Acquire) {
+                return;
+            }
             let lock = self.lock(&id).await;
             let Ok(guard) = lock.try_lock_owned() else {
                 continue;
@@ -6022,16 +7860,21 @@ impl Antigravity {
                 };
                 // 队列自动续发前再次核对末轮结果：若最新轮次失败或带有错误且尚未触发暂停，
                 // 必须立即暂停队列并落盘，绝不把报错轮次当正常回复继续续发后续消息。
+                let last_idx = c.turns.len().saturating_sub(1);
                 let last_failed_id = c.turns.last().and_then(|turn| {
                     let failed = matches!(turn["status"].as_str(), Some("failed" | "interrupted"))
                         || !turn["error"].is_null();
-                    failed.then(|| {
-                        turn["id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("turn-index-{}", c.turns.len().saturating_sub(1)))
-                    })
+                    if failed {
+                        Some(
+                            turn["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("turn-index-{last_idx}")),
+                        )
+                    } else {
+                        turn_ended_with_acp_error_key(turn, last_idx)
+                    }
                 });
                 if let Some(failed_id) = last_failed_id
                     && c.remote_queue.pause_for_error(
@@ -6050,9 +7893,63 @@ impl Antigravity {
                 continue;
             }
             if let Some(msg) = next {
-                let _ = self.deliver_queued(&id, msg, false, guard).await;
+                let _ = self.deliver_queued(&id, msg, false, guard, lifecycle).await;
             }
         }
+    }
+
+    /// 在持有 `saved` 写锁时二次核对真实执行状态：仅当会话确处于执行中（受管或被动唤醒）才入队并返回 `Some(snap)`，
+    /// 若异步准备期间已转为空闲则返回 `None` 交由调用方继续直接发送，严格遵守禁止空闲误入队约束。
+    async fn enqueue_send_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+        let msg = {
+            let _stage = crate::send_timing::stage("agyPersistQueueMs");
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if !conv.active() {
+                return Ok(None);
+            }
+            conv.remote_queue.freeze_pending_if_paused();
+            conv.remote_queue.paused = false;
+            let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
+            self.persist_locked(&mut saved, None).await?;
+            msg
+        };
+        crate::send_timing::set_delivery_state("queued");
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["queued"] = json!(true);
+        snap["queuedMessage"] = msg.view(false);
+        Ok(Some(snap))
+    }
+
+    async fn enqueue_compact_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+        let msg = {
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if conv.compacting() {
+                return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
+            }
+            if !conv.active() {
+                return Ok(None);
+            }
+            conv.remote_queue.freeze_pending_if_paused();
+            conv.remote_queue.paused = false;
+            let msg = conv.remote_queue.enqueue_compact(payload.clone(), now_ms());
+            self.persist_locked(&mut saved, None).await?;
+            msg
+        };
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["messageId"] = json!(msg.id);
+        snap["confirmed"] = json!(true);
+        snap["deliveryState"] = json!("queued");
+        Ok(Some(snap))
     }
 
     pub(crate) async fn command(
@@ -6106,6 +8003,8 @@ impl Antigravity {
         ) {
             let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
             self.ensure_not_externally_occupied(&c).await?;
+            // 外部占用探测（尤其 WSL 下）可能耗时数百 ms；完成后立即重读最新内存态，避免沿用过期 active() 快照。
+            c = self.conversation(id).await?;
         }
 
         match action {
@@ -6117,30 +8016,15 @@ impl Antigravity {
                     }
                     other => other,
                 };
-                // 仅明确确认当前会话正在执行时允许入队；空闲时直接通过 ACP 发送。
-                if c.active() {
-                    crate::send_timing::set_delivery_state("queued");
-                    let msg = {
-                        let _stage = crate::send_timing::stage("agyPersistQueueMs");
-                        let mut saved = self.saved.lock().await;
-                        let conv = saved
-                            .conversations
-                            .get_mut(id)
-                            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                        conv.remote_queue.freeze_pending_if_paused();
-                        conv.remote_queue.paused = false;
-                        let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
-                        self.persist_locked(&mut saved, None).await?;
-                        msg
-                    };
-                    self.queue_changed(id).await;
-                    let mut snap = self.queue(id).await?;
-                    snap["queued"] = json!(true);
-                    snap["queuedMessage"] = msg.view(false);
-                    return Ok(snap);
+                // 仅在 saved 锁内明确确认当前会话正在执行时允许入队；空闲时直接通过 ACP 发送。
+                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
+                    return Ok(queued);
                 }
                 // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
                 self.sync_local_transcript_before_write(id).await;
+                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
+                    return Ok(queued);
+                }
                 c = self.conversation(id).await?;
                 let active_goal = match parsed_goal {
                     Some(AgyGoalCommand::Set(objective))
@@ -6152,6 +8036,13 @@ impl Antigravity {
                     }
                     _ => None,
                 };
+                let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
+                    c.model.clone(),
+                    c.effort.clone(),
+                    c.permission_mode.clone(),
+                    c.permission_revision,
+                    c.compaction_model_restore.clone(),
+                );
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -6160,44 +8051,142 @@ impl Antigravity {
                     c.permission_mode = Some(mode.to_owned());
                 }
                 let (runtime, _) = self.ensure_runtime(&c, false).await?;
+                // ensure_runtime 期间若存活 ACP 刚被原生异步唤醒，提前转向入队而不篡改运行中会话的模型/权限配置。
+                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
+                    return Ok(queued);
+                }
                 Self::apply_acp_options(&runtime, &mut c, payload).await?;
                 crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
-                {
+                let (queued_mid_flight, prev_queue_before_unpause) = {
                     let _stage = crate::send_timing::stage("agyPersistOptionsMs");
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
-                        conv.model = c.model.clone();
-                        conv.effort = c.effort.clone();
-                        conv.permission_mode = c.permission_mode.clone();
-                        conv.permission_revision = c.permission_revision;
-                        if conv.remote_queue.paused {
-                            // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息及进行中编辑原件仍保持系统 paused 等待人工核对。
+                        if conv.active() {
                             conv.remote_queue.freeze_pending_if_paused();
                             conv.remote_queue.paused = false;
+                            let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
+                            self.persist_locked(&mut saved, None).await?;
+                            (Some(msg), None)
+                        } else {
+                            let prev_queue = conv.remote_queue.paused.then(|| conv.remote_queue.clone());
+                            conv.model = c.model.clone();
+                            conv.effort = c.effort.clone();
+                            conv.permission_mode = c.permission_mode.clone();
+                            conv.permission_revision = c.permission_revision;
+                            conv.compaction_model_restore = c.compaction_model_restore.clone();
+                            if conv.remote_queue.paused {
+                                // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息及进行中编辑原件仍保持系统 paused 等待人工核对。
+                                conv.remote_queue.freeze_pending_if_paused();
+                                conv.remote_queue.paused = false;
+                            }
+                            self.persist_locked(&mut saved, None).await?;
+                            (None, prev_queue)
                         }
-                        self.persist_locked(&mut saved, None).await?;
+                    } else {
+                        (None, None)
                     }
+                };
+                if let Some(msg) = queued_mid_flight {
+                    // 刚在 apply_acp_options 改过存活连接选项但转入排队时，尽力恢复原模型/权限避免运行中会话配置分裂。
+                    Self::restore_acp_options(
+                        &runtime,
+                        &prev_model,
+                        &prev_effort,
+                        prev_mode.as_deref(),
+                        &c,
+                    )
+                    .await;
+                    crate::send_timing::set_delivery_state("queued");
+                    self.queue_changed(id).await;
+                    let mut snap = self.queue(id).await?;
+                    snap["queued"] = json!(true);
+                    snap["queuedMessage"] = msg.view(false);
+                    return Ok(snap);
                 }
                 let dispatch_payload = if active_goal.is_some() {
                     normalize_leading_goal_prompt_payload(payload)
                 } else {
                     payload.clone()
                 };
-                self.dispatch_turn_releasing(
-                    id,
-                    &runtime,
-                    &dispatch_payload,
-                    active_goal,
-                    Some(_guard),
-                    Some(lifecycle),
-                )
-                .await
+                let mut guard_slot = Some(_guard);
+                let mut lifecycle_slot = Some(lifecycle);
+                match self
+                    .dispatch_turn_releasing(
+                        id,
+                        &runtime,
+                        &dispatch_payload,
+                        active_goal,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await
+                {
+                    Ok(sent) => Ok(sent),
+                    Err(err) => {
+                        let pre_commit_409 = guard_slot.is_some()
+                            && err
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        if pre_commit_409 {
+                            Self::restore_acp_options(
+                                &runtime,
+                                &prev_model,
+                                &prev_effort,
+                                prev_mode.as_deref(),
+                                &c,
+                            )
+                            .await;
+                            let (queued_after_409, restored_queue) = {
+                                let mut saved = self.saved.lock().await;
+                                if let Some(conv) = saved.conversations.get_mut(id) {
+                                    conv.model = prev_model;
+                                    conv.effort = prev_effort;
+                                    conv.permission_mode = prev_mode;
+                                    conv.permission_revision = prev_perm_rev;
+                                    conv.compaction_model_restore = prev_compaction_restore;
+                                    let mut restored_queue = false;
+                                    if let Some(prev_queue) = prev_queue_before_unpause
+                                        && !conv.remote_queue.paused
+                                    {
+                                        conv.remote_queue = prev_queue;
+                                        restored_queue = true;
+                                    }
+                                    if conv.active() {
+                                        conv.remote_queue.freeze_pending_if_paused();
+                                        conv.remote_queue.paused = false;
+                                        let msg = conv.remote_queue.enqueue(payload.clone(), now_ms());
+                                        self.persist_locked(&mut saved, None).await?;
+                                        (Some(msg), false)
+                                    } else {
+                                        let _ = self.persist_locked(&mut saved, None).await;
+                                        (None, restored_queue)
+                                    }
+                                } else {
+                                    (None, false)
+                                }
+                            };
+                            guard_slot.take();
+                            lifecycle_slot.take();
+                            if let Some(msg) = queued_after_409 {
+                                crate::send_timing::set_delivery_state("queued");
+                                self.queue_changed(id).await;
+                                let mut snap = self.queue(id).await?;
+                                snap["queued"] = json!(true);
+                                snap["queuedMessage"] = msg.view(false);
+                                return Ok(snap);
+                            }
+                            if restored_queue {
+                                self.queue_changed(id).await;
+                            }
+                        }
+                        Err(err)
+                    }
+                }
             }
             "steerQueued" => {
                 let message_id = payload["messageId"].as_str().context("缺少队列消息标识")?;
                 let msg = c.remote_queue.ready_by_id(message_id)?;
-                drop(lifecycle);
-                self.deliver_queued(id, msg, true, _guard).await
+                self.deliver_queued(id, msg, true, _guard, lifecycle).await
             }
             "removeQueued" => {
                 let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
@@ -6386,6 +8375,13 @@ impl Antigravity {
                 if c.active() || c.compacting() {
                     return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
                 }
+                let (prev_model, prev_effort, prev_mode, prev_perm_rev, prev_compaction_restore) = (
+                    c.model.clone(),
+                    c.effort.clone(),
+                    c.permission_mode.clone(),
+                    c.permission_revision,
+                    c.compaction_model_restore.clone(),
+                );
                 if let Some(mode) = payload["permissionMode"]
                     .as_str()
                     .map(str::trim)
@@ -6394,32 +8390,83 @@ impl Antigravity {
                     c.permission_mode = Some(mode.to_owned());
                 }
                 let (runtime, _) = self.ensure_runtime(&c, false).await?;
+                if self.conversation(id).await?.active() {
+                    return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
+                }
                 Self::apply_acp_options(&runtime, &mut c, payload).await?;
-                {
+                let became_active_for_goal = {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    conv.model = c.model.clone();
-                    conv.effort = c.effort.clone();
-                    conv.permission_mode = c.permission_mode.clone();
-                    conv.permission_revision = c.permission_revision;
-                    self.persist_locked(&mut saved, None).await?;
+                    if conv.active() || conv.compacting() {
+                        true
+                    } else {
+                        conv.model = c.model.clone();
+                        conv.effort = c.effort.clone();
+                        conv.permission_mode = c.permission_mode.clone();
+                        conv.permission_revision = c.permission_revision;
+                        conv.compaction_model_restore = c.compaction_model_restore.clone();
+                        self.persist_locked(&mut saved, None).await?;
+                        false
+                    }
+                };
+                if became_active_for_goal {
+                    Self::restore_acp_options(
+                        &runtime,
+                        &prev_model,
+                        &prev_effort,
+                        prev_mode.as_deref(),
+                        &c,
+                    )
+                    .await;
+                    return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
                 }
                 let mut goal_payload = payload.clone();
                 // 用户确认方案 A（2026-12-01）：原文透传 `/goal <objective>` 交给 agy 原生目标机制执行。
                 goal_payload["prompt"] = json!(goal_prompt);
-                let mut sent = self
+                let mut guard_slot = Some(_guard);
+                let mut lifecycle_slot = Some(lifecycle);
+                let mut sent = match self
                     .dispatch_turn_releasing(
                         id,
                         &runtime,
                         &goal_payload,
                         Some(goal),
-                        Some(_guard),
-                        Some(lifecycle),
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(sent) => sent,
+                    Err(err) => {
+                        let pre_commit_409 = guard_slot.is_some()
+                            && err
+                                .downcast_ref::<ApiError>()
+                                .is_some_and(|e| e.code == 409 && !e.outcome_unknown);
+                        if pre_commit_409 {
+                            Self::restore_acp_options(
+                                &runtime,
+                                &prev_model,
+                                &prev_effort,
+                                prev_mode.as_deref(),
+                                &c,
+                            )
+                            .await;
+                            let mut saved = self.saved.lock().await;
+                            if let Some(conv) = saved.conversations.get_mut(id) {
+                                conv.model = prev_model;
+                                conv.effort = prev_effort;
+                                conv.permission_mode = prev_mode;
+                                conv.permission_revision = prev_perm_rev;
+                                conv.compaction_model_restore = prev_compaction_restore;
+                                let _ = self.persist_locked(&mut saved, None).await;
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 // 返回前复核实时轮次状态：若本轮极快完成并已被 finish_turn 清空，不得把旧目标回填复活目标条。
                 let live_goal = {
                     let saved = self.saved.lock().await;
@@ -6584,10 +8631,16 @@ impl Antigravity {
                                 .get_mut(id)
                                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                             conv.turns.truncate(target_idx);
+                            conv.passive_wakeup.reset_all();
+                            conv.passive_wakeup.dirty_since_sync = true;
+                            conv.passive_wakeup.allow_unbaselined_idle_capture = true;
                             conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
                             conv.updated_at = now_ms();
                             conv.rewound_transcript_len =
                                 before_transcript_len.or(Some(conv.local_transcript_len));
+                            // 清零回退前旧水位，避免重发首轮把回退前 mtime/len 当基线，同时首捕许可仅限紧后单次派发消费一次。
+                            conv.local_transcript_mtime_ms = 0;
+                            conv.local_transcript_len = 0;
                             conv.observed_checkpoint_step = None;
                             conv.observed_usage_step = None;
                             conv.token_usage = Value::Null;
@@ -6625,6 +8678,8 @@ impl Antigravity {
                             }
                             conv.native_id.clear();
                             conv.turns.clear();
+                            conv.passive_wakeup.reset_all();
+                            conv.passive_wakeup.confirmed_no_transcript_on_disk = true;
                             conv.local_transcript_len = 0;
                             conv.local_transcript_mtime_ms = 0;
                             conv.local_projection_version = 0;
@@ -6693,14 +8748,16 @@ impl Antigravity {
                     }
                 };
 
+                let mut guard_slot = Some(_guard);
+                let mut lifecycle_slot = Some(lifecycle);
                 let mut sent = self
                     .dispatch_turn_releasing(
                         id,
                         &runtime,
                         &dispatch_payload,
                         active_goal,
-                        Some(_guard),
-                        Some(lifecycle),
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
                     )
                     .await?;
                 sent["edited"] = json!(true);
@@ -6724,8 +8781,27 @@ impl Antigravity {
                             Self::set_native_mode(&rt, mode).await?;
                         }
                         applied_live = true;
-                    } else if !c.active() {
-                        if let Some(old_rt) = self.runtimes.lock().await.remove(id) {
+                    } else {
+                        // 在 saved 写锁内按 `saved -> requests / runtimes` 锁序核对 !active() 且无待处理审批/表单后再原子摘除旧 runtime。
+                        let old_rt = {
+                            let saved = self.saved.lock().await;
+                            let is_active = saved
+                                .conversations
+                                .get(id)
+                                .is_none_or(Conversation::active);
+                            let has_requests = self
+                                .requests
+                                .lock()
+                                .await
+                                .get(id)
+                                .is_some_and(|map| !map.is_empty());
+                            if !is_active && !has_requests {
+                                self.runtimes.lock().await.remove(id)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(old_rt) = old_rt {
                             let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
                             old_rt.client.close().await;
                         }
@@ -6776,10 +8852,17 @@ impl Antigravity {
                     if let Some(conv) = saved.conversations.get_mut(id) {
                         // 用户要求停止失败不能假成功；先暂停后续派发，不能在原生取消前声称任务已停止。
                         pause(conv);
-                        let turn_id = conv.active_turn_id.clone().or_else(|| {
-                            conv.turns.last().filter(|turn| turn["status"] == "inProgress")
-                                .and_then(|turn| turn["id"].as_str()).map(str::to_owned)
-                        });
+                        let turn_id = conv
+                            .active_turn_id
+                            .clone()
+                            .or_else(|| conv.passive_wakeup.turn_id.clone())
+                            .or_else(|| {
+                                conv.turns
+                                    .last()
+                                    .filter(|turn| turn["status"] == "inProgress")
+                                    .and_then(|turn| turn["id"].as_str())
+                                    .map(str::to_owned)
+                            });
                         // 会话已空闲时清理任何残留的单轮运行态目标；执行中则等待 finish_turn 随原生终态一并清除。
                         let prev_goal = conv.goal.clone();
                         if turn_id.is_none() && !conv.goal.is_null() {
@@ -6832,20 +8915,39 @@ impl Antigravity {
                         .is_some_and(|dispatch| dispatch.dispatched);
                     error
                 })?;
+                let mut passive_stop_gen = None;
                 {
                     let mut saved = self.saved.lock().await;
-                    if let Some(conv) = saved.conversations.get_mut(id)
-                        && let Some(turn) = conv.turns.iter_mut().find(|turn| {
+                    if let Some(conv) = saved.conversations.get_mut(id) {
+                        if let Some(turn) = conv.turns.iter_mut().find(|turn| {
                             turn["status"] == "inProgress"
                                 && turn_id.as_deref().is_some_and(|id| turn["id"] == id)
-                        })
-                    {
-                        turn["_stopRequested"] = json!(true);
-                        if storage_error.is_none()
-                            && let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
-                            storage_error = Some(format!("{failure:#}"));
+                        }) {
+                            turn["_stopRequested"] = json!(true);
+                            if storage_error.is_none()
+                                && let Err(failure) = self.persist_locked(&mut saved, Some(id)).await {
+                                storage_error = Some(format!("{failure:#}"));
+                            }
+                        } else if conv.active_turn_id.is_none() && conv.passive_wakeup.is_active() {
+                            // 实时核对而非沿用 session_cancel 前旧快照：受管轮次刚结束转入被动唤醒时同样触发 AfterStop。
+                            conv.passive_wakeup.stop_requested = true;
+                            conv.passive_wakeup.stop_deadline_ms = Some(
+                                now_ms().saturating_add(PASSIVE_STOP_MAX_DELAY.as_millis() as u64),
+                            );
+                            passive_stop_gen = Some(self.bump_passive_settle_gen(id));
+                        } else {
+                            // 即使本次停止仅命中待审批请求或会话刚在 session_cancel 期间结束，
+                            // 仍写入停止冷却戳，阻止紧随取消帧到达的尾部残帧误重入被动活跃态。
+                            conv.passive_wakeup.recent_stopped_at_ms = Some(now_ms());
                         }
                     }
+                }
+                if let Some(settle_gen) = passive_stop_gen {
+                    self.spawn_passive_settle(
+                        id,
+                        settle_gen,
+                        PassiveSettleMode::AfterStop(PASSIVE_STOP_SETTLE_DELAY),
+                    );
                 }
                 self.cancel_pending_permissions(id, &runtime).await?;
                 if let Some(failure) = storage_error {
@@ -6899,8 +9001,23 @@ impl Antigravity {
                         .is_some_and(|dispatch| dispatch.dispatched);
                     anyhow::Error::from(error)
                 })?;
-                if let Some(requests) = self.requests.lock().await.get_mut(id) {
-                    requests.remove(req_id);
+                // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
+                // 在移除待审批请求与持久化问答项之前先刷新 passive_settle_gen，防止旧看门狗在中间窗口趁 requests 为空误判空闲。
+                let passive_gen = {
+                    let saved = self.saved.lock().await;
+                    let next_gen = saved.conversations.get(id).and_then(|conv| {
+                        (conv.active_turn_id.is_none()
+                            && conv.passive_wakeup.is_active()
+                            && !conv.passive_wakeup.stop_requested)
+                            .then(|| self.bump_passive_settle_gen(id))
+                    });
+                    if let Some(requests) = self.requests.lock().await.get_mut(id) {
+                        requests.remove(req_id);
+                    }
+                    next_gen
+                };
+                if let Some(settle_gen) = passive_gen {
+                    self.spawn_passive_settle(id, settle_gen, PassiveSettleMode::ActivityWatchdog);
                 }
                 if let Some(answers) = question_answers {
                     // 用户要求补齐 Antigravity 问答回复气泡：答复被原生管道确认接收后，
@@ -7037,29 +9154,9 @@ impl Antigravity {
             "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
             "warmSession" => Ok(json!({ "ok": true, "threadId": id, "warm": false })),
             "compact" => {
-                if c.compacting() {
-                    return Err(error(409, "已有压缩正在执行，请等待完成后重试"));
-                }
-                if c.active() {
-                    // 用户要求执行中不打断原任务；手动压缩与普通消息共用同一队列，等本轮结束后再执行。
-                    let msg = {
-                        let mut saved = self.saved.lock().await;
-                        let conv = saved
-                            .conversations
-                            .get_mut(id)
-                            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                        conv.remote_queue.freeze_pending_if_paused();
-                        conv.remote_queue.paused = false;
-                        let msg = conv.remote_queue.enqueue_compact(payload.clone(), now_ms());
-                        self.persist_locked(&mut saved, None).await?;
-                        msg
-                    };
-                    self.queue_changed(id).await;
-                    let mut snap = self.queue(id).await?;
-                    snap["messageId"] = json!(msg.id);
-                    snap["confirmed"] = json!(true);
-                    snap["deliveryState"] = json!("queued");
-                    return Ok(snap);
+                // 在 saved 写锁内复核执行中状态：执行中入队、空闲直接启动压缩，避免异步占用探测后误入队。
+                if let Some(queued) = self.enqueue_compact_if_active(id, payload).await? {
+                    return Ok(queued);
                 }
                 self.start_compaction(id, payload).await
             }
@@ -7302,6 +9399,9 @@ impl Antigravity {
                 "historyLoaded": c.history_loaded,
                 "active": c.active(),
                 "activeTurnId": c.active_turn_id,
+                "passiveActiveTurnId": c.passive_wakeup.turn_id,
+                "passiveStartedAtMs": c.passive_wakeup.started_at_ms,
+                "passiveStopRequested": c.passive_wakeup.stop_requested,
                 "compacting": c.compacting(),
                 "goal": c.goal,
                 "supportsNativeGoal": c.supports_native_goal,
@@ -7395,28 +9495,55 @@ impl Antigravity {
         }
     }
 
-    /// 参照 `deletion.rs` 优雅关闭空闲 ACP 连接：先发送 `session/close` 再经 `close_idle_for_deletion`
-    /// 让原生 CLI 收到 stdin EOF 落盘退出，避免直接强杀导致原生摘要停留在 RUNNING。
+    /// 参照 `deletion.rs` 优雅关闭空闲 ACP 连接：先在 `saved` 写锁内原子核对空闲且无待审批并摘除连接，
+    /// 再发送 `session/close` 并经 `close_idle_for_deletion` 等待原生 CLI 安全退出，避免误杀刚进入被动唤醒的连接。
     async fn close_idle_runtime_for_maintenance(
         &self,
         thread_id: &str,
         expected_native_id: &str,
     ) -> anyhow::Result<()> {
-        let runtime = self.runtimes.lock().await.get(thread_id).cloned();
+        let runtime = {
+            let saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get(thread_id)
+                .filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if conv.native_id != expected_native_id || conv.active() || conv.compacting() {
+                return Err(error(409, "目标会话当前正在执行或状态已变化，本次在线维护已取消"));
+            }
+            if self
+                .requests
+                .lock()
+                .await
+                .get(thread_id)
+                .is_some_and(|map| !map.is_empty())
+            {
+                return Err(error(409, "目标会话存在待处理审批或提问，本次在线维护已取消"));
+            }
+            let mut runtimes = self.runtimes.lock().await;
+            match runtimes.get(thread_id) {
+                Some(rt) if rt.native_session_id != expected_native_id => {
+                    return Err(error(409, "原生连接身份已变化，本次在线维护已取消"));
+                }
+                Some(_) => runtimes.remove(thread_id),
+                None => None,
+            }
+        };
         let Some(rt) = runtime else {
             return Ok(());
         };
-        if rt.native_session_id != expected_native_id {
-            return Err(error(409, "原生连接身份已变化，本次在线维护已取消"));
-        }
         if rt.client.is_live() {
             let _ = rt.client.session_close(&rt.native_session_id).await;
         }
-        rt.client
-            .close_idle_for_deletion()
-            .await
-            .map_err(|e| error(503, format!("无法确认空闲原生连接已安全退出，本次维护已取消：{e}")))?;
-        self.runtimes.lock().await.remove(thread_id);
+        if let Err(err) = rt.client.close_idle_for_deletion().await {
+            // 连接已从 self.runtimes 摘除：优雅退出失败时必须强制清理子进程，避免脱离托管成为孤儿进程永久占用原生会话。
+            rt.client.close().await;
+            return Err(error(
+                503,
+                format!("无法确认空闲原生连接已安全退出，本次维护已取消：{err}"),
+            ));
+        }
         Ok(())
     }
 
@@ -7427,6 +9554,7 @@ impl Antigravity {
     ) {
         let latest_external_at_ms = latest_external_turns_ms(&parsed.turns);
         conv.turns = parsed.turns.into();
+        conv.passive_wakeup.reset_all();
         conv.observed_checkpoint_step = parsed.checkpoints.last().map(|cp| cp.signature());
         conv.observed_usage_step = None;
         conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
@@ -7772,6 +9900,7 @@ impl Antigravity {
             self.deletions.barrier(&inst_id, new_native_id)?;
             let previous = conv.clone();
             conv.native_id = new_native_id.to_owned();
+            conv.passive_wakeup.reset_all();
             // 清除旧轨迹残留的模型、思考深度、压缩模型回退与原生 /goal 能力缓存，避免串用旧状态。
             conv.model.clear();
             conv.effort.clear();
@@ -10685,8 +12814,12 @@ mod tests {
                 "images": [{ "dataUrl": tiny_png }]
             }), now_ms())
         };
+        let lifecycle = ag.lifecycle_gate.read().await;
         let lock = ag.lock("antigravity-audit").await.lock_owned().await;
-        let queued_err = ag.deliver_queued("antigravity-audit", legacy_msg, true, lock).await.unwrap_err();
+        let queued_err = ag
+            .deliver_queued("antigravity-audit", legacy_msg, true, lock, lifecycle)
+            .await
+            .unwrap_err();
         assert_eq!(queued_err.downcast_ref::<ApiError>().unwrap().code, 400);
 
         // 4. 极快完成轮次竞态回归：thread/goal/updated 必须严格早于 thread/goal/cleared，且不会复活已结束的目标条。
@@ -11744,6 +13877,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -11861,6 +13995,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -11955,6 +14090,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-1".into()),
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -12275,6 +14411,7 @@ rl.on('line',line=>{
             supports_native_goal: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::default(),
             compaction: json!({"state":"idle"}),
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
@@ -12514,6 +14651,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some(turn_id.into()),
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -12630,6 +14768,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-active".into()),
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -12740,6 +14879,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -12853,6 +14993,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -12986,6 +15127,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -13226,6 +15368,7 @@ rl.on('line',line=>{
                     supports_native_goal: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
+                    passive_wakeup: PassiveWakeupState::default(),
                     compaction: json!({ "state": "idle" }),
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
@@ -13591,29 +15734,1606 @@ rl.on('line',line=>{
     }
 
     #[tokio::test]
-    async fn handle_session_update_acp_error_chunk_splits_reply_and_pauses_queue() {
-        let (_dir, ag, _auth, _rt) = audit_fixture("", false, true).await;
+    async fn passive_wakeup_enters_active_guards_send_and_steer_and_settles_on_yielded_transcript() {
+        let (dir, ag, auth, _rt) = audit_fixture("", false, true).await;
         let tid = "antigravity-audit";
-        let active_turn_id = "agy-turn-active-err";
+        let gemini_root = dir.path().join("gemini-passive");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+        // 初始化一个已完成的托管末轮（模拟 400 错误后 session/prompt 提前返回，active_turn_id = None）。
         {
             let mut saved = ag.saved.lock().await;
             let c = saved.conversations.get_mut(tid).unwrap();
             c.turns = vec![json!({
+                "id": "agy-turn-completed",
+                "status": "completed",
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] },
+                    { "id": "agy-msg-1", "type": "agentMessage", "status": "completed", "text": "⚠ FAILED_PRECONDITION" }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.passive_wakeup.clear_active();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.published_events.lock().unwrap().clear();
+
+        // 1) 空闲态下单独收到 usage_update 或已终态 tool_call_update 不得误进入被动活跃态。
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "usage_update", "used": 1000, "size": 1000000 }),
+        )
+        .await;
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "late-done",
+                "status": "completed",
+                "title": "read_file"
+            }),
+        )
+        .await;
+        assert!(!ag.conversation(tid).await.unwrap().active());
+
+        // 2) 收到真实执行流（agent_message_chunk）立即进入被动活跃态并广播 thread/status/changed(active)。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "后台任务完成，自动继续执行。" }
+            }),
+        )
+        .await;
+        let active_conv = ag.conversation(tid).await.unwrap();
+        assert!(active_conv.active());
+        assert_eq!(active_conv.passive_wakeup.turn_id(), Some("agy-turn-completed"));
+        assert!(active_conv.passive_wakeup.started_at_ms.is_some());
+        assert!(active_conv.editable_last_message().is_none());
+        let view = active_conv.view(false, "ep", None, Some(false));
+        assert_eq!(view["status"]["type"], "active");
+        assert_eq!(view["priority"]["active"], true);
+        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
+            ev["method"] == "thread/status/changed"
+                && ev["params"]["threadId"] == tid
+                && ev["params"]["status"]["type"] == "active"
+        }));
+
+        // 3) 被动活跃态下发送新消息必须走入队，且 steerQueued 返回 409 并保留队列。
+        let queued_resp = ag
+            .command("send", &json!({ "threadId": tid, "prompt": "稍后检查" }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(queued_resp["queued"], true);
+        let msg_id = queued_resp["queuedMessage"]["id"].as_str().unwrap().to_owned();
+        let steer_err = ag
+            .command("steerQueued", &json!({ "threadId": tid, "messageId": msg_id }), &auth)
+            .await
+            .unwrap_err();
+        assert!(steer_err.to_string().contains("原生异步续跑中"));
+        let after_steer_409 = ag.conversation(tid).await.unwrap();
+        assert_eq!(after_steer_409.remote_queue.messages.len(), 1);
+        assert!(
+            !after_steer_409.remote_queue.paused,
+            "被动活跃态拒绝 steerQueued(409) 不得误暂停整条队列"
+        );
+        assert_eq!(
+            after_steer_409.remote_queue.messages[0].state, "queued",
+            "被动活跃态拒绝 steerQueued(409) 后消息必须保持 queued"
+        );
+
+        // 4) 若转录尾行处于 ERROR_MESSAGE（如 4s EOF 重试），usage_update 后必须保持活跃、不闪退空闲。
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"step_index":10,"type":"PLANNER_RESPONSE","status":"ERROR"}"#,
+                "\n",
+                r#"{"step_index":11,"type":"ERROR_MESSAGE","status":"DONE","error":"EOF"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "usage_update", "used": 2000, "size": 1000000 }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().active(),
+            "ERROR_MESSAGE 重试期不得误判已结束"
+        );
+
+        // 5) 转录尾行落盘 PLANNER_RESPONSE(DONE, tool_calls=[]) 后收到 usage_update，快速收敛回 idle 并收尾 inProgress 文本。
+        ag.published_events.lock().unwrap().clear();
+        std::fs::write(
+            &transcript_path,
+            r#"{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","content":"后台任务完成，自动继续执行。"}"#,
+        )
+        .unwrap();
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "usage_update", "used": 3000, "size": 1000000 }),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("被动唤醒应在转录确认 DONE 后收敛回 idle");
+
+        let settled = ag.conversation(tid).await.unwrap();
+        assert_eq!(settled.passive_wakeup.turn_id, None);
+        assert_eq!(settled.turns[0]["status"], "completed");
+        let last_msg = settled.turns[0]["items"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_msg["type"], "agentMessage");
+        assert_eq!(last_msg["status"], "completed");
+        assert!(last_msg["sentAtMs"].as_u64().is_some());
+        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
+            ev["method"] == "thread/status/changed"
+                && ev["params"]["threadId"] == tid
+                && ev["params"]["status"]["type"] == "idle"
+        }));
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_stop_sends_session_cancel_and_disconnect_finalizes_non_subagent_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_marker = dir.path().join("cancel-called.txt");
+        let marker_js = serde_json::to_string(&cancel_marker.to_string_lossy().into_owned()).unwrap();
+        let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args([
+                "-e",
+                &format!(
+                    "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);if(q.method==='session/cancel'){{fs.writeFileSync({marker_js},q.params?.sessionId||'ok');return;}}if(q.id===undefined)return;if(q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
+                ),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
+        client
+            .request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        let tid = "antigravity-passive-stop";
+        let rt = Arc::new(ActiveRuntime {
+            client,
+            native_session_id: "passive-stop-native".into(),
+            receipt_source: None,
+            initialize_result: Value::Null,
+            supports_image: false,
+            supports_steering: true,
+            dangerously_skip_permissions: false,
+        });
+        let c: Conversation = serde_json::from_value(json!({
+            "id": tid, "nativeId": "passive-stop-native", "projectId": null,
+            "cwd": dir.path(), "linuxCwd": "",
+            "config": { "executable": dir.path().join("missing-agy.exe") },
+            "title": "被动唤醒停止测试", "model": "test-model", "effort": "high",
+            "permissionMode": "default", "createdAt": 1, "updatedAt": 1,
+            "pinned": false, "unread": false, "deleted": false, "historyLoaded": true,
+            "activeTurnId": null,
+            "turns": [{
+                "id": "agy-turn-1", "status": "completed", "turnStartedAtMs": 1000, "completedAt": 2000,
+                "items": [{
+                    "id": "agy-tool-sub-1", "type": "collabAgentToolCall", "source": "antigravity",
+                    "status": "inProgress", "_agySpawnAccepted": true
+                }]
+            }]
+        }))
+        .unwrap();
+        ag.saved.lock().await.conversations.insert(c.id.clone(), c);
+        {
+            let mut saved = ag.saved.lock().await;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.runtimes.lock().await.insert(tid.into(), rt.clone());
+        ag.spawn_runtime_pumps(tid.into(), rt.clone(), channels);
+
+        // 收到进行中的非子代理工具调用，进入被动活跃态。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-1",
+                "kind": "execute",
+                "title": "cargo test",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        assert!(ag.conversation(tid).await.unwrap().active());
+
+        // 点击停止必须向存活 ACP 连接下发真实 session/cancel，并在短静默后收敛回 idle。
+        let stop_res = ag
+            .command("stop", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(stop_res["stopRequested"], true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cancel_marker.exists() || ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("被动活跃态点击停止应发送 session/cancel 并收敛回 idle");
+        assert_eq!(std::fs::read_to_string(&cancel_marker).unwrap(), "passive-stop-native");
+
+        // 核实残留命令工具被标为 interrupted，独立生命周期的 collabAgentToolCall 不被误改。
+        let settled = ag.conversation(tid).await.unwrap();
+        let items = settled.turns[0]["items"].as_array().unwrap();
+        let sub = items.iter().find(|it| it["id"] == "agy-tool-sub-1").unwrap();
+        let cmd = items.iter().find(|it| it["id"] == "agy-tool-cmd-1").unwrap();
+        assert_eq!(sub["status"], "inProgress");
+        assert_eq!(cmd["status"], "interrupted");
+
+        // 无本地转录可读时，看门狗也必须能自动收敛回 idle，绝不永久卡死（先清除停止后冷却模拟冷却期结束后的二次唤醒）。
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .get_mut(tid)
+            .unwrap()
+            .passive_wakeup
+            .recent_stopped_at_ms = None;
+        *ag.test_passive_watchdog_override.lock().unwrap() = Some(Duration::from_millis(120));
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "二次唤醒思考" }
+            }),
+        )
+        .await;
+        assert!(ag.conversation(tid).await.unwrap().active());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("无转录时看门狗必须自动收敛回 idle");
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_afterstop_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_log = dir.path().join("rpc-log.jsonl");
+        let log_js = serde_json::to_string(&cancel_log.to_string_lossy().into_owned()).unwrap();
+        let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let gemini_root = dir.path().join("gemini-r1");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("passive-r1-native")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        // 先在磁盘预埋旧轮遗留的 PLANNER_RESPONSE(DONE, step_index=5)
+        std::fs::write(
+            &transcript_path,
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
+        )
+        .unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args([
+                "-e",
+                &format!(
+                    "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);fs.appendFileSync({log_js},line+'\\n');if(q.id!==undefined&&q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
+                ),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
+        client
+            .request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10)))
+            .await
+            .unwrap();
+
+        let tid = "antigravity-passive-r1";
+        let rt = Arc::new(ActiveRuntime {
+            client,
+            native_session_id: "passive-r1-native".into(),
+            receipt_source: None,
+            initialize_result: Value::Null,
+            supports_image: false,
+            supports_steering: true,
+            dangerously_skip_permissions: false,
+        });
+        let baseline_snap =
+            local_store::read_local_transcript_tail_snapshot(&dir.path().join("gemini-r1"), "passive-r1-native");
+        assert_eq!(baseline_snap.step_index, Some(5));
+
+        // 构造一个因 400 失败的末轮（status = "failed"，且 last_known_tail = step 5）
+        let mut c: Conversation = serde_json::from_value(json!({
+            "id": tid, "nativeId": "passive-r1-native", "projectId": null,
+            "cwd": dir.path(), "linuxCwd": "",
+            "config": { "executable": dir.path().join("missing-agy.exe") },
+            "title": "Round1回归测试", "model": "test-model", "effort": "high",
+            "permissionMode": "default", "createdAt": 1, "updatedAt": 1,
+            "pinned": false, "unread": false, "deleted": false, "historyLoaded": true,
+            "activeTurnId": null,
+            "turns": [{
+                "id": "agy-turn-failed", "status": "failed",
+                "error": { "source": "antigravity", "message": "HTTP 400" },
+                "turnStartedAtMs": 1000, "completedAt": 2000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] },
+                    { "id": "agy-tool-sub-keep", "type": "collabAgentToolCall", "source": "antigravity", "status": "inProgress" }
+                ]
+            }]
+        }))
+        .unwrap();
+        c.passive_wakeup.last_known_tail = Some(baseline_snap.cursor());
+        ag.saved.lock().await.conversations.insert(c.id.clone(), c);
+        {
+            let mut saved = ag.saved.lock().await;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.runtimes.lock().await.insert(tid.into(), rt.clone());
+        ag.spawn_runtime_pumps(tid.into(), rt.clone(), channels);
+        ag.published_events.lock().unwrap().clear();
+
+        // 1) 推送思考后紧跟工具调用：验证进入被动活跃态携带 passiveActiveTurnId，且前序 reasoning 同步发 item/updated(completed)（Frontend P2-5）
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "先核对结果" } }),
+        )
+        .await;
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-r1",
+                "kind": "execute",
+                "title": "cargo test",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        {
+            let events = ag.published_events.lock().unwrap();
+            assert!(events.iter().any(|ev| {
+                ev["method"] == "thread/status/changed"
+                    && ev["params"]["status"]["type"] == "active"
+                    && ev["params"]["passiveActiveTurnId"] == "agy-turn-failed"
+                    && ev["params"]["passiveStartedAtMs"].is_u64()
+            }));
+            assert!(events.iter().any(|ev| {
+                ev["method"] == "item/updated"
+                    && ev["params"]["item"]["type"] == "reasoning"
+                    && ev["params"]["item"]["status"] == "completed"
+            }), "切入 tool_call 时必须对被关闭的 reasoning 发送 item/updated(completed)");
+        }
+
+        // 2) P0-1：failed 末轮的被动唤醒期间，合法 session/request_permission 不得被旧 failed 终态自动取消
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(901),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r1", "title": "cargo test" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        let pending_req_id = {
+            let reqs = ag.requests.lock().await;
+            let map = reqs.get(tid).expect("failed 末轮被动唤醒的合法审批必须保留，绝不能被误取消");
+            assert_eq!(map.len(), 1);
+            map.keys().next().unwrap().clone()
+        };
+
+        // 3) P0-3：旧 step_index=5 的 DONE 仍在磁盘 + 有活跃工具与待审批时，usage_update 绝不能提前误判 idle
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "usage_update", "used": 2500, "size": 1000000 }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(ag.conversation(tid).await.unwrap().active(), "旧 DONE 与活跃工具/待审批期间绝不能闪退回 idle");
+
+        // 4) P1-3：批准后刷新看门狗且仍保持活跃（即便此时把工具结束且磁盘仍是旧 step 5 的 DONE，也不得提前误判）
+        ag.command(
+            "approve",
+            &json!({ "threadId": tid, "requestId": pending_req_id, "decision": "accept" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "tool_call_update", "toolCallId": "cmd-r1", "status": "completed" }),
+        )
+        .await;
+        ag.handle_session_update(
+            tid,
+            &json!({ "sessionUpdate": "usage_update", "used": 2600, "size": 1000000 }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().active(),
+            "磁盘仍停留在进入被动唤醒前的旧 step 5 DONE 时，UsageBoundary 不得提前误判 idle"
+        );
+
+        // 5) P0-2：点停止后即便连续收到残余工具与 usage_update 帧，也必须在截止上限内按 AfterStop 收敛并收尾工具
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-r2",
+                "kind": "execute",
+                "title": "long_task",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        ag.published_events.lock().unwrap().clear();
+        let stop_res = ag.command("stop", &json!({ "threadId": tid }), &auth).await.unwrap();
+        assert_eq!(stop_res["stopRequested"], true);
+        // 模拟取消后原生持续吐出残余 chunk / tool / usage 帧，验证不会作废 AfterStop 退化为 60s 看门狗
+        for i in 0..4 {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            ag.handle_session_update(
+                tid,
+                &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("残余{i}") } }),
+            )
+            .await;
+            ag.handle_session_update(
+                tid,
+                &json!({ "sessionUpdate": "usage_update", "used": 2700 + i, "size": 1000000 }),
+            )
+            .await;
+        }
+        // 验证被动停止后迟到的新审批请求会被立即自动取消（P0-1 对称路径）
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(902),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r2", "title": "long_task" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        assert!(
+            ag.requests.lock().await.get(tid).is_none_or(|m| m.is_empty()),
+            "被动停止后迟到的审批必须自动取消，不能残留僵尸等待"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("点停后即便有残余更新帧也必须在 AfterStop 截止上限内收敛回 idle");
+        let settled = ag.conversation(tid).await.unwrap();
+        let items = settled.turns[0]["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().find(|it| it["id"] == "agy-tool-cmd-r2").unwrap()["status"],
+            "interrupted"
+        );
+        assert_eq!(
+            items.iter().find(|it| it["id"] == "agy-tool-sub-keep").unwrap()["status"],
+            "inProgress"
+        );
+        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
+            ev["method"] == "thread/status/changed"
+                && ev["params"]["status"]["type"] == "idle"
+                && ev["params"]["passiveSettled"] == true
+                && ev["params"]["passiveActiveTurnId"].is_null()
+        }));
+
+        // 6) P2-1：模拟崩溃重启时 completed 末轮中残留进行中非子代理工具，Antigravity::new 必须自愈收尾
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut(tid).unwrap();
+            conv.turns[0]["status"] = json!("completed");
+            conv.turns[0]["items"].as_array_mut().unwrap().push(json!({
+                "id": "agy-tool-orphan",
+                "type": "commandExecution",
+                "command": "echo orphan",
+                "status": "inProgress"
+            }));
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let reloaded = Antigravity::new(dir.path()).unwrap();
+        let recovered = reloaded.conversation(tid).await.unwrap();
+        let rec_items = recovered.turns[0]["items"].as_array().unwrap();
+        assert_eq!(
+            rec_items.iter().find(|it| it["id"] == "agy-tool-orphan").unwrap()["status"],
+            "interrupted",
+            "重启恢复必须收尾非 inProgress 末轮中的残留非子代理进行中工具"
+        );
+        assert_eq!(
+            rec_items.iter().find(|it| it["id"] == "agy-tool-sub-keep").unwrap()["status"],
+            "inProgress",
+            "重启恢复不得误改独立生命周期的 collabAgentToolCall"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_error_pause_and_isolation() {
+        let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-failed-r2",
+                "status": "failed",
+                "error": { "source": "antigravity", "message": "HTTP 400" },
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "继续检查" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.published_events.lock().unwrap().clear();
+
+        // 1) R2-4：failed 末轮在尚未收到 updates 通道激活帧时，requests 通道抢先送来合法审批：
+        //    必须放行并直接拉起被动活跃态，绝不被旧 failed 终态误取消。
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(910),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-first", "title": "run_command" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        let req_id = {
+            let reqs = ag.requests.lock().await;
+            let map = reqs.get(tid).expect("跨通道先到的合法审批必须保留");
+            assert_eq!(map.len(), 1);
+            map.keys().next().unwrap().clone()
+        };
+        assert!(
+            ag.conversation(tid).await.unwrap().passive_wakeup.is_active(),
+            "空闲态收到合法审批必须直接进入被动活跃态"
+        );
+        // R2-3：被动活跃态下在线维护关闭连接必须返回 409 拦截，绝不误杀运行中 ACP 连接。
+        let close_err = ag
+            .close_idle_runtime_for_maintenance(tid, "audit")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            close_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409)
+        );
+        assert!(ag.runtimes.lock().await.contains_key(tid));
+
+        // 批准后入队一条新消息，再以 ACP 实时错误帧收尾并结算：验证 R2-7 自动暂停队列。
+        ag.command(
+            "approve",
+            &json!({ "threadId": tid, "requestId": req_id, "decision": "accept" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let queued = ag
+            .command("send", &json!({ "threadId": tid, "prompt": "稍后跟进" }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(queued["queued"], true);
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "\n⚠ FAILED_PRECONDITION (code 400): region blocked\n" }
+            }),
+        )
+        .await;
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        let after_err_settle = ag.conversation(tid).await.unwrap();
+        assert!(!after_err_settle.active());
+        assert!(
+            after_err_settle.remote_queue.paused,
+            "被动唤醒以 ACP 实时错误项收尾后必须暂停后续排队消息"
+        );
+
+        // 2) R2-6：停止冷却期内连续 3 帧流式文本必须合并到同一条 completed 消息泡且同步落盘跨重启保留。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.passive_wakeup.recent_stopped_at_ms = Some(now_ms());
+        }
+        for part in ["残余", "分片", "合并"] {
+            ag.handle_session_update(
+                tid,
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": part }
+                }),
+            )
+            .await;
+        }
+        let after_cooldown = ag.conversation(tid).await.unwrap();
+        assert!(!after_cooldown.active(), "停止冷却期内残余文本不得复活被动活跃态");
+        let msg_items: Vec<&Value> = after_cooldown.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|it| it["type"] == "agentMessage")
+            .collect();
+        assert_eq!(msg_items.len(), 1, "冷却期多帧流式文本不得裂变成多条碎片气泡");
+        assert_eq!(msg_items[0]["text"], "残余分片合并");
+        assert_eq!(msg_items[0]["status"], "completed");
+        let reloaded = Antigravity::new(_dir.path()).unwrap();
+        let persisted_msg = reloaded.conversation(tid).await.unwrap().turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["type"] == "agentMessage")
+            .cloned()
+            .expect("冷却期收尾条目必须落盘并跨重启保留");
+        assert_eq!(persisted_msg["text"], "残余分片合并");
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_owner_guard() {
+        let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = _dir.path().join("gemini-r3");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        std::fs::write(
+            &transcript_path,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+        )
+        .unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r3",
+                "status": "completed",
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "首轮" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_transcript_mtime_ms = 1_000;
+            c.passive_wakeup.reset_all();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+
+        // 1) R3-3：dirty_since_sync=true 时，旧轮遗留的 local_transcript_mtime_ms 不得被当作有效基线，
+        //    防止新轮次无新转录落盘时误把旧 DONE 视为“已推进”。
+        let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        {
+            let mut pw = PassiveWakeupState::default();
+            pw.dirty_since_sync = true;
+            assert!(pw.effective_baseline(1_000, 100).is_none());
+            assert!(
+                !old_snap.is_advanced_past(pw.effective_baseline(1_000, 100), None),
+                "dirty_since_sync 期间必须 Fail-Closed，不得拿旧 local_transcript_mtime_ms 兜底"
+            );
+            pw.dirty_since_sync = false;
+            assert_eq!(
+                pw.effective_baseline(1_000, 100).map(|c| c.mtime_ms),
+                Some(1_000)
+            );
+        }
+
+        // 2) R3-1：被动活跃态下，deliver_queued(allow_steering=false) 与 compact 队列项撞上 409 时，
+        //    必须保留原队列 queued 且绝不误暂停整条队列。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "后台续跑中" }
+            }),
+        )
+        .await;
+        assert!(ag.conversation(tid).await.unwrap().passive_wakeup.is_active());
+        let normal_queued = ag
+            .command("send", &json!({ "threadId": tid, "prompt": "自动排队的普通消息" }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(normal_queued["queued"], true);
+        let compact_queued = ag
+            .command("compact", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(compact_queued["deliveryState"], "queued");
+        let (normal_msg, compact_msg) = {
+            let conv = ag.conversation(tid).await.unwrap();
+            (
+                conv.remote_queue.messages[0].clone(),
+                conv.remote_queue.messages[1].clone(),
+            )
+        };
+        let lock = ag.lock(tid).await;
+        let lc1 = ag.lifecycle_gate.read().await;
+        let guard = lock.clone().lock_owned().await;
+        let normal_err = ag
+            .deliver_queued(tid, normal_msg, false, guard, lc1)
+            .await
+            .unwrap_err();
+        assert_eq!(normal_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        let lc2 = ag.lifecycle_gate.read().await;
+        let guard2 = lock.lock_owned().await;
+        let compact_err = ag
+            .deliver_queued(tid, compact_msg, false, guard2, lc2)
+            .await
+            .unwrap_err();
+        assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        let after_defer = ag.conversation(tid).await.unwrap();
+        assert!(!after_defer.remote_queue.paused, "409 延后不得暂停整条队列");
+        assert_eq!(after_defer.remote_queue.messages[0].state, "queued");
+        assert_eq!(after_defer.remote_queue.messages[1].state, "queued");
+
+        // 3) R3-2：空闲态非当前 owner 的旧 runtime 送来请求，不得误把会话拉进幽灵被动活跃态。
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        assert!(!ag.conversation(tid).await.unwrap().active());
+        // 先记录 stop 仅命中待审批请求时的冷却戳逻辑：先放入一条无活跃轮次的请求再 stop，随后尾帧不得唤醒。
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(920),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r3", "title": "check" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        // 模拟会话虽无 active_turn_id 且 passive_wakeup 已清，但 requests 仍非空时执行 stop。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.passive_wakeup.clear_active();
+            c.passive_wakeup.recent_stopped_at_ms = None;
+        }
+        let stop_res = ag.command("stop", &json!({ "threadId": tid }), &auth).await.unwrap();
+        assert_eq!(stop_res["stopRequested"], true);
+        assert!(
+            ag.conversation(tid).await.unwrap().passive_wakeup.recent_stopped_at_ms.is_some(),
+            "仅命中待审批请求的 stop 也必须写入停止冷却戳"
+        );
+        // 清除冷却戳并移除 runtime 后，脱管旧 runtime 即使直接回调 handle_incoming_request 也不得激活被动活跃态。
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(tid).unwrap().passive_wakeup.recent_stopped_at_ms = None;
+        }
+        ag.runtimes.lock().await.remove(tid);
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(921),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-stale", "title": "stale" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        assert!(
+            !ag.conversation(tid).await.unwrap().active(),
+            "已从 runtimes 摘除的旧 runtime 回调不得把会话拉进幽灵被动活跃态"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_file_and_stale_tail_clear() {
+        let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = _dir.path().join("gemini-r4");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r4",
+                "status": "completed",
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(local_store::TranscriptTailCursor {
+                mtime_ms: 1_000,
+                file_len: 100,
+                step_index: Some(5),
+                is_compact: true,
+                from_canonical_watermark: false,
+            });
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+
+        // 1) R4-1：dispatch_turn_releasing 在 pre-commit 409 失败时必须保留调用方传入的 thread_lock 与 lifecycle_gate，
+        //    绝不提前 drop 导致无锁回滚竞态。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-r4-bound",
+                "kind": "execute",
+                "title": "silent_cmd",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        assert!(ag.conversation(tid).await.unwrap().passive_wakeup.is_active());
+        {
+            let lc = ag.lifecycle_gate.read().await;
+            let g = ag.lock(tid).await.lock_owned().await;
+            let mut guard_slot = Some(g);
+            let mut lc_slot = Some(lc);
+            let err = ag
+                .dispatch_turn_releasing(
+                    tid,
+                    &rt,
+                    &json!({ "prompt": "撞上被动活跃" }),
+                    None,
+                    &mut guard_slot,
+                    &mut lc_slot,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+            assert!(
+                guard_slot.is_some() && lc_slot.is_some(),
+                "pre-commit 409 返回时必须保留 thread_lock 与 lifecycle_gate 供调用方原子回滚"
+            );
+        }
+
+        // 2) R4-3 & R4-4：存在孤悬进行中工具且无新转录落盘时，看门狗必须有界顺延后自动收尾退出，
+        //    且无新游标收敛必须清空陈旧 last_known_tail 并置 dirty_since_sync=true。
+        *ag.test_passive_watchdog_override.lock().unwrap() = Some(Duration::from_millis(60));
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-r4-bound",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().active(),
+            "第 1 次看门狗周期内仍在进行中的工具应允许顺延一次"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("孤悬工具超过最大顺延次数后必须自动收敛回 idle，绝不永久卡死");
+        let settled = ag.conversation(tid).await.unwrap();
+        assert!(
+            settled.passive_wakeup.last_known_tail.is_none()
+                && settled.passive_wakeup.dirty_since_sync,
+            "无新游标收敛必须清理旧轮 last_known_tail 并标脏，避免污染下一次被动唤醒"
+        );
+        let cmd_item = settled.turns[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["id"] == "agy-tool-cmd-r4-bound")
+            .unwrap();
+        assert_eq!(cmd_item["status"], "interrupted");
+
+        // 3) R4-6：/rewind 按完整版 transcript_full.jsonl 记录水位后，即使紧凑版 transcript.jsonl 更小且同 mtime，
+        //    probe_passive_transcript_tail 必须按同源完整文件校验水位而不误判 Unknown。
+        let compact_path = logs_dir.join("transcript.jsonl");
+        let full_path = logs_dir.join("transcript_full.jsonl");
+        let compact_line = r#"{"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","content":"ok"}"#;
+        let full_line = format!(
+            r#"{{"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","content":"{}"}}"#,
+            "x".repeat(480)
+        );
+        std::fs::write(&full_path, &full_line).unwrap();
+        std::fs::write(&compact_path, compact_line).unwrap();
+        assert!(compact_line.len() < 400 && full_line.len() > 400);
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.rewound_transcript_len = Some(400);
+        }
+        let tail = ag.probe_passive_transcript_tail(tid).await;
+        assert_eq!(
+            tail.state,
+            local_store::TranscriptTailState::IdleYielded,
+            "同源 transcript_full.jsonl 已超过 rewound_transcript_len 时，不得被紧凑版更小长度误拦"
+        );
+        assert_eq!(tail.step_index, Some(9));
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and_compaction_stop() {
+        let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r5",
+                "status": "completed",
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+
+        // 1) R5-3c：正常静默仅将 agentMessage 收尾为 completed 时，不得误暂停后续排队消息。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "正常续跑完成" }
+            }),
+        )
+        .await;
+        ag.command("send", &json!({ "threadId": tid, "prompt": "M-clean" }), &auth)
+            .await
+            .unwrap();
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        assert!(
+            !ag.conversation(tid).await.unwrap().remote_queue.paused,
+            "正常静默仅收尾文本完成不应暂停队列"
+        );
+
+        // 2) R5-3a：被动唤醒期间 ACP 意外断连（abnormal_disconnect=true）必须暂停队列防止自动续发。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "续跑中断前" }
+            }),
+        )
+        .await;
+        ag.settle_passive_active(tid, None, true, None, true).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().remote_queue.paused,
+            "被动唤醒意外断连收尾必须暂停已有排队消息"
+        );
+
+        // 3) R5-3b：被动唤醒看门狗强制将进行中非子代理工具标为 interrupted 时，必须暂停队列。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.remote_queue.paused = false;
+            for m in &mut c.remote_queue.messages {
+                m.state = "queued".into();
+            }
+        }
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-r5-stuck",
+                "kind": "execute",
+                "title": "stuck_cmd",
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().remote_queue.paused,
+            "被看门狗强制中断运行中非子代理工具后必须暂停队列"
+        );
+
+        // 4) R5-2：approve 必须在移除请求前先递增 passive_settle_gen，防止旧看门狗抢先结算。
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(950),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r5-approve", "title": "run" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        let gen_before_approve = ag
+            .passive_settle_gen
+            .lock()
+            .unwrap()
+            .get(tid)
+            .copied()
+            .unwrap_or(0);
+        let req_id = ag
+            .requests
+            .lock()
+            .await
+            .get(tid)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        ag.command(
+            "approve",
+            &json!({ "threadId": tid, "requestId": req_id, "decision": "accept" }),
+            &auth,
+        )
+        .await
+        .unwrap();
+        let gen_after_approve = ag
+            .passive_settle_gen
+            .lock()
+            .unwrap()
+            .get(tid)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            gen_after_approve > gen_before_approve,
+            "approve 必须刷新 passive_settle_gen 使旧看门狗失效"
+        );
+        assert!(ag.conversation(tid).await.unwrap().passive_wakeup.is_active());
+        ag.settle_passive_active(tid, None, true, None, false).await;
+
+        // 5) R5-1：压缩轮带 _stopRequested=true 但以 end_turn 返回时，finish_compaction 仍须写入冷却戳。
+        let compact_turn_id = "agy-compact-turn-r5";
+        let compact_item_id = "agy-compact-item-r5";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.passive_wakeup.recent_stopped_at_ms = None;
+            c.active_turn_id = Some(compact_turn_id.into());
+            c.compaction = json!({ "state": "running", "turnId": compact_turn_id, "itemId": compact_item_id });
+            c.turns.push(json!({
+                "id": compact_turn_id,
+                "status": "inProgress",
+                "_stopRequested": true,
+                "items": [{ "id": compact_item_id, "type": "contextCompaction", "status": "inProgress" }]
+            }));
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.finish_compaction(
+            tid,
+            compact_turn_id,
+            compact_item_id,
+            &rt,
+            None,
+            now_ms(),
+            10,
+            Ok(json!({ "stopReason": "end_turn" })),
+        )
+        .await;
+        assert!(
+            ag.conversation(tid)
+                .await
+                .unwrap()
+                .passive_wakeup
+                .recent_stopped_at_ms
+                .is_some(),
+            "带 _stopRequested 的压缩轮即使以 end_turn 返回也必须写入停止冷却戳"
+        );
+
+        // 6) R5-3d：服务重启自愈收尾 completed 末轮中的进行中非子代理工具时，同样必须暂停已有排队消息。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.remote_queue.paused = false;
+            for m in &mut c.remote_queue.messages {
+                m.state = "queued".into();
+            }
+            c.turns.last_mut().unwrap()["status"] = json!("completed");
+            c.turns
+                .last_mut()
+                .unwrap()["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": "agy-tool-r5-restart",
+                    "type": "commandExecution",
+                    "command": "echo restart",
+                    "status": "inProgress"
+                }));
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let reloaded = Antigravity::new(_dir.path()).unwrap();
+        let rec = reloaded.conversation(tid).await.unwrap();
+        assert!(
+            rec.remote_queue.paused,
+            "重启自愈强行中断被动续跑工具时必须暂停已有排队消息"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconnect_cancel_req_and_requests_guard() {
+        let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = _dir.path().join("gemini-r6");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        std::fs::write(
+            &transcript_path,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮1完成"}"#,
+        )
+        .unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        assert_eq!(old_snap.step_index, Some(2));
+
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![
+                json!({
+                    "id": "agy-turn-r6-1",
+                    "status": "completed",
+                    "turnStartedAtMs": 1_000,
+                    "completedAt": 2_000,
+                    "items": [
+                        { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "旧轮1" }] },
+                        { "id": "agy-error-1", "type": "error", "source": "antigravity", "message": "HTTP 400" }
+                    ]
+                }),
+                json!({
+                    "id": "agy-turn-r6-2",
+                    "status": "completed",
+                    "turnStartedAtMs": 3_000,
+                    "completedAt": 4_000,
+                    "items": [
+                        { "id": "u2", "type": "userMessage", "content": [{ "type": "text", "text": "新轮2" }] },
+                        { "id": "agy-error-old", "type": "error", "source": "antigravity", "message": "旧错" }
+                    ]
+                }),
+            ]
+            .into();
+            c.active_turn_id = None;
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = old_snap.mtime_ms;
+            c.local_transcript_len = old_snap.file_len;
+            c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
+            // 模拟新轮2启动并标脏，但磁盘仍停留在旧轮1的 step_index=2 DONE。
+            c.passive_wakeup
+                .mark_dirty_for_new_work(old_snap.mtime_ms, old_snap.file_len);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+
+        // 1) R6-2a：磁盘未推进于 pre_dirty_baseline(step=2) 时，spawn_capture_idle_transcript_tail 不得回填旧 DONE 清脏。
+        ag.spawn_capture_idle_transcript_tail(tid);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_dirty = ag.conversation(tid).await.unwrap();
+        assert!(
+            still_dirty.passive_wakeup.last_known_tail.is_none()
+                && still_dirty.passive_wakeup.dirty_since_sync,
+            "新轮次尚未刷盘时不得误采旧轮 DONE 覆盖 dirty_since_sync"
+        );
+
+        // 2) R6-2b：sync_local_transcript_from_root 在 !needs_read 且 dirty_since_sync=true 时同样不得回填旧 DONE。
+        let synced = ag
+            .sync_local_transcript_from_root(tid, still_dirty, gemini_root.clone())
+            .await;
+        assert!(!synced);
+        let still_dirty2 = ag.conversation(tid).await.unwrap();
+        assert!(
+            still_dirty2.passive_wakeup.last_known_tail.is_none()
+                && still_dirty2.passive_wakeup.dirty_since_sync
+        );
+
+        // 磁盘刷盘推进到 step_index=4 后，spawn_capture_idle_transcript_tail 正确捕获并清脏。
+        std::fs::write(
+            &transcript_path,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"新轮2完成"}"#,
+        )
+        .unwrap();
+        ag.spawn_capture_idle_transcript_tail(tid);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ag.conversation(tid).await.unwrap().passive_wakeup.dirty_since_sync {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("磁盘推进到 step 4 后应成功捕获最新 IdleYielded 并清脏");
+        assert_eq!(
+            ag.conversation(tid)
+                .await
+                .unwrap()
+                .passive_wakeup
+                .last_known_tail
+                .and_then(|c| c.step_index),
+            Some(4)
+        );
+
+        // 3) R6-3：末轮尾部仍是旧去重错误键（pause_for_error 返回 false）时，本波新发生的意外断连仍须暂停队列。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.remote_queue.pause_for_error("agy-turn-r6-2:agy-error-old", "旧错已暂停");
+            c.remote_queue.paused = false;
+            c.remote_queue.enqueue(json!({ "prompt": "M-r6" }), now_ms());
+            c.passive_wakeup.turn_id = Some("agy-turn-r6-2".into());
+            c.passive_wakeup.started_at_ms = Some(now_ms());
+        }
+        ag.settle_passive_active(tid, None, true, None, true).await;
+        assert!(
+            ag.conversation(tid).await.unwrap().remote_queue.paused,
+            "旧错误键去重返回 false 时不得吞掉本波意外断连的队列暂停"
+        );
+
+        // 4) R6-5：Agent 经 $/cancel_request 主动取消被动唤醒中的待处理请求时，必须先递增 passive_settle_gen。
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(960),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r6-cancel", "title": "check" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        let gen_before_cancel = ag
+            .passive_settle_gen
+            .lock()
+            .unwrap()
+            .get(tid)
+            .copied()
+            .unwrap_or(0);
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(960),
+                method: "$/cancel_request".into(),
+                params: json!({}),
+            },
+        )
+        .await;
+        let gen_after_cancel = ag
+            .passive_settle_gen
+            .lock()
+            .unwrap()
+            .get(tid)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            gen_after_cancel > gen_before_cancel,
+            "$/cancel_request 移除被动唤醒挂起请求前必须递增 passive_settle_gen 防止旧看门狗误结算"
+        );
+        assert!(ag.requests.lock().await.get(tid).is_none_or(|m| m.is_empty()));
+        assert!(ag.conversation(tid).await.unwrap().passive_wakeup.is_active());
+        ag.settle_passive_active(tid, None, true, None, false).await;
+
+        // 5) R6-6：空闲会话仍存在挂起请求时，setPermissions 切换 bypassPermissions 不得误杀承载该请求的存活连接。
+        ag.handle_incoming_request(
+            tid,
+            &rt,
+            acp::AcpIncomingRequest {
+                id: json!(961),
+                method: "session/request_permission".into(),
+                params: json!({
+                    "toolCall": { "toolCallId": "cmd-r6-perm", "title": "perm" },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
+                }),
+            },
+        )
+        .await;
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(tid).unwrap().passive_wakeup.clear_active();
+        }
+        assert!(!ag.conversation(tid).await.unwrap().active());
+        assert!(ag.requests.lock().await.get(tid).is_some_and(|m| !m.is_empty()));
+        let perm_res = ag
+            .command(
+                "setPermissions",
+                &json!({ "threadId": tid, "permissionMode": "bypassPermissions" }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(perm_res["appliesTo"], "nextTurn");
+        assert!(
+            ag.runtimes.lock().await.contains_key(tid) && rt.client.is_live(),
+            "存在挂起审批/表单时切换 bypassPermissions 绝不得关闭承载该请求的存活 ACP 连接"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round7_regressions_needs_read_stale_guard_and_queue_error_key_preservation() {
+        let (_dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = _dir.path().join("gemini-r7");
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        assert_eq!(old_snap.step_index, Some(2));
+
+        // 1) R7-1A：settle_passive_active(settled_tail=None) 归零本地水位后，
+        //    sync_local_transcript_from_root 走 needs_read=true 若读到的仍是旧轮 step=2 DONE，
+        //    必须拒绝把旧 step=2 写回 last_known_tail 并保持 dirty_since_sync=true 与 pre_dirty_baseline=Some(step=2)。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r7-1",
+                "status": "failed",
+                "error": { "source": "antigravity", "message": "HTTP 400" },
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] },
+                    { "id": "agy-error-r7", "type": "error", "source": "antigravity", "message": "旧错" }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = old_snap.mtime_ms;
+            c.local_transcript_len = old_snap.file_len;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
+            c.passive_wakeup.turn_id = Some("agy-turn-r7-1".into());
+            c.passive_wakeup.started_at_ms = Some(now_ms());
+            c.passive_wakeup.baseline_tail = Some(old_snap.cursor());
+            // 先记录原失败轮次键 + 旧 ACP 错误键，再由被动唤醒以断连派生键暂停。
+            c.remote_queue.pause_for_error("agy-turn-r7-1", "原失败轮已暂停");
+            c.remote_queue.pause_for_error("agy-turn-r7-1:agy-error-r7", "旧错误项已暂停");
+            c.remote_queue.paused = false;
+            c.remote_queue.enqueue(json!({ "prompt": "M-r7" }), now_ms());
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.settle_passive_active(tid, None, true, None, true).await;
+        let after_settle = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            after_settle.passive_wakeup.pre_dirty_baseline.and_then(|c| c.step_index),
+            Some(2),
+            "无游标收敛必须将进入本波前的基线保留至 pre_dirty_baseline"
+        );
+        assert!(after_settle.passive_wakeup.dirty_since_sync);
+        assert!(after_settle.remote_queue.paused);
+
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_settle, gemini_root.clone())
+            .await;
+        let after_stale_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_stale_sync.passive_wakeup.last_known_tail.is_none()
+                && after_stale_sync.passive_wakeup.dirty_since_sync
+                && after_stale_sync
+                    .passive_wakeup
+                    .pre_dirty_baseline
+                    .and_then(|c| c.step_index)
+                    == Some(2),
+            "needs_read=true 读到未推进的旧轮 DONE 时，不得清脏或反向写入旧 last_known_tail"
+        );
+
+        // 2) R7-1B：磁盘半途刷盘写入 ActiveOrPending 中间行时，sync_local_transcript_from_root 同样不得清脏或抹掉 pre_dirty_baseline。
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"新推进中间行"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_stale_sync, gemini_root.clone())
+            .await;
+        let after_partial_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_partial_sync.passive_wakeup.last_known_tail.is_none()
+                && after_partial_sync.passive_wakeup.dirty_since_sync
+                && after_partial_sync
+                    .passive_wakeup
+                    .pre_dirty_baseline
+                    .and_then(|c| c.step_index)
+                    == Some(2),
+            "半途 ActiveOrPending 刷盘同步不得清脏或抹掉 pre_dirty_baseline"
+        );
+
+        // 真正写入推进后的 step=4 DONE 后，同步即成功捕获并清脏。
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"新推进中间行"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"新推进完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_partial_sync, gemini_root.clone())
+            .await;
+        let after_fresh_sync = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            after_fresh_sync.passive_wakeup.last_known_tail.and_then(|c| c.step_index),
+            Some(4)
+        );
+        assert!(!after_fresh_sync.passive_wakeup.dirty_since_sync);
+        assert!(after_fresh_sync.passive_wakeup.pre_dirty_baseline.is_none());
+
+        // 3) R7-2：派生被动暂停子键不得覆写原 failed/error 错误键，用户恢复队列后 drain_queues 复检不得误重暂停。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.remote_queue.paused = false;
+            assert!(
+                !c.remote_queue.pause_for_error("agy-turn-r7-1", "drain_queues 复检原失败键"),
+                "原失败轮次键被派生断连子键之后仍须保持去重，不得误重暂停已恢复的队列"
+            );
+            assert!(
+                !c.remote_queue
+                    .pause_for_error("agy-turn-r7-1:agy-error-r7", "drain_queues 复检旧 ACP 错误键"),
+                "原 ACP 错误项键被派生断连子键之后仍须保持去重，不得误重暂停已恢复的队列"
+            );
+            assert!(!c.remote_queue.paused);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_session_update_acp_error_chunk_does_not_fake_passive_active_and_pauses_queue() {
+        let (_dir, ag, _auth, _rt) = audit_fixture("", false, true).await;
+        let tid = "antigravity-audit";
+        let turn_id = "agy-turn-live-err";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": turn_id,
+                "status": "completed",
+                "turnStartedAtMs": 1_000,
+                "completedAt": 2_000,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "检查" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.passive_wakeup.clear_active();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.published_events.lock().unwrap().clear();
+
+        // 1) 空闲态收到孤立 ACP 错误帧：拆成独立 error 项并通过 item/updated 推送，但不误触发被动活跃态。
+        let err_text = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("\n⚠ {err_text}\n") }
+            }),
+        )
+        .await;
+        let idle_conv = ag.conversation(tid).await.unwrap();
+        assert!(!idle_conv.active(), "孤立错误帧不得把空闲会话误标为被动活跃态");
+        assert_eq!(idle_conv.turns[0]["items"][1]["type"], "error");
+        assert_eq!(idle_conv.turns[0]["items"][1]["message"], err_text);
+        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
+            ev["method"] == "item/updated"
+                && ev["params"]["item"]["type"] == "error"
+                && ev["params"]["item"]["message"] == err_text
+        }));
+
+        // 2) 运行中轮次在正文后收到错误帧并以 end_turn 收尾：前序正文收尾且不拼接错误，同时暂停后续排队消息。
+        let active_turn_id = "agy-turn-active-err";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns.push(json!({
                 "id": active_turn_id,
                 "status": "inProgress",
                 "turnStartedAtMs": 3_000,
                 "items": [
                     { "id": "u2", "type": "userMessage", "content": [{ "type": "text", "text": "继续审查" }] }
                 ]
-            })]
-            .into();
+            }));
             c.active_turn_id = Some(active_turn_id.into());
             c.remote_queue.enqueue(json!({ "prompt": "下一条排队消息" }), 3_100);
             ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
         }
-        ag.published_events.lock().unwrap().clear();
-
-        let err_text = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
         ag.handle_session_update(
             tid,
             &json!({
@@ -13634,19 +17354,1036 @@ rl.on('line',line=>{
             .await;
 
         let finished = ag.conversation(tid).await.unwrap();
-        let items = finished.turns[0]["items"].as_array().unwrap();
+        let items = finished.turns[1]["items"].as_array().unwrap();
         assert_eq!(items[1]["type"], "agentMessage");
         assert_eq!(items[1]["text"], "等待审查结果返回。");
         assert_eq!(items[2]["type"], "error");
         assert_eq!(items[2]["message"], err_text);
-        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
-            ev["method"] == "item/updated"
-                && ev["params"]["item"]["type"] == "error"
-                && ev["params"]["item"]["message"] == err_text
-        }));
         assert!(
             finished.remote_queue.paused,
             "以实时 ACP 错误帧收尾的轮次必须暂停后续排队消息"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_and_no_transcript_retry() {
+        let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = dir.path().join("gemini-r8");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+        let compact_path = logs_dir.join("transcript.jsonl");
+
+        // 1) R8-1A：多轮非脏会话重读遇到半途 ActiveOrPending 刷盘时，必须保留旧基线到 pre_dirty_baseline，
+        //    磁盘后续完成落盘新 DONE 后可正常清脏，绝不进入 (dirty=true, pre_dirty_baseline=None) 永久锁死。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![
+                json!({
+                    "id": "agy-turn-r8-1",
+                    "status": "completed",
+                    "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] }]
+                }),
+                json!({
+                    "id": "agy-turn-r8-2",
+                    "status": "completed",
+                    "items": [{ "id": "u2", "type": "userMessage", "content": [{ "type": "text", "text": "第二轮" }] }]
+                }),
+            ]
+            .into();
+            c.active_turn_id = None;
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = old_snap.mtime_ms;
+            c.local_transcript_len = old_snap.file_len;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"第二轮半途落盘"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let c_before_partial = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_before_partial, gemini_root.clone())
+            .await;
+        let after_partial = ag.conversation(tid).await.unwrap();
+        assert!(after_partial.passive_wakeup.dirty_since_sync);
+        assert_eq!(
+            after_partial
+                .passive_wakeup
+                .pre_dirty_baseline
+                .and_then(|cur| cur.step_index),
+            Some(2),
+            "非脏重读遇到半途 ActiveOrPending 置脏前必须保留旧基线到 pre_dirty_baseline"
+        );
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"第二轮半途落盘"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"第二轮完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_partial, gemini_root.clone())
+            .await;
+        let recovered_1a = ag.conversation(tid).await.unwrap();
+        assert!(
+            !recovered_1a.passive_wakeup.dirty_since_sync
+                && recovered_1a
+                    .passive_wakeup
+                    .last_known_tail
+                    .and_then(|cur| cur.step_index)
+                    == Some(4),
+            "多轮会话在磁盘落盘新 DONE 后必须正常清脏并捕获 step=4"
+        );
+
+        // 2) R8-3B：双文件同毫秒交错落盘（transcript_full.jsonl 先落盘 step=6 DONE，transcript.jsonl 同时间戳先半途 ActiveOrPending），
+        //    随后仅 transcript.jsonl 补全为 step=6 DONE 且 transcript_full.jsonl 未再变化（!needs_read）时，必须由 !needs_read O(1) 尾读自愈清脏。
+        let t_dual = std::time::SystemTime::now();
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            let prev_mtime = c.local_transcript_mtime_ms;
+            let prev_len = c.local_transcript_len;
+            c.passive_wakeup.mark_dirty_for_new_work(prev_mtime, prev_len);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"第二轮完成"}"#,
+                "\n",
+                r#"{"step_index":5,"type":"USER_INPUT","status":"DONE","content":"第三轮"}"#,
+                "\n",
+                r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"第三轮完整完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&compact_path, r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"RUN"#)
+            .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&full_path).unwrap().set_modified(t_dual).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&compact_path).unwrap().set_modified(t_dual).unwrap();
+        let c_before_dual = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_before_dual, gemini_root.clone())
+            .await;
+        let after_half_dual = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_half_dual.passive_wakeup.dirty_since_sync
+                && after_half_dual.passive_wakeup.last_known_tail.is_none(),
+            "compact 半行 JSON 导致 ActiveOrPending 时必须保持脏态"
+        );
+        // 仅更新 compact 完成落盘（保持 full 的 mtime/len 不变，使下一次 sync 命中 !needs_read）
+        std::fs::write(
+            &compact_path,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"第三轮紧凑完成"}"#,
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&compact_path)
+            .unwrap()
+            .set_modified(t_dual + std::time::Duration::from_millis(20))
+            .unwrap();
+        let synced_dual = ag
+            .sync_local_transcript_from_root(tid, after_half_dual, gemini_root.clone())
+            .await;
+        assert!(!synced_dual, "full 未变化应走 !needs_read 路径");
+        let after_dual_heal = ag.conversation(tid).await.unwrap();
+        assert!(
+            !after_dual_heal.passive_wakeup.dirty_since_sync
+                && after_dual_heal
+                    .passive_wakeup
+                    .last_known_tail
+                    .and_then(|cur| cur.step_index)
+                    == Some(6),
+            "!needs_read 路径必须在推进门禁放行后自愈清脏并捕获 step=6"
+        );
+
+        // 3) R8-2B：settle_passive_active(None) 回退保存同源 canonical 水位时，
+        //    即使旧轮 compact 比 full 晚 50ms，sync_local_transcript_from_root 也必须拒绝误采旧 DONE。
+        let t_old_full = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
+        let t_old_compact = t_old_full + std::time::Duration::from_millis(50);
+        std::fs::write(
+            &full_path,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮6完整"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &compact_path,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮6紧凑"}"#,
+        )
+        .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&full_path).unwrap().set_modified(t_old_full).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&compact_path).unwrap().set_modified(t_old_compact).unwrap();
+        let (_, old_full_mtime, old_full_len) =
+            local_store::find_local_transcript_file(&gemini_root, "audit").unwrap();
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_transcript_mtime_ms = old_full_mtime;
+            c.local_transcript_len = old_full_len;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.turn_id = Some("agy-turn-r8-2".into());
+            c.passive_wakeup.started_at_ms = Some(now_ms());
+            c.passive_wakeup.baseline_tail = c
+                .passive_wakeup
+                .effective_baseline(c.local_transcript_mtime_ms, c.local_transcript_len);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        let after_skew_settle = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_skew_settle, gemini_root.clone())
+            .await;
+        let after_skew_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_skew_sync.passive_wakeup.dirty_since_sync
+                && after_skew_sync.passive_wakeup.last_known_tail.is_none(),
+            "compact 比 full 晚 50ms 的同一旧轮不得击穿同源 canonical 水位防护"
+        );
+
+        // 4) R8-1B：新建会话首轮尚未落盘转录即失败，第 2 轮（turns.len()==2）首次成功落盘时，
+        //    不受 `turns.len() <= 1` 误拦，经 `confirmed_no_transcript_on_disk` / `allow_unbaselined_idle_capture` 正常首捕并清脏。
+        let _ = std::fs::remove_file(&full_path);
+        let _ = std::fs::remove_file(&compact_path);
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.passive_wakeup.reset_all();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        // 模拟重启后第 2 轮派发前 sync 确认磁盘尚无任何转录文件，再调用 mark_dirty_for_new_work。
+        let c_no_file = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_no_file, gemini_root.clone())
+            .await;
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            assert!(
+                c.passive_wakeup.confirmed_no_transcript_on_disk,
+                "磁盘确认无转录文件后必须记录 confirmed_no_transcript_on_disk"
+            );
+            c.passive_wakeup.mark_dirty_for_new_work(0, 0);
+            assert!(c.passive_wakeup.allow_unbaselined_idle_capture);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第2轮首次落盘"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"第2轮完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let c_after_retry_write = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_after_retry_write, gemini_root.clone())
+            .await;
+        let recovered_1b = ag.conversation(tid).await.unwrap();
+        assert!(
+            !recovered_1b.passive_wakeup.dirty_since_sync
+                && recovered_1b
+                    .passive_wakeup
+                    .last_known_tail
+                    .and_then(|cur| cur.step_index)
+                    == Some(2),
+            "首轮无转录失败后第 2 轮（turns.len()>=2）首次落盘必须正常捕获 step=2 并清脏"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_and_unbaselined_dirty_recovery() {
+        let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = dir.path().join("gemini-r9");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // 1) R9-3：根目录不可达（如 WSL 停机 / 9P 瞬断）时，sync_local_transcript_from_root 绝不得误置 confirmed_no_transcript_on_disk=true。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.passive_wakeup.reset_all();
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let unreachable_root = dir.path().join("nonexistent-wsl-root");
+        let c_snap = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_snap, unreachable_root)
+            .await;
+        assert!(
+            !ag.conversation(tid)
+                .await
+                .unwrap()
+                .passive_wakeup
+                .confirmed_no_transcript_on_disk,
+            "根目录不可达时绝不能误将已有会话标为 confirmed_no_transcript_on_disk=true"
+        );
+
+        // 2) R9-4：spawn_capture_idle_transcript_tail 必须核对 passive_settle_gen，
+        //    并发经历被动唤醒激活并 settle_passive_active(None) 后，旧尾捕获不得反向清脏写回旧 step。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r9-1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] }]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = old_snap.mtime_ms;
+            c.local_transcript_len = old_snap.file_len;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
+            c.passive_wakeup
+                .mark_dirty_for_new_work(old_snap.mtime_ms, old_snap.file_len);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        // 触发异步尾捕获（此时磁盘仍停留 step=2，进入 20ms 重试窗口）。
+        ag.spawn_capture_idle_transcript_tail(tid);
+        // 在重试完成前，模拟并发推进到 step=4 并经历一次被动唤醒 + settle_passive_active(None)（递增 passive_settle_gen）。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn2完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.passive_wakeup.turn_id = Some("agy-turn-r9-1".into());
+            c.passive_wakeup.started_at_ms = Some(now_ms());
+            let _ = ag.bump_passive_settle_gen(tid);
+        }
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_race = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_race.passive_wakeup.dirty_since_sync
+                && after_race.passive_wakeup.last_known_tail.is_none(),
+            "并发被动唤醒已递增 passive_settle_gen 后，早先派发的 spawn_capture_idle_transcript_tail 绝不得反向清脏"
+        );
+
+        // 3) R9-5A：处于 `(dirty=true, pre_dirty_baseline=None, allow_unbaselined=false)` 时，
+        //    首次读到来源不明的 IdleYielded(step=4) 应保持脏态并锚定 pre_dirty_baseline=Some(step=4)，
+        //    下一次真正推进到 step=6 时正常清脏；且一次性 allow_unbaselined 在第二波激活时必须撤销。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.dirty_since_sync = true;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let c_stuck = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_stuck, gemini_root.clone())
+            .await;
+        let after_anchor = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_anchor.passive_wakeup.dirty_since_sync
+                && after_anchor.passive_wakeup.last_known_tail.is_none()
+                && after_anchor
+                    .passive_wakeup
+                    .pre_dirty_baseline
+                    .and_then(|cur| cur.step_index)
+                    == Some(4),
+            "来源不明的 IdleYielded(step=4) 必须保守保持脏态并锚定 pre_dirty_baseline=Some(4)"
+        );
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"第一轮"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn2完成"}"#,
+                "\n",
+                r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"推进完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_anchor, gemini_root.clone())
+            .await;
+        let after_heal_5a = ag.conversation(tid).await.unwrap();
+        assert!(
+            !after_heal_5a.passive_wakeup.dirty_since_sync
+                && after_heal_5a
+                    .passive_wakeup
+                    .last_known_tail
+                    .and_then(|cur| cur.step_index)
+                    == Some(6),
+            "锚定 pre_dirty_baseline 后磁盘推进到 step=6 必须正常清脏"
+        );
+        // 验证一次性 allow_unbaselined 在跨波进入 Wave 2 时被撤销。
+        {
+            let mut pw = PassiveWakeupState::default();
+            pw.dirty_since_sync = true;
+            pw.allow_unbaselined_idle_capture = true;
+            pw.dirty_authorization_consumed = true;
+            pw.on_enter_passive_wave();
+            assert!(!pw.allow_unbaselined_idle_capture);
+            assert!(!pw.dirty_authorization_consumed);
+        }
+
+        // 4) R9-2A & R9-2B：转录越过 32 MiB 后，from_canonical_watermark 基线可经 canonical_any 正常清脏，
+        //    且 rewound_transcript_len 在越过 32 MiB 后能被 probe_passive_transcript_tail 放行并由 sync 清零。
+        let large_base_len: u64 = 33 * 1024 * 1024;
+        {
+            let mut f = std::fs::File::create(&full_path).unwrap();
+            f.set_len(large_base_len).unwrap();
+            use std::io::{Seek, Write};
+            f.seek(std::io::SeekFrom::End(0)).unwrap();
+            f.write_all(
+                b"\n{\"step_index\":10,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\xE5\xAE\x8C\xE6\x88\x90\"}\n",
+            )
+            .unwrap();
+        }
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_transcript_mtime_ms = 1_000;
+            c.local_transcript_len = 31 * 1024 * 1024;
+            c.rewound_transcript_len = Some(31 * 1024 * 1024);
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.dirty_since_sync = true;
+            c.passive_wakeup.pre_dirty_baseline = Some(
+                local_store::TranscriptTailCursor::from_canonical_watermark(1_000, 31 * 1024 * 1024),
+            );
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let large_probe = ag.probe_passive_transcript_tail(tid).await;
+        assert_eq!(
+            large_probe.state,
+            local_store::TranscriptTailState::IdleYielded,
+            "文件越过 32 MiB 且大于 rewound_transcript_len 时 probe_passive_transcript_tail 不得永久返回 Unknown"
+        );
+        assert_eq!(large_probe.step_index, Some(10));
+        let c_large = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_large, gemini_root.clone())
+            .await;
+        let after_large_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            !after_large_sync.passive_wakeup.dirty_since_sync
+                && after_large_sync
+                    .passive_wakeup
+                    .last_known_tail
+                    .and_then(|cur| cur.step_index)
+                    == Some(10),
+            "越过 32 MiB 后 from_canonical_watermark 必须经 canonical_any 正常清脏并捕获 step=10"
+        );
+        assert!(
+            after_large_sync.rewound_transcript_len.is_none(),
+            "越过 32 MiB 且大于旧回退水位后 sync_local_transcript_from_root 必须清零 rewound_transcript_len"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_watermark_and_large_rewind_sync() {
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = dir.path().join("gemini-r10");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+        let compact_path = logs_dir.join("transcript.jsonl");
+
+        // 1) R10-2：新建会话（confirmed_no_transcript_on_disk=true）启动 Turn 1 后紧接进入 Wave 1，
+        //    on_enter_passive_wave() 必须撤销一次性许可与 confirmed_no_transcript_on_disk，
+        //    绝不让 Wave 1 settle_passive_active(None) 后的同步误采 Turn 1 旧 DONE (step=2) 清脏。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"Turn1"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn1完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r10-1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.passive_wakeup = PassiveWakeupState::new_without_transcript();
+            c.passive_wakeup.mark_dirty_for_new_work(0, 0);
+            assert!(c.passive_wakeup.allow_unbaselined_idle_capture);
+            assert!(c.passive_wakeup.dirty_authorization_consumed);
+            assert!(!c.passive_wakeup.confirmed_no_transcript_on_disk);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Wave 1 续跑中" }
+            }),
+        )
+        .await;
+        let during_wave1 = ag.conversation(tid).await.unwrap();
+        assert!(during_wave1.passive_wakeup.is_active());
+        assert!(
+            !during_wave1.passive_wakeup.allow_unbaselined_idle_capture,
+            "进入 Wave 1 时必须撤销 Turn 1 的一次性无基线许可"
+        );
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        let after_wave1_settle = ag.conversation(tid).await.unwrap();
+        assert!(!after_wave1_settle.passive_wakeup.allow_unbaselined_idle_capture);
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_wave1_settle, gemini_root.clone())
+            .await;
+        let after_stale_t1_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_stale_t1_sync.passive_wakeup.dirty_since_sync
+                && after_stale_t1_sync.passive_wakeup.last_known_tail.is_none()
+                && after_stale_t1_sync
+                    .passive_wakeup
+                    .pre_dirty_baseline
+                    .and_then(|cur| cur.step_index)
+                    == Some(2),
+            "Wave 1 未刷盘前读到 Turn 1 旧 DONE(step=2) 必须保持脏态并锚定 pre_dirty_baseline=Some(2)"
+        );
+
+        // 验证 record_observed_tail(ActiveOrPending) 与 RewoundInPlace 同样受一次性撤销保护。
+        {
+            let mut pw = PassiveWakeupState::default();
+            let active_snap = local_store::TranscriptTailSnapshot {
+                state: local_store::TranscriptTailState::ActiveOrPending,
+                step_index: Some(3),
+                file_len: 100,
+                mtime_ms: 1_000,
+                is_compact: false,
+                canonical_mtime_ms: Some(1_000),
+                canonical_file_len: 100,
+            };
+            pw.record_observed_tail(&active_snap, None, None);
+            assert!(pw.allow_unbaselined_idle_capture);
+            assert!(pw.dirty_authorization_consumed);
+            pw.on_enter_passive_wave();
+            assert!(!pw.allow_unbaselined_idle_capture);
+
+            let mut rw_pw = PassiveWakeupState::default();
+            rw_pw.dirty_since_sync = true;
+            rw_pw.allow_unbaselined_idle_capture = true;
+            rw_pw.mark_dirty_for_new_work(0, 0);
+            assert!(rw_pw.allow_unbaselined_idle_capture);
+            assert!(rw_pw.dirty_authorization_consumed);
+            rw_pw.on_enter_passive_wave();
+            assert!(!rw_pw.allow_unbaselined_idle_capture);
+            let done_snap = local_store::TranscriptTailSnapshot {
+                state: local_store::TranscriptTailState::IdleYielded,
+                step_index: Some(4),
+                file_len: 200,
+                mtime_ms: 2_000,
+                is_compact: false,
+                canonical_mtime_ms: Some(2_000),
+                canonical_file_len: 200,
+            };
+            assert!(
+                !rw_pw.can_capture_idle_tail(&done_snap),
+                "撤销许可后即使 rewound_transcript_len 仍存在也不得绕过一次性门禁放行旧 DONE"
+            );
+        }
+
+        // 2) R10-3：受管轮次 dispatch_turn_releasing 启动后必须失效持久化到 DB 的旧水位 local_transcript_mtime_ms/len
+        //    （同时运行期 pre_dirty_baseline 完整保留），防止服务重启后拿陈旧水位误放行旧 DONE。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            c.local_transcript_mtime_ms = 1_234_567;
+            c.local_transcript_len = 9_876;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        {
+            let lc = ag.lifecycle_gate.read().await;
+            let g = ag.lock(tid).await.lock_owned().await;
+            let mut guard_slot = Some(g);
+            let mut lc_slot = Some(lc);
+            let _ = ag
+                .dispatch_turn_releasing(
+                    tid,
+                    &rt,
+                    &json!({ "prompt": "测试水位失效" }),
+                    None,
+                    &mut guard_slot,
+                    &mut lc_slot,
+                )
+                .await
+                .unwrap();
+        }
+        let after_dispatch = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            (
+                after_dispatch.local_transcript_mtime_ms,
+                after_dispatch.local_transcript_len
+            ),
+            (0, 0),
+            "dispatch_turn_releasing 必须失效持久化旧水位以防服务重启后 Fail-Open"
+        );
+        assert_eq!(
+            after_dispatch
+                .passive_wakeup
+                .pre_dirty_baseline
+                .map(|cur| (cur.mtime_ms, cur.file_len)),
+            Some((1_234_567, 9_876)),
+            "运行期 pre_dirty_baseline 仍须完整保留启动前旧水位"
+        );
+        // 等待测试夹具 turn 结束再测 R10-4。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ag.conversation(tid).await.unwrap().active() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("测试夹具受管轮次应在短时间内结束");
+
+        // 3) R10-4：transcript_full.jsonl 越过 32 MiB 且 transcript.jsonl <= 32 MiB 时，
+        //    sync_local_transcript_strict_for_edit 与 !needs_read 均按无上限同源文件长度清零 rewound_transcript_len。
+        let large_len: u64 = 33 * 1024 * 1024;
+        {
+            let mut f = std::fs::File::create(&full_path).unwrap();
+            f.set_len(large_len).unwrap();
+            use std::io::{Seek, Write};
+            f.seek(std::io::SeekFrom::End(0)).unwrap();
+            f.write_all(
+                b"\n{\"step_index\":8,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\"}\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            &compact_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"回退后消息"}"#,
+                "\n",
+                r#"{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"紧凑版回复"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let (_, compact_mtime, compact_len) =
+            local_store::find_local_transcript_file(&gemini_root, "audit").unwrap();
+        assert!(compact_len < 31 * 1024 * 1024);
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            c.rewound_transcript_len = Some(31 * 1024 * 1024);
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let c_for_edit = ag.conversation(tid).await.unwrap();
+        ag.sync_local_transcript_strict_for_edit(tid, &c_for_edit)
+            .await
+            .unwrap();
+        assert!(
+            ag.conversation(tid).await.unwrap().rewound_transcript_len.is_none(),
+            "sync_local_transcript_strict_for_edit 必须按无上限同源 full 长度清零 rewound_transcript_len"
+        );
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = compact_mtime;
+            c.local_transcript_len = compact_len;
+            c.rewound_transcript_len = Some(31 * 1024 * 1024);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        let c_no_read = ag.conversation(tid).await.unwrap();
+        let synced = ag
+            .sync_local_transcript_from_root(tid, c_no_read, gemini_root.clone())
+            .await;
+        assert!(!synced);
+        assert!(
+            ag.conversation(tid).await.unwrap().rewound_transcript_len.is_none(),
+            "!needs_read 路径在 canonical_len 越过回退水位时也必须清零 rewound_transcript_len"
+        );
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_dirty_and_rewind_no_resurrect() {
+        let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = dir.path().join("gemini-r11");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // 1) R11-1：本机 Windows 实例在 dirty_since_sync=true && baseline_tail=None 时，
+        //    probe_advanced_idle_tail 绝不得传递 local_started_at_ms 绕过 Fail-Closed 提前收敛。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"Turn1"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn1完成"}"#,
+                "\n",
+                r#"{"step_index":3,"type":"USER_INPUT","status":"DONE","content":"Turn2"}"#,
+                "\n",
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn2刚落盘"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let snap4 = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            assert!(c.config.is_local(), "夹具必须为本机实例");
+            c.turns = vec![json!({
+                "id": "agy-turn-r11-1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.dirty_since_sync = true;
+            c.passive_wakeup.turn_id = Some("agy-turn-r11-1".into());
+            c.passive_wakeup.started_at_ms = Some(snap4.mtime_ms.saturating_add(10));
+            c.passive_wakeup.baseline_tail = None;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        assert!(
+            ag.probe_advanced_idle_tail(tid).await.is_none(),
+            "本机实例在 dirty_since_sync=true && baseline_tail=None 时必须 Fail-Closed，不得放行旧 DONE"
+        );
+
+        // 2) R11-2：多轮会话 Turn 1(step=2) -> Turn 2(dirty, pre=2) -> 未捕 step=4 即进入 Wave 1 -> settle(None) -> sync，
+        //    on_enter_passive_wave() 必须撤销已消费的 pre_dirty_baseline=Some(2)，防止 sync 误采 Turn 2 的 step=4 清脏；
+        //    且连续 Turn 2 -> Turn 3 时 mark_dirty_for_new_work 同样必须撤销已消费的 pre_dirty_baseline=Some(2)。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(local_store::TranscriptTailCursor {
+                step_index: Some(2),
+                file_len: 100,
+                mtime_ms: 1_000,
+                is_compact: false,
+                from_canonical_watermark: false,
+            });
+            c.passive_wakeup.mark_dirty_for_new_work(0, 0);
+            assert_eq!(
+                c.passive_wakeup.pre_dirty_baseline.and_then(|cur| cur.step_index),
+                Some(2)
+            );
+            assert!(c.passive_wakeup.dirty_authorization_consumed);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Wave 1 紧随 Turn 2 启动" }
+            }),
+        )
+        .await;
+        assert!(
+            ag.conversation(tid)
+                .await
+                .unwrap()
+                .passive_wakeup
+                .pre_dirty_baseline
+                .is_none(),
+            "进入 Wave 1 时必须撤销 Turn 2 已消费的 pre_dirty_baseline=Some(2)"
+        );
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        let after_wave1 = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, after_wave1, gemini_root.clone())
+            .await;
+        let after_sync = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_sync.passive_wakeup.dirty_since_sync
+                && after_sync.passive_wakeup.last_known_tail.is_none()
+                && after_sync
+                    .passive_wakeup
+                    .pre_dirty_baseline
+                    .and_then(|cur| cur.step_index)
+                    == Some(4)
+                && !after_sync.passive_wakeup.dirty_authorization_consumed,
+            "Wave 1 事后同步读到 Turn 2 旧 DONE(step=4) 必须维持脏态并锚定为未消费的 pre_dirty_baseline=Some(4)"
+        );
+
+        {
+            let mut pw = PassiveWakeupState::default();
+            pw.last_known_tail = Some(local_store::TranscriptTailCursor {
+                step_index: Some(2),
+                file_len: 100,
+                mtime_ms: 1_000,
+                is_compact: false,
+                from_canonical_watermark: false,
+            });
+            pw.mark_dirty_for_new_work(0, 0);
+            assert_eq!(pw.pre_dirty_baseline.and_then(|c| c.step_index), Some(2));
+            pw.mark_dirty_for_new_work(0, 0);
+            assert!(
+                pw.pre_dirty_baseline.is_none() && !pw.allow_unbaselined_idle_capture,
+                "连续脏态受管轮次不得续借前序轮次已消费的 pre_dirty_baseline"
+            );
+        }
+
+        // 3) R11-3：RewoundInPlace 后首轮重发消费一次性许可；未越过旧长度前再派发 Turn 3 / compact
+        //    绝不得复活 allow_unbaselined_idle_capture，且已捕获 last_known_tail 不会被清空。
+        {
+            let mut pw = PassiveWakeupState::default();
+            pw.reset_all();
+            pw.dirty_since_sync = true;
+            pw.allow_unbaselined_idle_capture = true;
+            pw.mark_dirty_for_new_work(0, 0);
+            assert!(pw.allow_unbaselined_idle_capture);
+            assert!(pw.dirty_authorization_consumed);
+            pw.mark_dirty_for_new_work(0, 0);
+            assert!(
+                !pw.allow_unbaselined_idle_capture && pw.pre_dirty_baseline.is_none(),
+                "RewoundInPlace 首轮之后再发新轮不得复活已消费的无基线许可"
+            );
+            pw.reset_all();
+            pw.last_known_tail = Some(local_store::TranscriptTailCursor {
+                step_index: Some(10),
+                file_len: 5_500,
+                mtime_ms: 2_000,
+                is_compact: false,
+                from_canonical_watermark: false,
+            });
+            pw.mark_dirty_for_new_work(0, 0);
+            assert_eq!(
+                pw.pre_dirty_baseline.and_then(|c| c.step_index),
+                Some(10),
+                "已有 last_known_tail 时不得被 rewound 状态误清"
+            );
+            assert!(!pw.allow_unbaselined_idle_capture);
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_wakeup_round12_regressions_dirty_canonical_no_resurrect_and_edit_sync_settle_gen_guard() {
+        let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let gemini_root = dir.path().join("gemini-r12");
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let logs_dir = gemini_root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("audit")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // 1) R12-1A：脏态经 sync 写回旧 local_transcript_mtime_ms/len 后进入 Wave 1（on_enter_passive_wave 撤销授权并置 consumed=false），
+        //    Wave 1 经 settle_passive_active(None) 退出时绝不得拿旧 local_transcript_mtime_ms/len 复活 pre_dirty_baseline。
+        std::fs::write(
+            &full_path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"Turn1"}"#,
+                "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Turn1完成"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let snap2 = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "agy-turn-r12-1",
+                "status": "completed",
+                "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
+            })]
+            .into();
+            c.active_turn_id = None;
+            c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+            c.history_loaded = true;
+            c.passive_wakeup.reset_all();
+            c.passive_wakeup.last_known_tail = Some(snap2.cursor());
+            c.passive_wakeup.mark_dirty_for_new_work(snap2.mtime_ms, snap2.file_len);
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        // 前端刷新读到旧 Turn 1 文件，写回 local_transcript_mtime_ms/len 但保持 dirty=true, consumed=true。
+        let c_dirty = ag.conversation(tid).await.unwrap();
+        let _ = ag
+            .sync_local_transcript_from_root(tid, c_dirty, gemini_root.clone())
+            .await;
+        let after_stale_read = ag.conversation(tid).await.unwrap();
+        assert!(after_stale_read.local_transcript_mtime_ms > 0);
+        assert!(after_stale_read.passive_wakeup.dirty_since_sync);
+        // 进入 Wave 1（on_enter_passive_wave 撤销授权并把 consumed 归 false），随后无游标收敛。
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Wave 1 续跑" }
+            }),
+        )
+        .await;
+        ag.settle_passive_active(tid, None, true, None, false).await;
+        let after_wave1_settle = ag.conversation(tid).await.unwrap();
+        assert!(
+            after_wave1_settle.passive_wakeup.dirty_since_sync
+                && after_wave1_settle.passive_wakeup.pre_dirty_baseline.is_none()
+                && after_wave1_settle.passive_wakeup.last_canonical_watermark.is_none(),
+            "脏态经 on_enter_passive_wave 撤销授权后，settle_passive_active(None) 绝不得拿旧 local_transcript_mtime_ms 复活 pre_dirty_baseline"
+        );
+
+        // 2) R12-1B：处于 Fail-Closed 脏态 (dirty=true, pre=None, allow=false, consumed=false) 时，
+        //    mark_dirty_for_new_work 绝不得拿残留 local_transcript_mtime_ms/len 复活 pre_dirty_baseline。
+        {
+            let mut pw = PassiveWakeupState::default();
+            pw.dirty_since_sync = true;
+            pw.mark_dirty_for_new_work(1_000, 100);
+            assert!(
+                pw.pre_dirty_baseline.is_none()
+                    && pw.last_canonical_watermark.is_none()
+                    && !pw.allow_unbaselined_idle_capture,
+                "脏态下 mark_dirty_for_new_work 绝不得复活旧 local_transcript_mtime_ms/len"
+            );
+        }
+
+        // 3) R12-2：sync_local_transcript_strict_for_edit 读盘期间若并发发生被动唤醒并收敛（passive_settle_gen 变化），
+        //    必须外层直接返回 409，绝不拿过期读盘覆写刚清零的 local_transcript_mtime_ms/len。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.active_turn_id = None;
+            c.passive_wakeup.reset_all();
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        // 在 sync_local_transcript_strict_for_edit 执行期间抢先推进 passive_settle_gen：
+        // 为稳定触发读盘后写锁前代次变化，先持住 saved 锁让 edit sync 停在获取 saved 锁处，期间递增 passive_settle_gen。
+        let c_for_edit = ag.conversation(tid).await.unwrap();
+        let saved_guard = ag.saved.lock().await;
+        let ag_clone = ag.clone();
+        let edit_sync_task = tokio::spawn(async move {
+            ag_clone
+                .sync_local_transcript_strict_for_edit(tid, &c_for_edit)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = ag.bump_passive_settle_gen(tid);
+        drop(saved_guard);
+        let edit_err = edit_sync_task
+            .await
+            .unwrap()
+            .expect_err("并发 passive_settle_gen 变化时 sync_local_transcript_strict_for_edit 必须返回 409");
+        assert!(
+            edit_err.to_string().contains("核对期间发生了新的原生执行"),
+            "错误信息应明确提示并发原生执行: {edit_err}"
+        );
+        let after_aborted_edit = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            (
+                after_aborted_edit.local_transcript_mtime_ms,
+                after_aborted_edit.local_transcript_len
+            ),
+            (0, 0),
+            "被 409 拒绝的过期编辑同步绝不得覆写已清零的 local_transcript_mtime_ms/len"
         );
     }
 }

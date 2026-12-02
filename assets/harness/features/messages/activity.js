@@ -115,7 +115,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   else state.clearBody();
   return group;
 }
-export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null) {
+export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null) {
   const key = `${turn.id}:${work[0]?.id || "pending-thinking"}`;
   let activity = renderedActivities.get(key);
   if (!activity && work.length) {
@@ -147,6 +147,7 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   activity.historyLoad = historyLoad;
   node.dataset.activityKey = key;
   activity.turn = turn; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
+  activity.passiveStartedAtMs = passiveStartedAtMs;
   collapsible &&= showSummary;
   activity.collapsible = collapsible;
   node.classList.toggle("collapsible", collapsible);

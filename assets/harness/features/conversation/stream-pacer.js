@@ -162,7 +162,9 @@ export function seedStreamPacerFromTurns(turnsCollection) {
   const now = nowMs();
   for (const turn of list) {
     if (!turn?.id || !Array.isArray(turn.items)) continue;
-    if (turn.status !== "inProgress") continue;
+    // 兼容 Antigravity 原生异步唤醒：末轮虽保持原 completed 终态，但若含 inProgress 流式条目同样以当前全文打底，避免切回重播。
+    if (turn.status !== "inProgress"
+        && !turn.items.some(item => item?.status === "inProgress")) continue;
     for (const item of turn.items) {
       if (!item?.id) continue;
       const text = itemTextForSeed(item);

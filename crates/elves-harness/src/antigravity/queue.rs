@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::super::ApiError;
 
+const MAX_PAUSED_ERROR_KEYS: usize = 16;
 const MANUAL_PAUSED_REASON: &str = "已暂停自动发送，点击重试恢复";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -19,6 +20,10 @@ pub(crate) struct AntigravityQueue {
     // 记录最近一次已触发暂停的失败轮次 ID，防止出错后队列把错误当正常回复自动续发，同时避免同一失败轮次反复覆盖人工操作。
     #[serde(default)]
     pub paused_error_turn_id: Option<String>,
+    // 有界保留近期已触发过暂停的错误键集合（含同一末轮的派生被动中断/断连子键），
+    // 防止派生子键覆写原 `<turn_id>` / `<turn_id>:<error_item_id>` 导致 drain_queues 将用户已恢复的队列重新暂停。
+    #[serde(default)]
+    pub paused_error_keys: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -215,11 +220,24 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn pause_for_error(&mut self, turn_id: &str, reason: &str) -> bool {
-        if !turn_id.is_empty() && self.paused_error_turn_id.as_deref() == Some(turn_id) {
+        if !turn_id.is_empty()
+            && (self.paused_error_turn_id.as_deref() == Some(turn_id)
+                || self.paused_error_keys.iter().any(|k| k == turn_id))
+        {
             return false;
         }
         if !turn_id.is_empty() {
+            if let Some(prev) = self.paused_error_turn_id.as_ref()
+                && !self.paused_error_keys.iter().any(|k| k == prev)
+            {
+                self.paused_error_keys.push(prev.clone());
+            }
             self.paused_error_turn_id = Some(turn_id.to_owned());
+            self.paused_error_keys.push(turn_id.to_owned());
+            if self.paused_error_keys.len() > MAX_PAUSED_ERROR_KEYS {
+                let overflow = self.paused_error_keys.len() - MAX_PAUSED_ERROR_KEYS;
+                self.paused_error_keys.drain(0..overflow);
+            }
         }
         self.pause(reason);
         true
@@ -293,6 +311,17 @@ impl AntigravityQueue {
         msg.manual_paused = false;
         self.revision += 1;
         Ok(())
+    }
+
+    /// 异步准备期撞上原生被动唤醒且尚未向 ACP 派发时，将当前 `sending` 项无损退回 `queued`，
+    /// 绝不误标失败或暂停整条待发送队列。
+    pub(crate) fn requeue_sending(&mut self, id: &str) {
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id && m.state == "sending") {
+            msg.state = "queued".into();
+            msg.reason.clear();
+            msg.manual_paused = false;
+            self.revision += 1;
+        }
     }
 
     pub(crate) fn delivery_failed(&mut self, id: &str, unknown: bool, reason: &str) {
