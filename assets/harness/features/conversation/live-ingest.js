@@ -54,12 +54,14 @@ function applyItemToTurn(store, turn, method, params) {
     index = turn.items.findIndex(item => item.remotePendingInput && item.clientId === params.item.clientId);
   const previous = index >= 0 ? turn.items[index] : null;
   if (method === "item/started" && completedItem(previous)) return;
+  const skipRemoteCompleted = params.item?.type === "collabAgentToolCall"
+    && params.item.source === "antigravity" && !completedItem(params.item);
   let item = {
     ...mergeItemProjection(previous, params.item),
     ...(!params.item.status
       ? method === "item/completed" ? { status: "completed" } : method === "item/started" ? { status: "inProgress" } : {}
       : {}),
-    ...(method === "item/completed" ? { remoteItemCompleted: true } : {})
+    ...(method === "item/completed" && !skipRemoteCompleted ? { remoteItemCompleted: true } : {})
   };
   if (Number.isFinite(params.startedAtMs)) item.startedAtMs = params.startedAtMs;
   if (Number.isFinite(params.completedAtMs)) item.completedAtMs = params.completedAtMs;
@@ -388,8 +390,11 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
         ? turn.error : null;
       const items = new Map((turn.items || []).map(item => [item.id, item]));
       for (const item of normalizedParams.turn?.items || []) {
-        const incoming = method === "turn/completed" ? { ...item, remoteItemCompleted: true } : item;
-        items.set(item.id, mergeItemProjection(items.get(item.id), incoming));
+        const skipRemoteCompleted = item?.type === "collabAgentToolCall" && item.source === "antigravity" && !completedItem(item);
+        const incoming = method === "turn/completed" && !skipRemoteCompleted
+          ? { ...item, remoteItemCompleted: true } : item;
+        items.set(item.id, mergeItemProjection(items.get(item.id), incoming,
+          method === "turn/completed" ? { fromTurnCompleted: true } : null));
         if (typeof item?.id === "string") {
           store.touchedItems?.add(`${turnId}:${item.id}`);
           store.partialItems?.delete(`${turnId}:${item.id}`);

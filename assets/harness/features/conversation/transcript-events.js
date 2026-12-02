@@ -210,7 +210,7 @@ export function mergeRemoteImageProjection(previous, snapshot, item, mediaReadVe
   }
   return projected;
 }
-export function mergeItemProjection(previous, item) {
+export function mergeItemProjection(previous, item, options = null) {
   if (previous?.id === item.id && item.type === "contextCompaction" && previous.type === item.type) {
     // 原生检查点替换旧的 AGY 手动标签；只有步骤和原生时间都相同才合并迟到的型号。
     const cp = Number.isSafeInteger(item.nativeCheckpointStep), oldCp = Number.isSafeInteger(previous.nativeCheckpointStep);
@@ -281,11 +281,42 @@ export function mergeItemProjection(previous, item) {
     projection.backgroundOutput = previous.backgroundOutput;
     projection.backgroundOutputTruncated = previous.backgroundOutputTruncated;
   }
+  const isAgyCollab = item.type === "collabAgentToolCall" && item.source === "antigravity";
+  // 用户要求 AGY 实时与历史子代理卡片保持可点击与真实状态：同一 collabAgentToolCall 合并时，
+  // 即使新快照显式携带 agentThreadId: null/"" 也必须保留已绑定 ID；
+  // 无 ID 快照或父轮次结束回执（fromTurnCompleted / remoteItemCompleted）不能把已核对的终态退回“开始工作”；
+  // 若后端通过实时 item/updated 携带同一 agentThreadId 主动续跑唤醒，则允许切回 active 且不继承旧 completedAtMs。
+  if (previous?.type === "collabAgentToolCall" && item.type === previous.type && previous.id === item.id) {
+    const incomingId = typeof item.agentThreadId === "string" ? item.agentThreadId.trim() : "";
+    const previousId = typeof previous.agentThreadId === "string" ? previous.agentThreadId.trim() : "";
+    if (!incomingId && previousId) {
+      item = { ...item, agentThreadId: previousId };
+    }
+    const sameAgent = !incomingId || !previousId || incomingId === previousId;
+    const staleActiveOverride = !incomingId
+      || options?.fromTurnCompleted === true
+      || item.remoteItemCompleted === true;
+    if (isAgyCollab && previous.source === "antigravity" && sameAgent
+        && staleActiveOverride
+        && ["completed", "failed", "interrupted", "closed"].includes(previous.displayStatus)
+        && [undefined, null, "active", "started", "running"].includes(item.displayStatus)) {
+      item = { ...item, displayStatus: previous.displayStatus, status: previous.status,
+        ...(Number.isFinite(previous.completedAtMs) ? { completedAtMs: previous.completedAtMs } : {}) };
+    }
+  }
+  const agyCollabActive = isAgyCollab && (
+    typeof item.displayStatus === "string" && item.displayStatus
+      ? ["active", "started", "running"].includes(item.displayStatus)
+      : ["inProgress", "running", "pending"].includes(item.status)
+  );
   for (const field of ["messageMetadata", "sentAtMs", "startedAtMs", "completedAtMs", "completed",
     "remoteImages", "remoteVideos", "fileAttachments", "clientId", "remoteCompactionInput",
     "remoteHistoryContext", "remoteItemCompleted"])
     if (!Object.hasOwn(item, field) && Object.hasOwn(previous || {}, field)
-        && (field !== "fileAttachments" || sameFileInput)) projection[field] = previous[field];
+        && (field !== "fileAttachments" || sameFileInput)
+        && !(isAgyCollab && field === "remoteItemCompleted")
+        && !(agyCollabActive && (field === "completedAtMs" || field === "completed")))
+      projection[field] = previous[field];
   // Token hover 的观测时间只随同一原生条目合并，历史快照缺失时不能撤回已记录的时间边界。
   const hoverTiming = {};
   if (previous?.id === item.id)

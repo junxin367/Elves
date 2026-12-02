@@ -292,6 +292,13 @@ export function normalizeDisplayedTurnItems(items) {
   return [...byId.values()];
 }
 export function completedItem(item) {
+  // 用户要求 AGY 正文子代理卡片展示并同步子代理真实生命周期：
+  // 即使父轮次已结束或旧快照带启动时间，只要 displayStatus 仍为活跃态就不能按定稿项处理，
+  // 防止 turn/completed 与历史合并把进行中卡片误判定稿并遮蔽服务端已核对的终态。
+  if (item?.type === "collabAgentToolCall" && item.source === "antigravity") {
+    const status = typeof item.displayStatus === "string" && item.displayStatus ? item.displayStatus : item.status;
+    return ["completed", "failed", "interrupted", "closed"].includes(status);
+  }
   // 普通消息的 completed 可能仅为原生展示推导，不能证明这份正文已经定稿。
   return item?.remoteItemCompleted === true || Number.isFinite(item?.completedAtMs)
     || item?.type === "contextCompaction" && item.completed === true

@@ -238,12 +238,30 @@ impl DiscoveredSubagent {
     }
 }
 
+/// 从本地 `transcript.jsonl` 解析出的单次 `invoke_subagent` 创建候选记录，
+/// 用于将真实 `conversationId` 与状态精准回填到 Elves 托管轮次（`agy-turn-*`）的 `collabAgentToolCall` 卡片。
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentSpawnCandidate {
+    pub native_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub type_name: String,
+    pub requested_model: String,
+    pub prompt_raw: String,
+    pub turn_user_texts: Vec<String>,
+    pub turn_started_at_ms: u64,
+    pub completed_at_ms: Option<u64>,
+    pub display_status: String,
+}
+
 enum BatchCallKind {
     InvokeSubagent {
         item_id: String,
         name: String,
+        role: String,
         type_name: String,
         requested_model: String,
+        prompt_raw: String,
         started_at_ms: u64,
     },
     SendMessage {
@@ -262,6 +280,7 @@ struct PendingBatch {
     min_step: u64,
     calls: Vec<BatchCallKind>,
     cursor: usize,
+    last_consumed_step: Option<u64>,
 }
 
 /// 在解析 AGY 本地 JSONL 转录时同步追踪 `invoke_subagent` / `send_message` / `manage_subagents`
@@ -272,6 +291,9 @@ pub(crate) struct SubagentObserver {
     order: Vec<String>,
     records: BTreeMap<String, DiscoveredSubagent>,
     item_to_child: Vec<(String, String)>,
+    current_user_text: String,
+    current_turn_started_at_ms: u64,
+    spawns: Vec<SubagentSpawnCandidate>,
 }
 
 impl SubagentObserver {
@@ -287,6 +309,10 @@ impl SubagentObserver {
             }
         }
         out
+    }
+
+    pub(crate) fn into_spawn_candidates(self) -> Vec<SubagentSpawnCandidate> {
+        self.spawns
     }
 
     fn record_discovered(&mut self, rec: DiscoveredSubagent) {
@@ -313,6 +339,14 @@ impl SubagentObserver {
         let kind = row["type"].as_str().unwrap_or("");
         let source = row["source"].as_str().unwrap_or("");
 
+        if kind == "USER_INPUT" || source == "USER" {
+            self.current_user_text =
+                local_store::extract_user_request_text(row["content"].as_str().unwrap_or(""));
+            self.current_turn_started_at_ms = ts_ms;
+            self.batch = None;
+            return;
+        }
+
         if kind == "PLANNER_RESPONSE" && source == "MODEL" {
             let calls = row["tool_calls"]
                 .as_array()
@@ -330,15 +364,28 @@ impl SubagentObserver {
                 match name {
                     "invoke_subagent" => {
                         let display = display_name_from_args(args);
-                        let type_name = unwrap_arg_string(&args["TypeName"]).unwrap_or_default();
+                        let role = unwrap_arg_string(&args["Role"])
+                            .or_else(|| unwrap_arg_string(&args["role"]))
+                            .unwrap_or_default();
+                        let type_name = unwrap_arg_string(&args["TypeName"])
+                            .or_else(|| unwrap_arg_string(&args["typeName"]))
+                            .unwrap_or_default();
                         let requested_model = unwrap_arg_string(&args["Model"])
+                            .or_else(|| unwrap_arg_string(&args["model"]))
                             .filter(|m| !m.eq_ignore_ascii_case("inherit"))
                             .unwrap_or_default();
+                        let prompt_raw = args["Prompt"]
+                            .as_str()
+                            .or_else(|| args["prompt"].as_str())
+                            .unwrap_or("")
+                            .to_owned();
                         entries.push(BatchCallKind::InvokeSubagent {
                             item_id,
                             name: display,
+                            role,
                             type_name,
                             requested_model,
+                            prompt_raw,
                             started_at_ms: ts_ms,
                         });
                     }
@@ -364,23 +411,33 @@ impl SubagentObserver {
                 min_step: step.saturating_add(1),
                 calls: entries,
                 cursor: 0,
+                last_consumed_step: None,
             });
             return;
         }
 
-        if kind == "GENERIC" && source == "MODEL" {
+        if kind == "GENERIC" && (source.is_empty() || source == "MODEL") {
             let status = row["status"].as_str().unwrap_or("");
+            // 仅消费已知终态或原生单步后台运行态（background run_command 在转录中仅落一条 RUNNING），
+            // 并拒绝重复 step_index 导致游标错位。
+            let is_consumable_status =
+                matches!(status, "DONE" | "ERROR" | "CANCELLED" | "CANCELED" | "RUNNING");
             let content = row["content"].as_str().unwrap_or("");
-            if let Some(mut batch) = self.batch.take()
-                && step >= batch.min_step
-                && batch.cursor < batch.calls.len()
+            if is_consumable_status
+                && let Some(mut batch) = self.batch.take()
             {
-                match &batch.calls[batch.cursor] {
+                if step >= batch.min_step
+                    && batch.cursor < batch.calls.len()
+                    && batch.last_consumed_step != Some(step)
+                {
+                    match &batch.calls[batch.cursor] {
                     BatchCallKind::InvokeSubagent {
                         item_id,
                         name,
+                        role,
                         type_name,
                         requested_model,
+                        prompt_raw,
                         started_at_ms,
                     } => {
                         if let Some(child_native) = extract_created_subagent_id(content)
@@ -391,6 +448,7 @@ impl SubagentObserver {
                             } else {
                                 ts_ms
                             };
+                            let display_status = if status == "ERROR" { "failed" } else { "active" };
                             let rec = DiscoveredSubagent {
                                 native_id: child_native.clone(),
                                 parent_native_id: parent_native_id.to_owned(),
@@ -407,12 +465,30 @@ impl SubagentObserver {
                             };
                             self.record_discovered(rec);
                             self.item_to_child.push((item_id.clone(), child_native.clone()));
+                            let turn_user_texts = if self.current_user_text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![self.current_user_text.clone()]
+                            };
+                            self.spawns.push(SubagentSpawnCandidate {
+                                native_id: child_native.clone(),
+                                display_name: name.clone(),
+                                role: role.clone(),
+                                type_name: type_name.clone(),
+                                requested_model: requested_model.clone(),
+                                prompt_raw: prompt_raw.clone(),
+                                turn_user_texts,
+                                turn_started_at_ms: self.current_turn_started_at_ms,
+                                completed_at_ms: parse_generic_completed_at_ms(content)
+                                    .or((ts_ms > 0).then_some(ts_ms)),
+                                display_status: display_status.to_owned(),
+                            });
                             upgrade_turn_item(
                                 turns,
                                 item_id,
                                 name,
                                 Some(&child_native),
-                                if status == "ERROR" { "failed" } else { "active" },
+                                display_status,
                             );
                         } else if status == "ERROR" {
                             upgrade_turn_item(turns, item_id, name, None, "failed");
@@ -430,6 +506,11 @@ impl SubagentObserver {
                             for (item_id, child_id) in &self.item_to_child {
                                 if child_id == recipient {
                                     set_turn_item_status(turns, item_id, "active");
+                                }
+                            }
+                            for spawn in &mut self.spawns {
+                                if spawn.native_id == *recipient {
+                                    spawn.display_status = "active".to_owned();
                                 }
                             }
                         }
@@ -456,6 +537,15 @@ impl SubagentObserver {
                                         set_turn_item_status(turns, item_id, "interrupted");
                                     }
                                 }
+                                for spawn in &mut self.spawns {
+                                    if self
+                                        .records
+                                        .get(&spawn.native_id)
+                                        .is_some_and(|r| r.killed_at_ms == Some(kill_ts))
+                                    {
+                                        spawn.display_status = "interrupted".to_owned();
+                                    }
+                                }
                             } else if action == "kill" {
                                 for target in targets {
                                     if let Some(rec) = self.records.get_mut(target) {
@@ -466,6 +556,11 @@ impl SubagentObserver {
                                             set_turn_item_status(turns, item_id, "interrupted");
                                         }
                                     }
+                                    for spawn in &mut self.spawns {
+                                        if spawn.native_id == *target {
+                                            spawn.display_status = "interrupted".to_owned();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -474,9 +569,13 @@ impl SubagentObserver {
                 }
                 batch.cursor += 1;
                 batch.min_step = step.saturating_add(1);
+                batch.last_consumed_step = Some(step);
                 if batch.cursor < batch.calls.len() {
                     self.batch = Some(batch);
                 }
+                return;
+                }
+                self.batch = Some(batch);
                 return;
             }
             // 兜底：若前序 PLANNER_RESPONSE 行损坏/缺失导致批次中断，仍从原生 GENERIC 创建回执中补收子智能体。
@@ -516,12 +615,17 @@ impl SubagentObserver {
                         set_turn_item_status(turns, item_id, "completed");
                     }
                 }
+                for spawn in &mut self.spawns {
+                    if spawn.native_id == sender {
+                        spawn.display_status = "completed".to_owned();
+                    }
+                }
             }
             return;
         }
 
         // 新用户消息或新一轮模型规划才结束当前工具批次；ERROR_MESSAGE/CHECKPOINT 等异步中间步骤保留批次。
-        if kind == "USER_INPUT" || source == "USER" || kind == "PLANNER_RESPONSE" {
+        if kind == "PLANNER_RESPONSE" {
             self.batch = None;
         }
     }
@@ -593,6 +697,8 @@ pub(crate) fn decorate_turn_with_native(
             .map(str::to_owned);
         if let Some(obj) = item.as_object_mut() {
             obj.remove("_agySubagentNativeId");
+            obj.remove("_agySpawnAccepted");
+            obj.remove("_agySpawnCompletedAtMs");
         }
         if let Some(child) = child_native
             && child != root_parent_native_id
@@ -622,21 +728,703 @@ pub(crate) fn turns_have_subagent_cards(turns: &[Value]) -> bool {
     })
 }
 
+/// 从 AGY 原生 `GENERIC` 创建回执头部解析 `Completed At: <RFC3339>`，仅扫描创建标记之前的原生头行。
+fn parse_generic_completed_at_ms(content: &str) -> Option<u64> {
+    let header = content.split(CREATED_SUBAGENT_MARKER).next().unwrap_or("");
+    for line in header.lines() {
+        let Some(raw) = line.trim().strip_prefix("Completed At:") else {
+            continue;
+        };
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim())
+            && let Ok(ms) = u64::try_from(dt.timestamp_millis())
+        {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// 安全解码被 AGY 紧凑转录截断的双层 JSON 字符串前缀（形如 `"\"文本...\\n...\n<truncated N bytes>"`），
+/// 遇到末尾被切断的转义序列或截断替换字符时提前止步，避免误解码。
+fn decode_json_string_prefix(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            break;
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            break;
+        };
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex.push(h);
+                    } else {
+                        break;
+                    }
+                }
+                if hex.len() != 4 {
+                    break;
+                }
+                let Ok(code) = u16::from_str_radix(&hex, 16) else {
+                    break;
+                };
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if chars.next() != Some('\\') || chars.next() != Some('u') {
+                        break;
+                    }
+                    let mut low_hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            low_hex.push(h);
+                        } else {
+                            break;
+                        }
+                    }
+                    if low_hex.len() != 4 {
+                        break;
+                    }
+                    let Ok(low) = u16::from_str_radix(&low_hex, 16) else {
+                        break;
+                    };
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        break;
+                    }
+                    let combined =
+                        0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    if let Some(scalar) = char::from_u32(combined) {
+                        out.push(scalar);
+                    } else {
+                        break;
+                    }
+                } else if let Some(scalar) = char::from_u32(code as u32) {
+                    out.push(scalar);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    out.trim_end_matches('\u{FFFD}').to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptMatch {
+    Exact,
+    TruncatedPrefix,
+    TooShort,
+    Missing,
+    Mismatch,
+}
+
+/// 严格校验 AGY 紧凑转录尾部截断标记（`\n<truncated <digits> bytes>`），
+/// 避免完整 `transcript_full.jsonl` 正文中恰好出现字面 `\n<truncated ` 时误判为截断模式。
+fn split_truncated_prompt_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end();
+    let (prefix, tail) = trimmed.rsplit_once("\n<truncated ")?;
+    let digits = tail.strip_suffix(" bytes>")?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn prompt_match_kind(saved_prompt: &str, candidate_prompt_raw: &str) -> PromptMatch {
+    let saved_norm = saved_prompt.replace("\r\n", "\n");
+    let saved_trimmed = saved_norm.trim();
+    let cand_trimmed = candidate_prompt_raw.trim();
+    if saved_trimmed.is_empty() || cand_trimmed.is_empty() {
+        return PromptMatch::Missing;
+    }
+    if let Some(before_trunc) = split_truncated_prompt_prefix(candidate_prompt_raw) {
+        let decoded = if let Some(inner) = before_trunc.strip_prefix('"') {
+            decode_json_string_prefix(inner)
+        } else {
+            before_trunc.trim_end_matches('\u{FFFD}').to_owned()
+        };
+        // 截断落在 `\r\n` 中间时末尾会残留孤立 `\r`，去掉后再与归一化正文做前缀比较。
+        let prefix_norm = decoded.replace("\r\n", "\n");
+        let prefix_trimmed = prefix_norm.trim_start().trim_end_matches('\r');
+        if prefix_trimmed.chars().count() < 16 {
+            return PromptMatch::TooShort;
+        }
+        return if saved_trimmed.starts_with(prefix_trimmed) {
+            PromptMatch::TruncatedPrefix
+        } else {
+            PromptMatch::Mismatch
+        };
+    }
+    let Some(unwrapped) = unwrap_arg_string(&Value::String(candidate_prompt_raw.to_owned())) else {
+        return PromptMatch::Missing;
+    };
+    let unwrapped_norm = unwrapped.replace("\r\n", "\n");
+    if saved_trimmed == unwrapped_norm.trim() {
+        PromptMatch::Exact
+    } else {
+        PromptMatch::Mismatch
+    }
+}
+
+fn turn_user_texts(turn: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    for item in turn["items"].as_array().into_iter().flatten() {
+        if item["type"] != "userMessage" {
+            continue;
+        }
+        let text = item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned();
+        if !text.is_empty() && !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+fn turn_started_ms(turn: &Value) -> u64 {
+    turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "userMessage")
+        .and_then(|item| item["sentAtMs"].as_u64())
+        .or_else(|| turn["turnStartedAtMs"].as_u64())
+        .or_else(|| turn["createdAt"].as_u64())
+        .unwrap_or(0)
+}
+
+fn is_accepted_spawn_card(item: &Value) -> bool {
+    item["_agySpawnAccepted"] == true
+        || item["_agySpawnCompletedAtMs"].is_u64()
+        || item["completedAtMs"].is_u64()
+}
+
+fn is_unbound_managed_subagent_card(item: &Value) -> bool {
+    item["type"] == "collabAgentToolCall"
+        && item["source"] == "antigravity"
+        && !matches!(item["status"].as_str(), Some("failed" | "interrupted"))
+        && !matches!(item["displayStatus"].as_str(), Some("failed" | "interrupted"))
+        && item["_agySubagentNativeId"]
+            .as_str()
+            .is_none_or(|s| !valid_segment(s))
+        && item["agentThreadId"].as_str().and_then(parse_id).is_none()
+}
+
+/// 判断非继承轮次中是否存在尚未绑定子代理原生 ID 的 `collabAgentToolCall` 卡片。
+pub(crate) fn turns_have_unbound_subagent_cards(turns: &[Value]) -> bool {
+    turns.iter().any(|turn| {
+        turn["_agyInheritedHistory"] != true
+            && turn["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(is_unbound_managed_subagent_card)
+    })
+}
+
+/// 判断非继承轮次中是否存在已受理完成（`_agySpawnAccepted`/历史 `completedAtMs` 或所属轮次已非执行中）
+/// 但仍缺子代理原生 ID 的卡片，避免在同批兄弟子代理尚未创建完毕时抢绑或无效等待。
+pub(crate) fn turns_have_completed_unbound_subagent_cards(
+    turns: &[Value],
+    active_turn_id: Option<&str>,
+) -> bool {
+    turns.iter().any(|turn| {
+        if turn["_agyInheritedHistory"] == true {
+            return false;
+        }
+        let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
+        turn["items"].as_array().into_iter().flatten().any(|item| {
+            is_unbound_managed_subagent_card(item)
+                && (!is_active_turn || is_accepted_spawn_card(item))
+        })
+    })
+}
+
+/// 计算当前可绑定未绑定子代理卡片集合的轻量签名，配合 `(mtime_ms, file_len)` 做负结果扫描缓存，
+/// 防止无法匹配的残缺卡片在高频读取时反复触发 32 MiB 全量 JSONL 解析。
+pub(crate) fn unbound_subagent_cards_signature(
+    turns: &[Value],
+    active_turn_id: Option<&str>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    active_turn_id.unwrap_or("").hash(&mut hasher);
+    for turn in turns {
+        if turn["_agyInheritedHistory"] == true {
+            continue;
+        }
+        let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if !is_unbound_managed_subagent_card(item) {
+                continue;
+            }
+            if is_active_turn && !is_accepted_spawn_card(item) {
+                continue;
+            }
+            turn["id"].as_str().unwrap_or("").hash(&mut hasher);
+            item["id"].as_str().unwrap_or("").hash(&mut hasher);
+            item["status"].as_str().unwrap_or("").hash(&mut hasher);
+            item["displayStatus"].as_str().unwrap_or("").hash(&mut hasher);
+            is_accepted_spawn_card(item).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// 直接扫描父会话本地 `transcript.jsonl`（遵循 `/rewind` 步骤号回落语义）提取按时间序排列的 `invoke_subagent` 创建候选。
+pub(crate) fn scan_transcript_spawn_candidates(
+    gemini_root: &Path,
+    parent_native_id: &str,
+) -> Vec<SubagentSpawnCandidate> {
+    let local_store::TranscriptProbe::Found(path, _, _) =
+        local_store::probe_local_transcript_file(gemini_root, parent_native_id)
+    else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut observer = SubagentObserver::default();
+    let mut dummy_turns = Vec::new();
+    for row in local_store::collect_active_transcript_rows(&text) {
+        let Some((_, entry)) = row else {
+            observer.interrupt();
+            continue;
+        };
+        let ts_ms = entry["created_at"]
+            .as_str()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .unwrap_or(0);
+        observer.observe(parent_native_id, &entry, ts_ms, &mut dummy_turns);
+    }
+    observer.into_spawn_candidates()
+}
+
+/// 从已解析的 `local_store::read_local_transcript` 轮次中提取 `invoke_subagent` 创建候选（零额外磁盘 I/O）。
+pub(crate) fn candidates_from_parsed_turns(
+    parent_native_id: &str,
+    parsed_turns: &[Value],
+) -> Vec<SubagentSpawnCandidate> {
+    let mut out = Vec::new();
+    for turn in parsed_turns {
+        let texts = turn_user_texts(turn);
+        let started_ms = turn_started_ms(turn);
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if item["type"] != "collabAgentToolCall" || item["source"] != "antigravity" {
+                continue;
+            }
+            let Some(child_native) = item["_agySubagentNativeId"]
+                .as_str()
+                .filter(|s| valid_segment(s) && *s != parent_native_id)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let args = item.get("arguments").unwrap_or(&Value::Null);
+            let display_name = item["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| display_name_from_args(args));
+            let role = unwrap_arg_string(&args["Role"])
+                .or_else(|| unwrap_arg_string(&args["role"]))
+                .unwrap_or_default();
+            let type_name = unwrap_arg_string(&args["TypeName"])
+                .or_else(|| unwrap_arg_string(&args["typeName"]))
+                .unwrap_or_default();
+            let requested_model = unwrap_arg_string(&args["Model"])
+                .or_else(|| unwrap_arg_string(&args["model"]))
+                .filter(|m| !m.eq_ignore_ascii_case("inherit"))
+                .unwrap_or_default();
+            let prompt_raw = args["Prompt"]
+                .as_str()
+                .or_else(|| args["prompt"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let display_status = item["displayStatus"]
+                .as_str()
+                .unwrap_or("active")
+                .to_owned();
+            out.push(SubagentSpawnCandidate {
+                native_id: child_native,
+                display_name,
+                role,
+                type_name,
+                requested_model,
+                prompt_raw,
+                turn_user_texts: texts.clone(),
+                turn_started_at_ms: started_ms,
+                completed_at_ms: item["completedAtMs"].as_u64(),
+                display_status,
+            });
+        }
+    }
+    out
+}
+
+/// 用户要求 Antigravity 正文子代理卡片在实时执行与历史回看时均可点击进入并同步状态：
+/// 原生 `agy acp` 对 `kind: "other"` 工具（含 `invoke_subagent`）成功完成时不回传 `rawOutput`/`content`，
+/// 这里按角色、类型、模型、提示词（兼容紧凑转录截断前缀）、轮次用户输入与时间窗口严格匹配，
+/// 将本地 `transcript.jsonl` 已落盘的 `conversationId` 精准回填到托管轮次（`agy-turn-*`）的卡片，
+/// 跳过继承历史轮次与失败调用，绝不把同一子代理 ID 重复绑给多张卡片。
+pub(crate) fn bind_managed_turn_subagents(
+    parent_native_id: &str,
+    saved_turns: &mut [Value],
+    candidates: &[SubagentSpawnCandidate],
+    active_turn_id: Option<&str>,
+) -> Vec<(usize, usize)> {
+    const TIME_WINDOW_MS: u64 = 120_000;
+    const MAX_TIME_GAP_MS: u64 = 600_000;
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut used_native_ids: HashSet<String> = HashSet::new();
+    for turn in saved_turns.iter() {
+        if turn["_agyInheritedHistory"] == true {
+            continue;
+        }
+        for item in turn["items"].as_array().into_iter().flatten() {
+            if let Some(child) = item["_agySubagentNativeId"]
+                .as_str()
+                .filter(|s| valid_segment(s))
+            {
+                used_native_ids.insert(child.to_owned());
+            } else if let Some((_, child)) = item["agentThreadId"].as_str().and_then(parse_id) {
+                used_native_ids.insert(child.to_owned());
+            }
+        }
+    }
+
+    let mut used_candidates = vec![false; candidates.len()];
+    for (idx, cand) in candidates.iter().enumerate() {
+        if !valid_segment(&cand.native_id)
+            || cand.native_id == parent_native_id
+            || used_native_ids.contains(&cand.native_id)
+        {
+            used_candidates[idx] = true;
+        }
+    }
+
+    struct CardMeta {
+        turn_idx: usize,
+        item_idx: usize,
+        display_name: String,
+        role: String,
+        type_name: String,
+        requested_model: String,
+        prompt: String,
+        user_texts: Vec<String>,
+        turn_started_at_ms: u64,
+        item_spawn_completed_at_ms: u64,
+    }
+
+    let mut unbound: Vec<CardMeta> = Vec::new();
+    for (turn_idx, turn) in saved_turns.iter().enumerate() {
+        if turn["_agyInheritedHistory"] == true {
+            continue;
+        }
+        let is_active_turn = active_turn_id.is_some_and(|aid| turn["id"].as_str() == Some(aid));
+        let user_texts = turn_user_texts(turn);
+        let turn_started_at_ms = turn_started_ms(turn);
+        for (item_idx, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
+            if !is_unbound_managed_subagent_card(item) {
+                continue;
+            }
+            // 活跃轮次中尚未收到 tool_call_update(completed) 的兄弟卡片绝不能抢绑已完成同批子代理的 ID。
+            if is_active_turn && !is_accepted_spawn_card(item) {
+                continue;
+            }
+            let args = item.get("arguments").unwrap_or(&Value::Null);
+            let display_name = item["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| display_name_from_args(args));
+            if display_name.is_empty() {
+                continue;
+            }
+            let role = unwrap_arg_string(&args["Role"])
+                .or_else(|| unwrap_arg_string(&args["role"]))
+                .unwrap_or_default();
+            let type_name = unwrap_arg_string(&args["TypeName"])
+                .or_else(|| unwrap_arg_string(&args["typeName"]))
+                .unwrap_or_default();
+            let requested_model = unwrap_arg_string(&args["Model"])
+                .or_else(|| unwrap_arg_string(&args["model"]))
+                .filter(|m| !m.eq_ignore_ascii_case("inherit"))
+                .unwrap_or_default();
+            let prompt = unwrap_arg_string(&args["Prompt"])
+                .or_else(|| unwrap_arg_string(&args["prompt"]))
+                .unwrap_or_default();
+            // 仅取工具受理完成时间（不把 startedAtMs 冒充为 completedAtMs）。
+            let item_spawn_completed_at_ms = item["_agySpawnCompletedAtMs"]
+                .as_u64()
+                .or_else(|| item["completedAtMs"].as_u64())
+                .unwrap_or(0);
+            unbound.push(CardMeta {
+                turn_idx,
+                item_idx,
+                display_name,
+                role,
+                type_name,
+                requested_model,
+                prompt,
+                user_texts: user_texts.clone(),
+                turn_started_at_ms,
+                item_spawn_completed_at_ms,
+            });
+        }
+    }
+    if unbound.is_empty() {
+        return Vec::new();
+    }
+
+    let basic_compatible = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<PromptMatch> {
+        if card.display_name != cand.display_name {
+            return None;
+        }
+        if !card.role.is_empty() && !cand.role.is_empty() && card.role != cand.role {
+            return None;
+        }
+        if !card.type_name.is_empty() && !cand.type_name.is_empty() && card.type_name != cand.type_name {
+            return None;
+        }
+        if !card.requested_model.is_empty()
+            && !cand.requested_model.is_empty()
+            && card.requested_model != cand.requested_model
+        {
+            return None;
+        }
+        let pm = prompt_match_kind(&card.prompt, &cand.prompt_raw);
+        if matches!(pm, PromptMatch::Mismatch | PromptMatch::TooShort) {
+            return None;
+        }
+        Some(pm)
+    };
+
+    let turn_text_matches = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> bool {
+        !card.user_texts.is_empty()
+            && !cand.turn_user_texts.is_empty()
+            && card
+                .user_texts
+                .iter()
+                .any(|u| cand.turn_user_texts.iter().any(|cu| cu == u))
+    };
+
+    let time_distance = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<u64> {
+        if let Some(cand_done) = cand.completed_at_ms.filter(|&v| v > 0)
+            && card.item_spawn_completed_at_ms > 0
+        {
+            return Some(card.item_spawn_completed_at_ms.abs_diff(cand_done));
+        }
+        if card.turn_started_at_ms > 0 && cand.turn_started_at_ms > 0 {
+            return Some(card.turn_started_at_ms.abs_diff(cand.turn_started_at_ms));
+        }
+        None
+    };
+
+    let pick_nearest = |candidates: &[SubagentSpawnCandidate],
+                        used: &[bool],
+                        card: &CardMeta,
+                        predicate: &dyn Fn(&SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool|
+     -> Option<usize> {
+        let mut best: Option<(u64, usize)> = None;
+        for (ci, cand) in candidates.iter().enumerate() {
+            if used[ci] {
+                continue;
+            }
+            let Some(pm) = basic_compatible(card, cand) else {
+                continue;
+            };
+            let dist = time_distance(card, cand);
+            if !predicate(cand, pm, dist) {
+                continue;
+            }
+            let rank = dist.unwrap_or(u64::MAX);
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, ci));
+            }
+        }
+        best.map(|(_, ci)| ci)
+    };
+
+    let mut assigned: Vec<Option<usize>> = vec![None; unbound.len()];
+
+    // 第一轮：最高置信度匹配（Prompt 精确/截断前缀一致 + 同轮用户输入一致 + 时间窗口 <= 120s），按最小时间差配对。
+    for (ui, card) in unbound.iter().enumerate() {
+        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
+            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                && turn_text_matches(card, cand)
+                && dist.is_some_and(|d| d <= TIME_WINDOW_MS)
+        }) {
+            used_candidates[ci] = true;
+            used_native_ids.insert(candidates[ci].native_id.clone());
+            assigned[ui] = Some(ci);
+        }
+    }
+
+    // 第二轮：高置信度匹配（Prompt 精确/截断前缀一致 + 同轮用户输入或时间窗口吻合，且无跨长时段冲突 <= 600s），
+    // 防止同模板截断前缀在实时尚未落盘时被更早轮次的历史子代理抢绑。
+    for (ui, card) in unbound.iter().enumerate() {
+        if assigned[ui].is_some() {
+            continue;
+        }
+        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
+            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                && !time_conflict
+                && (turn_text_matches(card, cand) || time_close)
+        }) {
+            used_candidates[ci] = true;
+            used_native_ids.insert(candidates[ci].native_id.clone());
+            assigned[ui] = Some(ci);
+        }
+    }
+
+    // 第三轮：受控兜底：
+    // - Exact Prompt + 同轮用户输入一致（兼容 WSL2 时钟漂移与 session/load 回放，仅在无歧义或按最近时间差匹配）；
+    // - Exact/TruncatedPrefix + 无时间冲突（兼容纯图片/技能包装导致的用户文本差异）；
+    // - Missing Prompt（精简夹具）仅在无时间冲突且用户输入或时间窗口吻合时承接；
+    // - TooShort / Mismatch 严禁绑定。
+    for (ui, card) in unbound.iter().enumerate() {
+        if assigned[ui].is_some() {
+            continue;
+        }
+        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
+            let text_ok = turn_text_matches(card, cand);
+            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+            match pm {
+                PromptMatch::Exact => text_ok || !time_conflict,
+                PromptMatch::TruncatedPrefix => !time_conflict,
+                PromptMatch::Missing => (text_ok && !time_conflict) || time_close,
+                PromptMatch::TooShort | PromptMatch::Mismatch => false,
+            }
+        }) {
+            used_candidates[ci] = true;
+            used_native_ids.insert(candidates[ci].native_id.clone());
+            assigned[ui] = Some(ci);
+        }
+    }
+
+    let mut bound_positions = Vec::new();
+    for (ui, maybe_ci) in assigned.into_iter().enumerate() {
+        let Some(ci) = maybe_ci else {
+            continue;
+        };
+        let card = &unbound[ui];
+        let cand = &candidates[ci];
+        let Some(item) = saved_turns
+            .get_mut(card.turn_idx)
+            .and_then(|t| t["items"].as_array_mut())
+            .and_then(|items| items.get_mut(card.item_idx))
+        else {
+            continue;
+        };
+        item["_agySubagentNativeId"] = json!(cand.native_id);
+        if matches!(
+            cand.display_status.as_str(),
+            "completed" | "failed" | "interrupted"
+        ) {
+            item["displayStatus"] = json!(cand.display_status);
+            item["status"] = json!(match cand.display_status.as_str() {
+                "failed" => "failed",
+                "interrupted" => "interrupted",
+                _ => "completed",
+            });
+        } else {
+            // 修复历史已落盘但被旧版 finalize_turn_items 写成 status=completed + displayStatus=active 的分裂状态。
+            item["displayStatus"] = json!("active");
+            item["status"] = json!("inProgress");
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(old_done) = obj.remove("completedAtMs")
+                    && !obj.contains_key("_agySpawnCompletedAtMs")
+                {
+                    obj.insert("_agySpawnCompletedAtMs".to_owned(), old_done);
+                }
+            }
+        }
+        bound_positions.push((card.turn_idx, card.item_idx));
+    }
+    bound_positions
+}
+
+/// 在 `Conversation::sync_local_turns` 受保护前缀同步期间，从已解析的本地转录回填托管子代理卡片身份；
+/// 优先使用 `LocalTranscript.subagent_spawns`（保留精确 `GENERIC Completed At` 时间戳），缺省回退至 `parsed_turns`。
+pub(crate) fn sync_managed_turns_from_transcript(
+    parent_native_id: &str,
+    saved_turns: &mut [Value],
+    parsed_turns: &[Value],
+    transcript_spawns: &[SubagentSpawnCandidate],
+    active_turn_id: Option<&str>,
+) -> bool {
+    if !turns_have_unbound_subagent_cards(saved_turns) {
+        return false;
+    }
+    let fallback;
+    let candidates = if !transcript_spawns.is_empty() {
+        transcript_spawns
+    } else {
+        fallback = candidates_from_parsed_turns(parent_native_id, parsed_turns);
+        &fallback
+    };
+    !bind_managed_turn_subagents(parent_native_id, saved_turns, candidates, active_turn_id)
+        .is_empty()
+}
+
 /// 将核对后的子智能体真实状态（已完成/失败/已停止/执行中）回填到父会话正文的 `collabAgentToolCall` 卡片，
 /// 避免未向父会话发回信或刚收尾的子智能体在父正文中长期停留“开始工作”。
 pub(crate) fn reconcile_turn_subagent_cards(turns: &mut [Value], resolved: &[ResolvedSubagent]) {
+    let _ = reconcile_turn_subagent_cards_with_changes(turns, resolved);
+}
+
+/// 同 `reconcile_turn_subagent_cards`，额外返回实际发生状态或完成时间变更的 `(turn_idx, item_idx)` 位置列表，
+/// 供实时同步按需向前端推送 `item/updated`。
+pub(crate) fn reconcile_turn_subagent_cards_with_changes(
+    turns: &mut [Value],
+    resolved: &[ResolvedSubagent],
+) -> Vec<(usize, usize)> {
     if resolved.is_empty() {
-        return;
+        return Vec::new();
     }
     let by_native: std::collections::HashMap<&str, &ResolvedSubagent> = resolved
         .iter()
         .map(|item| (item.native_id.as_str(), item))
         .collect();
-    for turn in turns.iter_mut() {
+    let mut changed = Vec::new();
+    for (turn_idx, turn) in turns.iter_mut().enumerate() {
         let Some(items) = turn["items"].as_array_mut() else {
             continue;
         };
-        for item in items.iter_mut() {
+        for (item_idx, item) in items.iter_mut().enumerate() {
             if item["type"] != "collabAgentToolCall" {
                 continue;
             }
@@ -661,18 +1449,46 @@ pub(crate) fn reconcile_turn_subagent_cards(turns: &mut [Value], resolved: &[Res
                 Some("interrupted") => "interrupted",
                 _ => "active",
             };
-            item["displayStatus"] = json!(display_status);
-            item["status"] = json!(match display_status {
+            let next_status = match display_status {
                 "active" => "inProgress",
                 "failed" => "failed",
                 "interrupted" => "interrupted",
                 _ => "completed",
-            });
-            if let Some(done) = info.completed_at_ms {
-                item["completedAtMs"] = json!(done);
+            };
+            let mut item_changed = false;
+            if item["displayStatus"].as_str() != Some(display_status) {
+                item["displayStatus"] = json!(display_status);
+                item_changed = true;
+            }
+            if item["status"].as_str() != Some(next_status) {
+                item["status"] = json!(next_status);
+                item_changed = true;
+            }
+            if display_status == "active" {
+                // 活跃或续跑唤醒中的子代理不保留旧终态 completedAtMs，保持与前后端完成态判定一致。
+                if let Some(obj) = item.as_object_mut()
+                    && obj.remove("completedAtMs").is_some()
+                {
+                    item_changed = true;
+                }
+            } else if let Some(done) = info.completed_at_ms {
+                let existing_done = item["completedAtMs"].as_u64().unwrap_or(0);
+                let effective_done = if existing_done > done && existing_done / 1000 == done / 1000 {
+                    existing_done
+                } else {
+                    done
+                };
+                if item["completedAtMs"].as_u64() != Some(effective_done) {
+                    item["completedAtMs"] = json!(effective_done);
+                    item_changed = true;
+                }
+            }
+            if item_changed {
+                changed.push((turn_idx, item_idx));
             }
         }
     }
+    changed
 }
 
 /// 扫描父会话内存 `turns` 中的实时 ACP 工具条目，提取尚未落盘或正在运行的子智能体。
@@ -1291,12 +2107,9 @@ fn scan_parent_subagents(
                     let mut observer = SubagentObserver::default();
                     let mut dummy_turns = Vec::new();
                     let mut had_corrupt = false;
-                    for raw in text.lines() {
-                        let trimmed = raw.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+                    // 与本地转录历史投影一致采用 collect_active_transcript_rows，/rewind 后不再列出被回退分支的幽灵子代理。
+                    for row in local_store::collect_active_transcript_rows(&text) {
+                        let Some((_, entry)) = row else {
                             had_corrupt = true;
                             observer.interrupt();
                             continue;
@@ -1841,10 +2654,41 @@ impl Antigravity {
                 "canCreateSideThread": false,
             }));
         }
-        let c = self.conversation(id).await?;
+        let mut c = self.conversation(id).await?;
+        // 会话菜单刷新时若主会话仍有未绑定 ID 的托管子代理卡片，顺手从同源本地转录补齐并推给前端；
+        // emit_related_changed=false 避免菜单自身刷新触发多余的二次刷新。
+        if turns_have_completed_unbound_subagent_cards(&c.turns, c.active_turn_id.as_deref()) {
+            let _ = self
+                .backfill_unbound_subagents_from_transcript(
+                    id,
+                    gemini_root_override.clone(),
+                    true,
+                    false,
+                )
+                .await;
+            if let Ok(refreshed) = self.conversation(id).await {
+                c = refreshed;
+            }
+        }
+        let expected_edit_head = c.edit_history_head.clone();
+        let expected_sig = turns_subagent_signature(&c.turns);
+        let expected_active = c.active();
         let discovery = self
             .discover_resolved_subagents(&c, gemini_root_override)
             .await?;
+        // 仅在完整核对成功（discovery.complete == true）且会话状态未并发变更时同步回写正文卡片，
+        // 防止 WSL 占用查询超时或读盘失败把运行中子代理误写死为 interrupted 并落盘。
+        if discovery.complete && !discovery.resolved.is_empty() && turns_have_subagent_cards(&c.turns) {
+            self.sync_live_subagent_card_statuses(
+                id,
+                &c.native_id,
+                &expected_edit_head,
+                expected_sig,
+                expected_active,
+                &discovery.resolved,
+            )
+            .await;
+        }
 
         let mut active = Vec::new();
         let mut completed = Vec::new();
@@ -2907,6 +3751,828 @@ mod tests {
         assert!(related["subagentsError"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(related["subagents"].as_array().unwrap().len(), 1);
         assert_eq!(related["subagents"][0]["nativeId"], mem_child);
+    }
+
+    #[test]
+    fn truncated_prompt_prefix_decoding_and_matching_handles_escapes_and_rejects_mismatch() {
+        let saved = "第一行 \"引用\" \\路径\\file\n第二行 🚀 排查 Antigravity 子代理卡片点击问题";
+        let encoded = serde_json::to_string(saved).unwrap();
+        assert_eq!(prompt_match_kind(saved, &encoded), PromptMatch::Exact);
+        assert_eq!(prompt_match_kind(saved, saved), PromptMatch::Exact);
+
+        // 模拟 AGY 紧凑转录截断双层 JSON 字符串，并在转义序列或 UTF-8 边界处截断
+        let cut = encoded.find("Antigravity").unwrap();
+        let truncated = format!("{}\n<truncated 128 bytes>", &encoded[..cut]);
+        assert_eq!(prompt_match_kind(saved, &truncated), PromptMatch::TruncatedPrefix);
+
+        let cut_mid_escape = format!("{}\\\n<truncated 99 bytes>", &encoded[..cut]);
+        assert_eq!(prompt_match_kind(saved, &cut_mid_escape), PromptMatch::TruncatedPrefix);
+
+        let other = "完全不同的子代理任务提示词内容，长度足够长用于校验不误匹配";
+        assert_eq!(prompt_match_kind(other, &truncated), PromptMatch::Mismatch);
+    }
+
+    #[test]
+    fn sync_local_turns_backfills_managed_subagent_cards_with_truncation_duplicates_and_failures() {
+        let parent_native = "77777777-7777-4777-8777-777777777777";
+        let child_1 = "88888888-8888-4888-8888-888888888881";
+        let child_2 = "88888888-8888-4888-8888-888888888882";
+        let child_3 = "88888888-8888-4888-8888-888888888883";
+
+        let prompt_a = "请检查前端流式数据渲染与 DOM 更新链路是否存在攒批和延迟问题";
+        let prompt_b = "请检查 Antigravity ACP 协议输出与托管轮次同步逻辑是否存在截断问题";
+        let prompt_c = "请检查 Codex 与 Claude 子代理状态核对和缓存失效逻辑是否存在竞态";
+        let trunc_b = format!(
+            "{}\n<truncated 512 bytes>",
+            &serde_json::to_string(prompt_b).unwrap()[..48]
+        );
+
+        let parsed_turns = vec![json!({
+            "id": "agy-local-turn-0",
+            "turnStartedAtMs": 1_700_000_000_000u64,
+            "items": [
+                {
+                    "id": "agy-local-user-0",
+                    "type": "userMessage",
+                    "sentAtMs": 1_700_000_000_000u64,
+                    "content": [{ "type": "text", "text": "帮我排查三个实例" }]
+                },
+                {
+                    "id": "agy-local-tool-1-1",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Shared Auditor",
+                    "displayStatus": "completed",
+                    "_agySubagentNativeId": child_1,
+                    "arguments": {
+                        "Role": "\"Shared Auditor\"",
+                        "TypeName": "\"research\"",
+                        "Prompt": serde_json::to_string(prompt_a).unwrap(),
+                    }
+                },
+                {
+                    "id": "agy-local-tool-1-2",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Shared Auditor",
+                    "displayStatus": "active",
+                    "_agySubagentNativeId": child_2,
+                    "arguments": {
+                        "Role": "\"Shared Auditor\"",
+                        "TypeName": "\"research\"",
+                        "Prompt": trunc_b,
+                    }
+                },
+                {
+                    "id": "agy-local-tool-1-3",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Extra Auditor",
+                    "displayStatus": "active",
+                    "_agySubagentNativeId": child_3,
+                    "arguments": {
+                        "Role": "\"Extra Auditor\"",
+                        "TypeName": "\"research\"",
+                        "Prompt": serde_json::to_string(prompt_c).unwrap(),
+                    }
+                }
+            ]
+        })];
+
+        let mut saved_turns = vec![
+            // 继承历史轮次绝不能被当前转录的候选误绑
+            json!({
+                "id": "agy-turn-inherited",
+                "_agyInheritedHistory": true,
+                "turnStartedAtMs": 1_699_000_000_000u64,
+                "items": [
+                    {
+                        "id": "u-old",
+                        "type": "userMessage",
+                        "content": [{ "type": "text", "text": "帮我排查三个实例" }]
+                    },
+                    {
+                        "id": "agy-tool-old",
+                        "type": "collabAgentToolCall",
+                        "source": "antigravity",
+                        "tool": "spawn_agent",
+                        "displayName": "Shared Auditor",
+                        "displayStatus": "active",
+                        "status": "completed",
+                        "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
+                    }
+                ]
+            }),
+            json!({
+                "id": "agy-turn-managed-1",
+                "turnStartedAtMs": 1_700_000_000_500u64,
+                "items": [
+                    {
+                        "id": "u-1",
+                        "type": "userMessage",
+                        "sentAtMs": 1_700_000_000_500u64,
+                        "content": [{ "type": "text", "text": "帮我排查三个实例" }]
+                    },
+                    // 失败的启动调用不能抢占后续成功子代理的 ID
+                    {
+                        "id": "agy-tool-failed",
+                        "type": "collabAgentToolCall",
+                        "source": "antigravity",
+                        "tool": "spawn_agent",
+                        "displayName": "Shared Auditor",
+                        "displayStatus": "failed",
+                        "status": "failed",
+                        "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
+                    },
+                    // 同名 Role 两个并行子代理，按完整 Prompt 与截断前缀精确区分
+                    {
+                        "id": "agy-tool-b",
+                        "type": "collabAgentToolCall",
+                        "source": "antigravity",
+                        "tool": "spawn_agent",
+                        "displayName": "Shared Auditor",
+                        "displayStatus": "active",
+                        "status": "completed",
+                        "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_b }
+                    },
+                    {
+                        "id": "agy-tool-a",
+                        "type": "collabAgentToolCall",
+                        "source": "antigravity",
+                        "tool": "spawn_agent",
+                        "displayName": "Shared Auditor",
+                        "displayStatus": "active",
+                        "status": "completed",
+                        "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
+                    },
+                    {
+                        "id": "agy-tool-c",
+                        "type": "collabAgentToolCall",
+                        "source": "antigravity",
+                        "tool": "spawn_agent",
+                        "displayName": "Extra Auditor",
+                        "displayStatus": "active",
+                        "status": "completed",
+                        "arguments": { "Role": "Extra Auditor", "TypeName": "research", "Prompt": prompt_c }
+                    }
+                ]
+            }),
+        ];
+
+        assert!(sync_managed_turns_from_transcript(
+            parent_native,
+            &mut saved_turns,
+            &parsed_turns,
+            &[],
+            None,
+        ));
+        assert!(saved_turns[0]["items"][1].get("_agySubagentNativeId").is_none(), "继承轮次不得误绑");
+        assert!(saved_turns[1]["items"][1].get("_agySubagentNativeId").is_none(), "失败卡片不得绑定");
+        assert_eq!(saved_turns[1]["items"][2]["_agySubagentNativeId"], child_2);
+        assert_eq!(saved_turns[1]["items"][2]["status"], "inProgress");
+        assert!(saved_turns[1]["items"][2].get("completedAtMs").is_none());
+        assert_eq!(saved_turns[1]["items"][3]["_agySubagentNativeId"], child_1);
+        assert_eq!(saved_turns[1]["items"][3]["displayStatus"], "completed");
+        assert_eq!(saved_turns[1]["items"][3]["status"], "completed");
+        assert_eq!(saved_turns[1]["items"][4]["_agySubagentNativeId"], child_3);
+        assert_eq!(saved_turns[1]["items"][4]["status"], "inProgress");
+    }
+
+    #[tokio::test]
+    async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_on_related_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = "99999999-9999-4999-8999-999999999999";
+        let child_native = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let parent_tid = format!("antigravity-{parent_native}");
+        let expected_child_tid = child_id(&parent_tid, child_native).unwrap();
+        let prompt = "核查 Antigravity 子代理卡片实时点击回填与终态更新全链路";
+        let base_ms = now_ms().saturating_sub(5_000);
+        let ts = |delta_ms: u64| {
+            chrono::DateTime::from_timestamp_millis((base_ms + delta_ms) as i64)
+                .unwrap()
+                .to_rfc3339()
+        };
+
+        // 1) 写入父会话本地转录（模拟 agy 在 invoke_subagent 完成瞬间已落盘 GENERIC 创建回执）
+        write_jsonl(
+            &gemini_root,
+            parent_native,
+            "transcript.jsonl",
+            &[
+                json!({
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": ts(0),
+                    "content": "<USER_REQUEST>\n帮我检查子代理\n</USER_REQUEST>"
+                }),
+                json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": ts(1_000), "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{
+                        "name": "invoke_subagent",
+                        "args": {
+                            "Role": "\"Stream Auditor\"",
+                            "TypeName": "\"research\"",
+                            "Prompt": serde_json::to_string(prompt).unwrap(),
+                        }
+                    }]
+                }),
+                json!({
+                    "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                    "created_at": ts(2_000),
+                    "content": format!(
+                        "Created At: {}\nCompleted At: {}\nCreated the following subagent:\n{{\n  \"conversationId\":  \"{child_native}\"\n}}\nThe subagent will send you a message.",
+                        ts(2_000),
+                        ts(3_000)
+                    )
+                }),
+            ],
+        );
+
+        let service = Antigravity::new(dir.path()).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                Conversation {
+                    backend: "antigravity".to_owned(),
+                    id: parent_tid.clone(),
+                    native_id: parent_native.to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: EnvConfig::default(),
+                    title: "Live Parent".to_owned(),
+                    model: "gemini-4-neon".to_owned(),
+                    effort: "xhigh".to_owned(),
+                    permission_mode: None,
+                    permission_revision: 0,
+                    available_modes: Vec::new(),
+                    created_at: base_ms,
+                    updated_at: base_ms,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: "agy-head-1".to_owned(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
+                    active_turn_id: Some("agy-turn-live".to_owned()),
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
+                    turns: vec![json!({
+                        "id": "agy-turn-live",
+                        "status": "inProgress",
+                        "turnStartedAtMs": base_ms,
+                        "items": [{
+                            "id": "u-live",
+                            "type": "userMessage",
+                            "sentAtMs": base_ms,
+                            "content": [{ "type": "text", "text": "帮我检查子代理" }]
+                        }]
+                    })],
+                },
+            );
+        }
+
+        // 2) 模拟真实 agy acp：tool_call + 无 rawOutput/content 的 tool_call_update(completed)
+        service
+            .handle_session_update(
+                &parent_tid,
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_live_1",
+                    "kind": "other",
+                    "title": "Run invoke_subagent",
+                    "status": "in_progress",
+                    "rawInput": { "Role": "Stream Auditor", "TypeName": "research", "Prompt": prompt }
+                }),
+            )
+            .await;
+        service
+            .handle_session_update(
+                &parent_tid,
+                &json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_live_1",
+                    "kind": "other",
+                    "title": "Run invoke_subagent",
+                    "status": "completed"
+                }),
+            )
+            .await;
+
+        // 3) 等待异步实时回填完成：内存轮次写入 _agySubagentNativeId，且已向前端推送带 agentThreadId 的 item/updated 与 relatedThreadsChanged
+        let mut bound_event = None;
+        for _ in 0..40 {
+            let events = service.published_events.lock().unwrap().clone();
+            bound_event = events.into_iter().find(|ev| {
+                ev["method"] == "item/updated"
+                    && ev["params"]["item"]["id"] == "agy-tool-call_live_1"
+                    && ev["params"]["item"]["agentThreadId"] == expected_child_tid
+            });
+            if bound_event.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let bound_item = &bound_event.as_ref().expect("实时回填应立即推送携带 agentThreadId 的 item/updated")["params"]["item"];
+        assert!(bound_item.get("completedAtMs").is_none(), "活跃子代理卡片不应暴露 completedAtMs");
+        assert!(bound_item.get("_agySpawnAccepted").is_none(), "内部字段不得泄露给前端");
+        assert!(bound_item.get("_agySpawnCompletedAtMs").is_none(), "内部字段不得泄露给前端");
+        assert!(
+            service
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["method"] == "remote/relatedThreadsChanged"
+                    && ev["params"]["threadId"] == parent_tid),
+            "实时回填成功后应通知会话菜单刷新"
+        );
+
+        // 4) 活跃期间读取 history 也必须直接返回可点击的 agentThreadId，且不含 completedAtMs
+        let history = service
+            .history_authorized(&json!({ "threadId": parent_tid }), None)
+            .await
+            .unwrap();
+        let card = history["data"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "agy-tool-call_live_1")
+            .unwrap();
+        assert_eq!(card["agentThreadId"], expected_child_tid);
+        assert_eq!(card["displayStatus"], "active");
+        assert_eq!(card["status"], "inProgress");
+        assert!(card.get("completedAtMs").is_none());
+
+        // 5) 写入子代理完成转录，随后会话菜单查询 relatedThreads 时应同步把正文卡片由 active 推成 completed
+        write_jsonl(
+            &gemini_root,
+            child_native,
+            "transcript.jsonl",
+            &[
+                json!({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                    "created_at": ts(3_000),
+                    "content": envelope(&ts(3_000), parent_native, prompt)
+                }),
+                json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": ts(4_000), "model": "gemini-4-neon-xhigh",
+                    "content": "审查完成"
+                }),
+            ],
+        );
+        service.published_events.lock().unwrap().clear();
+        let related = service
+            .related_threads_impl(&parent_tid, Some(gemini_root))
+            .await
+            .unwrap();
+        assert_eq!(related["completedSubagentCount"], 1);
+
+        let done_event = service
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|ev| {
+                ev["method"] == "item/updated"
+                    && ev["params"]["item"]["id"] == "agy-tool-call_live_1"
+                    && ev["params"]["item"]["agentThreadId"] == expected_child_tid
+                    && ev["params"]["item"]["displayStatus"] == "completed"
+                    && ev["params"]["item"]["status"] == "completed"
+            })
+            .cloned();
+        assert!(done_event.is_some(), "会话菜单核对出子代理终态后应同步推送正文卡片 completed 状态");
+        assert!(done_event.unwrap()["params"]["item"]["completedAtMs"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini_root = dir.path().join("gemini-root");
+        let parent_native = "11111111-1111-4111-8111-111111111111";
+        let rewound_child = "22222222-2222-4222-8222-222222222222";
+        let active_child = "33333333-3333-4333-8333-333333333333";
+        let parent_tid = format!("antigravity-{parent_native}");
+        let prompt = "请排查 Antigravity 倒带分支子代理是否被错误恢复到活跃列表";
+
+        // 构造含倒带分支的父转录：step 1-2 属于旧分支，后续再次从 step 1 开始的新分支覆盖它
+        write_jsonl(
+            &gemini_root,
+            parent_native,
+            "transcript.jsonl",
+            &[
+                json!({
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-02T03:00:00Z",
+                    "content": "<USER_REQUEST>\n原提问\n</USER_REQUEST>"
+                }),
+                json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-02T03:00:01Z",
+                    "tool_calls": [{
+                        "name": "invoke_subagent",
+                        "args": { "Role": "\"Rewound Auditor\"", "Prompt": serde_json::to_string(prompt).unwrap() }
+                    }]
+                }),
+                json!({
+                    "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-02T03:00:02Z",
+                    "content": format!("Created the following subagent:\n{{\n  \"conversationId\": \"{rewound_child}\"\n}}")
+                }),
+                // 倒带后重新发送 USER_INPUT（step_index 回退到 0 且时间更新），再重新执行 step 1-2
+                json!({
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-02T03:05:00Z",
+                    "content": "<USER_REQUEST>\n编辑后的新提问\n</USER_REQUEST>"
+                }),
+                json!({
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-02T03:05:01Z",
+                    "tool_calls": [{
+                        "name": "invoke_subagent",
+                        "args": { "Role": "\"Active Auditor\"", "Prompt": serde_json::to_string(prompt).unwrap() }
+                    }]
+                }),
+                json!({
+                    "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-12-02T03:05:02Z",
+                    "content": format!("Created the following subagent:\n{{\n  \"conversationId\": \"{active_child}\"\n}}")
+                }),
+            ],
+        );
+
+        let scanned = scan_parent_subagents(&parent_tid, parent_native, &[], Some(&gemini_root), false);
+        assert!(scanned.complete);
+        let found_ids: Vec<&str> = scanned.entries.iter().map(|e| e.rec.native_id.as_str()).collect();
+        assert_eq!(found_ids, vec![active_child], "倒带废弃分支的子代理不得出现在扫描结果中");
+
+        // 设置 rewound_transcript_len >= 文件长度时，backfill_unbound_subagents_from_transcript 必须拦截旧内容回填
+        let transcript_len = std::fs::metadata(
+            gemini_root
+                .join("antigravity-cli/brain")
+                .join(parent_native)
+                .join(".system_generated/logs/transcript.jsonl"),
+        )
+        .unwrap()
+        .len();
+        let service = Antigravity::new(dir.path()).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                Conversation {
+                    backend: "antigravity".to_owned(),
+                    id: parent_tid.clone(),
+                    native_id: parent_native.to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: EnvConfig::default(),
+                    title: "Rewound Parent".to_owned(),
+                    model: "gemini-4-neon".to_owned(),
+                    effort: "xhigh".to_owned(),
+                    permission_mode: None,
+                    permission_revision: 0,
+                    available_modes: Vec::new(),
+                    created_at: 1_796_180_400_000,
+                    updated_at: 1_796_180_400_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: "agy-head-rewind".to_owned(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: Some(transcript_len),
+                    turns: vec![json!({
+                        "id": "agy-turn-after-rewind",
+                        "status": "completed",
+                        "turnStartedAtMs": 1_796_180_700_000u64,
+                        "items": [{
+                            "id": "agy-tool-after-rewind",
+                            "type": "collabAgentToolCall",
+                            "source": "antigravity",
+                            "tool": "spawn_agent",
+                            "displayName": "Active Auditor",
+                            "displayStatus": "active",
+                            "status": "inProgress",
+                            "_agySpawnAccepted": true,
+                            "arguments": { "Role": "Active Auditor", "Prompt": prompt }
+                        }]
+                    })],
+                },
+            );
+        }
+        assert_eq!(
+            service
+                .backfill_unbound_subagents_from_transcript(&parent_tid, None, false, false)
+                .await,
+            0,
+            "文件尚未增长越过倒带水位时不得回填旧子代理"
+        );
+    }
+
+    #[test]
+    fn active_turn_skips_unaccepted_sibling_and_parent_failure_preserves_accepted_spawn() {
+        let parent_native = "11111111-1111-4111-8111-111111111119";
+        let child_native = "44444444-4444-4444-8444-444444444444";
+        let prompt = "校验并行启动两个同名子代理时未受理卡片绝不抢绑另一张已受理卡片的 ID";
+        let candidates = vec![SubagentSpawnCandidate {
+            native_id: child_native.to_owned(),
+            display_name: "Twin Auditor".to_owned(),
+            role: "Twin Auditor".to_owned(),
+            type_name: "research".to_owned(),
+            requested_model: String::new(),
+            prompt_raw: serde_json::to_string(prompt).unwrap(),
+            turn_user_texts: vec!["检查并行子代理".to_owned()],
+            turn_started_at_ms: 1_796_182_000_000,
+            completed_at_ms: Some(1_796_182_001_000),
+            display_status: "active".to_owned(),
+        }];
+        let mut turns = vec![json!({
+            "id": "agy-turn-active",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_796_182_000_000u64,
+            "items": [
+                {
+                    "id": "u-1",
+                    "type": "userMessage",
+                    "content": [{ "type": "text", "text": "检查并行子代理" }]
+                },
+                // 卡片 1 仍在执行中（未收到 tool_call_update completed），不能提前绑定
+                {
+                    "id": "agy-tool-unaccepted",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Twin Auditor",
+                    "displayStatus": "active",
+                    "status": "inProgress",
+                    "startedAtMs": 1_796_182_000_100u64,
+                    "arguments": { "Role": "Twin Auditor", "Prompt": prompt }
+                },
+                // 卡片 2 已受理（_agySpawnAccepted: true），应绑定 child_native
+                {
+                    "id": "agy-tool-accepted",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "tool": "spawn_agent",
+                    "displayName": "Twin Auditor",
+                    "displayStatus": "active",
+                    "status": "inProgress",
+                    "startedAtMs": 1_796_182_000_200u64,
+                    "_agySpawnAccepted": true,
+                    "_agySpawnCompletedAtMs": 1_796_182_001_000u64,
+                    "arguments": { "Role": "Twin Auditor", "Prompt": prompt }
+                }
+            ]
+        })];
+
+        let changed = bind_managed_turn_subagents(
+            parent_native,
+            &mut turns,
+            &candidates,
+            Some("agy-turn-active"),
+        );
+        assert_eq!(changed.len(), 1);
+        assert!(
+            turns[0]["items"][1].get("_agySubagentNativeId").is_none(),
+            "活跃轮次里未受理的兄弟卡片不得提前绑定"
+        );
+        assert_eq!(turns[0]["items"][2]["_agySubagentNativeId"], child_native);
+
+        // 父轮次失败收尾时，已受理但尚未绑定的子代理卡片不得被误改成 failed；未受理卡片则照常收尾为 failed
+        let mut fail_turn = json!({
+            "id": "agy-turn-fail",
+            "status": "inProgress",
+            "items": [
+                {
+                    "id": "agy-tool-pending",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "displayStatus": "active",
+                    "status": "inProgress"
+                },
+                {
+                    "id": "agy-tool-accepted-unbound",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "displayStatus": "active",
+                    "status": "inProgress",
+                    "_agySpawnAccepted": true
+                }
+            ]
+        });
+        projection::finalize_turn_items(&mut fail_turn, true, false, 1_796_182_010_000);
+        assert_eq!(fail_turn["items"][0]["status"], "failed");
+        assert_eq!(
+            fail_turn["items"][1]["status"], "inProgress",
+            "已受理但尚未异步回填 ID 的子代理卡片不得被父轮失败覆盖"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_card_excluded_and_incomplete_discovery_blocks_status_writeback() {
+        let interrupted_card = json!({
+            "id": "agy-tool-int",
+            "type": "collabAgentToolCall",
+            "source": "antigravity",
+            "displayStatus": "interrupted",
+            "status": "interrupted"
+        });
+        assert!(
+            !is_unbound_managed_subagent_card(&interrupted_card),
+            "已中断的未绑定卡片不得再被视为待回填目标"
+        );
+
+        // 父转录缺失导致 discovery.complete == false 时，related_threads_impl 不得把已绑定卡片覆写成 interrupted
+        let dir = tempfile::tempdir().unwrap();
+        let empty_root = dir.path().join("empty-gemini-root");
+        let parent_native = "55555555-5555-4555-8555-555555555555";
+        let child_native = "66666666-6666-4666-8666-666666666666";
+        let parent_tid = format!("antigravity-{parent_native}");
+        let service = Antigravity::new(dir.path()).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(empty_root.clone());
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(
+                parent_tid.clone(),
+                Conversation {
+                    backend: "antigravity".to_owned(),
+                    id: parent_tid.clone(),
+                    native_id: parent_native.to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: EnvConfig::default(),
+                    title: "Incomplete Discovery Parent".to_owned(),
+                    model: "gemini-4-neon".to_owned(),
+                    effort: "xhigh".to_owned(),
+                    permission_mode: None,
+                    permission_revision: 0,
+                    available_modes: Vec::new(),
+                    created_at: 1_796_182_000_000,
+                    updated_at: 1_796_182_000_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: "agy-head-inc".to_owned(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
+                    turns: vec![json!({
+                        "id": "agy-turn-1",
+                        "status": "completed",
+                        "items": [{
+                            "id": "agy-tool-bound",
+                            "type": "collabAgentToolCall",
+                            "source": "antigravity",
+                            "displayStatus": "active",
+                            "status": "inProgress",
+                            "_agySubagentNativeId": child_native
+                        }]
+                    })],
+                },
+            );
+        }
+        // 写入含损坏行的父转录以触发 discovery.complete = false
+        let logs = empty_root
+            .join("antigravity-cli/brain")
+            .join(parent_native)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{corrupt json line\n").unwrap();
+
+        let related = service
+            .related_threads_impl(&parent_tid, Some(empty_root))
+            .await
+            .unwrap();
+        assert_eq!(related["subagentsComplete"], false);
+
+        let saved = service.saved.lock().await;
+        let card = &saved.conversations[&parent_tid].turns[0]["items"][0];
+        assert_eq!(
+            card["displayStatus"], "active",
+            "discovery 不完整时严禁将正文已绑定卡片错误写回为 interrupted"
+        );
+    }
+
+    #[test]
+    fn prompt_matching_handles_crlf_too_short_literal_marker_and_time_conflict() {
+        let parent_native = "11111111-1111-4111-8111-111111111120";
+        let full_prompt = "核对 Antigravity 截断提示词前缀与时间冲突保护边界条件是否严密";
+        let raw_json = serde_json::to_string(full_prompt).unwrap();
+        let prefix: String = raw_json.chars().take(24).collect();
+        let crlf_truncated = format!("{prefix}\r\n<truncated 256 bytes>");
+        assert_eq!(
+            prompt_match_kind(full_prompt, &crlf_truncated),
+            PromptMatch::TruncatedPrefix,
+            "CRLF 截断尾标应正确解码前缀并命中 TruncatedPrefix"
+        );
+
+        assert_eq!(
+            prompt_match_kind("short", "\"short\""),
+            PromptMatch::Exact
+        );
+        assert_eq!(
+            prompt_match_kind("short", "\"sh\n<truncated 10 bytes>"),
+            PromptMatch::TooShort,
+            "短于 16 字符的截断前缀应返回 TooShort 而非 Missing"
+        );
+
+        // 正文内部包含字面 "\n<truncated " 但没有完整数字尾标时，不得误判为截断前缀
+        let literal_prompt = "说明日志格式：\n<truncated 示例文本> 请保留原文";
+        assert_eq!(
+            prompt_match_kind(literal_prompt, literal_prompt),
+            PromptMatch::Exact
+        );
+        assert_eq!(
+            prompt_match_kind(
+                "说明日志格式：其它完全不同的任务内容",
+                "说明日志格式：\n<truncated 示例文本> 请保留原文"
+            ),
+            PromptMatch::Mismatch
+        );
+
+        // TruncatedPrefix 遇到 >10 分钟时间冲突时不得跨时间段误绑
+        let candidates = vec![SubagentSpawnCandidate {
+            native_id: "77777777-7777-4777-8777-777777777777".to_owned(),
+            display_name: "Auditor".to_owned(),
+            role: "Auditor".to_owned(),
+            type_name: "research".to_owned(),
+            requested_model: String::new(),
+            prompt_raw: crlf_truncated,
+            turn_user_texts: vec!["核对边界".to_owned()],
+            turn_started_at_ms: 1_700_000_000_000,
+            completed_at_ms: Some(1_700_000_001_000),
+            display_status: "completed".to_owned(),
+        }];
+        let mut turns = vec![json!({
+            "id": "agy-turn-far",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_001_000_000u64, // 相差 1000s > 600s
+            "items": [
+                { "id": "u", "type": "userMessage", "content": [{ "type": "text", "text": "核对边界" }] },
+                {
+                    "id": "agy-tool-far",
+                    "type": "collabAgentToolCall",
+                    "source": "antigravity",
+                    "displayName": "Auditor",
+                    "displayStatus": "active",
+                    "status": "inProgress",
+                    "_agySpawnCompletedAtMs": 1_700_001_001_000u64,
+                    "arguments": { "Role": "Auditor", "Prompt": full_prompt }
+                }
+            ]
+        })];
+        assert!(
+            bind_managed_turn_subagents(parent_native, &mut turns, &candidates, None).is_empty(),
+            "超过 10 分钟时间冲突时不得使用 TruncatedPrefix 跨轮误绑"
+        );
     }
 
     #[test]

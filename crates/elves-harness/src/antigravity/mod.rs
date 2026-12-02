@@ -40,8 +40,9 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v6 补齐本地转录 ask_question 用户问答气泡投影与托管前缀回填，
 //  v7 补齐本地转录 userMessage/agentMessage 原生 created_at 时间戳，
 //  v8 补齐官方 `/rewind` 后追加转录的 step_index 倒退截断语义，
-//  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 9;
+//  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
+//  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 10;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -294,6 +295,8 @@ impl Conversation {
                     obj.remove("_acpRawOutput");
                     obj.remove("_acpDiffFromContent");
                     obj.remove("_agyExternalMedia");
+                    obj.remove("_agySpawnAccepted");
+                    obj.remove("_agySpawnCompletedAtMs");
                 }
                 if item["type"] == "userMessage" {
                     // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息经官方 `/rewind` 编辑，
@@ -320,10 +323,20 @@ impl Conversation {
         value
     }
 
+    #[cfg(test)]
     fn sync_local_turns(
         &mut self,
         turns: Vec<Value>,
         checkpoints: &[checkpoints::Checkpoint],
+    ) -> SyncLocalTurnsOutcome {
+        self.sync_local_turns_with_spawns(turns, checkpoints, &[])
+    }
+
+    fn sync_local_turns_with_spawns(
+        &mut self,
+        turns: Vec<Value>,
+        checkpoints: &[checkpoints::Checkpoint],
+        subagent_spawns: &[subagents::SubagentSpawnCandidate],
     ) -> SyncLocalTurnsOutcome {
         // 用户要求 Elves 托管会话在外部 CLI 接续执行后能同步最新对话，同时不能覆盖托管轮次
         // 已保存的最终原生错误、已确认正文及手动 `/compact` 实测耗时与指定模型：
@@ -365,9 +378,16 @@ impl Conversation {
                 latest_external_at_ms,
             };
         }
-        // 只对受保护前缀回填统计、后台命令终态、历史 ask_question 问答气泡与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
+        // 只对受保护前缀回填统计、后台命令终态、历史 ask_question 问答气泡、托管子智能体卡片身份与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
         sync_turn_usage_from_transcript(&mut self.turns[..protected_len], &turns);
         sync_turn_question_answers_from_transcript(&mut self.turns[..protected_len], &turns);
+        subagents::sync_managed_turns_from_transcript(
+            &self.native_id,
+            &mut self.turns[..protected_len],
+            &turns,
+            subagent_spawns,
+            self.active_turn_id.as_deref(),
+        );
         task_notices::merge_managed(&mut self.turns[..protected_len], &turns);
         checkpoints::merge(&mut self.turns[..protected_len], checkpoints);
 
@@ -705,6 +725,8 @@ pub(crate) struct Antigravity {
     subagent_scan_seq: AtomicU64,
     subagent_inflight: std::sync::Mutex<HashMap<String, (u64, tokio::sync::watch::Receiver<bool>)>>,
     subagent_discovery_cache: Mutex<HashMap<String, CachedSubagentDiscovery>>,
+    live_subagent_binds: std::sync::Mutex<HashMap<String, bool>>,
+    subagent_bind_scans: std::sync::Mutex<HashMap<String, (String, u64, u64, u64)>>,
     syncing_discovered: Mutex<HashSet<String>>,
     controller: OnceLock<Weak<HarnessController>>,
     accepting: AtomicBool,
@@ -812,6 +834,8 @@ impl Antigravity {
             subagent_scan_seq: AtomicU64::new(0),
             subagent_inflight: std::sync::Mutex::new(HashMap::new()),
             subagent_discovery_cache: Mutex::new(HashMap::new()),
+            live_subagent_binds: std::sync::Mutex::new(HashMap::new()),
+            subagent_bind_scans: std::sync::Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
             controller: OnceLock::new(),
             accepting: AtomicBool::new(true),
@@ -2203,7 +2227,11 @@ impl Antigravity {
                 && conv.native_id == c.native_id
                 && conv.edit_history_head == c.edit_history_head
             {
-                let outcome = conv.sync_local_turns(parsed.turns, &parsed.checkpoints);
+                let outcome = conv.sync_local_turns_with_spawns(
+                    parsed.turns,
+                    &parsed.checkpoints,
+                    &parsed.subagent_spawns,
+                );
                 if let Some(last) = parsed.checkpoints.last() {
                     conv.observed_checkpoint_step = Some(
                         conv.observed_checkpoint_step
@@ -2404,7 +2432,11 @@ impl Antigravity {
                 && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
                 && conv.local_transcript_len == c.local_transcript_len
             {
-                let outcome = conv.sync_local_turns(parsed.turns, &parsed.checkpoints);
+                let outcome = conv.sync_local_turns_with_spawns(
+                    parsed.turns,
+                    &parsed.checkpoints,
+                    &parsed.subagent_spawns,
+                );
                 if let Some(last) = parsed.checkpoints.last() {
                     conv.observed_checkpoint_step = Some(
                         conv.observed_checkpoint_step
@@ -2703,7 +2735,19 @@ impl Antigravity {
             return self.subagent_detail_impl(id, None).await;
         }
         self.sync_local_transcript_if_available(id).await;
-        let c = self.conversation(id).await?;
+        let mut c = self.conversation(id).await?;
+        // 详情接口同样先按需静默回填已受理但未绑 ID 的托管子代理卡片，使 historyFingerprint 反映真实 agentThreadId 与终态。
+        if subagents::turns_have_completed_unbound_subagent_cards(
+            &c.turns,
+            c.active_turn_id.as_deref(),
+        ) {
+            let _ = self
+                .backfill_unbound_subagents_from_transcript(id, None, false, false)
+                .await;
+            if let Ok(refreshed) = self.conversation(id).await {
+                c = refreshed;
+            }
+        }
         // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
         let occupied = self.is_externally_occupied(&c).await;
         if c.discovered && !c.history_loaded && !occupied {
@@ -2823,7 +2867,20 @@ impl Antigravity {
             return self.subagent_history_impl(payload, None).await;
         }
         self.sync_local_transcript_if_available(id).await;
-        let c = self.conversation(id).await?;
+        let mut c = self.conversation(id).await?;
+        // 活跃轮次跳过整段本地转录同步，或旧缓存卡片尚未回填 ID 时，按需只读本地转录静默补齐子代理身份，
+        // 避免在 reconcile_turn_subagent_cards 核对真实终态前经 SSE 抢发 active 事件；紧接着随本次 HTTP 响应返回真实终态。
+        if subagents::turns_have_completed_unbound_subagent_cards(
+            &c.turns,
+            c.active_turn_id.as_deref(),
+        ) {
+            let _ = self
+                .backfill_unbound_subagents_from_transcript(id, None, false, false)
+                .await;
+            if let Ok(refreshed) = self.conversation(id).await {
+                c = refreshed;
+            }
+        }
         let occupied = self.is_externally_occupied(&c).await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
@@ -3260,6 +3317,7 @@ impl Antigravity {
         let now = now_ms();
         let mut events = Vec::new();
         let mut usage_context: Option<(String, String)> = None;
+        let mut needs_live_subagent_bind = false;
         if update["sessionUpdate"] == "available_commands_update"
             && let Some(list) = update["availableCommands"].as_array()
         {
@@ -3342,24 +3400,15 @@ impl Antigravity {
                 }));
             }
             for item in effect.changed_items {
-                let mut clean = item;
-                let subagent_native = clean
-                    .get("_agySubagentNativeId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if let Some(obj) = clean.as_object_mut() {
-                    obj.remove("_acpKind");
-                    obj.remove("_acpTitle");
-                    obj.remove("_acpRawInput");
-                    obj.remove("_acpRawOutput");
-                    obj.remove("_acpDiffFromContent");
-                    obj.remove("_agySubagentNativeId");
-                }
-                if let Some(child) = subagent_native
-                    && let Some(tid) = subagents::child_id(thread_id, &child)
+                if item["type"] == "collabAgentToolCall"
+                    && item["source"] == "antigravity"
+                    && item["_agySubagentNativeId"].is_null()
+                    && item["displayStatus"] == "active"
+                    && (item["_agySpawnAccepted"] == true || item["completedAtMs"].is_u64())
                 {
-                    clean["agentThreadId"] = json!(tid);
+                    needs_live_subagent_bind = true;
                 }
+                let clean = decorate_emitted_item(thread_id, &c.native_id, item);
                 events.push(json!({
                     "method": "item/updated",
                     "params": { "threadId": thread_id, "turnId": turn_id, "item": clean }
@@ -3393,6 +3442,320 @@ impl Antigravity {
         for event in events {
             self.publish(event);
         }
+        if needs_live_subagent_bind {
+            self.spawn_live_subagent_bind(thread_id);
+        }
+    }
+
+    /// 用户要求 AGY 会话正文子代理卡片实时可点击：当 `agy acp` 的 `invoke_subagent` 完成更新未携带
+    /// `rawOutput`/`content` 时，异步只读本机/WSL 同源 `transcript.jsonl` 将 `conversationId` 回填到托管卡片；
+    /// 遵循 `/rewind` 水位保护与 `(native_id, mtime_ms, file_len, unbound_sig)` 扫描缓存，避免回退误绑或重复全量读盘。
+    pub(super) async fn backfill_unbound_subagents_from_transcript(
+        &self,
+        thread_id: &str,
+        gemini_root_override: Option<PathBuf>,
+        emit_item_updates: bool,
+        emit_related_changed: bool,
+    ) -> usize {
+        if self.deletions.confirmed_thread(thread_id) {
+            return 0;
+        }
+        let Ok(c) = self.conversation(thread_id).await else {
+            return 0;
+        };
+        if c.deleted
+            || !local_store::valid_native_id(&c.native_id)
+            || !subagents::turns_have_completed_unbound_subagent_cards(
+                &c.turns,
+                c.active_turn_id.as_deref(),
+            )
+        {
+            return 0;
+        }
+        let use_scan_cache = gemini_root_override.is_none();
+        let gemini_root = match gemini_root_override {
+            Some(root) => Some(root),
+            None => self.resolve_gemini_root(&c.config).await,
+        };
+        let Some(root) = gemini_root else {
+            return 0;
+        };
+        let native_id = c.native_id.clone();
+        let probe_root = root.clone();
+        let probe_native = native_id.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            match local_store::probe_local_transcript_file(&probe_root, &probe_native) {
+                local_store::TranscriptProbe::Found(_, mtime_ms, file_len) => {
+                    Some((mtime_ms, file_len))
+                }
+                _ => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((mtime_ms, file_len)) = probed else {
+            return 0;
+        };
+        // 与 sync_local_transcript_from_root 对齐：/rewind 原位回退后磁盘尚未超过旧水位时严禁回填旧分支子代理。
+        if c.rewound_transcript_len
+            .is_some_and(|rewound_len| file_len <= rewound_len)
+        {
+            return 0;
+        }
+        let unbound_sig =
+            subagents::unbound_subagent_cards_signature(&c.turns, c.active_turn_id.as_deref());
+        let scan_key = (native_id.clone(), mtime_ms, file_len, unbound_sig);
+        if use_scan_cache
+            && self
+                .subagent_bind_scans
+                .lock()
+                .unwrap()
+                .get(thread_id)
+                .is_some_and(|prev| *prev == scan_key)
+        {
+            return 0;
+        }
+        let scan_native = native_id.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            subagents::scan_transcript_spawn_candidates(&root, &scan_native)
+        })
+        .await
+        .unwrap_or_default();
+        if candidates.is_empty() {
+            if use_scan_cache {
+                let mut cache = self.subagent_bind_scans.lock().unwrap();
+                if cache.len() >= 64 && !cache.contains_key(thread_id) {
+                    cache.clear();
+                }
+                cache.insert(thread_id.to_owned(), scan_key);
+            }
+            return 0;
+        }
+        let mut events = Vec::new();
+        let (bound_count, next_unbound_sig) = {
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved.conversations.get_mut(thread_id).filter(|conv| {
+                !conv.deleted
+                    && conv.native_id == c.native_id
+                    && conv.edit_history_head == c.edit_history_head
+                    && conv.rewound_transcript_len == c.rewound_transcript_len
+            }) {
+                let active_turn_id = conv.active_turn_id.clone();
+                let bound = subagents::bind_managed_turn_subagents(
+                    &conv.native_id,
+                    &mut conv.turns,
+                    &candidates,
+                    active_turn_id.as_deref(),
+                );
+                if !bound.is_empty() {
+                    if emit_item_updates {
+                        for &(t_idx, i_idx) in &bound {
+                            if let Some(turn) = conv.turns.get(t_idx)
+                                && let Some(item) =
+                                    turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+                            {
+                                let clean =
+                                    decorate_emitted_item(thread_id, &conv.native_id, item.clone());
+                                events.push(json!({
+                                    "method": "item/updated",
+                                    "params": { "threadId": thread_id, "turnId": turn["id"], "item": clean }
+                                }));
+                            }
+                        }
+                    }
+                }
+                let next_sig = subagents::unbound_subagent_cards_signature(
+                    &conv.turns,
+                    conv.active_turn_id.as_deref(),
+                );
+                let should_persist = !bound.is_empty() && !conv.active();
+                let bound_len = bound.len();
+                if should_persist
+                    && self.is_accepting()
+                    && let Ok(_gate) = self.lifecycle_gate.try_read()
+                {
+                    let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                }
+                (bound_len, next_sig)
+            } else {
+                (0, unbound_sig)
+            }
+        };
+        if use_scan_cache {
+            let mut cache = self.subagent_bind_scans.lock().unwrap();
+            if cache.len() >= 64 && !cache.contains_key(thread_id) {
+                cache.clear();
+            }
+            cache.insert(
+                thread_id.to_owned(),
+                (native_id, mtime_ms, file_len, next_unbound_sig),
+            );
+        }
+        if bound_count > 0 {
+            self.subagent_discovery_cache.lock().await.remove(thread_id);
+            if emit_related_changed {
+                events.push(json!({
+                    "method": "remote/relatedThreadsChanged",
+                    "params": { "threadId": thread_id }
+                }));
+            }
+            for event in events {
+                self.publish(event);
+            }
+        }
+        bound_count
+    }
+
+    /// 将完整核对后的子代理真实状态（已完成/失败/已中断/执行中）同步写回托管轮次卡片并推送 `item/updated`，
+    /// 校验会话身份、历史头、子代理签名与活跃态防 TOCTOU，并同步刷新发现缓存签名避免缓存击穿。
+    pub(super) async fn sync_live_subagent_card_statuses(
+        &self,
+        thread_id: &str,
+        expected_native_id: &str,
+        expected_edit_head: &str,
+        expected_sig: u64,
+        expected_active: bool,
+        resolved: &[subagents::ResolvedSubagent],
+    ) {
+        if resolved.is_empty() || self.deletions.confirmed_thread(thread_id) {
+            return;
+        }
+        let mut events = Vec::new();
+        let mut updated_sig = None;
+        {
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved.conversations.get_mut(thread_id).filter(|conv| {
+                !conv.deleted
+                    && conv.native_id == expected_native_id
+                    && conv.edit_history_head == expected_edit_head
+                    && conv.active() == expected_active
+                    && subagents::turns_subagent_signature(&conv.turns) == expected_sig
+            }) {
+                let changed =
+                    subagents::reconcile_turn_subagent_cards_with_changes(&mut conv.turns, resolved);
+                if !changed.is_empty() {
+                    for &(t_idx, i_idx) in &changed {
+                        if let Some(turn) = conv.turns.get(t_idx)
+                            && let Some(item) =
+                                turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+                        {
+                            let clean =
+                                decorate_emitted_item(thread_id, &conv.native_id, item.clone());
+                            events.push(json!({
+                                "method": "item/updated",
+                                "params": { "threadId": thread_id, "turnId": turn["id"], "item": clean }
+                            }));
+                        }
+                    }
+                    updated_sig = Some(subagents::turns_subagent_signature(&conv.turns));
+                    if !conv.active() && self.is_accepting()
+                        && let Ok(_gate) = self.lifecycle_gate.try_read()
+                    {
+                        let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                    }
+                }
+            }
+        }
+        if let Some(next_sig) = updated_sig {
+            if let Some(entry) = self.subagent_discovery_cache.lock().await.get_mut(thread_id)
+                && entry.parent_native_id == expected_native_id
+                && entry.memory_subagents_sig == expected_sig
+            {
+                entry.memory_subagents_sig = next_sig;
+            }
+        }
+        for event in events {
+            self.publish(event);
+        }
+    }
+
+    /// 按会话合并去重的实时子代理卡片回填任务：入口同步登记去重并配 RAII Drop 清理，
+    /// 容忍 ACP 完成事件与原生 `transcript.jsonl` 落盘间的短暂毫秒差；文件未增长时由扫描缓存 O(1) 跳过。
+    fn spawn_live_subagent_bind(&self, thread_id: &str) {
+        if !self.is_accepting() || self.deletions.confirmed_thread(thread_id) {
+            return;
+        }
+        let Some(service) = self.weak.upgrade() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let tid = thread_id.to_owned();
+        {
+            let mut binds = service.live_subagent_binds.lock().unwrap();
+            if let Some(rerun) = binds.get_mut(&tid) {
+                *rerun = true;
+                return;
+            }
+            binds.insert(tid.clone(), false);
+        }
+        struct LiveBindGuard {
+            service: Arc<Antigravity>,
+            tid: String,
+        }
+        impl Drop for LiveBindGuard {
+            fn drop(&mut self) {
+                if let Ok(mut binds) = self.service.live_subagent_binds.lock() {
+                    binds.remove(&self.tid);
+                }
+            }
+        }
+        handle.spawn(async move {
+            let guard = LiveBindGuard {
+                service: service.clone(),
+                tid: tid.clone(),
+            };
+            const RETRY_DELAYS_MS: [u64; 4] = [0, 150, 450, 1000];
+            loop {
+                for &delay_ms in &RETRY_DELAYS_MS {
+                    if !service.is_accepting() || service.deletions.confirmed_thread(&tid) {
+                        break;
+                    }
+                    let has_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
+                        subagents::turns_have_completed_unbound_subagent_cards(
+                            &c.turns,
+                            c.active_turn_id.as_deref(),
+                        )
+                    });
+                    if !has_pending {
+                        break;
+                    }
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let _ = service
+                        .backfill_unbound_subagents_from_transcript(&tid, None, true, true)
+                        .await;
+                    let still_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
+                        subagents::turns_have_completed_unbound_subagent_cards(
+                            &c.turns,
+                            c.active_turn_id.as_deref(),
+                        )
+                    });
+                    if !still_pending {
+                        break;
+                    }
+                }
+                let should_rerun = {
+                    let mut binds = service.live_subagent_binds.lock().unwrap();
+                    if binds.get(&tid).copied() == Some(true)
+                        && service.is_accepting()
+                        && !service.deletions.confirmed_thread(&tid)
+                    {
+                        binds.insert(tid.clone(), false);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !should_rerun {
+                    break;
+                }
+            }
+            drop(guard);
+        });
     }
 
     async fn handle_incoming_request(
@@ -4798,6 +5161,8 @@ impl Antigravity {
                 "params": { "threadId": thread_id }
             }));
         }
+        let needs_post_turn_subagent_bind =
+            subagents::turns_have_unbound_subagent_cards(std::slice::from_ref(&final_turn));
         self.publish(json!({
             "method": "turn/completed",
             "params": {
@@ -4807,6 +5172,9 @@ impl Antigravity {
                 "completedAtMs": now,
             }
         }));
+        if needs_post_turn_subagent_bind {
+            self.spawn_live_subagent_bind(thread_id);
+        }
         self.queue_changed(thread_id).await;
     }
 
@@ -7277,8 +7645,26 @@ fn sanitize_emitted_item(mut item: Value) -> Value {
         obj.remove("_acpRawOutput");
         obj.remove("_acpDiffFromContent");
         obj.remove("_agySubagentNativeId");
+        obj.remove("_agySpawnAccepted");
+        obj.remove("_agySpawnCompletedAtMs");
     }
     item
+}
+
+/// 剥离内部投影字段并将 `_agySubagentNativeId` 装饰为前端可点击的 `agentThreadId`（同步防自引用）。
+fn decorate_emitted_item(thread_id: &str, parent_native_id: &str, item: Value) -> Value {
+    let subagent_native = item
+        .get("_agySubagentNativeId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut clean = sanitize_emitted_item(item);
+    if let Some(child) = subagent_native
+        && child != parent_native_id
+        && let Some(tid) = subagents::child_id(thread_id, &child)
+    {
+        clean["agentThreadId"] = json!(tid);
+    }
+    clean
 }
 
 /// 对升级前已由 Elves 托管落盘的受保护前缀轮次做只增不删的 `questionAnswers` 回填：

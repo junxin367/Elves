@@ -637,10 +637,13 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
     };
     if let Some(items) = turn["items"].as_array_mut() {
         for item in items.iter_mut() {
-            // 已拿到原生子智能体 ID 的 collabAgentToolCall 生命周期独立于父轮结束/中断，
-            // 不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；尚未建成的调用仍照常收尾。
+            // 已拿到原生子智能体 ID 或工具调用已受理完成（待异步回填原生 ID）的 collabAgentToolCall
+            // 生命周期独立于父轮结束/失败/中断，不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；
+            // 尚未建成的调用仍照常收尾。
             if item["type"] == "collabAgentToolCall"
-                && (item["_agySubagentNativeId"].is_string() || item["agentThreadId"].is_string())
+                && (item["_agySubagentNativeId"].is_string()
+                    || item["agentThreadId"].is_string()
+                    || item["_agySpawnAccepted"] == true)
             {
                 continue;
             }
@@ -1083,6 +1086,7 @@ fn project_tool_call(
             .filter(|s| !s.is_empty() && *s != "子智能体")
             .map(str::to_owned)
             .unwrap_or_else(|| super::subagents::display_name_from_args(&arguments));
+        let prev_spawn_accepted = existing.is_some_and(|item| item["_agySpawnAccepted"] == true);
         let child_native = super::subagents::extract_created_subagent_id(&result_text)
             .or_else(|| {
                 raw_output
@@ -1096,10 +1100,15 @@ fn project_tool_call(
                     .map(str::to_owned)
             })
             .or_else(|| {
-                existing
-                    .and_then(|item| item["_agySubagentNativeId"].as_str())
-                    .map(str::to_owned)
+                if status == "failed" && !prev_spawn_accepted {
+                    None
+                } else {
+                    existing
+                        .and_then(|item| item["_agySubagentNativeId"].as_str())
+                        .map(str::to_owned)
+                }
             });
+        let spawn_accepted = status == "completed" || prev_spawn_accepted;
         // `invoke_subagent` 返回 `conversationId` 仅表示子智能体已受理并启动，绝不代表它已执行完毕。
         let display_status = if status == "failed" {
             "failed"
@@ -1123,13 +1132,25 @@ fn project_tool_call(
             "_acpRawInput": raw_input,
             "_acpRawOutput": raw_output,
         });
+        if spawn_accepted && display_status == "active" {
+            item["_agySpawnAccepted"] = json!(true);
+            let spawn_done = existing
+                .and_then(|e| e["_agySpawnCompletedAtMs"].as_u64())
+                .or(completed_at)
+                .unwrap_or(now_ms);
+            item["_agySpawnCompletedAtMs"] = json!(spawn_done);
+        }
         if let Some(child) = child_native {
             item["_agySubagentNativeId"] = json!(child);
         }
         if !result_text.is_empty() {
             item["result"] = json!({ "text": result_text });
         }
-        if let Some(at) = completed_at {
+        // 运行中的子代理不写入对外 completedAtMs，避免与前端 completedItem 及历史指纹语义冲突；
+        // 仅在调用失败/中断或后续子转录核对出真实终态时落位 completedAtMs。
+        if display_status != "active"
+            && let Some(at) = completed_at
+        {
             item["completedAtMs"] = json!(at);
         }
         return item;

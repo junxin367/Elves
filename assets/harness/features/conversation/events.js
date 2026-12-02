@@ -633,8 +633,11 @@ export function receive(event) {
           ? turn.error : null;
         const items = new Map((turn.items || []).map(item => [item.id, item]));
         for (const item of params.turn?.items || []) {
-          const incoming = event.method === "turn/completed" ? { ...item, remoteItemCompleted: true } : item;
-          items.set(item.id, mergeItemProjection(items.get(item.id), incoming));
+          const skipRemoteCompleted = item?.type === "collabAgentToolCall" && item.source === "antigravity" && !completedItem(item);
+          const incoming = event.method === "turn/completed" && !skipRemoteCompleted
+            ? { ...item, remoteItemCompleted: true } : item;
+          items.set(item.id, mergeItemProjection(items.get(item.id), incoming,
+            event.method === "turn/completed" ? { fromTurnCompleted: true } : null));
           itemVersions.set(`${turnId}:${item.id}`, version); partialItems.delete(`${turnId}:${item.id}`);
         }
         Object.assign(turn, params.turn, { items: [...items.values()] });
@@ -681,9 +684,11 @@ export function receive(event) {
           index = turn.items.findIndex(item => item.remotePendingInput && item.clientId === params.item.clientId);
         const previous = index >= 0 ? turn.items[index] : null;
         if (event.method !== "item/started" || !completedItem(previous)) {
+          const skipRemoteCompleted = params.item?.type === "collabAgentToolCall"
+            && params.item.source === "antigravity" && !completedItem(params.item);
           let item = { ...mergeItemProjection(previous, params.item), ...(!params.item.status
             ? event.method === "item/completed" ? { status: "completed" } : event.method === "item/started" ? { status: "inProgress" } : {} : {}),
-            ...(event.method === "item/completed" ? { remoteItemCompleted: true } : {}) };
+            ...(event.method === "item/completed" && !skipRemoteCompleted ? { remoteItemCompleted: true } : {}) };
           if (Number.isFinite(params.startedAtMs)) item.startedAtMs = params.startedAtMs;
           if (Number.isFinite(params.completedAtMs)) item.completedAtMs = params.completedAtMs;
           if (event.method === "item/completed" && completedItem(previous)

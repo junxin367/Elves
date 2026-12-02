@@ -135,7 +135,9 @@ export function createSubagentIcon(name) {
 export function renderSubagentItem(item, previous, running = false) {
   const node = previous || element("article");
   const name = subagentName(item), presentation = subagentPresentation(item, running);
-  const nextClass = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}`;
+  const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== selectedId);
+  const disabled = !subagentsEnabled();
+  const nextClass = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}${disabled ? " subagent-item-disabled" : ""}`;
   if (node.className !== nextClass) node.className = nextClass;
   if (node.dataset.status !== presentation.state) node.dataset.status = presentation.state;
   const viewSig = JSON.stringify([name, presentation.state, presentation.label]);
@@ -149,13 +151,13 @@ export function renderSubagentItem(item, previous, running = false) {
     node.setAttribute("aria-label", `${name}，${presentation.label}`);
   }
   if (presentation.active) node.setAttribute("role", "status"); else node.removeAttribute("role");
-  const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== selectedId);
-  const disabled = !subagentsEnabled();
-  node.classList.toggle("subagent-item-disabled", disabled);
   if (disabled) node.setAttribute("aria-disabled", "true"); else node.removeAttribute("aria-disabled");
   const canOpen = !disabled && !relatedSessionView && ids.length === 1, parentThreadId = selectedId;
-  node.onclick = canOpen ? () => void openRelatedThread({ id: ids[0], name }, "subagent", parentThreadId)
-    .catch(error => notice(error.message, true)) : null;
+  node.onclick = canOpen ? () => void openRelatedThread(
+    { id: ids[0], name, status: presentation.active ? "active" : presentation.state, running: presentation.active },
+    "subagent",
+    parentThreadId
+  ).catch(error => notice(error.message, true)) : null;
   node.onkeydown = canOpen ? event => {
     if (!["Enter", " "].includes(event.key)) return;
     event.preventDefault(); node.click();

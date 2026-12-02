@@ -31459,3 +31459,230 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     );
   }
 });
+
+test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保留 ID 与已核对终态且允许续跑唤醒", async () => {
+  const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
+  const childId = "antigravity-agent-027a2c7f-9939-46e3-a555-607bfd5db7c7__945a55fc-4560-4180-8d04-304de672710a";
+  const opened = [];
+  function makeNode(tag = "div", className = "", text = "") {
+    const attrs = new Map();
+    const syncClasses = value => new Set(String(value || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(), className, textContent: text, children: [], dataset: {},
+      tabIndex: -1, onclick: null, onkeydown: null, title: "",
+      classList: {
+        add: (...v) => { const s = syncClasses(node.className); v.forEach(x => s.add(x)); node.className = [...s].join(" "); },
+        remove: (...v) => { const s = syncClasses(node.className); v.forEach(x => s.delete(x)); node.className = [...s].join(" "); },
+        toggle: (x, on) => {
+          const s = syncClasses(node.className);
+          if (on ?? !s.has(x)) s.add(x); else s.delete(x);
+          node.className = [...s].join(" ");
+        },
+        contains: x => syncClasses(node.className).has(x),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) {
+        attrs.delete(k);
+        if (k === "tabindex") this.tabIndex = -1;
+        if (k === "title") this.title = "";
+      },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+      click() { this.onclick?.(); },
+    };
+    return node;
+  }
+  const [
+    historyStateSource, capabilitiesSource, subagentsSource, transcriptEventsSource, liveStoreSource, historySource
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/features/conversation/history-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/capabilities.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/subagents.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/transcript-events.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
+  ]);
+  const stripModule = source => source
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\r?\n/gm, "")
+    .replace(/^export\s+/gm, "");
+
+  const context = rawVm.createContext({
+    element: makeNode,
+    notice() {},
+    selectedId: parentId,
+    creating: false,
+    creationBackend: "antigravity",
+    session: { device: { id: "local-dev", createdAtMs: 1 }, capabilities: {} },
+    thread: { id: parentId, backend: "antigravity", capabilities: { subagents: true } },
+    turns: new Map(),
+    nativeConnectionVersion: 1,
+    relatedNavigationOwner: "owner-1",
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    appearance: { liveThreadCacheLimit: 4 },
+    liveThreadCacheDefault: 4,
+    liveThreadCacheMin: 1,
+    liveThreadCacheMax: 20,
+    reconcileConfirmedInputOrder: () => false,
+    openRelatedThread: async (item, kind, parent) => { opened.push({ item, kind, parent }); },
+    messageImageMediaReads: new WeakMap(),
+  });
+  rawVm.runInContext(
+    [
+      stripModule(historyStateSource),
+      stripModule(capabilitiesSource),
+      stripModule(subagentsSource),
+      stripModule(transcriptEventsSource),
+      stripModule(liveStoreSource),
+      stripModule(historySource),
+      "globalThis.__itemVersions = itemVersions;",
+    ].join("\n"),
+    context,
+  );
+
+  // 1) 无 agentThreadId 时不可点击；收到回填后的 agentThreadId 时同节点立即升级为可点击按钮并支持键盘 Enter/Space 打开
+  const unbound = {
+    id: "agy-tool-call_1",
+    type: "collabAgentToolCall",
+    source: "antigravity",
+    tool: "spawn_agent",
+    displayName: "Frontend Stream Render Auditor",
+    displayStatus: "active",
+    status: "inProgress",
+  };
+  const node = context.renderSubagentItem(unbound, null, true);
+  assert.equal(node.onclick, null);
+  assert.equal(node.getAttribute("role"), "status");
+  assert.equal(context.completedItem(unbound), false);
+
+  const bound = { ...unbound, agentThreadId: childId };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(typeof node.onclick, "function");
+  assert.equal(node.tabIndex, 0);
+  assert.equal(node.getAttribute("role"), "button");
+  assert.equal(node.title, "查看 Frontend Stream Render Auditor 的会话");
+  node.click();
+  let prevented = 0;
+  node.onkeydown({ key: "Enter", preventDefault() { prevented++; } });
+  node.onkeydown({ key: " ", preventDefault() { prevented++; } });
+  assert.equal(prevented, 2);
+  assert.equal(opened.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0])), {
+    item: { id: childId, name: "Frontend Stream Render Auditor", status: "active", running: true },
+    kind: "subagent",
+    parent: parentId,
+  });
+
+  // 禁用子代理或已处于子代理视图时，卡片必须不可点击且带 disabled 样式
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: false } };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(node.onclick, null);
+  assert.equal(node.classList.contains("subagent-item-disabled"), true);
+  assert.equal(node.getAttribute("aria-disabled"), "true");
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { subagents: true } };
+  context.relatedSessionView = { kind: "subagent", threadId: childId };
+  context.renderSubagentItem(bound, node, true);
+  assert.equal(node.onclick, null);
+  context.relatedSessionView = null;
+
+  // 2) completedItem 对 AGY collabAgentToolCall 严格以真实 displayStatus 为准，不受父轮 remoteItemCompleted 或旧 completedAtMs 干扰
+  assert.equal(context.completedItem({ ...bound, remoteItemCompleted: true, completedAtMs: 2000 }), false);
+  const reconciled = {
+    ...bound,
+    displayStatus: "completed",
+    status: "completed",
+    completedAtMs: 5000,
+  };
+  assert.equal(context.completedItem(reconciled), true);
+
+  // 3) mergeItemProjection 即使遇到显式 agentThreadId: null / "" 也保留已绑定 ID，并阻止无 ID 或 fromTurnCompleted 回退终态
+  for (const nullish of [undefined, null, "", "   "]) {
+    const incoming = { ...unbound, completedAtMs: 2000 };
+    if (nullish !== undefined) incoming.agentThreadId = nullish;
+    const merged = context.mergeItemProjection(reconciled, incoming);
+    assert.equal(merged.agentThreadId, childId);
+    assert.equal(merged.displayStatus, "completed");
+    assert.equal(merged.status, "completed");
+  }
+  const mergedTurnCompletedStale = context.mergeItemProjection(reconciled, {
+    ...bound,
+    displayStatus: "active",
+    status: "inProgress",
+  }, { fromTurnCompleted: true });
+  assert.equal(mergedTurnCompletedStale.agentThreadId, childId);
+  assert.equal(mergedTurnCompletedStale.displayStatus, "completed");
+  assert.equal(mergedTurnCompletedStale.status, "completed");
+
+  // 4) 真实后端 item/updated 携带同一 agentThreadId 续跑唤醒时允许从 completed 切回 active 且不继承旧 completedAtMs
+  const reactivated = context.mergeItemProjection(reconciled, {
+    ...bound,
+    displayStatus: "active",
+    status: "inProgress",
+  });
+  assert.equal(reactivated.agentThreadId, childId);
+  assert.equal(reactivated.displayStatus, "active");
+  assert.equal(reactivated.status, "inProgress");
+  assert.equal(reactivated.completedAtMs, undefined);
+  assert.equal(context.completedItem(reactivated), false);
+
+  // 5) mergeHistoryTurn 全路径校验：
+  // 5a) live 为活跃态（含旧 remoteItemCompleted）合并服务端已核对终态快照 -> 升级为 completed，绝不被活态卡死
+  context.turns.set("t1", { id: "t1", status: "completed", items: [{ ...bound, remoteItemCompleted: true }] });
+  context.__itemVersions.set("t1:agy-tool-call_1", 10);
+  const upgraded = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [reconciled] }, 5);
+  assert.equal(upgraded.items[0].displayStatus, "completed");
+  assert.equal(upgraded.items[0].agentThreadId, childId);
+
+  // 5b) live 已核对终态合并迟到活跃态快照 -> 保持 completed 与 agentThreadId
+  context.turns.set("t1", { id: "t1", status: "completed", items: [reconciled] });
+  const preserved = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [unbound] }, 5);
+  assert.equal(preserved.items[0].displayStatus, "completed");
+  assert.equal(preserved.items[0].agentThreadId, childId);
+
+  // 5c) active -> active 合并（非 newer 且非 streaming）也经由 mergeItemProjection 保留已绑定 agentThreadId
+  context.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
+  context.__itemVersions.set("t1:agy-tool-call_1", 2);
+  const keptIdActive = context.mergeHistoryTurn({ id: "t1", status: "completed", items: [{ ...unbound, agentThreadId: null }] }, 5);
+  assert.equal(keptIdActive.items[0].agentThreadId, childId);
+  assert.equal(keptIdActive.items[0].displayStatus, "active");
+
+  // 6) liveThreadMatchesFingerprint 检测 agentThreadId 回填与 displayStatus 变化
+  const store = {
+    hydrated: true,
+    syncState: "live",
+    knownTurnCount: 1,
+    turns: new Map([["t1", { id: "t1", status: "completed", items: [unbound] }]]),
+  };
+  const fpBound = {
+    historyFingerprint: {
+      turnCount: 1,
+      latestTurnId: "t1",
+      latestTurnStatus: "completed",
+      latestItemCount: 1,
+      incompleteItemCount: 1,
+      latestItemId: "agy-tool-call_1",
+      latestItemStatus: "inProgress",
+      latestItemContentLen: 0,
+      subagentStates: [{ id: "agy-tool-call_1", status: "inProgress", displayStatus: "active", agentThreadId: childId, agents: [] }],
+    },
+  };
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpBound), false, "服务端已回填 agentThreadId 时指纹必须判不匹配以触发静默校准");
+  store.turns.set("t1", { id: "t1", status: "completed", items: [bound] });
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpBound), true);
+  const fpCompleted = {
+    historyFingerprint: {
+      ...fpBound.historyFingerprint,
+      incompleteItemCount: 0,
+      latestItemStatus: "completed",
+      subagentStates: [{ id: "agy-tool-call_1", status: "completed", displayStatus: "completed", agentThreadId: childId, agents: [] }],
+    },
+  };
+  assert.equal(context.liveThreadMatchesFingerprint(store, fpCompleted), false, "服务端已核对 completed 时指纹必须判不匹配");
+
+  // 7) 校验 style.css 含可点击卡片指针、hover、active 与 focus-visible 规范态
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\)\{cursor:pointer;/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):not\(\.failed\):hover\{color:var\(--text\)\}/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):active\{opacity:\.75\}/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:2px\}/);
+});

@@ -975,7 +975,7 @@ button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.d
 .primary:disabled:hover{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
 /* 指针模式下仅抑制非文本输入控件的非 :focus-visible 默认焦点，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影、已展开触发器及 :focus-visible 键盘焦点。 */
-:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor):not(.ui-input,.ui-textarea,.ui-segmented-item,[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
+:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 /* @harness-shared-ui:start ui-icon */
 .ui-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .ui-icon svg{display:block;width:100%;height:100%}
@@ -1784,6 +1784,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .edited-files-more:hover{background:var(--hover);color:var(--text)}
 @media(max-width:760px){.edited-files-card{margin-bottom:16px}.edited-files-heading,.edited-files-summary{padding-left:12px;padding-right:12px}.edited-files-detail{padding-left:12px;padding-right:12px}}
 .subagent-item{display:grid;grid-template-columns:1.14286rem minmax(0,1fr) auto;align-items:center;column-gap:8px;width:fit-content;max-width:100%;min-width:0;margin:0;padding:2px 0;color:var(--muted);font-size:.85714rem;line-height:1.5}
+/* 用户要求子代理卡片支持点击查看子代理页面，并按设计规范提供可点击态 hover、active 与 focus-visible 反馈。 */
+.subagent-item[role=button]:not(.subagent-item-disabled){cursor:pointer;border-radius:4px;transition:color var(--duration-control),opacity var(--duration-control)}
+@media(hover:hover) and (pointer:fine){.subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover{color:var(--text)}.subagent-item[role=button]:not(.subagent-item-disabled).failed:hover{opacity:.85}}
+.subagent-item[role=button]:not(.subagent-item-disabled):active{opacity:.75}
+.subagent-item[role=button]:not(.subagent-item-disabled):focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
 .subagent-item.failed{color:var(--danger)}
 .subagent-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;align-self:center;width:1.14286rem;height:1.14286rem;line-height:1}
 .subagent-icon>svg{display:block;width:100%;height:100%;overflow:visible}

@@ -80,6 +80,7 @@ pub(crate) struct LocalTranscript {
     pub turns: Vec<Value>,
     pub background_tasks: Vec<Value>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
+    pub(super) subagent_spawns: Vec<super::subagents::SubagentSpawnCandidate>,
     pub model: String,
     pub effort: String,
     pub token_usage: Value,
@@ -546,7 +547,7 @@ pub(super) fn is_user_input_rewind(
 /// 从追加写入的 Antigravity JSONL 转录中收敛出当前生效分支：
 /// 当官方 `/rewind` 回退后重新发送消息时，`transcript_full.jsonl` 会继续追加且新 `USER_INPUT` 的 `step_index`
 /// 回到被回退的位置（`<=` 既有最大步骤号），此时截断掉该步骤号及之后的失效尾部记录，保留此前有效轮次与损坏行边界。
-fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, Value)>> {
+pub(super) fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, Value)>> {
     let parse_ts = |entry: &Value| {
         entry["created_at"]
             .as_str()
@@ -1093,6 +1094,7 @@ fn parse_transcript_jsonl_internal(
         turns,
         background_tasks: notices.tasks,
         checkpoints,
+        subagent_spawns: subagent_observer.into_spawn_candidates(),
         model: last_model,
         effort: last_effort,
         token_usage: last_token_usage,

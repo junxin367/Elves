@@ -400,6 +400,11 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
       // 完成记录的正文、分段、phase 和状态必须来自同一份权威内容。
       return keepLive ? mergeItemProjection(item, live) : mergeItemProjection(live, item);
     }
+    if (live.type === "collabAgentToolCall" && item.type === "collabAgentToolCall") {
+      partialItems.delete(key);
+      // 子代理卡片合并统一经过 mergeItemProjection，避免无 ID 的迟到快照（含 active→active 路径）抹掉已绑定的 agentThreadId。
+      return newer ? mergeItemProjection(item, live) : mergeItemProjection(live, item);
+    }
     if (newer || streaming && itemVersions.has(key)) {
       const merged = newer ? { ...item, ...live } : { ...live, ...item };
       if (Array.isArray(item.remoteImages) || Array.isArray(live.remoteImages))
