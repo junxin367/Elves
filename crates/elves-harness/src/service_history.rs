@@ -52,7 +52,14 @@ fn turn_completed_at_ms(turn: &Value) -> Option<u64> {
     milliseconds_value(&turn["turnCompletedAtMs"]).or_else(|| timestamp_ms(&turn["completedAt"]))
 }
 
-fn project_message_timestamps(turn: &mut Value) {
+fn is_streaming_item(item: &Value) -> bool {
+    matches!(
+        lifecycle_status(&item["status"]),
+        Some("inProgress" | "pending" | "active" | "running")
+    )
+}
+
+pub(crate) fn project_message_timestamps(turn: &mut Value) {
     let turn_started_at_ms = turn_started_at_ms(turn);
     let turn_completed_at_ms = turn_completed_at_ms(turn);
     let aeon_assistant_started_at_ms_by_id = turn["aeonAssistantMessageStartedAtMsById"].clone();
@@ -77,7 +84,10 @@ fn project_message_timestamps(turn: &mut Value) {
         .collect();
     let last_assistant_id = assistant_ids.last().cloned();
 
-    // 用户要求恢复 Codex 服务模式消息时间；只使用原生消息/轮次时间，不能用页面渲染时刻补造时间。
+    // 用户要求 Codex、Claude 与 Antigravity 的消息操作栏统一显示真实时间；
+    // 只使用原生消息/轮次时间，绝不用页面渲染或回放时刻补造时间。
+    // 同时须避免对仍在流式输出（inProgress/pending/active/running）的 agentMessage 提前投影 sentAtMs，
+    // 否则前端 message-actions.js 在未可复制前会提前渲染出仅含时间的残缺操作栏。
     for item in items {
         let item_type = item["type"].as_str();
         let id = item["id"].as_str().unwrap_or_default();
@@ -91,21 +101,23 @@ fn project_message_timestamps(turn: &mut Value) {
                         .then_some(turn_started_at_ms)
                         .flatten()
                 }),
-            Some("agentMessage") if item["delivery"] != "async" => existing
-                .or_else(|| milliseconds_value(&item["startedAtMs"]))
-                .or_else(|| timestamp_by_id(&aeon_assistant_started_at_ms_by_id, id))
-                .or_else(|| timestamp_by_id(&assistant_started_at_ms_by_id, id))
-                .or_else(|| {
-                    (last_assistant_id.as_deref() == Some(id))
-                        .then_some(final_assistant_started_at_ms)
-                        .flatten()
-                })
-                // 部分服务版本只提供轮次结束时间；这是原生生命周期时间，仍优于隐藏消息时间。
-                .or_else(|| {
-                    (last_assistant_id.as_deref() == Some(id))
-                        .then_some(turn_completed_at_ms)
-                        .flatten()
-                }),
+            Some("agentMessage") if item["delivery"] != "async" && !is_streaming_item(item) => {
+                existing
+                    .or_else(|| milliseconds_value(&item["startedAtMs"]))
+                    .or_else(|| timestamp_by_id(&aeon_assistant_started_at_ms_by_id, id))
+                    .or_else(|| timestamp_by_id(&assistant_started_at_ms_by_id, id))
+                    .or_else(|| {
+                        (last_assistant_id.as_deref() == Some(id))
+                            .then_some(final_assistant_started_at_ms)
+                            .flatten()
+                    })
+                    // 部分服务版本只提供轮次结束时间；这是原生生命周期时间，仍优于隐藏消息时间。
+                    .or_else(|| {
+                        (last_assistant_id.as_deref() == Some(id))
+                            .then_some(turn_completed_at_ms)
+                            .flatten()
+                    })
+            }
             _ => None,
         };
         if let Some(sent_at_ms) = sent_at_ms {
@@ -242,6 +254,23 @@ mod tests {
             ]
         }));
         assert_eq!(final_fallback["items"][1]["sentAtMs"], 3300);
+
+        let mut streaming = json!({
+            "id":"streaming","status":"inProgress",
+            "turnStartedAtMs":1000,
+            "items":[
+                {"id":"user","type":"userMessage","content":[]},
+                {"id":"prev","type":"agentMessage","status":"completed","startedAtMs":1500,"text":"前序"},
+                {"id":"live","type":"agentMessage","status":"inProgress","startedAtMs":2200,"text":"输出中"}
+            ]
+        });
+        project_message_timestamps(&mut streaming);
+        assert_eq!(streaming["items"][0]["sentAtMs"], 1000);
+        assert_eq!(streaming["items"][1]["sentAtMs"], 1500);
+        assert!(
+            streaming["items"][2].get("sentAtMs").is_none(),
+            "流式输出中的 agentMessage 不得提前投影 sentAtMs"
+        );
     }
 
     #[test]

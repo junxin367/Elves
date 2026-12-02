@@ -613,12 +613,21 @@ pub(crate) fn close_in_progress_text_items(items: &mut [Value]) {
             && item["status"] == "inProgress"
         {
             item["status"] = json!("completed");
+            // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
+            // 流式期间不提前写 sentAtMs，仅在正文结束并转为终态时按已观测的 startedAtMs 落位。
+            if item["type"] == "agentMessage"
+                && item["sentAtMs"].is_null()
+                && let Some(started) = item["startedAtMs"].as_u64().filter(|&v| v > 0)
+            {
+                item["sentAtMs"] = json!(started);
+            }
         }
     }
 }
 
 pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: bool, now_ms: u64) {
     crate::generation_metrics::update_turn(turn, |timing| timing.finish());
+    let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
     let terminal = if interrupted {
         "interrupted"
     } else if failed {
@@ -639,6 +648,22 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
                 item["status"] = json!(terminal);
                 if item["completedAtMs"].is_null() {
                     item["completedAtMs"] = json!(now_ms);
+                }
+                // 与 Codex/Claude 对齐：助手回复仅在退出流式态进入终态时落位 sentAtMs，
+                // 优先采用回复开始时刻 startedAtMs，缺失时才回退至本轮原生收尾时刻 now_ms；
+                // 无原生时间戳的 ACP session/load 回放轮次严禁把回放时刻写入 sentAtMs。
+                if !skip_timestamps
+                    && item["type"] == "agentMessage"
+                    && item["delivery"] != "async"
+                    && item["sentAtMs"].is_null()
+                {
+                    let observed = item["startedAtMs"]
+                        .as_u64()
+                        .filter(|&v| v > 0)
+                        .unwrap_or(now_ms);
+                    if observed > 0 {
+                        item["sentAtMs"] = json!(observed);
+                    }
                 }
             }
         }
@@ -2717,14 +2742,16 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
             } else {
                 let turn_id = format!("agy-replay-{}", turns.len() + 1);
                 let msg_id = format!("{turn_id}-user");
+                // ACP session/load 回放帧不含原生消息时间戳；标记 _agyReplayedWithoutTimestamps，
+                // 禁止将回放时钟 now_ms 伪造成历史 userMessage/agentMessage 的 sentAtMs。
                 turns.push(json!({
                     "id": turn_id,
                     "status": "completed",
+                    "_agyReplayedWithoutTimestamps": true,
                     "items": [{
                         "id": msg_id,
                         "type": "userMessage",
                         "content": [{ "type": "text", "text": text }],
-                        "sentAtMs": now_ms,
                     }]
                 }));
             }
@@ -2735,6 +2762,13 @@ pub(crate) fn collect_replay_turns(updates: &[Value], now_ms: u64) -> Vec<Value>
     }
     for turn in &mut turns {
         finalize_turn_items(turn, false, false, now_ms);
+        if let Some(items) = turn["items"].as_array_mut() {
+            for item in items.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove("sentAtMs");
+                }
+            }
+        }
     }
     turns
 }
@@ -3105,5 +3139,79 @@ mod metrics_tests {
         let merged = merge_token_usage(&mixed, &from_transcript, "gemini-4-neon");
         assert_eq!(merged["modelContextWindowSource"]["kind"], "native");
         assert!(!context_usage_display_changed(&mixed, &merged));
+    }
+
+    #[test]
+    fn agy_live_message_timestamps_only_commit_on_completion_and_never_fabricate_on_replay() {
+        let mut turn = json!({
+            "id": "agy-turn-1",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_700_000_000_000u64,
+            "items": [{
+                "id": "agy-turn-1-user",
+                "type": "userMessage",
+                "content": [{ "type": "text", "text": "查一下" }],
+                "sentAtMs": 1_700_000_000_000u64,
+            }],
+        });
+
+        // 1) 流式首段回复：有 startedAtMs，但未完成前绝不提前写入 sentAtMs。
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "先检查" } }),
+            1_700_000_001_000,
+        );
+        assert_eq!(turn["items"][1]["status"], "inProgress");
+        assert_eq!(turn["items"][1]["startedAtMs"], 1_700_000_001_000u64);
+        assert!(turn["items"][1].get("sentAtMs").is_none());
+
+        // 2) 中途发起工具调用：前序正文转为 completed 并落位 sentAtMs = startedAtMs。
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "kind": "execute",
+                "title": "echo ok",
+                "status": "in_progress",
+            }),
+            1_700_000_002_000,
+        );
+        assert_eq!(turn["items"][1]["status"], "completed");
+        assert_eq!(turn["items"][1]["sentAtMs"], 1_700_000_001_000u64);
+
+        // 3) 最终回复流式输出期间无 sentAtMs，轮次收尾后落位为 startedAtMs。
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "已完成" } }),
+            1_700_000_003_500,
+        );
+        assert_eq!(turn["items"][3]["status"], "inProgress");
+        assert!(turn["items"][3].get("sentAtMs").is_none());
+
+        finalize_turn_items(&mut turn, false, false, 1_700_000_005_000);
+        assert_eq!(turn["items"][3]["status"], "completed");
+        assert_eq!(turn["items"][3]["sentAtMs"], 1_700_000_003_500u64);
+        assert_eq!(turn["items"][3]["completedAtMs"], 1_700_000_005_000u64);
+
+        // 4) ACP session/load 回放不含原生时间戳：即使中途经历工具切换与收尾，也绝不写入回放时钟 now_ms。
+        let replayed = collect_replay_turns(
+            &[
+                json!({ "sessionUpdate": "user_message", "content": { "type": "text", "text": "历史问题" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "过渡说明" } }),
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "read", "title": "read", "status": "completed" }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "最终结论" } }),
+            ],
+            1_799_999_999_000,
+        );
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["_agyReplayedWithoutTimestamps"], true);
+        for item in replayed[0]["items"].as_array().unwrap() {
+            assert!(
+                item.get("sentAtMs").is_none(),
+                "ACP 回放轮次项 {} 不应伪造 sentAtMs",
+                item["id"]
+            );
+        }
     }
 }

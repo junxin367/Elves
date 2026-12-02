@@ -35,8 +35,10 @@ use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
 
 const TURNS_DIR: &str = "antigravity-session-turns";
 // 解析规则同样属于缓存键；即使原生文件未变，已打开过的会话也须重新核对
-// （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次，v6 补齐本地转录 ask_question 用户问答气泡投影与托管前缀回填）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 6;
+// （v3 补算自动压缩耗时，v4 投影子智能体关联，v5 为托管会话增量回补外部命令行续聊轮次，
+//  v6 补齐本地转录 ask_question 用户问答气泡投影与托管前缀回填，
+//  v7 补齐本地转录 userMessage/agentMessage 原生 created_at 时间戳）。
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 7;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -195,6 +197,7 @@ impl Conversation {
 
     fn displayed_turn(&self, turn: &Value) -> Value {
         let mut value = turn.clone();
+        let skip_timestamps = value["_agyReplayedWithoutTimestamps"] == true;
         checkpoints::display(&mut value);
         if let Some(obj) = value.as_object_mut() {
             obj.remove("_acpUsage");
@@ -208,6 +211,7 @@ impl Conversation {
             obj.remove("_acpUsageObservations");
             obj.remove("_nativeRequestTimestamps");
             obj.remove("_agyInheritedHistory");
+            obj.remove("_agyReplayedWithoutTimestamps");
         }
         if let Some(items) = value["items"].as_array_mut() {
             // 明确给前端下一个原生条目的位置；晚到的完成快照也不能把自动压缩推到所有回复之后。
@@ -237,6 +241,12 @@ impl Conversation {
                     });
                 }
             }
+        }
+        // 用户要求 Antigravity 与 Codex/Claude 统一在消息操作栏展示真实时间：
+        // 在检查点插槽与内部字段清理之后复用统一时间投影，自动兼容已落盘的旧托管轮次与本地转录轮次；
+        // 对不含原生时间戳的 ACP session/load 回放轮次（_agyReplayedWithoutTimestamps）明确跳过，禁止伪造时间。
+        if !skip_timestamps {
+            crate::service_history::project_message_timestamps(&mut value);
         }
         subagents::decorate_turn_with_native(&self.id, &self.native_id, &mut value);
         value
@@ -10475,5 +10485,114 @@ mod tests {
             24_000,
             "自动压缩检查点之后尚无新模型调用时，不得把上下文回退到压缩前步数"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let id = "antigravity-ts-display";
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.to_owned(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.to_owned(),
+                    native_id: "native-ts-display".to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: EnvConfig {
+                        distribution: String::new(),
+                        user: String::new(),
+                        executable: r"C:\agy\bin\agy.exe".into(),
+                    },
+                    title: "时间展示测试".to_owned(),
+                    model: "gemini-3-pro".to_owned(),
+                    effort: String::new(),
+                    permission_mode: Some("default".to_owned()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".to_owned()],
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_010_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: String::new(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    turns: vec![],
+                },
+            );
+        }
+        let conv = ag.conversation(id).await.unwrap();
+
+        // 1) 流式进行中：用户消息有 sentAtMs，流式 agentMessage 不提前投影 sentAtMs。
+        let streaming = conv.displayed_turn(&json!({
+            "id": "agy-turn-live",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_700_000_001_000u64,
+            "items": [
+                { "id": "u-live", "type": "userMessage", "sentAtMs": 1_700_000_001_000u64, "content": [{ "type": "text", "text": "你好" }] },
+                { "id": "a-live", "type": "agentMessage", "status": "inProgress", "startedAtMs": 1_700_000_002_000u64, "text": "正在回复" },
+            ]
+        }));
+        assert_eq!(streaming["items"][0]["sentAtMs"], 1_700_000_001_000u64);
+        assert_eq!(streaming["items"][0]["messageMetadata"]["editable"], false);
+        assert!(streaming["items"][1].get("sentAtMs").is_none());
+
+        // 2) 旧版已落盘托管轮次（升级前未写 item.sentAtMs）：自动从 startedAtMs / turnCompletedAtMs 恢复；async 保持隐藏。
+        let legacy_started = conv.displayed_turn(&json!({
+            "id": "agy-turn-legacy-1",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_010_000u64,
+            "turnCompletedAtMs": 1_700_000_015_000u64,
+            "items": [
+                { "id": "u-1", "type": "userMessage", "content": [{ "type": "text", "text": "旧轮次 1" }] },
+                { "id": "a-1", "type": "agentMessage", "status": "completed", "startedAtMs": 1_700_000_012_000u64, "text": "有 startedAtMs" },
+                { "id": "a-async", "type": "agentMessage", "delivery": "async", "status": "completed", "startedAtMs": 1_700_000_013_000u64, "text": "后台通知" },
+            ]
+        }));
+        assert_eq!(legacy_started["items"][0]["sentAtMs"], 1_700_000_010_000u64);
+        assert_eq!(legacy_started["items"][1]["sentAtMs"], 1_700_000_012_000u64);
+        assert!(legacy_started["items"][2].get("sentAtMs").is_none());
+
+        let legacy_turn_end = conv.displayed_turn(&json!({
+            "id": "agy-turn-legacy-2",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_020_000u64,
+            "turnCompletedAtMs": 1_700_000_026_000u64,
+            "items": [
+                { "id": "u-2", "type": "userMessage", "content": [{ "type": "text", "text": "旧轮次 2" }] },
+                { "id": "a-2", "type": "agentMessage", "status": "completed", "text": "仅有轮次完成时间" },
+            ]
+        }));
+        assert_eq!(legacy_turn_end["items"][1]["sentAtMs"], 1_700_000_026_000u64);
+
+        // 3) ACP session/load 无时间戳回放轮次：剥离内部标记且绝不投影伪造时间。
+        let replayed_turns = projection::collect_replay_turns(
+            &[
+                json!({ "sessionUpdate": "user_message", "content": { "type": "text", "text": "回放问" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "回放答" } }),
+            ],
+            1_799_999_999_000,
+        );
+        let displayed_replay = conv.displayed_turn(&replayed_turns[0]);
+        assert!(displayed_replay.get("_agyReplayedWithoutTimestamps").is_none());
+        assert!(displayed_replay["items"][0].get("sentAtMs").is_none());
+        assert!(displayed_replay["items"][1].get("sentAtMs").is_none());
     }
 }

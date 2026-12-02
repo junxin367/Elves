@@ -605,6 +605,14 @@ fn parse_transcript_jsonl_internal(
                     && !body.trim().is_empty()
                 {
                     let effective_ts = if ts_ms > 0 { ts_ms } else { env_ts };
+                    let mut user_item = json!({
+                        "type": "userMessage",
+                        "id": format!("agy-local-user-{step_index}"),
+                        "content": [{ "type": "text", "text": body }],
+                    });
+                    if effective_ts > 0 {
+                        user_item["sentAtMs"] = json!(effective_ts);
+                    }
                     turns.push(json!({
                         "id": format!("agy-local-turn-{step_index}"),
                         "status": "completed",
@@ -613,11 +621,7 @@ fn parse_transcript_jsonl_internal(
                         "turnStartedAtMs": effective_ts,
                         "turnCompletedAtMs": effective_ts,
                         "_nativeRequestTimestamps": true,
-                        "items": [{
-                            "type": "userMessage",
-                            "id": format!("agy-local-user-{step_index}"),
-                            "content": [{ "type": "text", "text": body }],
-                        }],
+                        "items": [user_item],
                     }));
                 }
             }
@@ -630,6 +634,14 @@ fn parse_transcript_jsonl_internal(
                 if user_text.is_empty() || user_text.trim() == "/compact" {
                     continue;
                 }
+                let mut user_item = json!({
+                    "type": "userMessage",
+                    "id": format!("agy-local-user-{step_index}"),
+                    "content": [{ "type": "text", "text": user_text }],
+                });
+                if ts_ms > 0 {
+                    user_item["sentAtMs"] = json!(ts_ms);
+                }
                 turns.push(json!({
                     "id": format!("agy-local-turn-{step_index}"),
                     "status": "completed",
@@ -638,11 +650,7 @@ fn parse_transcript_jsonl_internal(
                     "turnStartedAtMs": ts_ms,
                     "turnCompletedAtMs": ts_ms,
                     "_nativeRequestTimestamps": true,
-                    "items": [{
-                        "type": "userMessage",
-                        "id": format!("agy-local-user-{step_index}"),
-                        "content": [{ "type": "text", "text": user_text }],
-                    }],
+                    "items": [user_item],
                 }));
             }
             "CHECKPOINT" => {
@@ -872,12 +880,19 @@ fn parse_transcript_jsonl_internal(
                     }
                 }
                 if let Some(reply) = content {
-                    items.push(json!({
+                    // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
+                    // 仅将原生 PLANNER_RESPONSE.created_at 写入 sentAtMs，绝不写入 startedAtMs/completedAtMs，
+                    // 以免 compute_session_metrics 把历史请求开始时间误算作首 Token 延迟或生成耗时。
+                    let mut msg = json!({
                         "id": format!("agy-local-msg-{step_index}"),
                         "type": "agentMessage",
                         "text": reply,
                         "status": "completed",
-                    }));
+                    });
+                    if ts_ms > 0 {
+                        msg["sentAtMs"] = json!(ts_ms);
+                    }
+                    items.push(msg);
                 }
                 if let Some(plan) = latest_plan {
                     turn["plan"] = json!(plan);
@@ -967,6 +982,14 @@ fn parse_transcript_jsonl_internal(
                 pending_ask_batch = None;
                 let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
                 if !user_text.is_empty() {
+                    let mut user_item = json!({
+                        "type": "userMessage",
+                        "id": format!("agy-local-user-{step_index}"),
+                        "content": [{ "type": "text", "text": user_text }],
+                    });
+                    if ts_ms > 0 {
+                        user_item["sentAtMs"] = json!(ts_ms);
+                    }
                     turns.push(json!({
                         "id": format!("agy-local-turn-{step_index}"),
                         "status": "completed",
@@ -975,11 +998,7 @@ fn parse_transcript_jsonl_internal(
                         "turnStartedAtMs": ts_ms,
                         "turnCompletedAtMs": ts_ms,
                         "_nativeRequestTimestamps": true,
-                        "items": [{
-                            "type": "userMessage",
-                            "id": format!("agy-local-user-{step_index}"),
-                            "content": [{ "type": "text", "text": user_text }],
-                        }],
+                        "items": [user_item],
                     }));
                 }
             }
@@ -2507,5 +2526,106 @@ mod tests {
         );
         assert!(ask_items[1].get("questionAnswers").is_none(), "ask_question 失败后不得把同批 read_file 输出误配成答案");
         assert!(ask_items[2].get("questionAnswers").is_none(), "GENERIC content 被截断时不得生成残缺气泡");
+    }
+
+    #[test]
+    fn local_transcript_projects_native_message_timestamps_without_claiming_stream_latency() {
+        let transcript = [
+            json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "step_index": 0,
+                "created_at": "2026-12-02T01:00:00Z",
+                "content": "请检查",
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-12-02T01:00:05Z",
+                "content": "第一步检查完成",
+                "input_tokens": 100,
+                "output_tokens": 20,
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "created_at": "2026-12-02T01:00:12Z",
+                "content": "全部完成",
+                "input_tokens": 120,
+                "output_tokens": 30,
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 3,
+                "content": "无时间戳回复",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_transcript_jsonl(&transcript, "sess-ts");
+        assert_eq!(parsed.turns.len(), 1);
+        let items = parsed.turns[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+
+        let ts = |raw: &str| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let t0 = ts("2026-12-02T01:00:00Z");
+        let t1 = ts("2026-12-02T01:00:05Z");
+        let t2 = ts("2026-12-02T01:00:12Z");
+        assert_eq!(items[0]["type"], "userMessage");
+        assert_eq!(items[0]["sentAtMs"], t0);
+        assert_eq!(items[1]["type"], "agentMessage");
+        assert_eq!(items[1]["sentAtMs"], t1);
+        assert!(items[1].get("startedAtMs").is_none());
+        assert!(items[1].get("completedAtMs").is_none());
+        assert_eq!(items[2]["type"], "agentMessage");
+        assert_eq!(items[2]["sentAtMs"], t2);
+        assert!(items[3].get("sentAtMs").is_none(), "缺失 created_at 时不伪造 sentAtMs");
+
+        // 历史转录仅写 sentAtMs、不写 startedAtMs/completedAtMs，不能误触发首 Token 或生成速率指标。
+        let metrics = crate::antigravity::projection::compute_session_metrics(
+            &parsed.turns,
+            &parsed.token_usage,
+            "gemini-3-pro",
+            t2 + 10_000,
+        );
+        assert!(metrics["firstTokenMs"].is_null());
+        assert!(metrics["durationMs"].is_null());
+        assert!(metrics["tokensPerSecond"].is_null());
+        assert!(metrics["cacheObservedAtMs"].is_null());
+
+        // 子智能体 SYSTEM_MESSAGE 同样保留原生时间戳。
+        let envelope = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T01:05:00Z sender=parent-native priority=MESSAGE_PRIORITY_HIGH content=请帮我核对配置\n</SYSTEM_MESSAGE>";
+        let sub_transcript = [
+            json!({
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "step_index": 0,
+                "created_at": "2026-12-02T01:05:00Z",
+                "content": envelope,
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "created_at": "2026-12-02T01:05:08Z",
+                "content": "核对无误",
+            }),
+        ]
+        .iter()
+        .map(|row| serde_json::to_string(row).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let sub = parse_transcript_jsonl_internal(&sub_transcript, "child-native", Some("parent-native"));
+        assert_eq!(sub.turns.len(), 1);
+        assert_eq!(sub.turns[0]["items"][0]["type"], "userMessage");
+        assert_eq!(sub.turns[0]["items"][0]["sentAtMs"], ts("2026-12-02T01:05:00Z"));
+        assert_eq!(sub.turns[0]["items"][1]["type"], "agentMessage");
+        assert_eq!(sub.turns[0]["items"][1]["sentAtMs"], ts("2026-12-02T01:05:08Z"));
     }
 }
