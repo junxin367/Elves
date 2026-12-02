@@ -437,6 +437,8 @@ export function handlePromptInput(event, { preserveCanonical = false } = {}) {
     const prompt = $("#prompt");
     if (prompt?.querySelector("div,p")) {
       const selection = promptSelection(prompt), text = promptDomText(prompt);
+      // 规整浏览器生成的 <div>/<p> 块前先以当前 DOM 同步内联标签状态，防止原生剪切或删除移除 Skill/目标/定时标签后被 writePromptContent 用旧状态复活。
+      syncSelectedSkillsFromPrompt(prompt);
       writePromptContent(prompt, text);
       setPromptSelection(prompt, selection.start, selection.end, selection);
     }

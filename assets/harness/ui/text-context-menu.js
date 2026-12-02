@@ -162,7 +162,7 @@ function restoreEditableSelection(element, snapshot) {
   }
 }
 
-function dispatchInputEvent(element, inputType = "insertText") {
+function dispatchInputEvent(element, inputType = "insertText", { canonicalUpdated = false } = {}) {
   let event = null;
   if (typeof globalThis.InputEvent === "function") {
     try { event = new globalThis.InputEvent("input", { bubbles: true, inputType }); } catch {}
@@ -170,6 +170,8 @@ function dispatchInputEvent(element, inputType = "insertText") {
   if (!event && typeof globalThis.Event === "function") {
     event = new globalThis.Event("input", { bubbles: true });
   }
+  // 仅当调用方刚通过 setRangeText 同步更新了 #prompt 的规范文本时显式标注，避免 shell.js 把原生 Ctrl+X/粘贴误判为可还原规范文本。
+  if (event && canonicalUpdated) event._elvesCanonicalUpdated = true;
   if (event) element.dispatchEvent?.(event);
 }
 
@@ -203,7 +205,7 @@ function applyEditableReplacement(element, snapshot, replacement, selectionMode,
   }
   if (typeof element.setRangeText === "function" && snapshot?.supportsRange) {
     element.setRangeText(replacement, snapshot.start, snapshot.end, selectionMode);
-    dispatchInputEvent(element, inputType);
+    dispatchInputEvent(element, inputType, { canonicalUpdated: true });
     return;
   }
   const selection = globalThis.window?.getSelection?.();

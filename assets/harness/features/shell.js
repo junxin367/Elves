@@ -721,8 +721,11 @@ export function shell() {
     return await pasteComposerFromContextMenu();
   };
   $("#prompt").oninput = event => {
+    // 仅当规范文本已由前置程序化编辑（非组合态 Enter/beforeinput 换行或右键菜单 setRangeText）同步更新时才保留 promptCanonicalText；
+    // 原生 Ctrl+X 剪切（deleteByCut）、未经 onpaste 的原生粘贴及组合态原生换行均直接改写 DOM 而未更新规范文本，必须清除旧缓存，防止还原被删内容。
     handlePromptInput(event, {
-      preserveCanonical: ["insertParagraph", "insertLineBreak", "insertFromPaste", "deleteByCut"].includes(event.inputType)
+      preserveCanonical: (!event.isComposing && ["insertParagraph", "insertLineBreak"].includes(event.inputType))
+        || event._elvesCanonicalUpdated === true
     });
     // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
     warmSessionOnInput();

@@ -22470,6 +22470,203 @@ test("普通输入、换行、粘贴和输入法允许跟随末尾，撤销重�
   }
 });
 
+test("会话编辑区原生剪切快捷键（Ctrl+X）与原生粘贴不被旧规范文本还原，右键菜单程序化替换继续保留规范文本", () => {
+  const Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+  const matchSingleSelector = (node, selector) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const s = selector.trim();
+    if (s === "div" || s === "p") return node.tagName === s.toUpperCase();
+    if (s === "br[data-prompt-tail]") return node.tagName === "BR" && node.hasAttribute("data-prompt-tail");
+    if (s.startsWith(".")) return node.classList.contains(s.slice(1));
+    return false;
+  };
+  const matchesSelector = (node, selector) => selector.split(",").some(part => matchSingleSelector(node, part));
+  const walkElements = (root, fn) => {
+    for (const child of root.childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        fn(child);
+        walkElements(child, fn);
+      }
+    }
+  };
+  const makeNode = (nodeType, extra = {}) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const dataset = new Proxy({}, {
+      set(target, prop, value) {
+        target[prop] = String(value);
+        const attr = "data-" + String(prop).replace(/[A-Z]/g, ch => "-" + ch.toLowerCase());
+        attrs.set(attr, String(value));
+        return true;
+      }
+    });
+    const node = {
+      nodeType, childNodes: [], parentNode: null,
+      get firstChild() { return this.childNodes[0] || null; },
+      get lastChild() { return this.childNodes.at(-1) || null; },
+      dataset, attributes: attrs,
+      get className() { return [...classes].join(" "); },
+      set className(val) {
+        classes.clear();
+        for (const token of String(val || "").split(/\s+/).filter(Boolean)) classes.add(token);
+      },
+      classList: {
+        contains: name => classes.has(name),
+        toggle(name, force) {
+          const next = force == null ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name); else classes.delete(name);
+          return next;
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      hasAttribute(k) { return attrs.has(k); },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+        this.parentNode = null;
+      },
+      querySelector(sel) {
+        let hit = null;
+        walkElements(this, el => { if (!hit && matchesSelector(el, sel)) hit = el; });
+        return hit;
+      },
+      querySelectorAll(sel) {
+        const hits = [];
+        walkElements(this, el => { if (matchesSelector(el, sel)) hits.push(el); });
+        return hits;
+      },
+      prepend(...children) {
+        for (const child of children) { child.remove?.(); child.parentNode = this; }
+        this.childNodes.unshift(...children);
+      },
+      append(...children) {
+        for (const child of children) { child.remove?.(); child.parentNode = this; this.childNodes.push(child); }
+      },
+      replaceChildren(...children) {
+        for (const old of this.childNodes) old.parentNode = null;
+        this.childNodes = [];
+        this.append(...children);
+      },
+      ...extra
+    };
+    if (extra.className) node.className = extra.className;
+    return node;
+  };
+  let commitCount = 0;
+  const prompt = makeNode(1, {
+    isConnected: true, tagName: "DIV", nodeName: "DIV", style: {},
+    editHistory: { begin() {}, commit() { commitCount++; } }
+  });
+  const document = {
+    createTextNode: data => makeNode(3, { data, nodeName: "#text" }),
+    createElement: tag => makeNode(1, { tagName: tag.toUpperCase(), nodeName: tag.toUpperCase() }),
+    createRange: () => ({ selectNodeContents() {}, setEnd() {}, cloneContents: () => prompt, setStart() {} }),
+  };
+  const window = { getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {} }) };
+  const context = rawVm.createContext({
+    Node, document, window,
+    $: () => prompt,
+    element: (tag, className, textContent) => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (textContent != null) node.append(document.createTextNode(String(textContent)));
+      return node;
+    },
+    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null,
+    setSelectedSkills(next) { context.selectedSkills = next; },
+    setSelectedGoal(next) { context.selectedGoal = next; },
+    setSelectedScheduledAt(next) { context.selectedScheduledAt = next; },
+    rememberDraft() {}, rememberQueuedMessageEdit() {}, updateComposer() {}, setSkillIndex() {},
+    updateSkillMenu() {}, closeSkillMenu() {}, warmSessionOnInput() {},
+    icon: () => makeNode(1, { tagName: "SPAN" }),
+    goalComposerIcon: () => makeNode(1, { tagName: "SPAN" }),
+    scheduledTimeLabel: () => "10:00",
+  });
+  rawVm.runInContext(
+    sourceSection("const skillIdentity =", "function promptHasContent(") + "\n" +
+    sourceSection("function skillTokenIcon(", "function composerPrompt(") + "\n" +
+    sourceSection("function handlePromptInput(") + "\n" +
+    sourceSection('  $("#prompt").oninput = event => {', '  $("#prompt").oncompositionstart ='),
+    context
+  );
+
+  // 1) 写入规范文本（如草稿恢复、回车换行或粘贴后）再按原生 Ctrl+X 剪切部分内容，必须保留删后的新文本并提交编辑历史。
+  context.writePromptContent(prompt, "Hello world");
+  prompt.replaceChildren(document.createTextNode("Hello "));
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(context.promptDomText(prompt), "Hello ", "原生 Ctrl+X 剪切后 DOM 不得被旧规范文本还原");
+  assert.equal(context.promptPlainText(prompt), "Hello ", "原生 Ctrl+X 剪切后编辑区值应更新为剩余内容");
+  assert.equal(commitCount, 1, "原生剪切后应提交 editHistory 以便支持撤销");
+
+  // 2) 全选后按原生 Ctrl+X 剪切全部内容，编辑区必须彻底清空且不还原旧草稿。
+  context.writePromptContent(prompt, "第一行\n第二行");
+  prompt.replaceChildren();
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(context.promptDomText(prompt), "", "全选原生剪切后 DOM 应为空");
+  assert.equal(context.promptPlainText(prompt), "", "全选原生剪切后编辑区值应为空");
+
+  // 3) 跨块原生 Ctrl+X 同时删除内联 Skill、目标或定时标签且残留 <div> 块时，规整 <div> 不得用旧状态复活已删标签。
+  const skill = { name: "demo-skill", path: "/skills/demo" };
+  context.setSelectedGoal({ prompt: "goal" });
+  context.setSelectedSkills([{ ...skill, _offset: 0 }]);
+  context.writePromptContent(prompt, "alpha beta");
+  const leftoverDiv = document.createElement("div");
+  leftoverDiv.append(document.createTextNode("beta"));
+  prompt.replaceChildren(leftoverDiv);
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(context.promptPlainText(prompt), "beta", "含 <div> 的原生剪切应保留剩余文本");
+  assert.equal(prompt.querySelector("div,p"), null, "残留 <div> 应被规整为纯文本/换行节点");
+  assert.equal(context.selectedGoal, null, "被剪掉的目标标签不得复活");
+  assert.deepEqual([...context.selectedSkills], [], "被剪掉的内联 Skill 不得复活");
+  assert.equal(prompt.querySelector(".inline-goal,.inline-skill"), null, "DOM 中不得复活已删标签");
+  assert.equal(prompt.classList.contains("goal-only"), false, "目标标签删除后应移除 goal-only 状态");
+
+  context.setSelectedScheduledAt(Date.now() + 60_000);
+  context.writePromptContent(prompt, " scheduled text");
+  const leftoverP = document.createElement("p");
+  leftoverP.append(document.createTextNode("text"));
+  prompt.replaceChildren(leftoverP);
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(context.promptPlainText(prompt), "text", "含 <p> 的原生剪切应保留剩余文本");
+  assert.equal(prompt.querySelector("div,p"), null, "残留 <p> 应被规整");
+  assert.equal(context.selectedScheduledAt, null, "被剪掉的定时标签不得复活");
+  assert.equal(prompt.querySelector(".inline-scheduled"), null, "DOM 中不得复活已删定时标签");
+
+  // 4) 仅剩目标标签而正文被原生剪切清空时应标记 goal-only；剪切后末尾留有换行时应维持 <br data-prompt-tail>。
+  context.setSelectedGoal({ prompt: "goal" });
+  context.writePromptContent(prompt, "body");
+  const keptGoal = prompt.querySelector(".inline-goal");
+  prompt.replaceChildren(keptGoal);
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(prompt.classList.contains("goal-only"), true, "剪空正文仅剩目标标签时应进入 goal-only 状态");
+  context.setSelectedGoal(null);
+  context.writePromptContent(prompt, "line1\nline2");
+  const lineBreak = document.createElement("br");
+  lineBreak.dataset.promptLineBreak = "";
+  prompt.replaceChildren(document.createTextNode("line1"), lineBreak);
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
+  assert.equal(context.promptPlainText(prompt), "line1\n");
+  assert.ok(prompt.querySelector("br[data-prompt-tail]"), "原生剪切后末尾为换行时须保留尾部占位 <br>");
+
+  // 5) 绕过 onpaste 的原生单行粘贴及组合态原生换行（均未带 _elvesCanonicalUpdated）不得被旧规范文本回滚。
+  context.writePromptContent(prompt, "old");
+  prompt.replaceChildren(document.createTextNode("old+pasted"));
+  prompt.oninput({ inputType: "insertFromPaste", isTrusted: true });
+  assert.equal(context.promptPlainText(prompt), "old+pasted");
+
+  context.writePromptContent(prompt, "before");
+  const composingBr = document.createElement("br");
+  prompt.replaceChildren(document.createTextNode("before"), composingBr);
+  prompt.oninput({ inputType: "insertParagraph", isComposing: true, isTrusted: true });
+  assert.equal(context.promptPlainText(prompt), "before\n", "组合态原生 insertParagraph 不得保留过期规范文本");
+
+  // 6) 右键菜单经 setRangeText 更新规范文本后派发的合成事件（_elvesCanonicalUpdated === true）仍保留新规范文本。
+  context.writePromptContent(prompt, "line1\nline2");
+  prompt.oninput({ inputType: "deleteByCut", isTrusted: false, _elvesCanonicalUpdated: true });
+  assert.equal(context.promptPlainText(prompt), "line1\nline2");
+});
+
 test("编辑区加号保持正常前景色和交互背景，提示词优化始终使用同一个彩色图标", async () => {
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.composer-add-button\{[^}]*color:var\(--text\)/);
@@ -29589,6 +29786,16 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   await openedPopup.anchor.menuOptions[2].action();
   assert.equal(promptNode.value, "aX\nYc", "#prompt 自定义粘贴钩子应按多行规范化换行并替换原选区");
   assert.equal(promptEvents.at(-1).inputType, "insertFromPaste");
+  assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 经 setRangeText 替换后应显式标记规范文本已更新");
+  // #prompt 右键剪切：走 setRangeText 同步更新规范文本，并附带 _elvesCanonicalUpdated 标记
+  promptNode.selectionStart = 1;
+  promptNode.selectionEnd = 4;
+  clipboardCopyResult = true;
+  dispatchContext({ target: inlineSkill, clientX: 80, clientY: 520 });
+  await openedPopup.anchor.menuOptions[0].action();
+  assert.equal(promptNode.value, "ac", "#prompt 右键剪切应删除选中文本");
+  assert.equal(promptEvents.at(-1).inputType, "deleteByCut");
+  assert.equal(promptEvents.at(-1)._elvesCanonicalUpdated, true, "#prompt 右键剪切经 setRangeText 替换后应标记规范文本已更新");
   assert.equal(promptAttrs.get("aria-controls"), "skill-menu", "右键菜单不得覆盖 #prompt 原有 aria-controls");
   disposeTextMenu();
 
