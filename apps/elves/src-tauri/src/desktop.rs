@@ -32,29 +32,28 @@ enum DevtoolsDebugState {
 }
 
 impl DevtoolsDebugState {
-    fn port(&self) -> Option<u16> {
-        match *self {
-            Self::Disabled => None,
-            Self::Probing { port } | Self::Ready { port, .. } | Self::Failed { port, .. } => {
-                Some(port)
-            }
-        }
-    }
-
     fn status_bar_badge(&self) -> Option<app_bar::BarStatus> {
         match self {
             Self::Disabled => None,
             Self::Probing { port } => Some(app_bar::BarStatus {
                 tone: app_bar::BarStatusTone::Warning,
                 text: format!("AI 调试 · 检测中 127.0.0.1:{port}"),
+                action_id: None,
             }),
             Self::Ready { port, .. } => Some(app_bar::BarStatus {
                 tone: app_bar::BarStatusTone::Warning,
                 text: format!("AI 调试 · 127.0.0.1:{port}"),
+                action_id: Some("help_copy_ai_devtools_url".into()),
+            }),
+            Self::Failed { port: 0, .. } => Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Error,
+                text: "AI 调试未就绪".into(),
+                action_id: Some("help_inspect_ai_devtools_error".into()),
             }),
             Self::Failed { port, .. } => Some(app_bar::BarStatus {
                 tone: app_bar::BarStatusTone::Error,
                 text: format!("AI 调试端口未就绪（127.0.0.1:{port}）"),
+                action_id: Some("help_inspect_ai_devtools_error".into()),
             }),
         }
     }
@@ -106,7 +105,6 @@ unsafe impl Sync for SharedWebviewEnvironment {}
 const LIFECYCLE_RUNNING: u8 = 0;
 const LIFECYCLE_QUITTING: u8 = 1;
 const LIFECYCLE_INSTALLER_CLOSING: u8 = 2;
-const LIFECYCLE_RELAUNCHING: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallerCloseTransition {
@@ -115,9 +113,8 @@ enum InstallerCloseTransition {
     BlockedByQuit,
 }
 
-/// 桌面客户端退出生命周期状态机：严格互斥常规退出（`quit_app`）、安装器先关客户端退出
-/// （`begin_installer_client_close`）与切换 AI 远程调试重启界面（`begin_relaunch`），
-/// 并支持解绑失败回滚与重复安装消息幂等响应。
+/// 桌面客户端退出生命周期状态机：严格互斥常规退出（`quit_app`）与安装器先关客户端退出
+/// （`begin_installer_client_close`），并支持解绑失败回滚与重复安装消息幂等响应。
 struct LifecycleState(AtomicU8);
 
 impl LifecycleState {
@@ -138,26 +135,6 @@ impl LifecycleState {
                 Ordering::Acquire,
             )
             .is_ok()
-    }
-
-    fn begin_relaunch(&self) -> bool {
-        self.0
-            .compare_exchange(
-                LIFECYCLE_RUNNING,
-                LIFECYCLE_RELAUNCHING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn rollback_relaunch(&self) {
-        let _ = self.0.compare_exchange(
-            LIFECYCLE_RELAUNCHING,
-            LIFECYCLE_RUNNING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
     }
 
     fn begin_installer_close(&self) -> InstallerCloseTransition {
@@ -189,6 +166,13 @@ struct ClientState {
     home: Mutex<Option<Url>>,
     // 仅本次会话生效的本机回环 WebView2 CDP 调试状态（默认 Disabled，不持久化）。
     devtools_debug_state: Mutex<DevtoolsDebugState>,
+    // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且内部与对外端口均不固定。
+    // 启动时由系统分配的 WebView2 内部随机回环 CDP 端口（仅进程内反代访问，不对外展示也不落盘）。
+    internal_cdp_port: Option<u16>,
+    // 仅在 AI 远程调试开启期间存活的对外回环反代句柄；关闭或退出时立即停听并切断所有活跃连接。
+    devtools_proxy: Mutex<Option<crate::devtools_debug::DevtoolsProxyHandle>>,
+    // 单调递增热切换代次：关闭或重新开启时立即令旧在途探活失效，避免陈旧结果回写状态或端点文件。
+    devtools_session_seq: AtomicU64,
     devtools_copy_feedback_seq: AtomicU64,
     // Windows WebView2 要求共用同一用户数据目录的 WebView 复用同一 Environment；
     // 独立会话窗口沿用主窗口环境及登录 profile。独立窗口无响应的实测根因是原生顶栏跨线程创建，
@@ -1170,43 +1154,16 @@ fn build_file_menu_spec(ready: bool) -> crate::app_menu::PopupMenuSpec {
     }
 }
 
-/// 构造用户确认的方案 1「帮助」菜单结构（2026-12-02）：
+/// 构造用户确认的「帮助」菜单结构（2026-12-02）：
 /// - 去除与 DevTools / 关于页重复的「Harness 诊断快照」「打开项目地址」（保留控制台诊断桥接与关于页项目主页链接）；
 /// - 主列表恒定为 3 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、关于 Elves）；
-/// - 仅开启 AI 远程调试时在顶部插入无歧义只读状态条，独立按钮按探活真实结果提供「复制」或「查看原因」。
+/// - 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加顶部状态条或额外菜单项，
+///   由 36px 顶栏「帮助」右侧状态区直接展示并支持点击即复制（失败态点击查看原因），同时开启就绪后自动复制。
 fn build_help_menu_spec(
     debug_state: &DevtoolsDebugState,
     exiting: bool,
 ) -> crate::app_menu::PopupMenuSpec {
-    use crate::app_menu::{MenuEntry, MenuIcon, PopupMenuSpec, StatusStripSpec, StripActionSpec};
-
-    let status_strip = match debug_state {
-        DevtoolsDebugState::Disabled => None,
-        DevtoolsDebugState::Probing { port } => Some(StatusStripSpec {
-            tone: app_bar::BarStatusTone::Warning,
-            label: format!("检测中 127.0.0.1:{port}…"),
-            monospace: true,
-            action: None,
-        }),
-        DevtoolsDebugState::Ready { port, .. } => Some(StatusStripSpec {
-            tone: app_bar::BarStatusTone::Warning,
-            label: format!("127.0.0.1:{port}"),
-            monospace: true,
-            action: Some(StripActionSpec {
-                id: "help_copy_ai_devtools_url".into(),
-                label: "复制".into(),
-            }),
-        }),
-        DevtoolsDebugState::Failed { .. } => Some(StatusStripSpec {
-            tone: app_bar::BarStatusTone::Error,
-            label: "端口未就绪".into(),
-            monospace: false,
-            action: Some(StripActionSpec {
-                id: "help_inspect_ai_devtools_error".into(),
-                label: "查看原因".into(),
-            }),
-        }),
-    };
+    use crate::app_menu::{MenuEntry, MenuIcon, PopupMenuSpec};
 
     let debug_toggle_item = if matches!(debug_state, DevtoolsDebugState::Disabled) {
         MenuEntry::Item {
@@ -1218,11 +1175,12 @@ fn build_help_menu_spec(
             enabled: !exiting,
         }
     } else {
+        // 用户要求（2026-12-02）：关闭 AI 远程调试经进程内反代热切换即时生效，不重启界面，不再显示“重启界面”尾标。
         MenuEntry::Item {
             id: "help_disable_ai_devtools".into(),
             icon: MenuIcon::Power,
             label: "关闭 AI 远程调试".into(),
-            tail: Some("重启界面".into()),
+            tail: None,
             tail_monospace: false,
             enabled: !exiting,
         }
@@ -1230,7 +1188,7 @@ fn build_help_menu_spec(
 
     PopupMenuSpec {
         width_logical: 248.0,
-        status_strip,
+        status_strip: None,
         entries: vec![
             MenuEntry::Item {
                 id: "help_devtools".into(),
@@ -1610,7 +1568,7 @@ fn begin_installer_client_close(app: &tauri::AppHandle) -> bool {
         state.lifecycle.rollback_installer_close();
         return false;
     }
-    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+    shutdown_ai_devtools_for_exit(app);
     hide_and_close_client_windows(app);
     let exit_app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1693,7 +1651,7 @@ fn quit_app(app: &tauri::AppHandle) {
     if !state.lifecycle.begin_quit() {
         return;
     }
-    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+    shutdown_ai_devtools_for_exit(app);
     // 先关闭并隐藏所有客户端窗口再停止服务端，避免退出等待期间客户端界面先变成连接失败。
     hide_and_close_client_windows(app);
     if elves_harness::owns_service() {
@@ -1720,92 +1678,340 @@ fn quit_app(app: &tauri::AppHandle) {
     }
 }
 
-/// 切换本次运行态 WebView2 AI 远程调试（仅重启前端窗口，不中断后台 `--harness-service` 正在运行的会话）。
-/// 流程：互斥状态锁 → 可逆清除 `OWNED_SERVICE_JOB` 保护后台 → 拉起带 `--wait-for-pid`（开启态附 `--remote-debugging-port=auto`）
-/// 的新客户端进程 → 成功则提交解绑并退出旧界面，失败则完整回滚 `KILL_ON_JOB_CLOSE` 与生命周期状态。
-fn relaunch_client_for_devtools(app: &tauri::AppHandle, enable: bool) {
-    use std::process::Stdio;
-
+/// 零重启热开启本次运行态 WebView2 AI 远程调试（不重启前端窗口、不刷新页面、不中断任何后台会话）。
+/// 用户要求（2026-12-02）：采用方案 A，启动时 WebView2 已绑定操作系统分配的内部随机回环 CDP 端口；
+/// 开启时按需启动进程内回环反向代理（默认 `127.0.0.1:0` 动态分配空闲对外端口，避免端口固定占用冲突），
+/// 探活核对 `/json/version` 与 `/json/list` 归属 Elves 后原子写入 `~/.elves/devtools-endpoint.json`。
+fn enable_ai_devtools(
+    app: &tauri::AppHandle,
+    spec: crate::devtools_debug::RemoteDebuggingPortArg,
+) {
     let state = app.state::<ClientState>();
-    if !state.lifecycle.begin_relaunch() {
+    if state.lifecycle.is_exiting() {
         return;
     }
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            state.lifecycle.rollback_relaunch();
-            if let Some(window) = app.get_window(WINDOW_LABEL) {
-                report_native_error(&window, &format!("无法定位 Elves 程序路径：{error}"));
-            }
-            return;
+    let seq = state
+        .devtools_session_seq
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    if let Some(old_proxy) = state.devtools_proxy.lock().unwrap().take() {
+        // 显式指定与旧代理相同的固定端口时，短暂等待旧监听套接字释放后再重绑，避免偶发 AddrInUse。
+        if spec.bind_port() == Some(old_proxy.port()) {
+            old_proxy.shutdown_and_wait(std::time::Duration::from_millis(200));
+        } else {
+            old_proxy.shutdown();
         }
+    }
+
+    let Some(internal_port) = state.internal_cdp_port else {
+        let failed_port = spec.bind_port().unwrap_or(0);
+        let reason = "启动时未能分配内部 WebView2 调试回环端口，无法在当前会话开启 AI 远程调试。".to_owned();
+        {
+            let mut debug_state = state.devtools_debug_state.lock().unwrap();
+            *debug_state = DevtoolsDebugState::Failed {
+                port: failed_port,
+                reason: reason.clone(),
+            };
+            crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+        }
+        sync_devtools_debug_ui(app);
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "elves.devtools_debug_bind_failed",
+            serde_json::json!({
+                "port": failed_port,
+                "message": reason,
+            }),
+        );
+        return;
     };
-    if !elves_harness::prepare_relaunch_service_detach() {
-        state.lifecycle.rollback_relaunch();
-        if let Some(window) = app.get_window(WINDOW_LABEL) {
-            report_native_error(
-                &window,
-                "无法解除后台 Harness 作业绑定，为避免中断运行中的会话，本次未重启界面。",
-            );
+
+    let (proxy_handle, server_fut) =
+        match crate::devtools_debug::bind_devtools_proxy(spec.bind_port(), internal_port) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let failed_port = spec.bind_port().unwrap_or(0);
+                let reason = format!("{error:#}");
+                {
+                    let mut debug_state = state.devtools_debug_state.lock().unwrap();
+                    *debug_state = DevtoolsDebugState::Failed {
+                        port: failed_port,
+                        reason: reason.clone(),
+                    };
+                    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+                }
+                sync_devtools_debug_ui(app);
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "elves.devtools_debug_bind_failed",
+                    serde_json::json!({
+                        "port": failed_port,
+                        "message": reason,
+                    }),
+                );
+                return;
+            }
+        };
+
+    let external_port = proxy_handle.port();
+    *state.devtools_proxy.lock().unwrap() = Some(proxy_handle);
+    tauri::async_runtime::spawn(server_fut);
+    {
+        let mut debug_state = state.devtools_debug_state.lock().unwrap();
+        *debug_state = DevtoolsDebugState::Probing {
+            port: external_port,
+        };
+        crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+    }
+    sync_devtools_debug_ui(app);
+    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+        "elves.devtools_debug_enabled",
+        serde_json::json!({
+            "port": external_port,
+            "portMode": match spec {
+                crate::devtools_debug::RemoteDebuggingPortArg::Auto => "ephemeral",
+                crate::devtools_debug::RemoteDebuggingPortArg::Fixed(_) => "fixed",
+            },
+            "restarted": false,
+            "pid": std::process::id(),
+        }),
+    );
+
+    let data_dir = state.directory.clone();
+    let probe_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let cancel_app = probe_app.clone();
+        let is_cancelled = move || {
+            let s = cancel_app.state::<ClientState>();
+            s.lifecycle.is_exiting() || s.devtools_session_seq.load(Ordering::Acquire) != seq
+        };
+        match crate::devtools_debug::probe_devtools_endpoint(external_port, data_dir, is_cancelled)
+            .await
+        {
+            Ok(endpoint) => {
+                let state = probe_app.state::<ClientState>();
+                let commit_result = {
+                    let mut debug_state = state.devtools_debug_state.lock().unwrap();
+                    if state.lifecycle.is_exiting()
+                        || state.devtools_session_seq.load(Ordering::Acquire) != seq
+                    {
+                        return;
+                    }
+                    match crate::devtools_debug::write_endpoint(&endpoint) {
+                        Ok(()) => {
+                            *debug_state = DevtoolsDebugState::Ready {
+                                port: endpoint.port,
+                                browser_url: endpoint.browser_url.clone(),
+                            };
+                            Ok(())
+                        }
+                        Err(write_err) => {
+                            let reason = format!("写入调试端点文件失败：{write_err:#}");
+                            *debug_state = DevtoolsDebugState::Failed {
+                                port: external_port,
+                                reason: reason.clone(),
+                            };
+                            Err(reason)
+                        }
+                    }
+                };
+                match commit_result {
+                    Ok(()) => {
+                        // 在主线程统一应用最新状态并执行自动复制，避免 tokio 线程捕获过期快照造成顶栏乱序。
+                        // 用户要求（2026-12-02）：开启 AI 远程调试就绪后自动复制调试地址到剪贴板，
+                        // 并支持点击顶栏右侧状态区随时再次复制；自动复制若遇剪贴板暂被占用则静默降级不弹报错框。
+                        let ui_app = probe_app.clone();
+                        let auto_copy_port = endpoint.port;
+                        let auto_copy_url = endpoint.browser_url.clone();
+                        let _ = probe_app.run_on_main_thread(move || {
+                            let state = ui_app.state::<ClientState>();
+                            if state.lifecycle.is_exiting()
+                                || state.devtools_session_seq.load(Ordering::Acquire) != seq
+                            {
+                                return;
+                            }
+                            sync_devtools_debug_ui_on_main_thread(&ui_app);
+                            copy_ai_devtools_url(
+                                &ui_app,
+                                auto_copy_port,
+                                &auto_copy_url,
+                                Some(seq),
+                                true,
+                            );
+                        });
+                        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                            "elves.devtools_debug_ready",
+                            serde_json::json!({
+                                "port": endpoint.port,
+                                "browserUrl": endpoint.browser_url,
+                                "browser": endpoint.browser,
+                            }),
+                        );
+                    }
+                    Err(reason) => {
+                        sync_devtools_debug_ui(&probe_app);
+                        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                            "elves.devtools_debug_probe_failed",
+                            serde_json::json!({
+                                "port": external_port,
+                                "message": reason,
+                            }),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let state = probe_app.state::<ClientState>();
+                let reason = format!("{error:#}");
+                {
+                    let mut debug_state = state.devtools_debug_state.lock().unwrap();
+                    if state.lifecycle.is_exiting()
+                        || state.devtools_session_seq.load(Ordering::Acquire) != seq
+                    {
+                        return;
+                    }
+                    *debug_state = DevtoolsDebugState::Failed {
+                        port: external_port,
+                        reason: reason.clone(),
+                    };
+                }
+                sync_devtools_debug_ui(&probe_app);
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "elves.devtools_debug_probe_failed",
+                    serde_json::json!({
+                        "port": external_port,
+                        "message": reason,
+                    }),
+                );
+            }
         }
+    });
+}
+
+/// 零重启热关闭本次运行态 AI 远程调试：立即取消在途探活、停听对外回环代理、
+/// 断开所有活跃调试连接、清理归属本进程的 `devtools-endpoint.json` 并还原顶栏与窗口标题。
+fn disable_ai_devtools(app: &tauri::AppHandle) {
+    let state = app.state::<ClientState>();
+    if state.lifecycle.is_exiting() {
         return;
     }
-    let current_pid = std::process::id();
-    let mut cmd = elves_core::process::hidden_command(&executable);
-    cmd.arg(format!(
-        "{}={current_pid}",
-        crate::devtools_debug::ARG_WAIT_FOR_PID
-    ));
-    if enable {
-        // 交由新进程在初始化 WebView2 前实时挑选空闲回环端口，消除跨进程重启窗口的端口 TOCTOU 竞争。
-        cmd.arg(format!(
-            "{}=auto",
-            crate::devtools_debug::ARG_REMOTE_DEBUGGING_PORT
-        ));
+    let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
+        proxy_handle.shutdown();
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(child) => {
-            elves_harness::commit_relaunch_service_detach();
-            crate::devtools_debug::cleanup_endpoint_for_pid(current_pid);
-            let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                "elves.devtools_debug_relaunch",
-                serde_json::json!({
-                    "enable": enable,
-                    "portMode": if enable { "auto" } else { "disabled" },
-                    "oldPid": current_pid,
-                    "newPid": child.id(),
+    {
+        let mut debug_state = state.devtools_debug_state.lock().unwrap();
+        *debug_state = DevtoolsDebugState::Disabled;
+        crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+    }
+    sync_devtools_debug_ui(app);
+    let _ = elves_core::diagnostic_log::append_diagnostic_log(
+        "elves.devtools_debug_disabled",
+        serde_json::json!({
+            "restarted": false,
+            "pid": std::process::id(),
+        }),
+    );
+}
+
+/// 进程退出路径统一回收对外回环代理与调试端点文件。
+fn shutdown_ai_devtools_for_exit(app: &tauri::AppHandle) {
+    let state = app.state::<ClientState>();
+    let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
+        proxy_handle.shutdown();
+    }
+    let mut debug_state = state.devtools_debug_state.lock().unwrap();
+    *debug_state = DevtoolsDebugState::Disabled;
+    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+}
+
+/// 将 AI 远程调试地址写入系统剪贴板，并在 36px 顶栏短暂显示 1.5s 绿色“已复制”反馈后恢复。
+/// - `silent_on_error = true`：用于开启就绪时的自动复制，剪贴板暂被占用时仅写诊断日志不弹错误框；
+/// - `silent_on_error = false`：用于用户主动点击顶栏右侧状态区复制，失败时明确弹出错误提示。
+fn copy_ai_devtools_url(
+    app: &tauri::AppHandle,
+    port: u16,
+    browser_url: &str,
+    expected_session_seq: Option<u64>,
+    silent_on_error: bool,
+) {
+    let state = app.state::<ClientState>();
+    if state.lifecycle.is_exiting() {
+        return;
+    }
+    if let Some(expected) = expected_session_seq
+        && state.devtools_session_seq.load(Ordering::Acquire) != expected
+    {
+        return;
+    }
+    let Some(window) = app.get_window(WINDOW_LABEL) else {
+        return;
+    };
+    let owner_hwnd = window.hwnd().map_or(0isize, |h| h.0 as isize);
+    match crate::devtools_debug::copy_text_to_clipboard(owner_hwnd, browser_url) {
+        Ok(()) => {
+            let feedback_seq = state
+                .devtools_copy_feedback_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let _ = app_bar::set_status(
+                &window,
+                Some(app_bar::BarStatus {
+                    tone: app_bar::BarStatusTone::Success,
+                    text: format!("已复制 127.0.0.1:{port}"),
+                    action_id: Some("help_copy_ai_devtools_url".into()),
                 }),
             );
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
-            }
-            hide_and_close_client_windows(app);
-            app.exit(0);
+            let restore_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let ui_app = restore_app.clone();
+                let _ = restore_app.run_on_main_thread(move || {
+                    let state = ui_app.state::<ClientState>();
+                    if state.devtools_copy_feedback_seq.load(Ordering::Acquire) == feedback_seq
+                        && !state.lifecycle.is_exiting()
+                    {
+                        sync_devtools_debug_ui_on_main_thread(&ui_app);
+                    }
+                });
+            });
         }
         Err(error) => {
-            elves_harness::rollback_relaunch_service_detach();
-            state.lifecycle.rollback_relaunch();
-            if let Some(window) = app.get_window(WINDOW_LABEL) {
-                report_native_error(&window, &format!("重启 Elves 界面失败：{error}"));
+            if silent_on_error {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "elves.devtools_debug_auto_copy_failed",
+                    serde_json::json!({
+                        "port": port,
+                        "message": format!("{error:#}"),
+                    }),
+                );
+            } else {
+                report_native_error(&window, &format!("复制 AI 调试地址失败：{error:#}"));
             }
         }
     }
 }
 
-fn sync_devtools_debug_ui(app: &tauri::AppHandle) {
-    let snapshot = app
-        .state::<ClientState>()
-        .devtools_debug_state
-        .lock()
-        .unwrap()
-        .clone();
+fn sync_devtools_debug_ui_on_main_thread(app: &tauri::AppHandle) {
+    let state = app.state::<ClientState>();
+    if state.lifecycle.is_exiting() {
+        return;
+    }
+    let snapshot = state.devtools_debug_state.lock().unwrap().clone();
     if let Some(window) = app.get_window(WINDOW_LABEL) {
         let _ = window.set_title(&snapshot.os_window_title());
         let _ = app_bar::set_status(&window, snapshot.status_bar_badge());
     }
+}
+
+/// 始终在主线程读取最新 `DevtoolsDebugState` 并同步顶栏与窗口标题，防止后台线程持有陈旧快照造成跨线程乱序覆盖。
+fn sync_devtools_debug_ui(app: &tauri::AppHandle) {
+    let ui_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        sync_devtools_debug_ui_on_main_thread(&ui_app);
+    });
 }
 
 fn handle_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
@@ -1822,43 +2028,16 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
                 report_native_error(&window, &format!("无法打开开发者工具：{error}"));
             }
         }
-        "help_enable_ai_devtools" => relaunch_client_for_devtools(app, true),
-        "help_disable_ai_devtools" => relaunch_client_for_devtools(app, false),
+        "help_enable_ai_devtools" => {
+            enable_ai_devtools(app, crate::devtools_debug::RemoteDebuggingPortArg::Auto);
+        }
+        "help_disable_ai_devtools" => disable_ai_devtools(app),
         "help_copy_ai_devtools_url" => {
             let state = app.state::<ClientState>();
+            let seq = state.devtools_session_seq.load(Ordering::Acquire);
             let debug_state = state.devtools_debug_state.lock().unwrap().clone();
-            if let DevtoolsDebugState::Ready { port, browser_url } = debug_state
-                && let Some(window) = app.get_window(WINDOW_LABEL)
-            {
-                let owner_hwnd = window.hwnd().map_or(0isize, |h| h.0 as isize);
-                match crate::devtools_debug::copy_text_to_clipboard(owner_hwnd, &browser_url) {
-                    Ok(()) => {
-                        let seq = state
-                            .devtools_copy_feedback_seq
-                            .fetch_add(1, Ordering::AcqRel)
-                            .wrapping_add(1);
-                        let _ = app_bar::set_status(
-                            &window,
-                            Some(app_bar::BarStatus {
-                                tone: app_bar::BarStatusTone::Success,
-                                text: format!("已复制 127.0.0.1:{port}"),
-                            }),
-                        );
-                        let restore_app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                            let state = restore_app.state::<ClientState>();
-                            if state.devtools_copy_feedback_seq.load(Ordering::Acquire) == seq
-                                && !state.lifecycle.is_exiting()
-                            {
-                                sync_devtools_debug_ui(&restore_app);
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        report_native_error(&window, &format!("复制 AI 调试地址失败：{error:#}"));
-                    }
-                }
+            if let DevtoolsDebugState::Ready { port, browser_url } = debug_state {
+                copy_ai_devtools_url(app, port, &browser_url, Some(seq), false);
             }
         }
         "help_inspect_ai_devtools_error" => {
@@ -1871,12 +2050,16 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
             if let DevtoolsDebugState::Failed { port, reason } = debug_state
                 && let Some(window) = app.get_window(WINDOW_LABEL)
             {
-                report_native_error(
-                    &window,
-                    &format!(
-                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请检查端口是否被占用，或点击「帮助 → 关闭 AI 远程调试」切回正常模式。"
-                    ),
-                );
+                let detail = if port == 0 {
+                    format!(
+                        "AI 远程调试未就绪：\n\n{reason}\n\n请点击「帮助 → 关闭 AI 远程调试」切回正常模式后重试。"
+                    )
+                } else {
+                    format!(
+                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请点击「帮助 → 关闭 AI 远程调试」切回正常模式，或重新开启以由系统动态分配空闲回环端口。"
+                    )
+                };
+                report_native_error(&window, &detail);
             }
         }
         "help_about" => {
@@ -2172,11 +2355,13 @@ fn create_client_window(
         if let Some(environment) = env {
             // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
             content_builder = content_builder.with_environment(environment);
-        } else if main && let Some(port) = debug_state.port() {
-            // 仅在显式开启本次 AI 远程调试时附加回环 CDP 端口，同时显式保留 Wry 默认禁用项；
+        } else if main && let Some(internal_port) = state.internal_cdp_port {
+            // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且调试端口不能固定。
+            // 主窗口 WebView2 启动时始终使用系统动态分配的内部回环 CDP 端口（保留 Wry 默认禁用项，
+            // 不传 `--remote-allow-origins=*`）；对外代理默认关闭，待用户在「帮助」菜单开启后按需转发。
             // 独立会话窗口复用主窗口 Environment，天然纳入同一 CDP 目标列表。
             content_builder = content_builder.additional_browser_args(
-                &crate::devtools_debug::webview_additional_browser_args(port),
+                &crate::devtools_debug::webview_additional_browser_args(internal_port),
             );
         }
         if main {
@@ -2186,7 +2371,7 @@ fn create_client_window(
         content_builder
     };
     let content = if main && environment.is_none() {
-        // 切换 AI 远程调试重启界面后，旧 msedgewebview2.exe 可能存在短暂目录释放尾迹（触发 0x8007139F）；
+        // 快速关闭重开或升级后，旧 msedgewebview2.exe 可能存在短暂目录释放尾迹（触发 0x8007139F）；
         // 主窗口对共享 UserDataFolder 初始化提供有界重试，避免偶发启动报错。
         let retry_delays_ms = [300u64, 600, 1000];
         let mut attempt = 0usize;
@@ -2298,51 +2483,71 @@ fn create_client_window(
 pub fn run(
     remote_debugging_port_spec: Option<crate::devtools_debug::RemoteDebuggingPortArg>,
 ) -> anyhow::Result<()> {
-    let devtools_debug_port = match remote_debugging_port_spec {
-        Some(spec) => Some(spec.resolve()?),
-        None => None,
-    };
+    // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且调试端口不能固定。
+    // 启动时向系统申请一个不与 CLI 显式端口冲突的内部随机回环端口供 WebView2 使用；
+    // 若系统回环端口分配异常，不影响正常打开工作区，仅在用户主动开启 AI 远程调试时报错提示。
+    let internal_cdp_port =
+        match crate::devtools_debug::pick_ephemeral_loopback_port_excluding(
+            remote_debugging_port_spec.and_then(|spec| spec.bind_port()),
+        ) {
+            Ok(port) => Some(port),
+            Err(error) => {
+                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                    "elves.devtools_internal_port_failed",
+                    serde_json::json!({ "message": format!("{error:#}") }),
+                );
+                None
+            }
+        };
     let app = tauri::Builder::default()
         // 用户要求再次启动唤回托盘中的同一窗口，不额外创建客户端进程或连接；
-        // 若二次启动显式传入 `--remote-debugging-port`，明确弹出提示避免参数无声失效。
+        // 若二次启动显式传入 `--remote-debugging-port`，未开启时直接零重启热开启，已开启且指定不同固定端口时明确提示。
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             show_window(app);
             if let Some(raw_port) =
                 crate::devtools_debug::extract_raw_remote_debugging_port_arg(&args)
             {
-                let current_state = app
-                    .state::<ClientState>()
-                    .devtools_debug_state
-                    .lock()
-                    .unwrap()
-                    .clone();
-                let arg_label = if raw_port.is_empty() {
-                    "--remote-debugging-port".to_owned()
-                } else {
-                    format!("--remote-debugging-port={raw_port}")
-                };
-                let message = match current_state {
-                    DevtoolsDebugState::Disabled => format!(
-                        "Elves 已在运行（未开启 AI 远程调试），命令行参数 {arg_label} 未生效。\n\n如需在不中断后台会话的前提下开启，请点击主窗口顶栏「帮助 → 开启 AI 远程调试」。"
-                    ),
-                    DevtoolsDebugState::Ready { port, .. }
-                    | DevtoolsDebugState::Probing { port } => {
-                        if raw_port == port.to_string() {
-                            format!("Elves 已在运行，且 AI 远程调试已开启于 127.0.0.1:{port}。")
-                        } else {
-                            format!(
-                                "Elves 已在运行并已开启 AI 远程调试（当前端口 127.0.0.1:{port}），新的命令行参数 {arg_label} 未生效。"
-                            )
+                match crate::devtools_debug::parse_remote_debugging_port_spec(&args) {
+                    Err(error) => {
+                        let notify_app = app.clone();
+                        let message = format!("AI 远程调试命令行参数无效：{error}");
+                        tauri::async_runtime::spawn(async move {
+                            let _ = native_message(&notify_app, message, false).await;
+                        });
+                    }
+                    Ok(Some(spec)) => {
+                        let current_state = app
+                            .state::<ClientState>()
+                            .devtools_debug_state
+                            .lock()
+                            .unwrap()
+                            .clone();
+                        match current_state {
+                            DevtoolsDebugState::Disabled | DevtoolsDebugState::Failed { .. } => {
+                                enable_ai_devtools(app, spec);
+                            }
+                            DevtoolsDebugState::Ready { port, .. }
+                            | DevtoolsDebugState::Probing { port } => {
+                                let different_fixed_port = matches!(
+                                    spec,
+                                    crate::devtools_debug::RemoteDebuggingPortArg::Fixed(req)
+                                        if req != port
+                                );
+                                if different_fixed_port {
+                                    let arg_label = format!("--remote-debugging-port={raw_port}");
+                                    let message = format!(
+                                        "Elves 已在运行并已开启 AI 远程调试（当前端口 127.0.0.1:{port}），新的命令行参数 {arg_label} 未切换端口。\n\n如需改用其他端口，请先点击主窗口顶栏「帮助 → 关闭 AI 远程调试」后再重试。"
+                                    );
+                                    let notify_app = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = native_message(&notify_app, message, false).await;
+                                    });
+                                }
+                            }
                         }
                     }
-                    DevtoolsDebugState::Failed { port, .. } => format!(
-                        "Elves 已在运行（AI 远程调试端口 127.0.0.1:{port} 当前未就绪），新的命令行参数 {arg_label} 未生效。\n\n请先通过顶栏「帮助 → 关闭 AI 远程调试」切回正常模式后再重试。"
-                    ),
-                };
-                let notify_app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = native_message(&notify_app, message, false).await;
-                });
+                    Ok(None) => {}
+                }
             }
         }))
         .invoke_handler(tauri::generate_handler![
@@ -2366,21 +2571,18 @@ pub fn run(
             // 旧版 `%LOCALAPPDATA%\com.codexelves.remote` 或 `com.elves.app`；旧数据由安装包阶段单向同步。
             let directory = crate::devtools_debug::resolve_desktop_data_dir()?;
             std::fs::create_dir_all(&directory)?;
-            if devtools_debug_port.is_none() {
-                // 常规无调试模式启动时清理可能残留的旧调试端点文件，防止 AI 读到过期端口。
-                crate::devtools_debug::cleanup_stale_endpoint();
-            }
+            // 启动时先清理上次异常退出可能残留的旧调试端点文件，防止 AI 读到过期端口。
+            crate::devtools_debug::cleanup_stale_endpoint();
             let settings = settings::load(&directory.join("settings.json"))?;
             let cache = ResourceCache::new(directory.join("web-resources"))?;
-            let initial_debug_state = match devtools_debug_port {
-                Some(port) => DevtoolsDebugState::Probing { port },
-                None => DevtoolsDebugState::Disabled,
-            };
             app.manage(ClientState {
                 directory: directory.clone(),
                 settings: Mutex::new(settings.clone()),
                 home: Mutex::new(None),
-                devtools_debug_state: Mutex::new(initial_debug_state),
+                devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),
+                internal_cdp_port,
+                devtools_proxy: Mutex::new(None),
+                devtools_session_seq: AtomicU64::new(0),
                 devtools_copy_feedback_seq: AtomicU64::new(0),
                 webview_environment: Mutex::new(None),
                 lifecycle: LifecycleState::new(),
@@ -2403,61 +2605,8 @@ pub fn run(
             // 用户要求独立程序不显示“连接”“窗口”菜单栏；连接恢复、刷新和退出统一保留在托盘。
             install_tray(app)?;
             restore_window(&window, &settings)?;
-            if let Some(port) = devtools_debug_port {
-                let data_dir = directory.clone();
-                let probe_app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let exit_check_app = probe_app.clone();
-                    match crate::devtools_debug::probe_and_write_endpoint(
-                        port,
-                        data_dir,
-                        move || exit_check_app.state::<ClientState>().lifecycle.is_exiting(),
-                    )
-                    .await
-                    {
-                        Ok(endpoint) => {
-                            let state = probe_app.state::<ClientState>();
-                            if state.lifecycle.is_exiting() {
-                                crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
-                                return;
-                            }
-                            *state.devtools_debug_state.lock().unwrap() =
-                                DevtoolsDebugState::Ready {
-                                    port: endpoint.port,
-                                    browser_url: endpoint.browser_url.clone(),
-                                };
-                            sync_devtools_debug_ui(&probe_app);
-                            let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                                "elves.devtools_debug_ready",
-                                serde_json::json!({
-                                    "port": endpoint.port,
-                                    "browserUrl": endpoint.browser_url,
-                                    "browser": endpoint.browser,
-                                }),
-                            );
-                        }
-                        Err(error) => {
-                            let state = probe_app.state::<ClientState>();
-                            if state.lifecycle.is_exiting() {
-                                return;
-                            }
-                            let reason = format!("{error:#}");
-                            *state.devtools_debug_state.lock().unwrap() =
-                                DevtoolsDebugState::Failed {
-                                    port,
-                                    reason: reason.clone(),
-                                };
-                            sync_devtools_debug_ui(&probe_app);
-                            let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                                "elves.devtools_debug_probe_failed",
-                                serde_json::json!({
-                                    "port": port,
-                                    "message": reason,
-                                }),
-                            );
-                        }
-                    }
-                });
+            if let Some(spec) = remote_debugging_port_spec {
+                enable_ai_devtools(app.handle(), spec);
             }
             let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2468,7 +2617,7 @@ pub fn run(
         .build(tauri::generate_context!())?;
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-            crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+            shutdown_ai_devtools_for_exit(app);
             if let Some(window) = app.get_window(WINDOW_LABEL) {
                 remember_window(&window, true);
             }
@@ -2623,42 +2772,32 @@ mod tests {
         state.rollback_installer_close();
         assert!(!state.is_exiting());
 
-        // 常规退出一旦开始，安装器关闭与切换 AI 远程调试重启均不能抢占。
+        // 常规退出一旦开始，安装器关闭不能抢占。
         assert!(state.begin_quit());
         assert!(state.is_exiting());
         assert!(!state.begin_quit());
-        assert!(!state.begin_relaunch());
         assert_eq!(
             state.begin_installer_close(),
             InstallerCloseTransition::BlockedByQuit
         );
 
-        let relaunch = LifecycleState::new();
-        assert!(relaunch.begin_relaunch());
-        assert!(relaunch.is_exiting());
-        assert!(!relaunch.begin_quit());
-        assert_eq!(
-            relaunch.begin_installer_close(),
-            InstallerCloseTransition::BlockedByQuit
-        );
-        relaunch.rollback_relaunch();
-        assert!(!relaunch.is_exiting());
         assert_eq!(DevtoolsDebugState::Disabled.os_window_title(), "Elves");
         assert_eq!(DevtoolsDebugState::Disabled.status_bar_badge(), None);
         let ready = DevtoolsDebugState::Ready {
-            port: 45229,
-            browser_url: "http://127.0.0.1:45229".into(),
+            port: 54321,
+            browser_url: "http://127.0.0.1:54321".into(),
         };
-        assert_eq!(ready.os_window_title(), "Elves · AI 调试 127.0.0.1:45229");
+        assert_eq!(ready.os_window_title(), "Elves · AI 调试 127.0.0.1:54321");
         assert_eq!(
             ready.status_bar_badge(),
             Some(app_bar::BarStatus {
                 tone: app_bar::BarStatusTone::Warning,
-                text: "AI 调试 · 127.0.0.1:45229".into(),
+                text: "AI 调试 · 127.0.0.1:54321".into(),
+                action_id: Some("help_copy_ai_devtools_url".into()),
             })
         );
         let failed = DevtoolsDebugState::Failed {
-            port: 45229,
+            port: 54321,
             reason: "port busy".into(),
         };
         assert_eq!(failed.os_window_title(), "Elves · AI 调试端口未就绪");
@@ -2666,13 +2805,35 @@ mod tests {
             failed.status_bar_badge(),
             Some(app_bar::BarStatus {
                 tone: app_bar::BarStatusTone::Error,
-                text: "AI 调试端口未就绪（127.0.0.1:45229）".into(),
+                text: "AI 调试端口未就绪（127.0.0.1:54321）".into(),
+                action_id: Some("help_inspect_ai_devtools_error".into()),
+            })
+        );
+        let failed_unbound = DevtoolsDebugState::Failed {
+            port: 0,
+            reason: "no internal port".into(),
+        };
+        assert_eq!(
+            failed_unbound.status_bar_badge(),
+            Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Error,
+                text: "AI 调试未就绪".into(),
+                action_id: Some("help_inspect_ai_devtools_error".into()),
+            })
+        );
+        let probing = DevtoolsDebugState::Probing { port: 54321 };
+        assert_eq!(
+            probing.status_bar_badge(),
+            Some(app_bar::BarStatus {
+                tone: app_bar::BarStatusTone::Warning,
+                text: "AI 调试 · 检测中 127.0.0.1:54321".into(),
+                action_id: None,
             })
         );
     }
 
     #[test]
-    fn help_menu_spec_removes_redundant_entries_and_uses_status_strip_only_when_enabled() {
+    fn help_menu_spec_keeps_three_items_without_status_strip_in_all_states() {
         use crate::app_menu::MenuEntry;
 
         let item_ids = |spec: &crate::app_menu::PopupMenuSpec| -> Vec<String> {
@@ -2692,8 +2853,8 @@ mod tests {
             vec!["help_devtools", "help_enable_ai_devtools", "help_about"]
         );
 
-        let probing = build_help_menu_spec(&DevtoolsDebugState::Probing { port: 45229 }, false);
-        assert!(probing.status_strip.as_ref().is_some_and(|s| s.action.is_none()));
+        let probing = build_help_menu_spec(&DevtoolsDebugState::Probing { port: 54321 }, false);
+        assert!(probing.status_strip.is_none());
         assert_eq!(
             item_ids(&probing),
             vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
@@ -2701,39 +2862,34 @@ mod tests {
 
         let ready = build_help_menu_spec(
             &DevtoolsDebugState::Ready {
-                port: 45229,
-                browser_url: "http://127.0.0.1:45229".into(),
+                port: 54321,
+                browser_url: "http://127.0.0.1:54321".into(),
             },
             false,
         );
-        assert_eq!(
-            ready
-                .status_strip
-                .as_ref()
-                .and_then(|s| s.action.as_ref())
-                .map(|a| a.id.as_str()),
-            Some("help_copy_ai_devtools_url")
-        );
+        assert!(ready.status_strip.is_none());
         assert_eq!(
             item_ids(&ready),
             vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
         );
+        // 零重启热切换不再显示“重启界面”尾标。
+        assert!(matches!(
+            &ready.entries[1],
+            MenuEntry::Item {
+                id,
+                tail: None,
+                ..
+            } if id == "help_disable_ai_devtools"
+        ));
 
         let failed = build_help_menu_spec(
             &DevtoolsDebugState::Failed {
-                port: 45229,
+                port: 54321,
                 reason: "timeout".into(),
             },
             false,
         );
-        assert_eq!(
-            failed
-                .status_strip
-                .as_ref()
-                .and_then(|s| s.action.as_ref())
-                .map(|a| a.id.as_str()),
-            Some("help_inspect_ai_devtools_error")
-        );
+        assert!(failed.status_strip.is_none());
         assert_eq!(
             item_ids(&failed),
             vec!["help_devtools", "help_disable_ai_devtools", "help_about"]

@@ -160,7 +160,7 @@ if ($Action -eq "Status") {
             enabled = $false
             running = $false
             endpointFile = $devtoolsEndpointPath
-            hint = "当前未开启 AI 远程调试。请在 Elves 顶栏选择「帮助 → 开启 AI 远程调试」，或以 --remote-debugging-port=45229 启动 elves.exe。"
+            hint = "当前未开启 AI 远程调试。请在 Elves 顶栏选择「帮助 → 开启 AI 远程调试」（零重启即时生效），或以 --remote-debugging-port=auto 启动 elves.exe。"
         } | ConvertTo-Json -Depth 10
         return
     }

@@ -4,7 +4,7 @@
 //! - 对齐根目录 `DESIGN.md`（第 1、13、14、42.2、54.1、58、61 条）与 `product-behavior.md#统一菜单组件`；
 //! - 颜色实时跟随 `app_bar` 的 `TitlebarTheme`（浅色/深色/自定义主题无缝融合，消除深色模式下系统白菜单割裂）；
 //! - 菜单容器 4px 内边距、Win11 原生 DWM 圆角与边框阴影；所有普通菜单项统一 32px 等高、8px 圆角悬停、1em 线性图标；
-//! - AI 远程调试开启态在菜单顶部插入非歧义只读状态条，仅右侧独立小按钮可点（复制 / 查看原因），下方主列表恒定为 3 项；
+//! - 支持可选顶部非歧义只读状态条；「帮助」菜单开启 AI 远程调试时不再插入状态条（由 36px 顶栏右侧状态区直接展示并支持点击复制/查看原因），主列表恒定为 3 项；
 //! - 「文件」与「帮助」共用同一套弹出菜单，不嵌套阻塞消息循环，支持键盘方向键 / Home / End / Enter / Esc 导航。
 
 use std::cell::Cell;
@@ -1320,7 +1320,7 @@ mod tests {
             width_logical: 248.0,
             status_strip: with_strip.then(|| StatusStripSpec {
                 tone: BarStatusTone::Warning,
-                label: "127.0.0.1:45229".into(),
+                label: "127.0.0.1:54321".into(),
                 monospace: true,
                 action: strip_has_action.then(|| StripActionSpec {
                     id: "help_copy_ai_devtools_url".into(),
@@ -1340,7 +1340,7 @@ mod tests {
                     id: "help_disable_ai_devtools".into(),
                     icon: MenuIcon::Power,
                     label: "关闭 AI 远程调试".into(),
-                    tail: Some("重启界面".into()),
+                    tail: None,
                     tail_monospace: false,
                     enabled: true,
                 },

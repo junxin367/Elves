@@ -258,39 +258,6 @@ fn main() {
             }
         };
     #[cfg(windows)]
-    if let Some(parent_pid) = elves::devtools_debug::parse_wait_for_pid_arg(std::env::args()) {
-        // 切换“AI 远程调试（仅本次）”重启前端界面时，等待旧前端进程彻底退出释放单实例锁与 WebView2 目录锁；
-        // 后台 `--harness-service` 已提前解绑，执行中会话不受影响。
-        let exited = elves::devtools_debug::wait_for_parent_elves_exit(
-            parent_pid,
-            std::time::Duration::from_secs(15),
-        );
-        if !exited {
-            let detail = format!("等待旧 Elves 界面进程（PID {parent_pid}）退出超时，本次未继续启动以避免单实例静默退出");
-            let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                "elves.relaunch_wait_timeout",
-                serde_json::json!({ "parentPid": parent_pid }),
-            );
-            elves::desktop::show_startup_error(&detail);
-            std::process::exit(1);
-        }
-        if let Ok(data_dir) = elves::devtools_debug::resolve_desktop_data_dir() {
-            let webview_dir = data_dir.join("webview");
-            if !elves::devtools_debug::wait_for_webview_dir_release(
-                &webview_dir,
-                std::time::Duration::from_secs(5),
-            ) {
-                let _ = elves_core::diagnostic_log::append_diagnostic_log(
-                    "elves.relaunch_webview_lock_timeout",
-                    serde_json::json!({
-                        "parentPid": parent_pid,
-                        "webviewDir": webview_dir.display().to_string(),
-                    }),
-                );
-            }
-        }
-    }
-    #[cfg(windows)]
     {
         // 用户要求增加“随 Elves 启动”策略：代理先作为独立子进程启动，
         // 不嵌入 Harness，也不依赖管理器窗口存活；关闭策略时由共享设置直接禁止拉起。

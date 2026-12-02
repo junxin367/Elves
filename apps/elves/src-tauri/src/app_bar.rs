@@ -3,7 +3,8 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use tauri::Manager;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -11,7 +12,7 @@ use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_BUTTON, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -42,13 +43,36 @@ pub enum BarStatusTone {
 pub struct BarStatus {
     pub tone: BarStatusTone,
     pub text: String,
+    /// 可选点击动作 ID（如 `help_copy_ai_devtools_url` / `help_inspect_ai_devtools_error`）。
+    /// 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加状态条/菜单项，直接利用顶栏右侧状态区展示，
+    /// 并支持点击该紧致热区即复制地址（或失败态查看原因）；其余顶栏空白区域继续透传窗口拖动与双击最大化。
+    pub action_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RenderedStatus {
+    tone: BarStatusTone,
+    text: Vec<u16>,
+    action_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct StatusLayout {
+    hit_rect: RECT,
+    dot_left: i32,
+    dot_top: i32,
+    dot_size: i32,
+    text_rect: RECT,
 }
 
 struct Bar {
     window: tauri::Window,
     parent: HWND,
     title: Vec<u16>,
-    status: Option<(BarStatusTone, Vec<u16>)>,
+    status: Option<RenderedStatus>,
+    status_rect: Option<RECT>,
+    status_hover: bool,
+    status_pressed: bool,
     appearance: AppBarAppearance,
     font: HFONT,
     scale: f64,
@@ -158,6 +182,9 @@ pub fn install(window: &tauri::Window, title: &str, close_to_tray: bool) -> taur
             parent,
             title: title.encode_utf16().collect(),
             status: None,
+            status_rect: None,
+            status_hover: false,
+            status_pressed: false,
             appearance: AppBarAppearance::new(dark),
             font: null_mut(),
             scale,
@@ -364,6 +391,7 @@ pub fn resize(window: &tauri::Window, width: u32, height: u32, scale: f64) -> ta
                 windows_sys::core::w!("最大化")
             },
         );
+        update_status_rect(hwnd, data);
         redraw(hwnd);
     }
     Ok(())
@@ -425,19 +453,153 @@ pub fn set_open_menu_by_parent(parent: HWND, button_id: Option<i32>) {
     }
 }
 
-/// 更新 36px 原生顶栏“帮助”按钮右侧拖动空白区的调试状态提示（无底框圆点 + 文字，透传鼠标拖动）。
+fn point_in_rect(x: i32, y: i32, rect: &RECT) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn compute_status_layout(
+    bar_width: i32,
+    bar_height: i32,
+    scale: f64,
+    text_width: i32,
+) -> Option<StatusLayout> {
+    let line_top = (bar_height - px(1.0, scale)).max(0);
+    let pad_x = px(8.0, scale);
+    let dot_size = px(6.0, scale);
+    let dot_gap = px(6.0, scale);
+    // 紧邻「帮助」按钮（right = 184px）右侧 8px；右侧为三枚 46px 窗口按钮留 8px 缓冲，其余空白区继续透传拖动。
+    let hit_left = px(192.0, scale);
+    let max_right = (bar_width - px(46.0, scale) * 3 - px(8.0, scale)).max(0);
+    if max_right - hit_left < px(48.0, scale) {
+        return None;
+    }
+    let natural_width = pad_x + dot_size + dot_gap + text_width.max(0) + pad_x;
+    let hit_right = (hit_left + natural_width).min(max_right);
+    let hit_top = px(3.0, scale);
+    let hit_bottom = (bar_height - px(4.0, scale)).max(hit_top + 1);
+    let dot_left = hit_left + pad_x;
+    let dot_top = (line_top - dot_size) / 2;
+    let text_left = dot_left + dot_size + dot_gap;
+    let text_right = (hit_right - pad_x).max(text_left);
+    Some(StatusLayout {
+        hit_rect: RECT {
+            left: hit_left,
+            top: hit_top,
+            right: hit_right,
+            bottom: hit_bottom,
+        },
+        dot_left,
+        dot_top,
+        dot_size,
+        text_rect: RECT {
+            left: text_left,
+            top: 0,
+            right: text_right,
+            bottom: line_top,
+        },
+    })
+}
+
+unsafe fn measure_status_text_width(hdc: HDC, text: &[u16]) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let mut calc = RECT::default();
+        DrawTextW(
+            hdc,
+            text.as_ptr(),
+            text.len() as i32,
+            &mut calc,
+            DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+        );
+        (calc.right - calc.left).max(0)
+    }
+}
+
+unsafe fn update_status_rect(hwnd: HWND, data: *mut Bar) {
+    unsafe {
+        let Some(status) = (*data).status.as_ref() else {
+            (*data).status_rect = None;
+            return;
+        };
+        let mut rect = RECT::default();
+        GetClientRect(hwnd, &mut rect);
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            (*data).status_rect = None;
+            return;
+        }
+        let old = if !(*data).font.is_null() {
+            SelectObject(hdc, (*data).font)
+        } else {
+            null_mut()
+        };
+        let text_width = measure_status_text_width(hdc, &status.text);
+        if !old.is_null() {
+            SelectObject(hdc, old);
+        }
+        ReleaseDC(hwnd, hdc);
+        (*data).status_rect =
+            compute_status_layout(rect.right, rect.bottom, (*data).scale, text_width)
+                .map(|layout| layout.hit_rect);
+    }
+}
+
+unsafe fn interactive_status_rect(data: *const Bar) -> Option<RECT> {
+    unsafe {
+        let interactive = (*data)
+            .status
+            .as_ref()
+            .is_some_and(|status| status.action_id.is_some());
+        if interactive {
+            (*data).status_rect
+        } else {
+            None
+        }
+    }
+}
+
+/// 更新 36px 原生顶栏“帮助”按钮右侧的调试状态提示：
+/// 默认无底框圆点 + 文字；带有 `action_id` 时仅实际绘制内容紧致热区支持悬停与点击（如点击即复制、点击查看原因），
+/// 右侧其余空白区域继续透传窗口拖动与双击最大化。
+/// 若已在父窗口所属 UI 线程上调用则立即同步更新，避免与后续主线程状态切换出现队列乱序。
 pub fn set_status(window: &tauri::Window, status: Option<BarStatus>) -> tauri::Result<()> {
-    let target = window.clone();
-    let encoded = status.map(|s| (s.tone, s.text.encode_utf16().collect::<Vec<u16>>()));
-    window.run_on_main_thread(move || unsafe {
+    let encoded = status.map(|s| RenderedStatus {
+        tone: s.tone,
+        text: s.text.encode_utf16().collect::<Vec<u16>>(),
+        action_id: s.action_id,
+    });
+    let apply = move |target: &tauri::Window| unsafe {
         let Ok(parent) = target.hwnd() else { return };
         let hwnd = GetDlgItem(parent.0 as HWND, BAR_ID);
         let data = state(hwnd);
         if !data.is_null() && (*data).status != encoded {
+            let interactive = encoded
+                .as_ref()
+                .is_some_and(|item| item.action_id.is_some());
             (*data).status = encoded;
+            if !interactive {
+                (*data).status_hover = false;
+                if (*data).status_pressed {
+                    (*data).status_pressed = false;
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                }
+            }
+            update_status_rect(hwnd, data);
             redraw(hwnd);
         }
-    })
+    };
+    if let Ok(parent) = window.hwnd()
+        && ensure_ui_thread(parent.0 as HWND).is_ok()
+    {
+        apply(window);
+        return Ok(());
+    }
+    let target = window.clone();
+    window.run_on_main_thread(move || apply(&target))
 }
 
 fn status_palette(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) {
@@ -468,7 +630,7 @@ unsafe fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let output = BeginPaint(hwnd, &mut ps);
         if !data.is_null() && !output.is_null() {
-            let (theme, scale, font, parent, active, title, status) = (
+            let (theme, scale, font, parent, active, title, status, status_hover, status_pressed) = (
                 (*data).appearance.theme.clone(),
                 (*data).scale,
                 (*data).font,
@@ -476,6 +638,8 @@ unsafe fn paint(hwnd: HWND) {
                 (*data).active,
                 (*data).title.clone(),
                 (*data).status.clone(),
+                (*data).status_hover,
+                (*data).status_pressed,
             );
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
@@ -535,16 +699,44 @@ unsafe fn paint(hwnd: HWND) {
                     &mut label,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                // 用户确认方案 2（2026-12-02）：左侧固定保留“Elves”（33..80px）及“文件/帮助”（88..184px），
-                // 开启 AI 远程调试时在“帮助”右侧拖动空白区（x = 196px .. width - 150px）绘制无底框圆点 + 文字；
-                // 直接画在顶栏缓冲区内不建子控件以完整透传窗口拖动与双击最大化，窄窗自动省略，不挤压右侧 138px 窗口按钮。
+                // 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加状态条/菜单项，
+                // 左侧固定保留“Elves”（33..80px）及“文件/帮助”（88..184px），在“帮助”右侧直接绘制无底框圆点 + 文字；
+                // 带有点击动作（如就绪态点击即复制、失败态点击查看原因）时，仅内容紧致热区呈现悬停/按压底色并响应点击，
+                // 右侧其余空白区域继续透传窗口拖动与双击最大化，窄窗自动省略不挤压右侧 138px 窗口按钮。
                 // 同步核对：desktop.rs DevtoolsDebugState 与 docs/product-standards/core/product-behavior.md。
-                if let Some((tone, status_text)) = status.as_ref() {
-                    let status_left = px(196.0, scale);
-                    let status_right =
-                        (rect.right - px(46.0, scale) * 3 - px(12.0, scale)).max(0);
-                    if status_right - status_left >= px(40.0, scale) {
-                        let (raw_dot, raw_fg) = status_palette(*tone, theme.dark);
+                if let Some(rendered) = status.as_ref() {
+                    let text_width = measure_status_text_width(memory, &rendered.text);
+                    if let Some(layout) =
+                        compute_status_layout(rect.right, rect.bottom, scale, text_width)
+                    {
+                        (*data).status_rect = Some(layout.hit_rect);
+                        let active_press = status_pressed && status_hover;
+                        if rendered.action_id.is_some() && status_hover {
+                            let pill_bg = blend(
+                                theme.background,
+                                if theme.dark { [255; 3] } else { [0; 3] },
+                                if active_press { 0.13 } else { 0.07 },
+                            );
+                            let brush = CreateSolidBrush(color(pill_bg));
+                            if !brush.is_null() {
+                                let old_brush = SelectObject(memory, brush);
+                                let old_pen = SelectObject(memory, GetStockObject(NULL_PEN));
+                                let corner = px(8.0, scale);
+                                RoundRect(
+                                    memory,
+                                    layout.hit_rect.left,
+                                    layout.hit_rect.top,
+                                    layout.hit_rect.right + 1,
+                                    layout.hit_rect.bottom + 1,
+                                    corner,
+                                    corner,
+                                );
+                                SelectObject(memory, old_pen);
+                                SelectObject(memory, old_brush);
+                                DeleteObject(brush);
+                            }
+                        }
+                        let (raw_dot, raw_fg) = status_palette(rendered.tone, theme.dark);
                         let dot_rgb = if active {
                             raw_dot
                         } else {
@@ -555,8 +747,6 @@ unsafe fn paint(hwnd: HWND) {
                         } else {
                             blend(theme.background, raw_fg, 0.62)
                         };
-                        let dot_size = px(6.0, scale);
-                        let dot_top = (line.top - dot_size) / 2;
                         let dot_brush = CreateSolidBrush(color(dot_rgb));
                         let dot_pen = CreatePen(PS_SOLID, 1, color(dot_rgb));
                         if !dot_brush.is_null() && !dot_pen.is_null() {
@@ -564,10 +754,10 @@ unsafe fn paint(hwnd: HWND) {
                             let old_pen = SelectObject(memory, dot_pen);
                             Ellipse(
                                 memory,
-                                status_left,
-                                dot_top,
-                                status_left + dot_size,
-                                dot_top + dot_size,
+                                layout.dot_left,
+                                layout.dot_top,
+                                layout.dot_left + layout.dot_size,
+                                layout.dot_top + layout.dot_size,
                             );
                             SelectObject(memory, old_pen);
                             SelectObject(memory, old_brush);
@@ -578,23 +768,22 @@ unsafe fn paint(hwnd: HWND) {
                         if !dot_brush.is_null() {
                             DeleteObject(dot_brush);
                         }
-                        let mut status_rect = RECT {
-                            left: status_left + dot_size + px(6.0, scale),
-                            top: 0,
-                            right: status_right,
-                            bottom: line.top,
-                        };
+                        let mut status_rect = layout.text_rect;
                         if status_rect.right > status_rect.left {
                             SetTextColor(memory, color(fg_rgb));
                             DrawTextW(
                                 memory,
-                                status_text.as_ptr(),
-                                status_text.len() as i32,
+                                rendered.text.as_ptr(),
+                                rendered.text.len() as i32,
                                 &mut status_rect,
                                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
                             );
                         }
+                    } else {
+                        (*data).status_rect = None;
                     }
+                } else {
+                    (*data).status_rect = None;
                 }
                 if !old_font.is_null() {
                     SelectObject(memory, old_font);
@@ -825,7 +1014,57 @@ unsafe extern "system" fn bar_proc(
                     PostMessageW(parent, WM_SYSCOMMAND, command as usize, 0);
                     return 0;
                 }
+                WM_MOUSEMOVE => {
+                    let x = lparam as i16 as i32;
+                    let y = (lparam >> 16) as i16 as i32;
+                    let hit = interactive_status_rect(data)
+                        .is_some_and(|rect| point_in_rect(x, y, &rect));
+                    if (*data).status_hover != hit {
+                        (*data).status_hover = hit;
+                        redraw(hwnd);
+                    }
+                    if hit {
+                        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        });
+                    }
+                    return 0;
+                }
+                WM_MOUSELEAVE => {
+                    if (*data).status_hover {
+                        (*data).status_hover = false;
+                        redraw(hwnd);
+                    }
+                    return 0;
+                }
+                WM_SETCURSOR => {
+                    if (lparam as u16 as u32) == HTCLIENT {
+                        let mut cursor_pt = POINT::default();
+                        if GetCursorPos(&mut cursor_pt) != 0
+                            && ScreenToClient(hwnd, &mut cursor_pt) != 0
+                            && interactive_status_rect(data)
+                                .is_some_and(|rect| point_in_rect(cursor_pt.x, cursor_pt.y, &rect))
+                        {
+                            SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                            return 1;
+                        }
+                    }
+                }
                 WM_LBUTTONDOWN => {
+                    let x = lparam as i16 as i32;
+                    let y = (lparam >> 16) as i16 as i32;
+                    if interactive_status_rect(data)
+                        .is_some_and(|rect| point_in_rect(x, y, &rect))
+                    {
+                        (*data).status_pressed = true;
+                        (*data).status_hover = true;
+                        SetCapture(hwnd);
+                        redraw(hwnd);
+                        return 0;
+                    }
                     ReleaseCapture();
                     SendMessageW(
                         parent,
@@ -835,7 +1074,65 @@ unsafe extern "system" fn bar_proc(
                     );
                     return 0;
                 }
+                WM_LBUTTONUP => {
+                    if (*data).status_pressed {
+                        (*data).status_pressed = false;
+                        if GetCapture() == hwnd {
+                            ReleaseCapture();
+                        }
+                        let x = lparam as i16 as i32;
+                        let y = (lparam >> 16) as i16 as i32;
+                        let hit = interactive_status_rect(data)
+                            .is_some_and(|rect| point_in_rect(x, y, &rect));
+                        (*data).status_hover = hit;
+                        let action_id = if hit {
+                            (*data)
+                                .status
+                                .as_ref()
+                                .and_then(|status| status.action_id.clone())
+                        } else {
+                            None
+                        };
+                        let window = (*data).window.clone();
+                        redraw(hwnd);
+                        if let Some(action_id) = action_id {
+                            crate::desktop::dispatch_app_menu_action(
+                                window.app_handle(),
+                                &action_id,
+                            );
+                        }
+                        return 0;
+                    }
+                }
+                WM_CAPTURECHANGED => {
+                    let mut still_hovered = false;
+                    let mut cursor_pt = POINT::default();
+                    if GetCursorPos(&mut cursor_pt) != 0
+                        && ScreenToClient(hwnd, &mut cursor_pt) != 0
+                    {
+                        still_hovered = interactive_status_rect(data)
+                            .is_some_and(|rect| point_in_rect(cursor_pt.x, cursor_pt.y, &rect));
+                    }
+                    if (*data).status_pressed || (*data).status_hover != still_hovered {
+                        (*data).status_pressed = false;
+                        (*data).status_hover = still_hovered;
+                        redraw(hwnd);
+                    }
+                    return 0;
+                }
                 WM_LBUTTONDBLCLK => {
+                    let x = lparam as i16 as i32;
+                    let y = (lparam >> 16) as i16 as i32;
+                    if interactive_status_rect(data)
+                        .is_some_and(|rect| point_in_rect(x, y, &rect))
+                    {
+                        // 连续快速点击状态区复制时按普通点击处理，不误触发最大化/还原。
+                        (*data).status_pressed = true;
+                        (*data).status_hover = true;
+                        SetCapture(hwnd);
+                        redraw(hwnd);
+                        return 0;
+                    }
                     PostMessageW(
                         parent,
                         WM_SYSCOMMAND,
@@ -902,5 +1199,28 @@ unsafe extern "system" fn button_proc(
             }
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_layout_wraps_content_tightly_and_leaves_remaining_bar_draggable() {
+        let layout = compute_status_layout(1280, 36, 1.0, 140).expect("宽窗口应显示状态区");
+        assert_eq!(layout.hit_rect.left, 192);
+        assert_eq!(layout.hit_rect.top, 3);
+        assert_eq!(layout.hit_rect.bottom, 32);
+        // 紧致热区宽 = 8(左内边距) + 6(圆点) + 6(间距) + 140(文字) + 8(右内边距) = 168px
+        assert_eq!(layout.hit_rect.right, 192 + 168);
+        // 热区内命中，右侧大段拖动空白区不命中。
+        assert!(point_in_rect(220, 18, &layout.hit_rect));
+        assert!(!point_in_rect(500, 18, &layout.hit_rect));
+
+        // 窄窗口自动裁剪至三枚 46px 窗口按钮左侧 8px，极窄时隐藏。
+        let narrow = compute_status_layout(420, 36, 1.0, 300).expect("中等窄窗应截断省略");
+        assert_eq!(narrow.hit_rect.right, 420 - 46 * 3 - 8);
+        assert!(compute_status_layout(360, 36, 1.0, 140).is_none());
     }
 }
