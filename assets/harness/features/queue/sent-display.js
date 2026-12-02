@@ -56,11 +56,12 @@ export function sentMessageDisplayFor(item, id = selectedId) {
       .some(identity => identities.includes(identity))) || null;
 }
 export function confirmSendDisplay(payload, result, { steering = false } = {}) {
-  if (!payload?.threadId || result?.threadId && result.threadId !== payload.threadId
+  const resultThreadId = result?.threadId ?? result?.conversationId;
+  if (!payload?.threadId || resultThreadId && resultThreadId !== payload.threadId
       || !steering && result?.clientUserMessageId && result.clientUserMessageId !== payload.clientUserMessageId
       || result?.ok === false || result?.outcomeUnknown === true
       || !steering && result?.deliveryState !== "accepted" && result?.result?.status !== "sent"
-        && !(result?.ok === true && !Array.isArray(result.queuedMessages) && !result.queueSyncPending)) return false;
+        && !(result?.ok === true && (result.queued === false || !Array.isArray(result.queuedMessages)) && !result.queueSyncPending)) return false;
   const record = rememberSendDisplay(payload);
   if (!record) return false;
   const changed = !record.confirmed;

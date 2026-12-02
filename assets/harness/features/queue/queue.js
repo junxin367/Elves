@@ -242,7 +242,8 @@ export async function reloadQueue() {
   finally { if (queueRequest === request) setQueueRequest(null); }
 }
 export function applyQueuedSendResult(id, result, readVersion, payload = null) {
-  if (!id || result?.threadId && result.threadId !== id) return false;
+  const resultThreadId = result?.threadId ?? result?.conversationId;
+  if (!id || resultThreadId && resultThreadId !== id) return false;
   const queued = isQueuedSendResult(result);
   if (payload && confirmSendDisplay(payload, result) && id === selectedId) {
     renderMessages();

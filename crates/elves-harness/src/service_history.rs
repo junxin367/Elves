@@ -429,12 +429,59 @@ pub fn parse_history_page_limit(value: &Value, default_limit: usize) -> Result<u
     }
 }
 
-fn item_is_completed(item: &Value) -> bool {
-    item["remoteItemCompleted"] == true
-        || matches!(
-            lifecycle_status(&item["status"]),
-            Some("completed" | "failed" | "interrupted" | "declined" | "cancelled" | "canceled")
+fn is_terminal_lifecycle_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("completed" | "failed" | "interrupted" | "declined" | "cancelled" | "canceled")
+    )
+}
+
+fn is_active_lifecycle_status(status: Option<&str>) -> bool {
+    matches!(status, Some("inProgress" | "active" | "running" | "pending"))
+}
+
+/// 前后端完全同构的指纹条目完成态判定（与前端 live-store.js `isFingerprintItemCompleted` 一一对应）：
+/// 1. 显式进行中状态优先判未完成（避免 AGY 子代理卡片含工具完成时间戳 completedAtMs 但状态仍为 inProgress 时误判）；
+/// 2. 兼容终态枚举、remoteItemCompleted、completedAtMs 及 contextCompaction.completed；
+/// 3. 终态轮次中缺失原生 status 的纯展示类消息按终态口径计，消除 Codex latest_turn 与 SSE/history 的状态分裂。
+fn fingerprint_item_completed(item: &Value, turn_terminal: bool) -> bool {
+    let status = lifecycle_status(&item["status"]);
+    if is_active_lifecycle_status(status) {
+        return false;
+    }
+    if item["remoteItemCompleted"] == true
+        || is_terminal_lifecycle_status(status)
+        || item["completedAtMs"].is_number()
+        || (item["type"] == "contextCompaction" && item["completed"] == true)
+    {
+        return true;
+    }
+    turn_terminal
+        && matches!(
+            item["type"].as_str(),
+            Some(
+                "userMessage"
+                    | "agentMessage"
+                    | "reasoning"
+                    | "plan"
+                    | "modelChanged"
+                    | "modelRerouted"
+                    | "claudeLocalCommand"
+                    | "claudeNotice"
+                    | "claudeTaskNotification"
+            )
         )
+}
+
+fn is_subagent_fingerprint_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("collabAgentToolCall" | "subAgentActivity" | "multiAgentAction")
+    )
+}
+
+fn is_inline_meta_event_item(item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("modelChanged" | "modelRerouted"))
 }
 
 fn utf16_len(text: Option<&str>) -> usize {
@@ -468,44 +515,63 @@ fn item_visible_content_len(item: &Value) -> usize {
 }
 
 /// 统一构造三端 `/api/read/thread` 的轻量 `historyFingerprint`，供前端多会话实时状态池静默核对：
-/// - 覆盖轮次数、末轮 ID 与归一化状态、末轮条目数、末条 ID/归一化状态/UTF-16 文本长度；
+/// - 覆盖轮次数、末轮 ID 与归一化状态、末轮核心条目数（排除仅由 transcriptEvents 注入的 modelChanged/modelRerouted）、
+///   末条 ID/归一化状态/UTF-16 文本长度；
 /// - 额外携带末轮非终态条数 `incompleteItemCount`（捕捉并发非末条完成）、
-///   压缩条目数 `checkpointCount`（捕捉自动压缩插入）及子代理卡片状态摘要 `subagentStates`；
+///   压缩条目数 `checkpointCount`（捕捉自动压缩插入）及三端子代理卡片状态摘要 `subagentStates`；
 /// - `truncatable` 标记末轮是否会被服务端单轮消息分页截断（如 Codex 超过 40 条），防止分页轮次假阴性误重拉。
 pub fn build_history_fingerprint(
     turn_count: Option<usize>,
     latest_turn: Option<&Value>,
     truncatable: bool,
 ) -> Value {
-    let latest_items = latest_turn.and_then(|turn| turn["items"].as_array());
-    let last_item = latest_items.and_then(|items| items.last());
-    let incomplete_item_count = latest_items
-        .map(|items| items.iter().filter(|item| !item_is_completed(item)).count())
-        .unwrap_or(0);
-    let checkpoint_count = latest_items
+    let latest_turn_status = latest_turn.and_then(|turn| lifecycle_status(&turn["status"]));
+    let turn_terminal = is_terminal_lifecycle_status(latest_turn_status);
+    let core_items: Vec<&Value> = latest_turn
+        .and_then(|turn| turn["items"].as_array())
         .map(|items| {
             items
                 .iter()
-                .filter(|item| item["type"] == "contextCompaction")
-                .count()
+                .filter(|item| !is_inline_meta_event_item(item))
+                .collect()
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let last_item = core_items.last().copied();
+    let incomplete_item_count = core_items
+        .iter()
+        .filter(|item| !fingerprint_item_completed(item, turn_terminal))
+        .count();
+    let checkpoint_count = core_items
+        .iter()
+        .filter(|item| item["type"] == "contextCompaction")
+        .count();
     let latest_item_content_len = last_item.map_or(0, item_visible_content_len);
-    let subagent_states: Vec<Value> = latest_items
-        .into_iter()
-        .flatten()
-        .filter(|item| item["type"] == "collabAgentToolCall")
+    let subagent_states: Vec<Value> = core_items
+        .iter()
+        .copied()
+        .filter(|item| is_subagent_fingerprint_item(item))
         .map(|item| {
-            let mut agents: Vec<(&str, &str)> = item["agentsStates"]
-                .as_object()
+            let states_obj = item
+                .get("agentsStates")
+                .or_else(|| item.get("agents_states"))
+                .and_then(Value::as_object);
+            let mut agents: Vec<(&str, &str)> = states_obj
                 .into_iter()
                 .flatten()
-                .map(|(k, v)| (k.as_str(), lifecycle_status(&v["status"]).unwrap_or("")))
+                .map(|(k, v)| {
+                    let st = v
+                        .as_str()
+                        .or_else(|| lifecycle_status(&v["status"]))
+                        .unwrap_or("");
+                    (k.as_str(), st)
+                })
                 .collect();
             agents.sort_unstable();
             json!({
                 "id": item.get("id").cloned().unwrap_or(Value::Null),
                 "status": lifecycle_status(&item["status"]).map(Value::from).unwrap_or(Value::Null),
+                "displayStatus": lifecycle_status(&item["displayStatus"]).map(Value::from).unwrap_or(Value::Null),
+                "agentThreadId": item["agentThreadId"].as_str().map(Value::from).unwrap_or(Value::Null),
                 "agents": agents.into_iter().map(|(k, st)| json!([k, st])).collect::<Vec<_>>(),
             })
         })
@@ -516,11 +582,8 @@ pub fn build_history_fingerprint(
             .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
             .cloned()
             .unwrap_or(Value::Null),
-        "latestTurnStatus": latest_turn
-            .and_then(|turn| lifecycle_status(&turn["status"]))
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-        "latestItemCount": latest_items.map_or(0, Vec::len),
+        "latestTurnStatus": latest_turn_status.map(Value::from).unwrap_or(Value::Null),
+        "latestItemCount": core_items.len(),
         "latestItemId": last_item.and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),
         "latestItemStatus": last_item
             .and_then(|item| lifecycle_status(&item["status"]))
@@ -887,5 +950,46 @@ mod tests {
         assert_eq!(fp["truncatable"], true);
         assert_eq!(fp["subagentStates"][0]["id"], "sub-1");
         assert_eq!(fp["subagentStates"][0]["agents"], json!([["child-a", "active"]]));
+
+        // 2) 校验三端完成态契约、内联元事件过滤与子代理状态字节序/字段对齐：
+        // - AGY collabAgentToolCall 带 completedAtMs 但 status=inProgress 必须判未完成；
+        // - Claude claudeLocalCommand 仅带 completedAtMs 无 status 必须判已完成；
+        // - Codex 终态轮次缺失 status 的 userMessage/agentMessage 判已完成；
+        // - modelChanged / modelRerouted 排除在 latestItemCount 之外；
+        // - subagentStates 支持 agents_states、裸字符串状态、UTF-8 字节序（'B' < 'a'）、displayStatus 与 agentThreadId。
+        let agy_active_sub = json!({
+            "id": "turn-2",
+            "status": "completed",
+            "items": [
+                { "id": "u-2", "type": "userMessage" },
+                { "id": "mc-1", "type": "modelChanged", "model": "gpt-5" },
+                { "id": "mr-1", "type": "modelRerouted", "model": "gpt-5" },
+                { "id": "cmd-1", "type": "claudeLocalCommand", "completedAtMs": 2000 },
+                { "id": "dec-1", "type": "commandExecution", "status": "declined" },
+                {
+                    "id": "sub-agy",
+                    "type": "collabAgentToolCall",
+                    "status": "inProgress",
+                    "displayStatus": "active",
+                    "agentThreadId": "antigravity-agent-p__c",
+                    "completedAtMs": 1500,
+                    "agents_states": { "a-agent": "active", "B-agent": { "status": "completed" } }
+                },
+                { "id": "a-2", "type": "agentMessage", "text": "done" }
+            ]
+        });
+        let fp2 = build_history_fingerprint(Some(2), Some(&agy_active_sub), false);
+        assert_eq!(fp2["latestItemCount"], 5, "modelChanged/modelRerouted 不应计入核心条目数");
+        assert_eq!(
+            fp2["incompleteItemCount"], 1,
+            "仅 status=inProgress 的 sub-agy 未完成；其余终态消息与 completedAtMs 命令均判已完成"
+        );
+        assert_eq!(fp2["subagentStates"][0]["displayStatus"], "active");
+        assert_eq!(fp2["subagentStates"][0]["agentThreadId"], "antigravity-agent-p__c");
+        assert_eq!(
+            fp2["subagentStates"][0]["agents"],
+            json!([["B-agent", "completed"], ["a-agent", "active"]]),
+            "子代理映射必须按确定性字节序排序且兼容裸字符串状态"
+        );
     }
 }

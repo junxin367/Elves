@@ -673,6 +673,7 @@ struct CachedUsage {
 struct CachedSubagentDiscovery {
     created_at: Instant,
     last_accessed_at: Instant,
+    scan_seq: u64,
     parent_native_id: String,
     parent_turn_count: usize,
     parent_active: bool,
@@ -701,6 +702,8 @@ pub(crate) struct Antigravity {
     quota_identities: Mutex<HashMap<String, quota_identity::Identity>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
     local_quota_cache: Mutex<HashMap<String, usage::CachedLocalQuotaMetrics>>,
+    subagent_scan_seq: AtomicU64,
+    subagent_inflight: std::sync::Mutex<HashMap<String, (u64, tokio::sync::watch::Receiver<bool>)>>,
     subagent_discovery_cache: Mutex<HashMap<String, CachedSubagentDiscovery>>,
     syncing_discovered: Mutex<HashSet<String>>,
     controller: OnceLock<Weak<HarnessController>>,
@@ -806,6 +809,8 @@ impl Antigravity {
             quota_identities: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
             local_quota_cache: Mutex::new(HashMap::new()),
+            subagent_scan_seq: AtomicU64::new(0),
+            subagent_inflight: std::sync::Mutex::new(HashMap::new()),
             subagent_discovery_cache: Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
             controller: OnceLock::new(),
@@ -2726,23 +2731,40 @@ impl Antigravity {
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));
         // 提供与 history_authorized 展示出口完全对齐的轻量校验指纹（包含 _agyCheckpoints 与子智能体卡片终态核对），
         // 供前端热切会话静默核对是否需要补拉 /api/read/history。
+        // 涉及子智能体时增加 800ms 超时护栏：冷扫描慢（如 WSL /proc 探活）时直接回退 null 指纹，
+        // 避免 /api/read/thread 慢请求拖垮切会话首屏。
         let allow_edit = !has_waiting && !occupied;
+        let mut fingerprint_ready = true;
         let latest_projected = if let Some(last) = c.turns.last() {
             let mut single = vec![c.displayed_turn_with_edit(last, allow_edit)];
-            if subagents::turns_have_subagent_cards(&single)
-                && let Ok(discovery) = self.discover_resolved_subagents(&c, None).await
-            {
-                subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+            if subagents::turns_have_subagent_cards(&single) {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(800),
+                    self.discover_resolved_subagents(&c, None),
+                )
+                .await
+                {
+                    Ok(Ok(discovery)) => {
+                        subagents::reconcile_turn_subagent_cards(&mut single, &discovery.resolved);
+                    }
+                    _ => {
+                        fingerprint_ready = false;
+                    }
+                }
             }
             single.pop()
         } else {
             None
         };
-        thread["historyFingerprint"] = crate::service_history::build_history_fingerprint(
-            Some(c.turns.len()),
-            latest_projected.as_ref(),
-            false,
-        );
+        thread["historyFingerprint"] = if fingerprint_ready {
+            crate::service_history::build_history_fingerprint(
+                Some(c.turns.len()),
+                latest_projected.as_ref(),
+                false,
+            )
+        } else {
+            Value::Null
+        };
         thread["externalWriter"] = json!(occupied);
         if occupied {
             thread["readOnly"] = json!(true);
@@ -5538,6 +5560,7 @@ impl Antigravity {
                             conv.permission_mode = c.permission_mode.clone();
                             self.persist_locked(&mut saved, Some(id)).await?;
                         }
+                        self.subagent_discovery_cache.lock().await.remove(id);
                         drop(discovery_guard);
                         self.publish(json!({
                             "method": "remote/threadReverted",
@@ -5583,6 +5606,7 @@ impl Antigravity {
                             conv.updated_at = now_ms();
                             self.persist_locked(&mut saved, Some(id)).await?;
                         }
+                        self.subagent_discovery_cache.lock().await.remove(id);
                         self.publish(json!({
                             "method": "remote/threadReverted",
                             "params": { "threadId": id }
@@ -11929,6 +11953,7 @@ rl.on('line',line=>{
                 CachedSubagentDiscovery {
                     created_at: Instant::now(),
                     last_accessed_at: Instant::now(),
+                    scan_seq: 1,
                     parent_native_id: "12345678-1234-4123-8123-123456789abc".to_owned(),
                     parent_turn_count: 6,
                     parent_active: false,
@@ -11949,5 +11974,59 @@ rl.on('line',line=>{
         }
         let expired = ag.discover_resolved_subagents(&conv, None).await.unwrap();
         assert!(expired.resolved.is_empty(), "活跃态或无父转录超过 1500ms 后必须失效重扫");
+
+        // 5) /rewind 缩减轮次后，缓存不得被旧 parent_turn_count 永久锁死，新扫描 scan_seq 更大应正常写回
+        let mut rewound = conv.clone();
+        rewound.turns.truncate(3);
+        let rewound_res = ag.discover_resolved_subagents(&rewound, None).await.unwrap();
+        assert!(rewound_res.complete);
+        {
+            let cache = ag.subagent_discovery_cache.lock().await;
+            let entry = cache.get(id).expect("缩轮后新扫描必须成功写回缓存");
+            assert_eq!(entry.parent_turn_count, 3, "缩轮后的缓存条目必须更新为新的轮次数");
+        }
+
+        // 6) turns_subagent_signature 必须覆盖 AGY collect_from_turns 实际读取的全部字段
+        let base_turn = vec![json!({
+            "id": "t1",
+            "turnStartedAtMs": 1000,
+            "items": [{
+                "id": "call-1",
+                "type": "dynamicToolCall",
+                "tool": "invoke_subagent",
+                "status": "completed",
+                "displayStatus": "active",
+                "displayName": "Worker",
+                "_agySubagentNativeId": "child-1",
+                "startedAtMs": 1000,
+                "completedAtMs": 1200,
+                "result": { "text": "Created" },
+                "_acpRawOutput": "raw-1",
+                "arguments": { "Role": "Worker", "Action": "kill", "Recipient": "child-1", "ConversationIds": ["child-1"] }
+            }]
+        })];
+        let base_sig = subagents::turns_subagent_signature(&base_turn);
+        let mut mutated_output = base_turn.clone();
+        mutated_output[0]["items"][0]["result"]["text"] = json!("Created-2");
+        assert_ne!(base_sig, subagents::turns_subagent_signature(&mutated_output));
+        let mut mutated_arg = base_turn.clone();
+        mutated_arg[0]["items"][0]["arguments"]["Action"] = json!("kill_all");
+        assert_ne!(base_sig, subagents::turns_subagent_signature(&mutated_arg));
+        let mut mutated_native = base_turn.clone();
+        mutated_native[0]["items"][0]["_agySubagentNativeId"] = json!("child-2");
+        assert_ne!(base_sig, subagents::turns_subagent_signature(&mutated_native));
+
+        // 7) 并发 discover_resolved_subagents 单飞去重后 inflight 表必须清空无残留
+        ag.subagent_discovery_cache.lock().await.remove(id);
+        let (r1, r2) = tokio::join!(
+            ag.discover_resolved_subagents(&rewound, None),
+            ag.discover_resolved_subagents(&rewound, None),
+        );
+        assert!(r1.unwrap().complete);
+        assert!(r2.unwrap().complete);
+        assert!(
+            ag.subagent_inflight.lock().unwrap().is_empty(),
+            "并发单飞完成后 subagent_inflight 不得残留键"
+        );
     }
 }

@@ -1,12 +1,13 @@
 // 正文暂存与重置：切换会话前记住已渲染的正文，切换后清空消息区状态。
 
-import { selectedId, session, sidebar, thread, turns } from "../../core/state.js";
+import { connected, selectedId, session, sidebar, thread, turns } from "../../core/state.js";
 import { transcriptCache } from "../../core/stores.js";
 import { selectedEffort, selectedModel } from "../composer/options-state.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { setNotifiedStatus } from "./event-sync.js";
 import {
-  currentClaudeHistoryOrder, historyController, historyCursor, historyInitialized, historyLoadFrame, itemVersions,
+  currentClaudeHistoryOrder, historyController, historyCursor, historyInitialized, historyLoadFrame,
+  historyRequest, itemVersions,
   latestHistoryReadFailed, messageFrame, partialItems, recentHistoryPage, renderedItems, renderedTurns, setFollowMessages,
   setHistoryAutoFailed, setHistoryController, setHistoryError, setHistoryLoadFrame,
   setHistoryLoadVisibleItems, setHistoryLoading, setHistoryLoadingOlder, setHistoryLoadingTurnId,
@@ -15,7 +16,7 @@ import {
   threadRequest, transcriptChecking,
   turnFieldVersions, turnVersions
 } from "./history-state.js";
-import { putLiveThreadStore } from "./live-store.js";
+import { getLiveThreadStore, putLiveThreadStore } from "./live-store.js";
 import {
   selectionController, setRelatedReturnTranscript, setSelectionController, setThreadReadFailed
 } from "./selection-state.js";
@@ -29,7 +30,7 @@ import {
   setQueueSnapshotVersion, setQueueVersion
 } from "../queue/state.js";
 import { isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
-import { refreshTimer } from "../session/connection-state.js";
+import { refreshTimer, setRefreshTimer } from "../session/connection-state.js";
 import { relatedSessionView } from "../session/related-state.js";
 import {
   cacheDisplayData, readingPosition, rememberReadingPosition, threadEphemeralState
@@ -39,6 +40,9 @@ import { composerScroll } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
 export function resetMessages() {
+  if (typeof refreshTimer !== "undefined" && typeof setRefreshTimer === "function") {
+    clearTimeout(refreshTimer); setRefreshTimer(null);
+  }
   for (const request of messageImageRefreshes.values()) request.controller.abort();
   messageImageRefreshes.clear();
   clearPendingFeedbackTimer();
@@ -68,7 +72,7 @@ export function resetMessages() {
   setNotifiedStatus(null);
   setNotifiedQueue(null); setNotifiedQueueEdits(null); setQueueSnapshotVersion(null); retiredQueueEpochs.clear(); setQueueVersion(queueVersion + 1);
 }
-export function rememberTranscript({ retainView = false, retainRelatedParent = false } = {}) {
+export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false } = {}) {
   rememberThreadDisplay();
   if (!session || !selectedId || !historyInitialized || threadDeleted(selectedId)) return;
   const ephemeral = threadEphemeralState(selectedId);
@@ -128,11 +132,20 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
     } else if (Number.isInteger(thread?.historyFingerprint?.turnCount)) {
       knownTurnCount = thread.historyFingerprint.turnCount;
     }
-    const pendingReload = (typeof transcriptChecking === "boolean" && transcriptChecking)
+    const existingLive = typeof getLiveThreadStore === "function" ? getLiveThreadStore(scope, selectedId) : null;
+    const inFlightReload = markFresh
+      ? (typeof historyRequest !== "undefined" && historyRequest?.latestPending === true)
+      : ((typeof historyRequest !== "undefined" && historyRequest != null)
+        || (typeof threadRequest !== "undefined" && threadRequest != null));
+    const pendingReload = (typeof connected === "boolean" && !connected)
+      || (typeof transcriptChecking === "boolean" && transcriptChecking)
       || (typeof partialItems !== "undefined" && partialItems.size > 0)
       || (typeof refreshTimer !== "undefined" && refreshTimer != null)
-      || (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed);
-    const syncState = pendingReload ? "stale" : "live";
+      || (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed)
+      || inFlightReload;
+    // 未经最新页历史加载明确认证（markFresh）时，不得把断连/重连/resync 标脏的 stale 状态洗白为 live。
+    const keepExistingStale = !markFresh && existingLive?.syncState === "stale";
+    const syncState = pendingReload || keepExistingStale ? "stale" : "live";
     const baseWindowTurns = Array.isArray(recentHistoryPage?.recentWindowTurns) && recentHistoryPage.recentWindowTurns.length
       ? recentHistoryPage.recentWindowTurns
       : (recentTurns ? recentTurns.filter(t => turns.has(t.id)) : recentHistoryPage?.turns || null);
@@ -151,6 +164,7 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       relatedView: snapshot.relatedView || null,
       sideHistoryVersion: snapshot.sideHistoryVersion ?? null,
       ephemeral,
+      partialItems: typeof partialItems !== "undefined" ? [...partialItems] : [],
       view: retainRelatedParent ? null : view,
       recentWindowTurns: baseWindowTurns,
       recentWindowCursor: baseWindowCursor,

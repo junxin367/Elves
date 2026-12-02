@@ -32,8 +32,43 @@ function isActiveStatusType(type) {
   return ["active", "inProgress", "running"].includes(type);
 }
 
+function isFingerprintActiveStatus(type) {
+  return ["active", "inProgress", "running", "pending"].includes(type);
+}
+
 function isTerminalStatusType(type) {
   return ["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(type);
+}
+
+const fingerprintDisplayItemTypes = new Set([
+  "userMessage", "agentMessage", "reasoning", "plan",
+  "modelChanged", "modelRerouted",
+  "claudeLocalCommand", "claudeNotice", "claudeTaskNotification"
+]);
+
+// 与后端 service_history::fingerprint_item_completed 完全同构的完成态判定：
+// 1. 显式进行中状态优先判未完成（避免 AGY 子代理卡片含 completedAtMs 但状态仍为 inProgress 时误判）；
+// 2. 兼容终态枚举、remoteItemCompleted、completedAtMs 及 contextCompaction.completed；
+// 3. 终态轮次中缺失原生 status 的纯展示类消息按终态计，消除 Codex latest_turn 与 SSE/history 的状态分裂。
+export function isFingerprintItemCompleted(item, turnTerminal = false) {
+  if (!item || typeof item !== "object") return false;
+  const status = statusTypeOf(item.status);
+  if (isFingerprintActiveStatus(status)) return false;
+  if (item.remoteItemCompleted === true
+      || isTerminalStatusType(status)
+      || (typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs))
+      || (item.type === "contextCompaction" && item.completed === true)) {
+    return true;
+  }
+  return turnTerminal && fingerprintDisplayItemTypes.has(item.type);
+}
+
+function isSubagentFingerprintItem(item) {
+  return ["collabAgentToolCall", "subAgentActivity", "multiAgentAction"].includes(item?.type);
+}
+
+function isInlineMetaEventItem(item) {
+  return item?.type === "modelChanged" || item?.type === "modelRerouted";
 }
 
 function isVirtualSentTurn(turn) {
@@ -179,11 +214,27 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
   const recentWindowCursor = snapshot.recentWindowCursor !== undefined
     ? snapshot.recentWindowCursor : (existing?.recentWindowCursor ?? undefined);
 
-  // 离开上翻了很多旧页的超长会话时，自动裁回服务端最近页窗口以控制内存占用，同时保留最新实时轮次并重置滚动锚点。
+  const partialItemsSet = new Set(
+    snapshot.partialItems !== undefined
+      ? snapshot.partialItems
+      : (existing?.partialItems || [])
+  );
+
+  // 离开上翻了很多旧页的超长会话时，按最近页首轮 ID 在当前轮次表中的位置裁剪更早旧页，
+  // 同时完整保留 recentWindowTurns 之后新到达的实时轮次（不因静态 recentWindowTurns 丢弃新轮），并重置滚动锚点。
   if (turnsMap.size > MAX_PARKED_TURNS && Array.isArray(recentWindowTurns) && recentWindowTurns.length) {
+    const allTurns = [...turnsMap.values()];
+    const firstWindowId = recentWindowTurns[0]?.id;
+    const windowStart = firstWindowId ? allTurns.findIndex(t => t?.id === firstWindowId) : -1;
     const trimmed = new Map();
-    for (const turn of recentWindowTurns) {
-      if (turn?.id) trimmed.set(turn.id, turnsMap.get(turn.id) || turn);
+    if (windowStart >= 0) {
+      for (const turn of allTurns.slice(windowStart)) {
+        if (turn?.id) trimmed.set(turn.id, turn);
+      }
+    } else {
+      for (const turn of recentWindowTurns) {
+        if (turn?.id) trimmed.set(turn.id, turnsMap.get(turn.id) || turn);
+      }
     }
     turnsMap = trimmed;
     if (recentWindowCursor !== undefined) historyCursor = recentWindowCursor;
@@ -192,6 +243,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     anchor = null;
     const keptIds = new Set(turnsMap.keys());
     for (const [evKey, ev] of transcriptEventsMap) if (!keptIds.has(ev?.turnId)) transcriptEventsMap.delete(evKey);
+    for (const partialKey of [...partialItemsSet]) if (!keyBelongsToKeptTurns(partialKey, keptIds)) partialItemsSet.delete(partialKey);
     if (existing?.view && existing.view !== view) disposeStoreView(existing);
     if (view) {
       if (view.turns instanceof Map) {
@@ -245,6 +297,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     relatedView: snapshot.relatedView !== undefined ? snapshot.relatedView : (existing?.relatedView ?? null),
     sideHistoryVersion: snapshot.sideHistoryVersion !== undefined ? snapshot.sideHistoryVersion : (existing?.sideHistoryVersion ?? null),
     ephemeral: typeof snapshot.ephemeral === "boolean" ? snapshot.ephemeral : existing?.ephemeral,
+    partialItems: partialItemsSet,
     touchedTurns: new Set(),
     touchedItems: new Set(),
     touchedFields: new Set(),
@@ -303,13 +356,24 @@ export function liveThreadStoreCount(scope = null) {
 }
 
 function subagentCardStatesEqual(localItem, expected) {
-  if (!localItem || localItem.type !== "collabAgentToolCall") return false;
+  if (!isSubagentFingerprintItem(localItem)) return false;
   const localStatus = statusTypeOf(localItem.status) || null;
   if ((expected.status || null) !== localStatus) return false;
+  if (expected.displayStatus !== undefined) {
+    const localDisplayStatus = statusTypeOf(localItem.displayStatus) || null;
+    if ((expected.displayStatus || null) !== localDisplayStatus) return false;
+  }
+  if (expected.agentThreadId !== undefined) {
+    const localAgentThreadId = typeof localItem.agentThreadId === "string" && localItem.agentThreadId
+      ? localItem.agentThreadId : null;
+    if ((expected.agentThreadId || null) !== localAgentThreadId) return false;
+  }
   const expectedAgents = Array.isArray(expected.agents) ? expected.agents : [];
-  const localAgents = Object.entries(localItem.agentsStates || {})
-    .map(([id, state]) => [id, statusTypeOf(state?.status) || ""])
-    .sort((a, b) => a[0].localeCompare(b[0]));
+  const rawStates = localItem.agentsStates || localItem.agents_states || {};
+  const localAgents = Object.entries(rawStates)
+    .map(([id, state]) => [id, typeof state === "string" ? state : (statusTypeOf(state?.status) || "")])
+    // 使用确定性码点序，与 Rust `agents.sort_unstable()` 的字节序完全一致（避免 localeCompare 大小写乱序）。
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   if (expectedAgents.length !== localAgents.length) return false;
   for (let i = 0; i < expectedAgents.length; i++) {
     if (expectedAgents[i]?.[0] !== localAgents[i][0] || (expectedAgents[i]?.[1] || "") !== localAgents[i][1]) return false;
@@ -336,35 +400,40 @@ export function liveThreadMatchesFingerprint(store, serverThread) {
     // 若本地已收到终态事件而服务端快照仍停在 inProgress，视为本地更新，无需降级重拉。
     if (!(isTerminalStatusType(localTurnStatus) && fp.latestTurnStatus === "inProgress")) return false;
   }
-  const realLocalItems = (Array.isArray(latestLocal.items) ? latestLocal.items : [])
-    .filter(item => !isEphemeralProjectionItem(item));
+  const coreLocalItems = (Array.isArray(latestLocal.items) ? latestLocal.items : [])
+    .filter(item => !isEphemeralProjectionItem(item) && !isInlineMetaEventItem(item));
+  const turnTerminal = isTerminalStatusType(fp.latestTurnStatus);
   const localTruncated = fp.truncatable === true || latestLocal.itemsComplete === false;
   if (!localTruncated && Number.isInteger(fp.latestItemCount)) {
-    if (fp.latestItemCount > realLocalItems.length) return false;
+    if (fp.latestItemCount > coreLocalItems.length) return false;
     // 终态轮次条目数不一致（例如压缩/编辑/重投影增删项）须触发静默校准；进行中允许本地 SSE 领先。
-    if (fp.latestItemCount !== realLocalItems.length && isTerminalStatusType(fp.latestTurnStatus)) return false;
+    if (fp.latestItemCount !== coreLocalItems.length && turnTerminal) return false;
   }
   if (!localTruncated && Number.isInteger(fp.incompleteItemCount)) {
-    const localIncomplete = realLocalItems.filter(item => !completedItem(item)).length;
+    const localIncomplete = coreLocalItems.filter(item => !isFingerprintItemCompleted(item, turnTerminal)).length;
     // 服务端未完成条数少于本地（说明有并发非末条已完成）或更多且同为终态时，必须静默校准。
     if (fp.incompleteItemCount < localIncomplete) return false;
-    if (fp.incompleteItemCount !== localIncomplete && isTerminalStatusType(fp.latestTurnStatus)) return false;
+    if (fp.incompleteItemCount !== localIncomplete && turnTerminal) return false;
   }
-  if (Number.isInteger(fp.checkpointCount)) {
-    const localCheckpoints = realLocalItems.filter(item => item.type === "contextCompaction").length;
+  if (!localTruncated && Number.isInteger(fp.checkpointCount)) {
+    const localCheckpoints = coreLocalItems.filter(item => item.type === "contextCompaction").length;
     if (fp.checkpointCount > localCheckpoints) return false;
   }
   if (Array.isArray(fp.subagentStates) && fp.subagentStates.length) {
     for (const expected of fp.subagentStates) {
-      const localCard = realLocalItems.find(item => item.id === expected?.id);
+      const localCard = coreLocalItems.find(item => item.id === expected?.id);
+      if (!localCard) {
+        if (localTruncated) continue;
+        return false;
+      }
       if (!subagentCardStatesEqual(localCard, expected)) return false;
     }
   }
   if (typeof fp.latestItemId === "string" && fp.latestItemId) {
-    const matched = realLocalItems.find(item => item.id === fp.latestItemId);
+    const matched = coreLocalItems.find(item => item.id === fp.latestItemId);
     if (!matched) return false;
     if (typeof fp.latestItemStatus === "string" && isTerminalStatusType(fp.latestItemStatus)
-        && !completedItem(matched)) return false;
+        && !isFingerprintItemCompleted(matched, turnTerminal)) return false;
     if (Number.isInteger(fp.latestItemContentLen) && fp.latestItemContentLen > itemVisibleContentLen(matched)) {
       return false;
     }

@@ -1025,7 +1025,7 @@ impl ResolvedDiscovery {
 }
 
 /// 计算父会话内存轮次中所有子智能体相关条目的轻量签名，
-/// 防止活跃同轮内 ACP 刚写入内存 `invoke_subagent` / `send_message` / `manage_subagents` 但父转录未刷盘时误命中旧缓存。
+/// 覆盖 `collect_from_turns` 实际读取的全部 AGY 字段，防止活跃同轮内 ACP 更新内存态但父转录未刷盘时误命中旧缓存。
 pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1034,6 +1034,10 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
         let Some(items) = turn["items"].as_array() else {
             continue;
         };
+        let turn_ts = turn["turnStartedAtMs"]
+            .as_u64()
+            .or_else(|| turn["createdAt"].as_u64())
+            .unwrap_or(0);
         for item in items {
             let item_type = item["type"].as_str().unwrap_or("");
             let tool = item["tool"].as_str().unwrap_or("");
@@ -1042,10 +1046,34 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
             if !is_subagent_related {
                 continue;
             }
+            turn_ts.hash(&mut hasher);
             item["id"].as_str().unwrap_or("").hash(&mut hasher);
             item_type.hash(&mut hasher);
             tool.hash(&mut hasher);
-            item["status"].as_str().unwrap_or("").hash(&mut hasher);
+            item["status"]
+                .as_str()
+                .or_else(|| item["status"]["type"].as_str())
+                .unwrap_or("")
+                .hash(&mut hasher);
+            item["displayStatus"].as_str().unwrap_or("").hash(&mut hasher);
+            item["displayName"].as_str().unwrap_or("").hash(&mut hasher);
+            item["_agySubagentNativeId"].as_str().unwrap_or("").hash(&mut hasher);
+            item["agentThreadId"].as_str().unwrap_or("").hash(&mut hasher);
+            item["startedAtMs"].as_u64().unwrap_or(0).hash(&mut hasher);
+            item["completedAtMs"].as_u64().unwrap_or(0).hash(&mut hasher);
+            item["result"]["text"].as_str().unwrap_or("").hash(&mut hasher);
+            item["_acpRawOutput"].as_str().unwrap_or("").hash(&mut hasher);
+            if let Some(args) = item.get("arguments").filter(|v| v.is_object()) {
+                unwrap_arg_string(&args["Role"]).hash(&mut hasher);
+                unwrap_arg_string(&args["role"]).hash(&mut hasher);
+                unwrap_arg_string(&args["TypeName"]).hash(&mut hasher);
+                unwrap_arg_string(&args["typeName"]).hash(&mut hasher);
+                unwrap_arg_string(&args["Model"]).hash(&mut hasher);
+                unwrap_arg_string(&args["model"]).hash(&mut hasher);
+                unwrap_arg_string(&args["Recipient"]).hash(&mut hasher);
+                unwrap_arg_string(&args["Action"]).hash(&mut hasher);
+                unwrap_arg_string_list(&args["ConversationIds"]).hash(&mut hasher);
+            }
             if let Some(ids) = item["receiverThreadIds"].as_array() {
                 ids.len().hash(&mut hasher);
                 for id in ids {
@@ -1464,11 +1492,66 @@ impl Antigravity {
         }
     }
 
+    async fn cached_subagent_discovery(
+        &self,
+        parent_id: &str,
+        parent_native_id: &str,
+        parent_turn_count: usize,
+        parent_active: bool,
+        transcript_sig: Option<(u64, u64)>,
+        memory_subagents_sig: u64,
+    ) -> Option<ResolvedDiscovery> {
+        let mut cache = self.subagent_discovery_cache.lock().await;
+        let entry = cache.get_mut(parent_id)?;
+        if entry.parent_native_id == parent_native_id
+            && entry.parent_turn_count == parent_turn_count
+            && entry.parent_active == parent_active
+            && entry.transcript_sig == transcript_sig
+            && entry.memory_subagents_sig == memory_subagents_sig
+            && entry.discovery.complete
+        {
+            // 活跃父会话、父转录未落盘或存在运行中子代理时仅走 1500ms 短 TTL；
+            // 即使空闲全终态也设 15s 有限 TTL，避免子转录滞后刷盘导致终态长期滞后。
+            let ttl = if parent_active
+                || transcript_sig.is_none()
+                || entry.discovery.has_live_subagents()
+            {
+                std::time::Duration::from_millis(1500)
+            } else {
+                std::time::Duration::from_secs(15)
+            };
+            if entry.created_at.elapsed() < ttl {
+                entry.last_accessed_at = std::time::Instant::now();
+                return Some(entry.discovery.clone());
+            }
+        }
+        None
+    }
+
     pub(super) async fn discover_resolved_subagents(
         &self,
         c: &Conversation,
         gemini_root_override: Option<PathBuf>,
     ) -> anyhow::Result<ResolvedDiscovery> {
+        struct SubagentInflightGuard<'a> {
+            map: &'a std::sync::Mutex<
+                std::collections::HashMap<String, (u64, tokio::sync::watch::Receiver<bool>)>,
+            >,
+            key: String,
+            token: u64,
+            tx: tokio::sync::watch::Sender<bool>,
+        }
+        impl Drop for SubagentInflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.map.lock()
+                    && guard.get(&self.key).is_some_and(|(t, _)| *t == self.token)
+                {
+                    guard.remove(&self.key);
+                }
+                let _ = self.tx.send(true);
+            }
+        }
+
         let use_cache = gemini_root_override.is_none();
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),
@@ -1495,33 +1578,76 @@ impl Antigravity {
         } else {
             None
         };
+        let mut _inflight_guard = None;
         if use_cache {
-            let mut cache = self.subagent_discovery_cache.lock().await;
-            if let Some(entry) = cache.get_mut(&parent_id)
-                && entry.parent_native_id == parent_native_id
-                && entry.parent_turn_count == parent_turn_count
-                && entry.parent_active == parent_active
-                && entry.transcript_sig == transcript_sig
-                && entry.memory_subagents_sig == memory_subagents_sig
-                && entry.discovery.complete
+            if let Some(hit) = self
+                .cached_subagent_discovery(
+                    &parent_id,
+                    &parent_native_id,
+                    parent_turn_count,
+                    parent_active,
+                    transcript_sig,
+                    memory_subagents_sig,
+                )
+                .await
             {
-                // 活跃父会话、父转录未落盘或存在运行中子代理时仅走 1500ms 短 TTL；
-                // 即使空闲全终态也设 15s 有限 TTL，避免子转录滞后刷盘导致终态长期滞后。
-                let ttl = if parent_active
-                    || transcript_sig.is_none()
-                    || entry.discovery.has_live_subagents()
-                {
-                    std::time::Duration::from_millis(1500)
-                } else {
-                    std::time::Duration::from_secs(15)
+                return Ok(hit);
+            }
+            // 同父会话并发去重（singleflight）：并发 /api/read/thread + /api/read/history 共享一次磁盘/WSL 探活，
+            // 并由 Drop 守卫保证外层超时取消时立即清理并唤醒等待方，绝不死锁或泄漏。
+            for _ in 0..2 {
+                let wait_rx = {
+                    let mut inflight = self
+                        .subagent_inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, rx)) = inflight.get(&parent_id) {
+                        Some(rx.clone())
+                    } else {
+                        let token = self
+                            .subagent_scan_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        inflight.insert(parent_id.clone(), (token, rx));
+                        _inflight_guard = Some(SubagentInflightGuard {
+                            map: &self.subagent_inflight,
+                            key: parent_id.clone(),
+                            token,
+                            tx,
+                        });
+                        None
+                    }
                 };
-                if entry.created_at.elapsed() < ttl {
-                    entry.last_accessed_at = std::time::Instant::now();
-                    return Ok(entry.discovery.clone());
+                if let Some(mut rx) = wait_rx {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        rx.wait_for(|done| *done),
+                    )
+                    .await;
+                    if let Some(hit) = self
+                        .cached_subagent_discovery(
+                            &parent_id,
+                            &parent_native_id,
+                            parent_turn_count,
+                            parent_active,
+                            transcript_sig,
+                            memory_subagents_sig,
+                        )
+                        .await
+                    {
+                        return Ok(hit);
+                    }
+                } else {
+                    break;
                 }
             }
         }
-        // 记录扫描起点，写回时若并发出现了更新鲜的扫描结果则拒绝倒灌旧快照（防 TOCTOU）。
+        // 使用单调递增 scan_seq 防止并发旧扫描倒灌（不按 parent_turn_count 拦截，确保 /rewind 缩轮后缓存可正常写回）。
+        let scan_seq = self
+            .subagent_scan_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         let scan_started = std::time::Instant::now();
         let parent_turns = c.turns.clone();
         let scan_root = gemini_root.clone();
@@ -1564,9 +1690,9 @@ impl Antigravity {
         };
         if use_cache && result.complete {
             let mut cache = self.subagent_discovery_cache.lock().await;
-            let stale_overwrite = cache.get(&c.id).is_some_and(|existing| {
-                existing.created_at > scan_started || existing.parent_turn_count > parent_turn_count
-            });
+            let stale_overwrite = cache
+                .get(&c.id)
+                .is_some_and(|existing| existing.scan_seq > scan_seq);
             if !stale_overwrite {
                 if cache.len() >= 64 && !cache.contains_key(&c.id) {
                     if let Some(lru_key) = cache
@@ -1582,6 +1708,7 @@ impl Antigravity {
                     super::CachedSubagentDiscovery {
                         created_at: scan_started,
                         last_accessed_at: std::time::Instant::now(),
+                        scan_seq,
                         parent_native_id: c.native_id.clone(),
                         parent_turn_count,
                         parent_active,
@@ -1592,6 +1719,7 @@ impl Antigravity {
                 );
             }
         }
+        drop(_inflight_guard);
         Ok(result)
     }
 

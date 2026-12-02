@@ -442,20 +442,21 @@ async function checkOriginalReceipt(current) {
       } else clearSubmittedDraft(current.payload,
         (selectedId === current.payload.threadId || (creating && current.action === "create")) && current.selectionToken === selectionToken);
     } else notice(receipt.result?.message || "上一条消息未发送", true);
-    if (current.action === "create" && receipt.result?.threadId && creating
+    const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
+    if (current.action === "create" && createdThreadId && creating
         && current.selectionToken === selectionToken && version === selectionVersion) {
       // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
       const finishSync = typeof beginReceiptActivity === "function" ? (() => {
         const syncSubmission = {
-          payload: { threadId: receipt.result.threadId }, phase: "syncing",
-          threadId: receipt.result.threadId, turnId: receipt.result?.turnId || null,
+          payload: { threadId: createdThreadId }, phase: "syncing",
+          threadId: createdThreadId, turnId: receipt.result?.turnId || null,
           clientUserMessageId: current.payload?.clientUserMessageId || null, sendDisplay: null, release: null
         };
         const finish = beginReceiptActivity(syncSubmission.payload, "send", syncSubmission);
         syncSubmission.release = finish;
         return finish;
       })() : null;
-      try { await selectCreatedThread(receipt.result.threadId); }
+      try { await selectCreatedThread(createdThreadId); }
       finally { finishSync?.(); }
     } else if (selectedId === current.payload.threadId) {
       if (current.action === "editMessage" && receipt.state === "completed")

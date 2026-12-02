@@ -213,7 +213,7 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     recordDiagnostic("remote.history", {
       phase: "complete", durationMs: performance.now() - historyStartedAt
     });
-    rememberTranscript();
+    rememberTranscript({ markFresh: latestPage });
     if (latestPage && sideThreadExpired(id) && (thread?.hasUnreadTurn === true
         || sidebar?.unreadSideThreads?.some(item => item.id === id)))
       void markVisibleThreadRead(id).catch(error => notice(error.message, true));
@@ -382,8 +382,12 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
     // 旧缓存或迟到分页仍可能只含同 ID 的引导状态，不能退化已经恢复的正文。
     if (live.type === "userMessage" && item.type === "steered") return live;
     const newer = (itemVersions.get(key) || 0) > readVersion;
-    if (cached && !newer) return mergeItemProjection(live, item);
     const liveComplete = completedItem(live), snapshotComplete = completedItem(item);
+    const liveTouched = itemVersions.has(key);
+    // 仅纯静态旧缓存允许直接以服务端快照覆盖；若本地由实时 SSE 触达并已定稿或正在流式领先，
+    // 禁止被校验期较慢的服务端快照回滚为 inProgress 或截断流式文本。
+    if (cached && !newer && !(liveTouched && ((liveComplete && !snapshotComplete) || streaming)))
+      return mergeItemProjection(live, item);
     if (liveComplete || snapshotComplete) {
       let keepLive = liveComplete && !snapshotComplete;
       if (liveComplete && snapshotComplete) {
@@ -415,6 +419,9 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
     return JSON.stringify(live) === JSON.stringify(item) ? live : item;
   });
   const pagination = { itemsCursorAnchor: snapshotAnchor || current.itemsCursorAnchor || null };
+  const liveTurnCompleted = turnVersions.has(snapshot.id)
+    && ["completed", "failed", "interrupted"].includes(current.status)
+    && snapshot.status === "inProgress";
   if (snapshot.itemsPageComplete === true && (older || snapshot.itemsComplete !== true)) {
     const pageIds = new Set(items.map(item => item.id)), currentItems = current.items || [];
     const pageAnchors = new Set(items.filter(item => !item.remoteCompactionInput && !item.remoteHistoryContext).map(item => item.id));
@@ -441,14 +448,15 @@ function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeId = nul
     for (const item of previous.values()) {
       const key = `${snapshot.id}:${item.id}`;
       // 历史分页可能尚未落盘当前轮的实时条目，不能将缺失当作删除。
-      if ((itemVersions.get(key) || 0) <= readVersion && !(streaming && itemVersions.has(key))) continue;
+      if ((itemVersions.get(key) || 0) <= readVersion
+          && !((streaming || liveTurnCompleted) && itemVersions.has(key))) continue;
       const index = current.items.findIndex(candidate => candidate.id === item.id);
       const next = current.items.slice(index + 1).find(candidate => items.some(item => item.id === candidate.id));
       const insertion = next ? items.findIndex(item => item.id === next.id) : items.length;
       items.splice(insertion, 0, item);
     }
   }
-  const newer = (turnVersions.get(snapshot.id) || 0) > readVersion;
+  const newer = (turnVersions.get(snapshot.id) || 0) > readVersion || liveTurnCompleted;
   const liveFields = Object.fromEntries(["diff"]
     .filter(field => (turnFieldVersions.get(`${snapshot.id}:${field}`) || 0) > readVersion)
     .map(field => [field, current[field]]));

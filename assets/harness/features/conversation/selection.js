@@ -42,7 +42,8 @@ import {
   notifiedStatus, notifiedTokenUsage, setNotifiedTokenUsage, statusVersion, tokenUsageVersion
 } from "./event-sync.js";
 import {
-  clearThreadInlineError, historyError, historyInitialized, historyLoading, historyRequest, latestHistoryReadFailed,
+  clearThreadInlineError, historyController, historyError, historyInitialized, historyLoading,
+  historyLoadingOlder, historyRequest, latestHistoryReadFailed,
   messageVersion, setHistoryCursor, setHistoryInitialized, setRecentHistoryPage,
   setTranscriptChecking, threadRequest, transcriptChecking
 } from "./history-state.js";
@@ -70,7 +71,7 @@ import {
   antigravityThreadId, backendAvailable, claudeThreadId, isActiveThread, normalizeRelatedView,
   privateInputScope, validRelatedThreadId
 } from "../session/capabilities.js";
-import { recoveryErrorSilenceDepth, stream } from "../session/connection-state.js";
+import { recoveryErrorSilenceDepth, stream, streamBackoff, streamRetry } from "../session/connection-state.js";
 import { setConnection } from "../session/connection.js";
 import { newChatBackendOptions, threadLocation } from "../session/instances.js";
 import {
@@ -84,7 +85,7 @@ import {
 } from "../session/related.js";
 import { requestSideComposerFocus, syncRequestedSideInput } from "../session/side-panel.js";
 import {
-  currentThreadDisplay, discardPersistentThreadDisplay, optionalCachedRead,
+  cachedReadingPosition, currentThreadDisplay, discardPersistentThreadDisplay, optionalCachedRead,
   persistentThreadDisplayAllowed, readScope, rememberReadingPosition, threadEphemeralState
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
@@ -262,8 +263,11 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   } else if (!cached) $("#messages").replaceChildren(historyPlaceholder());
   const readDisplay = !currentThreadDisplay() && nextRelatedView?.kind !== "side";
   // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
-  // 不先闪现 IndexedDB 里的旧轮次；冷启动 SSE 处于 CONNECTING 握手中仍属在线态，仅明确离线或断连时回退持久化快照。
-  const streamConnecting = typeof EventSource !== "undefined" && stream?.readyState === EventSource.CONNECTING;
+  // 不先闪现 IndexedDB 里的旧轮次；仅首次冷启动 SSE 正常握手（非错误重连退避）视作在线态，明确离线或断连退避时回退持久化快照。
+  const inErrorBackoff = (typeof streamRetry !== "undefined" && streamRetry != null)
+    || (typeof streamBackoff === "number" && streamBackoff > 1000);
+  const streamConnecting = typeof EventSource !== "undefined"
+    && stream?.readyState === EventSource.CONNECTING && !inErrorBackoff;
   const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false)
     || (!connected && !streamConnecting);
   const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
@@ -273,9 +277,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (switchedThread) requestPromptEndFocus();
   if ((readDisplay || readTranscript) && readScope && threadEphemeralState(id) !== true) {
     const owner = readScope;
-    const [display, snapshot] = await optionalCachedRead(Promise.all([
+    const [display, snapshot, view] = await optionalCachedRead(Promise.all([
       readDisplay ? readCache.get(owner, "thread", id) : null,
-      readTranscript ? readCache.get(owner, "transcript", id) : null
+      readTranscript ? readCache.get(owner, "transcript", id) : null,
+      readTranscript ? readCache.get(owner, "view", "last") : null
     ]), 50) || [];
     if (version !== selectionVersion || selectedId !== id || owner !== readScope || threadDeleted(id)) return;
     if (display?.id === id && persistentThreadDisplayAllowed(id, display))
@@ -288,7 +293,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     else if (display && !persistentThreadDisplayAllowed(id, display))
       discardPersistentThreadDisplay(id);
     if (snapshot?.turns?.length && persistentThreadDisplayAllowed(id, snapshot)) {
-      transcriptCache.put(session.device.id, id, snapshot);
+      const mergedSnapshot = view?.threadId === id && typeof cachedReadingPosition === "function"
+        ? { ...snapshot, ...cachedReadingPosition(snapshot, view) }
+        : snapshot;
+      transcriptCache.put(session.device.id, id, mergedSnapshot);
       cached = restoreTranscript(id);
     } else if (snapshot && !persistentThreadDisplayAllowed(id, snapshot)) {
       discardPersistentThreadDisplay(id);
@@ -340,7 +348,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     mergeBlockingRequestsRead(id, thread, requestsReadVersion);
     if (questionReadVersion !== questionVersion && notifiedQuestions)
       replaceAsyncQuestions(thread, notifiedQuestions);
-    replaceTranscriptEvents(thread.transcriptEvents, transcriptReadVersion);
+    if (Array.isArray(thread.transcriptEvents))
+      replaceTranscriptEvents(thread.transcriptEvents, transcriptReadVersion);
     refreshTranscriptEvents();
     if (!$("#model-settings").hidden) renderModelMenu();
     if (usageVersion !== tokenUsageVersion) thread.tokenUsage = notifiedTokenUsage;
@@ -364,8 +373,15 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       const currentLive = typeof getLiveThreadStore === "function"
         ? getLiveThreadStore(privateInputScope(session), id) : null;
       if (currentLive) currentLive.thread = thread;
-      const addedTurns = currentLive
-        ? [...turns.keys()].filter(turnId => !currentLive.turns?.has(turnId)).length : 0;
+      // 仅统计当前已展示轮次中位于 liveStore 末轮之后的新增真实轮次，
+      // 避免用户在等待 /api/read/thread 期间上翻加载的更早历史页被误计入 knownTurnCount 导致假失配。
+      const liveIds = currentLive?.turns ? [...currentLive.turns.keys()] : [];
+      const lastLiveId = liveIds.at(-1) || null;
+      const currentRealIds = [...turns.keys()].filter(turnId => !turnId.startsWith("remote-confirmed-turn:"));
+      const lastLiveIndex = lastLiveId ? currentRealIds.indexOf(lastLiveId) : -1;
+      const addedTurns = lastLiveIndex >= 0
+        ? currentRealIds.slice(lastLiveIndex + 1).length
+        : (currentLive ? currentRealIds.filter(turnId => !currentLive.turns?.has(turnId)).length : 0);
       const effectiveStore = currentLive ? {
         ...currentLive,
         turns,
@@ -375,9 +391,13 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       const matched = typeof liveThreadMatchesFingerprint === "function"
         ? liveThreadMatchesFingerprint(effectiveStore, result.thread) : null;
       if (matched !== true || currentLive?.syncState !== "live") {
-        // 补拉前必须开启 transcriptChecking，确保 readHistoryPage 在跨页更新时清理断层旧缓存并重设 nextCursor，
-        // 同时阻止在途上翻请求继续复用过期游标。
+        // 补拉前必须开启 transcriptChecking 并中止在途上翻旧页请求，
+        // 确保 readHistoryPage 清理断层旧缓存并重设 nextCursor，不被过期分页结果覆盖。
         setTranscriptChecking(true);
+        if (typeof historyLoadingOlder === "boolean" && historyLoadingOlder
+            && typeof historyController !== "undefined") {
+          historyController?.abort();
+        }
         latest = loadHistory(false, version);
       }
     }

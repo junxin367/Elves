@@ -30699,7 +30699,7 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
   }, { selectedId: "idle-5" });
   const agyDone = live.getLiveThreadStore(scope, "agy-run-1");
   assert.ok(agyDone, "刚在后台完成任务的会话应置为最新 LRU 位而不被立刻淘汰");
-  assert.equal(agyDone.syncState, "stale", "后台 turn/completed 后应标 stale 以在切回时静默补齐编辑与附件元数据");
+  assert.equal(agyDone.syncState, "live", "正常收到完整事件的后台 turn/completed 保持 live，由切回指纹决定是否需补拉");
   assert.equal(live.getLiveThreadStore(scope, "idle-4"), null, "旧空闲会话应让位给刚完成任务的后台会话");
 
   // 7) 后台事件缺口验证：asyncQuestions 与 blocking requests 互不抹除，Claude preview 单调防倒退，plan 防乱序
@@ -30989,4 +30989,473 @@ test("readCache.get 走 readonly 事务不阻塞于不相关慢 put()，且严�
   // 2) 校验 history.js 中 AGY/Claude 首屏最新页默认携带 limit: 4
   const historyJs = await readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8");
   assert.match(historyJs, /antigravityThreadId\(id\)[\s\S]*?claudeThreadId\(id\)[\s\S]*?limit:\s*4/);
+});
+
+test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授权 readCache 隔离、状态池裁剪与切会话边界", async () => {
+  const loaded = await loadHarnessAppSource();
+
+  // 1) P0-2 + P2-3：readCache 跨授权写入/删除/失效立即拒绝且绝不污染新授权；过期 pendingWrites 判 null；孤儿索引自动清理
+  {
+    const stores = { records: new Map(), meta: new Map() };
+    let fakeNow = 10_000;
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      transaction(_names, _mode) {
+        let pendingReqs = 0, settled = false;
+        const tryComplete = () => {
+          if (settled || pendingReqs > 0) return;
+          settled = true;
+          queueMicrotask(() => tx.oncomplete?.());
+        };
+        const tx = {
+          oncomplete: null, onerror: null, onabort: null,
+          abort() { if (settled) return; settled = true; queueMicrotask(() => tx.onabort?.()); },
+          objectStore(name) {
+            const map = stores[name];
+            return {
+              get(key) {
+                const req = { result: map.get(key), onsuccess: null };
+                pendingReqs++;
+                queueMicrotask(() => { req.onsuccess?.(); pendingReqs--; tryComplete(); });
+                return req;
+              },
+              put(value, key) { map.set(key, value); return {}; },
+              delete(key) { map.delete(key); return {}; },
+              clear() { map.clear(); return {}; },
+            };
+          },
+        };
+        queueMicrotask(tryComplete);
+        return tx;
+      },
+    };
+    const fakeIdb = {
+      open() {
+        const req = { result: fakeDb, onsuccess: null, onerror: null, onupgradeneeded: null };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    };
+    const cache = createReadCache({ indexedDB: fakeIdb, now: () => fakeNow });
+    await cache.activate("scope-a");
+    await cache.activate("scope-b");
+    await cache.put("scope-b", "thread", "t-1", { id: "t-1", owner: "b" });
+    // 旧授权 scope-a 的迟到 put / remove / invalidate 必须立即拒绝且绝不能污染或抹掉 scope-b
+    await assert.rejects(() => cache.put("scope-a", "thread", "t-1", { id: "t-1", owner: "a" }));
+    await assert.rejects(() => cache.remove("scope-a", "thread", "t-1"));
+    await assert.rejects(() => cache.invalidate("scope-a", "thread"));
+    assert.deepEqual(await cache.get("scope-b", "thread", "t-1"), { id: "t-1", owner: "b" }, "旧授权写入/删除/失效绝不能影响新授权读取");
+
+    // 过期 pendingWrites 命中时返回 null
+    const pendingPut = cache.put("scope-b", "thread", "t-short", { id: "t-short" }, { maxAge: 50 });
+    fakeNow += 100;
+    assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "在途 pendingWrites 过期后必须返回 null");
+    await pendingPut;
+
+    // 孤儿索引条目（meta.index 存在但 records 缺失非字符串）应返回 null 并清理孤儿索引
+    await cache.put("scope-b", "thread", "t-orphan", { id: "t-orphan" }, { maxAge: 60_000 });
+    const orphanKey = JSON.stringify(["thread", "t-orphan"]);
+    stores.records.delete(orphanKey);
+    assert.equal(await cache.get("scope-b", "thread", "t-orphan"), null);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(
+      (stores.meta.get("index") || []).some(e => e.key === orphanKey),
+      false,
+      "孤儿索引条目必须在读取发现非字符串后异步清理出 meta.index"
+    );
+  }
+
+  // 2) P0-5 + P1-5 + P1-6：live-store 完成态同构、字节序子代理映射、localTruncated 保护、长会话保留新轮、live-ingest 空 turn/started 保持 live + 迟到防重激活 + compaction 先置 completed + partialItems
+  {
+    const ctx = rawVm.createContext({
+      appearance: { liveThreadCacheLimit: 4 },
+      liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+      completedItem: item => !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
+      isActiveAgySubagentCard: item => item?.type === "collabAgentToolCall" && item?.source === "antigravity" && item?.displayStatus === "active",
+      normalizeDisplayedTurnItems: items => Array.isArray(items) ? items : [],
+      normalizeDisplayedUserMessage: item => item,
+      enrichTurnTranscriptEvents: turn => turn,
+      mergeItemProjection: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
+      mergeTranscriptEventEntry: (targetMap, entry) => {
+        if (!targetMap || typeof entry?.turnId !== "string" || typeof entry?.item?.id !== "string") return false;
+        if (!["contextCompaction", "modelChanged", "modelRerouted"].includes(entry.item.type)) return false;
+        targetMap.set(`${entry.turnId}:${entry.item.id}`, { turnId: entry.turnId, item: entry.item, beforeItemId: entry.beforeItemId ?? null });
+        return true;
+      },
+    });
+    const live = rawVm.runInContext(
+      `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\n${loaded.moduleText("features/conversation/live-ingest.js")}\nreturn { isFingerprintItemCompleted, putLiveThreadStore, getLiveThreadStore, liveThreadMatchesFingerprint, ingestBackgroundThreadEvent };\n})()`,
+      ctx
+    );
+
+    // P0-5: isFingerprintItemCompleted 与后端完全同构
+    assert.equal(live.isFingerprintItemCompleted({ type: "collabAgentToolCall", status: "inProgress", completedAtMs: 1234 }, true), false, "AGY 进行中子代理卡片即使含 completedAtMs 也必须判未完成");
+    assert.equal(live.isFingerprintItemCompleted({ type: "claudeLocalCommand", completedAtMs: 2000 }, false), true, "Claude 已带 completedAtMs 的本地命令判已完成");
+    assert.equal(live.isFingerprintItemCompleted({ type: "userMessage" }, true), true, "终态轮次缺失 status 的 userMessage 判已完成");
+    assert.equal(live.isFingerprintItemCompleted({ type: "userMessage" }, false), false, "进行中轮次缺失 status 的 userMessage 判未完成");
+
+    // P0-5: subagentStates 码点序（'B' < 'a'）、modelChanged 过滤与 localTruncated 保护
+    const fpStore = {
+      hydrated: true, syncState: "live", knownTurnCount: 1,
+      turns: new Map([["t1", {
+        id: "t1", status: "completed",
+        items: [
+          { id: "u1", type: "userMessage" },
+          { id: "mc1", type: "modelChanged", model: "gpt-5" },
+          { id: "sub1", type: "subAgentActivity", status: "completed", agents_states: { "a-id": "active", "B-id": { status: "completed" } } },
+          { id: "a1", type: "agentMessage", text: "ok" }
+        ]
+      }]])
+    };
+    assert.equal(live.liveThreadMatchesFingerprint(fpStore, {
+      historyFingerprint: {
+        turnCount: 1, latestTurnId: "t1", latestTurnStatus: "completed",
+        latestItemCount: 3, incompleteItemCount: 0, checkpointCount: 0, truncatable: false,
+        latestItemId: "a1", latestItemStatus: null, latestItemContentLen: 2,
+        subagentStates: [{ id: "sub1", status: "completed", agents: [["B-id", "completed"], ["a-id", "active"]] }]
+      }
+    }), true, "modelChanged 过滤 + 码点排序 + 终态缺失 status 条目应与后端指纹完全一致");
+    assert.equal(live.liveThreadMatchesFingerprint(fpStore, {
+      historyFingerprint: {
+        turnCount: 1, latestTurnId: "t1", latestTurnStatus: "completed",
+        latestItemCount: 50, incompleteItemCount: 0, checkpointCount: 3, truncatable: true,
+        latestItemId: "a1", latestItemStatus: null, latestItemContentLen: 2,
+        subagentStates: [{ id: "older-sub-outside-window", status: "completed", agents: [] }]
+      }
+    }), true, "truncatable=true 时被截断的更早 checkpointCount 与窗外子代理卡片不得误报失配");
+
+    // P1-5: 超过 MAX_PARKED_TURNS(24) 时裁剪旧页但完整保留 recentWindowTurns 之后的新增实时轮次 T26/T27
+    const turns27 = Array.from({ length: 27 }, (_, i) => ({ id: `turn-${i + 1}`, status: "completed", items: [] }));
+    const windowStartTurns = turns27.slice(20, 25); // turn-21..turn-25
+    const parked = live.putLiveThreadStore("s1", "long-thread", {
+      thread: { id: "long-thread", status: { type: "idle" } },
+      turns: turns27,
+      recentWindowTurns: windowStartTurns,
+      recentWindowCursor: "cursor-20",
+      knownTurnCount: 27,
+    });
+    assert.deepEqual(
+      Array.from(parked.turns.keys()),
+      ["turn-21", "turn-22", "turn-23", "turn-24", "turn-25", "turn-26", "turn-27"],
+      "离开超长会话裁剪旧页时必须完整保留 recentWindowTurns 之后的新增实时轮次 turn-26/turn-27"
+    );
+
+    // P1-6: 空 turn/started 保持 live；迟到 turn/started 不重激活终态轮；contextCompaction 先设 completed 再入 transcriptEvents；missing-start 记 partialItems；支持 nativeError 兜底
+    const bgStore = live.putLiveThreadStore("s1", "codex-bg", {
+      thread: { id: "codex-bg", status: { type: "idle" } },
+      turns: [{ id: "t-done", status: "completed", items: [] }],
+      active: false, knownTurnCount: 1, syncState: "live",
+    });
+    live.ingestBackgroundThreadEvent("s1", { method: "turn/started" }, {
+      threadId: "codex-bg", turn: { id: "t-done", items: [] }
+    }, { selectedId: "other" });
+    assert.equal(bgStore.turns.get("t-done").status, "completed", "迟到 turn/started 不得把已终态轮次重激活为 inProgress");
+    live.ingestBackgroundThreadEvent("s1", { method: "turn/started" }, {
+      threadId: "codex-bg", turn: { id: "t-2", items: [] }
+    }, { selectedId: "other" });
+    assert.equal(bgStore.syncState, "live", "Codex 空 items 的 turn/started 不得无条件标 stale");
+    live.ingestBackgroundThreadEvent("s1", { method: "item/completed" }, {
+      threadId: "codex-bg", turnId: "t-2", item: { id: "cmp-2", type: "contextCompaction" }
+    }, { selectedId: "other" });
+    assert.equal(bgStore.transcriptEvents.get("t-2:cmp-2")?.item?.completed, true, "contextCompaction 写入 store.transcriptEvents 前必须已标记 completed=true");
+    live.ingestBackgroundThreadEvent("s1", { method: "item/agentMessage/delta" }, {
+      threadId: "codex-bg", turnId: "t-2", itemId: "orphan-delta", delta: "半截"
+    }, { selectedId: "other" });
+    assert.equal(bgStore.partialItems.has("t-2:orphan-delta"), true, "漏收 item/started 必须记录到 store.partialItems");
+    live.ingestBackgroundThreadEvent("s1", { method: "error" }, {}, {
+      selectedId: "other",
+      nativeError: { threadId: "codex-bg", turnId: "t-2", terminal: true, turnError: { message: "boom" } }
+    });
+    assert.equal(bgStore.turns.get("t-2").status, "failed", "nativeError 兜底 threadId/turnId 必须生效");
+  }
+
+  // 3) P0-1：restoreTranscript 先恢复 Claude sessionPlan 再写 turnFieldVersions；mergeHistoryTurn 保护 liveTouched 定稿/流式条目与终态轮次
+  {
+    const h = sideCreationNavigationHarness(), { context } = h;
+    let restoredPlan = "UNSET";
+    const liveCtx = rawVm.createContext({
+      appearance: { liveThreadCacheLimit: 4 },
+      liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+      completedItem: item => !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
+    });
+    const realLive = rawVm.runInContext(
+      `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\nreturn { getLiveThreadStore, putLiveThreadStore, takeLiveThreadView, removeLiveThreadStore, liveThreadMatchesFingerprint, preserveUnchangedHistoryItems };\n})()`,
+      liveCtx
+    );
+    const scope = context.privateInputScope(context.session);
+    const claudeId = "claude-00000000-0000-4000-8000-000000000055";
+    const entry = realLive.putLiveThreadStore(scope, claudeId, {
+      thread: { id: claudeId, title: "Claude Plan", status: { type: "idle" } },
+      turns: [{ id: "t-plan", status: "completed", items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "最终答复" }] }],
+      sessionPlan: [{ step: "步骤一", status: "completed" }],
+      partialItems: ["t-plan:m-partial"],
+      active: false, knownTurnCount: 1, syncState: "stale",
+    });
+    entry.touchedFields.add("$session:plan");
+    entry.touchedTurns.add("t-plan");
+    entry.touchedItems.add("t-plan:m-1");
+
+    Object.assign(context, {
+      getLiveThreadStore: realLive.getLiveThreadStore,
+      takeLiveThreadView: realLive.takeLiveThreadView,
+      removeLiveThreadStore: realLive.removeLiveThreadStore,
+      preserveUnchangedHistoryItems: realLive.preserveUnchangedHistoryItems,
+      setTurns: next => { context.turns = next; },
+      setThread: next => { context.thread = next; },
+      setSessionPlan: next => { restoredPlan = next; context.sessionPlan = next; },
+      setHistoryCursor() {}, setHistoryInitialized: v => { context.historyInitialized = v; },
+      setRecentHistoryPage() {}, setFollowMessages() {}, setTranscriptChecking: v => { context.transcriptChecking = v; },
+      setHistoryScrollTop() {}, claudeThreadId: id => id.startsWith("claude-"),
+      renderedItems: new Map(), renderedTurns: new Map(), renderedActivities: new Map(),
+      turnFieldVersions: new Map(), turnVersions: new Map(), itemVersions: new Map(), partialItems: new Set(),
+      messageVersion: 5, setMessageVersion: v => { context.messageVersion = v; return v; },
+      replaceTranscriptEvents() {}, renderMessages() {},
+      normalizeDisplayedTurnItems: items => items,
+      completedItem: item => !!item && (["completed", "failed", "interrupted"].includes(item.status) || item.remoteItemCompleted === true),
+      mergeItemProjection: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
+      mergeLiveText: (snap, liveText) => (liveText || "").length >= (snap || "").length ? liveText : snap,
+      mergeRemoteImageProjection: (_p, _s, item) => item,
+      enrichTurnTranscriptEvents: t => t,
+      reconcileConfirmedInputOrder() {},
+    });
+    rawVm.runInContext(
+      loaded.section("function legacySentDisplayTurn(", "let historyC")
+      + "\n" + loaded.section("function restoreTranscript(")
+      + "\n" + loaded.section("function mergeHistoryTurn(", "async function reloadThread("),
+      context
+    );
+
+    context.restoreTranscript(claudeId);
+    assert.deepEqual(Array.from(restoredPlan || []), [{ step: "步骤一", status: "completed" }], "Claude sessionPlan 必须在 touchedFields 登记前恢复，绝不能被清空");
+    assert.equal(context.partialItems.has("t-plan:m-partial"), true, "liveStore.partialItems 必须同步恢复到前台 partialItems");
+    // 紧接着发起静默校准 readVersion === messageVersion，滞后的服务端 inProgress 快照不得降级已定稿的 liveTouched 条目与轮次
+    const merged = context.mergeHistoryTurn({
+      id: "t-plan", status: "inProgress",
+      items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "半截" }]
+    }, context.messageVersion, { cached: true });
+    assert.equal(merged.status, "completed", "滞后 inProgress 快照不得降级已终态的 liveTouched 轮次");
+    assert.equal(merged.items[0].status, "completed", "cached 校验下滞后 inProgress 快照不得回滚 liveTouched 已定稿条目");
+    assert.equal(merged.items[0].text, "最终答复");
+  }
+
+  // 4) P1-3 + P1-4 + P1-7 + P2-1 + P2-2 + P2-4：错误退避允许离线回退+合并阅读位置；上翻不污染 addedTurns；失配中止旧翻页；undefined transcriptEvents 不清空；stale 不洗白；resetMessages 清 refreshTimer；conversationId/queued:false 对齐
+  {
+    const h = sideCreationNavigationHarness(), { context } = h;
+    const liveCtx = rawVm.createContext({
+      appearance: { liveThreadCacheLimit: 4 },
+      liveThreadCacheDefault: 4, liveThreadCacheMin: 1, liveThreadCacheMax: 20,
+      completedItem: item => !!item && (["completed", "failed", "interrupted", "declined", "cancelled", "canceled"].includes(item.status) || item.remoteItemCompleted === true),
+    });
+    const realLive = rawVm.runInContext(
+      `(() => {\n${loaded.moduleText("features/conversation/live-store.js")}\nreturn { getLiveThreadStore, putLiveThreadStore, takeLiveThreadView, markLiveThreadStale, removeLiveThreadStore, liveThreadMatchesFingerprint };\n})()`,
+      liveCtx
+    );
+    const scope = context.privateInputScope(context.session);
+    const cacheReads = [], replacedEventsCalls = [];
+    let olderAborted = false, historyCalls = 0, nextResp = null;
+    Object.assign(context, {
+      EventSource: { CONNECTING: 0, OPEN: 1, CLOSED: 2 },
+      stream: { readyState: 0 },
+      streamRetry: 123,
+      streamBackoff: 2000,
+      connected: false,
+      readScope: scope,
+      threadEphemeralState: () => false,
+      persistentThreadDisplayAllowed: () => true,
+      optionalCachedRead: task => task,
+      cachedReadingPosition: (_snap, view) => ({ followMessages: false, scrollTop: view.scrollTop, anchor: null }),
+      notifiedQueue: null, notifiedQueueEdits: null, isMissingThreadError: () => false,
+      historyPlaceholder: () => ({ tag: "div" }),
+      historyLoadingOlder: false,
+      historyController: null,
+      loadHistory: async () => { historyCalls++; },
+      api: async (path, payload) => path === "/api/read/thread"
+        ? (typeof nextResp === "function" ? nextResp(payload.threadId) : { thread: { id: payload.threadId, title: payload.threadId } })
+        : {},
+      readCache: {
+        get: async (_owner, kind, id) => {
+          cacheReads.push([kind, id]);
+          if (kind === "transcript") return { turns: [{ id: "t-off", status: "completed", items: [] }], transcriptEvents: [], historyCursor: null, followMessages: true, scrollTop: 0 };
+          if (kind === "view") return { threadId: "backoff-offline", followMessages: false, scrollTop: 420, anchor: null };
+          return null;
+        },
+        remove: async () => {},
+      },
+      transcriptCache: {
+        _map: new Map(),
+        put(_dev, id, snap) { this._map.set(id, snap); },
+        get(_dev, id) { return this._map.get(id) || null; },
+        takeView() { return null; },
+        remove(_dev, id) { this._map.delete(id); },
+      },
+      getLiveThreadStore: realLive.getLiveThreadStore,
+      putLiveThreadStore: realLive.putLiveThreadStore,
+      takeLiveThreadView: realLive.takeLiveThreadView,
+      removeLiveThreadStore: realLive.removeLiveThreadStore,
+      liveThreadMatchesFingerprint: realLive.liveThreadMatchesFingerprint,
+      setTurns: next => { context.turns = next; },
+      setThread: next => { context.thread = next; },
+      setSessionPlan() {}, setHistoryCursor() {}, setHistoryInitialized: v => { context.historyInitialized = v; },
+      setRecentHistoryPage() {}, setFollowMessages: v => { context.followMessages = v; },
+      setTranscriptChecking: v => { context.transcriptChecking = v; },
+      setHistoryScrollTop() {}, claudeThreadId: id => id.startsWith("claude-"),
+      renderedItems: new Map(), renderedTurns: new Map(), renderedActivities: new Map(),
+      turnFieldVersions: new Map(), turnVersions: new Map(), itemVersions: new Map(), partialItems: new Set(),
+      setMessageVersion: v => { context.messageVersion = v; return v; },
+      replaceTranscriptEvents: evs => { replacedEventsCalls.push(evs); },
+      renderMessages() {},
+    });
+    rawVm.runInContext(
+      loaded.section("function legacySentDisplayTurn(", "let historyC")
+      + "\n" + loaded.section("function restoreTranscript("),
+      context
+    );
+
+    // P1-3: 错误重连退避期（stream.readyState === CONNECTING 但 streamRetry != null）允许读取 IndexedDB 并合并 view:last 滚动位置
+    await context.selectThread("backoff-offline");
+    assert.equal(cacheReads.some(([k, id]) => k === "transcript" && id === "backoff-offline"), true, "错误退避期必须允许离线回退读取 transcript");
+    assert.equal(cacheReads.some(([k, id]) => k === "view" && id === "last"), true, "离线回退必须同时读取 view:last 合并阅读位置");
+    assert.equal(context.transcriptCache.get(context.session.device.id, "backoff-offline").scrollTop, 420);
+
+    // P1-7 + P2-1: 上翻加载更早轮次不污染 addedTurns，且 thread.transcriptEvents === undefined 不覆盖清空已恢复事件
+    context.connected = true; context.stream = { readyState: 1 }; context.streamRetry = null; context.streamBackoff = 1000;
+    historyCalls = 0; replacedEventsCalls.length = 0;
+    realLive.putLiveThreadStore(scope, "agy-scroll-test", {
+      thread: { id: "agy-scroll-test", title: "AGY", status: { type: "idle" } },
+      turns: [{ id: "t-2", status: "completed", items: [{ id: "m-2", type: "agentMessage", status: "completed", text: "hi" }] }],
+      transcriptEvents: [{ turnId: "t-2", item: { id: "ev-1", type: "contextCompaction", completed: true } }],
+      historyCursor: "1", knownTurnCount: 2, active: false, syncState: "live",
+    });
+    nextResp = id => {
+      // 模拟用户在 /api/read/thread 返回前已上翻加载了更早一轮 t-1 到 turns 前端
+      context.turns = new Map([["t-1", { id: "t-1", status: "completed", items: [] }], ...context.turns.entries()]);
+      return {
+        thread: {
+          id, title: "AGY", status: { type: "idle" },
+          historyFingerprint: {
+            turnCount: 2, latestTurnId: "t-2", latestTurnStatus: "completed",
+            latestItemCount: 1, incompleteItemCount: 0, checkpointCount: 0, truncatable: false,
+            latestItemId: "m-2", latestItemStatus: "completed", latestItemContentLen: 2
+          }
+        }
+      };
+    };
+    await context.selectThread("agy-scroll-test");
+    assert.equal(historyCalls, 0, "上翻插入前置旧轮次不得被误计入 addedTurns 引发指纹假失配");
+    assert.equal(replacedEventsCalls.length, 1, "thread.transcriptEvents 为 undefined 时仅 restoreTranscript 调用一次，不得再调用 replaceTranscriptEvents(undefined) 清空");
+
+    // P1-7: 指纹失配且 historyLoadingOlder 在途时必须先 abort 旧翻页控制器
+    historyCalls = 0; olderAborted = false;
+    context.selectedId = "other";
+    nextResp = id => {
+      context.historyLoadingOlder = true;
+      context.historyController = { abort() { olderAborted = true; } };
+      return {
+        thread: {
+          id, title: "AGY", status: { type: "idle" },
+          historyFingerprint: {
+            turnCount: 3, latestTurnId: "t-3", latestTurnStatus: "completed",
+            latestItemCount: 1, incompleteItemCount: 0, checkpointCount: 0, truncatable: false,
+            latestItemId: "m-3", latestItemStatus: "completed", latestItemContentLen: 2
+          }
+        }
+      };
+    };
+    await context.selectThread("agy-scroll-test");
+    assert.equal(olderAborted, true, "指纹失配时必须先中止在途 historyLoadingOlder 请求");
+    assert.equal(historyCalls, 1);
+
+    // P1-4 + P2-2: 运行时实测 transcript.js 的 resetMessages 清理 refreshTimer，且 rememberTranscript 不洗白 stale，仅 markFresh 恢复 live
+    let clearedTimerToken = null;
+    const trCtx = rawVm.createContext({
+      clearTimeout: t => { clearedTimerToken = t; },
+      cancelAnimationFrame() {},
+      connected: true,
+      selectedId: "t-stale-check",
+      session: { device: { id: "dev-1" }, scope: "s-tr" },
+      sidebar: null,
+      thread: { id: "t-stale-check", title: "T", status: { type: "idle" } },
+      turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+      transcriptCache: { put: () => null },
+      selectedEffort: "", selectedModel: "",
+      clearPendingFeedbackTimer() {}, composerScroll: { expand() {} }, stopActivityTimer() {},
+      finishQueueDrag() {}, messageImageRefreshes: new Map(),
+      historyController: null, setHistoryController() {}, historyRequest: null, setHistoryRequest() {},
+      selectionController: null, setSelectionController() {}, threadRequest: null, setThreadRequest() {},
+      setHistoryLoading() {}, setHistoryLoadingVersion() {}, setHistoryLoadingTurnId() {}, setHistoryLoadingOlder() {}, setHistoryError() {},
+      setThreadReadFailed() {}, setLatestHistoryReadFailed() {}, historyLoadFrame: null, setHistoryLoadFrame() {}, setHistoryAutoFailed() {},
+      setHistoryScrollTop() {}, setHistoryLoadVisibleItems() {}, messageFrame: null, setMessageFrame() {},
+      renderedItems: new Map(), renderedTurns: new Map(), renderedActivities: new Map(),
+      itemVersions: new Map(), turnVersions: new Map(), turnFieldVersions: new Map(), partialItems: new Set(),
+      sessionPlan: null, setSessionPlan() {}, setFollowMessages() {}, setTranscriptChecking() {},
+      recentHistoryPage: null, setRecentHistoryPage() {}, setNotifiedStatus() {},
+      setNotifiedQueue() {}, setNotifiedQueueEdits() {}, setQueueSnapshotVersion() {}, retiredQueueEpochs: new Set(),
+      queueVersion: 0, setQueueVersion() {},
+      historyInitialized: true, historyCursor: null, transcriptChecking: false, latestHistoryReadFailed: false,
+      currentClaudeHistoryOrder: () => null,
+      getLiveThreadStore: realLive.getLiveThreadStore,
+      putLiveThreadStore: realLive.putLiveThreadStore,
+      setRelatedReturnTranscript() {}, transcriptEvents: new Map(),
+      withSentMessageDisplays: () => [...trCtx.turns.values()],
+      isActiveThread: () => false, normalizeRelatedView: () => null, privateInputScope: s => s.scope,
+      refreshTimer: 98765,
+      setRefreshTimer: v => { trCtx.refreshTimer = v; },
+      relatedSessionView: null, cacheDisplayData() {}, readingPosition: () => ({ followMessages: true, scrollTop: 0, anchor: null }),
+      rememberReadingPosition() {}, threadEphemeralState: () => false, rememberThreadDisplay() {},
+      threadDeleted: () => false,
+    });
+    const trApi = rawVm.runInContext(
+      `(() => {\n${loaded.moduleText("features/conversation/transcript.js")}\nreturn { resetMessages, rememberTranscript };\n})()`,
+      trCtx
+    );
+    trApi.resetMessages();
+    assert.equal(clearedTimerToken, 98765, "resetMessages 必须清理遗留 refreshTimer");
+    assert.equal(trCtx.refreshTimer, null);
+
+    // 标脏后不带 markFresh 调用 rememberTranscript 必须保留 stale，不得洗白为 live
+    realLive.putLiveThreadStore("s-tr", "t-stale-check", {
+      thread: trCtx.thread, turns: [...trCtx.turns.values()], syncState: "stale", hydrated: true
+    });
+    trApi.rememberTranscript({ retainView: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "离开会话未经过 markFresh 认证时绝不能洗白 stale");
+    // 明确 markFresh: true 且无其他挂起条件时恢复为 live
+    trApi.rememberTranscript({ markFresh: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "最新页历史加载完成传 markFresh: true 后应恢复 live");
+    // 断线或有在途 threadRequest 时离开必须标 stale
+    trCtx.threadRequest = { controller: { abort() {} } };
+    trApi.rememberTranscript({ retainView: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "在途 threadRequest 期间离开必须标 stale");
+    trCtx.threadRequest = null;
+    trApi.rememberTranscript({ markFresh: true });
+    trCtx.connected = false;
+    trApi.rememberTranscript({ retainView: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "断线期间离开必须标 stale");
+
+    // P2-4: confirmSendDisplay 兼容 conversationId 与 { ok: true, queued: false, queuedMessages: [] }
+    const sentCtx = rawVm.createContext({
+      selectedId: "t-conv", session: { device: { id: "d1" }, scope: "s1" }, turns: new Map(),
+      privateInputScope: s => s.scope, renderMessages() {}, renderQueueArea() {},
+      stagedImageUrl: img => img.url, queueMessageIdentity: m => m.id, queueMessageText: m => m.text || "",
+    });
+    const sentApi = rawVm.runInContext(
+      `(() => {\n${loaded.moduleText("features/queue/sent-display.js")}\nreturn { confirmSendDisplay };\n})()`,
+      sentCtx
+    );
+    assert.equal(
+      sentApi.confirmSendDisplay(
+        { threadId: "t-conv", clientUserMessageId: "c-1", prompt: "hello" },
+        { ok: true, conversationId: "t-conv", queued: false, queuedMessages: [] }
+      ),
+      true,
+      "confirmSendDisplay 必须兼容 conversationId 与 queued:false 的直发回执"
+    );
+    assert.equal(
+      sentApi.confirmSendDisplay(
+        { threadId: "t-conv", clientUserMessageId: "c-2", prompt: "mismatch" },
+        { ok: true, conversationId: "t-other", queued: false, queuedMessages: [] }
+      ),
+      false,
+      "conversationId 不匹配时必须拒绝确认"
+    );
+  }
 });

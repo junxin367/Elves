@@ -581,18 +581,55 @@ impl Projection {
         self.compaction_records.iter().rev().find(|r|r.thread_id==id && r.turn_id==turn && r.item["id"]==item).map(|r|&r.item)
     }
 
-    /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录轮次；
-    /// 若存在，则 `/api/read/thread` 不应给出可能误跳过 `/api/read/history` 的指纹。
-    pub(crate) fn has_unpersisted_latest_turn(&self, id: &str, latest_turn_id: Option<&str>) -> bool {
+    /// 检查投影层是否持有尚未落盘进 `latest_turn` 的活跃计划轮次或压缩记录（严格对齐 `history()` 补轮条件）：
+    /// - 历史更早轮次的已完成压缩（`position_at_ms < latest_started_ms`）不视为未落盘，避免曾压缩会话指纹永久为 null；
+    /// - 同轮压缩若原生 `latest_turn["items"]` 尚未包含该条目或尚未落盘终态，则返回 true 触发安全静默校准。
+    pub(crate) fn has_unpersisted_latest_turn(&self, id: &str, latest_turn: Option<&Value>) -> bool {
+        let latest_turn_id = latest_turn
+            .and_then(|turn| turn.get("id").or_else(|| turn.get("turnId")))
+            .and_then(Value::as_str);
         if let Some(active_turn_id) = self.active.get(id)
             && self.plans.contains_key(&(id.to_owned(), active_turn_id.clone()))
             && latest_turn_id != Some(active_turn_id.as_str())
         {
             return true;
         }
+        let latest_started_ms = latest_turn.and_then(turn_started_ms);
+        let latest_items = latest_turn.and_then(|turn| turn["items"].as_array());
         self.compaction_records
             .iter()
-            .any(|record| record.thread_id == id && latest_turn_id != Some(record.turn_id.as_str()))
+            .filter(|record| record.thread_id == id)
+            .any(|record| {
+                let record_completed = record.item["completed"] == true;
+                if latest_turn_id == Some(record.turn_id.as_str()) {
+                    // 同轮压缩：核对原生末轮 items 是否已落盘该条目及终态
+                    let record_item_id = record.item["id"].as_str();
+                    let found = latest_items.and_then(|items| {
+                        items.iter().find(|item| {
+                            record_item_id.is_some() && item["id"].as_str() == record_item_id
+                        })
+                    });
+                    match found {
+                        None => true,
+                        Some(native) => {
+                            record_completed
+                                && native["completed"] != true
+                                && !matches!(
+                                    native["status"]
+                                        .as_str()
+                                        .or_else(|| native["status"]["type"].as_str()),
+                                    Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled")
+                                )
+                        }
+                    }
+                } else if !record_completed {
+                    // 进行中的压缩尚未进入原生末轮
+                    true
+                } else {
+                    // 已完成的压缩仅当晚于/等于当前末轮起始时间（或无末轮）时才可能是尚未落盘的最新独立压缩轮
+                    latest_started_ms.is_none_or(|started| record.position_at_ms >= started)
+                }
+            })
     }
 
     pub fn history(&self, id: &str, mut history: Value, latest: bool) -> Value {
@@ -2226,5 +2263,70 @@ mod tests {
         let response = projection.events(&json!({"epoch":projection.epoch,"cursor":0}));
         assert_eq!(response["reset"], true);
         assert_eq!(response["events"], json!([]));
+    }
+
+    #[test]
+    fn has_unpersisted_latest_turn_ignores_older_completed_compactions_and_detects_same_turn_pending() {
+        let mut projection = Projection::default();
+        let thread_id = "codex-thread-compact";
+        // 1) 更早历史轮次的已完成压缩不得让最新轮次指纹永久为 null（startedAt 按秒自动换算毫秒）
+        projection.compaction_records.push_back(CompactionRecord {
+            thread_id: thread_id.to_owned(),
+            turn_id: "turn-old".to_owned(),
+            position_at_ms: 1_700_000_001_000,
+            sequence: 1,
+            item: json!({ "id": "cmp-old", "type": "contextCompaction", "completed": true }),
+        });
+        let latest_turn = json!({
+            "id": "turn-new",
+            "status": "completed",
+            "startedAt": 1_700_000_002,
+            "items": [{ "id": "u-1", "type": "userMessage" }]
+        });
+        assert!(
+            !projection.has_unpersisted_latest_turn(thread_id, Some(&latest_turn)),
+            "历史轮次已完成压缩早于末轮起始时间时，不应被判为未落盘"
+        );
+
+        // 2) 同轮压缩尚未进入原生 latest_turn.items 时必须判未落盘
+        projection.compaction_records.push_back(CompactionRecord {
+            thread_id: thread_id.to_owned(),
+            turn_id: "turn-new".to_owned(),
+            position_at_ms: 1_700_000_002_500,
+            sequence: 2,
+            item: json!({ "id": "cmp-same", "type": "contextCompaction", "completed": true }),
+        });
+        assert!(
+            projection.has_unpersisted_latest_turn(thread_id, Some(&latest_turn)),
+            "同轮压缩尚未落盘进 latest_turn.items 时必须返回 true"
+        );
+
+        // 3) 同轮压缩已进入 latest_turn.items 但原生条目尚未落盘终态 -> 仍判未落盘
+        let latest_in_progress_cmp = json!({
+            "id": "turn-new",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_700_000_002_000u64,
+            "items": [{ "id": "cmp-same", "type": "contextCompaction", "status": "inProgress", "completed": false }]
+        });
+        assert!(projection.has_unpersisted_latest_turn(thread_id, Some(&latest_in_progress_cmp)));
+
+        // 4) 同轮压缩已在原生条目落盘完成态 -> 允许输出指纹
+        let latest_done_cmp = json!({
+            "id": "turn-new",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_002_000u64,
+            "items": [{ "id": "cmp-same", "type": "contextCompaction", "status": "completed", "completed": true }]
+        });
+        assert!(!projection.has_unpersisted_latest_turn(thread_id, Some(&latest_done_cmp)));
+
+        // 5) 晚于末轮起始时间的其他轮独立已完成压缩 -> 仍判未落盘
+        projection.compaction_records.push_back(CompactionRecord {
+            thread_id: thread_id.to_owned(),
+            turn_id: "turn-after".to_owned(),
+            position_at_ms: 1_700_000_003_000,
+            sequence: 3,
+            item: json!({ "id": "cmp-after", "type": "contextCompaction", "completed": true }),
+        });
+        assert!(projection.has_unpersisted_latest_turn(thread_id, Some(&latest_done_cmp)));
     }
 }

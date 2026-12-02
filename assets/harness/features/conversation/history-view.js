@@ -19,7 +19,7 @@ import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
   clearThreadInlineError, followMessages, historyCursor, historyError, historyInitialized, historyLoadButton,
-  itemVersions, legacySentDisplayTurn, messageFrame, messageVersion, renderTurnPlan, renderedItems, renderedTurns,
+  itemVersions, legacySentDisplayTurn, messageFrame, messageVersion, partialItems, renderTurnPlan, renderedItems, renderedTurns,
   restoreClaudeHistoryOrder, setFollowMessages, setHistoryCursor, setHistoryInitialized, setHistoryScrollTop,
   setMessageFrame, setMessageVersion, sessionPlan, setRecentHistoryPage, setSessionPlan, setTranscriptChecking,
   syncHistoryButtons, threadInlineError, turnFieldVersions, turnVersions, updateScrollControl, visibleMessageAnchor
@@ -457,7 +457,13 @@ export function restoreTranscript(id) {
     if (claudeThreadId(id) && Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
       restoreClaudeHistoryOrder(liveStore.claudeOrder);
     }
-    // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，防止随后触发的静默历史校准被较慢快照回滚。
+    // 仅 Claude 恢复会话级 sessionPlan；须在登记 turnFieldVersions 之前执行，避免刚写入 "$session:plan" 后把自己拦截清空。
+    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
+    if (typeof partialItems !== "undefined" && liveStore.partialItems?.size) {
+      for (const partialKey of liveStore.partialItems) partialItems.add(partialKey);
+    }
+    // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，配合 mergeHistoryTurn 的 liveTouched 保护，
+    // 防止随后触发的静默历史校准把已定稿或流式领先的实时条目回滚到较慢快照。
     if ((liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
         && typeof setMessageVersion === "function" && typeof turnVersions !== "undefined"
         && typeof itemVersions !== "undefined") {
@@ -466,8 +472,6 @@ export function restoreTranscript(id) {
       for (const itemKey of liveStore.touchedItems || []) itemVersions.set(itemKey, nextVer);
       for (const fieldKey of liveStore.touchedFields || []) turnFieldVersions.set(fieldKey, nextVer);
     }
-    // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
-    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
     if (view) {
       for (const [key, value] of view.items) renderedItems.set(key, value);
       for (const [key, value] of view.groups) renderedTurns.set(key, value);
