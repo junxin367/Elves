@@ -5345,19 +5345,24 @@ async fn read(
     if action == "notifications" {
         validate_notifications_response(&value, &payload)?;
     }
-    if action == "history" {
-        state.controller.attach_history_images(&mut value);
-    }
-    if matches!(
-        action.as_str(),
-        "thread" | "queue" | "queueEdit" | "sendState"
-    ) {
-        state.controller.attach_queue_images(&mut value);
-    }
+    let controller = state.controller.clone();
     let gzip = accepts_gzip(&headers);
-    let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
-        .await
-        .map_err(|_| ApiError::new(503, "会话数据处理暂时失败，请重试读取"))??;
+    // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）与 JSON 压缩一并放入 blocking 池，
+    // 避免在 Tokio async worker 线程上执行同步文件 I/O 阻塞其他并发切换请求。
+    let response = tokio::task::spawn_blocking(move || {
+        if action == "history" {
+            controller.attach_history_images(&mut value);
+        }
+        if matches!(
+            action.as_str(),
+            "thread" | "queue" | "queueEdit" | "sendState"
+        ) {
+            controller.attach_queue_images(&mut value);
+        }
+        read_json_response(value, gzip)
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "会话数据处理暂时失败，请重试读取"))??;
     authorization.check().await.map_err(authorization_error)?;
     Ok(response)
 }

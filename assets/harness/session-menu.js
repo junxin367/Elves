@@ -908,18 +908,24 @@ export function mountSessionMenu({
     // 用户要求 Codex 仅使用服务模式：每秒检查一次，快照最多复用 2 秒，与正文补读同步覆盖状态变化。
     if (entry.snapshot && !entry.dirty && Date.now() - entry.snapshot.loadedAtMs < 2000)
       return Promise.resolve(entry.snapshot.data);
-    const version = entry.revision, job = { promise: null };
+    const version = entry.revision;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const job = { promise: null, controller };
     entry.dirty = false; entry.again = false;
     if (!background && message) {
       message = "";
       if (opened && !cached) render();
     }
-    job.promise = Promise.resolve().then(() => accepts(entry, version) ? load(value.threadId) : null).then(result => {
-      if (!accepts(entry, version)) return null;
+    job.promise = Promise.resolve().then(() => accepts(entry, version) ? load(value.threadId, controller?.signal) : null).then(result => {
+      if (controller?.signal?.aborted || !accepts(entry, version)) return null;
       const data = menuResponse(result, value.threadId);
       applySnapshot(entry, { data, loadedAtMs: Date.now() }, true);
       return data;
     }).catch(error => {
+      if (controller?.signal?.aborted || error?.name === "AbortError") {
+        if (accepts(entry, version)) entry.dirty = true;
+        return null;
+      }
       if (accepts(entry, version)) {
         entry.dirty = true;
         if (owns(value.owner)) {
@@ -1187,6 +1193,14 @@ export function mountSessionMenu({
     updateContext() {
       const value = syncContext();
       if (covered) { syncActiveBackgroundTasks(); return; }
+      // 切换至其他主会话时立即取消旧会话挂起的 /api/read/relatedThreads，避免未取消辅助请求占满 HTTP/1.1 连接池。
+      for (const candidate of entries.values()) {
+        if (candidate.owner !== value.owner && candidate.request) {
+          candidate.request.controller?.abort();
+          candidate.request = null;
+          candidate.dirty = true;
+        }
+      }
       const entry = entryFor(value);
       syncBackgroundTasks();
       syncActiveBackgroundTasks();
@@ -1211,7 +1225,7 @@ export function mountSessionMenu({
     updateSideThread(parentThreadId, item, { remove = false } = {}) {
       for (const entry of entries.values()) {
         if (entry.context.threadId !== parentThreadId || !entry.snapshot || !accepts(entry)) continue;
-        ++entry.revision; entry.request = null; entry.dirty = true;
+        ++entry.revision; entry.request?.controller?.abort(); entry.request = null; entry.dirty = true;
         const sideThreads = entry.snapshot.data.sideThreads.filter(value => value.id !== item.id);
         if (!remove) sideThreads.push(item);
         applySnapshot(entry, { data: { ...entry.snapshot.data, sideThreads }, loadedAtMs: entry.snapshot.loadedAtMs }, true);
@@ -1222,7 +1236,7 @@ export function mountSessionMenu({
       for (const entry of entries.values()) {
         if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId)) continue;
         // iframe 的实时状态先于在途目录读取；推进本页代次，迟到旧快照不能把新图标回退。
-        ++entry.revision; entry.request = null; entry.dirty = true;
+        ++entry.revision; entry.request?.controller?.abort(); entry.request = null; entry.dirty = true;
         const sideThreads = entry.snapshot.data.sideThreads.map(item => item.id === threadId
           ? { ...item, ...snapshot, id: item.id } : item);
         applySnapshot(entry, { ...entry.snapshot, data: { ...entry.snapshot.data, sideThreads } }, false);
@@ -1231,7 +1245,7 @@ export function mountSessionMenu({
     markSideThreadRead(threadId) {
       for (const entry of entries.values()) {
         if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId && item.hasUnreadTurn === true)) continue;
-        ++entry.revision; entry.request = null; entry.dirty = true;
+        ++entry.revision; entry.request?.controller?.abort(); entry.request = null; entry.dirty = true;
         applySnapshot(entry, { ...entry.snapshot, data: { ...entry.snapshot.data,
           sideThreads: entry.snapshot.data.sideThreads.map(item => {
             if (item.id !== threadId) return item;
@@ -1246,6 +1260,8 @@ export function mountSessionMenu({
     removeThread(threadId) {
       for (const [key, entry] of entries) {
         if (entry.context.threadId !== threadId) continue;
+        entry.request?.controller?.abort();
+        entry.request = null;
         entries.delete(key);
         try { Promise.resolve(cache?.remove?.(entry.context.cacheScope, threadId)).catch(() => {}); } catch {}
       }
@@ -1256,6 +1272,10 @@ export function mountSessionMenu({
     dispose() {
       if (disposed) return;
       disposeTasks?.();
+      for (const entry of entries.values()) {
+        entry.request?.controller?.abort();
+        entry.request = null;
+      }
       close(false, true); disposed = true; entries.clear(); cached = null; suppressedClick = null; blockedContext = null;
       for (const remove of listeners) remove();
       for (const [name, value] of originalAria) {

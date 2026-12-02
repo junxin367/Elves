@@ -39,14 +39,19 @@ export async function loadModels(force = false, { includeAvailable = false } = {
     return models;
   }
   if (modelsPromise) {
-    if (!includeAvailable || modelsPromise.includeAvailable) return modelsPromise;
-    // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
-    await modelsPromise.catch(() => {});
-    return current() ? loadModels(force, { includeAvailable: true }) : [];
+    if (modelsPromise.contextKey === contextKey && modelsPromise.scope === scope) {
+      if (!includeAvailable || modelsPromise.includeAvailable) return modelsPromise;
+      // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
+      await modelsPromise.catch(() => {});
+      return current() ? loadModels(force, { includeAvailable: true }) : [];
+    }
+    modelsPromise.controller?.abort();
+    setModelsPromise(null);
   }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
   const request = (async () => {
-    const result = await api("/api/read/models", { ...context, forceReload: force, includeAvailable });
-    if (!current()) return [];
+    const result = await api("/api/read/models", { ...context, forceReload: force, includeAvailable }, undefined, controller?.signal);
+    if (controller?.signal?.aborted || !current()) return [];
     if (!Array.isArray(result.data) || !result.data.every(model => model && typeof model.model === "string"
         && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
         && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts))))
@@ -79,9 +84,13 @@ export async function loadModels(force = false, { includeAvailable = false } = {
     return models;
   })();
   request.includeAvailable = includeAvailable;
+  request.contextKey = contextKey;
+  request.scope = scope;
+  request.controller = controller;
   setModelsPromise(request);
   try { return await request; }
   catch (error) {
+    if (controller?.signal?.aborted || error?.name === "AbortError") return [];
     if (current()) { setModelsRetryAt(Date.now() + catalogRetryMs); setModelLoadError(error.message); }
     throw error;
   }

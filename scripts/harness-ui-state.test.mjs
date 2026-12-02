@@ -35045,3 +35045,291 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
   assert.equal(bgStore.turns.get("agy-turn-8").items.find(it => it.id === "card-8").displayStatus, "completed");
   assert.equal(bgStore.knownTurnCount, 10);
 });
+
+test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即高亮且核心读抢先发、隐藏侧边停轮询与旧菜单取消", async () => {
+  // 1) StreamTextPacer feedStreamText + scheduleStreamItemUpdate：已挂载流式正文走局部更新，不置位 messageFrame；折叠态思考不触发重绘。
+  const pacer = await import("../assets/harness/features/conversation/stream-pacer.js");
+  pacer.clearStreamPacer();
+  const seeded = pacer.syncStreamText("turn-1:msg-1", "你好", { running: true });
+  assert.equal(seeded.streaming, true);
+  let scheduleFullCount = 0;
+  const renderedItems = new Map();
+  const msgNode = { isConnected: true, tagName: "ARTICLE" };
+  const foldReasonNode = { isConnected: true, tagName: "DETAILS", open: false, _toolOutputItem: null };
+  renderedItems.set("turn-1:msg-1", { item: { id: "msg-1", type: "agentMessage", text: "你好" }, node: msgNode });
+  renderedItems.set("turn-1:reason-1", { item: { id: "reason-1", type: "reasoning", content: ["初始"] }, node: foldReasonNode });
+  const hvCtx = rawVm.createContext({
+    renderedItems,
+    messageFrame: null,
+    setMessageFrame() { scheduleFullCount++; },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    selectedId: "t1",
+    selectionVersion: 1,
+    feedStreamText: pacer.feedStreamText,
+    textContent: item => item.text || "",
+    renderMessages() { scheduleFullCount++; },
+    renderItem() {},
+    $: () => null,
+    followMessages: true,
+    composerScroll: null,
+    setHistoryScrollTop() {},
+    updateScrollControl() {},
+  });
+  rawVm.runInContext(
+    sourceSection("let pendingStreamItemFrame = null;", "function flushStreamingTick("),
+    hvCtx,
+  );
+  const nextMsg = { id: "msg-1", type: "agentMessage", text: "你好世界，流式增量更新" };
+  hvCtx.scheduleStreamItemUpdate("turn-1", nextMsg);
+  assert.equal(scheduleFullCount, 0, "流式正文 delta 命中 feedStreamText 时绝不得置位 messageFrame 击穿局部快路径");
+  assert.strictEqual(renderedItems.get("turn-1:msg-1").item, nextMsg, "缓存项引用须同步更新为最新原文对象");
+
+  const nextReason = { id: "reason-1", type: "reasoning", content: ["初始", "更多思考"] };
+  hvCtx.scheduleStreamItemUpdate("turn-1", nextReason);
+  assert.equal(scheduleFullCount, 0, "折叠态思考收到 delta 不得触发全量重绘");
+  assert.strictEqual(foldReasonNode._toolOutputItem, nextReason, "折叠态须同步 _toolOutputItem 以便用户点开即看最新全文");
+  // 回退路径保护：当 feedStreamText 返回 false（如 prefers-reduced-motion）或展开态命令被同帧 scheduleMessages() 抢占时，
+  // 绝不能提前改写 cached.item，否则 renderMessages() 会误判未变化而吞掉增量。
+  const oldCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\n" };
+  const openCmdNode = { isConnected: true, tagName: "DETAILS", open: true, _toolOutputItem: oldCmd };
+  renderedItems.set("turn-1:cmd-1", { item: oldCmd, node: openCmdNode });
+  const nextCmd = { id: "cmd-1", type: "commandExecution", aggregatedOutput: "line1\nline2\n" };
+  hvCtx.scheduleStreamItemUpdate("turn-1", nextCmd);
+  assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "展开态命令在 RAF 实际渲染前不得提前覆盖 cached.item");
+  hvCtx.scheduleMessages();
+  assert.strictEqual(renderedItems.get("turn-1:cmd-1").item, oldCmd, "同帧被 scheduleMessages() 抢占取消后 cached.item 仍须保留旧引用以便全量重绘");
+  const unseededMsg = { id: "msg-2", type: "agentMessage", text: "旧文本" };
+  renderedItems.set("turn-1:msg-2", { item: unseededMsg, node: { isConnected: true, tagName: "ARTICLE" } });
+  const updatedUnseeded = { id: "msg-2", type: "agentMessage", text: "新文本" };
+  hvCtx.scheduleStreamItemUpdate("turn-1", updatedUnseeded);
+  assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
+  pacer.clearStreamPacer();
+
+  // 2) selectThread：点击未缓存会话时在 50ms 磁盘读解决前就同步高亮侧栏，且先于 updateComposer 发起核心 thread/history。
+  const timeline = [];
+  let releaseDiskRead;
+  const diskPromise = new Promise(resolve => { releaseDiskRead = resolve; });
+  const nodes = new Map([
+    ["#project-select-slot", { hidden: false }],
+    ["#messages", { replaceChildren() {} }],
+    ["#thread-title", { textContent: "" }],
+    ["#thread-path", { textContent: "" }],
+    ["#model-settings", { hidden: true }],
+  ]);
+  const selCtx = rawVm.createContext({
+    AbortController,
+    EventSource: { OPEN: 1, CONNECTING: 0 },
+    $: selector => nodes.get(selector),
+    notice() {},
+    closePopup() {},
+    closeMobileSidebar() {},
+    session: { device: { id: "dev-1" }, capabilities: {} },
+    sidebar: { recent: [{ id: "t-target", title: "目标会话", cwd: "/repo", backend: "codex", instanceId: "codex:local" }], pinnedThreads: [], projects: [] },
+    selectedId: "t-old",
+    setSelectedId(v) { selCtx.selectedId = v; },
+    creating: false,
+    setCreating(v) { selCtx.creating = v; },
+    setSuppressAutomaticNewChat() {},
+    thread: { id: "t-old", title: "旧会话" },
+    setThread(v) { selCtx.thread = v; },
+    turns: new Map(),
+    transcriptEvents: new Map(),
+    connected: true,
+    pageLeaving: false,
+    document: { hidden: false },
+    selectionVersion: 1,
+    setSelectionVersion(v) { return selCtx.selectionVersion = v; },
+    setSelectionToken() {},
+    relatedSelectionVersion: 1,
+    setRelatedSelectionVersion(v) { return selCtx.relatedSelectionVersion = v; },
+    threadReadVersion: 1,
+    setThreadReadVersion(v) { return selCtx.threadReadVersion = v; },
+    selectionController: null,
+    setSelectionController(v) { selCtx.selectionController = v; },
+    historyInitialized: false,
+    setHistoryInitialized(v) { selCtx.historyInitialized = v; },
+    historyLoading: false,
+    setHistoryCursor() {},
+    setTranscriptChecking() {},
+    setRecentHistoryPage() {},
+    setThreadReadFailed() {},
+    tokenUsageVersion: 1, fastModeVersion: 1, statusVersion: 1, messageVersion: 1,
+    questionVersion: 1, goalVersion: 1, compactionVersion: 1, queueVersion: 1,
+    notifiedTokenUsage: null, setNotifiedTokenUsage() {},
+    notifiedGoal: null, setNotifiedGoal() {},
+    notifiedQuestions: null, setNotifiedQuestions() {},
+    notifiedQueue: null, notifiedQueueEdits: null, queueSnapshotVersion: null,
+    notifiedStatus: null,
+    relatedSessionView: null, setRelatedSessionView() {},
+    relatedReturnTranscript: null, setRelatedReturnTranscript() {},
+    sideCreationView: null,
+    relatedMenuTimer: null, setRelatedMenuTimer() {},
+    setRelatedBackPending() {},
+    sessionMenu: { close() {}, isSuspended: () => false, resume() {} },
+    sessionTools: { updateContext() {} },
+    stream: { readyState: 1 },
+    readScope: "scope-1",
+    readCache: { get: () => diskPromise },
+    transcriptCache: { put() {} },
+    validRelatedThreadId: () => true,
+    relatedViewForThread: () => null,
+    normalizeRelatedView: () => null,
+    threadDeleted: () => false,
+    finishRelatedSessionExit() {},
+    stopGoalLiveTimer() {},
+    cancelMessageEdit() {},
+    rememberDraft() {},
+    rememberTranscript(opts) { timeline.push(["rememberTranscript", opts?.deferPersist]); },
+    resetMessages() {},
+    setPendingSteer() {},
+    setEditingQueuedMessage() {},
+    randomId: () => "tok-1",
+    syncReceiptSelection() {},
+    settleSentMessageDisplays() {},
+    backendAvailable: () => true,
+    setConnection() {},
+    syncRelatedSessionLayout() {},
+    restoreDraft() {},
+    resetComposerOptions() {},
+    restoreQueuedMessageEdit() {},
+    reloadScheduledMessages() { timeline.push("scheduledMessages"); },
+    blockingRequestState: () => ({ generation: 1 }),
+    renderApprovals() {},
+    restoreTranscript: () => null,
+    historyPlaceholder: () => ({}),
+    currentThreadDisplay: () => null,
+    threadEphemeralState: () => false,
+    rememberThreadDisplay() {},
+    threadLocation: item => item?.cwd || "",
+    renderOutcomeMarker() {},
+    renderSidebar() { timeline.push("renderSidebar"); },
+    updateComposer() { timeline.push("updateComposer"); },
+    requestPromptEndFocus() {},
+    optionalCachedRead: task => task,
+    persistentThreadDisplayAllowed: () => true,
+    reconcileRemoteFastPreference: v => v,
+    rememberReadingPosition() {},
+    syncThreadHash() {},
+    syncRequestedPromptEndFocus() {},
+    privateInputScope: () => "scope-1",
+    loadHistory() { timeline.push("history"); return Promise.resolve(); },
+    api(path) {
+      timeline.push(path);
+      return Promise.resolve({ ok: true, thread: { id: "t-target", title: "目标会话", cwd: "/repo" } });
+    },
+    applyRelatedThreadMetadata() {},
+    mergeBlockingRequestsRead() {},
+    refreshTranscriptEvents() {},
+    applyQueueRead() {},
+    reconcileCompaction() {},
+    syncEditableMessageMetadata() {},
+    scheduleMessages() {},
+    isActiveThread: () => false,
+    markVisibleThreadRead: () => Promise.resolve(),
+    clearTimeout() {},
+  });
+  rawVm.runInContext(sourceSection("async function selectThread(", "function showWelcome("), selCtx);
+  const switching = selCtx.selectThread("t-target");
+  // 此时 50ms IDB 尚未完成，但侧栏高亮、标题与核心读取必须已经同步发出！
+  assert.equal(nodes.get("#thread-title").textContent, "目标会话", "未等 50ms IDB 就应立即展示摘要标题");
+  assert.ok(timeline.includes("renderSidebar"), "未等 50ms IDB 就应立即高亮目标侧栏行");
+  assert.ok(timeline.indexOf("history") < timeline.indexOf("updateComposer"), "核心 history 须抢先于 updateComposer 辅助请求发出");
+  assert.ok(timeline.indexOf("/api/read/thread") < timeline.indexOf("updateComposer"), "核心 thread 须抢先于 updateComposer 辅助请求发出");
+  assert.deepEqual(timeline[0], ["rememberTranscript", true], "切会话须以 deferPersist: true 延后旧会话重型落盘");
+  releaseDiskRead(null);
+  await switching;
+
+  // 3) 隐藏侧边 iframe：loadSidebar 直接短路，startConnectionPoll 隐藏期间不发轮询。
+  let sidebarApiCalls = 0, sessionPollCalls = 0;
+  const sideListCtx = rawVm.createContext({
+    pageLeaving: false,
+    workspaceSidePanel: true,
+    document: { hidden: false },
+    api() { sidebarApiCalls++; return Promise.resolve({}); },
+  });
+  rawVm.runInContext(sourceSection("async function loadSidebar(", "function captureSidebarPopup("), sideListCtx);
+  await sideListCtx.loadSidebar();
+  assert.equal(sidebarApiCalls, 0, "侧边嵌入页无侧栏 DOM，loadSidebar 必须直接短路");
+
+  const pollIntervals = [];
+  const sidePollCtx = rawVm.createContext({
+    pageLeaving: false,
+    workspaceSidePanel: true,
+    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "false" } } },
+    session: { device: { id: "dev-1" } },
+    connectionPollVersion: 1,
+    setConnectionPollVersion(v) { return sidePollCtx.connectionPollVersion = v; },
+    connect: { poll: null },
+    connectionPollPending: null,
+    setConnectionPollPending(v) { sidePollCtx.connectionPollPending = v; },
+    stream: { readyState: 1 },
+    nativeConnectionVersion: 1,
+    connectionCycleVersion: 1,
+    clearInterval() {},
+    setInterval(fn) { pollIntervals.push(fn); return 1; },
+    ensureStream() {},
+    readConnectionSession() { sessionPollCalls++; return Promise.resolve({}); },
+  });
+  rawVm.runInContext(sourceSection("function stopConnectionPoll(", "function retireForegroundReads("), sidePollCtx);
+  sidePollCtx.startConnectionPoll("dev-1");
+  await pollIntervals[0]();
+  assert.equal(sessionPollCalls, 0, "隐藏的侧边 iframe 不得发起 15s /api/session 轮询");
+
+  // 4) session-menu.js：切换主会话时立即 abort 旧主会话挂起的 loadRelatedThreads 请求。
+  let activeThread = "main-a";
+  const receivedSignals = [];
+  const sessionMenuSource = await readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8");
+  const makeMiniEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(), className: "", hidden: false, disabled: false, isConnected: true,
+    dataset: {}, style: {}, children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    addEventListener() {}, removeEventListener() {},
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = [...items]; },
+    contains: () => false, closest: () => null, remove() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+  });
+  const menuCtx = rawVm.createContext({
+    AbortController,
+    window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1200, innerHeight: 800 },
+    document: { body: makeMiniEl("body"), hidden: false, activeElement: null, createElement: tag => makeMiniEl(tag), addEventListener() {}, removeEventListener() {}, querySelector: () => null, querySelectorAll: () => [] },
+    globalThis: { matchMedia: () => ({ matches: false }) },
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    element: tag => makeMiniEl(tag), button: () => makeMiniEl("button"), icon: () => makeMiniEl("span"),
+    createMenuTitle: () => makeMiniEl("div"), createMenuItem: () => makeMiniEl("button"),
+    createMenuEmpty: () => makeMiniEl("div"), createMenuSeparator: () => makeMiniEl("div"),
+    createMenuDescription: () => makeMiniEl("div"), createMenuButton: () => makeMiniEl("button"),
+    normalizeSessionStatus: () => null, sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: () => null, normalizeBackgroundTasks: () => [], updateSessionMenuAria() {},
+  });
+  rawVm.runInContext(sessionMenuSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuCtx);
+  const menuApi = menuCtx.mountSessionMenu({
+    trigger: makeMiniEl("button"),
+    getContext: () => ({
+      deviceId: "dev", cacheScope: "scope", threadId: activeThread, connected: true,
+      subagentsEnabled: true, sideThreadsEnabled: true, relatedScope: "dev:1"
+    }),
+    load: (tid, signal) => new Promise(() => { receivedSignals.push({ tid, signal }); }),
+    openChanges() {}, openFiles() {}, openBrowser() {},
+  });
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(receivedSignals.length, 1);
+  assert.equal(receivedSignals[0].tid, "main-a");
+  assert.equal(receivedSignals[0].signal.aborted, false);
+  activeThread = "main-b";
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(receivedSignals[0].signal.aborted, true, "切换到 main-b 时必须中止 main-a 挂起的 relatedThreads 请求");
+  assert.equal(receivedSignals[1].tid, "main-b");
+  activeThread = "main-a";
+  menuApi.updateContext();
+  await Promise.resolve();
+  assert.equal(receivedSignals[1].signal.aborted, true, "切回 main-a 时必须中止 main-b 挂起的请求");
+  assert.equal(receivedSignals.length, 3, "被中止的 main-a 必须恢复 dirty，切回后立即重拉");
+  assert.equal(receivedSignals[2].tid, "main-a");
+  menuApi.dispose();
+  assert.equal(receivedSignals[2].signal.aborted, true, "dispose 时必须中止剩余在途 relatedThreads 请求");
+});

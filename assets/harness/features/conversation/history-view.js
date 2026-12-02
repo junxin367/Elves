@@ -26,7 +26,7 @@ import {
 } from "./history-state.js";
 import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
 import { getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
-import { pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
+import { feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "./receipt-context.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
@@ -154,9 +154,111 @@ function renderTurnError(error, turn = {}, { nativeTexts = nativeTurnErrorTexts(
   });
 }
 
+let pendingStreamItemFrame = null;
+let pendingStreamSelection = null;
+const pendingStreamItems = new Map();
+
+function clearPendingStreamItems() {
+  pendingStreamItems.clear();
+  pendingStreamSelection = null;
+  if (pendingStreamItemFrame != null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(pendingStreamItemFrame);
+    pendingStreamItemFrame = null;
+  }
+}
+
 export function scheduleMessages() {
+  clearPendingStreamItems();
   if (messageFrame != null) return;
   setMessageFrame(requestAnimationFrame(() => { setMessageFrame(null); renderMessages(); }));
+}
+
+function flushPendingStreamItems() {
+  pendingStreamItemFrame = null;
+  const expected = pendingStreamSelection;
+  pendingStreamSelection = null;
+  if (messageFrame != null || !pendingStreamItems.size
+      || (expected && (expected.selectedId !== selectedId || expected.selectionVersion !== selectionVersion))) {
+    pendingStreamItems.clear();
+    return;
+  }
+  const entries = [...pendingStreamItems.entries()];
+  pendingStreamItems.clear();
+  const root = $("#messages");
+  if (!root) return;
+  const bottom = followMessages && !composerScroll?.collapsed;
+  const oldTop = root.scrollTop;
+  let needsFullRender = false;
+  for (const [key, nextItem] of entries) {
+    const cached = renderedItems.get(key);
+    if (!cached || !cached.node?.isConnected) {
+      needsFullRender = true;
+      break;
+    }
+    const nextNode = renderItem(nextItem, cached.node, cached.inActivity, cached.running, key);
+    if (nextNode !== cached.node) {
+      needsFullRender = true;
+      break;
+    }
+    cached.item = nextItem;
+    if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = nextItem;
+  }
+  if (needsFullRender) {
+    renderMessages();
+    return;
+  }
+  if (bottom) root.scrollTop = root.scrollHeight;
+  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
+  setHistoryScrollTop(root.scrollTop);
+  updateScrollControl();
+}
+
+// 纯流式 delta 快路径：已挂载条目直接喂给 StreamTextPacer 或原位刷新单节点，不置位 messageFrame，
+// 防止每条 delta 击穿 flushStreamingTick() 退化为 60fps 全量 renderMessages() 拖慢切会话与点击响应；
+// 仅在快路径确实接管渲染时才推进 cached.item，避免 prefers-reduced-motion 或同帧回退全量渲染时误判未变化而丢增量。
+export function scheduleStreamItemUpdate(turnId, item) {
+  if (!turnId || !item?.id) { scheduleMessages(); return; }
+  const key = `${turnId}:${item.id}`;
+  const cached = renderedItems.get(key);
+  if (!cached || !cached.node?.isConnected || cached.item?.type !== item.type) {
+    scheduleMessages();
+    return;
+  }
+  if (item.type === "reasoning" || item.type === "commandExecution") {
+    // 折叠态 <details> 不渲染正文且摘要不随 delta 变化，同步引用后即可跳过整页重绘。
+    if (cached.node.tagName === "DETAILS" && !cached.node.open) {
+      cached.item = item;
+      cached.node._toolOutputItem = item;
+      return;
+    }
+    if (item.type === "reasoning") {
+      const text = [item.summary, item.content]
+        .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
+        .join("\n\n");
+      if (typeof feedStreamText === "function" && feedStreamText(key, text)) {
+        cached.item = item;
+        if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = item;
+        return;
+      }
+    }
+    if (messageFrame == null && typeof requestAnimationFrame === "function") {
+      pendingStreamItems.set(key, item);
+      pendingStreamSelection = { selectedId, selectionVersion };
+      if (pendingStreamItemFrame == null) pendingStreamItemFrame = requestAnimationFrame(flushPendingStreamItems);
+      return;
+    }
+    scheduleMessages();
+    return;
+  }
+  if (item.type === "agentMessage" || item.type === "plan") {
+    const text = textContent(item);
+    if (!text.trim()) { scheduleMessages(); return; }
+    if (typeof feedStreamText === "function" && feedStreamText(key, text)) {
+      cached.item = item;
+      return;
+    }
+  }
+  scheduleMessages();
 }
 
 // StreamTextPacer 每帧推进优先走同帧局部原位更新快路径：直接复用当前 RAF 帧仅刷新脏节点并保持贴底，
@@ -215,6 +317,7 @@ function historyGapIndex(turn) {
   return index;
 }
 export function renderMessages(keepScroll = true) {
+  if (typeof clearPendingStreamItems === "function") clearPendingStreamItems();
   cancelAnimationFrame(messageFrame); setMessageFrame(null);
   const root = $("#messages");
   if (!root) return;

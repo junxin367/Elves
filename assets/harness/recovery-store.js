@@ -246,6 +246,8 @@ export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
   };
 }
 
+const preSerializedSnapshots = typeof WeakMap === "function" ? new WeakMap() : null;
+
 export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 1024,
   maxTurns = 250, maxItems = 3000 } = {}) {
   const entries = new Map();
@@ -274,6 +276,7 @@ export function createTranscriptCache({ maxEntries = 5, maxBytes = 6 * 1024 * 10
         const size = new TextEncoder().encode(text).length;
         if (size > maxBytes) continue;
         serialized = text; bytes = size; retained = snapshot;
+        preSerializedSnapshots?.set(retained, { serialized, bytes });
         retainedView = candidate === value ? view : null;
         break;
       }
@@ -516,10 +519,16 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
     put(scope, kind, id, value, { maxAge = 7 * readCacheDay } = {}) {
       const key = recordKey(kind, id), revision = generation;
       if (!scope || owner !== scope) return Promise.reject(new Error("只读快照所属授权已变化"));
-      let serialized;
-      try { serialized = JSON.stringify(value); } catch { return Promise.resolve(false); }
-      if (serialized === undefined) return Promise.resolve(false);
-      const bytes = new TextEncoder().encode(serialized).length;
+      const cachedEncoded = value && typeof value === "object" ? preSerializedSnapshots?.get(value) : null;
+      let serialized, bytes;
+      if (cachedEncoded) {
+        serialized = cachedEncoded.serialized;
+        bytes = cachedEncoded.bytes;
+      } else {
+        try { serialized = JSON.stringify(value); } catch { return Promise.resolve(false); }
+        if (serialized === undefined) return Promise.resolve(false);
+        bytes = new TextEncoder().encode(serialized).length;
+      }
       if (bytes > maxRecordBytes || bytes > maxBytes || !Number.isFinite(maxAge) || maxAge <= 0)
         return Promise.resolve(false);
       const opId = ++opSeq, expiresAt = now() + maxAge;

@@ -290,6 +290,37 @@ export function syncStreamText(key, fullText, { running = false, seedIfNew = fal
   };
 }
 
+export function feedStreamText(key, fullText) {
+  if (!key || bypassPacing()) return false;
+  const entry = entries.get(key);
+  if (!entry || !entry.running) return false;
+  const source = String(fullText ?? "");
+  const now = nowMs();
+  const shownPrefix = entry.targetText.slice(0, entry.displayedLength);
+  if (!source.startsWith(shownPrefix)) {
+    entry.targetText = source;
+    entry.displayedLength = source.length;
+    entry.draining = false;
+    entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+    return false;
+  }
+  if (source.length > entry.targetText.length) {
+    const deltaLen = source.length - entry.targetText.length;
+    const dt = Math.max(20, Math.min(1500, now - entry.lastArrivalAt));
+    const instantRate = deltaLen / dt;
+    entry.ewmaCharsPerMs = 0.15 * instantRate + 0.85 * entry.ewmaCharsPerMs;
+    entry.lastArrivalAt = now;
+    entry.targetText = source;
+  } else if (source !== entry.targetText) {
+    entry.targetText = source;
+    entry.displayedLength = Math.min(entry.displayedLength, source.length);
+  }
+  entry.draining = false;
+  entry.drainFramesLeft = MAX_DRAIN_FRAMES;
+  if (entry.displayedLength < source.length) scheduleLoop();
+  return true;
+}
+
 export function flushStreamPacer(key = null) {
   let flushed = false;
   if (key != null) {

@@ -6,7 +6,7 @@ import { notice } from "../../ui/notice.js";
 import { receiveConversationNaming } from "../settings/conversation-naming.js";
 import {
   loadSidebar, receiveSharedSettings, renderApprovals, renderGoalStatus, renderSidebar, requireAuthentication,
-  resolvePending, scheduleMessages, selectThread, updateComposer
+  resolvePending, scheduleMessages, scheduleStreamItemUpdate, selectThread, updateComposer
 } from "../../core/actions.js";
 import {
   busy, connected, nativeConnectionVersion, selectedId, session, setNativeConnectionVersion, setThread,
@@ -45,7 +45,7 @@ import { receiptForPayload } from "./receipt-registry.js";
 import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEvents, transcriptEventTypes
 } from "./transcript-events.js";
-import { rememberTranscript } from "./transcript.js";
+import { cancelPendingTranscriptPersist, rememberTranscript } from "./transcript.js";
 import { goalVersion, notifiedGoal, setGoalVersion, setNotifiedGoal } from "../goal/state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { isSubagentItem } from "../messages/subagents.js";
@@ -60,7 +60,7 @@ import { stream, withRecoveryErrorSilence } from "../session/connection-state.js
 import { refreshConnectedSession, setConnection } from "../session/connection.js";
 import { relatedMenuTimer, relatedSessionView, setRelatedMenuTimer } from "../session/related-state.js";
 import { retireNativeSideThreads } from "../session/related.js";
-import { syncWorkspaceSidePanelState } from "../session/side-panel.js";
+import { syncWorkspaceSidePanelState, workspaceSidePanel } from "../session/side-panel.js";
 import { currentThreadDisplay, readScope, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import {
   applySidebarThreadOutcome, applySidebarThreadReadState, applySidebarThreadStarted, applySidebarThreadTitle,
@@ -556,6 +556,7 @@ export function receive(event) {
     if (pending?.action === "send" && pending.payload?.threadId === eventThreadId)
       retiredSendPayloads.add(pending.payload);
     clearSentMessageDisplays(eventThreadId, { retire: true });
+    if (typeof cancelPendingTranscriptPersist === "function") cancelPendingTranscriptPersist(eventThreadId);
     transcriptCache.remove(session?.device.id, eventThreadId);
     if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
     threadDisplays.delete(threadDisplayKey(eventThreadId));
@@ -781,9 +782,11 @@ export function receive(event) {
       if (event.method === "turn/diff/updated") {
         turn.diff = params.diff; turnFieldVersions.set(`${turnId}:diff`, version);
       }
+      let pureStreamDelta = null;
       if (params.itemId && (params.delta != null || event.method === "item/reasoning/summaryPartAdded" || event.method === "item/fileChange/patchUpdated")) {
         let index = turn.items.findIndex(item => item.id === params.itemId);
         let item = index < 0 ? null : turn.items[index];
+        const createdNewItem = !item;
         if (!item) {
           const type = event.method.includes("commandExecution") ? "commandExecution" : event.method.includes("reasoning") ? "reasoning"
             : event.method.includes("fileChange") ? "fileChange" : event.method.includes("/plan/") ? "plan" : "agentMessage";
@@ -806,6 +809,11 @@ export function receive(event) {
         } else if (event.method === "item/fileChange/patchUpdated") item.changes = params.changes;
         else item.text = (item.text || "") + params.delta;
         turn.items[index] = item; itemVersions.set(`${turnId}:${item.id}`, version);
+        if (!createdNewItem && !params.turn && !params.item && event.method !== "item/fileChange/patchUpdated"
+            && event.method !== "turn/plan/updated" && event.method !== "turn/diff/updated"
+            && event.method !== "turn/started" && event.method !== "turn/completed") {
+          pureStreamDelta = item;
+        }
       }
       if (nativeError?.terminal && nativeError.turnId === turnId) {
         if (typeof clearThreadInlineError === "function") clearThreadInlineError(selectedId);
@@ -817,9 +825,11 @@ export function receive(event) {
         setNotifiedStatus({ type: "idle" }); setStatusVersion(statusVersion + 1);
         if (thread) thread.status = notifiedStatus;
         updateComposer();
+        pureStreamDelta = null;
       }
       turns.set(turnId, enrichTurnTranscriptEvents(turn));
-      scheduleMessages();
+      if (pureStreamDelta && typeof scheduleStreamItemUpdate === "function") scheduleStreamItemUpdate(turnId, pureStreamDelta);
+      else scheduleMessages();
       // 同步阶段一旦收到本轮思考/回复/工具等实时条目，立即刷新按钮以退出“同步中…”并恢复停止入口。
       if (sending?.phase === "syncing") updateComposer();
       if (event.method === "turn/completed") rememberTranscript();
@@ -840,7 +850,8 @@ export function receive(event) {
   if (event.method === "skills/changed") {
     void refreshSkillCatalog().catch(() => {});
   }
-  if (!suppressSidebarRefresh && ["thread/started", "turn/started", "turn/completed", "remote/sidebarChanged", "thread/name/updated", "thread/status/changed",
+  if (!suppressSidebarRefresh && !(typeof workspaceSidePanel === "boolean" && workspaceSidePanel)
+      && ["thread/started", "turn/started", "turn/completed", "remote/sidebarChanged", "thread/name/updated", "thread/status/changed",
     "project/changed", "thread/project/updated", "thread/readState/updated", "thread/readState/changed",
     "remote/requestsChanged", "serverRequest/resolved"].includes(event.method)) {
     scheduleSidebarRefresh();

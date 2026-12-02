@@ -39,6 +39,7 @@ export function requireAuthentication(...args) { return run("requireAuthenticati
 export function resolvePending(...args) { return run("resolvePending", args); } // features/conversation/pending.js
 export function retryConnectionRecovery(...args) { return run("retryConnectionRecovery", args); } // features/session/page-lifecycle.js
 export function scheduleMessages(...args) { return run("scheduleMessages", args); } // features/conversation/history-view.js
+export function scheduleStreamItemUpdate(...args) { return run("scheduleStreamItemUpdate", args); } // features/conversation/history-view.js
 export function selectThread(...args) { return run("selectThread", args); } // features/conversation/selection.js
 export function shell(...args) { return run("shell", args); } // features/shell.js
 export function showWelcome(...args) { return run("showWelcome", args); } // features/conversation/selection.js

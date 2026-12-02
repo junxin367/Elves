@@ -167,6 +167,35 @@ impl CodexHarness {
                 Ok(json!({"ok":true,"threadId":id}))
             }
             "markRead" => {
+                // 最新原生快照已明确无未读（firstUnread: null）时跳过多余 thread/readState/update 写 RPC，
+                // 但仍须以该原生快照同步 catalog 与 projection，防止外部已读或 turn/completed 残留的 hasUnreadTurn 蓝点卡死。
+                if identity["readState"]
+                    .get("firstUnread")
+                    .is_some_and(Value::is_null)
+                {
+                    let event = json!({
+                        "method":"thread/readState/changed",
+                        "emittedAtMs":crate::now_ms(),
+                        "params":{"threadId":id,"readState":identity["readState"]}
+                    });
+                    self.catalog.observe(&event).await;
+                    let cleared_stale_unread = {
+                        let mut projection = self.projection.lock().await;
+                        let had_unread = projection.threads.get(&id).is_some_and(|row| {
+                            row["hasUnreadTurn"] == true
+                                || !row["readState"]["firstUnread"].is_null()
+                        });
+                        projection.ingest(event);
+                        had_unread
+                    };
+                    if cleared_stale_unread {
+                        self.recent_priority.runtime_changed();
+                        self.projection.lock().await.push(json!({
+                            "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"priorityRead"}
+                        }));
+                    }
+                    return Ok(json!({"ok":true,"threadId":id}));
+                }
                 if let Some(revision) = identity["readState"]["revision"].as_str() {
                     let read = self
                         .runtime

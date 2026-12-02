@@ -590,6 +590,8 @@ pub(super) struct Claude {
     saved: Mutex<Saved>,
     processes: Mutex<HashMap<String, Arc<Process>>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    // 记录最近一次发现会话同步完成的时刻，合并同一次切换会话并发进入的 thread/history 双重全量 read_history。
+    discovered_synced_at: std::sync::Mutex<HashMap<String, Instant>>,
     metadata: Mutex<HashMap<String, (Instant, Value)>>,
     // SDK 传输用的原生初始化目录（模型、命令等）；按实例和项目目录缓存，避免每个会话启动都拉起一次探测进程。
     sdk_catalogs: Mutex<HashMap<String, (Instant, Value)>>,
@@ -701,6 +703,7 @@ impl Claude {
             saved: Mutex::new(saved),
             processes: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            discovered_synced_at: std::sync::Mutex::new(HashMap::new()),
             metadata: Mutex::new(HashMap::new()),
             sdk_catalogs: Mutex::new(HashMap::new()),
             sdk_catalog_refreshing: Mutex::new(std::collections::HashSet::new()),
@@ -1664,6 +1667,19 @@ impl Claude {
         {
             return Ok(());
         }
+        // 切换会话时前端并发请求 /api/read/thread 与 /api/read/history，两者会在 self.lock(id) 上先后进入此处；
+        // 1500ms 内刚成功同步且无待确认原生控制指令时直接复用最新快照，避免对同一大 JSONL 连做两次全量传输与投影。
+        if !pending_control
+            && !c.turns.is_empty()
+            && self
+                .discovered_synced_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+        {
+            return Ok(());
+        }
         let process = self.native_reader(&c.config).await?;
         let mut pending = c.queued_messages.clone();
         pending.extend(c.remote_queue.native_intents());
@@ -1677,6 +1693,10 @@ impl Claude {
         let frame = match result {
             Ok(frame) => frame,
             Err(failure) => {
+                self.discovered_synced_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
                 // 后台命名等只读调用传入 clear_unread_on_missing = false，避免绕过权限校验静默清除未读。
                 if clear_unread_on_missing {
                     self.clear_missing_history_unread(&c, &failure, authorization)
@@ -1686,14 +1706,29 @@ impl Claude {
             }
         };
         // 初次导入的旧历史不置未读；之后真正新增正文仍沿用已有判断。稳定代次使重启/重复读取不会回弹未读。
-        self.apply_shared_snapshot(
-            id,
-            &format!("native-history-{}", c.native_id),
-            &frame,
-            json!({}),
-            !c.turns.is_empty(),
-        )
-        .await
+        let applied = self
+            .apply_shared_snapshot(
+                id,
+                &format!("native-history-{}", c.native_id),
+                &frame,
+                json!({}),
+                !c.turns.is_empty(),
+            )
+            .await;
+        if applied.is_ok() {
+            let mut synced = self
+                .discovered_synced_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if synced.len() >= 256 && !synced.contains_key(id) {
+                synced.retain(|_, at| at.elapsed() < Duration::from_secs(5));
+                if synced.len() >= 256 {
+                    synced.clear();
+                }
+            }
+            synced.insert(id.to_owned(), Instant::now());
+        }
+        applied
     }
 
     async fn clear_missing_history_unread(
@@ -3076,6 +3111,10 @@ impl Claude {
             let _stage = crate::send_timing::stage("claudeLockWaitMs");
             lock.lock().await
         };
+        self.discovered_synced_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         let mut c = self.conversation(id).await?;
         crate::send_timing::set_instance_id(&c.config.instance_id());
         // 用户要求别的应用持有会话时不能继续写入；这些动作都会向同一份原生记录追加内容。
@@ -3380,6 +3419,20 @@ impl Claude {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         authorization.check().await?;
+        if action == "markRead" {
+            // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
+            // 避免无意义的 SQLite 同步落盘与 remote/sidebarChanged 广播引发全员重拉侧栏。
+            let saved = self.saved.lock().await;
+            let c = saved
+                .conversations
+                .get(id)
+                .filter(|c| !c.deleted)
+                .context("Claude 会话不存在")?;
+            self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+            if !c.unread {
+                return Ok(json!({"ok":true,"threadId":id,"status":"ok"}));
+            }
+        }
         self.change(|saved| {
             let c = saved
                 .conversations
@@ -10810,6 +10863,57 @@ mod tests {
         assert_eq!(
             unknown_waiting.view()["status"]["activeFlags"],
             json!(["waitingOnApproval"])
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_short_circuits_when_already_read_without_disk_write() {
+        let (directory, service, mut c) = fixture();
+        let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+        c.unread = false;
+        service
+            .change(|saved| {
+                saved.conversations.insert(c.id.clone(), c.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let before_changes = crate::storage::test_changes(directory.path());
+        let mut events = auth.controller.events.subscribe();
+
+        let resp = service
+            .command("markRead", &json!({ "threadId": c.id }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(
+            crate::storage::test_changes(directory.path()),
+            before_changes,
+            "已读会话重复 markRead 不得触发 SQLite 写盘"
+        );
+        assert!(
+            matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+            "已读会话重复 markRead 不得广播 remote/sidebarChanged"
+        );
+
+        // 未读会话仍须正常清除未读并持久化。
+        service
+            .change(|saved| {
+                saved.conversations.get_mut(&c.id).unwrap().unread = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let after_unread = crate::storage::test_changes(directory.path());
+        let resp_unread = service
+            .command("markRead", &json!({ "threadId": c.id }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(resp_unread["ok"], true);
+        assert!(!service.conversation(&c.id).await.unwrap().unread);
+        assert!(
+            crate::storage::test_changes(directory.path()) > after_unread,
+            "未读会话 markRead 必须落盘清除未读"
         );
     }
 }

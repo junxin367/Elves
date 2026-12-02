@@ -110,6 +110,8 @@ pub(super) fn missing_thread_read(failure: &anyhow::Error) -> bool {
 pub(super) struct SubagentState {
     pub threads: HashMap<String, Value>,
     pub candidates: HashMap<String, HashSet<String>>,
+    /// 同连接代次内已确认不属于子智能体的线程 ID（如其他无关主会话），避免每次切会话都对 thread/loaded/list 重复扇出 thread/read。
+    pub non_subagents: HashSet<String>,
 }
 
 pub(super) fn candidate_ids(item: &Value) -> HashSet<String> {
@@ -565,19 +567,25 @@ impl CodexHarness {
                 }
             }
         }
-        let mut candidates = {
+        let (mut candidates, known_non_subagents) = {
             let projection = self.projection.lock().await;
             for (id, row) in &projection.subagents.threads {
                 if !rows.contains_key(id) {
                     rows.insert(id.clone(), row.clone());
                 }
             }
-            projection
-                .subagents
-                .candidates
-                .get(root)
-                .cloned()
-                .unwrap_or_default()
+            let mut non_subagents = projection.subagents.non_subagents.clone();
+            non_subagents.extend(projection.sides.threads.keys().cloned());
+            non_subagents.extend(projection.persistent_sides.keys().cloned());
+            (
+                projection
+                    .subagents
+                    .candidates
+                    .get(root)
+                    .cloned()
+                    .unwrap_or_default(),
+                non_subagents,
+            )
         };
         match self
             .subagent_list_pages("thread/loaded/list", json!({"limit":100,"cursor":null}))
@@ -585,7 +593,10 @@ impl CodexHarness {
         {
             Ok(ids) => {
                 for id in ids {
-                    candidates.insert(id.as_str().context("已加载子会话 ID 无效")?.to_owned());
+                    let loaded_id = id.as_str().context("已加载子会话 ID 无效")?;
+                    if !known_non_subagents.contains(loaded_id) {
+                        candidates.insert(loaded_id.to_owned());
+                    }
                 }
             }
             Err(_) => complete = false,
@@ -608,6 +619,7 @@ impl CodexHarness {
             .buffer_unordered(READ_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
+        let mut newly_non_subagents = Vec::new();
         for (id, result) in reads {
             match result {
                 Ok(result) if result["id"] == id => {
@@ -622,6 +634,7 @@ impl CodexHarness {
                         rows.insert(id, fresh);
                     } else {
                         rows.remove(&id);
+                        newly_non_subagents.push(id);
                     }
                 }
                 _ => {
@@ -692,6 +705,14 @@ impl CodexHarness {
                 projection.generation == generation,
                 "子智能体读取期间连接已变化，请重试"
             );
+            for id in newly_non_subagents {
+                if projection.subagents.non_subagents.len() >= 2048
+                    && !projection.subagents.non_subagents.contains(&id)
+                {
+                    projection.subagents.non_subagents.clear();
+                }
+                projection.subagents.non_subagents.insert(id);
+            }
             for result in summaries {
                 let (raw, summary, known) = result?;
                 projection.subagents.remember(&raw);

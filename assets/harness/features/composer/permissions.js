@@ -35,14 +35,23 @@ export async function loadInstancePermissionCatalog(id) {
   const cached = instancePermissionCatalogs.get(id);
   // 与 permissions.rs 的 CLI 帮助缓存保持同样的 60 秒上限；授权变化及读取错误不能复用旧能力。
   if (cached?.scope === scope && !cached.error && Date.now() - cached.loadedAt < 60000) return cached;
-  const operation = api("/api/settings/permissions", { instanceId: id }).then(result => {
-    if (scope !== privateInputScope(session)) return;
+  // 切换至其他实例时中止已失效实例的在途权限目录查询，释放 HTTP/1.1 连接槽位。
+  for (const [otherId, otherOp] of [...instancePermissionReads.entries()]) {
+    if (otherId !== id) {
+      otherOp.controller?.abort();
+      instancePermissionReads.delete(otherId);
+    }
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const operation = api("/api/settings/permissions", { instanceId: id }, undefined, controller?.signal).then(result => {
+    if (controller?.signal?.aborted || scope !== privateInputScope(session)) return;
     if (result?.instanceId !== id || result.backend !== expectedBackend
         || !Array.isArray(result.supportedModes) || result.supportedModes.some(mode => typeof mode !== "string")
         || !result.settings || typeof result.settings !== "object" || Array.isArray(result.settings))
       throw new Error("实例权限读取结果不匹配，请重新读取。");
     rememberInstancePermissionCatalog(id, result);
   }).catch(error => {
+    if (controller?.signal?.aborted || error?.name === "AbortError") return;
     if (scope === privateInputScope(session)) {
       instancePermissionCatalogs.set(id, { scope, modes: [], defaultMode: "", error: error.message });
       notice(error.message, true);
@@ -52,6 +61,7 @@ export async function loadInstancePermissionCatalog(id) {
     if (scope === privateInputScope(session) && activeInstanceId() === id) updateComposerPermissions();
   });
   operation.scope = scope;
+  operation.controller = controller;
   instancePermissionReads.set(id, operation);
   await operation;
 }

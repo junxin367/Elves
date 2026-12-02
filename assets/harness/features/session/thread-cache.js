@@ -4,7 +4,7 @@ import { $ } from "../../ui/dom.js";
 import { selectedId, session, thread } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import {
-  setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
+  modelsPromise, setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
 } from "../composer/options-state.js";
 import {
   setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
@@ -122,9 +122,9 @@ export function readingPosition() {
     ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, selectedId) } : {}),
     anchor: anchor?.key ? { key: anchor.key, offset: anchor.offset } : null };
 }
-export function rememberReadingPosition() {
+export function rememberReadingPosition(position = null) {
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
-  cacheDisplayData("view", "last", readingPosition());
+  cacheDisplayData("view", "last", position && position.threadId === selectedId ? position : readingPosition());
 }
 export function scheduleReadingPosition() {
   clearTimeout(readingPositionTimer);
@@ -164,12 +164,14 @@ export function clearReadViews() {
   threadDisplays.clear();
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
   skillCatalogs.clear(); skillScopeAliases.clear();
+  for (const request of skillCatalogRequests.values()) request?.controller?.abort();
   skillCatalogRequests.clear(); setSkillCatalogRevision(skillCatalogRevision + 1);
   skillCatalogRetryAt.clear(); stopCatalogRefresh();
   setGlobalSkillChoices([]); setGlobalSkillsLoadedAt(0);
   setGlobalSkillEpoch(""); setGlobalSkillsInvalidated(false);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   setModelsRetryAt(0);
+  modelsPromise?.controller?.abort();
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0);
   setModelDefaults({ model: "", reasoningEffort: "" });
   return readCache.clear(previousScope).catch(() => {});

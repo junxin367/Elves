@@ -368,7 +368,7 @@ export function resetRelatedSessions({ persisted = false } = {}) {
   relatedThreadViews.clear(); relatedThreadOperations.clear();
   if (persisted) try { sessionStorage.removeItem(relatedOperationStorageKey); } catch {}
 }
-export async function loadRelatedThreads(parentThreadId) {
+export async function loadRelatedThreads(parentThreadId, signal) {
   if (!subagentsEnabled() && !sideThreadsEnabled()) return {
     ok: true, threadId: parentThreadId, subagents: [], sideThreads: [],
     completedSubagents: [], completedSubagentCount: 0, subagentsComplete: true, canCreateSideThread: false
@@ -376,7 +376,7 @@ export async function loadRelatedThreads(parentThreadId) {
   if (!session || !validRelatedThreadId(parentThreadId))
     throw new Error("请先选择主会话");
   const scope = privateInputScope(session);
-  const result = await api("/api/read/relatedThreads", { threadId: parentThreadId });
+  const result = await api("/api/read/relatedThreads", { threadId: parentThreadId }, undefined, signal);
   if (scope !== privateInputScope(session)) throw new Error("当前授权已变化");
   if (result?.threadId !== parentThreadId || !Array.isArray(result.subagents) || !Array.isArray(result.sideThreads))
     throw new Error("关联会话返回内容无效");

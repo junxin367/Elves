@@ -39,7 +39,7 @@ import {
 } from "../conversation/selection-state.js";
 import { selectedThreadReadIncomplete } from "../conversation/selection.js";
 import { transcriptEvents } from "../conversation/transcript-events.js";
-import { rememberTranscript, resetMessages } from "../conversation/transcript.js";
+import { flushPendingTranscriptPersists, rememberTranscript, resetMessages } from "../conversation/transcript.js";
 import { restoreGoalComposerDrafts } from "../goal/composer.js";
 import { stopGoalLiveTimer } from "../goal/state.js";
 import { stopActivityTimer } from "../messages/activity-state.js";
@@ -60,7 +60,7 @@ import { readConnectionSession, setConnection, syncConnectionState } from "./con
 import { loadSessionInstances } from "./instance-catalog.js";
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { resetRelatedSessions } from "./related.js";
-import { applyWorkspaceWindowMode, installSessionWindowTitleSync } from "./side-panel.js";
+import { applyWorkspaceWindowMode, installSessionWindowTitleSync, workspaceSidePanel } from "./side-panel.js";
 import { rememberReadingPosition } from "./thread-cache.js";
 import { restoreReadViews } from "./thread-display.js";
 import { sessionMenu } from "../shell-state.js";
@@ -187,7 +187,11 @@ export function startConnectionPoll(deviceId) {
   if (pageLeaving) return;
   const version = connectionPollVersion;
   connect.poll = setInterval(async () => {
-    if (pageLeaving || document.hidden || session?.device.id !== deviceId || connectionPollPending) return;
+    // 隐藏的右侧侧边/子智能体 iframe 依靠共享 WebSocket 实时事件保持状态同步，不发起 15s 轮询抢占 HTTP/1.1 连接池。
+    if (pageLeaving || document.hidden
+        || (typeof workspaceSidePanel === "boolean" && workspaceSidePanel
+          && document.documentElement?.dataset?.workspaceSidePanelVisible !== "true")
+        || session?.device.id !== deviceId || connectionPollPending) return;
     const source = stream, nativeVersion = nativeConnectionVersion, connectionVersion = connectionCycleVersion;
     const isCurrent = () => !pageLeaving && version === connectionPollVersion && stream === source
       && session?.device.id === deviceId && nativeVersion === nativeConnectionVersion
@@ -215,7 +219,8 @@ export function startConnectionPoll(deviceId) {
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       void recoverQuestionReceipts();
       renderApprovals();
-      void loadSidebar(null, { resourcePriority: "background" }).catch(() => {});
+      if (!(typeof workspaceSidePanel === "boolean" && workspaceSidePanel))
+        void loadSidebar(null, { resourcePriority: "background" }).catch(() => {});
     }
     finally { if (connectionPollPending === request) setConnectionPollPending(null); }
   }, 15000);
@@ -256,6 +261,7 @@ export function suspendPage() {
   clearTimeout(streamRetry); setStreamRetry(null);
 }
 export function rememberPageInputs() {
+  if (typeof flushPendingTranscriptPersists === "function") flushPendingTranscriptPersists();
   if (session && $("#prompt")) { rememberDraft(); rememberTranscript(); rememberReadingPosition(); }
 }
 export async function connect(signal) {
@@ -309,7 +315,8 @@ async function connectPage(signal) {
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
   setConnected(false); shell(); restoreGoalComposerDrafts();
-  void loadSessionInstances().then(() => loadSidebar(null, { fresh: true })).catch(() => {});
+  void loadSessionInstances().then(() => (typeof workspaceSidePanel === "boolean" && workspaceSidePanel)
+    ? null : loadSidebar(null, { fresh: true })).catch(() => {});
   if (sidebar) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);
   setConnection(false);

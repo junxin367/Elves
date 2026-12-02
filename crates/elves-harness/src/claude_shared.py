@@ -1278,9 +1278,11 @@ class NativeDiscovery:
             reader = SdkReader("unused", native)
             reader.root = self.root
             self.readers[native] = reader
-            # 只缓存最近四条打开的完整历史，发现索引本身只保存非敏感元数据和偏移。
-            if len(self.readers) > 4:
+            # 按 LRU 缓存最近打开的完整历史读取器（容量 16），避免在 5+ 个会话间切换时反复冷解析整份 JSONL。
+            if len(self.readers) > 16:
                 self.readers.pop(next(iter(self.readers)))
+        else:
+            self.readers[native] = self.readers.pop(native)
         if subtype in ("read_subagents", "read_subagent"):
             if reader.subagents is None:
                 reader.subagents = NativeSubagents(self.root, native)

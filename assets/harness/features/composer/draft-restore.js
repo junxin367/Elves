@@ -58,6 +58,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   setRemoteFastState(setRemoteFastWriting(null));
   remoteFastWrites.clear(); setFastModeVersion(fastModeVersion + 1);
   draftPermissionChoices.clear(); permissionSelections.clear(); permissionWrites.clear();
+  for (const operation of instancePermissionReads.values()) operation?.controller?.abort();
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });

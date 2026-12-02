@@ -3,7 +3,7 @@
 import { notice } from "../../ui/notice.js";
 import { $ } from "../../ui/dom.js";
 import { selectThread, showWelcome } from "../../core/actions.js";
-import { pageLeaving, selectedId, selectionToken, session, setPageLeaving } from "../../core/state.js";
+import { connected, pageLeaving, selectedId, selectionToken, session, setPageLeaving } from "../../core/state.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
 import { syncComposerMetrics } from "../composer/composer.js";
@@ -11,7 +11,7 @@ import { closeContextUsageTip, resetComposerMetrics } from "../composer/metrics.
 import { promptSelection, setPromptSelection } from "../composer/prompt-editor.js";
 import { stopCatalogRefresh } from "../composer/skill-catalog.js";
 import { refreshCachedCatalogs } from "../composer/skills.js";
-import { rememberTranscript } from "../conversation/transcript.js";
+import { flushPendingTranscriptPersists, rememberTranscript } from "../conversation/transcript.js";
 import { stopGoalLiveTimer, syncGoalLiveTimer } from "../goal/state.js";
 import { stopActivityTimer, syncActivityTimer } from "../messages/activity-state.js";
 import { drainPendingNotificationOpen } from "../notifications.js";
@@ -121,7 +121,11 @@ export function installPageLifecycle() {
       rememberPromptFocus();
       resetClaudeUsage();
       resetComposerMetrics();
-      if (session) { rememberTranscript(); rememberReadingPosition(); }
+      if (session) {
+        if (typeof flushPendingTranscriptPersists === "function") flushPendingTranscriptPersists();
+        rememberTranscript();
+        rememberReadingPosition();
+      }
       retireForegroundReads();
       stopActivityTimer();
       stopGoalLiveTimer();
@@ -147,6 +151,10 @@ export function installPageLifecycle() {
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
   window.addEventListener("pagehide", suspendPage);
+  window.addEventListener("codex-elves-side-panel-visible", () => {
+    if (!pageLeaving && !document.hidden && typeof connected === "boolean" && !connected)
+      retryConnectionRecovery({ suppressStreamErrors: true });
+  });
   window.addEventListener("blur", () => { rememberPromptFocus(); finishQueueDrag(); });
   window.addEventListener("focus", restorePromptFocus);
   window.addEventListener("beforeunload", () => {

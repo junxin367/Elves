@@ -155,7 +155,6 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (!validRelatedThreadId(id) || !session) return;
   const switchedThread = selectedId !== id || creating;
   setSuppressAutomaticNewChat(false);
-  const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
   const nextRelatedView = relatedView === undefined ? relatedViewForThread(id) : normalizeRelatedView(relatedView, id);
   const focusRelatedInput = focusSideInput && nextRelatedView?.kind === "side";
   if (nextRelatedView && !canSelectRelatedView(nextRelatedView, id)) {
@@ -204,11 +203,13 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
     return;
   }
+  // 仅在真正切换会话或视图时推进 relatedSelectionVersion，避免退出动画期间再次点击同会话误取消已预发的 /api/read/thread。
+  const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
   stopGoalLiveTimer();
   cancelMessageEdit({ focus: false });
   if (closeSidebar) closePopup();
   rememberDraft();
-  if (!force) rememberTranscript({ retainView: true,
+  if (!force) rememberTranscript({ retainView: true, deferPersist: true,
     retainRelatedParent: !!nextRelatedView
       && selectedId === (nextRelatedView.openedFromThreadId || nextRelatedView.parentThreadId) });
   else if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
@@ -236,10 +237,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   syncRelatedSessionLayout();
   sessionTools?.updateContext();
   restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
-  void reloadScheduledMessages(id, { onlyIfNeeded: true });
   setNotifiedTokenUsage(null); setNotifiedGoal(null);
   setNotifiedQuestions(null);
-  const read = setThreadReadVersion(threadReadVersion + 1), usageVersion = tokenUsageVersion, fastReadVersion = fastModeVersion,
+  let read = setThreadReadVersion(threadReadVersion + 1);
+  const usageVersion = tokenUsageVersion, fastReadVersion = fastModeVersion,
     runtimeVersion = statusVersion, transcriptReadVersion = messageVersion,
     questionReadVersion = questionVersion,
     requestsReadVersion = blockingRequestState(id).generation,
@@ -261,7 +262,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     reconcileCompaction(id, thread.compaction);
     renderMessages();
   } else if (!cached) $("#messages").replaceChildren(historyPlaceholder());
-  const readDisplay = !currentThreadDisplay() && nextRelatedView?.kind !== "side";
+  const hadCachedDisplay = !!currentThreadDisplay();
+  const readDisplay = !hadCachedDisplay && nextRelatedView?.kind !== "side";
   // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
   // 不先闪现 IndexedDB 里的旧轮次；仅首次冷启动 SSE 正常握手（非错误重连退避）视作在线态，明确离线或断连退避时回退持久化快照。
   const inErrorBackoff = (typeof streamRetry !== "undefined" && streamRetry != null)
@@ -271,10 +273,54 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const offlineFallback = (typeof navigator !== "undefined" && navigator.onLine === false)
     || (!connected && !streamConnecting);
   const readTranscript = !force && !initialSide && !preparedView && !cached && offlineFallback;
+  const summary = [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
+    ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id);
+  // 首次点击尚未缓存详情的会话（例如新发现的 Antigravity 会话）时，立即用侧栏摘要补齐 instanceId、backend 与 cwd，
+  // 避免等待 /api/read/thread 返回前误判实例未启用、延迟加载模型目录或重复触发 open-in-targets。
+  if (summary && !hadCachedDisplay) rememberThreadDisplay(summary, { persist: false });
+  // 立即呈现侧栏高亮与顶栏摘要标题（不等待 50ms 磁盘缓存补读），满足点击后即时视觉反馈并消除误判未点击的二次重入。
+  const applySelectionHeader = () => {
+    $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || thread?.title || summary?.title || cached?.title || "正在打开会话";
+    $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(thread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
+    if (typeof renderOutcomeMarker === "function")
+      renderOutcomeMarker(initialSide || currentThreadDisplay() || summary || cached || null);
+  };
+  applySelectionHeader();
+  renderSidebar();
+  // 在线切会话时先于 updateComposer / scheduledMessages 等辅助读取发起核心 /api/read/history 与 /api/read/thread，
+  // 确保主干数据优先占领浏览器连接槽位，且不被 50ms 磁盘读与退出动画延后首包 RTT。
+  let latest = null, controller = null, threadReadPromise = null;
+  const startCoreReads = () => {
+    if (initialSide || pageLeaving || document.hidden) return;
+    if (threadReadPromise && !controller?.signal?.aborted) return;
+    const restarting = !!controller?.signal?.aborted;
+    // 在首次延后启动（如离线回退分支）或预发请求因短时离线/切后台被中止后补发时，刷新 read 代次防被旧代次丢弃。
+    if (restarting || read !== threadReadVersion) read = setThreadReadVersion(threadReadVersion + 1);
+    // 命中多会话实时状态池（liveFresh）时已直接呈现最新内容，不再急发 /api/read/history；
+    // 仍静默请求 /api/read/thread 核对占用、只读、未读与 historyFingerprint，仅在指纹不一致或标脏时补拉历史。
+    if (!latest || restarting) latest = liveFresh ? Promise.resolve() : loadHistory(false, version);
+    controller = new AbortController();
+    setSelectionController(controller);
+    threadReadPromise = api("/api/read/thread", { threadId: id }, undefined, controller.signal);
+    threadReadPromise.catch(() => {});
+  };
+  const cancelPrestartedRead = () => {
+    if (controller && selectionController === controller) {
+      controller.abort();
+      setSelectionController(null);
+    }
+    if (typeof historyRequest !== "undefined" && historyRequest?.version === version
+        && typeof historyController !== "undefined" && historyController) {
+      historyController.abort();
+    }
+  };
+  if (!readTranscript) startCoreReads();
+  void reloadScheduledMessages(id, { onlyIfNeeded: true });
   updateComposer();
   if (closeSidebar) closeMobileSidebar();
   // 用户要求切换会话后有内容就从末尾续写；普通草稿与排队编辑都恢复完成后再定位，同会话刷新不重置选区。
   if (switchedThread) requestPromptEndFocus();
+  let hydratedFromDisk = false;
   if ((readDisplay || readTranscript) && readScope && threadEphemeralState(id) !== true) {
     const owner = readScope;
     const [display, snapshot, view] = await optionalCachedRead(Promise.all([
@@ -282,15 +328,19 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       readTranscript ? readCache.get(owner, "transcript", id) : null,
       readTranscript ? readCache.get(owner, "view", "last") : null
     ]), 50) || [];
-    if (version !== selectionVersion || selectedId !== id || owner !== readScope || threadDeleted(id)) return;
-    if (display?.id === id && persistentThreadDisplayAllowed(id, display))
+    if (version !== selectionVersion || selectedId !== id || owner !== readScope || threadDeleted(id)) {
+      cancelPrestartedRead();
+      return;
+    }
+    if (display?.id === id && persistentThreadDisplayAllowed(id, display)) {
       rememberThreadDisplay({ ...reconcileRemoteFastPreference(display, fastReadVersion),
         ...(usageVersion !== tokenUsageVersion ? { tokenUsage: notifiedTokenUsage } : {}),
         ...(goalReadVersion !== goalVersion ? { goal: notifiedGoal } : {}),
         ...(queueReadVersion !== queueVersion && Array.isArray(notifiedQueue)
           ? { queuedMessages: notifiedQueue, queueSnapshotVersion } : {}) },
         { persist: usageVersion !== tokenUsageVersion });
-    else if (display && !persistentThreadDisplayAllowed(id, display))
+      hydratedFromDisk = true;
+    } else if (display && !persistentThreadDisplayAllowed(id, display))
       discardPersistentThreadDisplay(id);
     if (snapshot?.turns?.length && persistentThreadDisplayAllowed(id, snapshot)) {
       const mergedSnapshot = view?.threadId === id && typeof cachedReadingPosition === "function"
@@ -298,26 +348,24 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
         : snapshot;
       transcriptCache.put(session.device.id, id, mergedSnapshot);
       cached = restoreTranscript(id);
+      hydratedFromDisk = true;
     } else if (snapshot && !persistentThreadDisplayAllowed(id, snapshot)) {
       discardPersistentThreadDisplay(id);
     }
   }
   rememberReadingPosition();
-  const summary = [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-    ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id);
-  // 首次点击尚未缓存详情的会话（例如新发现的 Antigravity 会话）时，立即用侧栏摘要补齐 instanceId 与 backend，
-  // 避免等待 /api/read/thread 返回前误判实例未启用或延迟加载模型目录。
-  if (summary && !currentThreadDisplay()) rememberThreadDisplay(summary, { persist: false });
-  $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || thread?.title || summary?.title || cached?.title || "正在打开会话";
-  $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(thread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
-  if (typeof renderOutcomeMarker === "function")
-    renderOutcomeMarker(initialSide || currentThreadDisplay() || summary || cached || null);
-  renderSidebar(); updateComposer();
+  if (hydratedFromDisk) {
+    applySelectionHeader();
+    updateComposer();
+  }
   if (exitTransition) {
     const scope = privateInputScope(session);
     await animateRelatedSessionExit(exitTransition);
     if (navigationVersion !== relatedSelectionVersion || version !== selectionVersion || selectedId !== id
-        || scope !== privateInputScope(session) || threadDeleted(id)) return;
+        || scope !== privateInputScope(session) || threadDeleted(id)) {
+      cancelPrestartedRead();
+      return;
+    }
   }
   syncThreadHash(id, { replace: replaceHistory });
   onViewReady?.();
@@ -327,14 +375,13 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     sessionMenu.resume();
   }
   if (initialSide) return;
-  if (pageLeaving || document.hidden) return;
-  // 命中多会话实时状态池（liveFresh）时已直接呈现最新内容，不再急发 /api/read/history；
-  // 仍静默请求 /api/read/thread 核对占用、只读、未读与 historyFingerprint，仅在指纹不一致或标脏时补拉历史。
-  let latest = liveFresh ? Promise.resolve() : loadHistory(false, version);
-  const controller = new AbortController();
-  setSelectionController(controller);
+  if (pageLeaving || document.hidden) {
+    cancelPrestartedRead();
+    return;
+  }
+  startCoreReads();
   try {
-    const result = await api("/api/read/thread", { threadId: id }, undefined, controller.signal);
+    const result = await threadReadPromise;
     if (version !== selectionVersion || read !== threadReadVersion || selectedId !== id || threadDeleted(id)) return;
     if (runtimeVersion !== statusVersion) preserveBackgroundTaskSnapshot(result.thread, thread);
     else if (thread?.id === id && !Object.hasOwn(result.thread, "backgroundTaskItems")

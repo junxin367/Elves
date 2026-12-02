@@ -37,7 +37,7 @@ import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeRemoteImageProjection,
   mergeTranscriptEvents, refreshTranscriptEvents, replaceTranscriptEvents, transcriptEvents
 } from "./transcript-events.js";
-import { rememberTranscript, resetMessages } from "./transcript.js";
+import { cancelPendingTranscriptPersist, rememberTranscript, resetMessages } from "./transcript.js";
 import { goalVersion, notifiedGoal } from "../goal/state.js";
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
@@ -609,6 +609,7 @@ export function retireMissingEphemeralTranscript(id, error) {
   resetMessages();
   setThread(null);
   threadDisplays.delete(threadDisplayKey(id));
+  if (typeof cancelPendingTranscriptPersist === "function") cancelPendingTranscriptPersist(id);
   transcriptCache.remove(session?.device.id, id);
   if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   discardPersistentThreadDisplay(id);

@@ -162,7 +162,8 @@ export function startClientUnreadBadgePolling() {
   setClientUnreadBadgeTimer(setInterval(() => void refreshClientUnreadBadge(), 15000));
 }
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground" } = {}) {
-  if (pageLeaving) return;
+  // 右侧侧边/子智能体独立嵌入页没有侧栏 DOM，直接短路，避免多个隐藏 iframe 并发请求 /api/read/sidebar 占满连接池。
+  if (pageLeaving || (typeof workspaceSidePanel === "boolean" && workspaceSidePanel)) return;
   if (document.hidden) return refreshClientUnreadBadge();
   const generation = foregroundReadGeneration;
   if (sidebarRequest?.deviceId === session?.device.id && sidebarRequest.generation === generation) {
@@ -319,13 +320,14 @@ export function renderSidebar() {
     pressGuard = {
       active: false,
       pointerId: null,
+      pressedAnchor: null,
       deferred: false,
       safetyTimer: null,
       flushTimer: null,
       dispose() {
         clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
         clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
-        pressGuard.active = false; pressGuard.pointerId = null; pressGuard.deferred = false;
+        pressGuard.active = false; pressGuard.pointerId = null; pressGuard.pressedAnchor = null; pressGuard.deferred = false;
         controller?.abort();
       }
     };
@@ -337,43 +339,53 @@ export function renderSidebar() {
       clearTimers();
       pressGuard.active = false;
       pressGuard.pointerId = null;
+      pressGuard.pressedAnchor = null;
       if (!root.isConnected) { pressGuard.dispose(); return; }
       if (!pressGuard.deferred) return;
       pressGuard.deferred = false;
       renderSidebar();
     };
-    const scheduleFlush = () => {
+    const scheduleFlush = (delay = 0) => {
       if (!pressGuard.active) return;
       clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
       clearTimeout(pressGuard.flushTimer);
-      // 必须延后到下一个宏任务补绘，保证同一输入任务内的 pointerup -> mouseup -> click 完整落回原节点。
-      pressGuard.flushTimer = setTimeout(flushDeferred, 0);
+      // 行内 pointerup 即将触发 click：延后 60ms 兜底补绘，防止高负载/触控路径下宏任务抢跑于 click 搬运 DOM 吞点击；
+      // 拖出释放/pointercancel/blur 不会产生 click，维持 0ms 下一宏任务立即补绘。正常点击由下方 click 捕获监听即时解锁。
+      pressGuard.flushTimer = setTimeout(flushDeferred, delay);
     };
     root.addEventListener("pointerdown", event => {
       if (!root.isConnected) { pressGuard.dispose(); return; }
       if (event.isPrimary === false || (event.button != null && event.button !== 0)) return;
       const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
-      if (!target?.closest?.(".thread-row, .project-header, .section-label, .load-more")) return;
+      const anchor = target?.closest?.(".thread-row, .project-header, .section-label, .load-more");
+      if (!anchor) return;
       clearTimers();
       pressGuard.active = true;
       pressGuard.pointerId = event.pointerId ?? null;
+      pressGuard.pressedAnchor = anchor;
       // 兜底 1500ms 自动释放，防止极端情况丢失 pointerup/cancel/blur 导致侧栏长期停更。
       pressGuard.safetyTimer = setTimeout(flushDeferred, 1500);
     }, listenerOpts(true));
     root.addEventListener("click", () => {
       if (!root.isConnected) { pressGuard.dispose(); return; }
-      // click 已落入侧栏：立即释放按压锁，让本次点击触发的 selectThread/折叠等同步 renderSidebar 立即生效。
+      // click 已落入侧栏：立即释放按压锁，让本次点击触发的 selectThread/折叠等同步 renderSidebar 立即生效；
+      // 若本次点击未同步重绘但期间有被延后的侧栏更新，在 click 冒泡结束后的下一宏任务补绘。
       if (pressGuard.active) {
-        clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
+        clearTimers();
         pressGuard.active = false;
         pressGuard.pointerId = null;
+        pressGuard.pressedAnchor = null;
+        if (pressGuard.deferred) pressGuard.flushTimer = setTimeout(flushDeferred, 0);
       }
     }, listenerOpts(true));
     const onPointerRelease = event => {
       if (!root.isConnected) { pressGuard.dispose(); return; }
       if (!pressGuard.active) return;
       if (pressGuard.pointerId != null && event.pointerId != null && event.pointerId !== pressGuard.pointerId) return;
-      scheduleFlush();
+      const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+      const sameRowUp = event.type === "pointerup" && pressGuard.pressedAnchor && target
+        && (pressGuard.pressedAnchor === target || pressGuard.pressedAnchor.contains?.(target));
+      scheduleFlush(sameRowUp ? 60 : 0);
     };
     window.addEventListener("pointerup", onPointerRelease, listenerOpts(true));
     window.addEventListener("pointercancel", onPointerRelease, listenerOpts(true));

@@ -151,7 +151,9 @@ export function installSidePanelMessageListener() {
     updateComposer(); // 切换可见标签立即开始或停止该侧边自己的统计读取。
     syncWorkspaceSidePanelState(true);
     if (event.data.visible) {
-      // 标签从隐藏恢复时重新开启原只读补齐；隐藏期间不会轮询或为了查看而 resume 原生线程。
+      // 标签从隐藏恢复时，若隐藏期间连接已断则立即唤醒恢复（不等 15s 轮询），同时恢复原只读补齐。
+      if (typeof connected === "boolean" && !connected && typeof CustomEvent === "function")
+        window.dispatchEvent?.(new CustomEvent("codex-elves-side-panel-visible"));
       void reloadThread().catch(() => {});
       void markVisibleThreadRead().catch(() => {});
     }

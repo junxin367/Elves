@@ -4,7 +4,7 @@ import { loadModels, updateComposer } from "../../core/actions.js";
 import { selectedId, thread } from "../../core/state.js";
 import { creationProject } from "./creation-state.js";
 import {
-  fastModeVersion, models, modelsScope, setFastModeVersion, setModelDefaults, setModelLoadError,
+  fastModeVersion, models, modelsPromise, modelsScope, setFastModeVersion, setModelDefaults, setModelLoadError,
   setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
 } from "./options-state.js";
 import { activeBackend, isClaude, validRelatedThreadId } from "../session/capabilities.js";
@@ -26,6 +26,7 @@ export function syncBackendModels() {
   if (!sessionInstanceEnabled(activeInstanceId())) return;
   const key = modelContextKey();
   if (key === modelsScope) return;
+  modelsPromise?.controller?.abort();
   setModelsScope(key); setModels([]); setModelsLoadedAt(0); setModelsPromise(null); setModelsRetryAt(0);
   setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
   void loadModels().catch(error => {

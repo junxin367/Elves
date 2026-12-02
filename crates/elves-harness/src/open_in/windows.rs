@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use image::ImageEncoder as _;
@@ -127,12 +130,50 @@ fn children(root: &Path, prefix: &str) -> Vec<PathBuf> {
     paths
 }
 
+const APP_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn app_probe_cache() -> &'static Mutex<HashMap<(String, bool), (Instant, Option<PathBuf>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), (Instant, Option<PathBuf>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn icon_data_cache() -> &'static Mutex<HashMap<(PathBuf, u64, u64), Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u64), Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(super) fn find_application(target: &str, root: &Path) -> Option<PathBuf> {
     let wsl = super::super::preferences::wsl_distribution(root).is_some();
     // Git Bash/Cmder 的 Windows shell 不能可靠保留 WSL 用户及 Linux 目录，WSL 会话不提供这两个目标。
     if wsl && matches!(target, "gitBash" | "cmder") {
         return None;
     }
+    let key = (target.to_owned(), wsl);
+    let cached_entry = app_probe_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned());
+    if let Some((at, cached)) = cached_entry
+        && at.elapsed() < APP_PROBE_CACHE_TTL
+    {
+        match cached {
+            Some(path) if path.is_file() => return Some(path),
+            None => return None,
+            Some(_) => {}
+        }
+    }
+    let found = find_application_uncached(target);
+    if let Ok(mut cache) = app_probe_cache().lock() {
+        if cache.len() >= 64 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn find_application_uncached(target: &str) -> Option<PathBuf> {
     match target {
         "vscode" => app_path("Code.exe")
             .or_else(|| {
@@ -333,9 +374,32 @@ fn png_data_url(width: u32, height: u32, rgba: Vec<u8>) -> Option<String> {
 }
 
 pub(super) fn icon_data(path: &Path) -> Option<String> {
-    if !path.is_file() {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
         return None;
     }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    let cache_key = (path.to_path_buf(), mtime_ms, meta.len());
+    if let Ok(cache) = icon_data_cache().lock()
+        && let Some(cached) = cache.get(&cache_key)
+    {
+        return cached.clone();
+    }
+    let encoded = icon_data_uncached(path);
+    if let Ok(mut cache) = icon_data_cache().lock() {
+        if cache.len() >= 64 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, encoded.clone());
+    }
+    encoded
+}
+
+fn icon_data_uncached(path: &Path) -> Option<String> {
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut large = HICON(std::ptr::null_mut());
     let mut small = HICON(std::ptr::null_mut());

@@ -262,9 +262,19 @@ async function refreshSkillCatalogRecord(scope, payload, force) {
   const key = skillScopeKey(scope), owner = privateInputScope(session), revision = skillCatalogRevision;
   if (skillCatalogRequests.has(key)) return skillCatalogRequests.get(key);
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
+  // 切换至新项目/实例目录时中止已不再属于当前活跃上下文的旧 Skill 读取，释放 HTTP/1.1 连接槽位。
+  const activeContext = activeSkillCatalogContext();
+  const activeKey = activeContext ? skillScopeKey(activeContext.scope) : null;
+  for (const [otherKey, otherReq] of [...skillCatalogRequests.entries()]) {
+    if (otherKey !== key && otherKey !== activeKey) {
+      otherReq.controller?.abort();
+      skillCatalogRequests.delete(otherKey);
+    }
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
   const request = (async () => {
-    const result = await api("/api/read/skills", { ...payload, forceReload: force });
-    if (!current()) return null;
+    const result = await api("/api/read/skills", { ...payload, forceReload: force }, undefined, controller?.signal);
+    if (controller?.signal?.aborted || !current()) return null;
     if (!Array.isArray(result.data) || !result.data.every(validCachedSkill))
       throw new Error("Skill 列表返回格式无效");
     const claude = payload.backend === "claude";
@@ -317,9 +327,11 @@ async function refreshSkillCatalogRecord(scope, payload, force) {
     }
     return record;
   })();
+  request.controller = controller;
   skillCatalogRequests.set(key, request);
   try { return await request; }
   catch (error) {
+    if (controller?.signal?.aborted || error?.name === "AbortError") return null;
     if (current()) {
       // 连续失败退避：第 n 次失败后等 catalogRetryMs × 2^(n-1)，30 分钟封顶；只影响后台自动刷新，
       // 用户打开菜单、显式刷新仍立即读取（readSkillCatalog 对显式读取不看 skillCatalogRetryAt）。

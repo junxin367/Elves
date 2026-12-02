@@ -148,8 +148,81 @@ struct Conversation {
     #[serde(default)]
     rewound_transcript_len: Option<u64>,
     #[serde(default, skip_serializing)]
-    turns: Vec<Value>,
+    turns: SharedTurns,
 }
+
+/// 写时复制（COW）的轮次列表包装：允许 `Conversation::clone()` 在全局 `saved` 锁内仅执行 O(1) `Arc::clone`，
+/// 避免切会话并发调用 `self.conversation(id)` 时反复深拷贝数 MiB 的历史 `Vec<Value>`；写入时按需 `Arc::make_mut`。
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct SharedTurns(Arc<Vec<Value>>);
+
+impl std::ops::Deref for SharedTurns {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedTurns {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Value>> for SharedTurns {
+    fn from(value: Vec<Value>) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl PartialEq<Vec<Value>> for SharedTurns {
+    fn eq(&self, other: &Vec<Value>) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedTurns {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SharedTurns {
+    type Item = &'a mut Value;
+    type IntoIter = std::slice::IterMut<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl Serialize for SharedTurns {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedTurns {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<Value>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+struct InflightMapGuard<'a, K: Eq + std::hash::Hash, V> {
+    map: &'a std::sync::Mutex<HashMap<K, V>>,
+    key: Option<K>,
+}
+
+impl<K: Eq + std::hash::Hash, V> Drop for InflightMapGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+    }
+}
+
+const READ_OCCUPANCY_CACHE_TTL: Duration = Duration::from_secs(2);
 
 fn antigravity_backend() -> String {
     "antigravity".into()
@@ -349,7 +422,7 @@ impl Conversation {
         if self.turns.is_empty() || (self.discovered && !has_managed_turn && !has_inherited_turn) {
             let tail_changed = self.turns != turns;
             let latest_external_at_ms = latest_external_turns_ms(&turns);
-            self.turns = turns;
+            self.turns = turns.into();
             if tail_changed {
                 self.edit_history_head = format!("agy-head-{}", self.turns.len());
             }
@@ -369,7 +442,7 @@ impl Conversation {
             }
             let tail_changed = self.turns != turns;
             let latest_external_at_ms = latest_external_turns_ms(&turns);
-            self.turns = turns;
+            self.turns = turns.into();
             if tail_changed {
                 self.edit_history_head = format!("agy-head-{}", self.turns.len());
             }
@@ -728,6 +801,11 @@ pub(crate) struct Antigravity {
     live_subagent_binds: std::sync::Mutex<HashMap<String, bool>>,
     subagent_bind_scans: std::sync::Mutex<HashMap<String, (String, u64, u64, u64)>>,
     syncing_discovered: Mutex<HashSet<String>>,
+    /// 同一会话并发切入（detail + history）的本地转录同步 singleflight，避免并发双读 32 MiB 文件与双落盘。
+    transcript_sync_inflight: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
+    /// 仅用于只读展示路径（detail/history）的 WSL 外部占用短 TTL 缓存与并发合并；写路径始终实时核对。
+    read_occupancy_cache: std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>,
+    read_occupancy_inflight: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Receiver<Option<bool>>>>,
     controller: OnceLock<Weak<HarnessController>>,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -773,7 +851,7 @@ impl Antigravity {
                 if let Ok(bytes) = std::fs::read(&turn_file)
                     && let Ok(turns) = serde_json::from_slice::<Vec<Value>>(&bytes)
                 {
-                    conversation.turns = turns;
+                    conversation.turns = turns.into();
                 }
             }
             conversation.remote_queue.recover();
@@ -837,6 +915,9 @@ impl Antigravity {
             live_subagent_binds: std::sync::Mutex::new(HashMap::new()),
             subagent_bind_scans: std::sync::Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
+            transcript_sync_inflight: std::sync::Mutex::new(HashMap::new()),
+            read_occupancy_cache: std::sync::Mutex::new(HashMap::new()),
+            read_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -1339,7 +1420,7 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
-            turns: Vec::new(),
+            turns: SharedTurns::default(),
         });
         true
     }
@@ -1926,7 +2007,7 @@ impl Antigravity {
         };
         if let Some(snapshot) = &snapshot {
             if c.turns.is_empty() {
-                c.turns = snapshot.turns.clone();
+                c.turns = snapshot.turns.clone().into();
             } else {
                 sync_turn_usage_from_transcript(&mut c.turns, &snapshot.turns);
             }
@@ -2365,8 +2446,51 @@ impl Antigravity {
     }
 
     /// 优先直接读取本地 Antigravity JSONL 转录文件（毫秒级完成），避免打开历史会话时阻塞在 `agy acp session/load` 冷启动上。
+    /// 同一会话并发进入（如切会话同时请求 detail + history）经 singleflight 合并，避免双读 32 MiB 转录与双落盘。
     /// 返回 `true` 表示本次同步实际新增或更新了外部轮次正文。
     async fn sync_local_transcript_if_available(&self, id: &str) -> bool {
+        for _ in 0..2 {
+            let mut follower: Option<tokio::sync::watch::Receiver<Option<bool>>> = None;
+            let tx = {
+                let mut inflight = self
+                    .transcript_sync_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = inflight.get(id) {
+                    follower = Some(existing.clone());
+                    None
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    inflight.insert(id.to_owned(), rx);
+                    Some(tx)
+                }
+            };
+            if let Some(mut rx) = follower {
+                loop {
+                    if let Some(done) = *rx.borrow() {
+                        return done;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                // 若领跑者（如可取消的只读请求）中途被取消，必须重新抢占同步，防止写前同步漏追外部轮次。
+                continue;
+            }
+            let _guard = InflightMapGuard {
+                map: &self.transcript_sync_inflight,
+                key: Some(id.to_owned()),
+            };
+            let result = self.run_sync_local_transcript_if_available(id).await;
+            if let Some(tx) = tx {
+                let _ = tx.send(Some(result));
+            }
+            return result;
+        }
+        self.run_sync_local_transcript_if_available(id).await
+    }
+
+    async fn run_sync_local_transcript_if_available(&self, id: &str) -> bool {
         let Ok(c) = self.conversation(id).await else {
             return false;
         };
@@ -2376,8 +2500,7 @@ impl Antigravity {
         let Some(gemini_root) = self.resolve_gemini_root(&c.config).await else {
             return false;
         };
-        self.sync_local_transcript_from_root(id, c, gemini_root)
-            .await
+        self.sync_local_transcript_from_root(id, c, gemini_root).await
     }
 
     /// 空闲会话发起新轮次或手动压缩前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间漏同步；
@@ -2627,6 +2750,80 @@ impl Antigravity {
         )
     }
 
+    /// 供只读展示路径（detail/history）使用的占用检测：WSL 下对确定的 Free/Occupied 结果做 2 秒短 TTL 缓存
+    /// 与并发 singleflight 合并，避免一次切换会话同时拉起多个 `wsl.exe python3` 扫描 `/proc/*/fd`；
+    /// 写路径（`ensure_not_externally_occupied`）继续实时核对，不走缓存。
+    async fn is_externally_occupied_for_read(&self, c: &Conversation) -> bool {
+        if c.config.is_local() || !local_store::valid_native_id(&c.native_id) {
+            return self.is_externally_occupied(c).await;
+        }
+        let key = (c.config.instance_id(), c.native_id.clone());
+        for _ in 0..2 {
+            if let Some((at, occupied)) = self
+                .read_occupancy_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied()
+                && at.elapsed() < READ_OCCUPANCY_CACHE_TTL
+            {
+                return occupied;
+            }
+            let mut follower: Option<tokio::sync::watch::Receiver<Option<bool>>> = None;
+            let tx = {
+                let mut inflight = self
+                    .read_occupancy_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = inflight.get(&key) {
+                    follower = Some(existing.clone());
+                    None
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    inflight.insert(key.clone(), rx);
+                    Some(tx)
+                }
+            };
+            if let Some(mut rx) = follower {
+                loop {
+                    if let Some(occupied) = *rx.borrow() {
+                        return occupied;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let _guard = InflightMapGuard {
+                map: &self.read_occupancy_inflight,
+                key: Some(key.clone()),
+            };
+            let state = self
+                .external_occupancy_for(Some(&c.id), &c.config, &c.native_id)
+                .await;
+            let occupied = matches!(state, ExternalOccupancy::Occupied);
+            if matches!(state, ExternalOccupancy::Free | ExternalOccupancy::Occupied) {
+                let mut cache = self
+                    .read_occupancy_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 128 && !cache.contains_key(&key) {
+                    cache.retain(|_, (at, _)| at.elapsed() < READ_OCCUPANCY_CACHE_TTL);
+                    if cache.len() >= 128 {
+                        cache.clear();
+                    }
+                }
+                cache.insert(key, (Instant::now(), occupied));
+            }
+            if let Some(tx) = tx {
+                let _ = tx.send(Some(occupied));
+            }
+            return occupied;
+        }
+        self.is_externally_occupied(c).await
+    }
+
     /// 写操作或启动 ACP 前的强制占用保护：只要检测到外部 Antigravity App / CLI 占用，立即拒绝写入。
     async fn ensure_not_externally_occupied(&self, c: &Conversation) -> anyhow::Result<()> {
         if self.is_externally_occupied(c).await {
@@ -2727,7 +2924,7 @@ impl Antigravity {
                     .collect();
             }
             if conv.turns.is_empty() && !replay_turns.is_empty() {
-                conv.turns = replay_turns;
+                conv.turns = replay_turns.into();
                 conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
                 updated_any = true;
             }
@@ -2759,7 +2956,7 @@ impl Antigravity {
             }
         }
         // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
-        let occupied = self.is_externally_occupied(&c).await;
+        let occupied = self.is_externally_occupied_for_read(&c).await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
@@ -2891,7 +3088,7 @@ impl Antigravity {
                 c = refreshed;
             }
         }
-        let occupied = self.is_externally_occupied(&c).await;
+        let occupied = self.is_externally_occupied_for_read(&c).await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
@@ -4527,7 +4724,7 @@ impl Antigravity {
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
-            turns: Vec::new(),
+            turns: SharedTurns::default(),
         };
 
         let (runtime, setup, mut channels, mut initial_commands) = {
@@ -6438,7 +6635,18 @@ impl Antigravity {
                 .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
             self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
             match action {
-                "markRead" => c.unread = false,
+                "markRead" => {
+                    // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
+                    // 跳过 persist_locked 全量落盘与 remote/sidebarChanged 全员侧栏刷新广播。
+                    if !c.unread {
+                        return Ok(json!({
+                            "ok": true,
+                            "threadId": id,
+                            "status": "ok",
+                        }));
+                    }
+                    c.unread = false;
+                }
                 "pinThread" => c.pinned = payload["pinned"] == true,
                 "rename" => {
                     if let Some(expected) = payload["expectedName"].as_str()
@@ -6753,7 +6961,7 @@ impl Antigravity {
         preserve_existing_model_if_set: bool,
     ) {
         let latest_external_at_ms = latest_external_turns_ms(&parsed.turns);
-        conv.turns = parsed.turns;
+        conv.turns = parsed.turns.into();
         conv.observed_checkpoint_step = parsed.checkpoints.last().map(|cp| cp.signature());
         conv.observed_usage_step = None;
         conv.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
@@ -7817,7 +8025,7 @@ mod tests {
         c.permission_mode = Some("bypassPermissions".into());
         c.active_turn_id = Some("managed-turn".into());
         c.turns = vec![json!({"id":"managed-turn","status":"inProgress",
-            "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})];
+            "items":[{"id":"kept","type":"userMessage"}],"_agyInheritedHistory":true})].into();
         saved
     }
 
@@ -8010,7 +8218,7 @@ mod tests {
             let mut held = ag.saved.lock().await;
             let c = held.conversations.get_mut(id).unwrap();
             c.active_turn_id=None; c.discovered=true;
-            c.turns=vec![json!({"id":"agy-local-turn-0","items":[],"status":"completed"})];
+            c.turns=vec![json!({"id":"agy-local-turn-0","items":[],"status":"completed"})].into();
             c.local_transcript_mtime_ms=mtime; c.local_transcript_len=len;
         }
         ag.sync_local_transcript_from_root(id,ag.conversation(id).await.unwrap(),dir.path().to_owned()).await;
@@ -8094,7 +8302,7 @@ mod tests {
                     "status":"completed","completed":true,"durationMs":12345,"compactionDurationSource":"observed",
                     "compactionModel":"gemini-4-flash","compactionModelSource":"specified"
                 }]}),
-            ];
+            ].into();
             let local_reread = vec![
                 json!({"id":"agy-local-turn-0","status":"completed","items":[{"type":"userMessage","id":"agy-local-user-0","content":[{"type":"text","text":"hi"}]}]}),
                 json!({"id":"agy-local-compact-turn-3","status":"completed","items":[{
@@ -9085,7 +9293,7 @@ mod tests {
             json!({"id":"turn-1","status":"completed","items":[],"plan":[{"step":"old","status":"completed"}]}),
             json!({"id":"turn-2","status":"completed","items":[]}),
             json!({"id":"turn-3","status":"completed","items":[],"plan":[]}),
-        ];
+        ].into();
         let history = ag
             .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
             .await
@@ -10367,7 +10575,7 @@ rl.on('line',line=>{
                         {"type": "image", "url": tiny_png}
                     ]}]
                 }),
-            ];
+            ].into();
             c.edit_history_head = "agy-head-2".into();
         }
 
@@ -10396,7 +10604,7 @@ rl.on('line',line=>{
             json!({"id":"t-inh","status":"completed","_agyInheritedHistory":true,"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
         ] {
             let mut probe = c.clone();
-            probe.turns = vec![bad_turn];
+            probe.turns = vec![bad_turn].into();
             assert!(probe.editable_last_message().is_none());
         }
 
@@ -11030,7 +11238,7 @@ rl.on('line',line=>{
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
                     rewound_transcript_len: None,
-                    turns: Vec::new(),
+                    turns: Vec::new().into(),
                 },
             );
         }
@@ -11154,7 +11362,7 @@ rl.on('line',line=>{
                             { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "检查自动命名为什么失败" }] },
                             { "id": "a1", "type": "agentMessage", "text": "已定位" }
                         ]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -11247,7 +11455,7 @@ rl.on('line',line=>{
                         "items": [
                             { "id": "agy-turn-1-user", "type": "userMessage", "content": [{ "type": "text", "text": "hello" }] }
                         ]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -11285,7 +11493,7 @@ rl.on('line',line=>{
                     "outputTokens": 1_000,
                     "totalTokens": 121_000
                 }
-            })];
+            })].into();
             c.token_usage = json!({
                 "last": { "totalTokens": 120_000 },
                 "modelContextWindow": 1_048_576,
@@ -11424,7 +11632,7 @@ rl.on('line',line=>{
                         {"id":"agy-turn-3-msg","type":"agentMessage","text":"agy --resume audit"}
                     ]
                 }),
-            ];
+            ].into();
         }
 
         assert!(ag.runtimes.lock().await.contains_key(id));
@@ -11561,7 +11769,7 @@ rl.on('line',line=>{
             compaction_model_restore: None,
             superseded_native_ids: Vec::new(),
             rewound_transcript_len: None,
-            turns,
+            turns: turns.into(),
         };
 
         // 1) 已发现会话含手动 /compact（带实测耗时与指定模型），之后在 CLI 续聊一轮。
@@ -11702,7 +11910,7 @@ rl.on('line',line=>{
                         ]
                     }]
                 }),
-            ];
+            ].into();
         }
 
         let res = ag
@@ -11809,7 +12017,7 @@ rl.on('line',line=>{
                             "type": "userMessage",
                             "content": [{"type": "text", "text": "五步任务"}]
                         }]
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -11921,7 +12129,7 @@ rl.on('line',line=>{
                         "status": "inProgress",
                         "turnStartedAtMs": 1_000,
                         "items": []
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -12026,7 +12234,7 @@ rl.on('line',line=>{
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
                     rewound_transcript_len: None,
-                    turns: vec![],
+                    turns: vec![].into(),
                 },
             );
         }
@@ -12148,7 +12356,7 @@ rl.on('line',line=>{
                             "nativeMessage": "RESOURCE_EXHAUSTED",
                             "message": "Weekly quota exhausted"
                         }
-                    })],
+                    })].into(),
                 },
             );
         }
@@ -12272,7 +12480,7 @@ rl.on('line',line=>{
                     compaction_model_restore: None,
                     superseded_native_ids: Vec::new(),
                     rewound_transcript_len: None,
-                    turns,
+                    turns: turns.into(),
                 },
             );
         }
@@ -12445,6 +12653,112 @@ rl.on('line',line=>{
         assert!(
             ag.subagent_inflight.lock().unwrap().is_empty(),
             "并发单飞完成后 subagent_inflight 不得残留键"
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
+        // 1) SharedTurns：clone 零深拷贝共享 Arc，写入时写时复制互不干扰。
+        let shared_a: SharedTurns = vec![json!({ "id": "t-1", "status": "completed" })].into();
+        let mut shared_b = shared_a.clone();
+        assert!(
+            Arc::ptr_eq(&shared_a.0, &shared_b.0),
+            "SharedTurns clone 必须共享底层 Arc 指针避免锁内深拷贝历史"
+        );
+        shared_b.push(json!({ "id": "t-2", "status": "completed" }));
+        assert!(!Arc::ptr_eq(&shared_a.0, &shared_b.0), "写入时应触发 Arc::make_mut 写时复制");
+        assert_eq!(shared_a.len(), 1);
+        assert_eq!(shared_b.len(), 2);
+
+        // 2) 已读会话 markRead 幂等短路：不写盘也不广播 remote/sidebarChanged。
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
+        let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let id = "agy-mark-read-idempotent";
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(
+                id.to_owned(),
+                Conversation {
+                    backend: antigravity_backend(),
+                    id: id.to_owned(),
+                    native_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                    project_id: Value::Null,
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    linux_cwd: String::new(),
+                    config: EnvConfig {
+                        distribution: String::new(),
+                        user: String::new(),
+                        executable: r"C:\agy\bin\agy.exe".into(),
+                    },
+                    title: "已读幂等测试".to_owned(),
+                    model: "gemini-4-neon".to_owned(),
+                    effort: "high".to_owned(),
+                    permission_mode: Some("default".to_owned()),
+                    permission_revision: 1,
+                    available_modes: vec!["default".to_owned()],
+                    created_at: 1_700_000_000_000,
+                    updated_at: 1_700_000_060_000,
+                    pinned: false,
+                    unread: false,
+                    deleted: false,
+                    discovered: false,
+                    history_loaded: true,
+                    local_transcript_mtime_ms: 0,
+                    local_transcript_len: 0,
+                    local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
+                    observed_checkpoint_step: None,
+                    observed_usage_step: None,
+                    edit_history_head: String::new(),
+                    token_usage: Value::Null,
+                    goal: Value::Null,
+                    supports_native_goal: None,
+                    remote_queue: AntigravityQueue::default(),
+                    active_turn_id: None,
+                    compaction: json!({ "state": "idle" }),
+                    compaction_model_restore: None,
+                    superseded_native_ids: Vec::new(),
+                    rewound_transcript_len: None,
+                    turns: shared_a,
+                },
+            );
+            ag.persist_locked(&mut saved, None).await.unwrap();
+        }
+        let before_changes = crate::storage::test_changes(dir.path());
+        let mut events = auth.controller.events.subscribe();
+
+        let resp = ag
+            .command("markRead", &json!({ "threadId": id }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(
+            crate::storage::test_changes(dir.path()),
+            before_changes,
+            "已读 Antigravity 会话重复 markRead 不得触发写盘"
+        );
+        assert!(
+            matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)),
+            "已读 Antigravity 会话重复 markRead 不得广播 remote/sidebarChanged"
+        );
+
+        // 未读会话仍须正常清除未读并写盘。
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(id).unwrap().unread = true;
+            ag.persist_locked(&mut saved, None).await.unwrap();
+        }
+        let after_unread = crate::storage::test_changes(dir.path());
+        let resp_unread = ag
+            .command("markRead", &json!({ "threadId": id }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(resp_unread["ok"], true);
+        assert!(!ag.conversation(id).await.unwrap().unread);
+        assert!(
+            crate::storage::test_changes(dir.path()) > after_unread,
+            "未读 Antigravity 会话 markRead 必须落盘清除未读"
         );
     }
 }

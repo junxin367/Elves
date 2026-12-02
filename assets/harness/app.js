@@ -19,7 +19,7 @@ import { loadModels } from "./features/composer/models.js";
 import { loadSkillChoices, refreshSkillCatalog } from "./features/composer/skills.js";
 import { restoreCompactions } from "./features/conversation/compaction.js";
 import { receive } from "./features/conversation/events.js";
-import { flushStreamingTick, renderMessages, scheduleMessages } from "./features/conversation/history-view.js";
+import { flushStreamingTick, renderMessages, scheduleMessages, scheduleStreamItemUpdate } from "./features/conversation/history-view.js";
 import { reloadThread } from "./features/conversation/history.js";
 import { installStreamPacer } from "./features/conversation/stream-pacer.js";
 import { restoreStoredPending } from "./features/conversation/pending-store.js";
@@ -60,7 +60,7 @@ registerActions({
   messageEditor, mutate, receive, reconnectChangedAuthorization, reloadThread, renderApprovals,
   renderGoalStatus, renderItem, renderMessages, renderQueueArea, renderQueuedEditRecoveryControls,
   renderSidebar, requireAuthentication, resolvePending, retryConnectionRecovery, scheduleMessages,
-  selectThread, shell, showWelcome, startNewChat, updateComposer
+  scheduleStreamItemUpdate, selectThread, shell, showWelcome, startNewChat, updateComposer
 });
 
 installAndroidClickHapticFeedback();
