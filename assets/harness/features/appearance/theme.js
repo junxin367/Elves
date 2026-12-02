@@ -42,7 +42,13 @@ function normalizeAutomaticThemeLightLux(value) {
   return Number.isInteger(value)
     ? Math.min(automaticThemeLightLuxMax, Math.max(automaticThemeLightLuxMin, value)) : automaticThemeLightLuxDefault;
 }
-export function defaultAppearance(theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") {
+export function systemAppearanceTheme() {
+  // 用户要求 PC 端与独立 Harness 网页的自动主题根据系统颜色判断；仅 Android App 使用本地时间与光线阈值。
+  try {
+    return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+  } catch { return "light"; }
+}
+export function defaultAppearance(theme = systemAppearanceTheme()) {
   const palettes = Object.fromEntries(Object.entries(appearanceThemes).map(([key, preset]) =>
     [key, { light: { ...preset.colors.light }, dark: { ...preset.colors.dark } }]));
   return { theme, themeMode: "manual", automaticThemeLightLux: automaticThemeLightLuxDefault,
@@ -310,6 +316,8 @@ export function finishThemeDiagnosticTransition(transition) {
   }
 }
 export function automaticAppearanceTheme(date = new Date(), currentTheme = appearance.theme) {
+  // 用户要求仅 Android App 按本地时间与光线阈值判断自动主题；PC 端与独立 Harness 网页一律按系统颜色判断。
+  if (!isAndroidContainer()) return systemAppearanceTheme();
   if (automaticThemeAtNight(date)) {
     if (!ambientLightStatus.supported || ambientLightStatus.lux === null) return "dark";
     const { lightLux, darkLux } = automaticThemeThresholds();

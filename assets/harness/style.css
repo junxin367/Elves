@@ -2952,6 +2952,8 @@ body{font-weight:var(--ui-font-weight,400)}
  * 无底边框末行（含会话命名阈值末行）最小高 = 12px×2 + 36px = 60px；桌面端与 <=760px 手机端上下内边距均为 12px，同步核对 .instance-setting-readonly-value。 */
 .appearance-card .appearance-field{min-height:calc(var(--settings-control-height,36px) + 25px);gap:16px;margin:0;padding:12px 16px;border-bottom:1px solid var(--line);font-size:1rem;line-height:1.5}
 .appearance-card>.appearance-field:last-child,.appearance-card #appearance-auto-light-setting .appearance-field{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
+/* 光照阈值隐藏时（PC/独立 Harness 始终隐藏，Android 手动模式隐藏），上方主题模式行作为可见末行不绘制多余底边。 */
+.appearance-card>.appearance-field:has(+#appearance-auto-light-setting[hidden]){border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .appearance-card .appearance-field>div{max-width:65%;min-width:0}
 /* 遵循 DESIGN.md 第 31.1 条：卡片内文案列统一在剩余空间弹性收缩换行，不挤压右侧 36px 控件；
  * 无副标题的数值/颜色行使用 .appearance-field-copy--compact（18px 标题 + 2px 间距 + 16px 错误 = 36px），报错时行高严格保持 61px（0 增高）。 */

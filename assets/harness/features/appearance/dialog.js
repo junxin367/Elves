@@ -423,7 +423,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户要求单层设置页使用分组卡片，不再添加主题/字体/背景的内部导航。 -->
     <section class="appearance-section"><h4>视觉风格</h4>
     <div class="appearance-card appearance-mode-card">
-      <div class="appearance-field"><span id="appearance-theme-label">模式</span><div id="appearance-theme-slot" class="appearance-theme-options" role="group" aria-labelledby="appearance-theme-label"></div></div>
+      <!-- 用户要求将设置→外观中的“模式”改为“主题模式”；下方光照阈值仅在 Android App 自动模式下挂载与显示。 -->
+      <div class="appearance-field"><span id="appearance-theme-label">主题模式</span><div id="appearance-theme-slot" class="appearance-theme-options" role="group" aria-labelledby="appearance-theme-label"></div></div>
       <div id="appearance-auto-light-setting" hidden></div>
     </div>
     <div class="appearance-card">

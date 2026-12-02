@@ -1,6 +1,6 @@
 // 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，外观启动与侧边面板同步；外观状态、默认值与背景存储在 theme.js。
 
-import { subscribeAndroidAmbientLight } from "../../platform.js";
+import { isAndroidContainer, subscribeAndroidAmbientLight } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import {
@@ -43,9 +43,11 @@ export function syncRemoteBackground() {
 }
 function applyAutomaticAppearance(save = false, { immediate = false, reason = "timer", now = Date.now() } = {}) {
   if (appearance.themeMode !== "auto") { resetAutomaticThemeCompensation(); return false; }
-  const night = automaticThemeAtNight();
+  const android = isAndroidContainer();
+  // 用户要求 PC 端与独立 Harness 网页按系统颜色即时切换自动主题，仅 Android App 使用时间、光照偏移补偿与 5 秒稳定防抖。
+  const night = android && automaticThemeAtNight();
   if (!night && (automaticThemeShiftProbe || automaticThemeLuxShift)) resetAutomaticThemeCompensation();
-  observeAutomaticThemeShift(now, reason);
+  if (android) observeAutomaticThemeShift(now, reason);
   const next = automaticAppearanceTheme();
   if (next === appearance.theme) {
     if (automaticThemeCandidate) recordThemeDiagnostic("theme.decision", {
@@ -55,7 +57,7 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
     setAutomaticThemeCandidate(null);
     return false;
   }
-  if (!immediate) {
+  if (android && !immediate) {
     if (automaticThemeCandidate?.theme !== next) {
       setAutomaticThemeCandidate({ theme: next, since: now, reason });
       recordThemeDiagnostic("theme.decision", { targetTheme: next, decision: "pending", reason, stableMs: automaticThemeStableMs });
@@ -68,7 +70,7 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
   const transition = beginThemeDiagnosticTransition(next, reason);
   setAutomaticThemeCandidate(null);
   appearance.theme = next;
-  if (night && next === "dark" && previousTheme === "light") {
+  if (android && night && next === "dark" && previousTheme === "light") {
     setAutomaticThemeLuxShift(0);
     setAutomaticThemeShiftProbe(ambientLightStatus.supported && Number.isFinite(ambientLightStatus.lux)
       ? { lux: ambientLightStatus.lux, since: now, observed: false } : null);
@@ -109,6 +111,14 @@ function setAutomaticThemeLightLux(value) {
   return true;
 }
 export function mountAutomaticThemeLightSetting(host) {
+  // 用户要求光照阈值设置仅在 Android App 自动模式下显示；PC 端与独立 Harness 网页跟随系统颜色，不挂载此行。
+  if (!isAndroidContainer()) {
+    host.hidden = true;
+    host.replaceChildren?.();
+    const sync = () => { host.hidden = true; };
+    sync.lightReading = () => {};
+    return sync;
+  }
   // 用户要求设置行统一使用非交互 div 容器，避免点击左侧标题误触右侧滑块；无障碍名称由 input aria-label 提供。
   const row = element("div", "appearance-field"), controls = element("span", "appearance-font");
   const input = element("input"), output = element("output");
@@ -227,7 +237,15 @@ export function startAppearance() {
     }
   });
   globalThis.addEventListener("pagehide", clearThemeDiagnosticTimers);
+  // 用户要求 PC 端与独立 Harness 网页的自动主题跟随系统颜色实时切换；仅 Android App 订阅环境光线传感器。
+  if (!isAndroidContainer() && typeof matchMedia === "function") {
+    const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");
+    const onSystemThemeChange = () => { applyAutomaticAppearance(true, { immediate: true, reason: "system" }); };
+    if (typeof colorSchemeQuery?.addEventListener === "function") colorSchemeQuery.addEventListener("change", onSystemThemeChange);
+    else colorSchemeQuery?.addListener?.(onSystemThemeChange);
+  }
   subscribeAndroidAmbientLight(status => {
+    if (!isAndroidContainer()) return;
     setAmbientLightStatus(status);
     observeThemeLight(status);
     recordThemeDiagnostic("theme.ambient", { reason: "sensor" });

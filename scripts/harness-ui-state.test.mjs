@@ -9172,9 +9172,10 @@ test("光照桥兼容旧APK，非法诊断年龄不改变原有光照回调", ()
   assert.deepEqual(messages.map(value => value.type), ["ambient-light-subscribe", "ambient-light-unsubscribe"]);
 });
 
-async function themeDiagnosticsHarness({ android = true } = {}) {
+async function themeDiagnosticsHarness({ android = true, systemDark = false } = {}) {
   const h = await connectionDiagnosticsHarness({ android });
-  let hour = 21, ambient;
+  let hour = 21, ambient, darkScheme = systemDark;
+  const mediaListeners = new Set();
   const Clock = h.context.Date;
   h.context.Date = class extends Clock {
     getHours() { return hour; }
@@ -9184,6 +9185,11 @@ async function themeDiagnosticsHarness({ android = true } = {}) {
     appearance: { theme: "light", themeMode: "auto" },
     ambientLightStatus: { supported: false, lux: null },
     syncAppearanceThemeControls: null, applyAppearance() {},
+    matchMedia: query => ({
+      matches: /\(prefers-color-scheme:\s*dark\)/.test(query) ? darkScheme : false,
+      addEventListener: (type, callback) => { if (type === "change") mediaListeners.add(callback); },
+      removeEventListener: (type, callback) => { if (type === "change") mediaListeners.delete(callback); },
+    }),
     subscribeAndroidAmbientLight: callback => { ambient = callback; }
   });
   h.load((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")));
@@ -9191,6 +9197,10 @@ async function themeDiagnosticsHarness({ android = true } = {}) {
   h.load(sourceSection("setInterval(() => {\n    applyAutomaticAppearance(true);", "\n}\n"));
   return {
     ...h, appearance: h.context.appearance, hour: value => { hour = value; },
+    setSystemDark: value => {
+      darkScheme = Boolean(value);
+      for (const listener of mediaListeners) listener({ matches: darkScheme });
+    },
     sensor: (lux, sampleAgeMs = 0) => ambient({ supported: lux !== null, lux, sampleAgeMs }),
     runAfter: delay => {
       const timer = [...h.timers.entries()].find(([, value]) => !value.interval && value.delay === delay);
@@ -9249,9 +9259,13 @@ test("自动主题使用20:00至次日08:00夜间范围，默认9/10lux滞回并
   h.hour(20); h.sensor(5); h.advance(3000); h.sensor(50);
   assert.equal(h.appearance.theme, "light");
   assert.equal(h.logs.find(event => event.fields.decision === "cancelled").fields.durationMs, 3000);
-  const browser = await themeDiagnosticsHarness({ android: false });
-  browser.sensor(0); browser.advance(5000); browser.context.applyAutomaticAppearance(true);
-  assert.equal(browser.appearance.theme, "dark");
+  const browser = await themeDiagnosticsHarness({ android: false, systemDark: false });
+  browser.hour(21); browser.sensor(0); browser.advance(5000); browser.context.applyAutomaticAppearance(true);
+  assert.equal(browser.appearance.theme, "light", "PC 与独立 Harness 在系统为浅色时不得按夜间时间或光线切深色");
+  browser.hour(12); browser.setSystemDark(true);
+  assert.equal(browser.appearance.theme, "dark", "PC 与独立 Harness 系统切换深色时应即时跟随，不等待 5 秒且不受白天时间限制");
+  browser.hour(22); browser.setSystemDark(false);
+  assert.equal(browser.appearance.theme, "light", "PC 与独立 Harness 系统切回浅色时应即时恢复浅色");
   assert.equal(browser.logs.length, 0);
   assert.equal([...browser.timers.values()].filter(timer => !timer.interval).length, 0);
 });
@@ -9405,6 +9419,32 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
   Object.assign(h.appearance, h.context.defaultAppearance());
   sync();
   assert.equal(input.value, "10");
+
+  // 非 Android 端（PC 与独立 Harness 网页）：不挂载且始终隐藏光照阈值设置，外观标题为“主题模式”。
+  const pc = await themeDiagnosticsHarness({ android: false, systemDark: true });
+  const pcHost = element("div");
+  pcHost.replaceChildren = () => { pcHost.children.length = 0; };
+  const pcSync = pc.context.mountAutomaticThemeLightSetting(pcHost);
+  pc.context.syncAppearanceThemeControls = pcSync;
+  assert.equal(pcHost.hidden, true);
+  assert.equal(pcHost.children.length, 0);
+  pc.context.setAppearanceThemeMode("auto");
+  assert.equal(pcHost.hidden, true, "非 Android 切换自动主题模式后也不应显示光照阈值");
+  assert.equal(pcHost.children.length, 0);
+  assert.equal(pc.appearance.theme, "dark", "非 Android 切换自动主题模式时应按系统颜色立即生效");
+  pc.setSystemDark(false);
+  assert.equal(pc.appearance.theme, "light");
+  pc.context.setAppearanceThemeMode("manual", { theme: "dark" });
+  pc.setSystemDark(false);
+  assert.equal(pc.appearance.theme, "dark", "手动深色模式不应受系统颜色变化覆盖");
+
+  const appearanceDialogSource = remoteSource.moduleText("features/appearance/dialog.js");
+  assert.match(appearanceDialogSource, /<span id="appearance-theme-label">主题模式<\/span>/);
+  const styleSource = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(
+    styleSource,
+    /\.appearance-card>\.appearance-field:has\(\+#appearance-auto-light-setting\[hidden\]\)\{border-bottom:0;min-height:calc\(var\(--settings-control-height,36px\) \+ 24px\)\}/
+  );
 });
 
 test("主题诊断限制前序采样数量，缓存及旧APK缺少的采样时间不会伪装成新读数", async () => {
