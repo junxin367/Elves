@@ -717,23 +717,14 @@ fn validate_prompt_cache_ttl(value: &Value) -> Result<Option<&'static str>, ApiE
 }
 
 fn codex_context_window_row(
-    codex_home: &Path,
     document: &Value,
     adapter_read_only: bool,
 ) -> (Value, Value) {
-    // 用户要求 Codex 上下文大小未覆写时，输入框左侧直接显示从模型目录读取到的上下文数值（与下方自动压缩阈值保持一致），不展示描述性介绍。
+    // 用户要求 Codex 上下文大小设置页只读取 config.toml 的 model_context_window，不从模型目录猜单一模型数值；
+    // 三端未配置时输入框一律留空（placeholder 为「原生默认」），左侧统一展示「原生默认（随模型）」。
     let raw = &document["model_context_window"];
-    let mut catalog_doc = document.clone();
-    if let Some(obj) = catalog_doc.as_object_mut() {
-        obj.remove("model_context_window");
-    }
-    let default_window = codex_model_context_window(codex_home, &catalog_doc, None);
-    let default_preview = default_window
-        .map(format_tokens_with_commas)
-        .unwrap_or_default();
-    // 用户要求输入框左侧只显示数值或默认状态，不附带原生配置 key。
     let (value, cli_preview, value_invalid) = if raw.is_null() {
-        (Value::Null, default_preview, false)
+        (Value::Null, "原生默认（随模型）".into(), false)
     } else if let Some(tokens) = raw.as_u64()
         && (CODEX_CONTEXT_WINDOW_MIN..=CONTEXT_WINDOW_MAX).contains(&tokens)
     {
@@ -781,7 +772,7 @@ fn codex_context_window_row(
 
 fn claude_context_window_row(document: &Value) -> (Value, Value) {
     let raw = &document["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"];
-    // 用户要求输入框左侧只显示数值或默认状态，不附带原生配置 key。
+    // 用户要求三端上下文大小未配置时输入框均留空，已配置时回显配置值；输入框左侧只显示数值或默认状态，不附带原生配置 key。
     let (value, cli_preview, value_invalid) = if raw.is_null() {
         (Value::Null, "原生默认（随模型）".into(), false)
     } else if let Some(tokens) = parse_claude_token_count(raw)
@@ -937,30 +928,12 @@ fn unsupported_prompt_cache_ttl_row(reason: &str) -> Value {
 }
 
 fn codex_auto_compact_row(
-    codex_home: &Path,
-    document: &Value,
     preference_value: &Value,
     adapter_read_only: bool,
 ) -> Result<(Value, Value), ApiError> {
     let percent = validate_auto_compact_percent("codex", preference_value)?;
-    let effective_window = codex_model_context_window(codex_home, document, None);
-    let native_limit = document["model_auto_compact_token_limit"]
-        .as_u64()
-        .filter(|&value| value > 0);
-    // 用户要求 Codex 自动压缩阈值输入框左侧只显示对应数值，不附带配置 key 或描述性介绍；
-    // 未填且无 config.toml 原生静态值时默认按 95% 换算（与 apply_codex_auto_compact 同步）。
-    let cli_preview = if let Some(pct) = percent {
-        match effective_window {
-            Some(window) => format_tokens_with_commas(calc_auto_compact_tokens(window, pct)),
-            None => format!("{pct}%"),
-        }
-    } else if let Some(limit) = native_limit {
-        format_tokens_with_commas(limit)
-    } else if let Some(window) = effective_window {
-        format_tokens_with_commas(calc_auto_compact_tokens(window, AUTO_COMPACT_DEFAULT_PERCENT))
-    } else {
-        format!("{AUTO_COMPACT_DEFAULT_PERCENT}%")
-    };
+    // 用户要求三端「自动压缩阈值」输入框左侧预览信息直接删除不显示；
+    // 运行时仍由 apply_codex_auto_compact 按当前会话实际所选模型动态换算。
     let value = percent.map(Value::from).unwrap_or(Value::Null);
     let row = json!({
         "id": "autoCompactPercent",
@@ -972,7 +945,7 @@ fn codex_auto_compact_row(
         "min": AUTO_COMPACT_MIN_PERCENT,
         "max": AUTO_COMPACT_MAX_PERCENT,
         "unit": "%",
-        "cliPreview": cli_preview,
+        "cliPreview": "",
         "defaultLabel": format!("{AUTO_COMPACT_DEFAULT_PERCENT}%"),
         "readOnly": adapter_read_only,
         "readOnlyReason": if adapter_read_only {
@@ -988,36 +961,22 @@ fn codex_auto_compact_row(
 
 fn claude_auto_compact_row(document: &Value) -> (Value, Value) {
     let env = &document["env"];
-    // 用户要求所有实例未填自动压缩阈值时默认按 95% 处理；
+    // 用户要求所有实例未填自动压缩阈值时默认按 95% 处理，且输入框左侧不显示任何预览信息；
     // 实际执行侧由 claude_sdk/mod.rs + claude_sdk/host.py 在未显式配置 CLAUDE_AUTOCOMPACT_PCT_OVERRIDE 时默认注入 95。
     let default_label = format!("{AUTO_COMPACT_DEFAULT_PERCENT}%");
-    let default_preview = default_label.clone();
     let raw = &env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"];
-    let (value, cli_preview, placeholder, value_invalid) = if raw.is_null() {
-        (Value::Null, default_preview, default_label, false)
+    let (value, placeholder, value_invalid) = if raw.is_null() {
+        (Value::Null, default_label, false)
     } else if let Some(parsed) = parse_env_u64(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
         && (1..=100).contains(&parsed)
     {
-        // 用户要求输入框左侧只显示数值，不附带配置 key；原生配置超出 50～98% 时按原值提示而不标成格式无效。
         if (AUTO_COMPACT_MIN_PERCENT..=AUTO_COMPACT_MAX_PERCENT).contains(&parsed) {
-            (json!(parsed), format!("{parsed}%"), default_label, false)
-        } else if parsed < AUTO_COMPACT_MIN_PERCENT {
-            (
-                Value::Null,
-                format!("原生配置：{parsed}%（低于 {AUTO_COMPACT_MIN_PERCENT}%）"),
-                format!("{parsed}%"),
-                false,
-            )
+            (json!(parsed), default_label, false)
         } else {
-            (
-                Value::Null,
-                format!("原生配置：{parsed}%（高于 {AUTO_COMPACT_MAX_PERCENT}%）"),
-                format!("{parsed}%"),
-                false,
-            )
+            (Value::Null, format!("{parsed}%"), false)
         }
     } else {
-        (Value::Null, "原生配置值无效".into(), default_label, true)
+        (Value::Null, default_label, true)
     };
     let row = json!({
         "id": "autoCompactPercent",
@@ -1029,7 +988,7 @@ fn claude_auto_compact_row(document: &Value) -> (Value, Value) {
         "min": AUTO_COMPACT_MIN_PERCENT,
         "max": AUTO_COMPACT_MAX_PERCENT,
         "unit": "%",
-        "cliPreview": cli_preview,
+        "cliPreview": "",
         "defaultLabel": placeholder,
         "readOnly": false,
         "readOnlyReason": Value::Null,
@@ -1040,24 +999,18 @@ fn claude_auto_compact_row(document: &Value) -> (Value, Value) {
 }
 
 fn antigravity_auto_compact_row(
-    context_window_value: &Value,
     preference_value: &Value,
     version_result: &Result<(u64, u64, u64), String>,
 ) -> Result<(Value, Value), ApiError> {
-    let context_window = validate_context_window("antigravity", context_window_value)?;
     let percent = validate_auto_compact_percent("antigravity", preference_value)?;
     let (read_only, read_only_reason) =
         antigravity_auto_compact_version_gate(version_result, "自动压缩阈值");
-    let effective_percent = percent.unwrap_or(AUTO_COMPACT_DEFAULT_PERCENT);
-    // 用户要求输入框左侧只显示数值或默认状态，不附带配置 key：
-    // 已设置上下文大小时展示按 floor(contextWindow * percent / 100) 换算后的精确 Token 数（如 600,000 × 95% = 570,000），
-    // 未设置上下文大小时展示百分比（未填默认 95%）；CLI 版本不支持覆盖且未设偏好时诚实展示原生默认。
-    let cli_preview = if read_only && percent.is_none() && context_window.is_none() {
+    // 用户要求三端「自动压缩阈值」输入框左侧预览信息直接删除不显示；
+    // 仅在 CLI 版本不支持（只读态且无输入框）时保留右侧只读文本「原生默认（随模型）」。
+    let cli_preview = if read_only && percent.is_none() {
         "原生默认（随模型）".into()
-    } else if let Some(window) = context_window {
-        format_tokens_with_commas(calc_auto_compact_tokens(window, effective_percent))
     } else {
-        format!("{effective_percent}%")
+        String::new()
     };
     let value = percent.map(Value::from).unwrap_or(Value::Null);
     let row = json!({
@@ -2420,7 +2373,6 @@ async fn antigravity_settings(
                     &version,
                 )?;
                 let (value, row) = antigravity_auto_compact_row(
-                    &preference["instances"][instance]["contextWindow"],
                     &preference["instances"][instance]["autoCompactPercent"],
                     &version,
                 )?;
@@ -2977,11 +2929,8 @@ pub(super) async fn settings(
     if section == "general" {
         let ((context_value, context_row), (compact_value, compact_row), (cache_ttl_value, cache_ttl_row)) =
             if target.backend == "codex" {
-                let codex_home = target.path.parent().unwrap_or(Path::new(""));
-                let ctx = codex_context_window_row(codex_home, &document, adapter_read_only);
+                let ctx = codex_context_window_row(&document, adapter_read_only);
                 let cmp = codex_auto_compact_row(
-                    codex_home,
-                    &document,
                     &preference["instances"][instance]["autoCompactPercent"],
                     adapter_read_only,
                 )?;
@@ -4112,24 +4061,14 @@ mod tests {
         );
         assert_eq!(params_luna["config"]["model_auto_compact_token_limit"], 316_200);
 
-        // Codex 读取视图：输入框左侧只显示数值，不附带配置 key 或描述介绍。
-        let (v_set, row_set) =
-            codex_auto_compact_row(&codex_home, &codex_doc, &json!(85), false).unwrap();
+        // Codex 读取视图：自动压缩阈值输入框左侧不显示预览信息。
+        let (v_set, row_set) = codex_auto_compact_row(&json!(85), false).unwrap();
         assert_eq!(v_set, 85);
-        assert_eq!(row_set["cliPreview"], "510,000");
+        assert_eq!(row_set["cliPreview"], "");
         assert_eq!(row_set["unit"], "%");
-        let (v_native, row_native) = codex_auto_compact_row(
-            &codex_home,
-            &json!({"model_catalog_json":"custom-catalog.json","model_auto_compact_token_limit":900000}),
-            &Value::Null,
-            false,
-        )
-        .unwrap();
-        assert!(v_native.is_null());
-        assert_eq!(row_native["cliPreview"], "900,000");
-        let (_, row_default) =
-            codex_auto_compact_row(&codex_home, &codex_doc, &Value::Null, false).unwrap();
-        assert_eq!(row_default["cliPreview"], "570,000");
+        let (v_default, row_default) = codex_auto_compact_row(&Value::Null, false).unwrap();
+        assert!(v_default.is_null());
+        assert_eq!(row_default["cliPreview"], "");
         assert_eq!(row_default["defaultLabel"], "95%");
         // 未设置偏好且 config.toml 无静态 model_auto_compact_token_limit 时，Codex 默认按 95% 下发。
         let mut params_default = json!({"model": "gpt-6.1-sol"});
@@ -4177,11 +4116,13 @@ mod tests {
         assert_eq!(claude_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
         let (c_val, c_row) = claude_auto_compact_row(&claude_doc);
         assert_eq!(c_val, 85);
-        assert_eq!(c_row["cliPreview"], "85%");
+        assert_eq!(c_row["cliPreview"], "");
         let (_, c_low_row) = claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"40"}}));
-        assert_eq!(c_low_row["cliPreview"], "原生配置：40%（低于 50%）");
+        assert_eq!(c_low_row["cliPreview"], "");
+        assert_eq!(c_low_row["defaultLabel"], "40%");
         let (_, c_high_row) = claude_auto_compact_row(&json!({"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"99"}}));
-        assert_eq!(c_high_row["cliPreview"], "原生配置：99%（高于 98%）");
+        assert_eq!(c_high_row["cliPreview"], "");
+        assert_eq!(c_high_row["defaultLabel"], "99%");
         let claude_cleared = updated_native(
             "claude",
             "general",
@@ -4194,7 +4135,7 @@ mod tests {
         assert_eq!(claude_cleared_doc["env"]["ANTHROPIC_BASE_URL"], "https://fixture.invalid");
         let (c_def_val, c_def_row) = claude_auto_compact_row(&claude_cleared_doc);
         assert!(c_def_val.is_null());
-        assert_eq!(c_def_row["cliPreview"], "95%");
+        assert_eq!(c_def_row["cliPreview"], "");
         assert_eq!(c_def_row["defaultLabel"], "95%");
         assert!(
             updated_native("claude", "general", claude_before, &json!({"autoCompactPercent": 49}))
@@ -4249,25 +4190,17 @@ mod tests {
             Some(600_000)
         );
         let (a_val, a_row) =
-            antigravity_auto_compact_row(&Value::Null, &json!(88), &Ok((1, 5, 18))).unwrap();
+            antigravity_auto_compact_row(&json!(88), &Ok((1, 5, 18))).unwrap();
         assert_eq!(a_val, 88);
         assert_eq!(a_row["readOnly"], false);
-        assert_eq!(a_row["cliPreview"], "88%");
+        assert_eq!(a_row["cliPreview"], "");
         assert_eq!(a_row["defaultLabel"], "95%");
         let (a_def_val, a_def_row) =
-            antigravity_auto_compact_row(&Value::Null, &Value::Null, &Ok((1, 5, 18))).unwrap();
+            antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 18))).unwrap();
         assert!(a_def_val.is_null());
-        assert_eq!(a_def_row["cliPreview"], "95%");
-        let (a_ctx_val, a_ctx_row) =
-            antigravity_auto_compact_row(&json!(600_000), &Value::Null, &Ok((1, 5, 18))).unwrap();
-        assert!(a_ctx_val.is_null());
-        assert_eq!(a_ctx_row["cliPreview"], "570,000");
-        let (a_ctx_80_val, a_ctx_80_row) =
-            antigravity_auto_compact_row(&json!(600_000), &json!(80), &Ok((1, 5, 18))).unwrap();
-        assert_eq!(a_ctx_80_val, 80);
-        assert_eq!(a_ctx_80_row["cliPreview"], "480,000");
+        assert_eq!(a_def_row["cliPreview"], "");
         let (_, a_old) =
-            antigravity_auto_compact_row(&Value::Null, &Value::Null, &Ok((1, 5, 14))).unwrap();
+            antigravity_auto_compact_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
         assert_eq!(a_old["readOnly"], true);
         assert!(a_old["readOnlyReason"].as_str().unwrap().contains("1.5.15"));
         assert_eq!(a_old["cliPreview"], "原生默认（随模型）");
@@ -4379,8 +4312,7 @@ mod tests {
         assert!(codex_saved.contains("# 保留注释\r\n"));
         let codex_doc = native_document("codex", &codex_saved).unwrap();
         assert_eq!(codex_doc["model_context_window"], 600_000);
-        let dir = tempfile::tempdir().unwrap();
-        let (cv, crow) = codex_context_window_row(dir.path(), &codex_doc, false);
+        let (cv, crow) = codex_context_window_row(&codex_doc, false);
         assert_eq!(cv, 600_000);
         assert_eq!(crow["cliPreview"], "600,000");
         assert_eq!(crow["unit"], "TK");
@@ -4388,24 +4320,19 @@ mod tests {
         let codex_cleared = updated_native("codex", "general", &codex_saved, &json!({"contextWindow": null})).unwrap();
         let codex_cleared_doc = native_document("codex", &codex_cleared).unwrap();
         assert!(codex_cleared_doc["model_context_window"].is_null());
-        let (cv_def, crow_def) = codex_context_window_row(dir.path(), &codex_cleared_doc, false);
+        // Codex 上下文大小设置页只读 config.toml，不再从模型目录猜值；未配置时与 Claude/AGY 统一展示「原生默认（随模型）」且不填默认输入。
+        let (cv_def, crow_def) = codex_context_window_row(&codex_cleared_doc, false);
         assert!(cv_def.is_null());
-        assert_eq!(crow_def["cliPreview"], "");
-        std::fs::write(
-            dir.path().join("models_cache.json"),
-            serde_json::to_string(&json!({
-                "models": [{"slug": "gpt-6.1-sol", "context_window": 600000, "max_context_window": 600000}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let (cv_cat, crow_cat) = codex_context_window_row(dir.path(), &codex_cleared_doc, false);
-        assert!(cv_cat.is_null());
-        assert_eq!(crow_cat["cliPreview"], "600,000");
+        assert_eq!(crow_def["cliPreview"], "原生默认（随模型）");
+        assert!(crow_def.get("defaultInputValue").is_none());
         assert!(updated_native("codex", "general", before_codex, &json!({"promptCacheTtl": "1h"})).is_err());
 
         // 2. Claude 上下文大小读写 env.CLAUDE_CODE_AUTO_COMPACT_WINDOW，缓存时间读写 env.CLAUDE_CODE_PROMPT_CACHE_TTL。
         let before_claude = "{\n  \"promptCacheTtl\": \"5m\",\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"https://fixture.invalid\"\n  }\n}\n";
+        let (cl_def_v, cl_def_row) = claude_context_window_row(&native_document("claude", before_claude).unwrap());
+        assert!(cl_def_v.is_null());
+        assert_eq!(cl_def_row["cliPreview"], "原生默认（随模型）");
+        assert!(cl_def_row.get("defaultInputValue").is_none());
         assert!(updated_native("claude", "general", before_claude, &json!({"contextWindow": 99_999})).is_err());
         let claude_ctx_saved = updated_native("claude", "general", before_claude, &json!({"contextWindow": 500_000})).unwrap();
         let claude_ctx_doc = native_document("claude", &claude_ctx_saved).unwrap();
@@ -4414,9 +4341,12 @@ mod tests {
         let (cl_v, cl_row) = claude_context_window_row(&claude_ctx_doc);
         assert_eq!(cl_v, 500_000);
         assert_eq!(cl_row["cliPreview"], "500,000");
+        assert!(cl_row.get("defaultInputValue").is_none());
         assert_eq!(cl_row["unit"], "TK");
         let (_, cl_low_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"50000"}}));
         assert_eq!(cl_low_row["cliPreview"], "原生配置：50,000（低于 100,000）");
+        let (_, cl_bad_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"bad"}}));
+        assert_eq!(cl_bad_row["valueInvalid"], true);
         let (_, suffix_row) = claude_context_window_row(&json!({"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"600k"}}));
         assert_eq!(suffix_row["value"], 600_000);
         assert_eq!(parse_claude_token_count(&json!("1m")), Some(1_000_000));
@@ -4456,10 +4386,12 @@ mod tests {
         assert_eq!(agy_ctx["max"], 10_000_000);
         assert_eq!(agy_ctx["cliPreview"], "600,000");
         assert_eq!(agy_ctx["defaultLabel"], "原生默认");
+        assert!(agy_ctx.get("defaultInputValue").is_none());
         let (agy_ctx_def_v, agy_ctx_def) =
             antigravity_context_window_row(&Value::Null, &Ok((1, 5, 18))).unwrap();
         assert!(agy_ctx_def_v.is_null());
         assert_eq!(agy_ctx_def["cliPreview"], "原生默认（随模型）");
+        assert!(agy_ctx_def.get("defaultInputValue").is_none());
         let (_, agy_ctx_old) =
             antigravity_context_window_row(&Value::Null, &Ok((1, 5, 14))).unwrap();
         assert_eq!(agy_ctx_old["readOnly"], true);

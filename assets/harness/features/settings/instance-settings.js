@@ -473,7 +473,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     } else if (option.kind === "text") {
       addPromptSetting(card, option, value);
     } else if (option.kind === "integer") {
-      // 用户要求自动压缩阈值三端统一用百分比输入（50～98%），右侧紧邻输入框展示对应数值与未设置默认值。
+      // 用户要求自动压缩阈值三端统一用百分比输入（50～98%）且不展示输入框左侧预览；
+      // 上下文大小三端统一按各自配置回显，未配置时输入框留空并仅在存在 cliPreview 时于左侧显示当前状态。
       const unit = option.unit || "";
       const hasMeta = Boolean(option.cliPreview || unit);
       const row = element("label", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
@@ -512,6 +513,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         const wide = option.max > 999;
         const unitField = createUnitInput({
           input,
+      // 用户要求三端「上下文大小」与「自动压缩阈值」仅回显已配置的合法值，未配置时输入框保持留空并显示 placeholder。
           unit,
           width: 120,
           className: wide ? "instance-setting-unit-input is-wide" : "instance-setting-unit-input",

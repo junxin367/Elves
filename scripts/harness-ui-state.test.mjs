@@ -628,27 +628,26 @@ test("实例额外设置拒绝无法确认的返回类型，并兼容未提供�
   assert.throws(() => context.checkedResult(result, "claude-fixture"), /额外设置字段无法确认/);
 });
 
-test("自动压缩阈值三端统一按百分比输入（50～98%），右侧展示对应 CLI 数值并支持清空恢复默认", async () => {
+test("自动压缩阈值三端统一按百分比输入（50～98%），不展示左侧预览并支持清空恢复默认", async () => {
   const fixture = await instanceOptionUiFixture({ autoCompactPercent: 85 }, [
     {
       id: "autoCompactPercent", kind: "integer", group: "缓存与压缩", label: "自动压缩阈值",
       description: "50～98%", readOnly: false, min: 50, max: 98,
-      unit: "%", cliPreview: "510,000", defaultLabel: "90%", options: [],
+      unit: "%", cliPreview: "", defaultLabel: "95%", options: [],
     },
   ]);
   const row = fixture.context.content.children[0].children[0];
   assert.equal(row.className, "appearance-field instance-setting-number-row");
   const controlBox = row.children[1];
   assert.equal(controlBox.className, "appearance-number instance-setting-number-control");
-  assert.equal(controlBox.children[0].className, "instance-setting-cli-value");
-  assert.equal(controlBox.children[0].textContent, "510,000");
-  const unitWrap = controlBox.children[1];
+  assert.equal(controlBox.children.length, 1, "自动压缩阈值输入框左侧不展示预览文本");
+  const unitWrap = controlBox.children[0];
   assert.match(unitWrap.className, /\bui-input-unit\b/);
   assert.match(unitWrap.className, /\binstance-setting-unit-input\b/);
   assert.equal(unitWrap.children[1].textContent, "%");
   const input = [...fixture.context.controls][0];
   assert.equal(input.value, "85");
-  assert.equal(input.placeholder, "90%");
+  assert.equal(input.placeholder, "95%");
   for (const invalid of ["49", "99", "85.5"]) {
     input.value = invalid; input.onchange();
     assert.equal(input.value, "85");
@@ -826,6 +825,25 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），右侧展
   assert.equal(agyRoRows[1].children[1].textContent, "不支持");
   assert.equal(agyRoRows[1].children[0].description, "");
   assert.equal(agyUnsupportedFixture.context.controls.size, 0);
+
+  // 三端（Codex / Claude / Antigravity）未设置上下文大小时，输入框一律保持留空并显示「原生默认」占位符，左侧显示「原生默认（随模型）」。
+  for (const backend of ["codex", "claude", "antigravity"]) {
+    const defaultCtxFixture = await instanceOptionUiFixture({
+      contextWindow: null,
+    }, [
+      {
+        id: "contextWindow", kind: "integer", group: "缓存与压缩", label: "上下文大小",
+        description: backend === "codex" ? "覆盖所有模型。" : "最低 100,000。",
+        readOnly: false, min: backend === "codex" ? 32000 : 100000, max: 10000000, unit: "TK",
+        cliPreview: "原生默认（随模型）", defaultLabel: "原生默认", options: [],
+      },
+    ], backend);
+    const input = [...defaultCtxFixture.context.controls][0];
+    assert.equal(input.value, "", `${backend} 未配置时输入框应保持留空`);
+    assert.equal(input.placeholder, "原生默认");
+    input.value = "600000"; input.onchange();
+    assert.deepEqual(defaultCtxFixture.saved[0], { contextWindow: 600000 });
+  }
 });
 
 function storage() {
