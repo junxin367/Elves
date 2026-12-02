@@ -33700,3 +33700,206 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
   assert.equal(await p1, true);
   assert.equal(navWithGuard.remoteAccessPage.hidden, false, "确认后应切换到最后点击的目标页");
 });
+
+test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光），且通用工具项原地复用节点不打断动画", async () => {
+  // 1) CSS 方案 C 语义契约：底色 var(--muted) + 经明暗校正的 var(--accent-text, var(--accent)) +
+  //    transparent 起止钟形渐变 + 22em repeat-x 恒速位移 + WebKit 省略号/选区兼容 + 暗色系统/显式主题与 reduced-motion 清理
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  const workingLabelRule = styleCss.match(/(?:^|\n)\.working-label\{([^}]+)\}/)?.[1] || "";
+  assert.ok(workingLabelRule, "应存在基础 .working-label 规则");
+  assert.match(workingLabelRule, /--working-shimmer-peak:[^;]*var\(--accent-text,var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
+  assert.match(workingLabelRule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, "边缘柔光必须混入经明暗校正的 --accent-text 以免暗晕");
+  assert.match(workingLabelRule, /background-color:var\(--muted\)/);
+  assert.match(workingLabelRule, /background-image:linear-gradient\(102deg,transparent 0%,[^;]*var\(--working-shimmer-peak\)[^;]*,transparent 100%\)/);
+  assert.match(workingLabelRule, /background-size:22em 100%/);
+  assert.match(workingLabelRule, /background-repeat:repeat-x/);
+  assert.match(workingLabelRule, /background-clip:text/);
+  assert.match(workingLabelRule, /-webkit-background-clip:text/);
+  assert.match(workingLabelRule, /color:var\(--muted\)/, "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
+  assert.match(workingLabelRule, /-webkit-text-fill-color:transparent/);
+  assert.match(workingLabelRule, /animation:working-shimmer 1\.85s linear infinite/);
+
+  assert.match(styleCss, /\.working-label::selection,\.working-label \*::selection\{-webkit-text-fill-color:var\(--selection-text\)\}/);
+  assert.match(styleCss, /@keyframes working-shimmer\{from\{background-position:0 0\}to\{background-position:22em 0\}\}/);
+  const systemDarkRule = styleCss.match(/@media\(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\) \.working-label\{([^}]+)\}\}/)?.[1] || "";
+  const explicitDarkRule = styleCss.match(/:root\[data-theme=dark\] \.working-label\{([^}]+)\}/)?.[1] || "";
+  for (const [label, rule] of [["系统暗色媒体查询", systemDarkRule], ["显式暗色主题", explicitDarkRule]]) {
+    assert.ok(rule, `${label} 必须定义暗色 .working-label 色标`);
+    assert.match(rule, /--working-shimmer-peak:[^;]*#fff[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 波峰须混入 #fff 与 --accent-text`);
+    assert.match(rule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, `${label} 边缘柔光须使用 --accent-text`);
+  }
+  const reducedBaseRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.working-label\{([^}]+)\}\}/)?.[1] || "";
+  assert.match(reducedBaseRule, /background:none/);
+  assert.match(reducedBaseRule, /background-clip:border-box/);
+  assert.match(reducedBaseRule, /-webkit-background-clip:border-box/);
+  assert.match(reducedBaseRule, /color:var\(--muted\)/);
+  assert.match(reducedBaseRule, /-webkit-text-fill-color:currentColor/);
+  assert.match(reducedBaseRule, /animation:none/);
+  assert.match(styleCss, /\.command-group-title\.working-label\{color:var\(--muted\);-webkit-text-fill-color:transparent\}/);
+  const reducedTitleRule = styleCss.match(/@media\(prefers-reduced-motion:reduce\)\{\.command-group-title\.working-label\{([^}]+)\}/)?.[1] || "";
+  assert.match(reducedTitleRule, /color:inherit/, "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
+  assert.match(reducedTitleRule, /-webkit-text-fill-color:currentColor/);
+
+  // 2) 运行时验证 items.js 通用工具项原地复用、图标切换兜底、展开态 .tool-body 顺序及跨类型清理
+  const loaded = await loadHarnessAppSource();
+  function makeEl(tag, className = "", text = "") {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: String(text),
+      children: [],
+      attributes: new Map(),
+      parentElement: null,
+      open: false,
+      isConnected: true,
+      get firstChild() { return this.children[0] || null; },
+      classList: {
+        add(...names) {
+          const set = new Set(node.className.split(" ").filter(Boolean));
+          for (const n of names) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        contains(n) { return node.className.split(" ").filter(Boolean).includes(n); },
+      },
+      append(...kids) {
+        for (const k of kids) {
+          if (!k) continue;
+          k.parentElement = node;
+          node.children.push(k);
+        }
+      },
+      remove() {
+        if (!node.parentElement) return;
+        const idx = node.parentElement.children.indexOf(node);
+        if (idx >= 0) node.parentElement.children.splice(idx, 1);
+        node.parentElement = null;
+      },
+      replaceChildren(...kids) {
+        for (const c of node.children) c.parentElement = null;
+        node.children = [];
+        node.replaceChildrenCount = (node.replaceChildrenCount || 0) + 1;
+        node.append(...kids);
+      },
+      replaceWith(next) {
+        if (!node.parentElement) return;
+        const idx = node.parentElement.children.indexOf(node);
+        if (idx >= 0) {
+          node.parentElement.children[idx] = next;
+          next.parentElement = node.parentElement;
+          node.parentElement = null;
+        }
+      },
+      setAttribute(k, v) { node.attributes.set(k, String(v)); },
+      getAttribute(k) { return node.attributes.get(k) ?? null; },
+      removeAttribute(k) { node.attributes.delete(k); },
+      querySelector(selector) {
+        if (selector === ".tool-body") return node.children.find(c => c.classList.contains("tool-body")) || null;
+        return null;
+      },
+    };
+    return node;
+  }
+  const toolOutputCalls = [];
+  const itemsCtx = rawVm.createContext({
+    element: makeEl,
+    icon: name => makeEl("span", "ui-icon", name),
+    isSubagentItem: () => false,
+    renderSubagentItem() {},
+    claudeQuestionReplies: () => null,
+    renderClaudeQuestionReply() {},
+    transcriptEventTypes: new Set(),
+    renderTranscriptEvent() {},
+    renderActivityErrorItem() {},
+    renderImageViewItem() {},
+    renderSkillReadItem() {},
+    skillReadInfo: () => null,
+    commandText: item => item.command || "",
+    genericToolPresentation: item => ({
+      icon: item.tool === "search" ? "globe" : "tools",
+      description: item.desc || "正在调用工具",
+    }),
+    renderToolOutput(details, item) {
+      toolOutputCalls.push(item.desc || item.command || item.id);
+      details.querySelector(".tool-body")?.remove();
+      if (details.open) details.append(makeEl("div", "tool-body", item.output || item.desc || ""));
+    },
+  });
+  const itemsApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/messages/items.js")}\nreturn { renderItem };\n})()`,
+    itemsCtx
+  );
+
+  // 首次渲染进行中通用工具项（参数顺序：item, previous, inActivity, running）
+  const details = itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "正在读取文件 A", output: "out-1" }, null, true, true);
+  assert.equal(details.replaceChildrenCount, 1);
+  const firstSummary = details.children[0];
+  const firstDesc = firstSummary.children[1];
+  assert.equal(firstDesc.className, "tool-description working-label");
+  assert.equal(firstDesc.textContent, "正在读取文件 A");
+  assert.equal(firstSummary.title, "正在读取文件 A");
+  assert.equal(firstSummary.getAttribute("aria-label"), "正在读取文件 A，执行中");
+  assert.equal(details.getAttribute("aria-busy"), "true");
+
+  // 展开 details 后高频增量更新 + 运行中动态切换工具图标：
+  // 须原地复用 summary 与 description（不触发 details.replaceChildren），[summary, .tool-body] 顺序稳定且无旧 .tool-body 残留
+  details.open = true;
+  details.ontoggle();
+  assert.equal(details.children.length, 2);
+  assert.equal(details.children[1].textContent, "out-1");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "search", status: "inProgress", desc: "正在搜索符号 B", output: "out-2" }, details, true, true);
+  assert.equal(details.replaceChildrenCount, 1, "高频更新进行中通用工具项不得重新 replaceChildren 打断流光动画");
+  assert.strictEqual(details.children[0], firstSummary);
+  assert.strictEqual(details.children[0].children[0].textContent, "globe", "运行中切换工具图标须原地替换为新图标");
+  assert.strictEqual(details.children[0].children[1], firstDesc);
+  assert.equal(firstDesc.textContent, "正在搜索符号 B");
+  assert.equal(firstDesc.className, "tool-description working-label");
+  assert.equal(details.children.length, 2, "展开态仅保留一份最新 .tool-body，无旧节点残留");
+  assert.equal(details.children[1].className, "tool-body");
+  assert.equal(details.children[1].textContent, "out-2");
+  // 验证 ontoggle 绑定到最新 item
+  details.ontoggle();
+  assert.equal(toolOutputCalls.at(-1), "正在搜索符号 B");
+
+  // 图标节点脱离父级或缺失 replaceWith 时，安全回落 summary.replaceChildren 仍不重建 details 与 description
+  details.genericToolView.visual.parentElement = null;
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "failed", desc: "读取文件失败" }, details, true, false);
+  assert.equal(details.replaceChildrenCount, 1);
+  assert.strictEqual(details.children[0].children[1], firstDesc);
+  assert.equal(firstDesc.className, "tool-description");
+  assert.equal(details.children[0].children[0].textContent, "warning");
+  assert.equal(details.children[0].children[2].textContent, "失败");
+  assert.equal(firstSummary.getAttribute("aria-label"), "读取文件失败，失败");
+  assert.equal(details.getAttribute("aria-busy"), "false");
+
+  // 覆盖 interrupted / unknown / completed（清空 state）终态
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "interrupted", desc: "读取已中断" }, details, true, false);
+  assert.equal(details.children[0].children[0].textContent, "stop");
+  assert.equal(details.children[0].children[2].textContent, "已中断");
+  assert.equal(firstSummary.getAttribute("aria-label"), "读取已中断，已中断");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "unknown", desc: "状态待核对" }, details, true, true);
+  assert.equal(firstDesc.className, "tool-description", "unknown 状态不展示进行中流光");
+  assert.equal(details.children[0].children[2].textContent, "状态未知");
+  assert.equal(details.getAttribute("aria-busy"), "false");
+
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "completed", desc: "已读取文件 A" }, details, true, false);
+  assert.equal(details.children[0].children[2].textContent, "", "completed 终态须清空状态副标签");
+  assert.equal(firstSummary.getAttribute("aria-label"), "已读取文件 A");
+  assert.equal(firstSummary.title, "已读取文件 A");
+
+  // 首位节点非 view.summary 时（summaryAttached === false）必须安全重建
+  details.children.unshift(makeEl("div", "stray"));
+  itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "inProgress", desc: "恢复重建" }, details, true, true);
+  assert.equal(details.replaceChildrenCount, 2, "首位节点异常时须重建 summary 恢复正确结构");
+  assert.equal(details.children[0].tagName, "SUMMARY");
+  assert.equal(details.getAttribute("aria-busy"), "true");
+
+  // 跨类型从 genericTool 切至 commandExecution 再切回：清理 genericToolView 与 aria-busy
+  itemsApi.renderItem({ id: "tool-1", type: "commandExecution", status: "completed", command: "ls -la" }, details, true, false);
+  assert.equal(details.genericToolView, null);
+  assert.equal(details.getAttribute("aria-busy"), null, "跨类型切换为非 genericTool 时不得残留 aria-busy");
+  itemsApi.renderItem({ id: "tool-1", type: "mcpToolCall", tool: "read", status: "inProgress", desc: "切回通用工具" }, details, true, true);
+  assert.ok(details.genericToolView);
+  assert.equal(details.children[0].children[1].className, "tool-description working-label");
+});

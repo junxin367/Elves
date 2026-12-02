@@ -1620,8 +1620,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .tool-body>.text-button{display:block;margin:0 14px 10px;font-size:.78571rem}
 .tool-state{width:12px;flex-shrink:0}
 .spinner{display:inline-block;width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--muted);border-right-color:var(--muted);border-radius:50%;animation:thread-spin 1s linear infinite;flex-shrink:0}
-/* 用户要求文字左侧不闪烁：禁用高亮平铺并保留底色，循环首尾均让高亮带处于文字外。 */
-.working-label{background:linear-gradient(100deg,var(--muted) 25%,var(--text) 50%,var(--muted) 75%) var(--muted) no-repeat;background-size:240% 100%;background-position:150% 0;background-clip:text;-webkit-background-clip:text;color:transparent;animation:working-shimmer 2s linear infinite}
+/* 用户确认会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光）：
+ * 1. 底色 var(--muted) 搭配纯 transparent 起止的 9 色标钟形渐变，使用经明暗可读性校正的 var(--accent-text, var(--accent)) 混合轻主题微光，消除双层 alpha 切线及深色/极端强调色边缘暗晕；
+ * 2. 采用 22em 字号比例周期 repeat-x 与 0 -> 22em 绝对 em 位移（1.85s linear），保证 4 字短词与超长路径物理扫速一致，且流式思考摘要变长时相位零瞬移；
+ * 3. 102deg 倾角左右留白（2.2em / 10.56em）保障常规多行（<= 7 行）无平铺接缝；使用 color: var(--muted) + -webkit-text-fill-color: transparent 避免 WebKit 省略号隐形，并与 items.js 通用工具节点原地复用联动。 */
+.working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 72%,#000) 80%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,var(--text) 56%,transparent) 66%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 18%,transparent);background-color:var(--muted);background-image:linear-gradient(102deg,transparent 0%,transparent 10%,var(--working-shimmer-soft) 18%,var(--working-shimmer-mid) 25%,var(--working-shimmer-peak) 31%,var(--working-shimmer-mid) 37%,var(--working-shimmer-soft) 44%,transparent 52%,transparent 100%);background-size:22em 100%;background-repeat:repeat-x;background-position:0 0;background-clip:text;-webkit-background-clip:text;color:var(--muted);-webkit-text-fill-color:transparent;animation:working-shimmer 1.85s linear infinite}
+.working-label::selection,.working-label *::selection{-webkit-text-fill-color:var(--selection-text)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}}
+:root[data-theme=dark] .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}
 /* Claude 与 Codex 共用任务统计标题，沿用任务清单字号、颜色与行高；标题和清单之间只保留 2px 间距。 */
 .turn-plan-title{margin:10px 0 2px;font-size:.85714rem;color:var(--muted);line-height:1.8}
 .turn-plan-title+.turn-plan{margin-top:0}
@@ -1652,9 +1658,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
 @media(hover:none),(pointer:coarse){.turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}}
 .send-button[data-action=stop] .ui-icon{width:18px;height:18px}
-/* 240% 背景从 150% 移至 -50%，亮带仍从左向右扫过，重置时两端都是 muted 底色。 */
-@keyframes working-shimmer{from{background-position:150% 0}to{background-position:-50% 0}}
-@media(prefers-reduced-motion:reduce){.working-label{background:none;color:var(--muted)}}
+/* 22em 固定字号周期 repeat-x 从 0 平移至 22em，首尾同相位无缝循环且从左向右恒速流过，彻底消除跳闪与增字瞬移。 */
+@keyframes working-shimmer{from{background-position:0 0}to{background-position:22em 0}}
+@media(prefers-reduced-motion:reduce){.working-label{background:none;background-clip:border-box;-webkit-background-clip:border-box;color:var(--muted);-webkit-text-fill-color:currentColor;animation:none}}
 .command-group{min-width:0;margin:2px 0 8px;color:var(--muted)}
 .command-group-summary{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr) 12px;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;min-height:26px;padding:3px 0;overflow:hidden;border-radius:6px;cursor:pointer;list-style:none;isolation:isolate;touch-action:manipulation}
 .command-group-summary:hover{color:var(--text)}
@@ -1665,7 +1671,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .command-group-state>.spinner{width:12px;height:12px}
 .command-group-failed-mark{color:var(--danger);font-size:.85714rem;font-weight:700}
 .command-group-title{display:block;min-width:0;overflow:hidden;color:inherit;font-size:1rem;font-weight:400;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}
-.command-group-title.working-label{color:transparent}
+.command-group-title.working-label{color:var(--muted);-webkit-text-fill-color:transparent}
 .command-group-title.markdown-inline code{font-family:Consolas,monospace;font-size:.9em}
 .thinking-status{display:block;width:fit-content;max-width:100%;min-width:0;min-height:26px;margin:2px 0 8px;padding:3px 0;font-size:1rem;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .thinking-group>.command-group-summary{display:block;width:100%}
@@ -1683,7 +1689,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .command-group-panel>.command-item .tool-description{font-family:Consolas,monospace;font-size:.92857rem}
 .command-group-panel>.tool-item>summary>.ui-icon{width:14px;height:14px;flex-shrink:0}
 @media(hover:none),(max-width:760px){.command-group-summary,.thinking-status{min-height:32px}}
-@media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:var(--muted)}.command-group-chevron{transition:none}}
+@media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:inherit;-webkit-text-fill-color:currentColor}.command-group-chevron{transition:none}}
 .skill-read-item{display:flex;align-items:center;gap:7px;min-width:0;min-height:28px;margin:0 0 4px;color:var(--muted);font-size:1rem;line-height:1.5}
 .skill-read-item.failed{color:var(--danger)}
 .skill-read-item.interrupted{opacity:.72}

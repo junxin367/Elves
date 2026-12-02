@@ -155,24 +155,52 @@ export function renderItem(item, previous, inActivity = false, running = false) 
   const failed = item.status === "failed" || genericTool && (item.success === false || !!item.error || item.result?.isError === true);
   const interrupted = ["interrupted", "cancelled", "canceled"].includes(item.status);
   details.className = `tool-item${failed ? " failed" : ""}${interrupted ? " interrupted" : ""}${active ? " running" : ""}${item.type === "commandExecution" ? " command-item" : ""}${item.type === "reasoning" ? " reasoning-item" : ""}${genericTool ? " generic-tool-item" : ""}`;
-  const summary = element("summary");
-  const name = genericTool ? genericToolPresentation(item).description
-    : item.type === "commandExecution" ? commandText(item)
-    : item.type === "webSearch" ? item.action?.query || ""
-    : item.type === "fileChange" ? (item.changes || []).map(change => String(change.path || "").split(/[\\/]/).at(-1)).join("、") : "";
   if (genericTool) {
     const presentation = genericToolPresentation(item);
     const state = failed ? "失败" : interrupted ? "已中断" : unknown ? "状态未知" : "";
-    const visual = icon(failed ? "warning" : interrupted ? "stop" : presentation.icon);
-    const chevron = icon("chevron");
-    chevron.classList.add("tool-chevron");
-    summary.append(visual, element("span", `tool-description${active ? " working-label" : ""}`, presentation.description),
-      element("small", "muted tool-status-label", state), chevron);
+    const iconName = failed ? "warning" : interrupted ? "stop" : presentation.icon;
+    // 用户确认流光采用方案 C 恒速无缝流体波：原地复用通用工具项 summary 与 .tool-description 节点，
+    // 防止流式增量更新触发 replaceChildren 重建 span 打断 CSS 动画周期导致抽搐。
+    let view = details.genericToolView;
+    const summaryAttached = !!view && (details.firstChild === view.summary
+      || (Array.isArray(details.children) && details.children[0] === view.summary));
+    if (!summaryAttached) {
+      const summary = element("summary");
+      const visual = icon(iconName);
+      const description = element("span", `tool-description${active ? " working-label" : ""}`, presentation.description);
+      const statusLabel = element("small", "muted tool-status-label", state);
+      const chevron = icon("chevron");
+      chevron.classList.add("tool-chevron");
+      summary.append(visual, description, statusLabel, chevron);
+      details.replaceChildren(summary);
+      view = { summary, visual, iconName, description, statusLabel, chevron };
+      details.genericToolView = view;
+    } else {
+      if (view.iconName !== iconName) {
+        const nextVisual = icon(iconName);
+        const visualAttached = !("parentElement" in view.visual) || view.visual.parentElement === view.summary;
+        if (typeof view.visual.replaceWith === "function" && visualAttached) view.visual.replaceWith(nextVisual);
+        else view.summary.replaceChildren(nextVisual, view.description, view.statusLabel, view.chevron);
+        view.visual = nextVisual;
+        view.iconName = iconName;
+      }
+      const nextDescClass = `tool-description${active ? " working-label" : ""}`;
+      if (view.description.className !== nextDescClass) view.description.className = nextDescClass;
+      if (view.description.textContent !== presentation.description) view.description.textContent = presentation.description;
+      if (view.statusLabel.textContent !== state) view.statusLabel.textContent = state;
+    }
+    const { summary } = view;
     summary.title = presentation.description;
     summary.setAttribute("aria-label", active ? `${presentation.description}，执行中`
       : state ? `${presentation.description}，${state}` : presentation.description);
     details.setAttribute("aria-busy", String(active));
   } else {
+    details.genericToolView = null;
+    details.removeAttribute?.("aria-busy");
+    const summary = element("summary");
+    const name = item.type === "commandExecution" ? commandText(item)
+      : item.type === "webSearch" ? item.action?.query || ""
+      : item.type === "fileChange" ? (item.changes || []).map(change => String(change.path || "").split(/[\\/]/).at(-1)).join("、") : "";
     // Claude 后台命令：启动即返回，结束状态由原生任务通知写回；“已转入后台”只陈述启动事实，不声称仍在运行。
     const background = item.type === "commandExecution" && typeof item.backgroundStatus === "string" ? item.backgroundStatus : "";
     const backgroundLabel = { running: "已转入后台", completed: "后台已完成", failed: "后台失败",
@@ -192,8 +220,8 @@ export function renderItem(item, previous, inActivity = false, running = false) 
       chevron.classList.add(item.type === "reasoning" ? "tool-chevron" : "command-chevron");
       summary.append(chevron);
     }
+    details.replaceChildren(summary);
   }
-  details.replaceChildren(summary);
   details.ontoggle = () => { if (details.isConnected) renderToolOutput(details, item); };
   renderToolOutput(details, item);
   return details;
