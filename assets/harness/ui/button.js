@@ -81,7 +81,9 @@ export function applyButton(node, {
   size = "md",
   compact = false,
   type = "",
+  ariaLabel = "",
   className = "",
+  createElement = null,
 } = {}) {
   if (!node) return node;
   const safeVariant = normalizeVariant(variant);
@@ -98,6 +100,25 @@ export function applyButton(node, {
   ]);
   node.className = next;
   if (type) node.type = type;
+  if (ariaLabel) setAttr(node, "aria-label", ariaLabel);
+  if (!buttonStates.has(node)) {
+    const baseAccessible = ariaLabel || node.getAttribute?.("aria-label") || node.title || node.textContent || "";
+    buttonStates.set(node, {
+      labelNode: null,
+      contentNode: null,
+      spinnerNode: null,
+      baseAccessible,
+      preLoadingAria: "",
+      baseTitle: node.title || "",
+      loading: false,
+      disabled: Boolean(node.disabled),
+      createNode: typeof createElement === "function" ? createElement : null,
+    });
+  } else {
+    const state = buttonStates.get(node);
+    if (ariaLabel) state.baseAccessible = ariaLabel;
+    if (typeof createElement === "function") state.createNode = createElement;
+  }
   return node;
 }
 
@@ -207,8 +228,25 @@ export function setButtonLabel(node, label) {
   if (!node) return;
   const text = String(label ?? "");
   const state = buttonStates.get(node);
-  if (state?.labelNode) state.labelNode.textContent = text;
-  else node.textContent = text;
+  if (state?.labelNode) {
+    state.labelNode.textContent = text;
+  } else if (state?.contentNode) {
+    // 已包装静态内容但缺少独立 labelNode 时，优先更新内容区文本而不破坏 contentNode / spinnerNode 结构。
+    const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
+    if (makeNode) {
+      const labelEl = makeNode("span", "ui-button-label", text);
+      state.labelNode = labelEl;
+      if (typeof state.contentNode.replaceChildren === "function") state.contentNode.replaceChildren(labelEl);
+      else {
+        if (Array.isArray(state.contentNode.children)) state.contentNode.children.length = 0;
+        state.contentNode.append(labelEl);
+      }
+    } else {
+      state.contentNode.textContent = text;
+    }
+  } else {
+    node.textContent = text;
+  }
 }
 
 /**
@@ -217,29 +255,80 @@ export function setButtonLabel(node, label) {
 export function setButtonLoading(node, loading, { busyLabel = "", disabled = null } = {}) {
   if (!node) return;
   const active = Boolean(loading);
-  const state = buttonStates.get(node);
+  let state = buttonStates.get(node);
+  if (!state && (active || typeof disabled === "boolean")) {
+    state = {
+      labelNode: null,
+      contentNode: null,
+      spinnerNode: null,
+      baseAccessible: node.getAttribute?.("aria-label") || node.title || node.textContent || "",
+      preLoadingAria: "",
+      baseTitle: node.title || "",
+      loading: false,
+      disabled: Boolean(node.disabled),
+      createNode: null,
+    };
+    buttonStates.set(node, state);
+  }
   if (state) {
-    // 尚未构建占位结构时按需包装当前内容，确保进入 Loading 不改变宽度。
-    if (active && !state.spinnerNode) {
-      const content = createNode("span", "ui-button-content");
-      if (node.children?.length) {
-        content.append(...node.children);
+    const wasLoading = Boolean(state.loading);
+    // 尚未构建占位结构时按需包装当前内容（优先遍历 childNodes 以保留静态图文按钮中的纯文本节点），确保进入 Loading 不改变宽度。
+    const makeNode = state.createNode || (typeof document !== "undefined" ? createNode : null);
+    if (active && !state.spinnerNode && makeNode) {
+      const content = makeNode("span", "ui-button-content");
+      const rawNodes = node.childNodes?.length ? [...node.childNodes]
+        : (node.children?.length ? [...node.children] : []);
+      if (rawNodes.length) {
+        for (const child of rawNodes) {
+          if (child?.nodeType === 3) {
+            const text = child.textContent ?? "";
+            if (!text.trim()) continue;
+            if (!state.labelNode) {
+              state.labelNode = makeNode("span", "ui-button-label", text);
+              content.append(state.labelNode);
+            } else {
+              content.append(child);
+            }
+          } else if (child) {
+            if (!state.labelNode && child.classList?.contains?.("ui-button-label")) state.labelNode = child;
+            content.append(child);
+          }
+        }
+        if (!content.children?.length && !content.childNodes?.length) {
+          state.labelNode = makeNode("span", "ui-button-label", node.textContent || "");
+          content.append(state.labelNode);
+        }
       } else {
-        state.labelNode = createNode("span", "ui-button-label", node.textContent || "");
+        state.labelNode = makeNode("span", "ui-button-label", node.textContent || "");
         content.append(state.labelNode);
       }
-      const spinner = createNode("span", "ui-button-spinner");
+      const spinner = makeNode("span", "ui-button-spinner");
       setAttr(spinner, "aria-hidden", "true");
       state.contentNode = content;
       state.spinnerNode = spinner;
       if (typeof node.replaceChildren === "function") node.replaceChildren(content, spinner);
-      else { node.textContent = ""; node.append(content, spinner); }
+      else {
+        if (typeof Node !== "undefined" && node instanceof Node) node.textContent = "";
+        else if (Array.isArray(node.children)) node.children.length = 0;
+        node.append(content, spinner);
+      }
+    }
+    if (active && !wasLoading) {
+      // 仅在 false -> true 切入 Loading 时快照当前 aria-label 与 disabled，避免常规同步覆写挂载后更新的 aria-label。
+      state.preLoadingAria = node.getAttribute?.("aria-label") || state.baseAccessible || "";
+      if (typeof disabled !== "boolean") state.disabled = Boolean(node.disabled);
     }
     state.loading = active;
     if (typeof disabled === "boolean") state.disabled = disabled;
     node.disabled = active || state.disabled;
-    const nextAria = active ? (busyLabel || state.baseAccessible) : state.baseAccessible;
-    if (nextAria) setAttr(node, "aria-label", nextAria);
+    if (active) {
+      const nextAria = busyLabel || state.preLoadingAria || state.baseAccessible;
+      if (nextAria) setAttr(node, "aria-label", nextAria);
+    } else if (wasLoading) {
+      const restoredAria = state.preLoadingAria || state.baseAccessible;
+      if (restoredAria) setAttr(node, "aria-label", restoredAria);
+      state.preLoadingAria = "";
+    }
   } else {
     node.disabled = typeof disabled === "boolean" ? (active || disabled) : active;
     if (active && busyLabel) setAttr(node, "aria-label", busyLabel);

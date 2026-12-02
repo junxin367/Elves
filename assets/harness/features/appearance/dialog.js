@@ -409,9 +409,9 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section id="appearance-instructions-page" class="appearance-body appearance-settings-page" hidden>
     <h3 class="appearance-panel-title">自定义指令</h3>
     <div class="appearance-card appearance-instructions-card">
-    <!-- 用户要求只选择实例并编辑用户级全局指令；菜单仅由 Select 本体触发，路径与 Select 同行显示在右侧。 -->
+    <!-- 用户要求只选择实例并编辑用户级全局指令；菜单仅由 Select 本体触发，路径与 Select 同行显示在右侧（不插孤立骨架条）；编辑区首读叠加 0 增高纯代码骨架覆层。 -->
     <div class="instruction-selectors"><div class="instruction-selector-field"><span>会话实例</span><div id="instruction-instance-slot"></div></div><p id="instruction-path" class="appearance-hint instruction-path"></p></div>
-    <textarea id="instruction-content" class="ui-textarea ui-textarea--mono instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea>
+    <div class="instruction-editor-wrap"><div id="instruction-skeleton" class="instruction-skeleton-overlay" aria-hidden="true" hidden><span class="ui-skel" style="width:36%;height:13px"></span><span class="ui-skel" style="width:74%;height:12px"></span><span class="ui-skel" style="width:88%;height:12px"></span><span class="ui-skel" style="width:62%;height:12px"></span></div><textarea id="instruction-content" class="ui-textarea ui-textarea--mono instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea></div>
     </div>
     <!-- 用户要求全部设置页操作栏统一置于卡片外部底部，与左侧状态提示同行展示；保存按钮统一文案为「保存」，编辑卡片仍弹性占满剩余高度避免挤出底栏。 -->
     <div class="settings-page-footer instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button><button id="instruction-save" type="button" class="ui-button ui-button--primary ui-button--md primary" aria-label="保存指令" disabled>保存</button></div></div>

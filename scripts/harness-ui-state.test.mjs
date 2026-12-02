@@ -923,7 +923,7 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   assert.match(dialogJs, /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/, "背景状态提示应位于卡片外并使用固定预留槽");
   assert.match(dialogJs, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
   assert.match(apiJs, /instance-api-field-error is-reserved/, "API 设置字段校验错误应使用固定预留槽");
-  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
   assert.match(styleCss, /\.instruction-selector-field\{display:flex;flex:0 0 200px;max-width:100%;/);
   assert.match(styleCss, /\.permission-instance-field>span:first-child\{flex-shrink:0;white-space:nowrap\}/);
 });
@@ -31685,4 +31685,1075 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):not\(\.failed\):hover\{color:var\(--text\)\}/);
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):active\{opacity:\.75\}/);
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:2px\}/);
+});
+
+test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨架、持久化快照秒开锁写、无变化零重建、手动重读保留内容", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+  ]);
+
+  const persistedStore = new Map();
+  let getDelayMs = 0;
+  const makePersistedReadCache = () => ({
+    async get(scope, kind, id) {
+      if (getDelayMs > 0) await new Promise(resolve => setTimeout(resolve, getDelayMs));
+      const raw = persistedStore.get(JSON.stringify([scope, kind, id]));
+      return raw ? JSON.parse(raw) : null;
+    },
+    async put(scope, kind, id, value) {
+      persistedStore.set(JSON.stringify([scope, kind, id]), JSON.stringify(value));
+    },
+    async remove(scope, kind, id) {
+      persistedStore.delete(JSON.stringify([scope, kind, id]));
+    },
+  });
+
+  const makeSnapshot = (todo = true, rev = "rev-1") => ({
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    settingsEpoch: "ep-1",
+    instanceRevision: 1,
+    path: "/home/codex/config.toml",
+    revision: rev,
+    preferenceRevision: "pref-1",
+    readOnly: false,
+    readOnlyReason: "",
+    updated: false,
+    capabilities: {},
+    capabilityError: "",
+    extraSettings: [],
+    models: [{ model: "m1", displayName: "Model One", supportedReasoningEfforts: [{ reasoningEffort: "high" }], hiddenByInstance: false }],
+    settings: {
+      todo, memories: false, memoriesAllowTools: true, multiAgent: true, goals: false,
+      persistentSideThreads: false, ultraReasoningEnabled: false, hiddenModelIds: [],
+    },
+    connection: { mode: "account", email: "alice@example.com", plan: "Pro", apiName: "", apiUrl: "", canConfigureApi: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "官方 WebSocket" },
+  });
+
+  function createSessionVm(apiHandler) {
+    let document;
+    class FakeNode {
+      constructor(tag, className = "", text = "") {
+        this.tag = tag; this.className = className; this.textContent = String(text);
+        this.children = []; this.attributes = new Map(); this.dataset = {};
+        this.style = { setProperty() {} }; this.parentElement = null;
+        this.isConnected = tag === "body"; this.disabled = false; this.hidden = false;
+        this.value = ""; this.checked = false; this.indeterminate = false; this.scrollTop = 0;
+        this.classList = {
+          add: (...names) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            for (const n of names) set.add(n);
+            this.className = [...set].join(" ");
+          },
+          remove: (...names) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            for (const n of names) set.delete(n);
+            this.className = [...set].join(" ");
+          },
+          contains: n => this.className.split(" ").filter(Boolean).includes(n),
+          toggle: (n, force) => {
+            const set = new Set(this.className.split(" ").filter(Boolean));
+            if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+            this.className = [...set].join(" ");
+            return set.has(n);
+          },
+        };
+      }
+      setConnected(state) {
+        this.isConnected = state;
+        for (const child of this.children) child.setConnected?.(state);
+      }
+      append(...children) {
+        for (const child of children) {
+          if (!child) continue;
+          if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(c => c !== child);
+          child.parentElement = this;
+          this.children.push(child);
+          child.setConnected?.(this.isConnected);
+        }
+      }
+      replaceChildren(...children) {
+        for (const child of this.children) { child.parentElement = null; child.setConnected?.(false); }
+        this.children = [];
+        this.append(...children);
+      }
+      contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+      setAttribute(k, v) { this.attributes.set(k, String(v)); }
+      getAttribute(k) { return this.attributes.get(k) ?? null; }
+      removeAttribute(k) { this.attributes.delete(k); }
+      hasAttribute(k) { return this.attributes.has(k); }
+      closest() { return null; }
+      focus() { document.activeElement = this; }
+      click() { if (!this.disabled) this.onclick?.(); }
+      remove() {
+        if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement = null;
+        this.setConnected(false);
+      }
+      querySelectorAll(selector) {
+        const descendants = [];
+        const visit = node => { for (const child of node.children || []) { descendants.push(child); visit(child); } };
+        visit(this);
+        return descendants.filter(node => selector.split(",").some(part => {
+          const trimmed = part.trim();
+          if (trimmed.startsWith(".")) return node.classList?.contains(trimmed.slice(1));
+          return node.tag === trimmed;
+        }));
+      }
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    }
+    const element = (tag, className = "", text = "") => new FakeNode(tag, className, text);
+    const button = (text, label, action, className = "") => {
+      const node = element("button", className, text);
+      node.setAttribute("aria-label", label);
+      node.title = label;
+      node.onclick = action;
+      return node;
+    };
+    document = {
+      activeElement: null,
+      body: element("body"),
+      createElement: tag => element(tag),
+      createTextNode: text => ({ textContent: String(text), setConnected() {}, contains: () => false }),
+    };
+    const instances = [{
+      id: "codex:local", backend: "codex", label: "Codex", ready: true,
+      environmentId: "local", distribution: "", user: "", home: "/home/codex", executable: "codex.exe",
+    }];
+    const context = rawVm.createContext({
+      AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+      setTimeout, clearTimeout,
+      window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+      navigator: { platform: "Win32", userAgent: "" },
+      document, element, button,
+      icon: name => element("span", "ui-icon", name),
+      confirmAction: async () => true,
+      openSettingsPrompt: () => null,
+      mountInstanceApiSettings: () => ({ dispose() {} }),
+      connected: true, nativeConnectionVersion: 1,
+      session: { scope: "local", readOnly: false },
+      readCache: makePersistedReadCache(),
+      loadModels: async () => [],
+      refreshSkillCatalog: async () => {},
+      updateComposer: () => {},
+      privateInputScope: s => s?.scope || "",
+      activeInstanceId: () => "codex:local",
+      availableSessionInstances: () => instances,
+      sessionInstances: instances,
+      sessionInstanceEnabled: () => true,
+      loadSessionInstances: async () => instances,
+      setInstanceDisplay: async () => {},
+      invalidateModelSettings: () => {},
+      selectedEffort: "", setSelectedEffort: () => {},
+      effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", ultra: "Ultra" },
+      sharedSettingsWritable: s => !!s && !s.readOnly,
+      sharedSettingsState: { epoch: "ep-1", instanceRevision: 1 },
+      subscribeSharedSettings: () => () => {},
+      notice: () => {},
+      api: apiHandler,
+    });
+    rawVm.runInContext(
+      [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+      context,
+    );
+    const page = element("div", "appearance-settings-page");
+    document.body.append(page);
+    const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+    return { context, page, mounted };
+  }
+
+  // 1) 冷启动无缓存：接入方式整行纯骨架（无实字“接入方式”混搭）、正文纯骨架、底栏不重复显示“正在读取实例设置…”
+  let resolveCold;
+  const vm1 = createSessionVm(() => new Promise(resolve => { resolveCold = resolve; }));
+  const coldShow = vm1.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const identityRow1 = vm1.page.querySelector(".instance-identity-row");
+  const identityLabel1 = vm1.page.querySelector(".instance-identity-label");
+  const status1 = vm1.page.querySelector(".instance-settings-status");
+  assert.equal(identityRow1.hidden, false, "冷启动首读时接入方式行应保留占位高度");
+  assert.ok(identityLabel1.querySelector(".ui-skel-line"), "接入方式行左侧在骨架态必须为骨架条而非实字“接入方式”");
+  assert.ok(vm1.page.querySelector(".instance-settings-content").querySelectorAll(".ui-skel").length >= 4, "正文应渲染纯骨架");
+  assert.equal(status1.textContent, "", "已有骨架屏时底栏不得重复显示“正在读取实例设置…”");
+
+  resolveCold(makeSnapshot(true, "rev-1"));
+  await coldShow;
+  assert.equal(identityLabel1.textContent, "接入方式");
+  assert.equal(persistedStore.size, 1, "真实配置核对确认后应写入 instance-settings 持久缓存");
+  vm1.mounted.dispose();
+
+  const findById = (root, id) => {
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.id === id) return node;
+      for (const c of node.children || []) stack.push(c);
+    }
+    return null;
+  };
+
+  // 2) 重开/刷新命中持久化快照：后端未返回前立即渲染真实控件并锁定只读、不显示骨架、不显示重复“正在读取…”，
+  //    后台静默核对结果一致时零重建直接解锁同一控件节点；手动“重新读取”保留既有内容并点亮锁宽 Loading + 顶边扫描线。
+  let resolveRevalidate, resolveManual;
+  let calls = 0;
+  const vm2 = createSessionVm(() => {
+    calls += 1;
+    if (calls === 1) return new Promise(resolve => { resolveRevalidate = resolve; });
+    return new Promise(resolve => { resolveManual = resolve; });
+  });
+  const warmShow = vm2.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const todoSwitchBefore = findById(vm2.page, "settings-general-todo");
+  assert.ok(todoSwitchBefore, "命中持久化快照应立即渲染真实控件而不退回骨架屏");
+  assert.equal(todoSwitchBefore.disabled, true, "后台静默核对完成前持久快照必须保持只读锁写");
+  assert.equal(vm2.page.querySelector(".instance-settings-status").textContent, "", "静默核对期底栏不重复显示“正在读取实例设置…”");
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false, "静默核对不置灰正文");
+
+  resolveRevalidate(makeSnapshot(true, "rev-1"));
+  await warmShow;
+  const todoSwitchAfter = findById(vm2.page, "settings-general-todo");
+  assert.strictEqual(todoSwitchAfter, todoSwitchBefore, "静默核对内容无变化时应复用原控件节点不重建 DOM");
+  assert.equal(todoSwitchAfter.disabled, false, "核对确认后应立即解锁写入");
+
+  // 手动“重新读取”：保留当前内容，按钮锁宽 Loading + 顶部 2px 扫描线
+  const reloadBtn = vm2.page.querySelector(".instance-settings-actions").querySelector("button");
+  reloadBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), true, "手动重读时保留旧内容并展示重检态");
+  assert.equal(reloadBtn.getAttribute("aria-busy"), "true", "手动重读按钮应进入锁宽 Loading");
+  assert.strictEqual(findById(vm2.page, "settings-general-todo"), todoSwitchAfter, "手动重读不得清空既有设置卡片");
+  resolveManual(makeSnapshot(true, "rev-1"));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(vm2.page.querySelector(".ui-revalidating-host").classList.contains("is-revalidating"), false);
+  assert.equal(reloadBtn.getAttribute("aria-busy"), "false");
+  vm2.mounted.dispose();
+
+  // 3) 持久化读取慢于实时接口时，迟到持久快照绝不覆盖更新的实时配置
+  getDelayMs = 30;
+  const vm3 = createSessionVm(async () => makeSnapshot(false, "rev-2"));
+  await vm3.mounted.show();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  const todoSwitch3 = findById(vm3.page, "settings-general-todo");
+  assert.equal(todoSwitch3.checked, false, "实时接口先返回时迟到旧持久快照绝不能倒退覆盖");
+  assert.equal(todoSwitch3.disabled, false);
+  vm3.mounted.dispose();
+});
+
+test("权限页、定时任务、文件/变更、指令、远程会话与提示词优化弹窗加载防挤压与纯骨架契约", async () => {
+  // 1) 权限页运行时：冷启动纯骨架且底栏不重复显示“正在读取实例权限…”；保存期按钮保持“保存”宽度 + aria-busy
+  let resolveRead, resolveSave;
+  const h = permissionSettingsHarness((path, body) => {
+    if (body?.operation === "save") return new Promise(resolve => { resolveSave = resolve; });
+    return new Promise(resolve => { resolveRead = resolve; });
+  });
+  const showPromise = h.settings.show();
+  const findAll = (root, pred) => {
+    const out = [];
+    const visit = n => { if (!n) return; if (pred(n)) out.push(n); for (const c of n.children || []) visit(c); };
+    visit(root);
+    return out;
+  };
+  assert.ok(findAll(h.page, n => (n.className || "").includes("ui-skel")).length >= 4, "权限页首读应渲染纯骨架行");
+  assert.equal(h.status().textContent, "", "权限页已有骨架时底栏不重复显示“正在读取实例权限…”");
+  resolveRead(permissionRecord("codex:local", { approvalPolicy: "on-request", sandboxMode: "workspace-write" }));
+  await showPromise;
+
+  h.edit("approvalPolicy", "never");
+  const saveBtn = h.save();
+  const savePromise = saveBtn.onclick();
+  assert.equal(saveBtn.textContent, "保存", "权限页保存按钮在加载期应保持原宽度文案“保存”而非改为“正在保存…”");
+  assert.equal(saveBtn.getAttribute("aria-busy"), "true");
+  assert.equal(saveBtn.disabled, true);
+  resolveSave(permissionRecord("codex:local", { approvalPolicy: "never", sandboxMode: "workspace-write" }, "r2"));
+  await savePromise;
+  assert.equal(saveBtn.getAttribute("aria-busy"), "false");
+
+  // 2) 全站加载防挤压源码与样式契约核对
+  const [
+    recoverySrc, styleCss, apiSettingsSrc, scheduledSrc, dialogSrc, remoteSettingsSrc,
+    namingSrc, sessionFilesSrc, sessionToolsSrc, remoteAccessSrc, promptOptSrc,
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/recovery-store.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/remote-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(recoverySrc, /"instance-settings"/, "readCacheKinds 须登记 instance-settings 持久缓存类型");
+  assert.match(styleCss, /@keyframes ui-shimmer\{/);
+  assert.match(styleCss, /@keyframes ui-scanbar\{/);
+  assert.match(styleCss, /\.ui-revalidating-host\.is-revalidating>\.ui-revalidating-bar\{opacity:1\}/);
+  assert.match(styleCss, /\.session-files-meta-bar\{display:flex;align-items:center;/);
+  assert.match(styleCss, /\.instruction-skeleton-overlay\{position:absolute;/);
+  assert.match(apiSettingsSrc, /instance-api-skeleton-form/);
+  assert.doesNotMatch(apiSettingsSrc, /status\.textContent\s*=\s*"正在读取当前实例 API 设置…"/);
+  assert.match(scheduledSrc, /scheduled-row-skeleton/);
+  assert.match(scheduledSrc, /ui-icon-spinning/);
+  assert.match(scheduledSrc, /scheduled-editor-footer/);
+  assert.match(dialogSrc, /class="instruction-editor-wrap"[\s\S]*id="instruction-skeleton"[\s\S]*id="instruction-content"/);
+  assert.match(remoteSettingsSrc, /setButtonLoading\(save,\s*saving/);
+  assert.match(namingSrc, /setButtonLoading\(save,\s*saving/);
+  assert.match(sessionFilesSrc, /session-files-meta-bar/);
+  assert.match(sessionFilesSrc, /session-files-search-spinner/);
+  assert.doesNotMatch(sessionFilesSrc, /message\(listStatus,\s*"正在搜索项目文件…"\)/);
+  assert.match(sessionToolsSrc, /function showDetailSkeleton\(\)/);
+  assert.match(sessionToolsSrc, /wrapButtonSkel\.hidden\s*=\s*false/);
+  assert.doesNotMatch(sessionToolsSrc, /setDetailNotice\(project \? "正在读取文件差异…"/);
+  assert.match(remoteAccessSrc, /setButtonLoading\(primaryApplyButton/);
+  assert.match(promptOptSrc, /prompt-optimization-settings-skeleton/);
+  assert.match(promptOptSrc, /setButtonLoading\(save,\s*true/);
+});
+
+test("审查回归（运行时）：ui/button 静态图文防丢字、权限 aria-label、指令早退清 reading 与提示词优化弹窗完整生命周期", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+
+  class TestDomNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.tag = String(tag || "div").toLowerCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.children = [];
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.isConnected = this.tag === "body";
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.scrollTop = 0;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        contains: n => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return set.has(n);
+        },
+      };
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+    }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent ?? "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) {
+      this.isConnected = state;
+      for (const c of this.children) c.setConnected?.(state);
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const node = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (node.parentElement) {
+          node.parentElement.children = node.parentElement.children.filter(c => c !== node);
+          node.parentElement.childNodes = node.parentElement.childNodes.filter(c => c !== node);
+        }
+        node.parentElement = this;
+        this.childNodes.push(node);
+        if (node.nodeType === 1) {
+          this.children.push(node);
+          node.setConnected?.(this.isConnected);
+        }
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) {
+        this.children = this.childNodes.filter(c => c.nodeType === 1);
+        item.setConnected?.(this.isConnected);
+      }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement.childNodes = this.parentElement.childNodes.filter(c => c !== this);
+      }
+      this.parentElement = null;
+      this.setConnected(false);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    replaceWith(node) { if (this.parentElement) { this.parentElement.insertBefore(node, this); this.remove(); } }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    showModal() { this.open = true; }
+    close() {
+      if (!this.open) return;
+      this.open = false;
+      this.onclose?.();
+      for (const fn of this.listeners.get("close") || []) fn();
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new TestDomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const node = el("button", className, text);
+    node.setAttribute("aria-label", label);
+    node.title = label;
+    node.onclick = action;
+    return node;
+  };
+
+  // 1) ui/button.js：静态图文混排按钮进出 Loading 保留纯文本且不丢图标；setButtonLabel 保留 spinnerNode；常规同步不覆写 aria-label
+  const [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8"),
+  ]);
+  const btnDoc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const btnCtx = rawVm.createContext({
+    document: btnDoc, element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    Map, WeakMap, Set, Array, Object, String, Boolean,
+  });
+  rawVm.runInContext(stripModule(buttonSrc), btnCtx);
+  const mixedBtn = el("button", "");
+  mixedBtn.append(el("svg", "ui-icon"), { nodeType: 3, textContent: "刷新列表" });
+  btnCtx.applyButton(mixedBtn, { variant: "secondary", createElement: el });
+  mixedBtn.setAttribute("aria-label", "刷新任务列表");
+  btnCtx.setButtonLoading(mixedBtn, false, { disabled: false });
+  assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "非 Loading 常规同步不得覆写后续设置的 aria-label");
+  btnCtx.setButtonLoading(mixedBtn, true, { busyLabel: "正在刷新" });
+  assert.equal(mixedBtn.getAttribute("aria-label"), "正在刷新");
+  assert.ok(mixedBtn.querySelector(".ui-button-content")?.querySelector("svg"), "包装后应保留原图标");
+  assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "刷新列表", "包装后应保留静态按钮纯文本不丢字");
+  assert.ok(mixedBtn.querySelector(".ui-button-spinner"));
+  btnCtx.setButtonLabel(mixedBtn, "重新刷新");
+  assert.ok(mixedBtn.querySelector(".ui-button-spinner"), "setButtonLabel 不得破坏已挂载的 spinnerNode");
+  assert.equal(mixedBtn.querySelector(".ui-button-label")?.textContent, "重新刷新");
+  btnCtx.setButtonLoading(mixedBtn, false);
+  assert.equal(mixedBtn.getAttribute("aria-label"), "刷新任务列表", "退出 Loading 后应恢复进入前快照的 aria-label");
+
+  // 2) permissions.js：aria-label="保存权限" 保持完整，无可用实例时禁用「重新读取」
+  const permH = permissionSettingsHarness(() => new Promise(() => {}));
+  assert.equal(permH.save().getAttribute("aria-label"), "保存权限", "权限页保存按钮挂载后必须保留 aria-label=保存权限");
+  permH.instances.length = 0;
+  await permH.settings.show();
+  const findInPerm = pred => {
+    const visit = n => pred(n) ? n : n.children?.map(visit).find(Boolean);
+    return visit(permH.page);
+  };
+  const permReload = findInPerm(n => n.textContent === "重新读取");
+  assert.equal(permReload.disabled, true, "无可用实例时权限页「重新读取」必须禁用");
+
+  // 3) remote-settings.js：读取冷实例 B 中途切回新鲜缓存实例 A 清空 reading 不死转圈；切至不可用实例 C 隐藏骨架
+  const pendingInstB = deferred();
+  const instCacheMap = new Map([
+    ["codex:local", { value: { content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }, fresh: true, blocked: false }],
+  ]);
+  const instH = instructionSettingsHarness((path, body) => {
+    if (path.endsWith("environments")) return Promise.resolve({
+      environments: [
+        { id: "local", label: "本机" },
+        { id: "wsl:b", label: "WSL B", executables: { claude: "/bin/claude" } },
+        { id: "wsl:bad", label: "异常环境", error: "不可用" },
+      ],
+      instances: [
+        { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local" },
+        { id: "claude:wsl:b", backend: "claude", label: "Claude B", environmentId: "wsl:b" },
+        { id: "claude:wsl:bad", backend: "claude", label: "Claude Bad", environmentId: "wsl:bad" },
+      ],
+    });
+    if (body?.instanceId === "claude:wsl:b") return pendingInstB.promise;
+    return Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" });
+  });
+  const instSelect = selectComponentHarness();
+  const instNodes = new Map();
+  for (const name of ["content", "status", "save", "reload", "path", "skeleton"])
+    instNodes.set("#instruction-" + name, instSelect.element(name === "skeleton" ? "div" : "input"));
+  instNodes.get("#instruction-status").textContent = "默认说明";
+  instNodes.set("#instruction-instance", instSelect.selectControl("instruction-instance", "会话实例", [], ""));
+  const instDialog = { isConnected: true, nodes: instNodes };
+  const instMounted = instH.context.mountRemoteSettings(instDialog, {
+    cache: {
+      identity: id => `id:${id}`,
+      draftIdentity: id => `draft:${id}`,
+      peek: id => instCacheMap.get(id) || null,
+      invalidate() {},
+      store() {},
+      read: id => id === "claude:wsl:b" ? pendingInstB.promise : Promise.resolve({ content: "A指令\n", revision: "ra", exists: true, path: "/a/AGENTS.md" }),
+    },
+  });
+  await instMounted.show("instructions");
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true, "命中新鲜缓存进入指令页后骨架应隐藏");
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "claude:wsl:b");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, false, "切至冷实例 B 读取中应展示代码骨架");
+  // 读取 B 途中切回新鲜缓存实例 A：reading 必须被清空，重读按钮不得卡死 Loading
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "codex:local");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-reload").getAttribute("aria-busy"), "false", "切回新鲜缓存实例 A 时重读按钮不得卡死转圈");
+  assert.equal(instNodes.get("#instruction-reload").disabled, false);
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true);
+  // 再次进入 B 读取，中途切至不可用实例 C（模拟直接选中或环境失效后触发 onchange）：骨架必须立即隐藏而非永久遮挡
+  instSelect.commitSelectValue(instNodes.get("#instruction-instance"), "claude:wsl:b");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, false);
+  instNodes.get("#instruction-instance").value = "claude:wsl:bad";
+  instNodes.get("#instruction-instance").onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(instNodes.get("#instruction-skeleton").hidden, true, "切至不可用实例 C 时代码骨架覆层必须隐藏");
+  pendingInstB.resolve({ content: "B指令\n", revision: "rb", exists: true, path: "/b/CLAUDE.md" });
+  await new Promise(resolve => setImmediate(resolve));
+  instMounted.dispose();
+
+  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：打开不崩溃、骨架→表单渲染完整、读取失败展示带重试的错误态
+  let optApiCall = 0;
+  let resolveOpt1, rejectOpt2;
+  const optDoc = {
+    body: el("body"),
+    activeElement: null,
+    createElement: tag => el(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
+    querySelectorAll: () => [],
+  };
+  const optCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, JSON, Promise, Error,
+    document: optDoc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    matchMedia: () => ({ matches: false }),
+    element: el, $: () => null, button: btn,
+    icon: n => el("span", "ui-icon", n),
+    isAndroidContainer: () => false,
+    notice() {}, closeComposerMenus() {}, updateComposer() {},
+    busy: false, selectionVersion: 1, stopping: false, turns: new Map(),
+    session: { scope: "local", readOnly: false, capabilities: { promptOptimizationSettings: true } },
+    privateInputScope: s => s?.scope || "",
+    threadReadOnly: () => false,
+    randomId: () => "id-1",
+    draftKey: () => "d-1", rememberDraft() {}, tokenCount: () => 0,
+    currentModelId: () => "gpt-5",
+    effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", max: "Max" },
+    setPromptSelection() {}, writePromptContent() {},
+    selectedSkills: [], setSelectedSkills() {},
+    pending: new Map(), messageCopyText: () => "", editingQueuedMessage: null,
+    api: path => {
+      assert.equal(path, "/api/settings/prompt-optimization");
+      optApiCall += 1;
+      if (optApiCall === 1) return new Promise(resolve => { resolveOpt1 = resolve; });
+      if (optApiCall === 2) return new Promise((_res, reject) => { rejectOpt2 = reject; });
+      return Promise.resolve({
+        revision: "opt-r2", supplier: "TestProvider", defaultModel: "gpt-5",
+        models: [{ value: "gpt-5", label: "GPT-5", efforts: ["low", "medium", "high"] }],
+        defaults: { model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: true, prompts: { concise: "c", structured: "s", coding: "k" } },
+        settings: {},
+      });
+    },
+  });
+  rawVm.runInContext(
+    [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc].map(stripModule).join("\n"),
+    optCtx,
+  );
+  const open1 = optCtx.openPromptOptimizationSettings();
+  const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
+  assert.ok(dialog1, "弹窗应挂载到 body");
+  assert.ok(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), "reserveSubtitle 必须创建副标题 <small> 占位避免空引用崩溃");
+  assert.ok(dialog1.querySelector(".prompt-optimization-settings-skeleton"), "首读期间应渲染完整骨架");
+  resolveOpt1({
+    revision: "opt-r1", supplier: "OpenAI", defaultModel: "gpt-5",
+    models: [{ value: "gpt-5", label: "GPT-5", efforts: ["low", "medium", "high"] }],
+    defaults: { model: "gpt-5", reasoningEffort: "medium", style: "concise", includeRecentContext: true, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
+    settings: {},
+  });
+  await open1;
+  assert.equal(dialog1.querySelector(".prompt-optimization-settings-header").querySelector("small").textContent, "当前供应商：OpenAI");
+  assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
+  assert.ok(dialog1.querySelector("textarea"), "真实表单与提示词输入框必须成功渲染");
+  dialog1.close();
+
+  // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
+  const open2 = optCtx.openPromptOptimizationSettings();
+  const dialog2 = optDoc.body.querySelector("#prompt-optimization-settings");
+  rejectOpt2(new Error("后端超时"));
+  await open2;
+  const errBlock = dialog2.querySelector(".ui-state-block");
+  assert.ok(errBlock, "首读失败时 body 不得清空塌陷，应展示紧凑错误状态块");
+  const retryOptBtn = errBlock.querySelector("button");
+  assert.ok(retryOptBtn, "错误状态块应提供重试按钮");
+  retryOptBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
+  dialog2.close();
+});
+
+test("审查回归（运行时）：定时任务、远程会话、文件浏览与变更差异加载态防卡死与样式契约", async () => {
+  const stripModule = code => code
+    .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+
+  class DomNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = String(tag || "div").toLowerCase();
+      this.tagName = this.tag.toUpperCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.children = [];
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.isConnected = this.tag === "body";
+      this.disabled = false;
+      this.hidden = false;
+      this.inert = false;
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.scrollTop = 0;
+      this.scrollLeft = 0;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        contains: n => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (force ?? !set.has(n)) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return set.has(n);
+        },
+      };
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+    }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent ?? "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (n.parentElement) {
+          n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+          n.parentElement.childNodes = n.parentElement.childNodes.filter(c => c !== n);
+        }
+        n.parentElement = this;
+        this.childNodes.push(n);
+        if (n.nodeType === 1) { this.children.push(n); n.setConnected?.(this.isConnected); }
+      }
+    }
+    prepend(...items) {
+      const first = this.childNodes[0] || null;
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (first) this.insertBefore(n, first);
+        else this.append(n);
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = []; this.childNodes = []; this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) { this.children = this.childNodes.filter(c => c.nodeType === 1); item.setConnected?.(this.isConnected); }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    removeChild(item) {
+      this.children = this.children.filter(c => c !== item);
+      this.childNodes = this.childNodes.filter(c => c !== item);
+      if (item) { item.parentElement = null; item.setConnected?.(false); }
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    replaceWith(node) { if (this.parentElement) { this.parentElement.insertBefore(node, this); this.remove(); } }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new DomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const n = el("button", className, text);
+    n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
+    return n;
+  };
+  const [buttonSrc, inputSrc, stateBlockSrc, switchSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/remote-access.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) scheduled-tasks.js 真实运行时：首读 4 按钮骨架、空列表后台刷新不闪回骨架、模型切实例忽略旧报错
+  const schWinListeners = new Map();
+  let resolveTasks1, resolveTasks2, rejectModelA, resolveModelB;
+  let taskReadCalls = 0;
+  const schDoc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const schCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error,
+    setTimeout, clearTimeout,
+    document: schDoc,
+    window: {
+      innerWidth: 1200, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!schWinListeners.has(k)) schWinListeners.set(k, new Set()); schWinListeners.get(k).add(fn); },
+      removeEventListener: (k, fn) => schWinListeners.get(k)?.delete(fn),
+    },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, notice() {},
+    createDateTimePicker: () => el("input", "ui-datetime"),
+    setDateTimeValue() {}, closeDateTimePicker() {},
+    formatUnifiedDateTime: () => "2026-12-02 12:00",
+    formatDateTimeLocalInput: () => "2026-12-02T12:00",
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [
+      { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+      { id: "claude:wsl", backend: "claude", label: "Claude", ready: true },
+    ],
+    loadSessionInstances: async () => {},
+    action: async () => ({}),
+    api: (path, payload) => {
+      if (path === "/api/read/scheduledTasks") {
+        taskReadCalls += 1;
+        if (taskReadCalls === 1) return new Promise(resolve => { resolveTasks1 = resolve; });
+        return new Promise(resolve => { resolveTasks2 = resolve; });
+      }
+      if (path === "/api/read/models") {
+        if (payload.instanceId === "codex:local") return new Promise((_ok, fail) => { rejectModelA = fail; });
+        return new Promise(resolve => { resolveModelB = resolve; });
+      }
+      return Promise.resolve({});
+    },
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
+  const schRoot = el("div");
+  schDoc.body.append(schRoot);
+  const disposeSch = schCtx.mountScheduledTasksPage(schRoot);
+  await new Promise(resolve => setImmediate(resolve));
+  const skelRows = schRoot.querySelectorAll(".scheduled-row-skeleton");
+  assert.equal(skelRows.length, 3, "定时任务冷启动应渲染 3 张纯骨架卡");
+  assert.equal(skelRows[0].querySelector(".scheduled-row-actions").children.length, 4, "骨架操作区应与真实 4 个图标按钮对齐");
+  resolveTasks1({ tasks: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(schRoot.querySelector(".scheduled-empty"), "空列表加载完成后应渲染空状态块");
+  // 触发后台变更事件：已完成首读的空列表不得闪替成骨架
+  for (const fn of schWinListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schRoot.querySelectorAll(".scheduled-row-skeleton").length, 0, "空列表后台静默刷新不得闪替成 3 张骨架卡");
+  assert.ok(schRoot.querySelector(".scheduled-empty"));
+  resolveTasks2({ tasks: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  // 编辑器切实例 A -> B：A 迟到报错不得清空 B 已加载的模型
+  schRoot.querySelector(".scheduled-primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const schInstSelect = schRoot.querySelector("#scheduled-instance");
+  const schModelSelect = schRoot.querySelector("#scheduled-model");
+  schInstSelect.value = "codex:local";
+  schInstSelect.onchange();
+  schInstSelect.value = "claude:wsl";
+  schInstSelect.onchange();
+  resolveModelB({ data: [{ id: "claude-sonnet", displayName: "Claude Sonnet" }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schModelSelect.value, "claude-sonnet");
+  rejectModelA(new Error("旧实例 A 超时"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(schModelSelect.value, "claude-sonnet", "旧实例 A 报错不得清空新实例 B 已加载的模型");
+  disposeSch();
+
+  // 2) remote-access.js 真实运行时：saveButton 锁宽、错误态 zrok 不死转圈、操作隔离不串台
+  let resolveSaveRemote;
+  let statusCalls = 0;
+  const raDoc = { body: el("body"), activeElement: null, createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const raCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+    document: raDoc,
+    window: { innerWidth: 1200, innerHeight: 800, setInterval: () => 1, clearInterval() {}, addEventListener() {}, removeEventListener() {} },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, copyText: async () => {}, notice() {},
+    formatDateTime: () => "2026-12-02", formatTimeOnly: () => "12:00",
+    api: path => {
+      if (path.endsWith("/credentials")) return Promise.resolve({ status: "ok", accessKeyConfigured: true, key: "12345678" });
+      if (path.endsWith("/status")) {
+        statusCalls += 1;
+        if (statusCalls === 1) return Promise.reject(new Error("本机服务未连接"));
+        return Promise.resolve({
+          status: "ok", running: true, enabled: true, serviceConnected: true,
+          settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: true, zrokSetupValue: "" },
+          zrok: { installed: true, bound: true, fixedName: "demo", running: true, state: "ready", publicUrl: "https://demo.zrok.io" },
+          primary: { provider: "zrok", switching: false, frp: { state: "stopped" } },
+          devices: [],
+        });
+      }
+      if (path.endsWith("/saveSettings")) return new Promise(resolve => { resolveSaveRemote = resolve; });
+      return Promise.resolve({ status: "ok" });
+    },
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, switchSrc, remoteAccessSrc].map(stripModule).join("\n"), raCtx);
+  const raRoot = el("div");
+  raDoc.body.append(raRoot);
+  const disposeRa = raCtx.mountRemoteAccessPage(raRoot);
+  await new Promise(resolve => setImmediate(resolve));
+  const findBtnByAria = (root, text) => root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === text);
+  const zrokActionBtn = findBtnByAria(raRoot, "zrok 操作");
+  assert.equal(zrokActionBtn.disabled, true, "状态读取失败后 zrok 按钮应禁用");
+  assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "状态读取失败后 refreshing=false，zrok 按钮绝不能永久死转圈");
+  // 第二次刷新成功，再点顶部「保存并应用」：仅 saveButton 转圈且保持文案“保存并应用”，其余按钮不串台转圈
+  const refreshRaBtn = raRoot.querySelectorAll("button").find(b => (b.getAttribute("aria-label") || "").includes("刷新"));
+  refreshRaBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const saveServiceBtn = findBtnByAria(raRoot, "保存并应用远程会话设置");
+  const zrokTestBtn = findBtnByAria(raRoot, "测试公网访问");
+  const ngrokSaveBtn = findBtnByAria(raRoot, "保存并测试 ngrok Token");
+  saveServiceBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saveServiceBtn.getAttribute("aria-busy"), "true", "顶部「保存并应用」必须启用锁宽 Loading");
+  assert.equal(saveServiceBtn.querySelector(".ui-button-label")?.textContent, "保存并应用", "顶部保存按钮不得切换为“处理中…”改变宽度");
+  assert.equal(zrokActionBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 按钮不得串台转圈");
+  assert.equal(zrokTestBtn.getAttribute("aria-busy"), "false", "点顶部保存时 zrok 测试按钮不得串台转圈");
+  assert.equal(ngrokSaveBtn.getAttribute("aria-busy"), "false", "点顶部保存时 ngrok 保存按钮不得串台转圈");
+  resolveSaveRemote({ status: "ok", running: true, settings: { enabled: true, bindHost: "127.0.0.1", port: 45222, deviceSessionHours: 0, ngrokEnabled: true, zrokSetupValue: "" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saveServiceBtn.getAttribute("aria-busy"), "false");
+  disposeRa();
+
+  // 3) session-files.js 真实运行时：spinner 在清除按钮前、空目录搜索清空恢复“此目录为空。”、openFile 500 清骨架与切文件先释旧预览
+  let previewReleased = 0;
+  let filesThread = "t-1";
+  let fileFail500 = false;
+  const sfDoc = {
+    body: el("body"),
+    documentElement: el("html"),
+    createElement: tag => el(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: String(t) }),
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => null,
+  };
+  const sfCtx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController, DOMException,
+    setTimeout, clearTimeout,
+    document: sfDoc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, location: { origin: "http://127.0.0.1" } },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    element: el, button: btn,
+    requestRemote: async () => ({}),
+    bindLocalFileReferences() {}, markdown: t => el("div", "", t),
+    renderMermaidBlocks() {}, releaseMermaidBlocks() {},
+    withStableMessageLayout: (_b, fn) => fn(),
+    safeInlineImageSource: s => s,
+    applyWorkspaceFileIcon() {},
+    validFileWindow: () => false, renderTextWindow() {}, virtualSource: () => () => {},
+    validResource: () => true, validFormat: () => false, formatNav: () => "",
+    mountFileMedia: () => Object.assign(() => { previewReleased += 1; }, { closePreview() {} }),
+    mountPicture: () => Object.assign(() => { previewReleased += 1; }, { closePreview() {} }),
+    renderArchive() {}, renderUnavailableFile() {},
+    icon: n => el("span", "ui-icon", n),
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, sessionFilesSrc].map(stripModule).join("\n"), sfCtx);
+  const sfHost = el("div");
+  sfDoc.body.append(sfHost);
+  const sf = sfCtx.mountSessionFiles({
+    workspace: sfHost,
+    embedded: { id: "emb", onClose() {} },
+    getContext: () => ({ threadId: filesThread, deviceId: "d1", cacheScope: "s1", workspaceFilePreview: false }),
+    request: async (path, init) => {
+      const payload = JSON.parse(init?.body || "{}");
+      if (path === "/api/workspace/files") {
+        return { ok: true, revision: "a".repeat(64), root: "/proj", path: payload.path || "", files: [], truncated: false };
+      }
+      if (path === "/api/workspace/file") {
+        if (fileFail500) { const err = new Error("服务器内部错误"); err.code = 500; throw err; }
+        return { ok: true, revision: "b".repeat(64), kind: "image", root: "/proj", path: payload.path, dataUrl: "data:image/png;base64,AA==", mime: "image/png", truncated: false, size: 10 };
+      }
+      return {};
+    },
+  });
+  const searchWrap = sfHost.querySelector(".session-files-search-host");
+  const spinnerEl = searchWrap.querySelector(".session-files-search-spinner");
+  const clearBtnEl = searchWrap.querySelector(".ui-input-search-clear");
+  assert.ok(searchWrap.children.indexOf(spinnerEl) < searchWrap.children.indexOf(clearBtnEl), "搜索微旋转环必须位于清除按钮之前以保留 :last-child 圆角");
+  await sf.open();
+  const metaText = sfHost.querySelector(".session-files-meta-text");
+  assert.equal(metaText.textContent, "此目录为空。");
+  const searchInput = searchWrap.querySelector("input");
+  searchInput.value = "abc";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.equal(spinnerEl.hidden, false, "防抖期间应点亮搜索内联微旋转环");
+  searchInput.value = "";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.equal(spinnerEl.hidden, true);
+  assert.equal(metaText.textContent, "此目录为空。", "空目录搜索清空后必须恢复“此目录为空。”而非空白");
+  // 打开图片文件 A 后再切至 500 报错的无缓存文件 B：须先释放 A 的预览并在 500 报错时清除骨架
+  await sf.openFile("a.png");
+  fileFail500 = true;
+  await sf.openFile("b.txt");
+  assert.equal(previewReleased, 1, "从已有文件 A 切入无缓存文件 B 时必须先释放旧预览资源");
+  assert.equal(sfHost.querySelector(".session-tools-diff-skeleton"), null, "冷启动 openFile 遇 500 报错时必须清空文件骨架");
+  // 切换会话：必须清空常驻元信息栏与搜索旋转环
+  filesThread = "t-2";
+  sf.updateContext();
+  assert.equal(metaText.textContent, "", "切换会话后常驻元信息栏必须清空旧状态");
+  assert.equal(spinnerEl.hidden, true);
+  sf.dispose();
+
+  // 4) 核对本次修复的全部关键样式与源码防回退契约
+  assert.match(styleCss, /\.appearance-background-status\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block!important;visibility:hidden\}/);
+  assert.match(styleCss, /\.instance-api-skeleton-row\{display:grid;grid-template-columns:minmax\(0,36fr\) minmax\(0,40fr\) minmax\(0,24fr\);/);
+  assert.match(styleCss, /@keyframes ui-scanbar\{0%\{transform:translateX\(-100%\)\}100%\{transform:translateX\(300%\)\}\}/);
+  assert.match(styleCss, /\.ui-revalidating-bar::after\{width:100%!important;transform:none!important;opacity:\.45\}/);
+  assert.match(styleCss, /\.prompt-optimization-settings-footer\{display:flex;align-items:flex-start;justify-content:space-between;/);
+  assert.match(styleCss, /\.session-tools-file-skeleton::before,\.session-tools-file-skeleton::after\{display:none!important\}/);
+  assert.match(sessionToolsSrc, /function clearDetailControls\(\)/);
+  assert.match(sessionToolsSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
 });

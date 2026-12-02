@@ -1,6 +1,6 @@
 // 设置页中的远程会话设置：环境/指令设置与 Claude 回顾设置。
 
-import { applyButton } from "../../ui/button.js";
+import { applyButton, setButtonLoading } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $ } from "../../ui/dom.js";
 import { setSelectOptions } from "../../ui/select.js";
@@ -18,14 +18,16 @@ export function mountRemoteSettings(dialog, {
   cache = null, loadInstances = loadSessionInstances, preferredInstance = () => ""
 } = {}) {
   const find = id => $("#" + id, dialog);
-  const instance = find("instruction-instance"), input = find("instruction-content");
+  const instance = find("instruction-instance"), input = find("instruction-content"), skeleton = find("instruction-skeleton");
   const status = find("instruction-status"), save = find("instruction-save"), reload = find("instruction-reload");
+  applyButton(reload, { variant: "secondary" });
+  applyButton(save, { variant: "primary" });
   // 提示与默认描述共用操作栏中的同一个节点；清除状态时恢复描述，不额外增加状态行。
   const defaultDescription = status.textContent;
   const setStatus = message => { status.textContent = message || defaultDescription; };
   const detectionButton = find("appearance-detect-environments"), detectionStatus = find("appearance-environments-status");
   let disposed = false, generation = 0, environments = null, instances = [], detection = null, current = null, saving = false;
-  let reading = null, needsRead = false, refreshPending = false;
+  let reading = null, entering = false, needsRead = false, refreshPending = false;
   const scope = privateInputScope(session);
   const alive = () => !disposed && dialog.isConnected && privateInputScope(session) === scope;
   // 用户要求只选择会话实例，编辑其用户级全局指令；实例身份同时隔离各环境的未保存草稿。
@@ -39,10 +41,16 @@ export function mountRemoteSettings(dialog, {
     environment.id === value.environmentId && environment.user === value.user && !environment.error
       && (value.id === "codex:local" || !!environment.executables?.[value.backend])));
   const update = () => {
-    save.disabled = saving || !!detection || !current || !instanceAvailable(current.instanceId)
+    const initialReading = Boolean((reading || detection || entering) && !current);
+    const saveDisabled = saving || !!detection || !current || !instanceAvailable(current.instanceId)
       || current.key !== keyFor(identity()) || current.owner !== ownerKey(instance.value)
       || needsRead || cache?.peek(instance.value)?.blocked || !dirty() || session?.readOnly || !connected;
-    reload.disabled = saving || !!detection || !!reading || !instanceAvailable(instance.value); input.disabled = saving || !current;
+    const reloadDisabled = saving || !!detection || !!reading || !instanceAvailable(instance.value);
+    // 遵循 DESIGN.md 第 30/49 条与用户要求：保存与已有内容重读使用按钮锁宽 Loading；首读编辑区叠加代码骨架，避免双重转圈。
+    setButtonLoading(save, saving, { busyLabel: "正在保存指令", disabled: saveDisabled });
+    setButtonLoading(reload, Boolean(reading && current), { busyLabel: "正在重新读取", disabled: reloadDisabled });
+    input.disabled = saving || !current;
+    if (skeleton) skeleton.hidden = !initialReading;
     if (detectionButton) detectionButton.disabled = saving || !!detection;
     instance.disabled = saving || !!detection;
   };
@@ -114,6 +122,8 @@ export function mountRemoteSettings(dialog, {
     const value = identity(), key = keyFor(value), owner = ownerKey(value.instanceId);
     if (reading?.key === key && !force) return reading.promise;
     const version = ++generation, cached = cache?.peek(value.instanceId);
+    // 递增代次后立即清空旧 reading，防止切至新鲜缓存或不可用实例早退后旧请求状态残留导致按钮死转圈或骨架不消。
+    reading = null;
     if (cached) receive(cached.value, value, key, discard);
     else if (current?.key !== key || current.owner !== owner) {
       current = null; input.value = ""; find("instruction-path").textContent = "";
@@ -123,7 +133,8 @@ export function mountRemoteSettings(dialog, {
     }
     if (!force && cached?.fresh) { update(); return; }
     needsRead ||= force || cached?.blocked === true;
-    if (!current) setStatus("正在读取原生指令文件…");
+    // 已有绝对定位代码骨架覆层时，底栏保持默认说明，不再重复显示“正在读取原生指令文件…”。
+    if (!current) setStatus("");
     const request = { key, promise: null };
     reading = request; update();
     request.promise = (cache ? cache.read(value.instanceId, { force, background: !!current })
@@ -163,7 +174,7 @@ export function mountRemoteSettings(dialog, {
         || cache?.peek(instance.value)?.blocked || !instanceAvailable(current.instanceId)) return;
     const value = current, content = input.value, owner = ownerKey(instance.value);
     generation++; reading = null; cache?.invalidate(value.instanceId);
-    saving = true; update(); setStatus("正在保存…");
+    saving = true; update(); setStatus("");
     try {
       const result = await api("/api/settings/instructions", { instanceId: value.instanceId,
         content: instructionFileText(content, value.lineEnding),
@@ -204,9 +215,18 @@ export function mountRemoteSettings(dialog, {
       void read();
     },
     async show(page) {
-      if (!environments) await detect();
-      if (!environments) return;
-      if (page === "instructions" && alive()) await read();
+      const enteringInstructions = page === "instructions";
+      if (enteringInstructions) { entering = true; update(); }
+      try {
+        if (!environments) await detect();
+        if (!environments) return;
+        if (enteringInstructions && alive()) await read();
+      } finally {
+        if (enteringInstructions) {
+          entering = false;
+          if (alive()) update();
+        }
+      }
     },
     dispose() { disposed = true; generation++; }
   };

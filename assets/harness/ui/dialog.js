@@ -131,6 +131,7 @@ export function createModalDialog({
   title = "",
   titleId = "",
   subtitle = "",
+  reserveSubtitle = false,
   ariaLabel = "",
   className = "",
   headClassName = "",
@@ -178,8 +179,8 @@ export function createModalDialog({
     titleNode = element("h2", "", title);
     if (resolvedTitleId) titleNode.id = resolvedTitleId;
     titleGroup.append(titleNode);
-    if (subtitle != null && subtitle !== "") {
-      subtitleNode = element("small", "muted", subtitle);
+    if (reserveSubtitle || (subtitle != null && subtitle !== "")) {
+      subtitleNode = element("small", "muted", subtitle ?? "");
       titleGroup.append(subtitleNode);
     }
     head.append(titleGroup);

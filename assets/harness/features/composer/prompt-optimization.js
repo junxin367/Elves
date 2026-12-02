@@ -1,7 +1,7 @@
 // 提示词优化：调用设置的优化模型改写输入，支持恢复原文与设置对话框。
 
 import { isAndroidContainer } from "../../platform.js";
-import { createButton } from "../../ui/button.js";
+import { createButton, setButtonLoading } from "../../ui/button.js";
 import { createModalDialog } from "../../ui/dialog.js";
 import { $, element } from "../../ui/dom.js";
 import { createTextarea } from "../../ui/input.js";
@@ -9,6 +9,7 @@ import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
+import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch } from "../../ui/switch.js";
 import { closeComposerMenus, updateComposer } from "../../core/actions.js";
 import { busy, selectionVersion, session, stopping, turns } from "../../core/state.js";
@@ -81,7 +82,10 @@ export async function openPromptOptimizationSettings() {
   const modal = createModalDialog({
     id: "prompt-optimization-settings",
     title: "提示词优化",
-    subtitle: "正在读取设置…",
+    // 首读不显示重复“正在读取设置…”，通过 reserveSubtitle 显式创建空白副标题节点以预留等高槽位，
+    // 防止 modal.subtitle 为 null 导致赋值崩溃或加载完成后弹窗跳高。
+    subtitle: "",
+    reserveSubtitle: true,
     ariaLabel: "提示词优化设置",
     className: "prompt-optimization-settings",
     headClassName: "prompt-optimization-settings-header",
@@ -97,12 +101,56 @@ export async function openPromptOptimizationSettings() {
     },
   });
   const { dialog, subtitle: supplier, closeButton: close, body, foot: footer } = modal;
-  const status = element("p", "prompt-optimization-settings-status muted", "正在读取设置…");
+  // 遵循 DESIGN.md 第 26/28/31.1/49 条与用户要求：
+  // 1) 打开即展示与真实表单 1:1 等高的整块纯骨架（含标签与文本区），杜绝空 body 塌成扁框再暴涨；
+  // 2) 状态提示归入底栏左侧顶对齐、保存按钮锁宽 Loading，首读与保存均不重复写“正在读取/正在保存…”。
+  const skelLine = (width, kind = "sm") => {
+    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
+    if (node.style) node.style.width = width;
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  };
+  const skelBox = (width, height, extra = "") => {
+    const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
+    if (node.style) {
+      node.style.width = width;
+      if (height) node.style.height = height;
+    }
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  };
+  const skeleton = element("div", "prompt-optimization-settings-skeleton");
+  skeleton.setAttribute("aria-hidden", "true");
+  const skelGrid = element("div", "prompt-optimization-settings-grid");
+  for (const [w, isSwitch] of [["52px", false], ["52px", false], ["52px", false], ["84px", true]]) {
+    const cell = element("div", "prompt-optimization-settings-field");
+    cell.append(skelLine(w));
+    if (isSwitch) {
+      const swWrap = element("div", "prompt-optimization-context");
+      swWrap.append(skelLine("64px"), skelBox("34px", "20px", "ui-skel--switch"));
+      cell.append(swWrap);
+    } else {
+      cell.append(skelBox("100%", "", "ui-skel--ctrl"));
+    }
+    skelGrid.append(cell);
+  }
+  const skelPrompt = element("div", "prompt-optimization-settings-prompt");
+  const skelPromptHead = element("div", "prompt-optimization-prompt-heading");
+  // 右侧与真实 size="sm"（32px）的「恢复默认」按钮等高，防止骨架替换为正文时下方文本域跳动 16px。
+  skelPromptHead.append(skelLine("96px"), skelBox("64px", "32px"));
+  const skelArea = element("div", "prompt-optimization-settings-skeleton-textarea");
+  for (const w of ["88%", "76%", "62%", "70%"]) skelArea.append(skelBox(w, "12px"));
+  skelPrompt.append(skelPromptHead, skelArea);
+  skeleton.append(skelGrid, skelPrompt);
+  body.append(skeleton);
+
+  const status = element("p", "prompt-optimization-settings-status muted");
   status.setAttribute("role", "status");
   const cancel = createButton({ label: "取消", accessibleLabel: "取消修改", variant: "secondary", onClick: () => modal.requestClose("cancel") });
-  const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", disabled: true, onClick: () => void persist() });
-  footer.append(cancel, save);
-  dialog.insertBefore(status, footer);
+  const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", supportLoading: true, disabled: true, onClick: () => void persist() });
+  const footerActions = element("div", "prompt-optimization-settings-actions");
+  footerActions.append(cancel, save);
+  footer.append(status, footerActions);
   const current = () => dialog.isConnected && promptOptimizationSettingsDialog === dialog
     && session && privateInputScope(session) === scope && !session.readOnly;
   promptOptimizationSettingsDialog = dialog;
@@ -119,8 +167,9 @@ export async function openPromptOptimizationSettings() {
     }
     const settings = { ...draft, model: modelControl.value, reasoningEffort: effortControl.value,
       style: styleControl.value, includeRecentContext: contextControl.checked };
-    saving = true; save.disabled = cancel.disabled = close.disabled = true;
-    status.classList.remove("error-text"); status.textContent = "正在保存…";
+    saving = true; cancel.disabled = close.disabled = true;
+    setButtonLoading(save, true, { busyLabel: "正在保存", disabled: true });
+    status.classList.remove("error-text"); status.textContent = "";
     try {
       await api("/api/settings/prompt-optimization", { settings, expectedRevision: revision });
       if (!current()) return;
@@ -128,85 +177,108 @@ export async function openPromptOptimizationSettings() {
     } catch (error) {
       if (current()) { status.textContent = error.message || "保存失败，修改内容已保留"; status.classList.add("error-text"); }
     } finally {
-      saving = false; save.disabled = cancel.disabled = close.disabled = false;
+      saving = false; cancel.disabled = close.disabled = false;
+      setButtonLoading(save, false, { disabled: false });
     }
   }
-  try {
-    const data = await api("/api/settings/prompt-optimization", {});
-    if (!current()) { dialog.close(); return; }
-    revision = data.revision;
-    draft = { ...data.defaults, ...data.settings,
-      prompts: { ...data.defaults.prompts, ...data.settings.prompts } };
-    supplier.textContent = `当前供应商：${data.supplier || "当前项目供应商"}`;
+  async function loadSettings() {
+    if (!current()) return;
+    body.replaceChildren(skeleton);
+    status.classList.remove("error-text");
     status.textContent = "";
-    const definitions = [{ value: "concise", label: "简洁" }, { value: "structured", label: "结构化" },
-      { value: "coding", label: "编程" }];
-    const grid = element("div", "prompt-optimization-settings-grid");
-    const field = (label, control) => {
-      const node = element("div", "prompt-optimization-settings-field");
-      node.append(element("span", "", label), control); grid.append(node);
-    };
-    const available = Array.isArray(data.models) ? data.models : [];
-    const options = available.map(model => ({ value: model.value,
-      label: model.label && model.label !== model.value ? `${model.label} · ${model.value}` : model.value }));
-    const selected = draft.model || (options.some(option => option.value === currentModelId()) ? currentModelId() : "")
-      || data.defaultModel || options[0]?.value || "";
-    if (selected && !options.some(option => option.value === selected)) options.unshift({ value: selected, label: selected });
-    if (!options.length) options.push({ value: "", label: "选择模型或输入名称" });
-    modelControl = selectControl("prompt-optimization-model", "优化模型", options, selected);
-    // 用户要求“显示”不受候选数量限制；此输入同时用于手填模型，不能在目录很少或为空时隐藏。
-    modelControl.searchMode = "on";
-    configureModelMenuWidth(modelControl);
-    modelControl.selectSearchPlaceholder = "搜索或输入模型名称";
-    modelControl.selectSearchLabel = "搜索或输入优化模型";
-    modelControl.selectCustomOption = value => {
-      value = value.trim();
-      return value && Array.from(value).length <= 256 && !value.includes("\0")
-        ? { value, label: value, description: "使用此模型名称" } : null;
-    };
-    effortControl = selectControl("prompt-optimization-effort", "优化思考深度", [], "");
-    // 用户要求同一思考深度只有一个展示名称；与输入区、实例设置及模型切换提示共用同一映射，Max 保留原名。
-    const syncEffort = preferred => {
-      const configured = available.find(model => model.value === modelControl.value)?.efforts;
-      const name = modelControl.value.toLowerCase().split("/").at(-1);
-      const values = configured?.length ? configured : /^(gpt(?:-|$)|o\d)/.test(name)
-        ? ["low", "medium", "high", "xhigh"] : /claude|sonnet|opus|haiku/.test(name)
-          ? ["low", "medium", "high", "xhigh", "max"] : ["medium"];
-      const value = values.includes(preferred) ? preferred : values.includes("medium") ? "medium" : values[0];
-      setSelectOptions(effortControl, values.map(value => ({ value, label: effortLabels[value] || value })), value);
-    };
-    syncEffort(draft.reasoningEffort);
-    modelControl.onchange = () => syncEffort(effortControl.value);
-    styleControl = selectControl("prompt-optimization-style", "优化风格", definitions, draft.style);
-    contextControl = createSwitch({
-      checked: Boolean(draft.includeRecentContext),
-      ariaLabel: "优化时附带最近一轮上下文",
-    });
-    const context = element("label", "prompt-optimization-context");
-    context.append(element("span", "", "优化时附带"), contextControl);
-    field("模型", modelControl); field("思考深度", effortControl);
-    field("优化风格", styleControl); field("最近一轮上下文", context);
-    const promptArea = element("div", "prompt-optimization-settings-prompt");
-    const promptHeader = element("div", "prompt-optimization-prompt-heading"), promptTitle = element("span");
-    const reset = createButton({
-      label: "恢复默认", accessibleLabel: "恢复当前风格的默认系统提示词", variant: "text", size: "sm",
-      onClick: () => { textarea.value = data.defaults.prompts[activeStyle]; textarea.focus(); },
-    });
-    promptHeader.append(promptTitle, reset);
-    textarea = createTextarea({ mono: true, spellcheck: false, maxLength: 40000 });
-    const switchStyle = () => {
-      if (activeStyle) draft.prompts[activeStyle] = textarea.value;
-      activeStyle = styleControl.value;
-      textarea.value = draft.prompts[activeStyle];
-      const title = `${definitions.find(style => style.value === activeStyle).label}系统提示词`;
-      promptTitle.textContent = title; textarea.setAttribute("aria-label", title);
-    };
-    styleControl.onchange = switchStyle; switchStyle();
-    promptArea.append(promptHeader, textarea); body.append(grid, promptArea);
-    save.disabled = false; modelControl.focus();
-  } catch (error) {
-    if (current()) { status.textContent = error.message || "无法读取优化设置"; status.classList.add("error-text"); }
+    setButtonLoading(save, false, { disabled: true });
+    try {
+      const data = await api("/api/settings/prompt-optimization", {});
+      if (!current()) { dialog.close(); return; }
+      revision = data.revision;
+      draft = { ...data.defaults, ...data.settings,
+        prompts: { ...data.defaults.prompts, ...data.settings.prompts } };
+      if (supplier) supplier.textContent = `当前供应商：${data.supplier || "当前项目供应商"}`;
+      status.textContent = "";
+      const definitions = [{ value: "concise", label: "简洁" }, { value: "structured", label: "结构化" },
+        { value: "coding", label: "编程" }];
+      const grid = element("div", "prompt-optimization-settings-grid");
+      const field = (label, control) => {
+        const node = element("div", "prompt-optimization-settings-field");
+        node.append(element("span", "", label), control); grid.append(node);
+      };
+      const available = Array.isArray(data.models) ? data.models : [];
+      const options = available.map(model => ({ value: model.value,
+        label: model.label && model.label !== model.value ? `${model.label} · ${model.value}` : model.value }));
+      const selected = draft.model || (options.some(option => option.value === currentModelId()) ? currentModelId() : "")
+        || data.defaultModel || options[0]?.value || "";
+      if (selected && !options.some(option => option.value === selected)) options.unshift({ value: selected, label: selected });
+      if (!options.length) options.push({ value: "", label: "选择模型或输入名称" });
+      modelControl = selectControl("prompt-optimization-model", "优化模型", options, selected);
+      // 用户要求“显示”不受候选数量限制；此输入同时用于手填模型，不能在目录很少或为空时隐藏。
+      modelControl.searchMode = "on";
+      configureModelMenuWidth(modelControl);
+      modelControl.selectSearchPlaceholder = "搜索或输入模型名称";
+      modelControl.selectSearchLabel = "搜索或输入优化模型";
+      modelControl.selectCustomOption = value => {
+        value = value.trim();
+        return value && Array.from(value).length <= 256 && !value.includes("\0")
+          ? { value, label: value, description: "使用此模型名称" } : null;
+      };
+      effortControl = selectControl("prompt-optimization-effort", "优化思考深度", [], "");
+      // 用户要求同一思考深度只有一个展示名称；与输入区、实例设置及模型切换提示共用同一映射，Max 保留原名。
+      const syncEffort = preferred => {
+        const configured = available.find(model => model.value === modelControl.value)?.efforts;
+        const name = modelControl.value.toLowerCase().split("/").at(-1);
+        const values = configured?.length ? configured : /^(gpt(?:-|$)|o\d)/.test(name)
+          ? ["low", "medium", "high", "xhigh"] : /claude|sonnet|opus|haiku/.test(name)
+            ? ["low", "medium", "high", "xhigh", "max"] : ["medium"];
+        const value = values.includes(preferred) ? preferred : values.includes("medium") ? "medium" : values[0];
+        setSelectOptions(effortControl, values.map(value => ({ value, label: effortLabels[value] || value })), value);
+      };
+      syncEffort(draft.reasoningEffort);
+      modelControl.onchange = () => syncEffort(effortControl.value);
+      styleControl = selectControl("prompt-optimization-style", "优化风格", definitions, draft.style);
+      contextControl = createSwitch({
+        checked: Boolean(draft.includeRecentContext),
+        ariaLabel: "优化时附带最近一轮上下文",
+      });
+      const context = element("label", "prompt-optimization-context");
+      context.append(element("span", "", "优化时附带"), contextControl);
+      field("模型", modelControl); field("思考深度", effortControl);
+      field("优化风格", styleControl); field("最近一轮上下文", context);
+      const promptArea = element("div", "prompt-optimization-settings-prompt");
+      const promptHeader = element("div", "prompt-optimization-prompt-heading"), promptTitle = element("span");
+      const reset = createButton({
+        label: "恢复默认", accessibleLabel: "恢复当前风格的默认系统提示词", variant: "text", size: "sm",
+        onClick: () => { textarea.value = data.defaults.prompts[activeStyle]; textarea.focus(); },
+      });
+      promptHeader.append(promptTitle, reset);
+      textarea = createTextarea({ mono: true, spellcheck: false, maxLength: 40000 });
+      const switchStyle = () => {
+        if (activeStyle) draft.prompts[activeStyle] = textarea.value;
+        activeStyle = styleControl.value;
+        textarea.value = draft.prompts[activeStyle];
+        const title = `${definitions.find(style => style.value === activeStyle).label}系统提示词`;
+        promptTitle.textContent = title; textarea.setAttribute("aria-label", title);
+      };
+      styleControl.onchange = switchStyle; switchStyle();
+      promptArea.append(promptHeader, textarea); body.replaceChildren(grid, promptArea);
+      setButtonLoading(save, false, { disabled: false }); modelControl.focus();
+    } catch (error) {
+      if (current()) {
+        // 读取失败时在正文区展示紧凑错误态并提供重试，避免清空 body 触发 :empty 导致弹窗骤然塌陷。
+        const reason = error.message || "无法读取优化设置";
+        const errorBlock = createStateBlock({
+          kind: "error",
+          density: "compact",
+          title: "无法读取提示词优化设置",
+          description: reason,
+          actions: [{ label: "重试", variant: "primary", onClick: () => void loadSettings() }],
+          role: "alert",
+        });
+        body.replaceChildren(errorBlock.root);
+        status.textContent = reason;
+        status.classList.add("error-text");
+      }
+    }
   }
+  await loadSettings();
 }
 function promptOptimizationRecentContext() {
   for (const turn of [...turns.values()].reverse()) {

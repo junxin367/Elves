@@ -1,7 +1,7 @@
 // 定时任务页面：任务入口只在 Elves 本机主导航显示，实例选择完成后才加载模型目录。
 // 任务实际执行由 Harness 服务端按保存的 instanceId/model 派发，不借用当前会话的模型选择。
 
-import { createButton } from "../ui/button.js";
+import { createButton, setButtonLoading } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeValue } from "../ui/datetime.js";
 import { button, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
@@ -122,9 +122,14 @@ function statusLabel(task) {
 export function mountScheduledTasksPage(root) {
   let disposed = false;
   let tasks = [];
+  let tasksLoaded = false;
+  let refreshEpoch = 0;
+  let modelEpoch = 0;
+  let savingTask = false;
   let editingId = "";
   let editingEnabled = true;
   let instancesReady = false;
+  let loadingModels = false;
   let modelRows = [];
 
   root.className = "scheduled-workspace";
@@ -142,8 +147,13 @@ export function mountScheduledTasksPage(root) {
   });
   heading.append(title, add);
 
-  const list = element("section", "scheduled-list");
+  // 遵循 DESIGN.md 第 29 条与用户要求：列表外层接入 0px 占高扫描线容器，刷新已有任务时原位保留不清空。
+  const listHost = element("div", "ui-revalidating-host scheduled-list-host");
+  const revalidatingBar = element("div", "ui-revalidating-bar");
+  revalidatingBar.setAttribute("aria-hidden", "true");
+  const list = element("section", "scheduled-list ui-revalidating-body");
   list.setAttribute("aria-live", "polite");
+  listHost.append(revalidatingBar, list);
 
   const editor = element("section", "scheduled-editor");
   editor.hidden = true;
@@ -178,7 +188,9 @@ export function mountScheduledTasksPage(root) {
   instanceSelect.disabled = true;
 
   const modelSelect = selectControl("scheduled-model", "选择请求模型", [], "",
-    "scheduled-select", selected => [element("span", "select-label", selected?.label || "先选择实例")]);
+    "scheduled-select", selected => loadingModels
+      ? [element("span", "select-label", "等待目录…"), element("span", "ui-mini-spinner")]
+      : [element("span", "select-label", selected?.label || "先选择实例")]);
   // 任务模型与聊天、设置模型使用同一自动搜索门槛及统一菜单宽度，实例与思考深度仍默认关闭。
   modelSelect.searchMode = "auto";
   configureModelMenuWidth(modelSelect);
@@ -222,19 +234,21 @@ export function mountScheduledTasksPage(root) {
   const cronField = field("Cron 表达式", cronInput);
   cronField.hidden = true;
 
-  const status = element("p", "scheduled-editor-status");
-  const actions = element("div", "scheduled-editor-actions");
-  const cancel = createButton({ label: "取消", accessibleLabel: "取消编辑", variant: "text", onClick: () => closeEditorPanel() });
+  const status = element("p", "appearance-hint scheduled-editor-status");
+  const actions = element("div", "appearance-action-buttons scheduled-editor-actions");
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消编辑", variant: "secondary", onClick: () => closeEditorPanel() });
+  // 遵循 DESIGN.md 第 30/49 条：保存任务按钮启用锁宽 Loading，进入保存态原位转圈不推挤取消按钮。
   const save = createButton({
     label: "保存任务", accessibleLabel: "保存定时任务", variant: "primary",
-    className: "primary-button", onClick: () => void saveTask(),
+    supportLoading: true, className: "primary-button", onClick: () => void saveTask(),
   });
   actions.append(cancel, save);
+  const editorFooter = element("div", "settings-page-footer scheduled-editor-footer");
+  editorFooter.append(status, actions);
   editor.append(
     editorHeading,
     element("div", "scheduled-editor-grid", null),
-    status,
-    actions
+    editorFooter
   );
   const grid = editor.querySelector(".scheduled-editor-grid");
   grid.append(
@@ -248,7 +262,7 @@ export function mountScheduledTasksPage(root) {
     cronField
   );
 
-  root.append(heading, editor, list);
+  root.append(heading, editor, listHost);
 
   function setEditorStatus(message = "", error = false) {
     status.textContent = message;
@@ -274,18 +288,22 @@ export function mountScheduledTasksPage(root) {
   }
 
   async function loadModelsForInstance(instanceId, selectedModel = "") {
+    const epoch = ++modelEpoch;
     modelRows = [];
+    loadingModels = Boolean(instanceId && instancesReady);
     setSelectOptions(modelSelect, [], "");
     modelSelect.disabled = true;
     effortSelect.disabled = true;
     if (!instanceId || !instancesReady) return;
-    setEditorStatus("正在读取模型…");
+    // 同行「请求模型」触发器内已展示微旋转环，不在底栏重复写“正在读取模型…”。
+    setEditorStatus("");
     try {
       const backend = instanceId.split(":")[0];
       const result = await api("/api/read/models", {
         backend, instanceId, includeAvailable: true
       });
-      if (disposed || instanceSelect.value !== instanceId) return;
+      if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return;
+      loadingModels = false;
       modelRows = Array.isArray(result?.data)
         ? result.data.filter(row => row.hiddenByInstance !== true) : [];
       const options = modelRows
@@ -300,7 +318,10 @@ export function mountScheduledTasksPage(root) {
       syncEfforts(modelSelect.value);
       setEditorStatus(options.length ? "" : "该实例未返回可用模型", !options.length);
     } catch (error) {
-      if (!disposed) setEditorStatus(error.message, true);
+      if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return;
+      loadingModels = false;
+      setSelectOptions(modelSelect, [], "");
+      setEditorStatus(error.message, true);
     }
   }
 
@@ -360,7 +381,10 @@ export function mountScheduledTasksPage(root) {
   }
 
   function closeEditorPanel() {
+    if (savingTask) return;
     closeDateTimePicker();
+    ++modelEpoch;
+    loadingModels = false;
     editor.hidden = true;
     add.disabled = false;
     editingId = "";
@@ -401,16 +425,22 @@ export function mountScheduledTasksPage(root) {
       setEditorStatus("请填写名称、提示，先选择实例，再选择模型。", true);
       return;
     }
-    save.disabled = true;
+    savingTask = true;
+    cancel.disabled = closeEditor.disabled = true;
+    setButtonLoading(save, true, { busyLabel: "正在保存任务", disabled: true });
     try {
       const operation = editingId ? "updateScheduledTask" : "createScheduledTask";
       await action(`/api/action/${operation}`, editingId ? { taskId: editingId, task } : { task });
+      savingTask = false;
+      cancel.disabled = closeEditor.disabled = false;
       closeEditorPanel();
       await refreshTasks();
     } catch (error) {
       setEditorStatus(error.message, true);
     } finally {
-      save.disabled = false;
+      savingTask = false;
+      cancel.disabled = closeEditor.disabled = false;
+      setButtonLoading(save, false, { disabled: false });
     }
   }
 
@@ -512,28 +542,69 @@ export function mountScheduledTasksPage(root) {
     }
   }
 
+  function renderTaskSkeletons() {
+    // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次无任务读取时渲染 3 张等高整卡纯骨架，不再渲染虚线文字占位块。
+    const makeSkelLine = (kind, width) => {
+      const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
+      if (node.style) node.style.width = width;
+      node.setAttribute("aria-hidden", "true");
+      return node;
+    };
+    const makeSkelBox = (width, height, extra = "") => {
+      const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
+      if (node.style) {
+        node.style.width = width;
+        node.style.height = height;
+      }
+      node.setAttribute("aria-hidden", "true");
+      return node;
+    };
+    taskNodes.clear();
+    const rows = ["42%", "36%", "46%"].map(titleWidth => {
+      const row = element("article", "scheduled-row scheduled-row-skeleton");
+      row.setAttribute("aria-hidden", "true");
+      const copy = element("div", "scheduled-row-copy");
+      const rowTitle = element("div", "scheduled-row-title");
+      rowTitle.append(makeSkelLine("title", titleWidth), makeSkelBox("48px", "20px", "ui-skel--pill"));
+      const meta = element("div", "scheduled-row-meta");
+      meta.append(makeSkelLine("sm", "130px"), makeSkelLine("sm", "120px"));
+      const prompt = element("p", "scheduled-row-prompt");
+      prompt.append(makeSkelLine("sm", "82%"));
+      copy.append(rowTitle, meta, prompt);
+      const controls = element("div", "scheduled-row-actions");
+      for (let i = 0; i < 4; i++) controls.append(makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"));
+      row.append(copy, controls);
+      return row;
+    });
+    list.replaceChildren(...rows);
+  }
+
   async function refreshTasks({ background = false } = {}) {
     if (disposed) return;
-    // 后台事件触发刷新且已有任务列表时保留原 DOM，不闪白为“正在读取”占位也不反复禁用刷新按钮。
-    const silent = background && tasks.length > 0;
+    // 遵循 DESIGN.md 第 29 条：手动刷新且已完成首次加载（含已确认的空列表或已有任务）时保留原 DOM 与滚动位置，
+    // 仅旋转刷新图标并显示顶部 2px 扫描线；仅首次未加载前渲染等高纯骨架卡片。
+    const epoch = ++refreshEpoch;
+    const hasLoaded = tasksLoaded || tasks.length > 0;
+    const silent = background && hasLoaded;
     if (!silent) {
       refresh.disabled = true;
-      taskNodes.clear();
-      list.replaceChildren(createStateBlock({
-        kind: "loading",
-        density: "default",
-        description: "正在读取定时任务…",
-        className: "scheduled-loading",
-      }).root);
+      listHost.setAttribute("aria-busy", "true");
+      if (hasLoaded) {
+        refresh.classList?.toggle?.("ui-icon-spinning", true);
+        listHost.classList?.toggle?.("is-revalidating", true);
+      } else {
+        renderTaskSkeletons();
+      }
     }
     try {
       const result = await api("/api/read/scheduledTasks", {});
-      if (disposed) return;
+      if (disposed || epoch !== refreshEpoch) return;
       tasks = Array.isArray(result?.tasks) ? result.tasks : [];
+      tasksLoaded = true;
       renderTasks();
     } catch (error) {
-      if (disposed) return;
-      if (!silent) {
+      if (disposed || epoch !== refreshEpoch) return;
+      if (!silent && !hasLoaded) {
         taskNodes.clear();
         list.replaceChildren(createStateBlock({
           kind: "error",
@@ -547,8 +618,11 @@ export function mountScheduledTasksPage(root) {
         notice(error.message, true);
       }
     } finally {
-      if (disposed) return;
-      if (!silent) refresh.disabled = false;
+      if (disposed || epoch !== refreshEpoch) return;
+      refresh.disabled = false;
+      refresh.classList?.toggle?.("ui-icon-spinning", false);
+      listHost.classList?.toggle?.("is-revalidating", false);
+      listHost.setAttribute("aria-busy", "false");
     }
   }
 
@@ -583,14 +657,15 @@ export function mountScheduledTasksPage(root) {
 
   async function initialize() {
     if (disposed) return;
+    const hasLoaded = tasksLoaded || tasks.length > 0;
     refresh.disabled = true;
-    taskNodes.clear();
-    list.replaceChildren(createStateBlock({
-      kind: "loading",
-      density: "default",
-      description: "正在读取定时任务…",
-      className: "scheduled-loading",
-    }).root);
+    listHost.setAttribute("aria-busy", "true");
+    if (hasLoaded) {
+      refresh.classList?.toggle?.("ui-icon-spinning", true);
+      listHost.classList?.toggle?.("is-revalidating", true);
+    } else {
+      renderTaskSkeletons();
+    }
     try {
       await loadSessionInstances(true);
       if (disposed) return;
@@ -599,15 +674,22 @@ export function mountScheduledTasksPage(root) {
     } catch (error) {
       if (!disposed) {
         refresh.disabled = false;
-        taskNodes.clear();
-        list.replaceChildren(createStateBlock({
-          kind: "error",
-          density: "default",
-          title: "无法读取定时任务",
-          description: error.message,
-          actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
-          className: "scheduled-error",
-        }).root);
+        refresh.classList?.toggle?.("ui-icon-spinning", false);
+        listHost.classList?.toggle?.("is-revalidating", false);
+        listHost.setAttribute("aria-busy", "false");
+        if (hasLoaded) {
+          notice(error.message, true);
+        } else {
+          taskNodes.clear();
+          list.replaceChildren(createStateBlock({
+            kind: "error",
+            density: "default",
+            title: "无法读取定时任务",
+            description: error.message,
+            actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
+            className: "scheduled-error",
+          }).root);
+        }
       }
     }
   }

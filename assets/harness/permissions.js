@@ -1,6 +1,6 @@
 // 实例设置修改原生全局配置；编辑区菜单只选择当前会话的权限，两者不能互相代写。
 // 用户要求 Codex 菜单与 App 同名同义，只保留这四项；不新增只读、实例设置或命名配置入口。
-import { applyButton } from "./ui/button.js";
+import { applyButton, setButtonLoading } from "./ui/button.js";
 const codexModes = [
   { value: "auto", label: "请求批准", icon: "permissionAsk",
     description: "编辑外部文件和使用互联网时始终询问" },
@@ -73,10 +73,9 @@ export function mountInstancePermissions({
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const actions = element("div", "appearance-action-buttons permission-settings-actions");
-  const reload = applyButton(element("button", "", "重新读取"), { variant: "secondary" });
-  // 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」。
-  const save = applyButton(element("button", "", "保存"), { variant: "primary" });
-  save.setAttribute("aria-label", "保存权限");
+  const reload = applyButton(element("button", "", "重新读取"), { variant: "secondary", createElement: element });
+  // 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」并启用锁宽 Loading（避免改字变宽推挤左侧按钮）。
+  const save = applyButton(element("button", "", "保存"), { variant: "primary", ariaLabel: "保存权限", createElement: element });
   reload.type = save.type = "button";
   actions.append(reload, save);
   const footer = element("div", "settings-page-footer permission-settings-footer");
@@ -86,7 +85,7 @@ export function mountInstancePermissions({
     "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"), card, footer);
   const instances = selectControl("permission-instance", "权限设置的会话实例", [], "");
   instanceSlot.append(instances);
-  const records = new Map(), reading = new Map(), writing = new Set();
+  const records = new Map(), reading = new Map(), writing = new Set(), readErrors = new Map();
   const fieldControls = new Set();
   let disposed = false, selected = "";
   const alive = () => !disposed && current();
@@ -100,10 +99,11 @@ export function mountInstancePermissions({
     .filter(([key, value]) => value !== record.original[key]));
   const syncButtons = () => {
     const record = records.get(selected), loading = reading.has(selected), busy = writing.has(selected);
-    save.disabled = !allowed() || busy || !record || !Object.keys(changes(record)).length;
-    save.textContent = busy ? "正在保存…" : "保存";
-    save.setAttribute("aria-busy", String(busy));
-    reload.disabled = loading || busy;
+    const saveDisabled = !allowed() || busy || !record || !Object.keys(changes(record)).length;
+    setButtonLoading(save, busy, { busyLabel: "正在保存权限", disabled: saveDisabled });
+    // 首读骨架期仅禁用「重新读取」避免双重加载动画；已有内容时重读则锁宽转圈；无可用实例时一并禁用。
+    const reloadDisabled = loading || busy || !alive() || !selected || !instance() || !!instance().error;
+    setButtonLoading(reload, loading && !!record, { busyLabel: "正在重新读取", disabled: reloadDisabled });
     instances.disabled = !getInstances().length;
     for (const control of fieldControls) control.disabled = !allowed() || busy || control.permissionUnsupported;
   };
@@ -131,12 +131,28 @@ export function mountInstancePermissions({
     row.append(control);
     fields.append(row);
   }
+  function appendSkeletonFields() {
+    // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次无缓存读取按目标后端预置等高整行纯骨架（Codex 2 行，其他 1 行），
+    // 顶部“会话实例”行不夹塞孤立路径骨架，且底栏不再重复显示“正在读取实例权限…”。
+    const count = instance()?.backend === "codex" ? 2 : 1;
+    for (let i = 0; i < count; i++) {
+      const row = element("div", "appearance-field instance-permission-field instance-permission-skeleton");
+      row.setAttribute("aria-hidden", "true");
+      const labelSkel = element("span", "ui-skel-line ui-skel-line--title");
+      if (labelSkel.style) labelSkel.style.width = i === 0 ? "68px" : "80px";
+      const ctrlSkel = element("span", "ui-skel ui-skel--ctrl");
+      if (ctrlSkel.style) ctrlSkel.style.width = "180px";
+      row.append(labelSkel, ctrlSkel);
+      fields.append(row);
+    }
+  }
   function render() {
     if (!alive()) return;
     const record = records.get(selected);
+    const isInitialReading = reading.has(selected) && !record;
     fields.replaceChildren(); fieldControls.clear();
     path.textContent = record?.path || "";
-    status.textContent = reading.has(selected) && !record ? "正在读取实例权限…" : record?.message || "";
+    status.textContent = isInitialReading ? "" : record?.message || readErrors.get(selected) || "";
     if (record) {
       const defaults = { value: "", label: "使用原生默认" };
       if (record.backend === "codex") {
@@ -158,6 +174,8 @@ export function mountInstancePermissions({
           fields.append(element("p", "appearance-hint", "暂时无法确认该 CLI 支持的权限模式，请重新读取后再修改。"));
       }
       if (record.readOnly || readOnly()) status.textContent ||= "当前为只读访问";
+    } else if (isInitialReading) {
+      appendSkeletonFields();
     }
     syncButtons();
   }
@@ -198,22 +216,25 @@ export function mountInstancePermissions({
     }
     if (reading.has(id)) return reading.get(id);
     const identity = ownerKey(id);
+    readErrors.delete(id);
     if (records.has(id)) records.get(id).needsRead = force || cached?.blocked === true;
     const operation = (cache ? cache.read(id, { force, background: records.has(id) })
       : api("/api/settings/permissions", { instanceId: id })).then(result => {
       if (!alive() || ownerKey(id) !== identity || reading.get(id) !== operation) return;
+      readErrors.delete(id);
       changed = receive(id, result, force) || changed;
     }).catch(error => {
-      if (!alive()) return;
+      if (!alive() || ownerKey(id) !== identity || reading.get(id) !== operation) return;
       const record = records.get(id);
       if (error.name === "AbortError") return;
       if (record) { record.message = error.message; record.needsRead = true; }
+      else readErrors.set(id, error.message);
       if (selected === id) status.textContent = error.message;
     }).finally(() => {
       if (reading.get(id) !== operation) return;
       reading.delete(id);
       if (alive() && selected === id) {
-        if (changed) render();
+        if (changed || !records.has(id)) render();
         else syncButtons();
       }
     });

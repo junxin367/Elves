@@ -2,7 +2,7 @@
 // 主体按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体与常规设置 → 记忆 → 高级选项」分组，
 // 本机端在 API 接入行提供独立 API 设置页入口，远程网页/PWA/Android 隐藏且后端拒绝。
 import { createBadge } from "../../ui/badge.js";
-import { createButton } from "../../ui/button.js";
+import { createButton, setButtonLoading } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
@@ -22,7 +22,8 @@ import { loadSessionInstances, setInstanceDisplay } from "../session/instance-ca
 import { invalidateModelSettings, selectedEffort, setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
-  cachedInstanceSettings, instanceSettingsIdentity, invalidateInstanceSettings, readInstanceSettings, storeInstanceSettings
+  cachedInstanceSettings, hydratePersistedInstanceSettings, instanceSettingsIdentity,
+  invalidateInstanceSettings, readInstanceSettings, storeInstanceSettings
 } from "./instance-settings-cache.js";
 import { mountInstanceApiSettings } from "./instance-api-settings.js";
 import { notice } from "../../ui/notice.js";
@@ -140,7 +141,7 @@ const apiValue = value => value === "" ? null : value === "true" ? true : value 
 export function mountInstanceSettingsPage({ page, section: name, getSelectedInstance = () => "",
   setSelectedInstance = () => {}, apiTitleElement = null, onApiSettingsChange = () => {} }) {
   const scope = privateInputScope(session);
-  let disposed = false, selected = "", record = null, detecting = false, loading = false, saving = false, needsRead = false;
+  let disposed = false, selected = "", record = null, detecting = false, loading = false, manualReloading = false, saving = false, needsRead = false;
   let resettingMemories = false, emailRevealed = false;
   let savingHidden = false, pendingHidden = null, queuedHidden = null, recordIdentity = "", promptEditor = null;
   let generation = 0, message = "", externalRefresh = false, inventoryQuery = "";
@@ -160,8 +161,23 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const promptReadable = () => alive() && connected && !!record
     && recordIdentity === instanceSettingsIdentity(selected, name);
   function retireRead() {
-    generation++; loading = false;
+    generation++; loading = false; manualReloading = false;
     return generation;
+  }
+  function skelLine(kind, width) {
+    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
+    if (node.style) node.style.width = width;
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+  function skelBox(width, height, extra = "") {
+    const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
+    if (node.style) {
+      node.style.width = width;
+      if (height) node.style.height = height;
+    }
+    node.setAttribute("aria-hidden", "true");
+    return node;
   }
 
   // 主视图容器与本机独立 API 设置页容器互斥显示，避免破坏外层设置页滚动与页签结构。
@@ -178,27 +194,35 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   targetRow.append(element("span", "", "会话实例"), instances); head.append(targetRow);
   const display = switchControl("显示此实例", false);
   const identityRow = element("div", "appearance-field instance-identity-row");
+  const identityLabel = element("span", "instance-identity-label", "接入方式");
   const identityValue = element("div", "instance-identity-value");
   if (name === "general") {
     const row = element("label", "appearance-field");
     row.append(fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。"), display);
     head.append(row);
     // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址。
-    identityRow.append(element("span", "instance-identity-label", "接入方式"), identityValue);
+    identityRow.append(identityLabel, identityValue);
     identityRow.hidden = true;
     head.append(identityRow);
   }
-  const content = element("div", "instance-settings-content");
+  const contentHost = element("div", "ui-revalidating-host instance-settings-content-host");
+  const revalidatingBar = element("div", "ui-revalidating-bar");
+  revalidatingBar.setAttribute("aria-hidden", "true");
+  const content = element("div", "instance-settings-content ui-revalidating-body");
+  contentHost.append(revalidatingBar, content);
   const status = element("p", "appearance-hint instance-settings-status");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-  // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮。
-  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "secondary", onClick: () => void refresh(true) });
+  // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮并支持锁宽 Loading。
+  const reload = createButton({
+    label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "secondary",
+    supportLoading: true, onClick: () => void refresh(true)
+  });
   const actions = element("div", "appearance-action-buttons instance-settings-actions");
   actions.append(reload);
   const footer = element("div", "settings-page-footer instance-settings-footer");
   footer.append(status, actions);
   // 用户要求设置页移除“重新检测实例”按钮；实例目录仍由进入设置及服务状态变化自动检测，当前配置保留“重新读取”。
-  mainView.append(head, content, footer);
+  mainView.append(head, contentHost, footer);
   page.append(mainView, apiView);
 
   // 用户要求所有会话实例统一提供「显示模型」且改用多选菜单，避免长开关列表占用页面；
@@ -268,6 +292,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           apiReturnFocus.focus({ preventScroll: true });
         }
         apiReturnFocus = null;
+        // API 子页打开期间若收到跨端设置更新，返回主页后立即补发核对，避免主页控件静默锁死。
+        if (alive() && (externalRefresh || cachedInstanceSettings(selected, name)?.blocked)) {
+          externalRefresh = false;
+          void read();
+        }
       },
       onSaved() {
         apiSettingsView = null;
@@ -296,11 +325,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (name !== "general") return;
     const connection = record?.connection;
     if (!connection) {
+      // 无缓存首次加载时保留 3 行顶部卡片高度，整行纯骨架占位（绝不在同一行混搭实字“接入方式”与骨架条）。
+      if (!record && (loading || detecting) && !message) {
+        identityRow.hidden = false;
+        identityLabel.replaceChildren(skelLine("title", "60px"));
+        identityValue.replaceChildren(skelBox("138px", "14px"), skelBox("42px", "20px", "ui-skel--pill"));
+        return;
+      }
       identityRow.hidden = true;
+      identityLabel.textContent = "接入方式";
       identityValue.replaceChildren();
       return;
     }
     identityRow.hidden = false;
+    identityLabel.textContent = "接入方式";
     identityValue.replaceChildren();
     // 用户明确要求：Antigravity 不支持 API 模式接入与设置，固定按账号模式展示，仅 Codex 与 Claude 支持 API 模式。
     if (record.backend !== "antigravity" && connection.mode === "api") {
@@ -348,8 +386,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   function sync() {
     instances.disabled = !alive() || detecting || saving || resettingMemories
       || !availableSessionInstances().length;
-    reload.disabled = !alive() || detecting || saving || resettingMemories || loading
+    const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading
       || !session || !connected || !currentInstance() || !!currentInstance().error;
+    // 手动重新读取且已有内容时保留原卡片不清空，按钮原位锁宽转圈并展示顶部 2px 扫描进度线；
+    // 无缓存首读骨架期仅禁用按钮，避免与骨架屏双重加载动画叠加。
+    const showManualReload = manualReloading && loading && !!record;
+    setButtonLoading(reload, showManualReload, { busyLabel: "正在重新读取", disabled: reloadDisabled });
+    contentHost.classList?.toggle?.("is-revalidating", showManualReload);
+    contentHost.setAttribute("aria-busy", String(Boolean(loading || detecting)));
     // 显示开关来自服务端共享偏好，不等待原生配置读取；实例检测或保存期间仍锁定目标。
     // 统一经 setSwitchState 同步 checked / indeterminate / disabled 与 role / aria-checked。
     setSwitchState(display, {
@@ -358,10 +402,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       disabled: !alive() || detecting || saving || resettingMemories || !currentInstance()
         || !connected || !sharedSettingsWritable(session),
     });
-    // 用户要求已有配置在后台核对时继续显示，不再反复进入整页读取状态；首次无缓存时才显示读取提示。
-    status.textContent = detecting ? "正在检测会话实例…"
-      : loading && !record ? "正在读取实例设置…"
-      : resettingMemories ? "正在删除 Codex 记忆…"
+    // 用户要求：已有零跳动骨架、持久化缓存静默更新或锁宽重读按钮时，底栏不再重复显示“正在读取实例设置…”文案；
+    // 仅保留明确的业务状态反馈（保存、删除记忆、只读提示与错误说明）。
+    status.textContent = resettingMemories ? "正在删除 Codex 记忆…"
       : saving ? "正在保存…"
       : message;
     const canWrite = writable();
@@ -946,6 +989,58 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       appendExtraOptionRow(groups.get(option.group), option);
     }
   }
+  function renderSkeleton() {
+    // 遵循 DESIGN.md 第 28/101/102 条与用户要求：无缓存首次读取时渲染与真实卡片 1:1 等高的整行纯骨架（绝不同行混搭实字与骨架），
+    // 且底栏不再重复显示“正在读取实例设置…”。
+    const appendSkeletonCard = (titleWidth, rows) => {
+      const group = element("section", "appearance-section instance-settings-skeleton");
+      group.setAttribute("aria-hidden", "true");
+      if (titleWidth) {
+        const heading = element("h4");
+        heading.append(skelLine("sm", titleWidth));
+        group.append(heading);
+      }
+      const card = element("div", "appearance-card");
+      for (const spec of rows) {
+        const row = element("div", spec.rowClass ? `appearance-field ${spec.rowClass}` : "appearance-field");
+        const copy = element("span", "appearance-field-copy");
+        copy.append(skelLine("title", spec.title));
+        if (spec.sub) copy.append(skelLine("sub", spec.sub));
+        const right = spec.kind === "switch"
+          ? skelBox("34px", "20px", "ui-skel--switch")
+          : spec.kind === "readonly"
+            ? (() => { const wrap = element("span", "instance-setting-readonly-value"); wrap.append(skelBox(spec.ctrl || "48px", "14px")); return wrap; })()
+            : skelBox(spec.ctrl || "120px", "", "ui-skel--ctrl");
+        row.append(copy, right);
+        card.append(row);
+      }
+      group.append(card);
+      content.append(group);
+    };
+    if (name === "general" || name === "models") {
+      appendSkeletonCard("58px", [
+        { title: "140px", sub: "220px", ctrl: "210px", rowClass: "instance-model-visibility-row" },
+      ]);
+      appendSkeletonCard("72px", [
+        { title: "86px", sub: "148px", ctrl: "116px" },
+        { title: "96px", sub: "178px", ctrl: "100px" },
+        { title: "72px", sub: "130px", kind: "readonly", ctrl: "46px" },
+      ]);
+      return;
+    }
+    if (["skills", "mcp"].includes(name)) {
+      const searchSkel = element("div", "instance-settings-search-skeleton");
+      searchSkel.setAttribute("aria-hidden", "true");
+      searchSkel.append(skelBox("240px", "", "ui-skel--ctrl"));
+      content.append(searchSkel);
+    }
+    appendSkeletonCard(["skills", "mcp"].includes(name) ? "" : "76px", [
+      { title: "140px", sub: "208px", kind: "switch" },
+      { title: "175px", sub: "240px", kind: "switch" },
+      { title: "130px", sub: "198px", kind: "switch" },
+      { title: "155px", sub: "224px", kind: "switch" },
+    ]);
+  }
   function render() {
     content.replaceChildren(); controls.clear(); inventoryControls.clear(); promptControls.clear();
     renderIdentity();
@@ -981,6 +1076,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         renderExtraSettings({});
       }
       if (record.readOnly || session?.readOnly) message ||= record.readOnlyReason || "当前为只读访问";
+    } else if ((loading || detecting) && !message) {
+      renderSkeleton();
     }
     sync();
     if (activePopup?.trigger === visibilityTrigger) {
@@ -1150,25 +1247,69 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       return;
     }
     // 缓存显示与请求生命周期分开；切页或关窗只撤销页面接收，其他入口可继续复用同一在途读取。
-    loading = true; message = "";
-    if (record !== previous) render(); else sync();
+    loading = true; manualReloading = Boolean(force && record); message = "";
+    // 立即发起后端核对请求；若内存中无缓存且本地持久缓存可用，并行快速回填持久化展示快照（优先秒开缓存、静默更新），
+    // 未命中持久缓存时才渲染 1:1 等高骨架屏兜底。
+    const requestPromise = readInstanceSettings(id, name, { force, background: !!record
+      || page.closest?.(".appearance-settings-page")?.hidden === true });
+    // 先挂载静默 catch，避免持久化缓存 60ms 竞态等待期间后端快失败触发未处理拒绝告警。
+    requestPromise.catch(() => {});
+    let showingSkeleton = false;
+    if (record) {
+      if (record !== previous) render(); else sync();
+    } else if (!force && typeof readCache?.get === "function") {
+      // 进入异步持久化读取竞态前先同步顶部「显示此实例」开关与按钮，防止 60ms 窗口内仍显示上一个实例状态并误操作新实例。
+      sync();
+      const hydrateAbort = new AbortController();
+      let persisted = null;
+      let timer = null;
+      try {
+        // 将已发出的实时请求一并纳入竞速：若本机后端先返回，直接落入实时结果而不再被慢 IDB 拖满 60ms 闪出一帧骨架。
+        persisted = await Promise.race([
+          hydratePersistedInstanceSettings(id, name, {
+            signal: hydrateAbort.signal,
+            validate: value => checkedResult(value, id),
+          }),
+          requestPromise.then(() => ({ liveSettled: true }), () => ({ liveSettled: true })),
+          new Promise(resolve => { timer = setTimeout(() => resolve(null), 60); }),
+        ]);
+      } finally {
+        if (timer != null) clearTimeout(timer);
+        hydrateAbort.abort();
+      }
+      if (!alive() || selected !== id || generation !== version) return;
+      if (persisted?.liveSettled) {
+        showingSkeleton = false;
+      } else if (persisted?.value) {
+        record = persisted.value;
+        needsRead = persisted.blocked === true;
+        showingSkeleton = false;
+        render();
+      } else {
+        showingSkeleton = true;
+        render();
+      }
+    } else {
+      showingSkeleton = true;
+      render();
+    }
     let changed = false;
     try {
-      const result = await readInstanceSettings(id, name, { force, background: !!record
-        || page.closest?.(".appearance-settings-page")?.hidden === true });
+      const result = await requestPromise;
       if (!alive() || selected !== id || generation !== version) return;
-      changed = record !== result;
+      changed = record !== result || showingSkeleton;
       record = checkedResult(result, id);
       recordIdentity = instanceSettingsIdentity(id, name);
       needsRead = false;
     } catch (error) {
       if (alive() && selected === id && generation === version && error.name !== "AbortError") {
         needsRead = true;
+        changed = showingSkeleton;
         message = record ? `后台核对失败，保留上次设置；重新读取后可继续修改。${error.message}` : error.message;
       }
     } finally {
       if (alive() && selected === id && generation === version) {
-        loading = false;
+        loading = false; manualReloading = false;
         if (changed) render(); else sync();
         if (externalRefresh) { externalRefresh = false; void read(); }
       }
@@ -1279,7 +1420,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     // 重新检测开始即撤销旧读取和写入口；迟到的旧回包不能盖掉“实例不可用”，也不能恢复旧控件。
     const version = retireRead();
     // 已检测的目录可直接准备目标；重新检测才等待环境扫描，避免每次切回设置都重复启动检测。
-    detecting = force || !sessionInstances.length; message = ""; sync();
+    detecting = force || !sessionInstances.length; message = "";
+    if (detecting && !record) render(); else sync();
     if (!session || !connected) {
       detecting = false; record = null; message = "连接远程服务后可读取实例设置。"; render(); return;
     }

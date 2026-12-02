@@ -1,5 +1,8 @@
-// 用户要求实例设置先展示已确认内容、后台更新；只在内存中按授权与真实实例复用，不持久保存原生配置。
+// 用户要求实例设置优先展示缓存数据并后台静默更新：
+// 内存保留 60 秒热缓存；非敏感只读展示快照（general / skills / mcp / hooks）按授权与真实实例身份指纹存入 readCache 持久缓存，
+// 命中持久快照时立即展示并后台静默核对（核对确认前保持 blocked 只读锁写，绝不拿旧版本误写或持久保存 API Key 等凭据）。
 import { nativeConnectionVersion, session } from "../../core/state.js";
+import { readCache } from "../../core/stores.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
@@ -8,12 +11,64 @@ import { sharedSettingsState, subscribeSharedSettings } from "./shared-state.js"
 
 // 与原生能力检查的 60 秒窗口一致；命中、失败和重新展示都不能延长原采集时间。
 const settingsFreshMs = 60000;
+const persistedSettingsSections = new Set(["general", "skills", "mcp", "hooks"]);
+const persistedSettingsMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const settingsEntries = new Map();
 let settingsOwner = "";
 let settingsEnvironmentSnapshot = null, settingsEnvironmentRequest = null;
 function settingsCacheOwner() {
   const scope = privateInputScope(session);
   return scope ? JSON.stringify([scope, sharedSettingsState.epoch, nativeConnectionVersion, !!session.readOnly]) : "";
+}
+function persistedSettingsKey(id, section) {
+  if (!persistedSettingsSections.has(section)) return "";
+  const instance = availableSessionInstances().find(instance => instance.id === id);
+  if (!instance || instance.error) return "";
+  return JSON.stringify([id, section, instance.backend, instance.environmentId,
+    instance.distribution, instance.user, instance.home, instance.executable]);
+}
+function persistSettingsSnapshot(id, section, value) {
+  const scope = privateInputScope(session);
+  const key = persistedSettingsKey(id, section);
+  if (!scope || !key || typeof readCache?.put !== "function") return;
+  try {
+    void readCache.put(scope, "instance-settings", key, value, { maxAge: persistedSettingsMaxAgeMs }).catch(() => {});
+  } catch {}
+}
+export async function hydratePersistedInstanceSettings(id, section, { signal = null, validate = null } = {}) {
+  const scope = privateInputScope(session);
+  const key = persistedSettingsKey(id, section);
+  const entry = settingsEntry(id, section);
+  if (!scope || !key || !entry || signal?.aborted || typeof readCache?.get !== "function") return null;
+  if (entry.value) return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
+  const owner = settingsOwner, entryKey = settingsEntryKey(id, section);
+  let snapshot = null;
+  try { snapshot = await readCache.get(scope, "instance-settings", key); } catch { return null; }
+  if (signal?.aborted || !snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  if (owner !== settingsCacheOwner() || settingsEntryKey(id, section) !== entryKey || settingsEntries.get(entryKey) !== entry) return null;
+  // 若并发的实时接口已经先返回，绝不用持久化旧快照倒退覆盖。
+  if (entry.value) return { value: entry.value, blocked: entry.blocked, fresh: !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs };
+  const instance = availableSessionInstances().find(item => item.id === id);
+  const removeCorrupt = () => {
+    try { void readCache.remove?.(scope, "instance-settings", key)?.catch?.(() => {}); } catch {}
+  };
+  if (!instance || snapshot.instanceId !== id || snapshot.backend !== instance.backend
+      || typeof snapshot.revision !== "string" || typeof snapshot.preferenceRevision !== "string"
+      || !snapshot.settings || typeof snapshot.settings !== "object" || Array.isArray(snapshot.settings)) {
+    removeCorrupt();
+    return null;
+  }
+  if (typeof validate === "function") {
+    try { snapshot = validate(snapshot); }
+    catch { removeCorrupt(); return null; }
+  }
+  entry.value = snapshot;
+  entry.signature = settingsSignature(snapshot);
+  entry.loadedAt = 0;
+  // 持久快照仅用于首屏无闪现展示；未经本次连接核对前必须保持 stale/blocked，防止旧 revision 误写。
+  entry.stale = true;
+  entry.blocked = true;
+  return { value: entry.value, blocked: true, fresh: false, persisted: true };
 }
 function settingsEntryKey(id, section) {
   const owner = settingsCacheOwner();
@@ -59,7 +114,10 @@ function rememberSettingsEntry(entry, value, confirmedRead = false) {
     && change.revision >= 0 && value.settingsEpoch === change.epoch && value.instanceRevision >= change.revision);
   // 保存回包之前若已收到更晚变更，不能用较早回执把缓存重新标新；随后读取仍须核对该实例。
   Object.assign(entry, { signature, loadedAt: Date.now(), stale: outdated, blocked: outdated });
-  if (!outdated) entry.requiredChange = null;
+  if (!outdated) {
+    entry.requiredChange = null;
+    persistSettingsSnapshot(entry.id, entry.section, entry.value);
+  }
   return entry.value;
 }
 export function instanceSettingsIdentity(id, section) {

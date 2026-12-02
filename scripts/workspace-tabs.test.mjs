@@ -1300,7 +1300,10 @@ test("任务详情保留完整原名，元数据按状态、耗时、开始时�
 test("任务详情停止在途与已受理保持原生执行状态，重复点击不重发，原生终态接替右侧按钮", async () => {
   const h = taskHarness(); let finish; h.stopper = () => new Promise(resolve => { finish = resolve; }); await h.start();
   const action = h.find("task-stop"); action.emit("click");
-  assert.equal(action.textContent, "请求中…"); assert.equal(action.disabled, true);
+  // 停止请求在途使用锁宽 Loading：保留“停止任务”原宽度并通过 aria-busy / aria-label 表达“正在请求停止”，不再切换为“请求中…”引起横向抖动。
+  assert.equal(action.textContent, "停止任务"); assert.equal(action.disabled, true);
+  assert.equal(action.getAttribute("aria-busy"), "true");
+  assert.equal(action.getAttribute("aria-label"), "正在请求停止");
   assert.equal(h.find("task-state").textContent, "执行中"); action.emit("click"); assert.equal(h.stops.length, 1);
   finish({ ok: true, threadId: "thread-a", taskId: "task-a", status: "requested" }); await settleTask();
   assert.equal(action.textContent, "已请求停止"); assert.equal(action.disabled, true); assert.equal(action.hidden, false);
@@ -2357,4 +2360,66 @@ test("文件页视频保留页内直接播放，禁用原生全屏并在点击�
   assert.match(styleCss, /\.file-video-poster\{position:absolute;inset:0;/);
   assert.match(styleCss, /\.file-video-overlay-play\[hidden\]\{display:none\}/);
   assert.match(styleCss, /\.file-video-controls\{position:absolute;inset:auto 0 0 0;/);
+});
+
+test("任务记录与详情首次读取渲染等高纯骨架且不显示重复提示，已有记录静默刷新仅亮标题微旋转环", async () => {
+  // 1) 任务记录列表：首读渲染 4 张独立类名纯骨架卡，.task-view-note 为空且隐藏；二次静默刷新保留既有按钮节点并点亮标题微旋转环
+  let resolveList1, resolveList2;
+  let listCalls = 0;
+  const listH = taskHarness({ detail: false });
+  listH.reader = () => {
+    listCalls += 1;
+    if (listCalls === 1) return new Promise(resolve => { resolveList1 = resolve; });
+    return new Promise(resolve => { resolveList2 = resolve; });
+  };
+  listH.page.setVisible(true);
+  await settleTask();
+  const skeletons = listH.all("task-record-skeleton");
+  assert.equal(skeletons.length, 4, "任务记录冷启动应渲染 4 张等高纯骨架卡");
+  assert.ok(listH.find("task-record-skeleton-title"));
+  assert.ok(listH.find("task-record-skeleton-facts"));
+  assert.equal(listH.find("task-view-note").textContent, "", "已有骨架时不得在顶部插入“正在读取…”");
+  assert.equal(listH.find("task-view-note").hidden, true);
+  assert.equal(listH.find("task-heading-status").classList.contains("is-visible"), false);
+
+  resolveList1({
+    ok: true, threadId: "thread-a",
+    records: [{ id: "rec-1", name: "npm test", status: "completed", startedAtMs: 1000, completedAtMs: 3000, exitCode: 0 }],
+  });
+  await settleTask();
+  assert.equal(listH.all("task-record-skeleton").length, 0);
+  const firstBtn = listH.find("task-record");
+  assert.ok(firstBtn, "真实记录返回后应替换骨架为任务记录按钮");
+
+  // 切隐藏再切回触发静默刷新：原位保留按钮节点且标题右侧亮微旋转环
+  listH.page.setVisible(false);
+  listH.page.setVisible(true);
+  await settleTask();
+  assert.strictEqual(listH.find("task-record"), firstBtn, "已有记录静默刷新不得清空为骨架");
+  assert.equal(listH.find("task-heading-status").classList.contains("is-visible"), true, "静默同步期应点亮标题右侧微旋转环");
+  assert.equal(listH.find("task-view-note").textContent, "");
+  resolveList2({
+    ok: true, threadId: "thread-a",
+    records: [{ id: "rec-1", name: "npm test", status: "completed", startedAtMs: 1000, completedAtMs: 3000, exitCode: 0 }],
+  });
+  await settleTask();
+  assert.equal(listH.find("task-heading-status").classList.contains("is-visible"), false, "静默同步完成后应关闭标题微旋转环");
+  listH.page.dispose();
+
+  // 2) 任务详情：首读显示独立类名 .task-detail-skeleton，隐藏真实 summary/viewer 且不写“正在读取…”
+  let resolveDetail;
+  const detailH = taskHarness({ detail: true });
+  detailH.reader = () => new Promise(resolve => { resolveDetail = resolve; });
+  detailH.page.setVisible(true);
+  await settleTask();
+  assert.equal(detailH.find("task-detail-skeleton").hidden, false, "任务详情首读应展示纯骨架");
+  assert.equal(detailH.find("task-detail-summary").hidden, true);
+  assert.equal(detailH.find("task-detail-viewer").hidden, true);
+  assert.equal(detailH.find("task-view-note").textContent, "", "任务详情首读不得重复显示“正在读取…”");
+  resolveDetail({ ok: true, threadId: "thread-a", taskId: "task-a", task: detailH.row });
+  await settleTask();
+  assert.equal(detailH.find("task-detail-skeleton").hidden, true);
+  assert.equal(detailH.find("task-detail-summary").hidden, false);
+  assert.equal(detailH.find("task-detail-name").textContent, detailH.row.name);
+  detailH.page.dispose();
 });

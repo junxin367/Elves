@@ -366,7 +366,62 @@ export function mountInstanceApiSettings({
   footerActions.append(cancelButton, saveButton);
   footer.append(status, footerActions);
 
-  form.append(nameField, connectionGrid, modelSection, footer);
+  const fieldsWrap = element("div", "instance-api-fields-wrap");
+  fieldsWrap.append(nameField, connectionGrid, modelSection);
+
+  // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取渲染与表单 1:1 等高的整块纯骨架（含标签与表头，不半实半虚），
+  // 并在骨架态与锁宽保存态均不在底栏重复显示“正在读取…/正在保存…”文案。
+  const makeSkelLine = (width, kind = "sm") => {
+    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
+    if (node.style) node.style.width = width;
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  };
+  const makeSkelCtrl = (width = "100%", height = "") => {
+    const node = element("span", "ui-skel ui-skel--ctrl");
+    if (node.style) {
+      node.style.width = width;
+      node.style.display = "block";
+      if (height) node.style.height = height;
+    }
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  };
+  const skeletonForm = element("div", "instance-api-skeleton-form");
+  skeletonForm.setAttribute("aria-hidden", "true");
+  const skelName = element("div", "instance-api-field");
+  const skelNameLabel = element("div", "instance-api-field-label");
+  skelNameLabel.append(makeSkelLine("40px"));
+  const skelNameErr = element("p", "instance-api-field-error is-reserved");
+  skelNameErr.hidden = true;
+  skelName.append(skelNameLabel, makeSkelCtrl(), skelNameErr);
+  const skelConn = element("div", "instance-api-connection-grid");
+  for (const w of ["82px", "56px"]) {
+    const col = element("div", "instance-api-field");
+    const rowLabel = element("div", "instance-api-field-label-row");
+    rowLabel.append(makeSkelLine(w));
+    const colErr = element("p", "instance-api-field-error is-reserved");
+    colErr.hidden = true;
+    col.append(rowLabel, makeSkelCtrl(), colErr);
+    skelConn.append(col);
+  }
+  const skelModelSection = element("section", "instance-api-model-section");
+  const skelModelHead = element("div", "instance-api-heading-skeleton");
+  skelModelHead.append(makeSkelLine("64px"), makeSkelCtrl("76px", "36px"));
+  const skelTable = element("div", "instance-api-skeleton-table");
+  const skelHeaderRow = element("div", "instance-api-skeleton-row");
+  for (const w of ["66px", "76px", "62px"]) skelHeaderRow.append(makeSkelLine(w));
+  skelTable.append(skelHeaderRow);
+  const skeletonRowCount = isClaude ? 4 : 3;
+  for (let i = 0; i < skeletonRowCount; i++) {
+    const r = element("div", "instance-api-skeleton-row");
+    r.append(makeSkelCtrl(), makeSkelCtrl(), makeSkelCtrl());
+    skelTable.append(r);
+  }
+  skelModelSection.append(skelModelHead, skelTable);
+  skeletonForm.append(skelName, skelConn, skelModelSection);
+
+  form.append(skeletonForm, fieldsWrap, footer);
 
   // 遵循 DESIGN.md 第 9.1 节与用户审定的 State Block D+E 融合定稿：初始读取失败时以紧凑错误缺省块替换表单主体并提供重试与返回。
   const retryLoadButton = createButton({
@@ -435,6 +490,9 @@ export function mountInstanceApiSettings({
     const failed = !!loadError && !loading;
     const busy = loading || saving || failed;
     form.hidden = failed;
+    skeletonForm.hidden = !loading;
+    fieldsWrap.hidden = loading;
+    form.setAttribute("aria-busy", String(Boolean(loading || saving)));
     loadErrorState.hidden = !failed;
     loadErrorReason.textContent = loadError;
     loadErrorReason.hidden = !loadError;
@@ -448,7 +506,8 @@ export function mountInstanceApiSettings({
     setButtonLoading(saveButton, saving, { busyLabel: "正在保存", disabled: busy });
     backButton.disabled = cancelButton.disabled = saving;
     for (const control of modelRowsBody.querySelectorAll("input, button")) control.disabled = busy;
-    status.textContent = loading ? "正在读取当前实例 API 设置…" : saving ? "正在保存…" : "";
+    // 骨架屏与锁宽保存按钮均已清晰表达加载状态，底栏不再重复显示“正在读取…/正在保存…”。
+    status.textContent = "";
   }
 
   function knownDefaultContext(modelId) {

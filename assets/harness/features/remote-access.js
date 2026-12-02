@@ -2,7 +2,7 @@
 // 该页面只在 Elves 本机客户端主导航显示，调用本机独占的 /api/desktop/remote-access/{action} 接口；
 // 网页、PWA 与 Android 不显示入口，也不开放管理接口。
 
-import { createButton } from "../ui/button.js";
+import { createButton, setButtonLabel, setButtonLoading } from "../ui/button.js";
 import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
 import { button, element } from "../ui/dom.js";
@@ -221,6 +221,7 @@ export function mountRemoteAccessPage(root) {
   let disposed = false;
   let refreshing = false;
   let busy = false;
+  let activeAction = "";
   let pollTimer = null;
   let pollIntervalMs = 5000;
   let abortController = new AbortController();
@@ -293,9 +294,10 @@ export function mountRemoteAccessPage(root) {
   const webSwitch = createSwitchControl("启用远程会话网页", checked => {
     void toggleWebService(checked);
   });
+  // 遵循 DESIGN.md 第 30/49 条：启用锁宽 Loading，保存期间不切换“处理中…”引起同行开关横向抖动。
   const saveButton = createButton({
     label: "保存并应用", accessibleLabel: "保存并应用远程会话设置", variant: "primary",
-    className: "remote-action-button", onClick: () => void saveServiceSettings(),
+    supportLoading: true, className: "remote-action-button", onClick: () => void saveServiceSettings(),
   });
   serviceActions.append(webSwitch.wrap, saveButton);
   serviceHead.append(serviceCopy, serviceActions);
@@ -484,8 +486,9 @@ export function mountRemoteAccessPage(root) {
     render();
   });
 
+  // 遵循 DESIGN.md 第 30/49 条：远程会话异步操作按钮统一启用锁宽 Loading，避免改字变宽拉扯同行输入框或导致相邻按钮跳位。
   const zrokActionButton = createButton({
-    label: "检查中…", accessibleLabel: "zrok 操作", variant: "secondary",
+    label: "启动公网", accessibleLabel: "zrok 操作", variant: "secondary", supportLoading: true,
     className: "remote-secondary-button", onClick: () => void handleZrokAction(),
   });
   zrokActionButton.setAttribute("aria-describedby", "remote-service-guidance");
@@ -520,7 +523,7 @@ export function mountRemoteAccessPage(root) {
     actions: [zrokUrlCopyButton],
   });
   const zrokTestButton = createButton({
-    label: "测试访问", accessibleLabel: "测试公网访问", variant: "secondary",
+    label: "测试访问", accessibleLabel: "测试公网访问", variant: "secondary", supportLoading: true,
     className: "remote-secondary-button", onClick: () => void testPublicUrl(),
   });
   zrokUrlRow.append(zrokUrlBox, zrokTestButton);
@@ -684,15 +687,15 @@ export function mountRemoteAccessPage(root) {
 
   const primaryButtons = element("div", "remote-primary-buttons");
   const openFrpDirButton = createButton({
-    label: "打开服务端目录", accessibleLabel: "打开 frp 程序目录", icon: "folderClosed", variant: "secondary",
+    label: "打开服务端目录", accessibleLabel: "打开 frp 程序目录", icon: "folderClosed", variant: "secondary", supportLoading: true,
     className: "remote-secondary-button", onClick: () => void openProgramDirectory(),
   });
   const primaryTestButton = createButton({
-    label: "保存并测试", accessibleLabel: "保存并测试主入口", variant: "secondary",
+    label: "保存并测试", accessibleLabel: "保存并测试主入口", variant: "secondary", supportLoading: true,
     className: "remote-secondary-button", onClick: () => void executePrimary("test"),
   });
   const primaryApplyButton = createButton({
-    label: "应用为主链路", accessibleLabel: "应用为主链路", variant: "primary",
+    label: "应用为主链路", accessibleLabel: "应用为主链路", variant: "primary", supportLoading: true,
     className: "remote-action-button", onClick: () => void executePrimary("apply"),
   });
   primaryButtons.append(openFrpDirButton, primaryTestButton, primaryApplyButton);
@@ -723,7 +726,7 @@ export function mountRemoteAccessPage(root) {
     onCopy: value => copyValue(value)
   });
   const ngrokSaveButton = createButton({
-    label: "保存并测试", accessibleLabel: "保存并测试 ngrok Token", variant: "secondary",
+    label: "保存并测试", accessibleLabel: "保存并测试 ngrok Token", variant: "secondary", supportLoading: true,
     className: "remote-secondary-button", onClick: () => void saveNgrokToken(),
   });
   ngrokRow.append(ngrokTokenControl.wrap, ngrokSaveButton);
@@ -832,8 +835,9 @@ export function mountRemoteAccessPage(root) {
     pollTimer = window.setInterval(() => void refresh(), pollIntervalMs);
   }
 
-  const run = async operation => {
+  const run = async (operation, actionKey = "") => {
     busy = true;
+    activeAction = actionKey;
     setStatusMessage("");
     render();
     try {
@@ -847,6 +851,7 @@ export function mountRemoteAccessPage(root) {
     } finally {
       if (!disposed) {
         busy = false;
+        activeAction = "";
         render();
       }
     }
@@ -994,14 +999,14 @@ export function mountRemoteAccessPage(root) {
   };
 
   const saveServiceSettings = async () => {
-    await run(() => commitRemoteAccessSettings({ ...settings }));
+    await run(() => commitRemoteAccessSettings({ ...settings }), "saveService");
   };
 
   const toggleNgrok = async checked => {
     await run(() => {
       const next = { ...settings, ngrokEnabled: Boolean(checked) };
       return commitRemoteAccessSettings(next, next.ngrokEnabled ? "ngrok 第二线路已启用。" : "ngrok 第二线路已停用，Token 已保留。");
-    });
+    }, "toggleNgrok");
   };
 
   const handleZrokAction = async () => {
@@ -1049,7 +1054,7 @@ export function mountRemoteAccessPage(root) {
       notice(result.primary?.provider === "frp"
         ? "zrok 绑定已保存，可验证并应用为主链路。"
         : result.zrok?.state === "ready" ? "zrok 固定公网已启动。" : "zrok 固定公网正在启动并验证访问。");
-    });
+    }, "zrokAction");
   };
 
   const testPublicUrl = async () => {
@@ -1061,7 +1066,7 @@ export function mountRemoteAccessPage(root) {
       if (disposed) return;
       if (result?.status !== "ok") throw new Error(result?.message || "公网访问验证失败，请检查网络连接后重试。");
       notice(result.message || "公网访问验证通过。");
-    });
+    }, "zrokTest");
   };
 
   const preparePrimaryAction = async provider => {
@@ -1163,7 +1168,7 @@ export function mountRemoteAccessPage(root) {
       ngrokTokenControl.setVisible(false);
       await refresh();
       if (!disposed) notice(result.message || "ngrok Token 已保存并通过测试。");
-    });
+    }, "ngrokSave");
   };
 
   const generateAccessKey = async () => {
@@ -1245,8 +1250,8 @@ export function mountRemoteAccessPage(root) {
     // 1. 远程会话网页
     refreshButton.disabled = refreshing;
     webSwitch.setState(settings.enabled, busy, "已启用", "已停用");
-    saveButton.disabled = busy;
-    saveButton.textContent = busy ? "处理中…" : "保存并应用";
+    setButtonLabel(saveButton, "保存并应用");
+    setButtonLoading(saveButton, activeAction === "saveService", { busyLabel: "正在保存并应用", disabled: busy });
 
     serviceError.textContent = status?.error || "";
     serviceError.hidden = !status?.error;
@@ -1341,18 +1346,23 @@ export function mountRemoteAccessPage(root) {
     fixedNameInput.disabled = busy || zrokTransitioning;
 
     const zrokActionLabel = !zrok
-      ? "检查中…"
+      ? "启动公网"
       : !zrok.installed
         ? "下载程序"
         : isEmail
           ? "注册公网"
           : primary?.provider === "frp" ? "保存绑定" : "启动公网";
-    zrokActionButton.textContent = busy ? "处理中…" : zrokActionLabel;
-    zrokActionButton.disabled = busy
+    setButtonLabel(zrokActionButton, zrokActionLabel);
+    const zrokActionDisabled = busy
       || !zrok
       || zrokTransitioning
       || (zrok.installed && isToken && (!settings.enabled || !fixedNameValid))
       || (zrok.installed && !zrokTrimmed && (!settings.enabled || !zrok.bound || !zrok.fixedName || zrok.running));
+    // 仅在自身动作执行中或首次状态探测中转圈：本机服务报错（refreshing=false 且 !zrok）仅禁用，不死转圈；也不随其他无关操作串台转圈。
+    setButtonLoading(zrokActionButton, activeAction === "zrokAction" || (refreshing && !zrok), {
+      busyLabel: !zrok ? "检查中…" : "处理中…",
+      disabled: zrokActionDisabled,
+    });
 
     serviceGuidanceEl.textContent = !settings.enabled
       ? "请先启用上方「远程会话网页」，等待会话服务就绪后启动公网。"
@@ -1366,8 +1376,8 @@ export function mountRemoteAccessPage(root) {
     zrokUrlInput.value = publicUrl;
     zrokUrlInput.placeholder = zrokTransitioning ? "正在准备 zrok 固定公网地址…" : "绑定并启动后显示固定公网地址";
     zrokUrlCopyButton.disabled = !publicUrl;
-    zrokTestButton.disabled = busy || !settings.enabled || !publicUrl || !zrok?.running;
-    zrokTestButton.textContent = busy ? "处理中…" : "测试访问";
+    setButtonLabel(zrokTestButton, "测试访问");
+    setButtonLoading(zrokTestButton, activeAction === "zrokTest", { busyLabel: "正在测试访问", disabled: busy || !settings.enabled || !publicUrl || !zrok?.running });
 
     const showZrokError = !primary && ["connecting", "retry_wait", "error"].includes(zrok?.state || "") && Boolean(zrok?.error);
     zrokErrorEl.hidden = !showZrokError;
@@ -1452,16 +1462,20 @@ export function mountRemoteAccessPage(root) {
       }
 
       openFrpDirButton.hidden = editingPrimary !== "frp";
-      openFrpDirButton.disabled = openingDirectory;
-      openFrpDirButton.replaceChildren(icon("folderClosed"), document.createTextNode(openingDirectory ? "正在打开…" : "打开服务端目录"));
+      setButtonLabel(openFrpDirButton, "打开服务端目录");
+      setButtonLoading(openFrpDirButton, openingDirectory, { busyLabel: "正在打开…", disabled: openingDirectory });
 
-      primaryTestButton.disabled = primaryPending || (!settings.enabled && editingPrimary !== "frp");
-      primaryTestButton.textContent = frpDownloading ? "下载中…" : primaryOperation === "test" ? "正在处理…" : settings.enabled ? "保存并测试" : "保存配置";
+      setButtonLabel(primaryTestButton, settings.enabled ? "保存并测试" : "保存配置");
+      setButtonLoading(primaryTestButton, primaryOperation === "test" || (frpDownloading && primaryOperation !== "apply"), {
+        busyLabel: frpDownloading ? "下载中…" : "正在处理…",
+        disabled: primaryPending || (!settings.enabled && editingPrimary !== "frp"),
+      });
 
-      primaryApplyButton.disabled = primaryPending || !webReady || currentApplied || (editingPrimary === "frp" && !computedOrigin);
-      primaryApplyButton.textContent = primaryOperation === "apply"
-        ? "正在切换…"
-        : currentApplied ? "当前主链路" : settings.enabled ? "应用为主链路" : "保存为主链路";
+      setButtonLabel(primaryApplyButton, currentApplied ? "当前主链路" : settings.enabled ? "应用为主链路" : "保存为主链路");
+      setButtonLoading(primaryApplyButton, primaryOperation === "apply", {
+        busyLabel: "正在切换…",
+        disabled: primaryPending || !webReady || currentApplied || (editingPrimary === "frp" && !computedOrigin),
+      });
     }
 
     // ngrok 第二线路
@@ -1474,8 +1488,8 @@ export function mountRemoteAccessPage(root) {
       ngrokTokenControl.setPlaceholder(ngrokTokenConfigured
         ? loadedNgrokToken ? "输入新 Token 替换" : "已保存 Token 无法读取，请重新输入并保存"
         : "输入 ngrok Token");
-      ngrokSaveButton.disabled = busy || !settings.enabled || !settings.ngrokEnabled || !ngrokToken.trim();
-      ngrokSaveButton.textContent = busy ? "处理中…" : "保存并测试";
+      setButtonLabel(ngrokSaveButton, "保存并测试");
+      setButtonLoading(ngrokSaveButton, activeAction === "ngrokSave", { busyLabel: "正在保存并测试", disabled: busy || !settings.enabled || !settings.ngrokEnabled || !ngrokToken.trim() });
       ngrokHint.textContent = !settings.enabled
         ? "远程会话网页未启用，第二线路将在网页服务启动后连接。"
         : status?.ngrok?.state === "ready"

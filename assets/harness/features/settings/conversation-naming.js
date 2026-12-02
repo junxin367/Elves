@@ -1,5 +1,5 @@
 // 用户要求所有实例共用一组命名实例与模型；配置由服务保存，页面草稿按授权隔离。
-import { createButton } from "../../ui/button.js";
+import { createButton, setButtonLoading } from "../../ui/button.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createUnitInput } from "../../ui/input.js";
@@ -30,7 +30,7 @@ export function receiveConversationNaming(value) {
 export function mountConversationNaming(page) {
   page.classList.add("instance-settings-content");
   const scope = privateInputScope(session);
-  let disposed = false, loading = false, saving = false, defaults = null, base = null, draft = null;
+  let disposed = false, loading = false, manualReloading = false, saving = false, defaults = null, base = null, draft = null;
   let defaultsOwner = "", promptEditor = null;
   let revision = -1, epoch = "", generation = 0, loadedModels = [], catalogOwner = "", showing = null, modelReading = null;
   const alive = () => !disposed && page.isConnected && privateInputScope(session) === scope;
@@ -103,8 +103,8 @@ export function mountConversationNaming(page) {
   // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；
   // 同时移除设置页中的“上次自动命名失败”提示条（命名失败仅通过全局 Toast 与会话重命名入口处理）。
   const actions = element("div", "appearance-action-buttons");
-  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "secondary", onClick: () => void show(true) });
-  const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", onClick: () => void persist() });
+  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "secondary", supportLoading: true, onClick: () => void show(true) });
+  const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", supportLoading: true, onClick: () => void persist() });
   actions.append(reload, save);
   const footer = element("div", "settings-page-footer conversation-naming-footer");
   footer.append(status, actions);
@@ -122,8 +122,10 @@ export function mountConversationNaming(page) {
     interval.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
     characters.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
     thresholds.setAttribute("aria-disabled", String(!draft?.enabled || !draft?.refreshEnabled));
-    save.disabled = !canWrite || draft?.enabled && !catalogReady() || !dirty();
-    reload.disabled = saving || loading || !alive();
+    const saveDisabled = !canWrite || draft?.enabled && !catalogReady() || !dirty();
+    setButtonLoading(save, saving, { busyLabel: "正在保存会话命名设置", disabled: saveDisabled });
+    const reloading = Boolean(loading || manualReloading);
+    setButtonLoading(reload, reloading && !!draft, { busyLabel: "正在重新读取", disabled: saving || reloading || Boolean(showing) || !alive() });
     if (promptEditor) alive() ? promptEditor.sync() : promptEditor.close();
   }
   function restore() {
@@ -198,13 +200,14 @@ export function mountConversationNaming(page) {
         ? `${current.displayName || draft.model}（已隐藏，保留当前配置）`
         : `${draft.model}（请核对可用状态）`, disabled: true });
     }
-    if (!draft?.model || !choices.length) choices.unshift({ value: "", label: loading ? "正在读取命名模型…" : "请选择命名模型" });
+    if (!draft?.model || !choices.length) choices.unshift({ value: "", label: "请选择命名模型" });
     setSelectOptions(models, choices, draft?.model || "");
   }
   async function readNamingModels(force = false) {
     const id = draft?.instanceId, owner = namingModelCache.identity(id);
-    if (modelReading?.owner === owner && !force) return modelReading.promise;
+    if (modelReading?.owner === owner && modelReading.version === generation && !force) return modelReading.promise;
     const version = ++generation, cached = namingModelCache.peek(id);
+    modelReading = null;
     const changed = catalogOwner !== owner || cached && loadedModels !== cached.value.data;
     // 用户要求切回命名页先保留已有模型，只有切换实际实例时清除另一实例的目录。
     if (catalogOwner !== owner) loadedModels = cached?.value.data || [];
@@ -213,7 +216,7 @@ export function mountConversationNaming(page) {
     if (changed) renderModels();
     if (!force && cached?.fresh) { loading = false; sync(); return; }
     loading = true; sync();
-    const request = { owner, promise: null };
+    const request = { owner, version, promise: null };
     modelReading = request;
     request.promise = (async () => {
       try {
@@ -238,13 +241,17 @@ export function mountConversationNaming(page) {
   }
   async function show(force = false) {
     if (!alive() || saving) return;
-    if (showing && !force) return showing;
+    if (showing) {
+      if (!force) return showing;
+      if (manualReloading) return showing;
+    }
     if (force && dirty() && !await confirmAction("重新读取会话命名设置", "当前未保存的修改将被服务端设置替换。", "重新读取")) return;
-    if (!alive()) return;
+    if (!alive() || (force && manualReloading)) return;
     if (!supported()) { status.textContent = "当前服务尚未支持会话命名，请更新服务后设置。"; sync(); return; }
     status.textContent = "";
     // 共享配置已经就绪即可显示表单；默认提示词和目录并行准备，重复进入复用同一份请求。
     if (!draft || force || !dirty()) restore();
+    if (force) { manualReloading = true; sync(); }
     const operation = (async () => {
       try {
         const preloaded = availableSessionInstances().some(instance => instance.id === draft.instanceId && instance.ready && !instance.error)
@@ -261,9 +268,16 @@ export function mountConversationNaming(page) {
         if (!preloaded) await readNamingModels(force);
         sync();
       } catch (error) { if (alive() && error.name !== "AbortError") { status.textContent = error.message; sync(); } }
-      finally { if (showing === operation) showing = null; }
+      finally {
+        if (showing === operation) {
+          showing = null;
+          manualReloading = false;
+          if (alive()) sync();
+        }
+      }
     })();
     showing = operation;
+    sync();
     return operation;
   }
   async function persist() {
@@ -280,7 +294,7 @@ export function mountConversationNaming(page) {
       status.textContent = `请核对标题长度上限、检查条件和${namingLabels.systemPrompt}。`; return;
     }
     const patch = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== base.conversationNaming[key]));
-    saving = true; status.textContent = "正在同步到所有客户端…"; sync();
+    saving = true; status.textContent = ""; sync();
     try {
       await saveSharedSettings({ conversationNaming: patch }, { base, expectedRevision: revision });
       if (!alive()) return;

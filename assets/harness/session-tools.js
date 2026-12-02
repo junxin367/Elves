@@ -1025,7 +1025,11 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (project) { project.ui.wrap = wrapDiff; markViewChanged(project); }
   }, "text-button");
   wrapButton.setAttribute("aria-pressed", "false");
-  detailControls.append(diffStats, wrapButton);
+  const wrapButtonSkel = node("span", "ui-skel");
+  if (wrapButtonSkel.style) { wrapButtonSkel.style.width = "52px"; wrapButtonSkel.style.height = "13px"; }
+  wrapButtonSkel.setAttribute("aria-hidden", "true");
+  wrapButtonSkel.hidden = true;
+  detailControls.append(diffStats, wrapButton, wrapButtonSkel);
   const detailNotice = node("p", "session-tools-status session-tools-cache-note");
   detailNotice.setAttribute("role", "status"); detailNotice.hidden = true;
   detailPanel.append(detailHeading, detailControls, detailNotice, detail);
@@ -1398,11 +1402,18 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     fileList.scrollTop = p.ui.scrollTop;
     status(changesStatus, p.list ? summary(p) : "正在读取当前项目变更…");
   }
+  function clearDetailControls() {
+    detailControls.hidden = true;
+    diffStats.replaceChildren();
+    wrapButton.hidden = false;
+    wrapButton.disabled = false;
+    wrapButtonSkel.hidden = true;
+  }
   function forgetDetail(p, id, message = "") {
     const record = p.details.get(id);
     if (project === p && selectedFile && detailKey(selectedFile) === id) {
       ++detailEpoch; detailController?.abort(); detailController = null;
-      detailRecord = null; detail.replaceChildren(); detailControls.hidden = true;
+      detailRecord = null; detail.replaceChildren(); clearDetailControls();
       deferredDetail = null;
       setDetailNotice(message || "当前范围已无差异。", !!message);
     } else if (detailRecord === record) detailRecord = null;
@@ -1414,7 +1425,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     p.details.clear(); p.detailIds.clear();
     if (project === p && detailVisible) {
       ++detailEpoch; detailController?.abort(); detailController = null;
-      detailRecord = null; detail.replaceChildren(); detailControls.hidden = true;
+      detailRecord = null; detail.replaceChildren(); clearDetailControls();
       setDetailNotice(message || "文件变更已失效，请返回列表。", true);
     }
   }
@@ -1439,7 +1450,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     for (const finish of [...cacheReads]) finish(null);
     for (const p of projects.values()) invalidateProject(p, "登录已失效，请重新登录。");
     projects.clear(); files = []; detailRecord = null; selectedFile = null;
-    fileList.replaceChildren(); detail.replaceChildren(); detailControls.hidden = true;
+    fileList.replaceChildren(); detail.replaceChildren(); clearDetailControls();
     setDetailNotice("登录已失效，请重新登录。", true);
   }
   function updateContext() {
@@ -1470,7 +1481,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     }
     contextKey = key; authorized = true;
     project = identity ? createProject(value, identity) : null;
-    files = []; selectedFile = null; detailRecord = null; detail.replaceChildren(); detailControls.hidden = true;
+    files = []; selectedFile = null; detailRecord = null; detail.replaceChildren(); clearDetailControls();
     setDetailNotice("");
     if (project) attachList(project);
     else {
@@ -1829,6 +1840,9 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       const output = record.view.querySelector(".session-tools-diff");
       if (output) output.scrollLeft = record.scrollLeft;
       diffStats.replaceChildren(...(record.stats || []));
+      wrapButton.hidden = false;
+      wrapButton.disabled = false;
+      wrapButtonSkel.hidden = true;
       detailControls.hidden = !record.stats;
       if (anchor) restoreDetailAnchor(anchor);
     }
@@ -1848,6 +1862,27 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     candidates.sort((a, b) => Math.abs(Number(a.querySelector(".session-tools-line-number")?.textContent) - anchor.number)
       - Math.abs(Number(b.querySelector(".session-tools-line-number")?.textContent) - anchor.number));
     if (candidates[0]) detail.scrollTop += candidates[0].getBoundingClientRect().top - detail.getBoundingClientRect().top - anchor.offset;
+  }
+  function showDetailSkeleton() {
+    // 遵循 DESIGN.md 第 26/28/101 条与用户要求：首次读取文件差异时保持工具栏占位高度并渲染纯骨架（右侧换行按钮同步以骨架块占位，不同行混搭），
+    // 避免先隐藏工具栏再突然弹出顶推代码正文，也不在上方重复显示“正在读取文件差异…”。
+    saveDetailScroll(); detailRecord = null;
+    detailControls.hidden = false;
+    const statSkel = node("span", "ui-skel");
+    if (statSkel.style) { statSkel.style.width = "56px"; statSkel.style.height = "13px"; }
+    diffStats.replaceChildren(statSkel);
+    wrapButton.hidden = true;
+    wrapButton.disabled = true;
+    wrapButtonSkel.hidden = false;
+    const diffSkel = node("div", "session-tools-diff-skeleton");
+    diffSkel.setAttribute("aria-hidden", "true");
+    for (const w of ["65%", "48%", "86%", "92%", "54%"]) {
+      const line = node("span", "ui-skel");
+      if (line.style) { line.style.width = w; line.style.height = "12px"; }
+      diffSkel.append(line);
+    }
+    detail.replaceChildren(diffSkel);
+    setDetailNotice("");
   }
   async function loadDetail(file, { recordHistory = true, background = false, fresh = false } = {}) {
     const p = project;
@@ -1876,8 +1911,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     }
     if (cached) { if (!background) paintDetail(cached, file); setDetailNotice(""); }
     else {
-      saveDetailScroll(); detailRecord = null;
-      detailControls.hidden = true; detail.replaceChildren(); setDetailNotice("正在读取文件差异…");
+      showDetailSkeleton();
     }
     if (!background) showDetail({ recordHistory });
     try {
@@ -1933,6 +1967,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       } else if (cached && p.details.get(id) === cached) {
         setDetailNotice(`正在显示上次缓存：${error.message}`, true);
       } else {
+        clearDetailControls();
         setDetailNotice(`读取差异失败：${error.message}`, true);
         detail.replaceChildren(
           createButton({
@@ -2225,13 +2260,21 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       selectedFile = file;
       detailTitle.textContent = fileParts(file).name;
       showDetail({ recordHistory: false });
-      if (!detailRecord) setDetailNotice(project ? "正在读取文件差异…" : unavailableChanges(), !project);
+      if (!detailRecord) {
+        if (project) showDetailSkeleton();
+        else setDetailNotice(unavailableChanges(), true);
+      }
       const list = listResponse(snapshot);
       if (list && project) acceptList(project, list);
       else await refreshChanges({ fresh: true });
-      if (!liveActive()) return;
+      if (!liveActive()) {
+        if (!detailRecord) { detail.replaceChildren(); clearDetailControls(); }
+        return;
+      }
       if (files.some(entry => detailKey(entry) === detailKey(file))) await loadDetail(file, { fresh: true });
       else {
+        // 变更列表刷新失败或该文件已无差异时，彻底清理骨架与工具栏占位，避免报错下方永久闪烁。
+        detailRecord = null; detail.replaceChildren(); clearDetailControls();
         const message = missingChangeMessage(project?.list, file);
         setDetailNotice(message || "当前范围已无差异。", !!message);
       }

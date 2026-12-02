@@ -637,7 +637,7 @@ export function mountSessionFiles({
   let disposed = false, contextKey = "", authorizationKey = "", target = null, route = null;
   let listEpoch = 0, fileEpoch = 0, listController = null, fileController = null;
   let listResponse = null, contentResponse = null, currentDirectory = "", renderedFile = "";
-  let expanded = new Set(), searchMatches = null, searchEpoch = 0, searchController = null;
+  let expanded = new Set(), searchMatches = null, searchEpoch = 0, searchController = null, searchTimer = null;
   let sourceMode = false, wrap = false, richView = {}, returnView = null, exitTimer = null;
   let releasePreview = null;
   const createScreen = (id, title) => {
@@ -667,12 +667,27 @@ export function mountSessionFiles({
     placeholder: "搜索项目文件",
     ariaLabel: "搜索项目文件",
     clearLabel: "清除项目文件搜索",
-    className: "session-tools-file-search-control",
+    className: "session-tools-file-search-control session-files-search-host",
     inputClassName: "session-tools-file-search",
   });
   const search = searchControl.input;
+  const searchSpinner = node("span", "session-files-search-spinner");
+  searchSpinner.setAttribute("aria-hidden", "true");
+  searchSpinner.hidden = true;
+  searchSpinner.append(node("span", "ui-mini-spinner"));
+  // 插在清除按钮之前作为 Flex 槽位：既保留清除按钮 :last-child 右侧圆角，又避免长搜索词穿过旋转环重叠。
+  if (typeof searchControl.clearButton?.before === "function") searchControl.clearButton.before(searchSpinner);
+  else if (typeof searchControl.wrap.insertBefore === "function" && searchControl.clearButton)
+    searchControl.wrap.insertBefore(searchSpinner, searchControl.clearButton);
+  else searchControl.wrap.append(searchSpinner);
   const parentButton = control("上级目录", back);
-  const listStatus = node("p", "session-tools-status"); listStatus.setAttribute("role", "status");
+  // 遵循 DESIGN.md 第 31.1 条与用户要求：使用常驻固定 28px 元信息栏替代反复显隐的 listStatus，
+  // 搜索或切换目录时文件树顶边坐标 0px 跳动，且不再在搜索框与列表间插入“正在搜索项目文件…”。
+  const listStatus = node("div", "session-files-meta-bar");
+  listStatus.setAttribute("role", "status");
+  const listStatusText = node("span", "session-files-meta-text");
+  const listStatusRight = node("span", "session-files-meta-actions");
+  listStatus.append(listStatusText, listStatusRight);
   const list = node("div", "session-tools-file-list session-files-list");
   list.setAttribute("role", "tree");
   list.setAttribute("aria-label", "项目文件树");
@@ -707,7 +722,53 @@ export function mountSessionFiles({
       && !["picture", "image", "media"].includes(contentResponse?.kind)
   });
   function message(element, text = "", failed = false) {
+    if (element === listStatus) {
+      listStatus.classList.toggle("error-text", failed);
+      listStatusText.textContent = text;
+      listStatusRight.replaceChildren();
+      return;
+    }
     element.textContent = text; element.hidden = !text; element.classList.toggle("error-text", failed);
+  }
+  function directoryMetaText(res) {
+    if (!res) return "";
+    if (res.truncated) return "目录较大，仅显示前 2000 项。";
+    return res.files?.length ? `${res.files.length} 项` : "此目录为空。";
+  }
+  function cancelSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    searchEpoch++;
+    searchController?.abort();
+    searchController = null;
+    if (typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = true;
+  }
+  function makeFileSkelRow(width) {
+    const row = node("div", "session-tools-file session-tools-file-skeleton");
+    row.dataset.depth = "0";
+    row.setAttribute("aria-hidden", "true");
+    const iconSkel = node("span", "ui-skel");
+    if (iconSkel.style) { iconSkel.style.width = "16px"; iconSkel.style.height = "16px"; }
+    const nameSkel = node("span", "ui-skel");
+    if (nameSkel.style) { nameSkel.style.width = width; nameSkel.style.height = "13px"; }
+    const sizeSkel = node("span", "ui-skel");
+    if (sizeSkel.style) { sizeSkel.style.width = "36px"; sizeSkel.style.height = "11px"; sizeSkel.style.marginLeft = "auto"; }
+    row.append(iconSkel, nameSkel, sizeSkel);
+    return row;
+  }
+  function showDirectorySkeleton() {
+    list._treeNodes?.clear();
+    list.replaceChildren(...["44%", "58%", "66%", "50%", "62%", "48%"].map(makeFileSkelRow));
+  }
+  function showFileSkeleton() {
+    const skel = node("div", "session-tools-diff-skeleton");
+    skel.setAttribute("aria-hidden", "true");
+    for (const w of ["62%", "46%", "84%", "90%", "54%", "76%"]) {
+      const line = node("span", "ui-skel");
+      if (line.style) { line.style.width = w; line.style.height = "12px"; }
+      skel.append(line);
+    }
+    body.replaceChildren(skel);
   }
   function saveView() {
     if (route?.kind === "list") views.set("list:root", {
@@ -730,6 +791,7 @@ export function mountSessionFiles({
     // restore the previous thread's scroll position or reactivate its pages.
     returnView = null;
     releasePreview?.(); releasePreview = null;
+    cancelSearch();
     hideAll(true); ++listEpoch; ++fileEpoch;
     navigationOwner = Math.random().toString(36).slice(2);
     for (const controller of controllers) controller.abort();
@@ -738,6 +800,7 @@ export function mountSessionFiles({
     listing.location.set(""); content.location.set("");
     expanded = new Set(); pendingDirectories.clear(); searchMatches = null; search.value = ""; searchControl.sync();
     currentDirectory = renderedFile = ""; list.replaceChildren(); body.replaceChildren();
+    message(listStatus, ""); message(fileStatus, "");
     list._treeNodes?.clear(); listDataSignature = "";
   }
   function retain(key, value) {
@@ -831,6 +894,7 @@ export function mountSessionFiles({
   async function openDirectory(path = "", { recordHistory = true } = {}) {
     if (disposed) return;
     prepare({ kind: "list", path }, recordHistory);
+    cancelSearch();
     ++fileEpoch; fileController?.abort(); hide(content.screen);
     const epoch = ++listEpoch; listController?.abort(); listController = new AbortController();
     for (const controller of pendingDirectories.values()) controller.abort();
@@ -851,8 +915,14 @@ export function mountSessionFiles({
     const cached = responses.get(`files:${path}:`);
     listResponse = cached || null;
     listDataSignature = cached ? JSON.stringify(cached) : "";
-    renderDirectory(); list.scrollTop = listView.scroll || 0;
-    if (!cached) message(listStatus, "正在读取目录…");
+    searchSpinner.hidden = true;
+    if (cached) {
+      renderDirectory(); list.scrollTop = listView.scroll || 0;
+      message(listStatus, directoryMetaText(cached));
+    } else {
+      showDirectorySkeleton();
+      message(listStatus, "");
+    }
     listing.location.set(cached?.root ? `${cached.root}${path ? `/${path}` : ""}` : path || "当前会话工作目录", cached?.git);
     try {
       const value = await read(path, "files", listController, "");
@@ -870,14 +940,15 @@ export function mountSessionFiles({
       for (const row of list.querySelectorAll(".session-tools-file[aria-expanded='true']"))
         void loadDirectoryChildren(row.dataset.path);
       listing.location.set(`${value.root}${path ? `/${path}` : ""}`, value.git);
-      message(listStatus, value.truncated ? "目录较大，仅显示前 2000 项。" : value.files.length ? "" : "此目录为空。");
+      message(listStatus, directoryMetaText(value));
     } catch (error) {
       if (epoch !== listEpoch || error.name === "AbortError") return;
-      if ([401, 403, 404, 409, 422].includes(error.code)) {
-        listResponse = null; listDataSignature = ""; list._treeNodes?.clear(); list.replaceChildren(); listing.location.set("");
+      if ([401, 403, 404, 409, 422].includes(error.code) || !listResponse) {
+        listResponse = null; listDataSignature = ""; list._treeNodes?.clear(); list.replaceChildren();
+        if ([401, 403, 404, 409, 422].includes(error.code)) listing.location.set("");
       }
       message(listStatus, `${listResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
-      listStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }));
+      listStatusRight.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openDirectory(path, { recordHistory: false }) }));
     }
   }
   let listDataSignature = "";
@@ -1001,7 +1072,15 @@ export function mountSessionFiles({
   }
   async function searchProject(query) {
     const normalized = query.trim();
-    if (!normalized) { searchMatches = null; renderDirectory(); return; }
+    if (!normalized) {
+      if (typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = true;
+      searchMatches = null; renderDirectory();
+      const emptyMeta = typeof directoryMetaText === "function"
+        ? directoryMetaText(listResponse)
+        : (listResponse?.truncated ? "目录较大，仅显示前 2000 项。" : listResponse ? (listResponse.files?.length ? `${listResponse.files.length} 项` : "此目录为空。") : "");
+      message(listStatus, emptyMeta);
+      return;
+    }
     const epoch = ++searchEpoch; searchController?.abort(); searchController = new AbortController();
     const cached = responses.get(`files::${normalized}`);
     // 首次目录尚未返回时两侧 root 都可能为空，只有真实缓存存在才可命中，避免提前搜索抛错。
@@ -1012,7 +1091,8 @@ export function mountSessionFiles({
       message(listStatus, cached.truncated
         ? "搜索结果较多，仅显示前 2000 项。" : `${searchMatches.length} 个匹配文件`);
     }
-    message(listStatus, "正在搜索项目文件…");
+    // 搜索中通过搜索框内联微旋转环反馈，不插入状态条顶推下方文件树。
+    if (typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = false;
     try {
       const value = await read("", "files", searchController, normalized);
       if (epoch !== searchEpoch || route?.kind !== "list") return;
@@ -1022,11 +1102,14 @@ export function mountSessionFiles({
     } catch (error) {
       if (epoch !== searchEpoch || error.name === "AbortError") return;
       message(listStatus, error.message, true);
+    } finally {
+      if (epoch === searchEpoch && typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = true;
     }
   }
   async function openFile(path, line = null, { recordHistory = true } = {}) {
     if (disposed || typeof path !== "string") return;
     prepare({ kind: "file", path, line: Number.isSafeInteger(line) && line > 0 ? line : null }, recordHistory);
+    cancelSearch();
     ++listEpoch; listController?.abort(); listing.screen.inert = true;
     if (embedded) listing.screen.hidden = true;
     show(content.screen); content.label.textContent = displayWorkspaceName(fileName(path));
@@ -1037,9 +1120,15 @@ export function mountSessionFiles({
     // 只有本目标的已确认预览可在复核期间显示，不能因更换设备或实例借用其他标签的片段。
     contentResponse = responses.get(`file:${path}:`) || null; renderedFile = path;
     content.location.set(contentResponse ? `${contentResponse.root}/${contentResponse.path}` : path, contentResponse?.git);
-    renderContent();
-    if (!["picture", "image", "media"].includes(contentResponse?.kind)) body.scrollTop = saved?.scroll || 0;
-    if (!contentResponse) message(fileStatus, "正在读取文件…");
+    if (contentResponse) {
+      renderContent();
+      if (!["picture", "image", "media"].includes(contentResponse?.kind)) body.scrollTop = saved?.scroll || 0;
+    } else {
+      // 先调用 renderContent() 彻底释放上一个文件的媒体播放/虚拟滚动/Mermaid 并隐藏旧顶部工具栏，再渲染纯骨架，防止跨文件混搭。
+      renderContent();
+      message(fileStatus, "");
+      showFileSkeleton();
+    }
     const epoch = ++fileEpoch; fileController?.abort(); fileController = new AbortController();
     try {
       const value = await read(path, "file", fileController);
@@ -1057,8 +1146,9 @@ export function mountSessionFiles({
       if (line) body.querySelector(`[data-line="${line}"]`)?.scrollIntoView({ block: "center" });
     } catch (error) {
       if (epoch !== fileEpoch || error.name === "AbortError") return;
-      if ([401, 403, 404, 409, 422].includes(error.code)) {
-        contentResponse = null; renderContent(); content.location.set(path);
+      if ([401, 403, 404, 409, 422].includes(error.code) || !contentResponse) {
+        contentResponse = null; renderContent();
+        if ([401, 403, 404, 409, 422].includes(error.code)) content.location.set(path);
       }
       message(fileStatus, `${contentResponse ? "正在显示上次内容：" : ""}${error.message}`, true);
       fileStatus.append(createButton({ label: "重试", variant: "text", size: "sm", onClick: () => void openFile(path, line, { recordHistory: false }) }));
@@ -1225,7 +1315,7 @@ export function mountSessionFiles({
   }
   function hideAll(immediate = false) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
-    releasePreview?.closePreview?.(); saveView(); route = null; ++fileEpoch; ++listEpoch;
+    releasePreview?.closePreview?.(); saveView(); cancelSearch(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
     for (const screen of screens) hide(screen);
     clearTimeout(exitTimer);
@@ -1278,17 +1368,19 @@ export function mountSessionFiles({
   const diagramThemeObserver = typeof MutationObserver === "function"
     ? new MutationObserver(refreshFileDiagrams) : null;
   diagramThemeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  let searchTimer = null;
   search.addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchEpoch++;
     searchController?.abort();
     searchTimer = setTimeout(() => void searchProject(search.value), 180);
     if (!search.value.trim()) {
-      searchMatches = null; message(listStatus, "");
+      if (typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = true;
+      searchMatches = null;
+      message(listStatus, directoryMetaText(listResponse));
       renderDirectory();
     } else {
-      message(listStatus, "正在搜索项目文件…");
+      // 搜索防抖期间同步点亮搜索框内联微旋转环，不在常驻元信息栏重复写“正在搜索项目文件…”。
+      if (typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = false;
       renderDirectory();
     }
   });
@@ -1303,6 +1395,7 @@ export function mountSessionFiles({
     setVisible(value) { if (!value) releasePreview?.closePreview?.(); },
     dispose() {
       if (disposed) return;
+      cancelSearch();
       diagramThemeObserver?.disconnect();
       controlsScroll.dispose();
       searchControl.dispose();

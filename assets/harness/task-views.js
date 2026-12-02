@@ -1,5 +1,5 @@
 // 后台任务详情和新标签页。只接受所属标签的会话身份；页面关闭或隐藏只取消读取，不停止任务。
-import { createButton, setButtonLabel } from "./ui/button.js";
+import { createButton, setButtonLabel, setButtonLoading } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { element, button } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
@@ -24,9 +24,53 @@ function facts(row, status, started) {
   return line;
 }
 
+function makeTaskSkelLine(kind, width) {
+  const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
+  if (node.style) node.style.width = width;
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
+function makeTaskSkelBox(width, height, extra = "") {
+  const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
+  if (node.style) {
+    node.style.width = width;
+    if (height) node.style.height = height;
+  }
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
+function createTaskDetailSkeleton() {
+  // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取任务详情使用整行整块纯骨架，不显示重复的“正在读取…”文字；
+  // 骨架节点全部使用独立 task-detail-skeleton-* 类名，不复用正式详情语义类名以免影响查询与状态判定。
+  const root = element("div", "task-detail-skeleton");
+  root.setAttribute("aria-hidden", "true");
+  root.hidden = true;
+  const sum = element("div", "task-detail-skeleton-summary");
+  const name = element("div", "task-detail-skeleton-name");
+  name.append(makeTaskSkelLine("h2", "76%"));
+  const meta = element("div", "task-detail-skeleton-meta");
+  const factsWrap = element("div", "task-detail-skeleton-facts");
+  factsWrap.append(makeTaskSkelBox("52px", "13px"), makeTaskSkelBox("36px", "13px"), makeTaskSkelBox("104px", "13px"));
+  const actWrap = element("div", "task-detail-skeleton-action");
+  actWrap.append(makeTaskSkelBox("94px", "", "ui-skel--ctrl"));
+  meta.append(factsWrap, actWrap);
+  sum.append(name, meta);
+  const viewer = element("div", "task-detail-skeleton-viewer");
+  const toolbar = element("div", "task-detail-skeleton-toolbar");
+  const tabs = element("div", "task-detail-skeleton-tabs");
+  tabs.append(makeTaskSkelBox("36px", "13px"), makeTaskSkelBox("36px", "13px"));
+  toolbar.append(tabs, makeTaskSkelBox("48px", "20px"));
+  const pre = element("div", "task-detail-skeleton-pre");
+  for (const w of ["82%", "64%", "91%", "54%"]) pre.append(makeTaskSkelBox(w, "12px"));
+  viewer.append(toolbar, pre);
+  root.append(sum, viewer);
+  return root;
+}
+
 function mountTaskDetail(section,note,onStop,owned) {
   // 用户确认：原生名称最多两行，PC 不重复显示“任务详情”页头；状态、耗时、开始时间同排，
   // 停止按钮与退出码共用右侧固定槽位，不能被长名称挤压。尺寸与容器断点见 .task-detail 样式。
+  const skeleton=createTaskDetailSkeleton();
   const summary=element("div","task-detail-summary"), name=element("h2","task-detail-name");
   const meta=element("div","task-detail-meta"), left=element("div","task-detail-facts"), right=element("div","task-detail-action");
   left.tabIndex=0;left.setAttribute("aria-label","执行信息");
@@ -39,7 +83,8 @@ function mountTaskDetail(section,note,onStop,owned) {
   const durationSeparator=separator(),startSeparator=separator(),started=element("span","task-detail-started"),stamp=element("time");
   const fullDate=element("span","task-detail-date"),shortDate=element("span","task-detail-short-date"),time=element("span");
   stamp.append(fullDate,shortDate,time);started.append(stamp,element("span","task-detail-start-label","开始"));
-  const action=createButton({label:"停止任务",ariaLabel:"停止任务",variant:"danger-soft",size:"md",icon:icon("stop"),className:"task-stop",onClick:onStop});
+  // 遵循 DESIGN.md 第 30/49 条：停止按钮启用锁宽 Loading，请求停止期间原地转圈不改变宽度、不挤压左侧状态与开始时间。
+  const action=createButton({label:"停止任务",ariaLabel:"停止任务",variant:"danger-soft",size:"md",icon:icon("stop"),supportLoading:true,className:"task-stop",onClick:onStop});
   const exit=element("span","task-detail-exit"),exitLabel=element("span","task-detail-exit-label","退出码"),exitValue=element("span");
   exit.append(exitLabel,exitValue);right.append(action,exit);left.append(status,durationSeparator,duration,startSeparator,started);
   meta.append(left,right);summary.append(name,meta);
@@ -94,14 +139,18 @@ function mountTaskDetail(section,note,onStop,owned) {
   wrap.append(icon("wrapText"));wrap.setAttribute("aria-pressed","true");
   const copy=button("","复制输出",()=>{const text=entries.get(selected)?.text;if(owned()&&text)void copyText(text);},"task-detail-control");
   copy.append(icon("copy"),element("span","","复制"));controls.append(wrap,copy);toolbar.append(tabs,controls);viewer.append(toolbar,content);
-  section.append(summary,note,viewer);
+  section.append(skeleton,summary,note,viewer);
+  function setLoading(active) {
+    skeleton.hidden=!active || !summary.hidden;
+  }
   function clear() {
-    summary.hidden=viewer.hidden=true;action.hidden=exit.hidden=true;action.disabled=true;
+    skeleton.hidden=true;summary.hidden=viewer.hidden=true;action.hidden=exit.hidden=true;
+    setButtonLoading(action,false,{disabled:true});
     name.textContent=name.title=content.textContent="";entries.clear();positions.clear();selected=null;copy.disabled=true;
   }
   clear();
-  return {clear,remember,paint(row,{state,canStop,output,caption,cut}){
-    summary.hidden=viewer.hidden=false;name.textContent=title(row);name.title=title(row);
+  return {clear,setLoading,remember,paint(row,{state,canStop,output,caption,cut}){
+    skeleton.hidden=true;summary.hidden=viewer.hidden=false;name.textContent=title(row);name.title=title(row);
     status.className=`task-state task-${Object.hasOwn(states,row.status)?row.status:"unknown"}`;
     // 停止请求回执不能覆盖原生状态；自然完成仍是“已完成”，不能显示为“已停止”。
     statusText.textContent=states[row.status] || states.unknown;
@@ -118,9 +167,16 @@ function mountTaskDetail(section,note,onStop,owned) {
     }else{fullDate.textContent=shortDate.textContent=time.textContent="";stamp.removeAttribute("datetime");stamp.removeAttribute("aria-label");stamp.title="";}
     left.title=[status.textContent,duration.textContent,valid?`${stamp.title} 开始`:""].filter(Boolean).join(" | ");
     const requested=!ended(row.status)&&(state || row.stopRequested);
-    action.hidden=ended(row.status)||!canStop&&!requested;action.disabled=!canStop||!!requested;
+    action.hidden=ended(row.status)||!canStop&&!requested;
     const label=state?.label || (row.stopRequested?"已请求停止":"停止任务");
-    setButtonLabel(action,label==="正在请求停止"?"请求中…":label==="停止结果待核对"?"结果待确认":label);
+    const requestingStop=state?.label==="正在请求停止";
+    if (requestingStop) {
+      setButtonLabel(action,"停止任务");
+      setButtonLoading(action,true,{busyLabel:label,disabled:true});
+    } else {
+      setButtonLabel(action,label==="停止结果待核对"?"结果待确认":label);
+      setButtonLoading(action,false,{disabled:!canStop||!!requested});
+    }
     action.title=label;action.setAttribute("aria-label",label);
     exit.hidden=!ended(row.status)||!Number.isInteger(row.exitCode);
     exitValue.textContent=exit.hidden?"":String(row.exitCode);exit.title=exit.hidden?"":`退出码 ${row.exitCode}`;
@@ -166,7 +222,15 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   const section=element("div",isDetail?"task-view task-detail":"task-view"),body=element("div","task-view-body");
   const note=element("p","task-view-note muted"); note.setAttribute("role","status");
   const detail=isDetail?mountTaskDetail(section,note,()=>void stopOne(),owned):null;
-  if(!isDetail){const heading=element("div","task-view-heading");heading.append(element("h2","","任务记录"));section.append(heading,note,body);}
+  let headingStatus=null;
+  if(!isDetail){
+    const heading=element("div","task-view-heading");
+    headingStatus=element("span","task-heading-status");
+    headingStatus.setAttribute("aria-hidden","true");
+    headingStatus.append(element("span","ui-mini-spinner"));
+    heading.append(element("h2","","任务记录"),headingStatus);
+    section.append(heading,note,body);
+  }
   host.append(section);note.hidden=true;
   let visible=false,disposed=false,controller=null,timer=null,epoch=0,latest=null,signature=null,inFlight=false,hasRecords=false;
   let liveOutput=null,lastScope=null,lastIdentity=null,readFailed=false,readReason="",stopFailure="";
@@ -176,6 +240,21 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   function writable(){const c=getContext();return owned()&&scope()===lastIdentity&&c.connected===true&&!c.readOnly&&!readFailed&&!readReason&&typeof stop==="function"&&latest?.status==="running"&&!latest.stopRequested&&latest?.canStop===true&&!!latest?.token;}
   function key(){return JSON.stringify([id,task,latest?.token]);}
   function noteText(s){const text=s||"";if(note.textContent!==text)note.textContent=text;note.hidden=!text;}
+  function setHeadingSync(active){headingStatus?.classList?.toggle?.("is-visible",Boolean(active));}
+  function showRecordSkeleton(){
+    if(isDetail||hasRecords||body.children.length)return;
+    // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取渲染 4 张与 .task-record 严格等高的纯骨架卡，不在顶部插“正在读取…”顶推列表。
+    for(const width of ["72%","84%","64%","56%"]){
+      const card=element("div","task-record-skeleton");
+      card.setAttribute("aria-hidden","true");
+      const titleLine=element("div","task-record-skeleton-title");
+      titleLine.append(makeTaskSkelBox("14px","14px"),makeTaskSkelBox(width,"13px"));
+      const factsLine=element("div","task-record-skeleton-facts");
+      factsLine.append(makeTaskSkelBox("42px","11px"),makeTaskSkelBox("28px","11px"),makeTaskSkelBox("58px","11px"));
+      card.append(titleLine,factsLine);
+      body.append(card);
+    }
+  }
   function schedule(ms){clearTimeout(timer);if(owned())timer=setTimeout(refresh,ms);}
   function clearRecords(){recordNodes.clear();body.replaceChildren();}
   function message(text){recordNodes.clear();body.replaceChildren(element("p","task-view-note",text));}
@@ -194,12 +273,15 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
   }
   function unavailable(reason){
     readFailed=true;readReason=reason;
+    setHeadingSync(false);
+    detail?.setLoading(false);
     if(isDetail){
       signature=null;
       if(latest){if(!ended(latest.status))latest={...latest,status:"unknown",canStop:false,outputKind:"recent"};paint(latest);}
       else noteText(reason);
     }else{
-      // 记录列表读取失败时保留已展示节点与签名，恢复成功且数据未变时不重建按钮，避免 hover 闪烁。
+      // 记录列表读取失败时保留已展示节点与签名，恢复成功且数据未变时不重建按钮，避免 hover 闪烁；仅清理尚未填充真实数据的首读骨架。
+      if(!hasRecords)clearRecords();
       noteText(reason);
     }
   }
@@ -265,8 +347,14 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     if(getContext().connected===false){unavailable("连接已断开，任务状态待核对");return;}
     if(!id || typeof read!=="function"){noteText("当前会话无法读取后台任务");return;}
     const seq=++epoch,identity=scope();const abort=controller=new AbortController();inFlight=true;
-    // 已有记录列表时切回或静默刷新不再闪出“正在读取…”，避免列表下推再弹回导致光标下 hover 二次闪烁。
-    if(isDetail ? !latest && signature===null : !hasRecords && signature===null)noteText("正在读取…");
+    // 用户要求：首次无数据读取使用等高纯骨架（不再在顶部插入“正在读取…”顶推列表）；已有列表静默同步仅展示标题栏右侧微旋转环。
+    if(isDetail){
+      if(!latest && signature===null){noteText("");detail?.setLoading(true);}
+    }else if(!hasRecords && signature===null){
+      noteText("");showRecordSkeleton();
+    }else if(hasRecords){
+      setHeadingSync(true);
+    }
     try{
       const r=await read(isDetail?"backgroundTaskDetail":"backgroundTaskRecords",{threadId:id,...(task?{taskId:task}:{})},abort.signal);
       if(!owned()||epoch!==seq||scope()!==identity)return;
@@ -298,7 +386,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     }catch(error){
       if(!owned()||seq!==epoch||abort.signal.aborted)return;
       unavailable(error.message||"任务读取失败");schedule(5500);
-    }finally{if(seq===epoch){inFlight=false;controller=null;}}
+    }finally{if(seq===epoch){inFlight=false;controller=null;setHeadingSync(false);}}
   }
   async function stopOne(){
     if(!writable()||!stop||pending.has(key()))return;
@@ -317,7 +405,7 @@ export function mountTaskView(host,{item,getContext,read,stop,pending,openTask})
     }
     if(owned()&&scope()===identity&&latest?.token===token){signature=null;paint(latest);void refresh();}
   }
-  function pause(){++epoch;controller?.abort();controller=null;inFlight=false;clearTimeout(timer);timer=null;}
+  function pause(){++epoch;controller?.abort();controller=null;inFlight=false;setHeadingSync(false);clearTimeout(timer);timer=null;}
   function updateContext(){
     const s=scope(),c=getContext();
     // 记录列表为纯只读视图，不依赖 c.readOnly；同一会话与连接代次切回可见或重连恢复时保留签名和既有行节点，
