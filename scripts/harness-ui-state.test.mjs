@@ -866,6 +866,68 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   }
 });
 
+test("设置页操作栏统一置于卡片外部底部，左状态右按钮同行且按钮变体与保存文案一致", async () => {
+  // 1) 权限页：操作栏与状态移出 .instance-permissions-card，置于卡片外部下方 .settings-page-footer，文案统一为「保存」。
+  const perm = permissionSettingsHarness(async () => permissionRecord("codex:local", { approvalPolicy: "on-request" }));
+  assert.equal(perm.page.children.length, 3);
+  const permCard = perm.page.children[1];
+  const permFooter = perm.page.children[2];
+  assert.match(permCard.className, /\binstance-permissions-card\b/);
+  assert.equal(permCard.children.length, 2, "权限卡片内只保留实例选择与字段列表，不含状态与按钮");
+  assert.match(permFooter.className, /\bsettings-page-footer\b/);
+  assert.equal(permFooter.children[0].className, "appearance-hint permission-settings-status");
+  assert.equal(permFooter.children[1].children[0].textContent, "重新读取");
+  assert.match(permFooter.children[1].children[0].className, /\bui-button--secondary\b/);
+  assert.equal(permFooter.children[1].children[1].textContent, "保存");
+  assert.match(permFooter.children[1].children[1].className, /\bui-button--primary\b/);
+
+  // 2) 自定义指令、会话命名、会话实例与样式契约：全部采用卡片外 .settings-page-footer，重读统一 secondary，API 底栏间距 12px。
+  const [dialogJs, namingJs, instanceJs, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  assert.match(
+    dialogJs,
+    /<\/textarea>\s*<\/div>[\s\S]*?<div class="settings-page-footer instruction-footer">[\s\S]*?id="instruction-reload" class="ui-button ui-button--secondary ui-button--md"[^>]*>重新读取<\/button><button id="instruction-save"[^>]*>保存<\/button>/,
+    "自定义指令操作栏应位于 .appearance-instructions-card 外部下方，且保存文案统一为「保存」"
+  );
+  assert.match(
+    namingJs,
+    /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer conversation-naming-footer"\);/,
+    "会话命名重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer"
+  );
+  assert.match(
+    instanceJs,
+    /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer instance-settings-footer"\);/,
+    "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer"
+  );
+  assert.match(
+    styleCss,
+    /\.settings-page-footer\{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;/,
+    "统一底栏应采用左状态右按钮同行顶对齐排布与 12px 间距，多行报错不漂移右侧按钮"
+  );
+  assert.match(
+    styleCss,
+    /\.instance-api-footer-actions\{display:flex;align-items:center;gap:12px;margin-left:auto\}/,
+    "API 设置底栏按钮间距应与全站操作栏统一为 12px"
+  );
+
+  // 3) DESIGN.md 31.1 防挤压/0增高契约与会话命名设置页移除上次命名失败提示条。
+  const apiJs = await readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8");
+  assert.doesNotMatch(namingJs, /conversation-naming-failure/, "会话命名设置页不再展示上次自动命名失败提示条");
+  assert.doesNotMatch(styleCss, /\.conversation-naming-failure\{/, "样式表同步移除废弃的命名失败条样式");
+  assert.match(dialogJs, /appearance-field-copy--compact/, "外观页无副标题数值与颜色行应接入 36px 紧凑错误容器");
+  assert.match(dialogJs, /<\/div>\s*<!--[^>]*离线缓存[^>]*-->\s*<div id="appearance-cache-state" class="appearance-cache-banner"/, "离线缓存提示应位于常规页卡片外页末");
+  assert.match(dialogJs, /<\/div>\s*<!--[^>]*背景状态[^>]*-->\s*<p id="appearance-background-status" class="appearance-background-status is-reserved"/, "背景状态提示应位于卡片外并使用固定预留槽");
+  assert.match(dialogJs, /appearance-reading-font-field[\s\S]*?appearance-reading-font-control/, "文件阅读字号说明应并入行内且恢复默认按钮与输入框等高同行");
+  assert.match(apiJs, /instance-api-field-error is-reserved/, "API 设置字段校验错误应使用固定预留槽");
+  assert.match(styleCss, /\.instance-api-field-error\.is-reserved\[hidden\]\{display:block;visibility:hidden\}/);
+  assert.match(styleCss, /\.instruction-selector-field\{display:flex;flex:0 0 200px;max-width:100%;/);
+  assert.match(styleCss, /\.permission-instance-field>span:first-child\{flex-shrink:0;white-space:nowrap\}/);
+});
+
 function storage() {
   const records = new Map();
   return {
@@ -7241,7 +7303,7 @@ function permissionSettingsHarness(api) {
   };
   return { settings, page, instances,
     get: id => find(node => node.id === id),
-    save: () => find(node => node.textContent === "保存权限" || node.textContent === "保存中…"),
+    save: () => find(node => node.textContent === "保存" || node.textContent === "正在保存…" || node.textContent === "保存中…"),
     status: () => find(node => node.className === "appearance-hint permission-settings-status"),
     choose(id) { select.commitSelectValue(this.get("permission-instance"), id); },
     edit(name, value) { select.commitSelectValue(this.get(`permission-global-${name}`), value); },

@@ -57,9 +57,10 @@ function renderPwaCacheState() {
     root.replaceChildren();
     return;
   }
-  root.replaceChildren(element("span", "muted", state.message));
+  // 用户要求离线缓存提示独立置于常规页卡片外底部，长文案弹性换行且绝不挤压右侧重试按钮。
+  root.replaceChildren(element("span", "appearance-cache-message", state.message));
   if (state.retryable) root.append(createButton({
-    label: "重试", accessibleLabel: "重新检查离线页面缓存", variant: "text",
+    label: "重试", accessibleLabel: "重新检查离线页面缓存", variant: "secondary", size: "sm",
     onClick: async () => {
       try { await retryPwaCache(); } catch (error) { notice(error.message || "缓存检查失败，请稍后重试。", true); }
     },
@@ -148,7 +149,24 @@ function installSettingsSelectWidths(host) {
 }
 
 function appearanceInputFeedback(input, host, message) {
-  // 按 DESIGN.md，错误不仅靠描边颜色；保留原有说明的读屏关联，校验恢复时一起清除错误。
+  // 遵循 DESIGN.md 第 31.1 / 52 条：校验错误显示在字段附近且不得撑高行高或挤压相邻控件；
+  // 已有副标题的行出错时原位替换副标题文案（恢复合法时还原），无副标题行在 .appearance-field-copy--compact 36px 槽内展示精炼错误。
+  const existingSub = [...(host?.children || [])].find(
+    child => child.tagName?.toLowerCase() === "small" && !child.classList?.contains("settings-input-error")
+  );
+  if (existingSub) {
+    const defaultText = existingSub.textContent || "";
+    existingSub.setAttribute("aria-live", "polite");
+    if (!existingSub.id) existingSub.id = `${input.id}-hint`;
+    const describedBy = (input.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    if (!describedBy.includes(existingSub.id)) {
+      input.setAttribute("aria-describedby", [...describedBy, existingSub.id].join(" "));
+    }
+    return invalid => {
+      existingSub.classList.toggle("is-error", Boolean(invalid));
+      existingSub.textContent = invalid ? message : defaultText;
+    };
+  }
   const hint = element("small", "settings-input-error");
   hint.id = `${input.id}-error`; hint.hidden = true;
   hint.setAttribute("aria-live", "polite");
@@ -357,8 +375,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section class="appearance-section"><h4>会话显示</h4><div class="appearance-card">
     <label class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-conversation-width" class="ui-input-unit-field" type="number" inputmode="numeric" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field appearance-thread-limit-field"><span>每个项目显示会话数</span><div id="appearance-project-thread-limit-slot"></div></div>
-    <div id="appearance-cache-state" class="appearance-field" role="status"></div>
-    </div></section>
+    </div>
+    <!-- 用户要求离线缓存提示置于常规页卡片外底部，消除卡片末行多余底边并避免窄屏挤压重试按钮。 -->
+    <div id="appearance-cache-state" class="appearance-cache-banner" role="status" hidden></div>
+    </section>
     <!-- 用户要求设置页不再提供“应用”及“应用信息”；Android 专属工具仅保留通知与诊断。 -->
     </section>
     ${instanceSettingPages.map(page => `<section id="appearance-${page.id}-page" class="appearance-body appearance-settings-page" hidden>
@@ -388,9 +408,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户要求只选择实例并编辑用户级全局指令；菜单仅由 Select 本体触发，路径与 Select 同行显示在右侧。 -->
     <div class="instruction-selectors"><div class="instruction-selector-field"><span>会话实例</span><div id="instruction-instance-slot"></div></div><p id="instruction-path" class="appearance-hint instruction-path"></p></div>
     <textarea id="instruction-content" class="ui-textarea ui-textarea--mono instruction-content" aria-label="自定义指令内容" spellcheck="false" disabled></textarea>
-    <!-- 用户要求提示替换操作栏左侧的原描述，不另占一行；没有提示时恢复描述，按钮仍在右侧。 -->
-    <div class="instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button><button id="instruction-save" type="button" class="ui-button ui-button--primary ui-button--md primary" disabled>保存指令</button></div></div>
-    </div></section>
+    </div>
+    <!-- 用户要求全部设置页操作栏统一置于卡片外部底部，与左侧状态提示同行展示；保存按钮统一文案为「保存」，编辑卡片仍弹性占满剩余高度避免挤出底栏。 -->
+    <div class="settings-page-footer instruction-footer"><p id="instruction-status" class="appearance-hint instruction-save-hint" role="status" aria-live="polite">保存至所选实例的用户级全局指令文件，重新加载后生效。</p><div class="appearance-action-buttons"><button id="instruction-reload" class="ui-button ui-button--secondary ui-button--md" type="button">重新读取</button><button id="instruction-save" type="button" class="ui-button ui-button--primary ui-button--md primary" aria-label="保存指令" disabled>保存</button></div></div>
+    </section>
     <section id="appearance-customization-page" class="appearance-body appearance-settings-page" hidden>
     <header class="appearance-panel-heading"><h3 class="appearance-panel-title">外观</h3><button type="button" id="appearance-reset" class="ui-button ui-button--secondary ui-button--md">恢复默认外观</button></header>
     <p class="appearance-hint">外观设置仅保存在当前客户端。</p>
@@ -406,28 +427,30 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       <!-- 用户要求对比度使用滑块，拖动时实时应用，只更新当前主题的明暗模式。 -->
       <label class="appearance-field"><span>对比度</span><span class="appearance-font"><input id="appearance-contrast" type="range" min="${appearanceContrastMin}" max="${appearanceContrastMax}" step="1" aria-label="外观对比度"><output id="appearance-contrast-value" for="appearance-contrast" aria-hidden="true"></output></span></label>
     </div></section>
-    <section class="appearance-section"><h4>背景图片</h4><div class="appearance-card">
+    <section class="appearance-section appearance-background-section"><h4>背景图片</h4><div class="appearance-card">
     <div class="appearance-field appearance-background-field"><span>图片</span><div class="appearance-background-actions"><input id="appearance-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><button type="button" id="appearance-background-action" class="ui-button ui-button--secondary ui-button--md"></button></div></div>
     <div id="appearance-background-preview" class="appearance-background-preview" hidden><img id="appearance-background-thumbnail" alt=""><span id="appearance-background-name"></span></div>
-    <!-- 用户要求背景透明度改为数字输入，统一接入带单位后缀数字框组件（ui/input.js），保留 1～100% 和无背景图片时禁用的约束。 -->
-    <label class="appearance-field"><span>透明度</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-background-opacity" class="ui-input-unit-field" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span class="ui-input-unit-suffix" aria-hidden="true">%</span></span></label>
+    <!-- 用户要求背景透明度改为数字输入，统一接入带单位后缀数字框组件（ui/input.js），保留 1～100% 和无背景图片时禁用的约束；补齐 .appearance-field-copy--compact 保证校验错误 0 增高、0 挤压。 -->
+    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">透明度</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-background-opacity" class="ui-input-unit-field" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span class="ui-input-unit-suffix" aria-hidden="true">%</span></span></label>
     <div class="appearance-field"><span>图片铺法</span><div id="appearance-background-fit-slot"></div></div>
-    <p id="appearance-background-status" class="appearance-background-status" role="status" hidden></p>
-    </div></section>
+    </div>
+    <!-- 背景状态提示移出卡片外并保留固定占位槽，消除末行多余底边框与出错时推动下方区域跳动。 -->
+    <p id="appearance-background-status" class="appearance-background-status is-reserved" role="status" hidden></p>
+    </section>
     <details class="appearance-advanced"><summary>高级<span aria-hidden="true">›</span></summary>
     <section class="appearance-section"><h4>字体与排版</h4><div class="appearance-card">
     <!-- 用户要求界面字体位于界面字号上方；两者同属字体与排版分组。 -->
     <div class="appearance-field"><span>界面字体</span><div id="appearance-ui-font-slot"></div></div>
-    <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留。 -->
-    <label class="appearance-field"><span>界面字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
+    <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留，并接入 0 增高错误容器。 -->
+    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">界面字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field"><span>界面字重</span><div id="appearance-ui-font-weight-slot"></div></div>
     <p class="appearance-font-preview">Elves · 你好，开始新的会话 Aa 012345</p>
     <div class="appearance-field"><span>代码字体</span><div id="appearance-code-font-slot"></div></div>
-    <label class="appearance-field"><span>代码字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
+    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">代码字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
     <div class="appearance-field"><span>代码字重</span><div id="appearance-code-font-weight-slot"></div></div>
     <pre class="appearance-code-preview">const greeting = "Hello, 你好";\n0123456789  () [] {} =&gt;</pre>
-    <label class="appearance-field"><span>文件阅读字号</span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-file-reading-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="${fileReadingFontMin}" max="${fileReadingFontMax}" step="1" aria-label="文件阅读字号" aria-describedby="appearance-file-reading-font-hint"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
-    <div id="appearance-file-reading-font-hint" class="appearance-reading-font-hint"><span>用于变更预览与文件查看。</span><button type="button" id="appearance-file-reading-font-reset" class="ui-button ui-button--text ui-button--sm text-button" title="恢复为 ${fileReadingFontDefault}px">恢复默认</button></div>
+    <!-- 文件阅读字号说明收归 .appearance-field-copy，去除原说明行上方的多余横线；右侧“恢复默认”与 36px 输入框等高同行，出错时原位替换说明文字（0 增高）。 -->
+    <div class="appearance-field appearance-reading-font-field"><span class="appearance-field-copy"><span>文件阅读字号</span><small id="appearance-file-reading-font-hint">用于变更预览与文件查看。</small></span><span class="appearance-reading-font-control"><button type="button" id="appearance-file-reading-font-reset" class="ui-button ui-button--text ui-button--md text-button" title="恢复为 ${fileReadingFontDefault}px">恢复默认</button><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-file-reading-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="${fileReadingFontMin}" max="${fileReadingFontMax}" step="1" aria-label="文件阅读字号" aria-describedby="appearance-file-reading-font-hint"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></span></div>
     </div></section>
     </details>
     </section>
@@ -867,7 +890,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const syncBackgroundOpacity = bindAppearanceNumberValue(backgroundOpacityInput, backgroundOpacityMin, backgroundOpacityMax,
     () => appearance.backgroundOpacity, value => { appearance.backgroundOpacity = value; applyAppearance(true); }, "%",
     appearanceInputFeedback(backgroundOpacityInput, backgroundOpacityCopy,
-      `请输入 ${backgroundOpacityMin}～${backgroundOpacityMax}% 的整数。`));
+      `范围 ${backgroundOpacityMin}～${backgroundOpacityMax}% 整数`));
   find("#appearance-background-fit-slot").append(selectControl("appearance-background-fit", "图片铺法", [
     { value: "cover", label: "铺满裁切" }, { value: "contain", label: "完整不裁" }
   ], appearance.backgroundFit));
@@ -897,9 +920,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       ariaLabel: name === "button" ? "按钮色值" : `${label}色值`,
       className: "color-hex appearance-color-value",
     });
-    const copy = element("span", "appearance-field-copy", label);
+    const copy = element("span", "appearance-field-copy appearance-field-copy--compact");
+    copy.append(element("span", "appearance-field-title", label));
     const syncValue = bindAppearanceColorValue(hex, () => getColor(name), color => setColor(name, color),
-      appearanceInputFeedback(hex, copy, "请输入 # 加六位十六进制字符。"));
+      appearanceInputFeedback(hex, copy, "格式 #RRGGBB"));
     control.append(swatch, hex);
     row.append(copy, control); colorHost.append(row);
     return { name, swatch, syncValue };
@@ -1169,7 +1193,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     bindAppearanceFontSize(input, min, max,
       () => key === "fileReadingFontSize" ? currentFileReadingFontSize() : appearance[key],
       value => { appearance[key] = value; applyAppearance(true); sync(); },
-      appearanceInputFeedback(input, copy, `请输入 ${min}～${max}px 的整数。`));
+      appearanceInputFeedback(input, copy, `范围 ${min}～${max}px 整数`));
   }
   find("#appearance-file-reading-font-reset").onclick = () => {
     appearance.fileReadingFontSize = fileReadingFontDefault; applyAppearance(true); sync();

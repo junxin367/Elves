@@ -191,11 +191,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const content = element("div", "instance-settings-content");
   const status = element("p", "appearance-hint instance-settings-status");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "text", onClick: () => void refresh(true) });
+  // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮。
+  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "secondary", onClick: () => void refresh(true) });
   const actions = element("div", "appearance-action-buttons instance-settings-actions");
   actions.append(reload);
+  const footer = element("div", "settings-page-footer instance-settings-footer");
+  footer.append(status, actions);
   // 用户要求设置页移除“重新检测实例”按钮；实例目录仍由进入设置及服务状态变化自动检测，当前配置保留“重新读取”。
-  mainView.append(head, content, status, actions);
+  mainView.append(head, content, footer);
   page.append(mainView, apiView);
 
   // 用户要求所有会话实例统一提供「显示模型」且改用多选菜单，避免长开关列表占用页面；

@@ -8,25 +8,22 @@ import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { notice } from "../../ui/notice.js";
 import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
-import { mutate, saveSharedSettings } from "../../core/actions.js";
+import { saveSharedSettings } from "../../core/actions.js";
 import { connected, session } from "../../core/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import { settingsEnvironments, settingsPageCache } from "./instance-settings-cache.js";
 
-const namingListeners = new Set();
 const namingModelCache = settingsPageCache("naming-models"), namingInfoCache = settingsPageCache("naming-info");
-let latestNamingStatus = null;
 // 用户要求可见名称与无障碍名称共用，提示词统一称为“会话命名提示词”；自动更新标题仍是自动命名的子设置。
 const namingLabels = {
   enabled: "自动命名", refresh: "自动更新标题", instance: "命名实例", model: "命名模型",
   maxTitleChars: "标题长度上限", refreshEveryMessages: "新增用户消息", refreshAfterChars: "新增用户文字",
   systemPrompt: "会话命名提示词"
 };
+// 用户要求命名失败不在会话命名设置页中显示；仅保留全局 Toast 反馈。
 export function receiveConversationNaming(value) {
-  latestNamingStatus = { owner: namingInfoCache.identity(""), value };
-  for (const listener of namingListeners) listener(value);
   if (["failed", "unknown"].includes(value?.state)) notice(value.message || "自动命名未完成，请检查会话命名设置。", true);
 }
 
@@ -103,28 +100,15 @@ export function mountConversationNaming(page) {
   refreshCard.append(thresholds);
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
-  const recent = element("p", "appearance-hint");
-  const failure = element("div", "conversation-naming-failure"); failure.hidden = true;
-  let recentFailure = null, retrying = false;
-  const retry = createButton({
-    label: "重试", accessibleLabel: "重试会话命名", variant: "text",
-    onClick: async () => {
-      if (!recentFailure?.threadId || retrying || !writable()) return;
-      retrying = true; sync();
-      try {
-        await mutate("nameConversation", { threadId: recentFailure.threadId,
-          mode: recentFailure.state === "unknown" ? "regenerate" : "retry" });
-        if (alive()) { status.textContent = "已开始重新生成标题。"; failure.hidden = true; }
-      } catch (error) { if (alive()) status.textContent = error.message; }
-      finally { retrying = false; if (alive()) sync(); }
-    },
-  });
-  failure.append(recent, retry);
+  // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；
+  // 同时移除设置页中的“上次自动命名失败”提示条（命名失败仅通过全局 Toast 与会话重命名入口处理）。
   const actions = element("div", "appearance-action-buttons");
-  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "text", onClick: () => void show(true) });
+  const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "secondary", onClick: () => void show(true) });
   const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", onClick: () => void persist() });
   actions.append(reload, save);
-  page.append(section("自动命名", card), section("后续标题更新", refreshCard), failure, status, actions);
+  const footer = element("div", "settings-page-footer conversation-naming-footer");
+  footer.append(status, actions);
+  page.append(section("自动命名", card), section("后续标题更新", refreshCard), footer);
 
   function sync() {
     const canWrite = writable();
@@ -138,7 +122,6 @@ export function mountConversationNaming(page) {
     interval.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
     characters.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
     thresholds.setAttribute("aria-disabled", String(!draft?.enabled || !draft?.refreshEnabled));
-    retry.disabled = !canWrite || retrying || recentFailure?.canRetry === false;
     save.disabled = !canWrite || draft?.enabled && !catalogReady() || !dirty();
     reload.disabled = saving || loading || !alive();
     if (promptEditor) alive() ? promptEditor.sync() : promptEditor.close();
@@ -253,14 +236,6 @@ export function mountConversationNaming(page) {
     })();
     return request.promise;
   }
-  function renderRecent(value) {
-    recentFailure = ["failed", "unknown"].includes(value?.state) ? value : null;
-    recent.textContent = recentFailure?.message || "";
-    failure.hidden = !recentFailure;
-    retry.textContent = value?.state === "unknown" ? "重新生成" : "重试";
-    retry.setAttribute("aria-label", value?.state === "unknown" ? "重新生成会话标题" : "重试会话命名");
-    sync();
-  }
   async function show(force = false) {
     if (!alive() || saving) return;
     if (showing && !force) return showing;
@@ -268,7 +243,7 @@ export function mountConversationNaming(page) {
     if (!alive()) return;
     if (!supported()) { status.textContent = "当前服务尚未支持会话命名，请更新服务后设置。"; sync(); return; }
     status.textContent = "";
-    // 共享配置已经就绪即可显示表单；状态、默认提示词和目录并行准备，重复进入复用同一份请求。
+    // 共享配置已经就绪即可显示表单；默认提示词和目录并行准备，重复进入复用同一份请求。
     if (!draft || force || !dirty()) restore();
     const operation = (async () => {
       try {
@@ -278,8 +253,6 @@ export function mountConversationNaming(page) {
         const readInfo = namingInfoCache.read("", { force, background: !!defaults }).then(data => {
           if (!alive() || infoOwner !== namingInfoCache.identity("")) return;
           defaults = data.defaults; defaultsOwner = infoOwner;
-          const latest = latestNamingStatus?.owner === infoOwner ? latestNamingStatus.value : null;
-          renderRecent(latest && (!data.status?.updatedAt || latest.updatedAt >= data.status.updatedAt) ? latest : data.status);
           sync();
         });
         await Promise.all([readInfo, settingsEnvironments(force), preloaded]);
@@ -344,9 +317,8 @@ export function mountConversationNaming(page) {
         && !page.closest(".appearance-settings-page")?.hidden && !saving) void readNamingModels();
     sync();
   });
-  const receive = value => { if (alive()) renderRecent(value); };
-  namingListeners.add(receive); sync();
+  sync();
   return { show, dispose() {
-    disposed = true; promptEditor?.close(); generation++; unsubscribe(); namingListeners.delete(receive);
+    disposed = true; promptEditor?.close(); generation++; unsubscribe();
   } };
 }

@@ -2072,7 +2072,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .appearance-panel-title{margin:0 0 22px;font-size:1.14286rem;font-weight:600;line-height:1.4}
 .appearance-panel-heading{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:0 0 24px}
 .appearance-panel-heading>.appearance-panel-title{margin:0}
-.appearance-instructions-card>.appearance-action-buttons{margin-top:16px}
 .appearance-screen .appearance-subpage{animation:appearance-page-enter var(--duration-control) ease-out}
 .connection-state.dual-channel{flex-direction:column;align-items:flex-end;justify-content:center;gap:2px}
 .connection-state .connection-route{display:block;white-space:nowrap}
@@ -2681,27 +2680,32 @@ body{font-weight:var(--ui-font-weight,400)}
 .session-instance-row .appearance-environment-copy{flex:1}
 .session-instance-row .ui-switch{flex-shrink:0}
 .session-instance-path{overflow-wrap:anywhere;word-break:break-word}
-/* 用户要求自定义指令的实例 Select 与下方编辑区保留清晰间隔，不改变编辑区高度和卡片剩余空间分配。 */
+/* 用户要求自定义指令的实例 Select 锁定 200px 不被长文件路径挤压，与下方编辑区保留清晰间隔。 */
 .instruction-selectors{display:flex;align-items:flex-end;gap:12px;min-width:0;margin-bottom:12px}
-.instruction-selector-field{display:flex;flex:0 1 200px;flex-direction:column;gap:6px;min-width:0;font-size:.85714rem}
+.instruction-selector-field{display:flex;flex:0 0 200px;max-width:100%;flex-direction:column;gap:6px;min-width:0;font-size:.85714rem}
 .instruction-selector-field .select-trigger{width:100%;max-width:100%}
 .instruction-selectors>.instruction-path{flex:1 1 auto;min-width:0;margin:0 0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .instruction-path{user-select:text}
 .instruction-content{display:block;width:100%;height:45dvh;min-height:180px;resize:vertical;font-size:var(--code-font-size,12px);line-height:1.7;tab-size:2}
-/* 用户要求自定义指令编辑区尽量填满当前设置页的剩余高度；标题、实例选择和操作栏保留固定空间，
- * 文本区只占剩余空间并在自身内部滚动，避免编辑区过大把“重新读取”“保存指令”挤出可视范围。
- * 卡片最小高度 360px，过矮窗口仍保留可用编辑区；调整卡片内固定内容时需同步核对该最小高度。 */
+/* 用户要求自定义指令编辑区尽量填满当前设置页的剩余高度；标题、编辑卡片和卡片外底部操作栏在纵向 Flex 列中协作，
+ * 文本区只占卡片剩余空间并在自身内部滚动，避免编辑区过大把底栏“重新读取”“保存”挤出可视范围。
+ * 卡片最小高度 310px（含 32px 上下内边距 + 选择栏 + 220px 编辑区下限），过矮窗口仍保留可用编辑区。 */
 #appearance-instructions-page>.appearance-page-content{display:flex;flex-direction:column;min-height:100%}
 #appearance-instructions-page>.appearance-page-content>.appearance-instructions-card{
-  display:flex;flex:1 1 auto;flex-direction:column;min-height:360px;overflow:hidden
+  display:flex;flex:1 1 auto;flex-direction:column;min-height:310px;overflow:hidden
 }
 #appearance-instructions-page .instruction-content{
   flex:1 1 0;height:auto;min-height:220px;resize:none;overflow:auto
 }
-#appearance-instructions-page .appearance-instructions-card>.appearance-action-buttons{flex-shrink:0}
-#appearance-instructions-page .instruction-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-shrink:0;margin-top:16px}
-#appearance-instructions-page .instruction-save-hint{flex:1 1 auto;min-width:0;margin:0;overflow-wrap:anywhere}
-#appearance-instructions-page .instruction-footer>.appearance-action-buttons{flex-shrink:0;margin:0}
+/* 用户要求全部设置页的操作按钮统一放到卡片外部下方，采用“左状态提示 + 右操作按钮”同行底栏：
+ * 覆盖权限、自定义指令、会话命名、会话实例、Skills/MCP/钩子；
+ * 使用 align-items:flex-start + 左侧提示 padding-block:9px（line-height:1.5 -> 9+18+9=36px），
+ * 使单行提示精准居中于 36px 按钮，多行长报错完整显示且右侧按钮顶边 0px 漂移；
+ * 按钮组使用 margin-left:auto，左侧状态为空隐藏时仍靠右对齐；窄屏（<=760px）有提示时自动折到首行，按钮排次行靠右。 */
+.settings-page-footer{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-shrink:0;min-height:var(--settings-control-height,36px);margin-top:14px}
+.settings-page-footer>.appearance-hint{flex:1 1 auto;min-width:0;margin:0;padding-block:9px;line-height:1.5;overflow-wrap:anywhere}
+.settings-page-footer>.appearance-hint:empty{display:none}
+.settings-page-footer>.appearance-action-buttons{flex-shrink:0;margin:0 0 0 auto}
 /* 手机和 PC 的固定菜单均不拦截页面点击，菜单自身仍可交互；点击正文或返回按钮不自动隐藏菜单。 */
 .session-related-menu-layer.session-menu-pinned{pointer-events:none}
 .session-menu-pinned>.session-related-menu{pointer-events:auto}
@@ -2709,9 +2713,8 @@ body{font-weight:var(--ui-font-weight,400)}
   .instruction-selectors{align-items:stretch;flex-wrap:wrap}
   .instruction-selector-field{flex:1 1 100%}
   .instruction-selectors>.instruction-path{flex:1 1 100%;margin:0;white-space:normal}
-  #appearance-instructions-page .instruction-footer{align-items:flex-start;flex-wrap:wrap}
-  #appearance-instructions-page .instruction-save-hint{flex-basis:100%}
-  #appearance-instructions-page .instruction-footer>.appearance-action-buttons{margin-left:auto}
+  .settings-page-footer{align-items:flex-start;flex-wrap:wrap;gap:10px 12px}
+  .settings-page-footer>.appearance-hint{flex-basis:100%;padding-block:0}
   .appearance-environment{align-items:flex-start;flex-direction:column;gap:6px}
   .appearance-section-heading{align-items:flex-start;flex-direction:column}
 }
@@ -2750,12 +2753,27 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-card .appearance-field{min-height:calc(var(--settings-control-height,36px) + 25px);gap:16px;margin:0;padding:12px 16px;border-bottom:1px solid var(--line);font-size:1rem;line-height:1.5}
 .appearance-card>.appearance-field:last-child,.appearance-card #appearance-auto-light-setting .appearance-field{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .appearance-card .appearance-field>div{max-width:65%;min-width:0}
-.appearance-card #appearance-cache-state:empty{display:none}
+/* 遵循 DESIGN.md 第 31.1 条：卡片内文案列统一在剩余空间弹性收缩换行，不挤压右侧 36px 控件；
+ * 无副标题的数值/颜色行使用 .appearance-field-copy--compact（18px 标题 + 2px 间距 + 16px 错误 = 36px），报错时行高严格保持 61px（0 增高）。 */
 .appearance-field-copy{display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0}
+.appearance-card .appearance-field>.appearance-field-copy{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .appearance-field-copy>small{color:var(--text-secondary);font-size:.85714rem;font-weight:400}
+.appearance-field-copy>small.is-error{color:var(--settings-error-text,var(--danger))}
+.appearance-field-copy--compact{justify-content:center;gap:2px;min-height:var(--settings-control-height,36px)}
+.appearance-field-copy--compact>.appearance-field-title{line-height:18px}
+.appearance-field-copy--compact>.settings-input-error{font-size:.85714rem;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.appearance-reading-font-control{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
+/* 离线缓存状态提示移至常规页卡片外页末，文字弹性折行、按钮防收缩不挤压。 */
+.appearance-cache-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:10px 14px;border:1px solid color-mix(in srgb,var(--warning) 40%,transparent);border-radius:12px;background:color-mix(in srgb,var(--warning) 10%,transparent);color:var(--text);font-size:var(--control-font-size-sm);line-height:1.5}
+.appearance-cache-banner[hidden]{display:none}
+.appearance-cache-message{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.appearance-cache-banner>button{flex-shrink:0}
 .appearance-card .appearance-font-preview,.appearance-card .appearance-code-preview{margin:0;padding:12px 16px;border-radius:0;border-bottom:1px solid var(--line)}
 .appearance-card .appearance-background-preview{margin:0;padding:8px 16px}
-.appearance-card #appearance-background-status{margin:0;padding:10px 16px}
+/* 背景图片错误提示移至卡片外并使用固定 18px 预留槽，复用区块下边距，消除末行多余底边及报错跳动。 */
+.appearance-background-section{margin-bottom:10px}
+.appearance-background-status.is-reserved{margin:6px 0 0;min-height:18px;color:var(--danger);font-size:var(--control-font-size-sm);line-height:1.5;overflow-wrap:anywhere}
+.appearance-background-status.is-reserved[hidden]{display:block;visibility:hidden}
 .appearance-card .appearance-reading-font-hint{margin:0;padding:0 16px 12px}
 .appearance-card #appearance-auto-light-setting>p{margin:0;padding:0 16px 12px;color:var(--muted);font-size:.85714rem}
 /* 用户要求回顾开关放在会话设置中；复用卡片行间距，读取未完成时使用居中的半透明滑块表达未知。 */
@@ -2783,12 +2801,15 @@ body{font-weight:var(--ui-font-weight,400)}
 .session-instance-group{overflow:hidden;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--composer-bg) 68%,var(--bg))}
 .session-instance-group>h4{margin:0;padding:14px 16px;border-bottom:1px solid var(--line)}
 .session-instance-group>.appearance-notification-row{margin:0;border-radius:0;padding:12px 16px}
-/* 权限字段已经复用通用 .appearance-field 的左右 16px 内边距，卡片不能再次叠加水平留白；
- * 状态文字和操作按钮单独保留同样的 16px 对齐，保持卡片内各区域一致。 */
-.instance-permissions-card{padding:0 0 14px}
-.instance-permissions-card>.permission-settings-status,
-.instance-permissions-card>.permission-settings-actions{margin-inline:16px}
+/* 权限卡片仅承载实例选择与权限字段，复用通用 .appearance-field 边距；操作栏与状态已统一迁至卡片外 .settings-page-footer。
+ * 字段列表末行（或无字段时的实例行）去除底边框并同步对齐 60px 无底边单行最小高度。 */
+.instance-permissions-card{padding:0}
+.instance-permission-fields>.appearance-field:last-child,
+.instance-permissions-card:has(>.instance-permission-fields:empty)>.permission-instance-field{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
+.instance-permission-fields>.appearance-hint{margin:0;padding:12px 16px}
 .permission-instance-field{gap:14px}
+/* 遵循 DESIGN.md 第 31.1 条：权限实例行左侧标签不收缩不折行，长文件路径由右侧 .instruction-path 自行省略。 */
+.permission-instance-field>span:first-child{flex-shrink:0;white-space:nowrap}
 .permission-instance-target{display:flex;align-items:center;justify-content:flex-end;gap:12px;flex:0 1 65%;min-width:0}
 .permission-instance-slot{flex:0 0 200px;min-width:0}
 .permission-instance-slot>.select-trigger{width:100%;min-width:0}
@@ -2806,12 +2827,9 @@ body{font-weight:var(--ui-font-weight,400)}
   .permission-instance-target .instruction-path{flex:none;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere}
   .permission-instance-target .permission-instance-slot{flex:none;width:var(--settings-instance-width,200px);max-width:100%}
   .appearance-screen .permission-instance-slot>.select-trigger{width:100%}
-  .instance-permissions-card>.permission-settings-status,
-  .instance-permissions-card>.permission-settings-actions{margin-inline:12px}
+  .instance-permission-fields>.appearance-hint{padding:12px}
 }
-.permission-settings-status{min-height:1.5em;white-space:pre-wrap}
-.permission-settings-status:empty{display:none}
-.permission-settings-actions{justify-content:flex-end;margin-top:14px}
+.permission-settings-status{white-space:pre-wrap}
 /* 用户确认的实例设置沿用 222px 单层导航、分组卡片和原有品牌 SVG；设备显示与原生配置分开，
  * 761px 起选择器最长 360px，手机仍限制在行宽内；与设置页 760px 断点和现有卡片边距同步。 */
 .instance-settings-target{margin-bottom:10px}
@@ -2827,8 +2845,6 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-screen .instance-settings-search-control{margin:0 0 12px auto}
 .instance-settings-inventory-list{min-width:0}
 .ui-state-block.instance-settings-inventory-empty{margin:12px}
-.instance-settings-status:empty{display:none}
-.instance-settings-actions{justify-content:flex-end;margin-top:12px}
 /* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
  * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮。 */
 .instance-identity-row{gap:16px}
@@ -2862,10 +2878,11 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-back-btn .ui-icon{width:16px;height:16px}
 .instance-api-breadcrumb [aria-current=page]{color:var(--text)}
 .instance-api-instance-tag{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:var(--control-font-size-sm);white-space:nowrap}
-.instance-api-field{margin-bottom:20px;min-width:0}
+/* 遵循 DESIGN.md 第 31.1 条：复用字段下间距为固定 18px 错误预留槽（.is-reserved），报错或清除时下方两列与模型列表 0px 跳动。 */
+.instance-api-field{margin-bottom:4px;min-width:0}
 /* 用户要求 API 请求地址与 API Key 始终同行两列等分宽度，去除下方冗余描述，输入与显隐按钮不得撑破列边界；
  * Auth Token / API Key 切换控件总高严格收敛为 22px（边框 2px + 内边距 2px + 按钮 18px），不超过标题行 min-height:22px，确保左右输入框严格水平对齐。 */
-.instance-api-connection-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:20px}
+.instance-api-connection-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:4px}
 .instance-api-connection-grid>.instance-api-field{margin-bottom:0}
 .instance-api-field-label-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px;margin:0 0 8px}
 .instance-api-field-label-row>.instance-api-field-label{margin:0}
@@ -2876,8 +2893,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-auth-btn[aria-pressed=true]{background:var(--composer-bg);color:var(--text);font-weight:500;box-shadow:0 1px 2px #0001}
 .instance-api-auth-btn:disabled{opacity:.45;cursor:not-allowed}
 .instance-api-required{color:var(--danger)}
-.instance-api-field-error{margin:6px 0 0;color:var(--danger);font-size:var(--control-font-size-sm)}
+.instance-api-field-error{margin:4px 0 0;min-height:18px;color:var(--danger);font-size:var(--control-font-size-sm);line-height:1.5;overflow-wrap:anywhere}
 .instance-api-field-error[hidden]{display:none}
+.instance-api-field-error.is-reserved[hidden]{display:block;visibility:hidden}
 /* 本机 API 设置页单行输入与 API Key 显隐框统一复用 ui/input.js（.ui-input / .ui-input-action-wrap），不再维护私有外框与显隐按钮样式。 */
 .instance-api-model-section{margin-top:28px}
 .instance-api-model-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
@@ -2936,7 +2954,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-empty[hidden],.instance-api-load-error[hidden]{display:none}
 .instance-api-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
 .instance-api-status{margin:0;flex:1 1 auto;min-width:0}
-.instance-api-footer-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.instance-api-footer-actions{display:flex;align-items:center;gap:12px;margin-left:auto}
 /* 实际请求模型内联下拉菜单挂在 body 顶层，遵循统一菜单层级 var(--layer-menu) 与弹层圆角/阴影/字号变量。 */
 .instance-api-model-menu{position:fixed;z-index:var(--layer-menu);max-height:220px;overflow-y:auto;padding:var(--menu-padding);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow);scrollbar-width:thin;animation:popup-appear var(--duration-popup) ease-out}
 .instance-api-model-menu[hidden]{display:none}
@@ -2958,9 +2976,6 @@ body{font-weight:var(--ui-font-weight,400)}
 .conversation-naming-thresholds>.appearance-field:last-child{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .conversation-naming-thresholds[aria-disabled=true]{opacity:.45}
 .conversation-naming-thresholds[aria-disabled=true] input:disabled,.conversation-naming-thresholds[aria-disabled=true] .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:1}
-.conversation-naming-failure{display:flex;align-items:center;gap:12px}
-.conversation-naming-failure>.appearance-hint{margin:0;flex:1}
-.conversation-naming-failure[hidden]{display:none}
 .thread-rename-automatic{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0 12px}
 .shortcut-setting-row>kbd{border:1px solid var(--line);border-radius:6px;padding:3px 8px;background:var(--side);font:inherit;font-size:.85714rem;white-space:normal;text-align:right}
 @media(max-width:760px){

@@ -74,12 +74,16 @@ export function mountInstancePermissions({
   status.setAttribute("aria-live", "polite");
   const actions = element("div", "appearance-action-buttons permission-settings-actions");
   const reload = applyButton(element("button", "", "重新读取"), { variant: "secondary" });
-  const save = applyButton(element("button", "", "保存权限"), { variant: "primary" });
+  // 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」。
+  const save = applyButton(element("button", "", "保存"), { variant: "primary" });
+  save.setAttribute("aria-label", "保存权限");
   reload.type = save.type = "button";
   actions.append(reload, save);
-  card.append(heading, fields, status, actions);
+  const footer = element("div", "settings-page-footer permission-settings-footer");
+  footer.append(status, actions);
+  card.append(heading, fields);
   page.append(element("p", "appearance-hint",
-    "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"), card);
+    "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"), card, footer);
   const instances = selectControl("permission-instance", "权限设置的会话实例", [], "");
   instanceSlot.append(instances);
   const records = new Map(), reading = new Map(), writing = new Set();
@@ -97,7 +101,7 @@ export function mountInstancePermissions({
   const syncButtons = () => {
     const record = records.get(selected), loading = reading.has(selected), busy = writing.has(selected);
     save.disabled = !allowed() || busy || !record || !Object.keys(changes(record)).length;
-    save.textContent = busy ? "正在保存…" : "保存权限";
+    save.textContent = busy ? "正在保存…" : "保存";
     save.setAttribute("aria-busy", String(busy));
     reload.disabled = loading || busy;
     instances.disabled = !getInstances().length;

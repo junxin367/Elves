@@ -168,7 +168,8 @@ export function mountInstanceApiSettings({
     placeholder: "选填，留空时接入方式行显示 API 地址",
     className: "instance-api-input",
   });
-  const nameError = element("p", "instance-api-field-error");
+  // 遵循 DESIGN.md 第 31.1 条：表单字段错误使用 .is-reserved 固定预留槽位，避免报错/清除时下方两列与模型列表反复跳动。
+  const nameError = element("p", "instance-api-field-error is-reserved");
   nameError.hidden = true;
   nameField.append(nameLabel, nameInput, nameError);
 
@@ -192,7 +193,7 @@ export function mountInstanceApiSettings({
       : "https://api.example.com/v1 或 http://127.0.0.1:45221/v1",
     className: "instance-api-input",
   });
-  const urlError = element("p", "instance-api-field-error");
+  const urlError = element("p", "instance-api-field-error is-reserved");
   urlError.hidden = true;
   urlField.append(urlLabelRow, urlInput, urlError);
 
@@ -257,7 +258,7 @@ export function mountInstanceApiSettings({
     inputClassName: "instance-api-input",
     actions: [keyToggle],
   });
-  const keyError = element("p", "instance-api-field-error");
+  const keyError = element("p", "instance-api-field-error is-reserved");
   keyError.hidden = true;
   keyField.append(keyLabelRow, secretWrap, keyError);
 
