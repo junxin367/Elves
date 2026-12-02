@@ -19217,6 +19217,76 @@ test("AGY 历史错误按紧凑无边框过程记录展示，不改变整轮终�
   });
 });
 
+test("最终助手回复后的尾部报错独占主会话流一行以红字呈现，不降级前序回复、不并入折叠活动且与 turn.error 去重", async () => {
+  const errMsg = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+  const replyText = "第 1 轮后端与前端双路对抗审查 subagent 已并行启动，等待审查结果返回。";
+  withMockDom(() => {
+    const turn = {
+      id: "agy-turn-trailing-error",
+      status: "completed",
+      turnStartedAtMs: 1_000,
+      turnCompletedAtMs: 460_000,
+      items: [
+        { id: "u1", type: "userMessage", content: [{ type: "text", text: "启动多轮subagent" }] },
+        { id: "t1", type: "reasoning", status: "completed", content: ["分析中"] },
+        { id: "m1", type: "agentMessage", status: "completed", text: replyText },
+        { id: "agy-error-4", type: "error", source: "antigravity", message: errMsg, nativeMessage: errMsg }
+      ]
+    };
+    const h = claudeExecutionFeedbackHarness(turn);
+    h.context.reasoningPreviewText = item => item.content?.[0] || "";
+    const renderedInActivity = [];
+    const renderedTopLevel = [];
+    h.context.renderItem = (item, _prev, inActivity) => {
+      if (item.type === "error") {
+        const row = renderActivityErrorItem(item);
+        (inActivity ? renderedInActivity : renderedTopLevel).push({ id: item.id, className: row.className });
+        return row;
+      }
+      const node = { dataset: {}, children: [], textContent: item.text || item.type };
+      (inActivity ? renderedInActivity : renderedTopLevel).push({ id: item.id, className: item.type });
+      return node;
+    };
+    h.context.renderActivity = (value, work, _running, collapsible, render) => {
+      h.activities.push({ id: value.id, collapsible, work: Array.from(work, item => item.id) });
+      return {
+        dataset: { activityKey: value.id },
+        children: work.map(item => render(item, true)),
+        textContent: ""
+      };
+    };
+    h.render();
+    assert.equal(h.activities.length, 1);
+    assert.equal(h.activities[0].collapsible, true, "前序思考/工具仍须保持可折叠活动摘要");
+    assert.deepEqual(h.activities[0].work, ["t1"], "尾部 error 不得并入前置折叠活动抽屉");
+    assert.deepEqual(renderedTopLevel.map(entry => entry.id), ["u1", "m1", "agy-error-4"], "尾部报错必须紧随最终回复在主会话流独占一行渲染");
+    assert.equal(renderedTopLevel[2].className, "activity-error-row tone-danger", "400 地区限制错误必须归 danger 红色报错行");
+    const visible = collectText(h.root);
+    assert.ok(visible.indexOf(errMsg) > visible.indexOf(replyText), "报错必须出现在助手回复之后");
+
+    // 当同轮同时存在原文一致的 Antigravity turn.error 时，自动跳过重复的 agy-error-* 项避免双份报错，
+    // 同时复用并保留真实回复 m1，不再在 DOM 中渲染两份相同报错。
+    turn.error = { source: "antigravity", nativeMessage: errMsg };
+    const notices = [];
+    h.context.renderTurnError = (_error, _turn, options = {}) => {
+      notices.push(Array.from(options.nativeTexts || []));
+      return { dataset: { key: "turn-error-notice" }, children: [], textContent: errMsg };
+    };
+    h.render();
+    const dedupKeys = Array.from(h.root.children[0].children, node => node.dataset?.key || node.dataset?.activityKey);
+    assert.deepEqual(
+      dedupKeys,
+      ["agy-turn-trailing-error:u1", "agy-turn-trailing-error", "agy-turn-trailing-error:m1", "turn-error-notice"],
+      "与 turn.error 原文一致的 agy-error-* 必须自动去重，保留 u1、折叠活动与 m1 并在尾部仅展示一份 turn-error-notice"
+    );
+    assert.deepEqual(notices, [[errMsg]]);
+  });
+
+  const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(cssText, /\.turn>\.activity-error-row\.tone-danger\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(cssText, /\.turn>\.activity-error-row\.tone-warning\{color:var\(--warning-text,var\(--warning\)\)\}/);
+});
+
 test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
   const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(cssText, /@property --danger-text\{syntax:"<color>";inherits:true;initial-value:#b42318\}/);

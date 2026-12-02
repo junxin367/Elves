@@ -475,6 +475,39 @@ pub(crate) fn apply_session_update(
             if text.is_empty() {
                 return effect;
             }
+            if let Some(error_message) = extract_acp_error_chunk(&text) {
+                // 用户要求所有报错均须独立成行并以独立红色报错行展示，不得拼入上一条助手回复末尾：
+                // 官方 `agy acp`（sendStepUpdatesForGen）会将错误步骤格式化为 `\n⚠ %s\n` 经正文流下发，
+                // 此处先收尾前序进行中正文/思考项，再拆分为独立 error 项（不计入生成速率，回放帧不伪造时间）。
+                let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
+                let items = ensure_items_array(turn);
+                let closing_indices: Vec<usize> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        (matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
+                            && item["status"] == "inProgress")
+                        .then_some(i)
+                    })
+                    .collect();
+                close_in_progress_text_items(items);
+                for i in closing_indices {
+                    effect.changed_items.push(items[i].clone());
+                }
+                let mut item = json!({
+                    "id": format!("agy-error-{}", items.len() + 1),
+                    "type": "error",
+                    "source": "antigravity",
+                    "message": error_message,
+                    "nativeMessage": error_message,
+                });
+                if !skip_timestamps && now_ms > 0 {
+                    item["recordedAtMs"] = json!(now_ms);
+                }
+                items.push(item.clone());
+                effect.changed_items.push(item);
+                return effect;
+            }
             if kind == "agent_message_chunk" {
                 crate::generation_metrics::update_turn(turn, |timing| timing.token(now_ms));
             }
@@ -676,6 +709,13 @@ pub(crate) fn apply_session_update(
         _ => {}
     }
     effect
+}
+
+fn extract_acp_error_chunk(text: &str) -> Option<&str> {
+    // 严格匹配官方 `agy acp` `(*Server).sendStepUpdatesForGen` 的 `fmt.Sprintf("\n⚠ %s\n", msg)` 包装，
+    // 保留错误正文内部的原始空白与换行，避免误拆普通回复中夹带的 `⚠`。
+    let body = text.strip_prefix("\n⚠ ")?.strip_suffix('\n')?;
+    (!body.trim().is_empty()).then_some(body)
 }
 
 fn ensure_items_array(turn: &mut Value) -> &mut Vec<Value> {
@@ -3323,5 +3363,91 @@ mod metrics_tests {
                 item["id"]
             );
         }
+    }
+
+    #[test]
+    fn acp_error_chunk_splits_into_standalone_error_item_without_merging_into_reply() {
+        let mut turn = json!({
+            "id": "agy-turn-err-split",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_700_000_000_000u64,
+            "items": [{
+                "id": "agy-turn-err-split-user",
+                "type": "userMessage",
+                "content": [{ "type": "text", "text": "启动多轮subagent" }],
+                "sentAtMs": 1_700_000_000_000u64,
+            }],
+        });
+
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "\n\n第 1 轮后端与前端双路对抗审查 subagent 已并行启动，等待审查结果返回。"
+                }
+            }),
+            1_700_000_001_000,
+        );
+        assert_eq!(turn["items"][1]["type"], "agentMessage");
+        assert_eq!(turn["items"][1]["status"], "inProgress");
+
+        // 官方 agy acp 将错误步骤包装为 `\n⚠ %s\n` 经 agent_message_chunk 下发：
+        // 必须先收尾前序正文并拆出独立 error 项，绝不能拼进上一条回复末尾。
+        let err_msg = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        let err_effect = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("\n⚠ {err_msg}\n") }
+            }),
+            1_700_000_460_000,
+        );
+        assert_eq!(err_effect.changed_items.len(), 2);
+        assert_eq!(err_effect.changed_items[0]["id"], "agy-msg-2");
+        assert_eq!(err_effect.changed_items[0]["status"], "completed");
+        assert_eq!(err_effect.changed_items[0]["sentAtMs"], 1_700_000_001_000u64);
+        assert_eq!(
+            turn["items"][1]["text"],
+            "\n\n第 1 轮后端与前端双路对抗审查 subagent 已并行启动，等待审查结果返回。"
+        );
+        assert_eq!(err_effect.changed_items[1]["id"], "agy-error-3");
+        assert_eq!(turn["items"][2]["id"], "agy-error-3");
+        assert_eq!(turn["items"][2]["type"], "error");
+        assert_eq!(turn["items"][2]["source"], "antigravity");
+        assert_eq!(turn["items"][2]["message"], err_msg);
+        assert_eq!(turn["items"][2]["nativeMessage"], err_msg);
+        assert_eq!(turn["items"][2]["recordedAtMs"], 1_700_000_460_000u64);
+
+        // 报错之后若自动重试恢复并产出新正文，须新建独立 agentMessage，且普通正文中的 `⚠` 不得误判为报错帧。
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "已恢复，注意：" } }),
+            1_700_000_465_000,
+        );
+        let _ = apply_session_update(
+            &mut turn,
+            &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "⚠ 请核对代理区域" } }),
+            1_700_000_466_000,
+        );
+        assert_eq!(turn["items"][3]["id"], "agy-msg-4");
+        assert_eq!(turn["items"][3]["type"], "agentMessage");
+        assert_eq!(turn["items"][3]["text"], "已恢复，注意：⚠ 请核对代理区域");
+
+        // ACP session/load 回放中的错误帧同样拆为独立 error 项，且不伪造 recordedAtMs。
+        let replayed = collect_replay_turns(
+            &[
+                json!({ "sessionUpdate": "user_message", "content": { "type": "text", "text": "继续" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "处理中" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("\n⚠ {err_msg}\n") } }),
+            ],
+            1_799_999_999_000,
+        );
+        assert_eq!(replayed[0]["items"][1]["type"], "agentMessage");
+        assert_eq!(replayed[0]["items"][1]["text"], "处理中");
+        assert_eq!(replayed[0]["items"][2]["type"], "error");
+        assert_eq!(replayed[0]["items"][2]["message"], err_msg);
+        assert!(replayed[0]["items"][2].get("recordedAtMs").is_none());
     }
 }

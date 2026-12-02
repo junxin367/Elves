@@ -16,6 +16,9 @@ export function finalMessageIndex(turn, { ignoreItem = null } = {}) {
     const item = items[index];
     if (item.type === "contextCompaction") continue;
     if (typeof ignoreItem === "function" && ignoreItem(item)) continue;
+    // 用户要求报错独立成行展示；跳过尾部 error 项，使前序真实回复保持主正文样式与前置活动折叠，
+    // 再由 history-view.js 将回复后的 error 项放在 afterFinalEvents 中紧随其后独占一行渲染。
+    if (item.type === "error") continue;
     if (item.type === "agentMessage") {
       if (!textContent(item).trim() || item.delivery === "async" || item.requestUserInputAsync != null) return -1;
       if (item.phase === "commentary") return -1;

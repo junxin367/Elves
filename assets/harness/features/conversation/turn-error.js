@@ -161,7 +161,7 @@ function stripLeadingDuplicateCode(text, httpCode) {
 }
 
 // 明确不可恢复的阻断类错误判定（用于视觉 danger 优先级与重试拦截共用，避免 403/400/余额不足/上下文超限误归为瞬时限流）。
-const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
+const blockingErrorTextPattern = /unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s*not\s*supported|not\s+available\s+in\s+your\s+(?:country|region)|region\s+not\s+supported|location\s+is\s+not\s+supported|authentication\s+required|authentication_error|invalid[\s_-]*api[\s_-]*key|\bunauthorized\b|subscription_required|credit\s+balance\s+is\s+too\s+low|insufficient[\s_-]*(?:quota|balance|credits)|context[\s_-]*window|not\s+logged\s+in|exited\s+with\s+code|未登录|登录已过期|鉴权|余额不足|订阅受限|进程已退出|启动失败|历史读取器|尚未投递/iu;
 // 瞬时受限 / 额度用完 / 服务器过载 / 容量不足 -> warning（琥珀警告，覆盖 Codex/Claude/AGY 原文）。
 const transientLimitOverloadTextPattern = /\b(?:usage[\s_-]*limit|rate[\s_-]*limit|ratelimit|too many requests|quota[\s_-]*(?:exceeded|exhausted|limit)|resource[\s_-]*exhausted|hit\s+your\s+(?:usage\s+)?limit|server[\s_-]*overloaded|overloaded_error|temporarily overloaded|capacity[\s_-]*(?:unavailable|exhausted))\b/iu;
 // 与后端 `crates/elves-harness/src/codex/projection.rs::is_retryable_turn_error` 保持完全一致的可重试文本白名单。

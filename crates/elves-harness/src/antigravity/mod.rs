@@ -5719,7 +5719,13 @@ impl Antigravity {
             // 仅在 sync_local_transcript_from_root 确认文件长度严格增长超过回退水位后才解除保护。
             c.updated_at = now;
             c.unread = true;
-            if failed || interrupted || !turn["error"].is_null() {
+            // 官方 `agy acp` 经 agent_message_chunk 下发错误后常以 end_turn 收尾；若本轮末项本身即为实时错误，
+            // 同样视为执行出错并暂停队列，绝不把报错当正常回复继续派发后续排队消息。
+            let ended_with_acp_error = turn["items"]
+                .as_array()
+                .and_then(|items| items.last())
+                .is_some_and(|item| item["type"] == "error" && item["source"] == "antigravity");
+            if failed || interrupted || !turn["error"].is_null() || ended_with_acp_error {
                 c.remote_queue.pause_for_error(
                     turn_id,
                     "上一轮执行出错或未正常完成，队列已暂停；请核对后手动重试",
@@ -13545,5 +13551,65 @@ rl.on('line',line=>{
         assert!(ag.published_events.lock().unwrap().is_empty());
         assert!(!ag.should_schedule_discovery("antigravity:local").await);
         assert!(ag.last_discovery_error("antigravity:local").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn handle_session_update_acp_error_chunk_splits_reply_and_pauses_queue() {
+        let (_dir, ag, _auth, _rt) = audit_fixture("", false, true).await;
+        let tid = "antigravity-audit";
+        let active_turn_id = "agy-turn-active-err";
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": active_turn_id,
+                "status": "inProgress",
+                "turnStartedAtMs": 3_000,
+                "items": [
+                    { "id": "u2", "type": "userMessage", "content": [{ "type": "text", "text": "继续审查" }] }
+                ]
+            })]
+            .into();
+            c.active_turn_id = Some(active_turn_id.into());
+            c.remote_queue.enqueue(json!({ "prompt": "下一条排队消息" }), 3_100);
+            ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+        }
+        ag.published_events.lock().unwrap().clear();
+
+        let err_text = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "等待审查结果返回。" }
+            }),
+        )
+        .await;
+        ag.handle_session_update(
+            tid,
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("\n⚠ {err_text}\n") }
+            }),
+        )
+        .await;
+        ag.finish_turn(tid, active_turn_id, Ok(json!({ "stopReason": "end_turn" })))
+            .await;
+
+        let finished = ag.conversation(tid).await.unwrap();
+        let items = finished.turns[0]["items"].as_array().unwrap();
+        assert_eq!(items[1]["type"], "agentMessage");
+        assert_eq!(items[1]["text"], "等待审查结果返回。");
+        assert_eq!(items[2]["type"], "error");
+        assert_eq!(items[2]["message"], err_text);
+        assert!(ag.published_events.lock().unwrap().iter().any(|ev| {
+            ev["method"] == "item/updated"
+                && ev["params"]["item"]["type"] == "error"
+                && ev["params"]["item"]["message"] == err_text
+        }));
+        assert!(
+            finished.remote_queue.paused,
+            "以实时 ACP 错误帧收尾的轮次必须暂停后续排队消息"
+        );
     }
 }

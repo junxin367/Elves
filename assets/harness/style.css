@@ -1779,6 +1779,16 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .activity-error-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .activity-error-detail{margin:2px 0 6px 21px;padding-left:10px;border-left:2px solid var(--line);border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line));color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .activity-error-detail-line+.activity-error-detail-line{margin-top:4px}
+/* 用户要求位于助手回复之后、直接呈现在主会话流中的报错独占一行并以主级红/琥珀报错样式展示，
+ * 视觉字号、图标与纯色对比度对齐 .turn-error-notice，同时保留折叠活动抽屉内 .activity-body 的紧凑 86% 样式。 */
+.turn>.activity-error-row{gap:8px;padding:6px 0 4px;font-size:.92857rem;line-height:1.65;color:var(--danger-text,var(--danger))}
+.turn>.activity-error-row.tone-warning{color:var(--warning-text,var(--warning))}
+.turn>.activity-error-row.tone-danger{color:var(--danger-text,var(--danger))}
+.turn>.activity-error-row>.activity-error-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon{flex:0 0 16px;width:16px;height:16px}
+.turn>.activity-error-row>.activity-error-icon>.ui-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon>.ui-icon{width:16px;height:16px}
+.turn>.activity-error-details{font-size:.92857rem;line-height:1.65}
+.turn>.activity-error-details.tone-warning{color:var(--warning-text,var(--warning))}
+.turn>.activity-error-details.tone-danger{color:var(--danger-text,var(--danger))}
 @media(prefers-reduced-motion:reduce){.turn-error-retry-inline.is-loading>.ui-icon{animation:none}.reconnecting-chevron{transition:none}}
 .tool-item[open]{border-color:transparent;background:transparent}
 .generic-tool-item{margin:0 0 4px}

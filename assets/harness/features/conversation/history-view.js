@@ -367,9 +367,11 @@ export function renderMessages(keepScroll = true) {
       historyLoad.dataset.historyPage = "older";
     }
     const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
-    const isDuplicateAgyErrorMessage = item => item?.type === "agentMessage"
-      && turn.error?.source === "antigravity"
-      && !!nativeErrorTexts?.includes(textContent(item));
+    const isDuplicateAgyErrorMessage = item => turn.error?.source === "antigravity"
+      && (item?.type === "agentMessage" && !!nativeErrorTexts?.includes(textContent(item))
+        || item?.type === "error" && item.source === "antigravity"
+          && typeof item.id === "string" && item.id.startsWith("agy-error-")
+          && !!nativeErrorTexts?.includes(item.nativeMessage ?? item.message));
     const turnItems = turn.items || [];
     const finalIndex = finalMessageIndex(turn, { ignoreItem: isDuplicateAgyErrorMessage });
     const turnRunning = turn === lastRealTurn && turn.status === "inProgress"
@@ -456,7 +458,8 @@ export function renderMessages(keepScroll = true) {
         afterTurnEvents.push(item);
         continue;
       }
-      if (finalIndex >= 0 && index > finalIndex && transcriptEventTypes.has(item.type)) {
+      // 用户要求报错独立成行展示：位于最终回复之后的 error 项随尾部时间线留在回复正下方独占一行，不并入前置折叠活动。
+      if (finalIndex >= 0 && index > finalIndex && (transcriptEventTypes.has(item.type) || item.type === "error")) {
         afterFinalEvents.push(item);
         continue;
       }
