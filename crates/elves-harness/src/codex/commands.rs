@@ -1373,6 +1373,14 @@ impl CodexHarness {
                 queue[index].state = "queued".into();
                 queue[index].manual_paused = false;
                 inputs(&queue[index].payload)?;
+                response["messageId"] = json!(message_id);
+                // 与新版带 editId 的 editQueued 保持一致：旧版无 editId 编辑提交后同步授权当前条目的门禁，避免系统暂停门禁滞留导致 750ms 空转。
+                data.authorize_queue_edit(
+                    id,
+                    message_id,
+                    editing_active.clone(),
+                    editing_compacting,
+                );
             }
             Ok(())
         };

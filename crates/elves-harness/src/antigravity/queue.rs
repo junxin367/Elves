@@ -69,6 +69,7 @@ impl QueuedMessage {
             "createdAt": self.created_at,
             "remoteQueueSource": "remote",
             "canSendNow": matches!(self.state.as_str(), "queued" | "paused" | ""),
+            "paused": self.state == "paused" || paused,
             "manualPaused": self.state == "paused" && self.manual_paused,
             "pausedReason": if !self.reason.is_empty() {
                 json!(self.reason)
@@ -149,17 +150,28 @@ impl AntigravityQueue {
             return;
         }
         for msg in &mut self.messages {
-            if msg.state.is_empty() || msg.state == "queued" {
+            if msg.state.is_empty()
+                || msg.state == "queued"
+                || (msg.state == "paused" && msg.manual_paused)
+            {
+                let was_manual = msg.manual_paused;
                 msg.state = "paused".into();
-                if msg.reason.is_empty() {
+                msg.manual_paused = false;
+                if was_manual || msg.reason.is_empty() {
                     msg.reason = "原队列已暂停，请手动重试".into();
                 }
             }
         }
         for edit in self.edits.values_mut() {
-            if edit.state == "editing" && (edit.original.state.is_empty() || edit.original.state == "queued") {
+            if edit.state == "editing"
+                && (edit.original.state.is_empty()
+                    || edit.original.state == "queued"
+                    || (edit.original.state == "paused" && edit.original.manual_paused))
+            {
+                let was_manual = edit.original.manual_paused;
                 edit.original.state = "paused".into();
-                if edit.original.reason.is_empty() {
+                edit.original.manual_paused = false;
+                if was_manual || edit.original.reason.is_empty() {
                     edit.original.reason = "原队列已暂停，请手动重试".into();
                 }
             }
@@ -168,31 +180,34 @@ impl AntigravityQueue {
 
     pub(crate) fn pause(&mut self, reason: &str) {
         self.paused = true;
-        if !reason.is_empty() {
-            for msg in &mut self.messages {
-                if msg.state.is_empty()
-                    || msg.state == "queued"
-                    || (msg.state == "paused" && msg.manual_paused)
-                {
-                    msg.state = "paused".into();
-                    msg.manual_paused = false;
-                    msg.reason = reason.to_owned();
-                }
+        let effective_reason = if reason.is_empty() {
+            "队列已暂停，请核对后手动重试"
+        } else {
+            reason
+        };
+        for msg in &mut self.messages {
+            if msg.state.is_empty()
+                || msg.state == "queued"
+                || (msg.state == "paused" && msg.manual_paused)
+            {
+                msg.state = "paused".into();
+                msg.manual_paused = false;
+                msg.reason = effective_reason.to_owned();
             }
-            // 多条并发编辑期间发生暂停：同步将进行中的原始消息标为系统暂停（并清除手动暂停标记），
-            // 避免后续提交其中一条清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
-            for edit in self.edits.values_mut() {
-                if edit.state == "editing"
-                    && (edit.original.state.is_empty()
-                        || edit.original.state == "queued"
-                        || (edit.original.state == "paused" && edit.original.manual_paused))
-                {
-                    let was_manual = edit.original.manual_paused;
-                    edit.original.state = "paused".into();
-                    edit.original.manual_paused = false;
-                    if was_manual || edit.original.reason.is_empty() {
-                        edit.original.reason = reason.to_owned();
-                    }
+        }
+        // 多条并发编辑期间发生暂停：同步将进行中的原始消息标为系统暂停（并清除手动暂停标记），
+        // 避免后续提交其中一条清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
+        for edit in self.edits.values_mut() {
+            if edit.state == "editing"
+                && (edit.original.state.is_empty()
+                    || edit.original.state == "queued"
+                    || (edit.original.state == "paused" && edit.original.manual_paused))
+            {
+                let was_manual = edit.original.manual_paused;
+                edit.original.state = "paused".into();
+                edit.original.manual_paused = false;
+                if was_manual || edit.original.reason.is_empty() {
+                    edit.original.reason = effective_reason.to_owned();
                 }
             }
         }
@@ -286,7 +301,8 @@ impl AntigravityQueue {
             msg.reason = reason.to_owned();
             msg.manual_paused = false;
             self.paused = true;
-            // 同步冻结其余尚未发送的排队消息（含原单条手动暂停项），防止后续单条操作解除 paused 时顺带放行旧项或掩盖系统失败原因。
+            // 同步冻结其余尚未发送的排队消息及进行中的编辑原件（含原单条手动暂停项），
+            // 防止后续单条操作解除 paused 或撤销编辑时顺带放行旧项或掩盖系统失败原因。
             for other in &mut self.messages {
                 if other.id != id
                     && (other.state.is_empty()
@@ -298,6 +314,21 @@ impl AntigravityQueue {
                     other.manual_paused = false;
                     if was_manual || other.reason.is_empty() {
                         other.reason = "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
+                    }
+                }
+            }
+            for edit in self.edits.values_mut() {
+                if edit.state == "editing"
+                    && edit.original.id != id
+                    && (edit.original.state.is_empty()
+                        || edit.original.state == "queued"
+                        || (edit.original.state == "paused" && edit.original.manual_paused))
+                {
+                    let was_manual = edit.original.manual_paused;
+                    edit.original.state = "paused".into();
+                    edit.original.manual_paused = false;
+                    if was_manual || edit.original.reason.is_empty() {
+                        edit.original.reason = "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
                     }
                 }
             }
@@ -323,7 +354,7 @@ impl AntigravityQueue {
     }
 
     /// 用户要求仅暂停当前这一条排队消息，队列中其余项保持正常且不设置整队级 `paused`。
-    /// 返回 `Ok(true)` 表示发生实际状态变更；已是暂停状态返回 `Ok(false)` 供外层跳过写盘与广播。
+    /// 整队已处于系统暂停或目标项已暂停时幂等返回 `Ok(false)`，不降级系统暂停语义并跳过写盘与广播。
     pub(crate) fn pause_item(&mut self, id: &str) -> Result<bool, ApiError> {
         let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) else {
             return Err(ApiError::new(409, "待发送消息已不在队列中"));
@@ -331,7 +362,7 @@ impl AntigravityQueue {
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
         }
-        if msg.state.is_empty() || msg.state == "queued" {
+        if !self.paused && (msg.state.is_empty() || msg.state == "queued") {
             msg.state = "paused".into();
             msg.manual_paused = true;
             msg.reason = MANUAL_PAUSED_REASON.into();
@@ -504,12 +535,18 @@ impl AntigravityQueue {
         let slot = self.messages.iter_mut().find(|m| m.id == updated.id && m.state == "editing")
             .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
         *slot = updated.clone();
-        // 明确提交只恢复本条，原任务失败/停止留下的其他待发消息与其余并发编辑显式转为 paused 防止被顺带续发。
+        // 明确提交只恢复本条，原任务失败/停止留下的其他待发消息与其余并发编辑（含原手动暂停项）显式转为系统 paused 防止被顺带续发。
         if self.paused {
             for other in &mut self.messages {
-                if other.id != committed_id && (other.state.is_empty() || other.state == "queued") {
+                if other.id != committed_id
+                    && (other.state.is_empty()
+                        || other.state == "queued"
+                        || (other.state == "paused" && other.manual_paused))
+                {
+                    let was_manual = other.manual_paused;
                     other.state = "paused".into();
-                    if other.reason.is_empty() {
+                    other.manual_paused = false;
+                    if was_manual || other.reason.is_empty() {
                         other.reason = "原队列已暂停，请手动重试".into();
                     }
                 }
@@ -517,10 +554,14 @@ impl AntigravityQueue {
             for other_edit in self.edits.values_mut() {
                 if other_edit.state == "editing"
                     && other_edit.original.id != committed_id
-                    && (other_edit.original.state.is_empty() || other_edit.original.state == "queued")
+                    && (other_edit.original.state.is_empty()
+                        || other_edit.original.state == "queued"
+                        || (other_edit.original.state == "paused" && other_edit.original.manual_paused))
                 {
+                    let was_manual = other_edit.original.manual_paused;
                     other_edit.original.state = "paused".into();
-                    if other_edit.original.reason.is_empty() {
+                    other_edit.original.manual_paused = false;
+                    if was_manual || other_edit.original.reason.is_empty() {
                         other_edit.original.reason = "原队列已暂停，请手动重试".into();
                     }
                 }
@@ -555,10 +596,16 @@ impl AntigravityQueue {
         let mut needs_compact = false;
         if edit.state == "editing" {
             let mut original = edit.original.clone();
-            // 若编辑期间队列转为暂停，取消编辑还原后须同步保留暂停态，不得绕过暂停自动发送。
-            if self.paused && (original.state.is_empty() || original.state == "queued") {
+            // 若编辑期间队列转为系统暂停，取消编辑还原后须同步升级为系统暂停，不得绕过系统暂停保护。
+            if self.paused
+                && (original.state.is_empty()
+                    || original.state == "queued"
+                    || (original.state == "paused" && original.manual_paused))
+            {
+                let was_manual = original.manual_paused;
                 original.state = "paused".into();
-                if original.reason.is_empty() {
+                original.manual_paused = false;
+                if was_manual || original.reason.is_empty() {
                     original.reason = "原队列已暂停，请手动重试".into();
                 }
             }
@@ -750,8 +797,10 @@ mod tests {
         assert!(!queue.paused);
         assert_eq!(queue.next_ready().unwrap().id, m1.id);
         let snap1 = queue.snapshot("t", "ep");
+        assert_eq!(snap1["queuedMessages"][0]["paused"], false);
         assert_eq!(snap1["queuedMessages"][0]["manualPaused"], false);
         assert!(snap1["queuedMessages"][0]["pausedReason"].is_null());
+        assert_eq!(snap1["queuedMessages"][1]["paused"], true);
         assert_eq!(snap1["queuedMessages"][1]["manualPaused"], true);
         assert_eq!(snap1["queuedMessages"][1]["pausedReason"], MANUAL_PAUSED_REASON);
 
@@ -785,5 +834,40 @@ mod tests {
         assert_eq!(queue.resume_item(&m2.id).unwrap_err().code, 409);
         assert_eq!(queue.pause_item("non-existent").unwrap_err().code, 409);
         assert_eq!(queue.resume_item("non-existent").unwrap_err().code, 409);
+
+        // 5) delivery_failed 发生时同步升级正在编辑中的手动暂停原件，撤销编辑后不得残留 manual_paused。
+        let mut dq = AntigravityQueue::default();
+        let d1 = dq.enqueue(json!({"prompt":"发送中","clientUserMessageId":"d1"}), 1);
+        let d2 = dq.enqueue(json!({"prompt":"暂停后编辑","clientUserMessageId":"d2"}), 2);
+        dq.pause_item(&d2.id).unwrap();
+        dq.begin_edit(&d2.id, "ed2", &json!({"originalText":"暂停后编辑","clientUserMessageId":"d2","createdAt":2}))
+            .unwrap();
+        dq.mark_sending(&d1.id).unwrap();
+        dq.delivery_failed(&d1.id, false, "投递失败");
+        assert!(!dq.edits["ed2"].original.manual_paused);
+        dq.cancel_edit("ed2", &json!({"editId":"ed2"})).unwrap();
+        assert_eq!(dq.messages[1].state, "paused");
+        assert!(!dq.messages[1].manual_paused);
+        assert_eq!(dq.resume_item(&d2.id).unwrap_err().code, 409);
+
+        // 6) freeze_pending_if_paused 与 pause("") 同步升级 manual_paused（含编辑原件）；整队 paused 时 pause_item 不降级。
+        let mut fq = AntigravityQueue::default();
+        let f1 = fq.enqueue(json!({"prompt":"f1","clientUserMessageId":"f1"}), 1);
+        let f2 = fq.enqueue(json!({"prompt":"f2","clientUserMessageId":"f2"}), 2);
+        fq.pause_item(&f1.id).unwrap();
+        fq.paused = true;
+        assert_eq!(fq.snapshot("t", "ep")["queuedMessages"][1]["paused"], true);
+        assert!(!fq.pause_item(&f2.id).unwrap(), "整队暂停下不得降级为 manual_paused");
+        fq.freeze_pending_if_paused();
+        assert!(!fq.messages[0].manual_paused);
+        assert_eq!(fq.messages[0].reason, "原队列已暂停，请手动重试");
+        assert_eq!(fq.messages[1].state, "paused");
+
+        let mut eq = AntigravityQueue::default();
+        let e1 = eq.enqueue(json!({"prompt":"e1","clientUserMessageId":"e1"}), 1);
+        eq.pause_item(&e1.id).unwrap();
+        eq.pause("");
+        assert!(!eq.messages[0].manual_paused);
+        assert_eq!(eq.messages[0].reason, "队列已暂停，请核对后手动重试");
     }
 }

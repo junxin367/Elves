@@ -103,6 +103,7 @@ import {
 import {
   editingMessage, queuedEditSubmittingAction, setEditingMessage, updateMessageEditor
 } from "../messages/message-edit.js";
+import { reloadQueue } from "../queue/queue.js";
 import { restoreUnfinishedQueuedMessageEdit, submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, queueVersion, queuedEditActions } from "../queue/state.js";
@@ -604,12 +605,27 @@ export function updateComposer({ followEnd = false } = {}) {
       label: "已人工核对", accessibleLabel: "在本机核对后解除目标提交锁定", variant: "text", size: "sm",
       onClick: () => void manuallyResolveGoalComposer(pending),
     }));
-    else if (!queuedEditActions.has(pending.action) && !pendingQueueItem && !pendingWithdrawal && !claudeMessage) box.append(createButton({
+    // 常规未知回执核对期仅保留“查回执”避免误解锁；但当队列操作回执明确 404（receiptMissing）或损坏/属旧授权（unavailable）时，
+    // 必须开放“已人工确认”入口并在解锁后刷新队列，防止会话永久死锁。
+    else if (!queuedEditActions.has(pending.action)
+        && (!pendingQueueItem || pending.receiptMissing || unavailable)
+        && !pendingWithdrawal && !claudeMessage) box.append(createButton({
       label: "已人工确认", accessibleLabel: "确认检查会话后解除锁定", variant: "text", size: "sm",
       onClick: async () => {
         const current = pending;
-        if (await confirmAction("解除发送锁定", "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。", "已核对，解除锁定", true)
-            && pending === current) { savePending(null); updateComposer(); }
+        const scope = privateInputScope(session), generation = recoveryGeneration;
+        const title = pendingQueueItem ? "解除队列操作锁定" : "解除发送锁定";
+        const body = pendingQueueItem
+          ? "请先检查本机或网页会话中的队列状态。解除锁定不会重复提交该队列操作；仅在已核对结果后继续。"
+          : "请先检查本机或网页会话。解除锁定不会重发，但再次发送可能重复执行；仅在已核对结果后继续。";
+        if (await confirmAction(title, body, "已核对，解除锁定", true)
+            && pending === current
+            && privateInputScope(session) === scope && generation === recoveryGeneration) {
+          savePending(null);
+          updateComposer();
+          if (pendingQueueItem && connected && selectedId === current.payload?.threadId)
+            void reloadQueue().catch(() => {});
+        }
       },
     }));
     // Claude 的自动结案仍无结论（例如会话一直处于执行中）超过 3 分钟，才提供放弃等待；

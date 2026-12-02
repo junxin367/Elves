@@ -62,6 +62,7 @@ impl Queued {
             "text":if self.compact {json!("压缩上下文")} else {self.payload["prompt"].clone()},
             "prompt":self.payload["prompt"],"createdAt":self.created_at,
             "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
+            "paused":self.state=="paused",
             "manualPaused":self.state=="paused" && self.manual_paused,
             "pausedReason":match self.state.as_str() {
                 "unknown" => json!("消息送达状态待核对"),
@@ -652,17 +653,22 @@ mod tests {
         let live_view = store.queue("thread-manual", "ep");
         let live_items = live_view["queuedMessages"].as_array().unwrap();
         assert_eq!(live_items.len(), 2);
+        assert_eq!(live_items[0]["paused"], true);
         assert_eq!(live_items[0]["manualPaused"], true);
         assert_eq!(live_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(live_items[1]["paused"], false);
         assert_eq!(live_items[1]["manualPaused"], false);
         assert!(live_items[1]["pausedReason"].is_null(), "运行态其他排队消息不受单条手动暂停影响");
 
-        // 重启后：即使 waiting 门禁转入 recovering，单条手动暂停仍保留自身标记与提示，不被旧系统原因覆盖。
+        // 重启后：即使 waiting 门禁转入 recovering，单条手动暂停仍保留自身标记与提示，不被旧系统原因覆盖；
+        // 未暂停的 queued 项即使附带 gate.reason，其显式 paused 布尔字段仍为 false。
         let reopened = Store::open(directory.path()).unwrap();
         let reopened_view = reopened.queue("thread-manual", "ep");
         let reopened_items = reopened_view["queuedMessages"].as_array().unwrap();
+        assert_eq!(reopened_items[0]["paused"], true);
         assert_eq!(reopened_items[0]["manualPaused"], true);
         assert_eq!(reopened_items[0]["pausedReason"], "已暂停自动发送，点击重试恢复");
+        assert_eq!(reopened_items[1]["paused"], false);
         assert_eq!(reopened_items[1]["manualPaused"], false);
         assert_eq!(reopened_items[1]["pausedReason"], "旧系统原因");
 

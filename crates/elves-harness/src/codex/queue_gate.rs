@@ -107,18 +107,25 @@ impl Data {
             .is_some_and(|gate| matches!(gate.phase.as_str(), "recovering" | "paused"))
         {
             for message in self.queues.get_mut(id).into_iter().flatten() {
-                if message.id != message_id && message.state == "queued" {
+                if message.id != message_id
+                    && (message.state == "queued"
+                        || (message.state == "paused" && message.manual_paused))
+                {
                     message.state = "paused".into();
+                    message.manual_paused = false;
                 }
             }
-            // 同会话其他并发编辑在原暂停/恢复期内须继续保持取消后暂停，不能因本次单条授权而绕过暂停保护。
+            // 同会话其他并发编辑在原暂停/恢复期内须继续保持取消后暂停（含原手动暂停项同步升级为系统暂停），
+            // 不能因本次单条授权覆写门禁而绕过重启或系统暂停保护。
             for edit in self.edits.values_mut() {
                 if edit.thread_id == id
                     && edit.state == "editing"
                     && edit.message_id != message_id
-                    && edit.original.state == "queued"
+                    && (edit.original.state == "queued"
+                        || (edit.original.state == "paused" && edit.original.manual_paused))
                 {
                     edit.original.state = "paused".into();
+                    edit.original.manual_paused = false;
                 }
             }
         }
@@ -1034,7 +1041,46 @@ mod tests {
         assert!(!data.edits["e2"].original.manual_paused);
         let view = data.queue("thread", "ep", 2);
         let item = &view["queuedMessages"][0];
+        assert_eq!(item["paused"], true);
         assert_eq!(item["manualPaused"], false);
         assert_eq!(item["pausedReason"], INTERRUPTED_END);
+
+        // recovering 门禁下对另一条消息授权编辑提交时，同队列的 manual_paused 项与编辑原件必须同步升级为系统暂停，
+        // 避免门禁转 ready 后原手动暂停项借 resumeQueued 绕过重启完成核对。
+        let mut recovering = Data::default();
+        recovering.queues.insert(
+            "thread-rec".into(),
+            vec![
+                make("m1", "paused", true),
+                make("m2", "queued", false),
+                make("m3", "editing", false),
+            ],
+        );
+        recovering.edits.insert(
+            "e3".into(),
+            super::super::store::Edit {
+                thread_id: "thread-rec".into(),
+                message_id: "m3".into(),
+                state: "editing".into(),
+                original: make("m3", "paused", true),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        recovering.queue_gates.insert(
+            "thread-rec".into(),
+            QueueGate {
+                turn_id: Some("turn-1".into()),
+                kind: "turn".into(),
+                phase: "recovering".into(),
+                reason: UNKNOWN_END.into(),
+            },
+        );
+        recovering.authorize_queue_edit("thread-rec", "m2", None, false);
+        assert_eq!(recovering.queue_gates["thread-rec"].phase, "ready");
+        assert!(!recovering.queues["thread-rec"][0].manual_paused);
+        assert_eq!(recovering.queues["thread-rec"][0].state, "paused");
+        assert!(!recovering.edits["e3"].original.manual_paused);
+        assert_eq!(recovering.edits["e3"].original.state, "paused");
     }
 }

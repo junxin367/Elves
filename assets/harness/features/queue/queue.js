@@ -439,9 +439,11 @@ function renderQueuedMessages(messages, previous = null) {
     menu.popupClassName = "queued-message-popup thread-row-popup";
     menu.popupWidth = 112;
     menu.popupAutoWidth = true;
-    // 任意已暂停项（手动暂停或系统/重启/异常暂停）无论会话执行中还是空闲，均禁用“暂停排队消息”，与后端语义一致。
-    const alreadyPaused = manualPaused
-      || (typeof message.pausedReason === "string" && !!message.pausedReason.trim());
+    // 优先依据服务端显式布尔字段 paused 判断是否已暂停，避免 Codex recovering 过渡态的正常 queued 项因附带 gate.reason 被误禁用；
+    // 旧服务缺省 paused 字段时回退按 manualPaused / pausedReason 判定。
+    const alreadyPaused = typeof message.paused === "boolean"
+      ? message.paused
+      : (manualPaused || (typeof message.pausedReason === "string" && !!message.pausedReason.trim()));
     menu.menuOptions = [
       ...(!compact ? [{
         label: "编辑消息",
@@ -582,7 +584,8 @@ async function removeQueuedMessage(threadId, messageId) {
 async function pauseQueuedMessage(threadId, messageId) {
   if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
-  const owner = captureReceiptOwner({ threadId });
+  const payload = { threadId, messageId };
+  const owner = captureReceiptOwner(payload);
   const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
@@ -590,7 +593,7 @@ async function pauseQueuedMessage(threadId, messageId) {
   if (selectedId === threadId) renderQueueArea();
   const readVersion = queueVersion;
   try {
-    const request = mutate("pauseQueued", { threadId, messageId }, { reliable: true });
+    const request = mutate("pauseQueued", payload, { reliable: true });
     updateComposer();
     const result = await request;
     if (!currentAuthorization() || selectedId !== threadId || thread?.id !== threadId) return;
@@ -600,7 +603,17 @@ async function pauseQueuedMessage(threadId, messageId) {
     if (!applied || result?.queueSyncPending)
       void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
   } catch (error) {
-    if (currentAuthorization()) reportMutationError(error, owner);
+    if (currentAuthorization()) {
+      reportMutationError(error, owner);
+      // 明确失败（如 409 消息已离队或状态已变）且未保留待查回执时立即同步服务端队列，避免前端滞留过期状态；
+      // 跳过本地未提交拦截（notSubmitted）及 401/断连恢复期，避免在重登恢复页多发请求或二次弹错。
+      if (!error?.notSubmitted && error?.code !== 401 && connected
+          && !receiptForPayload(payload) && selectedId === threadId)
+        void reloadQueue().catch(reloadError => {
+          if (currentAuthorization() && connected && reloadError?.code !== 401)
+            receiptNotice(owner, reloadError.message, true);
+        });
+    }
   } finally {
     queuedActionBusy.delete(key);
     if (currentAuthorization() && selectedId === threadId) updateComposer();
@@ -609,7 +622,8 @@ async function pauseQueuedMessage(threadId, messageId) {
 async function resumeQueuedMessage(threadId, messageId) {
   if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
-  const owner = captureReceiptOwner({ threadId });
+  const payload = { threadId, messageId };
+  const owner = captureReceiptOwner(payload);
   const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
@@ -617,7 +631,7 @@ async function resumeQueuedMessage(threadId, messageId) {
   if (selectedId === threadId) renderQueueArea();
   const readVersion = queueVersion;
   try {
-    const request = mutate("resumeQueued", { threadId, messageId }, { reliable: true });
+    const request = mutate("resumeQueued", payload, { reliable: true });
     updateComposer();
     const result = await request;
     if (!currentAuthorization() || selectedId !== threadId || thread?.id !== threadId) return;
@@ -628,7 +642,17 @@ async function resumeQueuedMessage(threadId, messageId) {
       void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
     if (!isActiveThread()) scheduleReload();
   } catch (error) {
-    if (currentAuthorization()) reportMutationError(error, owner);
+    if (currentAuthorization()) {
+      reportMutationError(error, owner);
+      // 例如后台轮次失败将手动暂停项升级为系统暂停后，点击“重试”收到 409 时必须立即刷新队列以同步为系统暂停态，避免无限 409 循环；
+      // 跳过本地未提交拦截（notSubmitted）及 401/断连恢复期，避免在重登恢复页多发请求或二次弹错。
+      if (!error?.notSubmitted && error?.code !== 401 && connected
+          && !receiptForPayload(payload) && selectedId === threadId)
+        void reloadQueue().catch(reloadError => {
+          if (currentAuthorization() && connected && reloadError?.code !== 401)
+            receiptNotice(owner, reloadError.message, true);
+        });
+    }
   } finally {
     queuedActionBusy.delete(key);
     if (currentAuthorization() && selectedId === threadId) updateComposer();

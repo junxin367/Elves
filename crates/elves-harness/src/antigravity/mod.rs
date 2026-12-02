@@ -6171,15 +6171,8 @@ impl Antigravity {
                         conv.permission_mode = c.permission_mode.clone();
                         conv.permission_revision = c.permission_revision;
                         if conv.remote_queue.paused {
-                            // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息仍保持 paused 等待人工核对。
-                            for queued in &mut conv.remote_queue.messages {
-                                if queued.state.is_empty() || queued.state == "queued" {
-                                    queued.state = "paused".into();
-                                    if queued.reason.is_empty() {
-                                        queued.reason = "原队列已暂停，请手动重试".into();
-                                    }
-                                }
-                            }
+                            // 直接发送新消息只解除全局暂停标志，先前因失败暂停的旧排队消息及进行中编辑原件仍保持系统 paused 等待人工核对。
+                            conv.remote_queue.freeze_pending_if_paused();
                             conv.remote_queue.paused = false;
                         }
                         self.persist_locked(&mut saved, None).await?;

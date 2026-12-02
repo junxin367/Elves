@@ -694,6 +694,8 @@ pub(super) struct Claude {
     sdk_catalogs: Mutex<HashMap<String, (Instant, Value)>>,
     // 正在后台重新探测的目录键，避免同一目录同时起多个探测进程。
     sdk_catalog_refreshing: Mutex<std::collections::HashSet<String>>,
+    // 正在后台唤醒空闲队列的会话 ID 集合，防止重复 resumeQueued 引发并发唤醒风暴。
+    queue_wakeups: std::sync::Mutex<std::collections::HashSet<String>>,
     // SDK 宿主/读取器脚本在各 WSL 实例里的路径；用来判断哪些 CLI 进程属于本程序，数据目录不变，进程生命周期内只换算一次。
     sdk_scripts: Mutex<HashMap<String, sdk::Scripts>>,
     // 测试里假读取器对 holders 请求的回答：每项 {"pid":…,"mine":bool}；传入本程序脚本标记时 mine 项不算外部持有。
@@ -805,6 +807,7 @@ impl Claude {
             metadata: Mutex::new(HashMap::new()),
             sdk_catalogs: Mutex::new(HashMap::new()),
             sdk_catalog_refreshing: Mutex::new(std::collections::HashSet::new()),
+            queue_wakeups: std::sync::Mutex::new(std::collections::HashSet::new()),
             sdk_scripts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_holders: std::sync::Mutex::new(Vec::new()),
@@ -1150,6 +1153,42 @@ impl Claude {
                 saved.conversations.rollback();
                 if let Some(marks) = marks {
                     // 文件可能已部分写入：回滚后仍把它们标为落盘状态未知，下次一定重写。
+                    saved.finish(&marks, false);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// 在单一 `saved` 写锁内执行条件持久修改：仅当闭包返回 `changed == true` 时落盘并发布快照，
+    /// 幂等无变更分支直接回滚并免写盘，兼顾线性一致性与零多余 IO。
+    async fn change_if_changed<T>(
+        &self,
+        change: impl FnOnce(&mut Saved) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<(T, bool)> {
+        let mut saved = self.saved.lock().await;
+        self.saved.suppress_drop_publish();
+        saved.conversations.begin();
+        let (value, changed) = match change(&mut saved) {
+            Ok(pair) => pair,
+            Err(failure) => {
+                saved.conversations.rollback();
+                return Err(failure);
+            }
+        };
+        if !changed {
+            saved.conversations.rollback();
+            return Ok((value, false));
+        }
+        match self.write_locked(&mut saved).await {
+            Ok(()) => {
+                saved.conversations.commit();
+                self.saved.publish(&saved);
+                Ok((value, true))
+            }
+            Err((failure, marks)) => {
+                saved.conversations.rollback();
+                if let Some(marks) = marks {
                     saved.finish(&marks, false);
                 }
                 Err(failure)

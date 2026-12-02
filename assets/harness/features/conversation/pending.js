@@ -417,7 +417,16 @@ async function checkOriginalReceipt(current) {
           });
           if (current.action === "resumeQueued" && !isActiveThread()) scheduleReload();
         }
-      } else notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
+      } else {
+        notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
+        // 暂停/恢复回执核对明确失败（如 409 项已升级为系统暂停或已离队）时同步刷新队列，避免滞留过期手动暂停按钮。
+        if (["pauseQueued", "resumeQueued"].includes(current.action) && selectedId === id) {
+          void reloadQueue().catch(error => {
+            if (deviceId === session?.device.id && generation === recoveryGeneration
+                && operationScope === privateInputScope(session)) notice(error.message, true);
+          });
+        }
+      }
       updateComposer(); return;
     }
     if (current.action === "reorderQueued") {

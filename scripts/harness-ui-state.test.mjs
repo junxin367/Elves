@@ -10098,18 +10098,25 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
   assert.equal(context.thread.queuedMessages[0].manualPaused, false);
   assert.equal(reloaded, 1, "空闲态恢复暂停后应安排刷新以同步自动派发");
 
-  // 5) 系统暂停项在执行态同样禁用“暂停排队消息”；pauseQueued / resumeQueued 在途显示暂停中/恢复中，异常核对显示待确认。
+  // 5) 系统暂停项在执行态同样禁用“暂停排队消息”；而显式 paused:false（如 Codex recovering 过渡态）即使附带 pausedReason 仍允许暂停。
   const sysPaused = {
     id: "m-sys", text: "系统暂停项", clientUserMessageId: "c-sys", createdAt: 4,
-    manualPaused: false, pausedReason: "上一轮执行出错，队列已暂停",
+    paused: true, manualPaused: false, pausedReason: "上一轮执行出错，队列已暂停",
     submission: { status: "queued" }, canSendNow: true,
   };
-  const h5 = queueDeliveryHarness([sysPaused, normal]);
+  const recoveringQueued = {
+    id: "m-rec", text: "恢复核对中排队项", clientUserMessageId: "c-rec", createdAt: 5,
+    paused: false, manualPaused: false, pausedReason: "上次任务状态待核对",
+    submission: { status: "queued" }, canSendNow: true,
+  };
+  const h5 = queueDeliveryHarness([sysPaused, normal, recoveringQueued]);
   h5.context.thread.status = { type: "active" };
-  const rows5 = h5.context.renderQueuedMessages([sysPaused, normal]).children;
+  const rows5 = h5.context.renderQueuedMessages([sysPaused, normal, recoveringQueued]).children;
   const sysMenu = rows5[0].children.find(n => n.className === "queued-menu-button");
   assert.equal(sysMenu.menuOptions[1].label, "暂停排队消息");
   assert.equal(sysMenu.menuOptions[1].disabled, true, "系统暂停项在执行中也必须禁用暂停菜单");
+  const recMenu = rows5[2].children.find(n => n.className === "queued-menu-button");
+  assert.equal(recMenu.menuOptions[1].disabled, false, "显式 paused:false 的 recovering 过渡项仍应允许单条暂停");
 
   h5.context.pending = { action: "pauseQueued", payload: { threadId: "main", messageId: "m1" }, receiptState: "pending" };
   let btnM1 = h5.context.renderQueuedMessages([sysPaused, normal]).children[1].children.find(n => n.className === "queued-steer-button");
@@ -13557,6 +13564,67 @@ test("pauseQueued 与 resumeQueued 回执核对校验 messageId、兼容旧快�
   assert.equal(steerConfirmed, 0, "pauseQueued 遇 404 不得误判为引导成功");
   assert.equal(h4.context.pending?.receiptMissing, true);
   assert.equal(h4.requests.length, 2, "非 steerQueued 遇 404 不应再发 /api/read/queue 或 /api/read/history");
+
+  // 5) 404 (receiptMissing) 与损坏 (unavailable) 终态必须开放“已人工确认”入口，弹窗使用队列语义文案，
+  // 确认解锁后刷新队列避免死锁；若弹窗打开期间切换授权代次则拒绝误解锁。
+  const confirmTitles = [];
+  h4.context.confirmAction = async title => { confirmTitles.push(title); return true; };
+  h4.context.renderPending();
+  const banner404 = h4.area.children.at(-1);
+  const manualBtn404 = banner404.children.find(node => node.label === "已人工确认");
+  assert.ok(manualBtn404, "pauseQueued 404 终态必须提供已人工确认入口");
+  await manualBtn404.action();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(confirmTitles[0], "解除队列操作锁定");
+  assert.equal(h4.context.pending, null);
+  assert.ok(h4.refreshes.includes("queue"), "人工确认解锁队列回执后应刷新队列同步服务端状态");
+
+  const h5 = queuedReceiptHarness();
+  h5.context.confirmAction = async () => { h5.context.recoveryGeneration++; return true; };
+  h5.context.savePending({
+    id: "corrupted-rec", action: "resumeQueued", payload: { threadId: "main", messageId: "queued-a" },
+    deviceId: "device-a", receiptSurface: "main", invalid: true, time: Date.now() - 60000,
+  });
+  h5.context.renderPending();
+  const bannerUnavailable = h5.area.children.at(-1);
+  const manualBtnUnavailable = bannerUnavailable.children.find(node => node.label === "已人工确认");
+  assert.ok(manualBtnUnavailable, "损坏的 resumeQueued 回执必须提供已人工确认解锁入口");
+  await manualBtnUnavailable.action();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(h5.context.pending, "确认弹窗期间切换授权代次不得误清 pending 或刷新队列");
+  assert.deepEqual(h5.refreshes, []);
+
+  // 6) resumeQueued 直接返回 409 或经回执核对返回 failed 时自动刷新队列；但 401 恢复期及 notSubmitted 本地拦截不得误刷队列。
+  const h6 = queuedReceiptHarness();
+  h6.context.thread.queuedMessages = [{ id: "queued-a", text: "原队列正文", paused: true, manualPaused: true }];
+  const op6 = h6.invoke("resumeQueued");
+  h6.requests[0].reject(Object.assign(new Error("该消息因异常或重启已暂停，请直接重试或引导"), { code: 409 }));
+  await op6;
+  assert.equal(h6.context.pending, null);
+  assert.deepEqual(h6.refreshes, ["queue"], "resumeQueued 直接 409 失败后必须刷新队列同步为系统暂停态");
+
+  const h7 = queuedReceiptHarness();
+  const op7 = h7.invoke("resumeQueued");
+  h7.requests[0].reject(Object.assign(new Error("网络中断"), { code: 0 }));
+  await op7;
+  const check7 = h7.context.resolvePending();
+  h7.receipt(1, "failed", { ok: false, code: 409, message: "该消息因异常或重启已暂停，请直接重试或引导" });
+  await check7;
+  assert.equal(h7.context.pending, null);
+  assert.deepEqual(h7.refreshes, ["queue"], "resumeQueued 回执核对 failed 后必须刷新队列同步状态");
+
+  const h8 = queuedReceiptHarness();
+  const op8 = h8.invoke("resumeQueued");
+  h8.context.connected = false;
+  h8.requests[0].reject(Object.assign(new Error("登录已失效"), { code: 401 }));
+  await op8;
+  assert.deepEqual(h8.refreshes, [], "401/断连恢复期不得误触发 reloadQueue");
+
+  const h9 = queuedReceiptHarness();
+  const op9 = h9.invoke("pauseQueued");
+  h9.requests[0].reject(Object.assign(new Error("会话正在删除"), { code: 409, notSubmitted: true }));
+  await op9;
+  assert.deepEqual(h9.refreshes, [], "notSubmitted 本地拦截不得误触发 reloadQueue");
 });
 
 test("排队压缩仅在空闲时重试，成功回执也不伪造用户正文或引导占位", async () => {
