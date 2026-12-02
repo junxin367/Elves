@@ -1275,6 +1275,15 @@ impl HarnessController {
                     }
                 }
             };
+            // 用户要求（2026-12-02）：对齐 Claude 只读发现思路，Antigravity 会话发现改为纯本地只读逻辑，
+            // Harness 启动时独立异步预热一次（不挂在会被 reconcile/shutdown 强行 abort 的 pump 内，
+            // 防止取消中断 persist_locked 导致存档写锁与落盘状态分叉）。
+            if prewarm_enabled && !controller.closing.load(Ordering::Acquire) {
+                let startup = controller.clone();
+                tokio::spawn(async move {
+                    startup.discover_enabled_antigravity_instances().await;
+                });
+            }
             // 用户要求消除 Codex 流式输出的 650ms 固定轮询攒批与 5s 健康检查阻塞：
             // 1. health_heartbeat 独立执行 check_health（5s 缓存 / 3s RPC 超时）与目录刷新，连通并广播 remote/reconnected 后唤醒事件直推；
             // 2. event_push_pump 仅在 harness_connected 为 true 时排空推送，既保证 remote/reconnected 严格先于 remote/resync 和业务事件，
@@ -2758,17 +2767,29 @@ impl HarnessController {
             self.claude
                 .merge_sidebar_instances(&mut result, Some(ids))
                 .await;
-            // Antigravity 同时支持本机与 WSL 实例；只对已启用实例调用 ACP session/list 发现会话。
+            // 用户要求（2026-12-02）：对齐 Claude 只读发现逻辑，Antigravity 会话发现仅走本地只读索引
+            // （`conversation_summaries.db`），不再冷启 `agy acp` 与 MCP；先原子抢占 in-flight 守卫，
+            // 再将环境配置解析与只读扫描一并下沉至后台批量任务，彻底消除冷启动阻塞与 TOCTOU 并发重入。
+            let mut due_antigravity = Vec::new();
             for id in ids.iter().filter(|id| id.starts_with("antigravity:")) {
-                let outcome = async {
-                    let config = self.antigravity_instance_config(id).await?;
-                    self.antigravity.discover_in(&config, &result).await
+                if self.antigravity.should_schedule_discovery(id).await
+                    && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(id)
+                {
+                    due_antigravity.push((id.clone(), guard));
                 }
-                .await;
-                if let Err(failure) = outcome {
+                if let Some(failure) = self.antigravity.last_discovery_error(id).await {
                     result["antigravityDiscoveryError"] =
                         json!(format!("Antigravity 实例发现暂不可用：{failure}"));
                 }
+            }
+            if !due_antigravity.is_empty() {
+                let controller = authorization.controller.clone();
+                let sidebar_snapshot = result.clone();
+                tokio::spawn(async move {
+                    controller
+                        .run_antigravity_discovery_batch(due_antigravity, sidebar_snapshot)
+                        .await;
+                });
             }
             self.antigravity
                 .merge_sidebar_instances(&mut result, Some(ids))
@@ -2803,6 +2824,83 @@ impl HarnessController {
             user: instance.user,
             executable: instance.executable,
         })
+    }
+
+    /// 按共享设置中已启用的 Antigravity 实例执行一次启动期纯只读会话发现预热。
+    async fn discover_enabled_antigravity_instances(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let ids = self.shared_settings.enabled_antigravity_instance_ids().await;
+        if ids.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        for id in ids {
+            if self.antigravity.should_schedule_discovery(&id).await
+                && let Some(guard) = self.antigravity.try_acquire_discovery_inflight(&id)
+            {
+                due.push((id, guard));
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let mut sidebar = self.harness.folder_sidebar().await;
+        let projects = sidebar["projects"].as_array().cloned().unwrap_or_default();
+        sidebar["projects"] = json!(self.harness.merge_local_projects(projects).await);
+        self.run_antigravity_discovery_batch(due, sidebar).await;
+    }
+
+    /// 在后台批量执行已抢占去重守卫的 Antigravity 只读会话发现：
+    /// 同一批次共享一次 `preferences::detect` 环境目录快照，配置缺失也写入冷却退避，避免热路径反复探测。
+    async fn run_antigravity_discovery_batch(
+        &self,
+        items: Vec<(String, antigravity::DiscoveryInflightGuard)>,
+        sidebar: Value,
+    ) {
+        if items.is_empty() || self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let environments = preferences::detect(&self.state_dir, false).await;
+        let catalog = instances::catalog(&environments);
+        for (id, _inflight) in items {
+            if self.closing.load(Ordering::Acquire) {
+                break;
+            }
+            let config = catalog
+                .iter()
+                .find(|instance| {
+                    instance.id == id && instance.backend == "antigravity" && instance.ready
+                })
+                .map(|instance| antigravity::acp::EnvConfig {
+                    distribution: instance.distribution.clone(),
+                    user: instance.user.clone(),
+                    executable: instance.executable.clone(),
+                });
+            let Some(config) = config else {
+                self.antigravity
+                    .record_discovery_error(
+                        &id,
+                        "所选 Antigravity 实例暂不可用或未检测到 agy CLI".into(),
+                    )
+                    .await;
+                continue;
+            };
+            if let Err(error) = self
+                .antigravity
+                .discover_in_and_notify(&config, &sidebar)
+                .await
+            {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.discovery_failed",
+                    json!({
+                        "instanceId": id,
+                        "message": format!("{error:#}"),
+                    }),
+                );
+            }
+        }
     }
 
     async fn antigravity_instance_config(

@@ -291,6 +291,29 @@ impl SharedSettings {
         self.view(&self.read()?.0)
     }
 
+    /// 读取共享设置中已启用的 Antigravity 实例标识列表（供 Harness 启动期纯只读会话发现预热复用）。
+    /// Antigravity 默认未开启（legacyDefault=false），仅 `sessionInstances` 中显式为 true 的项才返回。
+    pub async fn enabled_antigravity_instance_ids(&self) -> Vec<String> {
+        let _serial = self.serial.lock().await;
+        let Ok((document, _)) = self.read() else {
+            return Vec::new();
+        };
+        let Ok(settings) = effective(&document.values) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = settings["sessionInstances"]
+            .as_object()
+            .into_iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|(id, enabled)| {
+                (id.starts_with("antigravity:") && enabled.as_bool() == Some(true))
+                    .then(|| id.clone())
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn instance_version(&self) -> (&str, u64) {
         // 用户要求保存后不重复加载；回执携带同一服务的原生设置版本，用于识别随后到达的同版本通知。
         (&self.epoch, self.instance_revision.load(Ordering::Acquire))
@@ -783,5 +806,41 @@ mod shared_settings_development {
             assert_eq!(event["params"]["skillCatalogChanged"], false);
             assert!(!event.to_string().contains("sk-secret-must-not-leak"));
         }
+    }
+
+    #[tokio::test]
+    async fn enabled_antigravity_instance_ids_filters_only_explicitly_enabled_antigravity() {
+        let (_directory, auth) = fixture().await;
+        let settings = &auth.controller.shared_settings;
+        assert!(
+            settings.enabled_antigravity_instance_ids().await.is_empty(),
+            "默认 sessionInstances=null 时不得把任何 Antigravity 实例视为已启用"
+        );
+        settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": 0,
+                    "patch": {
+                        "sessionInstances": {
+                            "codex:local": true,
+                            "claude:wsl:demo": true,
+                            "antigravity:wsl:disabled": false,
+                            "antigravity:wsl:enabled": true,
+                            "antigravity:local": true
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            settings.enabled_antigravity_instance_ids().await,
+            vec![
+                "antigravity:local".to_owned(),
+                "antigravity:wsl:enabled".to_owned(),
+            ]
+        );
     }
 }

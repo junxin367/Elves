@@ -9,30 +9,108 @@ use super::super::ApiError;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// 归一化 `session/list` 返回的 cwd：
-/// Windows 上的 `agy acp` 可能返回 `/e%3A/code/...` 或 `/C:/Users/...` 形式的 URI 路径，
-/// 需转为标准本机路径才能与 Elves 的项目目录正确归组。
+/// 归一化 `session/list` 或只读本地索引返回的 cwd：
+/// - 仅在带 `file://`（不区分大小写）或 `/<drive>%3a` / `/<drive>:/` 等 URI 形态时做百分号解码，保证对已归一化路径幂等，不破坏目录名里的字面 `%20` 等片段；
+/// - 兼容 `file://localhost/...`、Windows UNC `file://server/share/...` 以及 POSIX/WSL 路径；
+/// - 拒绝包含 `\0` 的非法路径。
 pub(crate) fn normalize_acp_cwd(raw: &str, is_wsl: bool) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return String::new();
     }
+    let has_file_scheme =
+        trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://");
+    let has_encoded_drive = trimmed.len() >= 5
+        && trimmed.as_bytes()[0] == b'/'
+        && trimmed.as_bytes()[1].is_ascii_alphabetic()
+        && trimmed.as_bytes()[2..5].eq_ignore_ascii_case(b"%3a");
+    let has_slash_drive = trimmed.starts_with('/')
+        && trimmed.len() >= 3
+        && trimmed.as_bytes()[1].is_ascii_alphabetic()
+        && trimmed.as_bytes()[2] == b':';
+
     if is_wsl {
-        return trimmed.to_owned();
+        if !has_file_scheme {
+            return trimmed.to_owned();
+        }
+        let after_scheme = &trimmed[7..];
+        let path_part = if after_scheme.len() >= 10
+            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        {
+            &after_scheme[9..]
+        } else {
+            after_scheme
+        };
+        let decoded = percent_decode(path_part);
+        return if decoded.contains('\0') {
+            String::new()
+        } else {
+            decoded
+        };
     }
-    let decoded = percent_decode(trimmed);
-    let stripped = decoded
-        .strip_prefix("file:///")
-        .or_else(|| decoded.strip_prefix("file://"))
-        .unwrap_or(&decoded);
-    let win_candidate = if stripped.starts_with('/')
-        && stripped.len() >= 3
-        && stripped.as_bytes()[1].is_ascii_alphabetic()
-        && stripped.as_bytes()[2] == b':'
-    {
-        &stripped[1..]
+
+    if has_file_scheme {
+        let after_scheme = &trimmed[7..];
+        let (unc_host, path_part) = if let Some(rest) = after_scheme.strip_prefix('/') {
+            (None, rest)
+        } else if after_scheme.len() >= 10
+            && after_scheme[..10].eq_ignore_ascii_case("localhost/")
+        {
+            (None, &after_scheme[10..])
+        } else if let Some((host, rest)) = after_scheme.split_once('/')
+            && !host.is_empty()
+        {
+            (Some(host), rest)
+        } else {
+            (None, after_scheme)
+        };
+        let decoded_path = percent_decode(path_part);
+        if decoded_path.contains('\0') {
+            return String::new();
+        }
+        if let Some(host) = unc_host {
+            let decoded_host = percent_decode(host);
+            if decoded_host.is_empty() || decoded_host.contains('\0') {
+                return String::new();
+            }
+            return format!("\\\\{}\\{}", decoded_host, decoded_path.replace('/', "\\"));
+        }
+        let win_candidate = if decoded_path.starts_with('/')
+            && decoded_path.len() >= 3
+            && decoded_path.as_bytes()[1].is_ascii_alphabetic()
+            && decoded_path.as_bytes()[2] == b':'
+        {
+            &decoded_path[1..]
+        } else {
+            decoded_path.as_str()
+        };
+        if win_candidate.len() >= 2
+            && win_candidate.as_bytes()[0].is_ascii_alphabetic()
+            && win_candidate.as_bytes()[1] == b':'
+        {
+            let drive = (win_candidate.as_bytes()[0] as char).to_ascii_uppercase();
+            let rest = win_candidate[1..].replace('/', "\\");
+            return format!("{drive}{rest}");
+        }
+        return decoded_path;
+    }
+
+    let decoded = if has_encoded_drive || has_slash_drive {
+        percent_decode(trimmed)
     } else {
-        stripped
+        trimmed.to_owned()
+    };
+    if decoded.contains('\0') {
+        return String::new();
+    }
+    let win_candidate = if decoded.starts_with('/')
+        && decoded.len() >= 3
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
     };
     if win_candidate.len() >= 2
         && win_candidate.as_bytes()[0].is_ascii_alphabetic()
@@ -92,7 +170,7 @@ pub(crate) fn normalize_acp_file_path(raw: &str) -> String {
     stripped.to_owned()
 }
 
-fn percent_decode(input: &str) -> String {
+pub(super) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -108,7 +186,7 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex_val(byte: u8) -> Option<u8> {

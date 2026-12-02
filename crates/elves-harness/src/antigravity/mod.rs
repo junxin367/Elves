@@ -48,7 +48,11 @@ const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 // 探测等待 available_commands_update 超时时仅短退避，不将假阴性固化 300s。
 const COMMAND_TIMEOUT_TTL: Duration = Duration::from_secs(15);
-const DISCOVERY_TTL: Duration = Duration::from_secs(60);
+// 用户要求（2026-12-02）：对齐 Claude 架构，Antigravity 会话发现改为纯本地只读逻辑（只读 `conversation_summaries.db`），
+// 绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接；本机 10s / WSL 30s 节流，失败按 60s 退避。
+const DISCOVERY_TTL: Duration = Duration::from_secs(10);
+const WSL_DISCOVERY_TTL: Duration = Duration::from_secs(30);
+const DISCOVERY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const USAGE_TTL: Duration = Duration::from_secs(60);
 // 用户确认方案 A（2026-12-01）：参考 T3 Code / Orca，Antigravity 原生仅支持 `/goal <objective>` 启动单轮目标，
 // 不支持 clear/pause/resume/edit 控制子命令；必须显式拦截以免被 agy 当作新目标词执行。
@@ -763,6 +767,27 @@ struct CachedUsage {
 }
 
 #[derive(Clone)]
+struct DiscoveryState {
+    next_allowed_at: Instant,
+    last_error: Option<String>,
+}
+
+/// 单实例会话发现的并发去重守卫：释放（含异步任务取消或 panic）时自动清理 inflight 标记。
+pub(crate) struct DiscoveryInflightGuard {
+    inflight: Arc<std::sync::Mutex<HashSet<String>>>,
+    instance_id: String,
+}
+
+impl Drop for DiscoveryInflightGuard {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.instance_id);
+    }
+}
+
+#[derive(Clone)]
 struct CachedSubagentDiscovery {
     created_at: Instant,
     last_accessed_at: Instant,
@@ -788,7 +813,8 @@ pub(crate) struct Antigravity {
     requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
     catalogs: Mutex<HashMap<String, CachedCatalog>>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
-    discoveries: Mutex<HashMap<String, Instant>>,
+    discoveries: Mutex<HashMap<String, DiscoveryState>>,
+    discovery_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
     quota_usage_cache: Mutex<HashMap<String, usage::CachedQuotaUsage>>,
     quota_tui: quota_tui::Pool,
@@ -903,6 +929,7 @@ impl Antigravity {
             catalogs: Mutex::new(HashMap::new()),
             command_catalogs: Mutex::new(HashMap::new()),
             discoveries: Mutex::new(HashMap::new()),
+            discovery_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             usage_cache: Mutex::new(HashMap::new()),
             quota_usage_cache: Mutex::new(HashMap::new()),
             quota_tui: quota_tui::Pool::default(),
@@ -1241,82 +1268,207 @@ impl Antigravity {
         Value::Null
     }
 
-    /// 通过 ACP `session/list` 发现指定本机或 WSL Antigravity 实例中的原生会话。
+    /// 尝试登记某实例的会话发现在途标记；若该实例已有发现任务正在运行则返回 `None`，防止并发重复触发。
+    pub(crate) fn try_acquire_discovery_inflight(
+        &self,
+        instance_id: &str,
+    ) -> Option<DiscoveryInflightGuard> {
+        let mut inflight = self
+            .discovery_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(instance_id.to_owned()) {
+            return None;
+        }
+        Some(DiscoveryInflightGuard {
+            inflight: self.discovery_inflight.clone(),
+            instance_id: instance_id.to_owned(),
+        })
+    }
+
+    /// 判断某实例当前是否需要调度一次后台只读会话发现（未在途且冷却/节流周期已到期）。
+    pub(crate) async fn should_schedule_discovery(&self, instance_id: &str) -> bool {
+        if !self.is_accepting() {
+            return false;
+        }
+        if self
+            .discovery_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(instance_id)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        !self
+            .discoveries
+            .lock()
+            .await
+            .get(instance_id)
+            .is_some_and(|state| now < state.next_allowed_at)
+    }
+
+    /// 返回最近一次只读会话发现缓存的错误描述（不触发进程启动）。
+    pub(crate) async fn last_discovery_error(&self, instance_id: &str) -> Option<String> {
+        self.discoveries
+            .lock()
+            .await
+            .get(instance_id)
+            .and_then(|state| state.last_error.clone())
+    }
+
+    /// 记录实例配置解析或只读发现失败并写入 60s 退避冷却，避免侧栏热路径在实例不可用时反复触发环境探测。
+    pub(crate) async fn record_discovery_error(&self, instance_id: &str, message: String) {
+        self.discoveries.lock().await.insert(
+            instance_id.to_owned(),
+            DiscoveryState {
+                next_allowed_at: Instant::now() + DISCOVERY_FAILURE_COOLDOWN,
+                last_error: Some(message),
+            },
+        );
+    }
+
+    /// 纯只读扫描指定本机或 WSL Antigravity 实例的已落盘会话索引（`conversation_summaries.db`），
+    /// 绝不启动 `agy acp`、不拉起 MCP、不触碰凭据或上游网络。
+    async fn read_only_discover_sessions(
+        &self,
+        config: &EnvConfig,
+    ) -> anyhow::Result<Vec<Value>> {
+        if config.is_local() {
+            let Some(root) = self.resolve_gemini_root(config).await else {
+                return Ok(Vec::new());
+            };
+            tokio::task::spawn_blocking(move || local_store::discover_local_sessions(&root))
+                .await
+                .context("Antigravity 本地只读发现任务异常退出")?
+        } else {
+            local_store::discover_wsl_sessions(&config.distribution, &config.user).await
+        }
+    }
+
+    /// 测试辅助入口：直接执行一次纯只读发现。
+    #[cfg(test)]
     pub(crate) async fn discover_in(
         self: &Arc<Self>,
         config: &EnvConfig,
         sidebar: &Value,
     ) -> anyhow::Result<()> {
+        let _inflight = self.try_acquire_discovery_inflight(&config.instance_id());
+        self.discover_in_core(config, sidebar).await.map(|_| ())
+    }
+
+    /// 执行纯只读会话发现并在检测到新增或元数据变化时广播 `remote/sidebarChanged`，供启动预热与侧栏后台刷新使用。
+    pub(crate) async fn discover_in_and_notify(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        sidebar: &Value,
+    ) -> anyhow::Result<bool> {
+        let changed = self.discover_in_core(config, sidebar).await?;
+        if changed && self.is_accepting() {
+            self.publish(json!({ "method": "remote/sidebarChanged" }));
+        }
+        Ok(changed)
+    }
+
+    async fn discover_in_core(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        sidebar: &Value,
+    ) -> anyhow::Result<bool> {
         config.validate()?;
+        if !self.is_accepting() {
+            return Ok(false);
+        }
         let inst_id = config.instance_id();
         {
+            let now = Instant::now();
             let cache = self.discoveries.lock().await;
             if cache
                 .get(&inst_id)
-                .is_some_and(|at| at.elapsed() < DISCOVERY_TTL)
+                .is_some_and(|state| now < state.next_allowed_at)
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         let gate = self.lock(&format!("discover:{inst_id}")).await;
         let _guard = gate.lock().await;
+        if !self.is_accepting() {
+            return Ok(false);
+        }
         {
+            let now = Instant::now();
             let cache = self.discoveries.lock().await;
             if cache
                 .get(&inst_id)
-                .is_some_and(|at| at.elapsed() < DISCOVERY_TTL)
+                .is_some_and(|state| now < state.next_allowed_at)
             {
-                return Ok(());
+                return Ok(false);
             }
         }
-        let home_cwd = if config.is_local() {
-            directories::BaseDirs::new()
-                .map(|d| d.home_dir().to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
+        let started = Instant::now();
+        let sessions = match self.read_only_discover_sessions(config).await {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                self.record_discovery_error(&inst_id, err.to_string()).await;
+                return Err(err);
+            }
         };
-        let (client, _channels) =
-            AcpClient::spawn(config, &home_cwd, "~", None, false, None).await?;
-        let tracked_account=self.quota_identities.lock().await.get(&inst_id).cloned();
-        let res = async {
-            let _init = client.initialize().await?;
-            // 先直接调用只读 session/list；未登录时会立即返回 -32000，避免触发 authenticate 阻塞等待浏览器 OAuth。
-            client.session_list().await
+        // I/O 完成后以非阻塞 try_read 参与 lifecycle_gate 并复核 is_accepting：
+        // 绝不阻塞在等待写锁的 release() 上（无死锁风险），同时彻底阻止关停后继续落盘或广播。
+        let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
+            return Ok(false);
+        };
+        if !self.is_accepting() {
+            return Ok(false);
         }
-        .await;
-        client.close().await;
-        if let Some(account)=tracked_account {
-            match &res {
-                Err(e) if acp::needs_login(e) => { self.update_quota_identity(config,Some((&account.scope,None,None,true))).await; }
-                Ok(_) => {
-                    let email=client.login_email().await;
-                    if account.signed_out || email.as_ref().is_some_and(|v|Some(v)!=account.email.as_ref()){
-                        self.update_quota_identity(config,Some((&account.scope,email,None,false))).await;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let sessions = res?;
+        let session_count = sessions.len();
         let mut saved = self.saved.lock().await;
         let mut changed = false;
         for entry in sessions {
-            let Some(native_id) = entry["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+            let Some(native_id) = entry["sessionId"]
+                .as_str()
+                .filter(|s| local_store::valid_native_id(s))
+            else {
                 continue;
             };
-            if self.deletions.deleted(&config.instance_id(), native_id) { continue; }
+            if self.deletions.deleted(&config.instance_id(), native_id) {
+                continue;
+            }
             changed |= Self::merge_discovered_session(&mut saved, config, &entry, sidebar);
         }
-        if changed {
-            let _ = self.persist_locked(&mut saved, None).await;
+        if changed
+            && let Err(err) = self.persist_locked(&mut saved, None).await
+        {
+            drop(saved);
+            self.record_discovery_error(&inst_id, err.to_string()).await;
+            return Err(err);
         }
         drop(saved);
-        self.discoveries
-            .lock()
-            .await
-            .insert(inst_id, Instant::now());
-        Ok(())
+        let ttl = if config.is_local() {
+            DISCOVERY_TTL
+        } else {
+            WSL_DISCOVERY_TTL
+        };
+        self.discoveries.lock().await.insert(
+            inst_id.clone(),
+            DiscoveryState {
+                next_allowed_at: Instant::now() + ttl,
+                last_error: None,
+            },
+        );
+        if changed {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.discovery",
+                json!({
+                    "instanceId": inst_id,
+                    "source": "local_readonly_db",
+                    "sessionCount": session_count,
+                    "changed": changed,
+                    "elapsedMs": started.elapsed().as_millis() as u64,
+                }),
+            );
+        }
+        Ok(changed)
     }
 
     fn merge_discovered_session(
@@ -1366,7 +1518,16 @@ impl Antigravity {
                 return false;
             }
             let mut changed = false;
-            if existing.project_id.is_null() && !project_id.is_null() {
+            let current_project_matches_canonical = !existing.project_id.is_null()
+                && sidebar["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p["id"] == existing.project_id);
+            if !project_id.is_null()
+                && (existing.project_id.is_null()
+                    || (!current_project_matches_canonical && existing.project_id != project_id))
+            {
                 existing.project_id = project_id;
                 changed = true;
             }
@@ -1505,9 +1666,22 @@ impl Antigravity {
                     row["instanceId"].as_str().unwrap_or("").to_owned(),
                     row["nativeId"].as_str().unwrap_or("").to_owned(),
                 ))) };
-            if row["projectId"].is_null()
-                && let Some(cwd) = row["cwd"].as_str()
+            // 对齐 Claude 侧栏项目映射：先把历史/启动期写入的 desktopProjectId / serverProjectId 等规范化为当前 project.id，
+            // 若仍未命中当前任一项目再按 cwd 回退归组，防止项目视图漏挂。
+            if let Some(project) = sidebar["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|project| {
+                    ["id", "desktopProjectId", "serverProjectId", "harnessProjectId"]
+                        .iter()
+                        .any(|key| {
+                            row["projectId"].is_string() && project[*key] == row["projectId"]
+                        })
+                })
             {
+                row["projectId"] = project["id"].clone();
+            } else if let Some(cwd) = row["cwd"].as_str() {
                 let matched = Self::resolve_project_id_for_cwd(sidebar, cwd);
                 if !matched.is_null() {
                     row["projectId"] = matched;
@@ -12760,5 +12934,323 @@ rl.on('line',line=>{
             crate::storage::test_changes(dir.path()) > after_unread,
             "未读 Antigravity 会话 markRead 必须落盘清除未读"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let gemini_root = dir.path().join("fake-gemini");
+        let cli_dir = gemini_root.join("antigravity-cli");
+        let conv_dir = cli_dir.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        // 在盘存在对话轨迹文件（.db 与 .pb 两种均支持）；missing-on-disk 不在盘必须过滤。
+        for name in [
+            "sess-top-1.db",
+            "sess-preview-2.pb",
+            "sess-subagent-3.db",
+            "sess-empty-4.db",
+            "sess-desktop-5.db",
+        ] {
+            std::fs::write(conv_dir.join(name), b"").unwrap();
+        }
+        let db_path = cli_dir.join("conversation_summaries.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    app_data_dir TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-top-1",
+                    "顶层标题",
+                    "旧预览",
+                    12,
+                    "2026-12-02 10:00:00.1234567+00:00",
+                    r#"["file:///e%3A/demo/project"]"#,
+                    "",
+                    0,
+                    "antigravity-cli"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-preview-2",
+                    "",
+                    "回退预览标题",
+                    3,
+                    "2026-12-02 09:30:00+00:00",
+                    r#"["file:///E:/demo/other%20dir"]"#,
+                    "",
+                    0,
+                    ""
+                ],
+            )
+            .unwrap();
+            // 子代理必须排除。
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-subagent-3",
+                    "子代理",
+                    "",
+                    5,
+                    "2026-12-02 10:05:00+00:00",
+                    r#"["file:///E:/demo/project"]"#,
+                    "sess-top-1",
+                    1,
+                    "antigravity-cli"
+                ],
+            )
+            .unwrap();
+            // 0 步且无标题/预览的空壳行必须排除。
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-empty-4",
+                    "",
+                    "",
+                    0,
+                    "0001-01-01 00:00:00+00:00",
+                    "",
+                    "",
+                    0,
+                    "antigravity-cli"
+                ],
+            )
+            .unwrap();
+            // 桌面 App 专用目录行不得混入 CLI 默认目录发现结果。
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-desktop-5",
+                    "桌面会话",
+                    "",
+                    10,
+                    "2026-12-02 10:06:00+00:00",
+                    r#"["file:///E:/demo/project"]"#,
+                    "",
+                    0,
+                    "antigravity"
+                ],
+            )
+            .unwrap();
+            // 磁盘已删的幽灵索引行必须排除。
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    "sess-missing-6",
+                    "已删幽灵",
+                    "",
+                    4,
+                    "2026-12-02 10:07:00+00:00",
+                    r#"["file:///E:/demo/project"]"#,
+                    "",
+                    0,
+                    "antigravity-cli"
+                ],
+            )
+            .unwrap();
+        }
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            // 故意指向不存在的可执行文件：若尝试启动 agy acp 必然报错，借此证明 100% 纯只读。
+            executable: dir.path().join("missing-agy.exe").to_string_lossy().into_owned(),
+        };
+        let sidebar = json!({
+            "projects": [{ "id": "proj-1", "cwd": r"E:\demo\project" }],
+            "recent": [],
+            "pinnedThreads": []
+        });
+        ag.published_events.lock().unwrap().clear();
+        let changed = ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap();
+        assert!(changed, "首次只读发现应导入外部会话并返回 changed=true");
+        let s1 = ag.conversation("antigravity-sess-top-1").await.unwrap();
+        assert_eq!(s1.title, "顶层标题");
+        assert_eq!(s1.cwd, r"E:\demo\project");
+        assert_eq!(s1.project_id, json!("proj-1"));
+        assert!(s1.discovered);
+        let s2 = ag.conversation("antigravity-sess-preview-2").await.unwrap();
+        assert_eq!(s2.title, "回退预览标题");
+        assert_eq!(s2.cwd, r"E:\demo\other dir");
+        assert!(ag.conversation("antigravity-sess-subagent-3").await.is_err());
+        assert!(ag.conversation("antigravity-sess-empty-4").await.is_err());
+        assert!(ag.conversation("antigravity-sess-desktop-5").await.is_err());
+        assert!(ag.conversation("antigravity-sess-missing-6").await.is_err());
+        {
+            let events = ag.published_events.lock().unwrap();
+            assert!(
+                events.iter().any(|e| e["method"] == "remote/sidebarChanged"),
+                "只读发现新增会话后应广播 remote/sidebarChanged"
+            );
+        }
+
+        // TTL 内再次触发必须短路，不重复扫库也不广播事件。
+        assert!(!ag.should_schedule_discovery("antigravity:local").await);
+        ag.published_events.lock().unwrap().clear();
+        let changed_again = ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap();
+        assert!(!changed_again);
+        assert!(ag.published_events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_handles_missing_or_corrupt_sqlite_safely_with_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let gemini_root = dir.path().join("empty-gemini");
+        std::fs::create_dir_all(&gemini_root).unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: dir.path().join("missing-agy.exe").to_string_lossy().into_owned(),
+        };
+        let sidebar = json!({ "projects": [], "recent": [], "pinnedThreads": [] });
+
+        // 1) 未初始化的全新环境（无 conversation_summaries.db）应静默返回空列表而非报错。
+        ag.discover_in(&cfg, &sidebar).await.unwrap();
+        assert!(ag.last_discovery_error("antigravity:local").await.is_none());
+
+        // 2) 损坏的 SQLite 文件应报错并写入 60s 退避冷却，防止高频重复打开损坏文件。
+        ag.discoveries.lock().await.clear();
+        let cli_dir = gemini_root.join("antigravity-cli");
+        std::fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        std::fs::write(cli_dir.join("conversations/s1.db"), b"").unwrap();
+        std::fs::write(cli_dir.join("conversation_summaries.db"), b"not-a-sqlite-file").unwrap();
+        assert!(ag.discover_in(&cfg, &sidebar).await.is_err());
+        assert!(!ag.should_schedule_discovery("antigravity:local").await);
+        assert!(ag.last_discovery_error("antigravity:local").await.is_some());
+        // 冷却期内再次调用必须直接短路。
+        ag.discover_in(&cfg, &sidebar).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_inflight_guard_deduplicates_concurrent_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        assert!(ag.should_schedule_discovery("antigravity:local").await);
+        let guard = ag
+            .try_acquire_discovery_inflight("antigravity:local")
+            .expect("首次应成功拿到在途守卫");
+        assert!(
+            ag.try_acquire_discovery_inflight("antigravity:local")
+                .is_none(),
+            "并发第二次申请必须被去重"
+        );
+        assert!(!ag.should_schedule_discovery("antigravity:local").await);
+        drop(guard);
+        assert!(ag.should_schedule_discovery("antigravity:local").await);
+    }
+
+    #[tokio::test]
+    async fn discovery_canonicalizes_legacy_desktop_project_id_and_handles_persist_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let gemini_root = dir.path().join("gemini-proj");
+        let cli_dir = gemini_root.join("antigravity-cli");
+        let conv_dir = cli_dir.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::write(conv_dir.join("sess-proj-1.db"), b"").unwrap();
+        {
+            let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    app_data_dir TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO conversation_summaries VALUES (
+                    'sess-proj-1', '项目归组测试', '', 2,
+                    '2026-12-02 10:00:00+00:00',
+                    '[\"file:///E:/demo/shared\"]', '', 0, 'antigravity-cli'
+                 );",
+            )
+            .unwrap();
+        }
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: dir.path().join("missing-agy.exe").to_string_lossy().into_owned(),
+        };
+
+        // 1) 启动期仅有 desktopProjectId，随后正式 sidebar 拥有规范 serverProjectId：
+        //    merge_sidebar_instances 须映射到规范 id 并挂入 project.threads；下次发现同步升级持久化 project_id。
+        let startup_sidebar = json!({
+            "projects": [{ "id": "desktop-proj-old", "cwd": r"E:\demo\shared", "threads": [] }],
+            "recent": [],
+            "pinnedThreads": []
+        });
+        assert!(ag.discover_in_and_notify(&cfg, &startup_sidebar).await.unwrap());
+        assert_eq!(
+            ag.conversation("antigravity-sess-proj-1").await.unwrap().project_id,
+            json!("desktop-proj-old")
+        );
+        let mut full_sidebar = json!({
+            "projects": [{
+                "id": "server-proj-canonical",
+                "desktopProjectId": "desktop-proj-old",
+                "cwd": r"E:\demo\shared",
+                "threads": []
+            }],
+            "recent": [],
+            "pinnedThreads": []
+        });
+        ag.merge_sidebar_instances(&mut full_sidebar, Some(&["antigravity:local".into()]))
+            .await;
+        assert_eq!(full_sidebar["projects"][0]["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            full_sidebar["projects"][0]["threads"][0]["projectId"],
+            json!("server-proj-canonical")
+        );
+
+        // 冷却过后再次发现时，持久化 project_id 也自动升级为规范 id。
+        ag.discoveries.lock().await.clear();
+        assert!(ag.discover_in_and_notify(&cfg, &full_sidebar).await.unwrap());
+        assert_eq!(
+            ag.conversation("antigravity-sess-proj-1").await.unwrap().project_id,
+            json!("server-proj-canonical")
+        );
+
+        // 2) 当 persist_locked 失败（storage_failed=true）时必须返回 Err、写入冷却且不得误广播 remote/sidebarChanged。
+        std::fs::write(conv_dir.join("sess-proj-2.db"), b"").unwrap();
+        {
+            let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('sess-proj-2','落盘失败测试','',1,'2026-12-02 10:05:00+00:00','[\"file:///E:/demo/shared\"]','',0,'antigravity-cli')",
+                [],
+            )
+            .unwrap();
+        }
+        ag.discoveries.lock().await.clear();
+        ag.storage_failed.store(true, Ordering::Release);
+        ag.published_events.lock().unwrap().clear();
+        assert!(ag.discover_in_and_notify(&cfg, &full_sidebar).await.is_err());
+        assert!(ag.published_events.lock().unwrap().is_empty());
+        assert!(!ag.should_schedule_discovery("antigravity:local").await);
+        assert!(ag.last_discovery_error("antigravity:local").await.is_some());
     }
 }

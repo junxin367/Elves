@@ -295,6 +295,533 @@ print(json.dumps(states))
     output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
 }
 
+const MAX_DISCOVERY_TITLE_CHARS: usize = 512;
+const MAX_DISCOVERY_CWD_CHARS: usize = 4096;
+const MAX_DISCOVERY_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DISCOVERY_STDERR_BYTES: usize = 64 * 1024;
+
+fn truncate_chars(input: &str, limit: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= limit {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().take(limit).collect()
+    }
+}
+
+/// 从 `conversation_summaries.workspace_uris`（JSON 数组、单 JSON 字符串或裸 URI）提取首个工作区路径：
+/// - 合法空 JSON 数组 `"[]"`、`"null"`、`"{}"` 返回空串，绝不把字面量 `"[]"` 当作 `cwd`；
+/// - 统一交由 `projection::normalize_acp_cwd` 处理本机与 WSL 的 `file://` / `file://localhost/` / UNC / 百分号解码与 NUL 拦截。
+fn extract_workspace_cwd(workspace_uris: &str, is_wsl: bool) -> String {
+    let trimmed = workspace_uris.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first_uri = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Array(items)) => match items
+            .into_iter()
+            .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        {
+            Some(uri) => uri,
+            None => return String::new(),
+        },
+        Ok(Value::String(s)) => s,
+        Ok(_) => return String::new(),
+        Err(_) => trimmed.to_owned(),
+    };
+    let normalized = super::projection::normalize_acp_cwd(&first_uri, is_wsl);
+    if normalized.contains('\0') {
+        return String::new();
+    }
+    truncate_chars(&normalized, MAX_DISCOVERY_CWD_CHARS)
+}
+
+/// 将 `conversation_summaries.last_modified_time` 规整为标准 RFC3339 字符串：
+/// - 兼容 `YYYY-MM-DD HH:MM:SS[.f]+00:00`、`YYYY-MM-DD HH:MM:SS[.f] +0000 UTC`、无时区 UTC、小写 `t` 分隔、±HHMM / ±HH 偏移及 Unix 秒/毫秒数字；
+/// - 明确过滤 Go 零值时间（`0001-01-01...`）与非正纪元时间戳，避免被下游误用或触发 `now_ms()` 伪置顶。
+fn normalize_summary_timestamp(raw: &str) -> String {
+    use chrono::Datelike;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // 兼容部分 SQLite 版本或自定义工具写入的纯数字 Unix 时间戳（秒或毫秒）。
+    if trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = trimmed.parse::<i64>()
+    {
+        let dt = if num >= 100_000_000_000 {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(num)
+        } else {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(num, 0)
+        };
+        return dt
+            .filter(|dt| dt.year() > 1 && dt.timestamp_millis() > 0)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+    }
+
+    // 剥离 Go `time.Time.String()` 末尾可能附带的时区缩写或 monotonic 后缀（如 ` +0000 UTC`、` +0800 CST m=+0.1`）。
+    let mut cleaned = trimmed.to_owned();
+    if cleaned.len() > 10 && matches!(cleaned.as_bytes()[10], b' ' | b't' | b'T') {
+        cleaned.replace_range(10..11, "T");
+    }
+    // 处理 `2026-11-23T04:17:51.228 +0000 UTC` 形态：合并时间与偏移之间的空格并丢弃偏移后的附加标记。
+    if cleaned.len() > 11 && cleaned.as_bytes()[10] == b'T' {
+        let mut parts = cleaned[11..].split_whitespace();
+        let time_core = parts.next().unwrap_or("");
+        if let Some(second) = parts.next()
+            && (second.starts_with('+') || second.starts_with('-'))
+        {
+            cleaned = format!("{}T{}{}", &cleaned[..10], time_core, second);
+        } else {
+            cleaned = format!("{}T{}", &cleaned[..10], time_core);
+        }
+        let time_part = &cleaned[11..];
+        let tz_pos = time_part.rfind(['+', '-']);
+        if time_part.ends_with('Z') || time_part.ends_with('z') {
+            if time_part.ends_with('z') {
+                cleaned.pop();
+                cleaned.push('Z');
+            }
+        } else if let Some(rel) = tz_pos {
+            let tz = &time_part[rel..];
+            if tz.len() == 5 && tz[1..].bytes().all(|b| b.is_ascii_digit()) {
+                // ±HHMM -> ±HH:MM
+                let abs = 11 + rel;
+                cleaned = format!("{}{}:{}", &cleaned[..abs + 3], "", &cleaned[abs + 3..]);
+            } else if tz.len() == 3 && tz[1..].bytes().all(|b| b.is_ascii_digit()) {
+                // ±HH -> ±HH:00
+                cleaned.push_str(":00");
+            }
+        } else {
+            cleaned.push('Z');
+        }
+    }
+    chrono::DateTime::parse_from_rfc3339(&cleaned)
+        .ok()
+        .filter(|dt| dt.year() > 1 && dt.timestamp_millis() > 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn sqlite_discovery_uri(path: &Path, immutable: bool) -> anyhow::Result<String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Antigravity 会话索引路径编码无效"))?;
+    #[cfg(windows)]
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.to_owned();
+    let mut encoded = String::with_capacity(normalized.len() + 36);
+    if normalized.starts_with("//") {
+        encoded.push_str("file:");
+    } else if normalized.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str(if immutable {
+        "?mode=ro&immutable=1"
+    } else {
+        "?mode=ro"
+    });
+    Ok(encoded)
+}
+
+fn sql_value_to_string(val: rusqlite::types::ValueRef<'_>) -> String {
+    match val {
+        rusqlite::types::ValueRef::Null => String::new(),
+        rusqlite::types::ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+        rusqlite::types::ValueRef::Real(f) => f.to_string(),
+        rusqlite::types::ValueRef::Blob(_) => String::new(),
+    }
+}
+
+fn sql_value_to_i64(val: rusqlite::types::ValueRef<'_>) -> i64 {
+    match val {
+        rusqlite::types::ValueRef::Integer(i) => i,
+        rusqlite::types::ValueRef::Real(f) => f as i64,
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// 本机纯只读发现 Antigravity 原生顶层会话：
+/// 用户要求（2026-12-02）与 Claude 对齐，会话发现仅走本地只读逻辑，绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接。
+/// 1. 逐级校验主库与 `-wal`/`-shm` 旁路文件非符号链接/NTFS Junction；无活跃 WAL/SHM 时以 `immutable=1` 打开避免写入或生成 `-shm`；
+/// 2. 先查 `PRAGMA table_info` 适配列演进，将 `COALESCE` 过滤下推至 SQL `WHERE`（在 `LIMIT 2000` 之前），并按行容错解码；
+/// 3. 先查库得到有序候选集，再逐条经 `safe_descendant_path` 核对 `antigravity-cli/conversations/<id>.{db,pb}` 在盘存在，避免无序目录预扫截断丢失最新会话。
+pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Vec<Value>> {
+    if !gemini_root.is_absolute() {
+        return Ok(Vec::new());
+    }
+    let Some((db_path, db_meta)) =
+        safe_descendant_path(gemini_root, &["antigravity-cli", "conversation_summaries.db"])
+    else {
+        return Ok(Vec::new());
+    };
+    if !db_meta.is_file() {
+        return Ok(Vec::new());
+    }
+    let Some((_conv_dir, conv_meta)) =
+        safe_descendant_path(gemini_root, &["antigravity-cli", "conversations"])
+    else {
+        return Ok(Vec::new());
+    };
+    if !conv_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    // 校验 SQLite WAL 旁路文件（-wal/-shm）：若存在必须是普通文件且非符号链接/Junction，否则拒绝打开。
+    let mut has_active_wal_or_shm = false;
+    for sidecar in ["conversation_summaries.db-wal", "conversation_summaries.db-shm"] {
+        let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
+        match std::fs::symlink_metadata(&side_path) {
+            Ok(_) => {
+                let Some((_, meta)) =
+                    safe_descendant_path(gemini_root, &["antigravity-cli", sidecar])
+                else {
+                    return Ok(Vec::new());
+                };
+                if !meta.is_file() {
+                    return Ok(Vec::new());
+                }
+                if sidecar.ends_with("-shm") || meta.len() > 0 {
+                    has_active_wal_or_shm = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(Vec::new()),
+        }
+    }
+
+    let uri = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm)?;
+    let conn = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    let _ = conn.pragma_update(None, "query_only", true);
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? != 0;
+    if !table_exists {
+        return Ok(Vec::new());
+    }
+    let mut cols = std::collections::HashSet::new();
+    {
+        let mut info = conn.prepare("PRAGMA table_info(conversation_summaries)")?;
+        let mut rows = info.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(name) = row.get::<_, String>(1) {
+                cols.insert(name);
+            }
+        }
+    }
+    if !cols.contains("conversation_id") {
+        return Ok(Vec::new());
+    }
+    let col_or = |name: &'static str, fallback: &'static str| -> &'static str {
+        if cols.contains(name) { name } else { fallback }
+    };
+    let title_expr = col_or("title", "''");
+    let preview_expr = col_or("preview", "''");
+    let step_expr = col_or("step_count", "0");
+    let lmt_expr = col_or("last_modified_time", "''");
+    let uris_expr = col_or("workspace_uris", "''");
+    let parent_expr = col_or("parent_conversation_id", "''");
+    let depth_expr = col_or("nesting_depth", "0");
+    let app_dir_expr = col_or("app_data_dir", "''");
+    let sql = format!(
+        "SELECT conversation_id, {title_expr}, {preview_expr}, {step_expr}, {lmt_expr}, {uris_expr} \
+         FROM conversation_summaries \
+         WHERE COALESCE({parent_expr}, '') = '' \
+           AND COALESCE({depth_expr}, 0) = 0 \
+           AND COALESCE({app_dir_expr}, '') IN ('', 'antigravity-cli') \
+           AND (TRIM(COALESCE({title_expr}, '')) != '' OR TRIM(COALESCE({preview_expr}, '')) != '' OR COALESCE({step_expr}, 0) > 0) \
+         ORDER BY {lmt_expr} DESC \
+         LIMIT 2000"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(cid_ref) = row.get_ref(0) else {
+            continue;
+        };
+        let cid = sql_value_to_string(cid_ref);
+        if !valid_native_id(&cid) {
+            continue;
+        }
+        // 按需校验对应轨迹文件在盘存在且非符号链接/Junction，彻底消除无序目录预扫截断问题。
+        let on_disk = [format!("{cid}.db"), format!("{cid}.pb")].iter().any(|file| {
+            safe_descendant_path(gemini_root, &["antigravity-cli", "conversations", file])
+                .is_some_and(|(_, meta)| meta.is_file())
+        });
+        if !on_disk {
+            continue;
+        }
+        let raw_title = row.get_ref(1).map(sql_value_to_string).unwrap_or_default();
+        let raw_preview = row.get_ref(2).map(sql_value_to_string).unwrap_or_default();
+        let step_count = row.get_ref(3).map(sql_value_to_i64).unwrap_or(0);
+        let title = if !raw_title.trim().is_empty() {
+            truncate_chars(&raw_title, MAX_DISCOVERY_TITLE_CHARS)
+        } else {
+            truncate_chars(&raw_preview, MAX_DISCOVERY_TITLE_CHARS)
+        };
+        if title.is_empty() && step_count <= 0 {
+            continue;
+        }
+        let lmt = row.get_ref(4).map(sql_value_to_string).unwrap_or_default();
+        let workspace_uris = row.get_ref(5).map(sql_value_to_string).unwrap_or_default();
+        sessions.push(json!({
+            "sessionId": cid,
+            "cwd": extract_workspace_cwd(&workspace_uris, false),
+            "title": title,
+            "updatedAt": normalize_summary_timestamp(&lmt),
+        }));
+    }
+    Ok(sessions)
+}
+
+fn valid_wsl_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// WSL 内纯只读发现 Antigravity 原生顶层会话：
+/// 在目标发行版与用户内经无窗口轻量只读 `python3` 查询 `~/.gemini/antigravity-cli/conversation_summaries.db`，
+/// 避免 Windows 跨 9P 直接打开 WAL SQLite，同时绝不启动 `agy acp`、不拉起 MCP、不触碰凭据或网络；
+/// 原始 `workspaceUris` 与 `lastModifiedTime` 回传给 Rust 统一解析，并对 stdout/stderr 实施有界读取防 OOM。
+pub(crate) async fn discover_wsl_sessions(
+    distribution: &str,
+    user: &str,
+) -> anyhow::Result<Vec<Value>> {
+    use tokio::io::AsyncReadExt;
+
+    anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
+    anyhow::ensure!(
+        super::super::preferences::valid_distribution_name(distribution)
+            && valid_wsl_username(user),
+        "Antigravity WSL 配置无效"
+    );
+    const SCRIPT: &str = r#"import json, os, pathlib, re, sqlite3
+
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+home = os.path.expanduser("~")
+gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
+cli_dir = os.path.join(gemini_root, "antigravity-cli")
+db_path = os.path.join(cli_dir, "conversation_summaries.db")
+conv_dir = os.path.join(cli_dir, "conversations")
+
+def safe_inside(base, target):
+    if os.path.islink(target):
+        return False
+    real = os.path.realpath(target)
+    return real == base or real.startswith(base + os.sep)
+
+if not (safe_inside(gemini_root, cli_dir) and os.path.isdir(cli_dir)
+        and safe_inside(gemini_root, db_path) and os.path.isfile(db_path)
+        and safe_inside(gemini_root, conv_dir) and os.path.isdir(conv_dir)):
+    print("[]")
+    raise SystemExit(0)
+
+has_active_wal_or_shm = False
+for side in ("conversation_summaries.db-wal", "conversation_summaries.db-shm"):
+    sp = os.path.join(cli_dir, side)
+    if os.path.lexists(sp):
+        if not (safe_inside(gemini_root, sp) and os.path.isfile(sp)):
+            print("[]")
+            raise SystemExit(0)
+        if side.endswith("-shm") or os.path.getsize(sp) > 0:
+            has_active_wal_or_shm = True
+
+uri = pathlib.Path(db_path).as_uri() + ("?mode=ro" if has_active_wal_or_shm else "?mode=ro&immutable=1")
+con = sqlite3.connect(uri, uri=True, timeout=0.5)
+try:
+    con.execute("PRAGMA query_only = ON")
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'"
+    ).fetchone()
+    if not exists:
+        print("[]")
+        raise SystemExit(0)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall() if len(r) > 1}
+    if "conversation_id" not in cols:
+        print("[]")
+        raise SystemExit(0)
+    col = lambda name, fb: name if name in cols else fb
+    t_col = col("title", "''")
+    p_col = col("preview", "''")
+    s_col = col("step_count", "0")
+    m_col = col("last_modified_time", "''")
+    u_col = col("workspace_uris", "''")
+    par_col = col("parent_conversation_id", "''")
+    dep_col = col("nesting_depth", "0")
+    app_col = col("app_data_dir", "''")
+    sql = (
+        f"SELECT conversation_id, {t_col}, {p_col}, {s_col}, {m_col}, {u_col} "
+        f"FROM conversation_summaries "
+        f"WHERE COALESCE({par_col}, '') = '' "
+        f"  AND COALESCE({dep_col}, 0) = 0 "
+        f"  AND COALESCE({app_col}, '') IN ('', 'antigravity-cli') "
+        f"  AND (TRIM(COALESCE({t_col}, '')) != '' OR TRIM(COALESCE({p_col}, '')) != '' OR COALESCE({s_col}, 0) > 0) "
+        f"ORDER BY {m_col} DESC LIMIT 2000"
+    )
+    rows = con.execute(sql).fetchall()
+finally:
+    con.close()
+
+def to_str(v):
+    if v is None or isinstance(v, (bytes, bytearray)):
+        return ""
+    return v if isinstance(v, str) else str(v)
+
+def to_int(v):
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return 0
+    return 0
+
+out = []
+for cid, title, preview, steps, lmt, uris in rows:
+    cid = to_str(cid)
+    if not ID_RE.match(cid):
+        continue
+    on_disk = False
+    for ext in (".db", ".pb"):
+        fp = os.path.join(conv_dir, cid + ext)
+        if os.path.lexists(fp) and safe_inside(conv_dir, fp) and os.path.isfile(fp):
+            on_disk = True
+            break
+    if not on_disk:
+        continue
+    t = to_str(title).strip() or to_str(preview).strip()
+    if not t and to_int(steps) <= 0:
+        continue
+    out.append({
+        "sessionId": cid,
+        "workspaceUris": to_str(uris)[:4096],
+        "title": t[:512],
+        "lastModifiedTime": to_str(lmt)[:128],
+    })
+print(json.dumps(out, ensure_ascii=False))
+"#;
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command
+        .args([
+            "--distribution",
+            distribution,
+            "--user",
+            user,
+            "--cd",
+            "~",
+            "--exec",
+            "python3",
+            "-c",
+            SCRIPT,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("WSL 只读发现 stdout 不可用"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("WSL 只读发现 stderr 不可用"))?;
+
+    let read_io = async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut out_reader = (&mut stdout).take((MAX_DISCOVERY_STDOUT_BYTES + 1) as u64);
+        let mut err_reader = (&mut stderr).take(MAX_DISCOVERY_STDERR_BYTES as u64);
+        let (out_res, err_res) = tokio::join!(
+            out_reader.read_to_end(&mut out_buf),
+            err_reader.read_to_end(&mut err_buf)
+        );
+        out_res?;
+        err_res?;
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((status, out_buf, err_buf))
+    };
+    let (status, out_buf, err_buf) =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), read_io).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!("WSL Antigravity 只读会话发现超时");
+            }
+        };
+    if out_buf.len() > MAX_DISCOVERY_STDOUT_BYTES {
+        anyhow::bail!("WSL Antigravity 只读会话发现输出超过 4 MiB 上限");
+    }
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&err_buf);
+        anyhow::bail!(
+            "WSL Antigravity 只读会话发现失败：{}",
+            stderr_text.trim().chars().take(240).collect::<String>()
+        );
+    }
+    let raw_rows: Vec<Value> = serde_json::from_slice(&out_buf)?;
+    let mut sessions = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let Some(cid) = row["sessionId"].as_str().filter(|id| valid_native_id(id)) else {
+            continue;
+        };
+        let title = truncate_chars(row["title"].as_str().unwrap_or(""), MAX_DISCOVERY_TITLE_CHARS);
+        let raw_uris = row["workspaceUris"].as_str().unwrap_or("");
+        let raw_lmt = row["lastModifiedTime"].as_str().unwrap_or("");
+        sessions.push(json!({
+            "sessionId": cid,
+            "cwd": extract_workspace_cwd(raw_uris, true),
+            "title": title,
+            "updatedAt": normalize_summary_timestamp(raw_lmt),
+        }));
+    }
+    Ok(sessions)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TranscriptProbe {
     Found(PathBuf, u64, u64),
@@ -2763,5 +3290,108 @@ mod tests {
         assert_eq!(parsed.turns[1]["items"][1]["text"], "新第二轮回答");
         // 仅累计生效分支（step 1 + 新 step 3），不含被回退旧 step 3。
         assert_eq!(parsed.token_usage["total"]["outputTokens"], 25);
+    }
+
+    #[test]
+    fn discover_local_sessions_parses_workspace_uris_timestamps_and_missing_table() {
+        // 空 JSON 数组/null/对象不得回落成字面量 "[]"。
+        for empty in ["", "[]", r#"[""]"#, "null", "{}"] {
+            assert_eq!(extract_workspace_cwd(empty, false), "", "empty={empty}");
+            assert_eq!(extract_workspace_cwd(empty, true), "", "empty_wsl={empty}");
+        }
+        // 单次解析与二次 normalize_acp_cwd 保持幂等，不破坏目录名中的字面 %20。
+        let literal_pct = extract_workspace_cwd(r#"["FILE:///e%3A/code/100%2520done"]"#, false);
+        assert_eq!(literal_pct, r"E:\code\100%20done");
+        assert_eq!(
+            super::super::projection::normalize_acp_cwd(&literal_pct, false),
+            r"E:\code\100%20done"
+        );
+        assert_eq!(
+            extract_workspace_cwd(r#"["file://localhost/e%3A/code/my%20app"]"#, false),
+            r"E:\code\my app"
+        );
+        assert_eq!(
+            extract_workspace_cwd(r#"["file://server/share/my%20repo"]"#, false),
+            r"\\server\share\my repo"
+        );
+        assert_eq!(
+            extract_workspace_cwd(r#"["file://localhost/home/dev/my%20repo"]"#, true),
+            "/home/dev/my repo"
+        );
+        assert_eq!(
+            extract_workspace_cwd(r#"["file:///e%3A/bad%00path"]"#, false),
+            ""
+        );
+
+        // 时间戳归一化：支持 Go time.Time.String()、负偏移、紧凑偏移、Unix 数字，并过滤 Go 零值时间。
+        assert_eq!(normalize_summary_timestamp("0001-01-01 00:00:00+00:00"), "");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp(
+                "2026-11-23 04:17:51.2280079+00:00"
+            ))
+            .is_ok()
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp(
+                "2026-11-23 04:17:51.228 +0000 UTC"
+            ))
+            .is_ok()
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp(
+                "2026-11-23 04:17:51-05:00"
+            ))
+            .is_ok()
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp(
+                "2026-11-23 04:17:51+0800"
+            ))
+            .is_ok()
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp("2026-11-23 04:17:51"))
+                .is_ok()
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&normalize_summary_timestamp("1764000000"))
+                .is_ok()
+        );
+
+        // 无 conversation_summaries 表的空库应安全返回空列表而非报错。
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join("antigravity-cli");
+        std::fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        std::fs::write(cli_dir.join("conversations/s1.db"), b"").unwrap();
+        let db_path = cli_dir.join("conversation_summaries.db");
+        {
+            let _conn = rusqlite::Connection::open(&db_path).unwrap();
+        }
+        assert!(discover_local_sessions(dir.path()).unwrap().is_empty());
+
+        // 缺可选列（仅 conversation_id/title/parent_conversation_id=NULL）且已关闭 WAL 库：
+        // 应正确读取顶层 NULL 行且不会在原目录生成残留 -shm 文件。
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    parent_conversation_id TEXT
+                 );
+                 INSERT INTO conversation_summaries VALUES ('s1', '极简表结构会话', NULL);",
+            )
+            .unwrap();
+        }
+        assert!(!cli_dir.join("conversation_summaries.db-shm").exists());
+        let rows = discover_local_sessions(dir.path()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sessionId"], "s1");
+        assert_eq!(rows[0]["title"], "极简表结构会话");
+        assert!(
+            !cli_dir.join("conversation_summaries.db-shm").exists(),
+            "无活跃 WAL/SHM 时以 immutable=1 只读打开不得残留新建 -shm 文件"
+        );
     }
 }

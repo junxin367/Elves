@@ -133,8 +133,8 @@ impl Antigravity {
             self.deletion_idle(&self.conversation(&child.id).await?)
                 .await?;
         }
-        // 与本实例的定时 session/list 发现互斥（保持 conv_lock -> discover:<inst_id> 锁顺序避免死锁），
-        // 避免删除准备与落盘期间被后台 session/list 并发改写索引或短暂打开原生 .db。
+        // 与本实例的后台只读会话发现互斥（保持 conv_lock -> discover:<inst_id> 锁顺序避免死锁），
+        // 避免删除准备与落盘期间被后台发现并发重导入正待删除的会话或触碰本地摘要库。
         let lock_wait_started = Instant::now();
         let discovery_gate = self
             .lock(&format!("discover:{}", c.config.instance_id()))
