@@ -67,6 +67,7 @@ import { mountTaskPlanScroll } from "./conversation/task-plan-scroll.js";
 import { selectGoalCommand } from "./goal/composer.js";
 import { openImagePreview } from "./messages/media-state.js";
 import { editingMessage } from "./messages/message-edit.js";
+import { maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit } from "./queue/queued-edit.js";
 import { createSubagentIcon, subagentName } from "./messages/subagents.js";
 import { markVisibleThreadRead } from "./messages/user-content.js";
 import { setPendingNotificationOpen } from "./notifications.js";
@@ -618,15 +619,21 @@ export function shell() {
         && event.currentTarget.dataset.action !== "stop" && document.activeElement === $("#prompt"))
       event.preventDefault();
   };
+  // 同一次按键的 keydown 已处理撤销/重做时，短窗口内屏蔽紧随的 beforeinput(historyUndo/historyRedo) 防止双触发。
+  let suppressHistoryBeforeInputUntil = 0;
   $("#prompt").onkeydown = event => {
-    if (threadReadOnly()) { event.preventDefault(); return; }
+    if (threadReadOnly() || $("#prompt").disabled) { event.preventDefault(); return; }
     if (event.isComposing) return;
     handleComposerLocalPasteShortcut(event);
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !$("#prompt").editHistory?.composing
         && ["z", "y"].includes(event.key.toLowerCase())) {
       event.preventDefault();
+      suppressHistoryBeforeInputUntil = Date.now() + 80;
       const redo = event.key.toLowerCase() === "y" || event.shiftKey;
-      $("#prompt").editHistory?.[redo ? "redo" : "undo"]();
+      const handled = $("#prompt").editHistory?.[redo ? "redo" : "undo"]();
+      // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置；
+      // 长按 repeat 只持续撤销文字，不自动连环放回队列，避免误操作。
+      if (!redo && !handled && !event.repeat) void undoQueuedMessageEdit();
       return;
     }
     if (!$("#skill-menu").hidden && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key) && !event.ctrlKey && !event.metaKey) {
@@ -645,6 +652,13 @@ export function shell() {
         }
         return;
       }
+    }
+    // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
+    if (event.key === "ArrowUp" && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+        && !activePopup && $("#skill-menu")?.hidden !== false && $("#model-settings")?.hidden !== false
+        && maybeEditLastQueuedMessageFromKeydown()) {
+      event.preventDefault();
+      return;
     }
     if (["Backspace", "Delete"].includes(event.key)
         && removeAdjacentPromptToken($("#prompt"), event.key === "Backspace" ? -1 : 1)) {
@@ -665,7 +679,10 @@ export function shell() {
     if (!event.isComposing && !$("#prompt").editHistory?.composing
         && ["historyUndo", "historyRedo"].includes(event.inputType)) {
       event.preventDefault();
-      $("#prompt").editHistory?.[event.inputType === "historyUndo" ? "undo" : "redo"]();
+      if (Date.now() <= suppressHistoryBeforeInputUntil) return;
+      const undo = event.inputType === "historyUndo";
+      const handled = $("#prompt").editHistory?.[undo ? "undo" : "redo"]();
+      if (undo && !handled) void undoQueuedMessageEdit();
       return;
     }
     $("#prompt").editHistory?.begin(event.inputType, false);

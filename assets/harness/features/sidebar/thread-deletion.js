@@ -28,7 +28,7 @@ import {
 } from "../goal/state.js";
 import { readMarkRequests } from "../messages/user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
-import { queuedActionBusy, queuedEditChecks, queuedEdits } from "../queue/state.js";
+import { queuedActionBusy, queuedEditChain, queuedEditChecks, queuedEdits } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope } from "../session/capabilities.js";
 import {
   cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays
@@ -76,8 +76,16 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   readMarkRequests.delete(id);
   const queuedEdit = queuedEdits.get(id);
   if (queuedEdit) {
-    queuedEditChecks.delete(queuedEdit.editId);
-    void persistQueuedEditDraft(queuedEdit, true).catch(error => notice(error.message, true));
+    // 连续编辑栈可能在 IndexedDB 留存多层记录，删除会话时逐层彻底清理，防止重启后复活旧草稿。
+    const chain = typeof queuedEditChain === "function" ? queuedEditChain(queuedEdit) : (() => {
+      const list = [];
+      for (let node = queuedEdit, steps = 0; node && steps < 32; node = node.previousEdit, ++steps) list.push(node);
+      return list;
+    })();
+    for (const node of chain) {
+      queuedEditChecks.delete(node.editId);
+      void persistQueuedEditDraft(node, true).catch(error => notice(error.message, true));
+    }
   }
   queuedEdits.delete(id); persistQueuedEdits();
   compactions.delete(id); persistCompactions();

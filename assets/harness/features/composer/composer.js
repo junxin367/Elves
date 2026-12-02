@@ -471,7 +471,7 @@ export function updateComposer({ followEnd = false } = {}) {
       attachmentCount: composerAttachmentSnapshot().length });
   }
   $("#prompt").disabled = !sessionTypeEnabled || threadReadOnly() || deleting || !!editingMessage || editing && (busy || !!pending)
-    || editingQueuedMessage?.state === "starting" || (!creating && !selectedId);
+    || editingQueuedMessage?.state === "starting" || !!editingQueuedMessage?.hydrating || (!creating && !selectedId);
   syncRequestedSideInput();
   syncRequestedPromptEndFocus();
   syncWorkspaceSidePanelState();

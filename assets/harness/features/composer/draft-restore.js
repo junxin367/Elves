@@ -40,7 +40,7 @@ import { assignGoalEditPending, goalComposerRecoveries, setSelectedGoal } from "
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
-import { editingQueuedMessage, queuedEdits, setEditingQueuedMessage, validQueuedMessageEdit } from "../queue/state.js";
+import { editingQueuedMessage, queuedEditChain, queuedEdits, setEditingQueuedMessage, validQueuedMessageEdit } from "../queue/state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { setSessionInstanceRequest, setSessionInstances } from "../session/instances.js";
 import { resetRelatedSessions } from "../session/related.js";
@@ -125,9 +125,23 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
   }
   for (const record of allReceipts()) if (record.draft) submittedDrafts.set(record.payload, record.draft);
   // 用户要求客户端重开后直接恢复最后的编辑正文和附件；恢复记录与普通草稿分开，不能跨授权借用。
+  // 连续切换编辑产生的栈式记录中，优先恢复栈顶（未被其他记录作为 previousEdit 引用），避免旧底层记录遮蔽最新编辑。
+  const referencedPreviousEditIds = new Set();
+  for (const { id, value: edit } of savedQueueEdits) {
+    if (!validQueuedMessageEdit(edit) || edit.editId !== id || edit.deviceId !== value.device.id
+        || edit.recoveryScope !== scope) continue;
+    const chain = typeof queuedEditChain === "function" ? queuedEditChain(edit.previousEdit)
+      : (() => {
+        const list = [];
+        for (let node = edit.previousEdit, steps = 0; node && steps < 32; node = node.previousEdit, ++steps)
+          list.push(node);
+        return list;
+      })();
+    for (const node of chain) referencedPreviousEditIds.add(node.editId);
+  }
   for (const { id, value: edit } of savedQueueEdits)
     if (validQueuedMessageEdit(edit) && edit.editId === id && edit.deviceId === value.device.id
-        && edit.recoveryScope === scope && !queuedEdits.has(edit.threadId))
+        && edit.recoveryScope === scope && !referencedPreviousEditIds.has(id) && !queuedEdits.has(edit.threadId))
       queuedEdits.set(edit.threadId, edit);
   for (const { id: savedId, value: draft } of savedDrafts) {
     const id = savedId.startsWith("$new:claude:") && value.claudeInstanceId
@@ -203,19 +217,23 @@ export function restoreDraft(key) {
   setComposerAttachments(attachmentDrafts.get(key) || []);
   renderSelectedSkills();
 }
-export function restoreQueuedMessageEdit() {
+export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) {
   const edit = queuedEdits.get(selectedId);
   setEditingQueuedMessage(edit?.deviceId === session?.device.id ? edit : null);
   if (!editingQueuedMessage) return;
-  $("#prompt").value = edit.state === "editing" ? edit.text : edit.backup.text;
-  setSelectedSkills((edit.state === "editing" ? edit.skills || [] : edit.backup.skills || []).map(skill => ({ ...skill })));
-  setSelectedGoal(edit.state === "editing" ? null : edit.backup.goalMode || null);
-  setSelectedScheduledAt(edit.state === "editing" ? null : edit.backup.scheduledAtMs || null);
+  // 连续压栈处于 starting 时，edit.backup 为避免 O(N^2) 膨胀不再重复拷贝前项附件，直接从 previousEdit 回显。
+  const display = edit.state === "editing" ? edit : edit.previousEdit || edit.backup;
+  $("#prompt").value = display?.text || "";
+  setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
+  setSelectedGoal(edit.state === "editing" || edit.previousEdit ? null : edit.backup.goalMode || null);
+  setSelectedScheduledAt(edit.state === "editing" || edit.previousEdit ? null : edit.backup.scheduledAtMs || null);
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
-  edit.modelChoiceVersion = modelChoiceVersion;
-  setComposerAttachments(edit.state === "editing" ? edit.attachments || [] : edit.backup.attachments || [],
-    { readOnly: edit.state === "editing" && edit.imageEditing !== true,
-      removableRemote: edit.state === "editing" && edit.imageRemoval === true });
+  // 从连续编辑栈弹出上一条编辑时保留其原版本标记，以便此前若在编辑中换过模型仍不被旧值覆盖。
+  if (!preserveModelVersion || edit.modelChoiceVersion == null) edit.modelChoiceVersion = modelChoiceVersion;
+  const activeEdit = edit.state === "editing" ? edit : edit.previousEdit;
+  setComposerAttachments(display?.attachments || [],
+    { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
+      removableRemote: !!activeEdit && activeEdit.imageRemoval === true });
   renderSelectedSkills();
 }
 export function clearSubmittedDraft(payload, current = true) {

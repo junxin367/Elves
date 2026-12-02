@@ -28,6 +28,14 @@ impl Data {
                 paused = true;
             }
         }
+        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused，
+        // 避免后续提交其中一条并清除 gate.phase 后，撤销另一条（Ctrl+Z）误复活为可执行 queued。
+        for edit in self.edits.values_mut() {
+            if edit.thread_id == id && edit.state == "editing" && edit.original.state == "queued" {
+                edit.original.state = "paused".into();
+                paused = true;
+            }
+        }
         if self.has_queue(id) {
             let gate = self.queue_gates.entry(id.to_owned()).or_default();
             gate.phase = "paused".into();
@@ -94,6 +102,16 @@ impl Data {
             for message in self.queues.get_mut(id).into_iter().flatten() {
                 if message.id != message_id && message.state == "queued" {
                     message.state = "paused".into();
+                }
+            }
+            // 同会话其他并发编辑在原暂停/恢复期内须继续保持取消后暂停，不能因本次单条授权而绕过暂停保护。
+            for edit in self.edits.values_mut() {
+                if edit.thread_id == id
+                    && edit.state == "editing"
+                    && edit.message_id != message_id
+                    && edit.original.state == "queued"
+                {
+                    edit.original.state = "paused".into();
                 }
             }
         }
@@ -905,5 +923,67 @@ mod tests {
         );
         assert_eq!(data.queue_gates["thread"].phase, "paused");
         assert_eq!(data.queues["thread"][0].state, "paused");
+    }
+
+    #[test]
+    fn concurrent_edits_keep_other_edit_paused_after_pause_and_single_commit() {
+        use super::super::store::Edit;
+
+        let make = |id: &str, text: &str, state: &str, created_at: u64| Queued {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": text, "clientUserMessageId": id}),
+            created_at,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            request_id: None,
+        };
+        let mut data = Data::default();
+        let orig_a = make("m1", "第一条", "queued", 1);
+        let orig_b = make("m2", "第二条", "queued", 2);
+        data.queues.insert(
+            "thread".into(),
+            vec![
+                make("m1", "第一条", "editing", 1),
+                make("m2", "第二条", "editing", 2),
+                make("m3", "第三条", "queued", 3),
+            ],
+        );
+        data.edits.insert(
+            "e1".into(),
+            Edit {
+                thread_id: "thread".into(),
+                message_id: "m1".into(),
+                state: "editing".into(),
+                original: orig_a,
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        data.edits.insert(
+            "e2".into(),
+            Edit {
+                thread_id: "thread".into(),
+                message_id: "m2".into(),
+                state: "editing".into(),
+                original: orig_b,
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        // 并发编辑两项期间队列暂停：第三条和两项编辑的原状态均被冻结为 paused
+        assert!(data.pause_queue("thread", "任务失败暂停"));
+        assert_eq!(data.queues["thread"][2].state, "paused");
+        assert_eq!(data.edits["e1"].original.state, "paused");
+        assert_eq!(data.edits["e2"].original.state, "paused");
+
+        // 提交第二条授权后清除 gate 暂停，但第一条编辑的 original 仍为 paused，撤销后不会复活为 queued
+        data.edits.get_mut("e2").unwrap().state = "committed".into();
+        data.queues.get_mut("thread").unwrap()[1].state = "queued".into();
+        data.authorize_queue_edit("thread", "m2", None, false);
+        assert_eq!(data.queue_gates["thread"].phase, "ready");
+        assert_eq!(data.edits["e1"].original.state, "paused");
+        assert_eq!(data.queues["thread"][2].state, "paused");
     }
 }

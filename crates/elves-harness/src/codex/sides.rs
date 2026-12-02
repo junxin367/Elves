@@ -520,6 +520,13 @@ impl SideThread {
     ) -> anyhow::Result<()> {
         let mut next = self.queue.clone();
         change(&mut next)?;
+        next.queue_gates.retain(|id, _| {
+            next.queues.get(id).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|message| !message.state.starts_with("direct-"))
+            })
+        });
         // 与 Store::commit 同步保留最近 256 份已结束编辑回执并释放原图；编辑中的草稿仍计入 16 MiB 上限。
         let completed: Vec<_> = next
             .edits
@@ -1402,6 +1409,17 @@ impl CodexHarness {
             "rename" => self.rename_side(id, payload, authorization).await,
             "removeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit" => {
+                if self
+                    .projection
+                    .lock()
+                    .await
+                    .sides
+                    .threads
+                    .get(id)
+                    .is_some_and(|side| side.closing)
+                {
+                    return Err(error(409, "此侧边会话正在关闭，不能修改队列"));
+                }
                 self.edit_queue(id, action, payload, authorization).await
             }
             "steerQueued" => {

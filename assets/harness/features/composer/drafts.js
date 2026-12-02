@@ -15,7 +15,7 @@ import { selectedSkills } from "./skill-catalog.js";
 import { selectedScheduledAt } from "./scheduled-state.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, selectedGoal, setSelectedGoal } from "../goal/state.js";
-import { editingQueuedMessage, queuedEdits } from "../queue/state.js";
+import { editingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
 
@@ -177,8 +177,9 @@ export function persistQueuedEditDraft(edit, remove = false) {
       job.again = false;
       if (generation !== recoveryGeneration || scope !== recoveryScope) return;
       // 普通草稿和队列编辑使用不同记录；编辑文字时不能覆盖其他窗口后来保存的普通输入。
-      const { hydrating, completing, ...savedEdit } = job.edit;
-      const value = { ...savedEdit, message: { ...job.edit.message }, backup: { ...job.edit.backup }, recoveryScope: scope };
+      const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
+        : (({ hydrating, completing, ...rest }) => ({ ...rest, message: { ...edit.message }, backup: { ...edit.backup } }))(edit);
+      const value = { ...strip(job.edit), recoveryScope: scope };
       if (job.remove) await recoveryStore.remove(scope, "queue-edit", edit.editId);
       else await recoveryStore.put(scope, [{ kind: "queue-edit", id: edit.editId, value }]);
       draftStorageError = "";
@@ -195,8 +196,10 @@ export function persistQueuedEditDraft(edit, remove = false) {
 }
 export function persistQueuedEdits(required = false) {
   try {
+    const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
+      : (({ hydrating, completing, ...rest }) => rest)(edit);
     if (queuedEdits.size) sessionStorage.setItem("codex-elves-queue-edits",
-      JSON.stringify([...queuedEdits.values()].map(({ hydrating, completing, ...edit }) => edit)));
+      JSON.stringify([...queuedEdits.values()].map(strip)));
     else sessionStorage.removeItem("codex-elves-queue-edits");
   } catch {
     if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");

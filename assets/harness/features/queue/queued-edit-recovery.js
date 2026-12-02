@@ -15,7 +15,7 @@ import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../con
 import { applyQueueRead, reloadQueue } from "./queue.js";
 import { completeQueuedEditAction } from "./queued-edit.js";
 import {
-  editingQueuedMessage, queueVersion, queuedEditActions, queuedEditCheckVersion, queuedEditChecks,
+  editingQueuedMessage, queueVersion, queuedEditActions, queuedEditById, queuedEditCheckVersion, queuedEditChecks,
   queuedEditFingerprint, queuedEdits, setQueuedEditCheckVersion
 } from "./state.js";
 import { queueCapability, threadReadOnly } from "../session/capabilities.js";
@@ -63,7 +63,7 @@ export async function checkQueuedMessageEdit(threadId, editId) {
   return request.promise;
 }
 export function renderQueuedEditRecoveryControls(root, threadId, editId) {
-  if (session?.capabilities?.queueEditRecovery !== true) {
+  if (!queueCapability("queueEditRecovery", threadId)) {
     root.append(element("span", "queued-edit-recovery-text", "更新远程服务后可在此核对和结束待确认编辑。"));
     return;
   }
@@ -76,7 +76,7 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId) {
     onClick: () => void checkQueuedMessageEdit(threadId, editId),
   });
   actions.append(read);
-  const edit = queuedEdits.get(threadId);
+  const edit = (typeof queuedEditById === "function" ? queuedEditById(threadId, editId) : null) || queuedEdits.get(threadId);
   const draft = edit?.editId === editId ? edit.text : result?.draftText || "";
   if (draft) actions.append(createButton({
     label: "复制修改文字", accessibleLabel: "复制本次编辑的文字，不会发送消息",

@@ -2043,20 +2043,30 @@ impl Antigravity {
         let id = payload["threadId"].as_str().context("缺少 Antigravity 会话 ID")?;
         let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
         let c = self.conversation(id).await?;
+        let mut state = c.remote_queue.snapshot(id, &self.epoch);
+        state["editId"] = json!(edit_id);
+        state["operationPending"] = json!(false);
         if let Some(edit) = c.remote_queue.edits.get(edit_id) {
-            return Ok(json!({
-                "ok": true,
-                "threadId": id,
-                "editId": edit_id,
-                "editState": edit.state, "operationPending": false,
-                "operationFingerprint": edit.fingerprint,
-                "canResume":edit.state == "editing", "canDismiss":edit.state != "editing",
-                "message": edit.original.view(c.remote_queue.paused),
-                "result": edit.result,
-            }));
+            state["messageId"] = json!(edit.original.id);
+            state["editState"] = json!(edit.state);
+            state["operationFingerprint"] = json!(edit.fingerprint);
+            state["canResume"] = json!(edit.state == "editing");
+            state["canDismiss"] = json!(edit.state != "editing");
+            state["message"] = if edit.state == "editing" {
+                edit.original.view(c.remote_queue.paused)
+            } else {
+                Value::Null
+            };
+            state["result"] = edit.result.clone();
+            return Ok(state);
         }
-        Ok(json!({ "ok": true, "threadId": id, "editId": edit_id, "editState": "missing",
-            "operationPending":false,"canResume":false,"canDismiss":true }))
+        state["editState"] = json!("missing");
+        state["operationFingerprint"] = Value::Null;
+        state["canResume"] = json!(false);
+        state["canDismiss"] = json!(true);
+        state["message"] = Value::Null;
+        state["result"] = Value::Null;
+        Ok(state)
     }
 
     pub(crate) async fn queue_send_state(&self, payload: &Value) -> anyhow::Result<Value> {
@@ -2084,7 +2094,7 @@ impl Antigravity {
                 "state":"failed","deliveryState":"failed","code":native["statusCode"],"message":native["nativeMessage"]}));
         }
         let queued = c.remote_queue.messages.iter().any(|m| !m.compact && m.id == client_id
-            && matches!(m.state.as_str(), "" | "queued" | "paused"));
+            && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing"));
         let mut state = if queued { c.remote_queue.snapshot(id, &self.epoch) } else { json!({"ok":true,"threadId":id}) };
         state["clientUserMessageId"] = json!(client_id);
         state["confirmed"] = json!(queued);
@@ -5357,7 +5367,7 @@ impl Antigravity {
                         && !c.active()
                         && !c.compacting()
                         && !c.remote_queue.paused
-                        && !c.remote_queue.messages.is_empty()
+                        && c.remote_queue.next_ready().is_some()
                 })
                 .map(|c| c.id.clone())
                 .collect()
@@ -5618,13 +5628,16 @@ impl Antigravity {
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect();
+                let expected: Option<Vec<String>> = payload["expectedMessageIds"].as_array().map(|arr| {
+                    arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+                });
                 {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    conv.remote_queue.reorder(&ids)?;
+                    conv.remote_queue.reorder_with_expected(expected.as_deref(), &ids)?;
                     self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
@@ -5640,8 +5653,13 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.begin_edit(message_id, edit_id, payload)?;
+                    let mut response = conv.remote_queue.snapshot(id, &self.epoch);
+                    if let (Some(dst), Some(src)) = (response.as_object_mut(), res.as_object()) {
+                        for (k, v) in src { dst.insert(k.clone(), v.clone()); }
+                    }
+                    response["messageId"] = json!(message_id);
                     self.persist_locked(&mut saved, None).await?;
-                    res
+                    response
                 };
                 self.queue_changed(id).await;
                 Ok(result)
@@ -5661,8 +5679,12 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.commit_edit(edit_id, payload)?;
+                    let mut response = conv.remote_queue.snapshot(id, &self.epoch);
+                    if let (Some(dst), Some(src)) = (response.as_object_mut(), res.as_object()) {
+                        for (k, v) in src { dst.insert(k.clone(), v.clone()); }
+                    }
                     self.persist_locked(&mut saved, None).await?;
-                    res
+                    response
                 };
                 self.queue_changed(id).await;
                 Ok(result)
@@ -5676,8 +5698,12 @@ impl Antigravity {
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let res = conv.remote_queue.cancel_edit(edit_id, payload)?;
+                    let mut response = conv.remote_queue.snapshot(id, &self.epoch);
+                    if let (Some(dst), Some(src)) = (response.as_object_mut(), res.as_object()) {
+                        for (k, v) in src { dst.insert(k.clone(), v.clone()); }
+                    }
                     self.persist_locked(&mut saved, None).await?;
-                    res
+                    response
                 };
                 self.queue_changed(id).await;
                 Ok(result)
@@ -5690,12 +5716,16 @@ impl Antigravity {
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    if payload["confirmed"] != true || conv.remote_queue.edits.get(edit_id).is_some_and(|e| e.state == "editing") {
+                    if payload["confirmed"] != true {
                         return Err(error(409, "编辑尚未结束，不能清除取回草稿"));
                     }
-                    let res = conv.remote_queue.dismiss_edit(edit_id);
+                    let res = conv.remote_queue.dismiss_edit(edit_id)?;
+                    let mut response = conv.remote_queue.snapshot(id, &self.epoch);
+                    if let (Some(dst), Some(src)) = (response.as_object_mut(), res.as_object()) {
+                        for (k, v) in src { dst.insert(k.clone(), v.clone()); }
+                    }
                     self.persist_locked(&mut saved, None).await?;
-                    res
+                    response
                 };
                 self.queue_changed(id).await;
                 Ok(result)

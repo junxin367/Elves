@@ -32060,6 +32060,329 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   assert.match(promptOptSrc, /setButtonLoading\(save,\s*true/);
 });
 
+test("参考 Codex App：编辑排队消息 A 期间其余排队项编辑按钮保持可用，栈内已取回项从队列隐藏", () => {
+  const msgA = { id: "q-a", text: "消息 A", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "消息 B", clientUserMessageId: "c-b", createdAt: 200 };
+  const msgC = { id: "q-c", text: "消息 C", clientUserMessageId: "c-c", createdAt: 300 };
+  const editA = { threadId: "t1", editId: "edit-a", deviceId: "dev", state: "editing",
+    message: { id: "q-a", clientUserMessageId: "c-a", createdAt: 100 }, originalText: "消息 A", text: "消息 A-改",
+    backup: { text: "", skills: [], attachments: [], goalMode: null }, attachments: [], previousEdit: null };
+  const editB = { threadId: "t1", editId: "edit-b", deviceId: "dev", state: "editing",
+    message: { id: "q-b", clientUserMessageId: "c-b", createdAt: 200 }, originalText: "消息 B", text: "消息 B",
+    backup: { text: "消息 A-改", skills: [], attachments: [], goalMode: null }, attachments: [], previousEdit: editA };
+  const element = (tag, className = "", text = "") => ({
+    tag, className, textContent: text, dataset: {}, attributes: {}, children: [], disabled: false, hidden: false,
+    setAttribute(k, v) { this.attributes[k] = v; },
+    append(...kids) { this.children.push(...kids); },
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = n => {
+        if (!n) return;
+        if (sel === ".queued-message" && n.className === "queued-message") out.push(n);
+        for (const c of n.children || []) visit(c);
+      };
+      visit(this);
+      return out;
+    },
+    querySelector(sel) {
+      for (const c of this.children || []) {
+        if (sel.startsWith(".") && c.className?.split(" ").includes(sel.slice(1))) return c;
+        const found = c.querySelector?.(sel);
+        if (found) return found;
+      }
+      return null;
+    }
+  });
+  const button = (label, aria, onclick, className = "") => {
+    const node = element("button", className, label);
+    node.setAttribute("aria-label", aria); node.onclick = onclick;
+    return node;
+  };
+  const began = [];
+  const context = nodeVm.createContext({
+    Set, Map, Array, Number, JSON,
+    element, button, icon: name => element("svg", name), $: (sel, root) => root?.querySelector(sel) || null,
+    selectedId: "t1", session: { device: { id: "dev" } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB, msgC], capabilities: {} },
+    editingQueuedMessage: editA, editingMessage: null, queueReorder: null, pending: null,
+    queuedActionBusy: new Set(), queueDrag: null, busy: false, stopping: false, connected: true,
+    isActiveThread: () => true, threadReadOnly: () => false, compactionLocked: () => false,
+    confirmedSendDisplayFor: () => false, sameQueueOrder: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+    queueMessageText: msg => msg.text || "",
+    beginQueuedMessageEdit: (tid, msg) => began.push([tid, msg.id]),
+    removeQueuedMessage: () => {}, steerQueuedMessage: () => {}, togglePopup: () => {}, openPopup: () => {},
+  });
+  nodeVm.runInContext([
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function queuedEditContainsMessage(", "function sanitizeQueuedEdit("),
+    sourceSection("function queueReorderAvailable(", "function applyQueueReorderResult("),
+    sourceSection("function renderQueuedMessages(", "async function removeQueuedMessage("),
+  ].join("\n"), context);
+
+  // 编辑 A 时：A 隐藏，B 与 C 显示且「编辑消息」均可用
+  let rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  let rows = rendered.querySelectorAll(".queued-message");
+  assert.deepEqual(rows.map(r => r.dataset.messageId), ["q-b", "q-c"]);
+  const editOptionB = rows[0].querySelector(".queued-menu-button").menuOptions[0];
+  assert.equal(editOptionB.label, "编辑消息");
+  assert.equal(editOptionB.disabled, false, "编辑 A 期间 B 的编辑消息按钮应保持可用");
+  editOptionB.action();
+  assert.deepEqual(began, [["t1", "q-b"]]);
+
+  // 连续切换编辑 B（栈中为 B -> A）：A 和 B 均隐藏，只显示 C 且 C 仍可编辑
+  context.editingQueuedMessage = editB;
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  rows = rendered.querySelectorAll(".queued-message");
+  assert.deepEqual(rows.map(r => r.dataset.messageId), ["q-c"]);
+  assert.equal(rows[0].querySelector(".queued-menu-button").menuOptions[0].disabled, false);
+
+  // starting / hydrating 期间应暂时禁用其他排队项编辑
+  editB.state = "starting";
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  const rowCStarting = rendered.querySelectorAll(".queued-message").find(r => r.dataset.messageId === "q-c");
+  assert.equal(rowCStarting.querySelector(".queued-menu-button").menuOptions[0].disabled, true);
+  editB.state = "editing"; editB.hydrating = true;
+  rendered = context.renderQueuedMessages([msgA, msgB, msgC]);
+  assert.equal(rendered.querySelectorAll(".queued-message")[0].querySelector(".queued-menu-button").menuOptions[0].disabled, true);
+});
+
+test("参考 Codex App：连续编辑队列 A→B 压栈保留 A 草稿，B 提交/撤销弹回 A，B 取回失败回滚至 A", async () => {
+  let seq = 0;
+  const prompt = { value: "原普通草稿", focus() {} };
+  const calls = [], notices = [], restoredDrafts = [];
+  const disk = storage(); disk.removeItem = k => disk.records.delete(k);
+  const msgA = { id: "q-a", text: "第一条原文", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "第二条原文", clientUserMessageId: "c-b", createdAt: 200 };
+  let failBeginB = false;
+  const context = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error,
+    $: () => prompt, sessionStorage: disk,
+    selectedId: "t1", selectionVersion: 1, creating: false, connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, notifiedQueueEdits: [],
+    queuedEdits: new Map(), queuedActionBusy: new Set(), queueVersion: 1,
+    session: { device: { id: "dev-1" }, capabilities: { queuedDraftEditing: true, queuedImageEditing: true, queuedImageRemoval: true } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
+    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null, currentAttachments: [],
+    selectedModel: "gpt-orig", selectedEffort: "high", modelChoiceVersion: 1,
+    randomId: () => `edit-${++seq}`,
+    threadReadOnly: () => false, queueCapability: () => true,
+    validSkillSelection: Array.isArray, validQueuedImageSources: () => true, confirmedSendDisplayFor: () => false,
+    attachmentsFromQueuedMessage: async msg => msg.id === "q-a"
+      ? [{ kind: "remote", source: "img-a", name: "a.png" }] : [],
+    queuedMessageInputDraft: msg => ({ text: msg.text, skills: [] }),
+    queueMessageText: msg => msg.text,
+    snapshotDraft: () => ({
+      text: prompt.value, skills: context.selectedSkills.map(s => ({ ...s })),
+      attachments: context.currentAttachments.map(a => ({ ...a })), goalMode: context.selectedGoal
+    }),
+    composerAttachmentSnapshot: () => context.currentAttachments.map(a => ({ ...a })),
+    setComposerAttachments: value => { context.currentAttachments = value.map(a => ({ ...a })); },
+    setSelectedSkills: value => { context.selectedSkills = value; },
+    setSelectedGoal: value => { context.selectedGoal = value; },
+    setSelectedScheduledAt: value => { context.selectedScheduledAt = value; },
+    setSelectedModel: value => { context.selectedModel = value; return value; },
+    setSelectedEffort: value => { context.selectedEffort = value; return value; },
+    setEditingQueuedMessage: value => { context.editingQueuedMessage = value; },
+    setNotifiedQueueEdits: value => { context.notifiedQueueEdits = value; },
+    setPromptSelection() {}, renderSelectedSkills() {}, closePopup() {}, closeComposerMenus() {},
+    updateComposer() {}, rememberDraft() {},
+    restoreDraft: tid => { restoredDrafts.push(tid); prompt.value = "原普通草稿"; context.currentAttachments = []; context.selectedSkills = []; },
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    receiptNotice: (_owner, text, error) => notices.push({ text, error: !!error }),
+    reportMutationError: error => notices.push({ text: error.message, error: true }),
+    notice: (text, error) => notices.push({ text, error: !!error }),
+    applyQueuedSendResult() {},
+    preserveEndedQueuedDraft: async () => {},
+    persistQueuedEditDraft: async () => {},
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      if (action === "beginQueuedEdit" && payload.messageId === "q-b" && failBeginB)
+        throw new Error("取回 B 失败");
+      return { ok: true, editState: action === "beginQueuedEdit" ? "editing" : action === "cancelQueuedEdit" ? "canceled" : "committed" };
+    },
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function persistQueuedEdits(", "async function preserveEndedQueuedDraft("),
+    sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
+    sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
+    sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), context);
+
+  // 1) 取回 A 并修改 A 的文字
+  await context.beginQueuedMessageEdit("t1", msgA);
+  const editA = context.editingQueuedMessage;
+  assert.equal(editA.editId, "edit-1");
+  assert.equal(editA.state, "editing");
+  assert.equal(prompt.value, "第一条原文");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+  prompt.value = "第一条已编辑未提交";
+
+  // 2) 取回 B 失败时安全回滚至 A，且保留 A 的编辑内容
+  failBeginB = true;
+  await context.beginQueuedMessageEdit("t1", msgB);
+  assert.equal(context.editingQueuedMessage, editA, "B 取回失败后应自动回滚到 A");
+  assert.equal(prompt.value, "第一条已编辑未提交");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+
+  // 3) 再次取回 B 成功：A 压入 previousEdit，输入框切到 B
+  failBeginB = false;
+  await context.beginQueuedMessageEdit("t1", msgB);
+  const editB = context.editingQueuedMessage;
+  assert.equal(editB.editId, "edit-3");
+  assert.equal(editB.previousEdit, editA);
+  assert.equal(editA.text, "第一条已编辑未提交");
+  assert.equal(prompt.value, "第二条原文");
+  assert.equal(context.currentAttachments.length, 0);
+
+  // 4) B 未修改时按 Ctrl+Z（undoQueuedMessageEdit）放回队列并自动弹回 A
+  const undoneB = await context.undoQueuedMessageEdit();
+  assert.equal(undoneB, true);
+  assert.equal(calls.at(-1).action, "cancelQueuedEdit");
+  assert.equal(calls.at(-1).payload.editId, editB.editId);
+  assert.equal(notices.at(-1).text, "排队消息已放回队列");
+  assert.equal(context.editingQueuedMessage, editA, "撤销 B 后应自动弹出 A 继续编辑");
+  assert.equal(prompt.value, "第一条已编辑未提交");
+  assert.equal(context.currentAttachments[0].source, "img-a");
+
+  // 5) A 相对初始基线已修改：此时按 Ctrl+Z 不得误放回队列
+  const undoneModifiedA = await context.undoQueuedMessageEdit();
+  assert.equal(undoneModifiedA, false, "已改动的编辑不能被 Ctrl+Z 误放回丢字");
+  assert.equal(context.editingQueuedMessage, editA);
+
+  // 6) A 完成后弹出至普通草稿并恢复原模型/深度
+  context.completeQueuedEditAction("editQueued", { threadId: "t1", editId: editA.editId }, { ok: true, editState: "committed" }, 1);
+  assert.equal(context.editingQueuedMessage, null);
+  assert.deepEqual(restoredDrafts, ["t1"]);
+  assert.equal(prompt.value, "原普通草稿");
+  assert.equal(context.selectedModel, "gpt-orig");
+  assert.equal(context.selectedEffort, "high");
+});
+
+test("参考 Codex App：空输入按上键取回最后一条可编辑排队消息，跳过压缩项和已接收项，并校验 shell.js 快捷键接线", async () => {
+  const began = [];
+  const msgNormal1 = { id: "q-1", text: "第一条", clientUserMessageId: "c-1", createdAt: 100 };
+  const msgNormal2 = { id: "q-2", text: "第二条", clientUserMessageId: "c-2", createdAt: 200 };
+  const msgCompact = { id: "q-3", action: "compact", clientUserMessageId: "c-3", createdAt: 300 };
+  const msgAccepted = { id: "q-4", text: "已发送", remoteDeliveryState: "accepted", clientUserMessageId: "c-4", createdAt: 400 };
+  const draft = { text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null };
+  const prompt = { disabled: false };
+  const context = nodeVm.createContext({
+    Set, Array, Number, $: () => prompt,
+    creating: false, selectedId: "t1", connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, queuedActionBusy: new Set(),
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgNormal1, msgNormal2, msgCompact, msgAccepted], capabilities: {} },
+    threadReadOnly: () => false,
+    confirmedSendDisplayFor: () => false,
+    snapshotDraft: () => draft,
+    beginQueuedMessageEdit: (tid, msg) => began.push([tid, msg.id]),
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), context);
+
+  // 空输入跳过末尾的 accepted 与 compact，取回 q-2
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), true);
+  assert.deepEqual(began, [["t1", "q-2"]]);
+
+  // 非空输入不触发
+  draft.text = "已有内容";
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+  draft.text = "";
+
+  // 已在编辑排队消息时不触发
+  context.editingQueuedMessage = { editId: "e-1", state: "editing" };
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+  context.editingQueuedMessage = null;
+
+  // Claude 无 remoteQueue 能力时不触发
+  context.thread.backend = "claude";
+  context.thread.capabilities = { remoteQueue: false };
+  assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
+
+  // 校验 shell.js 快捷键接线：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
+  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  assert.match(shellSrc, /if\s*\(!redo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*void undoQueuedMessageEdit\(\)/);
+  assert.match(shellSrc, /if\s*\(undo\s*&&\s*!handled\)\s*void undoQueuedMessageEdit\(\)/);
+  assert.match(shellSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
+});
+
+test("参考 Codex App：跨窗口结束底层排队编辑时剥离并保稿不打断栈顶，持久恢复优先选栈顶", async () => {
+  const editA = { threadId: "t1", editId: "edit-a", deviceId: "dev", state: "editing", recoveryScope: "scope-1",
+    message: { id: "q-a" }, originalText: "A 原文", text: "A 冲突稿", skills: [], attachments: [],
+    backup: { text: "", skills: [], attachments: [], goalMode: null }, previousEdit: null };
+  const editB = { threadId: "t1", editId: "edit-b", deviceId: "dev", state: "editing", recoveryScope: "scope-1",
+    message: { id: "q-b" }, originalText: "B 原文", text: "B 正在写", skills: [], attachments: [],
+    backup: { text: "A 冲突稿", skills: [], attachments: [], goalMode: null }, previousEdit: editA };
+
+  // 1) reconcileQueuedEditRecovery：服务端仅剩 edit-b，底层 edit-a 已被另一端结束 -> 剥离 edit-a 并保稿，edit-b 不受影响
+  const preserved = [], removed = [];
+  const reconcileCtx = nodeVm.createContext({
+    Set, Map, Array, Promise,
+    selectedId: "t1", session: { device: { id: "dev" } },
+    thread: { id: "t1", queuedEdits: [{ editId: "edit-b", state: "editing" }] },
+    queuedEdits: new Map([["t1", editB]]), editingQueuedMessage: editB, notifiedQueueEdits: [],
+    queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
+    receiptForPayload: () => null, modelChoiceVersion: 1,
+    $: () => ({ value: "B 正在写" }),
+    persistQueuedEdits() {},
+    persistQueuedEditDraft: async (e, rm) => { if (rm) removed.push(e.editId); },
+    preserveEndedQueuedDraft: async (e, draft) => { preserved.push([e.editId, draft.text]); },
+    notice: msg => assert.fail(msg),
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function finishQueuedMessageEdit(", "function completeQueuedEditAction("),
+    sourceSection("function reconcileQueuedEditRecovery(", "function applyQueueSnapshot("),
+  ].join("\n"), reconcileCtx);
+
+  reconcileCtx.reconcileQueuedEditRecovery("t1", [{ editId: "edit-b", state: "editing" }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reconcileCtx.editingQueuedMessage, editB, "剥离底层已结束编辑不得打断当前正在编辑的栈顶 B");
+  assert.equal(editB.previousEdit, null, "已结束的底层 A 应从 B.previousEdit 链中移除");
+  assert.deepEqual(preserved, [["edit-a", "A 冲突稿"]]);
+  assert.deepEqual(removed, ["edit-a"]);
+
+  // 2) IndexedDB 持久化恢复：同时存在 edit-a（排在前面）与 edit-b（引用 edit-a），必须恢复栈顶 edit-b
+  const persistedA = { ...editA, previousEdit: null };
+  const persistedB = { ...editB, previousEdit: persistedA };
+  const restoredEdits = new Map();
+  const restoreCtx = nodeVm.createContext({
+    Set, Map, WeakMap, Array, Promise, Object,
+    session: { device: { id: "dev", createdAtMs: 1 } },
+    privateInputScope: () => "scope-1",
+    recoveryGeneration: 1, recoveryScope: "scope-1",
+    setRecoveryScope() {},
+    recoveryStore: {
+      activate: async () => {},
+      list: async (_scope, kind) => kind === "queue-edit"
+        ? [{ id: "edit-a", value: structuredClone(persistedA) }, { id: "edit-b", value: structuredClone(persistedB) }] : []
+    },
+    allReceipts: () => [], receiptBelongsHere: () => false, receiptById: () => null, installReceipt() {},
+    goalComposerRecoveries: new Map(), submittedDrafts: new WeakMap(), failedInputRecoveries: new Map(),
+    queuedEdits: restoredEdits, drafts: new Map(), skillDrafts: new Map(), attachmentDrafts: new Map(),
+    goalDrafts: new Map(), scheduledAtDrafts: new Map(), scheduledMessageDrafts: new Map(), draftPermissionChoices: new Map(),
+    validSkillSelection: Array.isArray, validQueuedImageSources: Array.isArray,
+    draftKeyBackend: () => "", permissionModeKnown: () => false, newDraftKey: id => id,
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("async function restorePrivateInputs(", "async function recoverFailedInput("),
+  ].join("\n"), restoreCtx);
+
+  await restoreCtx.restorePrivateInputs(restoreCtx.session);
+  assert.equal(restoredEdits.get("t1")?.editId, "edit-b", "持久化恢复必须优先选栈顶 edit-b 而非被其引用的 edit-a");
+  assert.equal(restoredEdits.get("t1")?.previousEdit?.editId, "edit-a");
+});
+
 test("审查回归（运行时）：ui/button 静态图文防丢字、权限 aria-label、指令早退清 reading 与提示词优化弹窗完整生命周期", async () => {
   const stripModule = code => code
     .replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
@@ -32792,4 +33115,126 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   assert.match(styleCss, /\.session-tools-file-skeleton::before,\.session-tools-file-skeleton::after\{display:none!important\}/);
   assert.match(sessionToolsSrc, /function clearDetailControls\(\)/);
   assert.match(sessionToolsSrc, /detailRecord = null; detail\.replaceChildren\(\); clearDetailControls\(\);/);
+});
+
+test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+Z 放回，切换编辑保留新选模型，删会话清整栈且隐藏 editing 不误启排序", async () => {
+  // 1) 逆序多 Skill（B@10, A@0）经 DOM 按 offset 重排后仍能 Ctrl+Z 放回；编辑 A 期间换模型切 B 不被清空
+  let seq = 0;
+  const prompt = { value: "原草稿", disabled: false, focus() {} };
+  const calls = [], deletedIdb = [], notices = [];
+  const disk = storage(); disk.removeItem = k => disk.records.delete(k);
+  const msgA = { id: "q-a", text: "第一条内容很长用来放两个技能", clientUserMessageId: "c-a", createdAt: 100 };
+  const msgB = { id: "q-b", text: "第二条消息", clientUserMessageId: "c-b", createdAt: 200 };
+  const ctx = nodeVm.createContext({
+    Set, Map, WeakSet, Array, Number, JSON, Promise, Object, Error,
+    $: () => prompt, sessionStorage: disk,
+    selectedId: "t1", selectionVersion: 1, creating: false, connected: true, busy: false, stopping: false,
+    pending: null, editingMessage: null, editingQueuedMessage: null, notifiedQueueEdits: [],
+    queuedEdits: new Map(), queuedActionBusy: new Set(), queueVersion: 1, recoveryGeneration: 1,
+    session: { device: { id: "dev-1" }, capabilities: { queuedDraftEditing: true, queuedImageEditing: true, queuedImageRemoval: true } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], queuedEdits: [] },
+    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null, currentAttachments: [],
+    selectedModel: "gpt-orig", selectedEffort: "low", modelChoiceVersion: 1,
+    randomId: () => `edit-${++seq}`,
+    threadReadOnly: () => false, queueCapability: () => true, composerAttachmentsLoading: () => false,
+    threadDeletionLocked: () => false, activeInstanceId: () => "codex:local", sessionInstanceEnabled: () => true,
+    validSkillSelection: Array.isArray, validQueuedImageSources: () => true, confirmedSendDisplayFor: () => false,
+    attachmentsFromQueuedMessage: async () => [],
+    // 模拟用户先在 offset 10 插 skill-b，再在 offset 0 插 skill-a（原数组逆序）
+    queuedMessageInputDraft: msg => msg.id === "q-a"
+      ? { text: msg.text, skills: [{ name: "skill-b", path: "/b", _offset: 10 }, { name: "skill-a", path: "/a", _offset: 0 }] }
+      : { text: msg.text, skills: [] },
+    queueMessageText: msg => msg.text,
+    // 模拟真实 DOM syncSelectedSkillsFromPrompt 按 offset 升序重排
+    renderSelectedSkills() {
+      ctx.selectedSkills = [...ctx.selectedSkills].sort((l, r) => (l._offset ?? 0) - (r._offset ?? 0));
+    },
+    snapshotDraft: () => ({
+      text: prompt.value, skills: ctx.selectedSkills.map(s => ({ ...s })),
+      attachments: ctx.currentAttachments.map(a => ({ ...a })), goalMode: ctx.selectedGoal
+    }),
+    composerAttachmentSnapshot: () => ctx.currentAttachments.map(a => ({ ...a })),
+    setComposerAttachments: value => { ctx.currentAttachments = value.map(a => ({ ...a })); },
+    setSelectedSkills: value => { ctx.selectedSkills = value; },
+    setSelectedGoal: value => { ctx.selectedGoal = value; },
+    setSelectedScheduledAt: value => { ctx.selectedScheduledAt = value; },
+    setSelectedModel: value => { ctx.selectedModel = value; return value; },
+    setSelectedEffort: value => { ctx.selectedEffort = value; return value; },
+    setEditingQueuedMessage: value => { ctx.editingQueuedMessage = value; },
+    setNotifiedQueueEdits: value => { ctx.notifiedQueueEdits = value; },
+    setPromptSelection() {}, resizeComposerInput() {}, closePopup() {}, closeComposerMenus() {},
+    updateComposer() {}, rememberDraft() {},
+    restoreDraft: () => { prompt.value = "原草稿"; ctx.selectedSkills = []; ctx.currentAttachments = []; },
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptForPayload: () => null,
+    receiptNotice: (_owner, text, error) => notices.push({ text, error: !!error }),
+    reportMutationError: error => notices.push({ text: error.message, error: true }),
+    notice: (text, error) => notices.push({ text, error: !!error }),
+    applyQueuedSendResult() {},
+    preserveEndedQueuedDraft: async () => {},
+    persistQueuedEditDraft: async (e, rm) => { if (rm) deletedIdb.push(e.editId); },
+    mutate: async (action, payload) => {
+      calls.push({ action, payload });
+      return { ok: true, editState: action === "beginQueuedEdit" ? "editing" : action === "cancelQueuedEdit" ? "canceled" : "committed" };
+    },
+  });
+  nodeVm.runInContext([
+    sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
+    sourceSection("function queuedEditChain("),
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function persistQueuedEdits(", "async function preserveEndedQueuedDraft("),
+    sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
+    sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
+    sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),
+  ].join("\n"), ctx);
+
+  // 取回带逆序双 Skill 的 A -> 在 A 编辑中切换模型为 gpt-new -> 切编辑 B（不应清空 gpt-new，且清理旧 A IDB 键）
+  await ctx.beginQueuedMessageEdit("t1", msgA);
+  const editA = ctx.editingQueuedMessage;
+  assert.equal(ctx.selectedModel, "", "首次从普通草稿进入队列编辑应清空模型覆盖");
+  ctx.selectedModel = "gpt-new"; ctx.selectedEffort = "xhigh"; ctx.modelChoiceVersion = 2;
+
+  await ctx.beginQueuedMessageEdit("t1", msgB);
+  const editB = ctx.editingQueuedMessage;
+  assert.equal(ctx.selectedModel, "gpt-new", "A→B 连续切换不得清空用户在 A 中新选的模型");
+  assert.equal(ctx.selectedEffort, "xhigh");
+  assert.equal(editB.backup.attachments.length, 0, "压栈 backup 不得重复拷贝前项附件");
+  assert.ok(deletedIdb.includes(editA.editId), "压栈新栈顶后应清理旧栈顶 IDB 冗余键");
+
+  // 撤销 B 弹回 A，再按 Ctrl+Z 撤销逆序双 Skill 的 A 应成功放回，且新选模型 gpt-new 完整保留
+  assert.equal(await ctx.undoQueuedMessageEdit(), true);
+  assert.equal(ctx.editingQueuedMessage, editA);
+  assert.equal(await ctx.undoQueuedMessageEdit(), true, "逆序双 Skill 经 DOM 规范化后未改动必须允许 Ctrl+Z 放回");
+  assert.equal(ctx.editingQueuedMessage, null);
+  assert.equal(ctx.selectedModel, "gpt-new", "全部编辑结束后新选模型不得被旧草稿模型覆写");
+  assert.equal(ctx.selectedEffort, "xhigh");
+
+  // 2) queueReorderAvailable 排除编辑栈隐藏项后仅剩 1 条时禁用拖拽排序
+  const reorderCtx = nodeVm.createContext({
+    Set, Array,
+    selectedId: "t1", connected: true, busy: false, stopping: false, pending: null,
+    queuedActionBusy: new Set(), editingQueuedMessage: { threadId: "t1", editId: "e1", state: "editing", message: { id: "q-a" } },
+    thread: { id: "t1", backend: "codex", queuedMessages: [msgA, msgB], capabilities: {} },
+    threadReadOnly: () => false, confirmedSendDisplayFor: () => false,
+  });
+  nodeVm.runInContext([
+    sourceSection("function queuedEditChain(", "function queuedEditById("),
+    sourceSection("function hiddenQueuedEditingIds(", "function applyQueueReorderResult("),
+  ].join("\n"), reorderCtx);
+  assert.equal(reorderCtx.queueReorderAvailable(), false, "过滤隐藏的 editing 项后仅剩 1 条时不能启用排序");
+
+  // 3) 校验 thread-deletion.js、pending.js、shell.js、queued-edit-recovery.js 的防回归契约
+  const [delSrc, pendingSrc, shellSrc, recoverySrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/pending.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/queue/queued-edit-recovery.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(delSrc, /queuedEditChain\(queuedEdit\)/, "删除会话必须遍历整条 previousEdit 栈清理 IDB");
+  assert.doesNotMatch(pendingSrc, /queuedEditById\([^)]+\)\s*:\s*null\)\s*\|\|\s*queuedEdits\.get/, "beginQueuedEdit 失败不得回退误杀无关在编项");
+  assert.match(shellSrc, /!redo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
+  assert.match(shellSrc, /suppressHistoryBeforeInputUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
+  assert.match(shellSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
+  assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
 });

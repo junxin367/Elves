@@ -12,7 +12,8 @@ export const queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "canc
 export const queuedEditChecks = new Map();
 export let queuedEditCheckVersion = 0;
 export function setQueuedEditCheckVersion(value) { return queuedEditCheckVersion = value; }
-export function validQueuedMessageEdit(edit) {
+export function validQueuedMessageEdit(edit, depth = 0) {
+  if (depth >= 32) return false;
   return !!edit && typeof edit.threadId === "string" && typeof edit.editId === "string"
     && typeof edit.deviceId === "string" && typeof edit.message?.id === "string"
     && typeof edit.originalText === "string" && typeof edit.text === "string"
@@ -22,6 +23,7 @@ export function validQueuedMessageEdit(edit) {
     && (!(edit.imageRemoval === true || edit.imageEditing === true)
       || validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))
     && !(edit.imageEditing === true && edit.imageRemoval !== true)
+    && (edit.previousEdit == null || validQueuedMessageEdit(edit.previousEdit, depth + 1))
     && ["starting", "editing"].includes(edit.state);
 }
 // 从会话存储恢复未完成的排队消息编辑。
@@ -130,4 +132,37 @@ export function queueSnapshotRemovedMessage(previous, next) {
 }
 export function queueMessageText(message) {
   return message?.text ?? message?.context?.prompt ?? message?.prompt ?? message?.message?.prompt ?? "";
+}
+// 参考 Codex App 支持连续切换编辑多条排队消息：用 previousEdit 链维护同会话已取回的编辑栈，
+// 栈顶为当前输入框正在编辑的消息，提交或 Ctrl+Z 撤销后自动弹出并恢复上一条未完成的编辑。
+export function queuedEditChain(edit) {
+  const list = [], seen = new Set();
+  for (let node = edit; node && typeof node === "object" && !seen.has(node) && list.length < 32; node = node.previousEdit) {
+    seen.add(node);
+    list.push(node);
+  }
+  return list;
+}
+export function queuedEditById(threadId, editId) {
+  if (!threadId || !editId) return null;
+  return queuedEditChain(queuedEdits.get(threadId)).find(edit => edit.editId === editId) || null;
+}
+export function queuedEditContainsMessage(edit, messageId) {
+  return !!messageId && queuedEditChain(edit).some(node => node.message?.id === messageId);
+}
+export function sanitizeQueuedEdit(edit, depth = 0) {
+  if (!edit || typeof edit !== "object" || depth >= 32) return null;
+  const { hydrating, completing, previousEdit, ...rest } = edit;
+  return {
+    ...rest,
+    ...(edit.message ? { message: { ...edit.message } } : {}),
+    ...(edit.backup ? { backup: { ...edit.backup } } : {}),
+    ...(previousEdit ? { previousEdit: sanitizeQueuedEdit(previousEdit, depth + 1) } : {})
+  };
+}
+export function queuedEditAttachmentKeys(attachments) {
+  return (Array.isArray(attachments) ? attachments : []).map(entry => JSON.stringify([
+    entry?.kind || "", entry?.source || "", entry?.name || "", entry?.mime || "", entry?.size ?? null,
+    entry?.dataUrl || "", entry?.staged || null, entry?.files || null, entry?.directories || null
+  ]));
 }

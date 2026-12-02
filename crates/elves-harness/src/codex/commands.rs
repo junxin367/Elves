@@ -262,7 +262,12 @@ impl CodexHarness {
                 })?;
                 self.queue_changed(&id).await;
                 let mut result = result?;
-                result["queuedMessages"] = self.queue(&id).await["queuedMessages"].clone();
+                let snapshot = self.queue(&id).await;
+                for key in ["queueEpoch", "queueRevision", "queuedMessages", "queuedEdits"] {
+                    if let Some(value) = snapshot.get(key) {
+                        result[key] = value.clone();
+                    }
+                }
                 Ok(result)
             }
             _ => Err(error(404, "不支持的远程会话操作")),
@@ -1139,20 +1144,32 @@ impl CodexHarness {
             ) && payload["editId"].is_string()
             {
                 let edit_id = required(payload, "editId")?;
+                if action == "dismissQueuedEdit" {
+                    if payload["confirmed"] != true {
+                        return Err(error(409, "编辑尚未结束"));
+                    }
+                    if let Some(edit) = data.edits.get(edit_id) {
+                        if edit.thread_id != id {
+                            return Err(error(409, "编辑标识不属于此会话"));
+                        }
+                        if edit.state == "editing" {
+                            return Err(error(409, "编辑尚未结束"));
+                        }
+                        data.edits.remove(edit_id);
+                        response["editState"] = json!("dismissed");
+                    } else {
+                        // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等确认结束。
+                        response["editState"] = json!("missing");
+                    }
+                    response["editId"] = json!(edit_id);
+                    return Ok(());
+                }
                 let edit = data
                     .edits
                     .get_mut(edit_id)
                     .ok_or_else(|| error(409, "队列编辑已失效"))?;
                 if edit.thread_id != id {
                     return Err(error(409, "编辑标识不属于此会话"));
-                }
-                if action == "dismissQueuedEdit" {
-                    if payload["confirmed"] != true || edit.state == "editing" {
-                        return Err(error(409, "编辑尚未结束"));
-                    }
-                    data.edits.remove(edit_id);
-                    response["editState"] = json!("dismissed");
-                    return Ok(());
                 }
                 if edit.state != "editing" {
                     if edit.terminal_fingerprint.as_deref()
@@ -1261,6 +1278,8 @@ impl CodexHarness {
                 if data.edits.contains_key(edit_id) {
                     return Err(error(409, "编辑标识已使用"));
                 }
+                // 用户要求参考 Codex App 的队列编辑逻辑：允许同会话连续取回多条排队消息编辑，
+                // 不按单编辑互斥锁死；各条通过独立 editId 保留原位槽位与原始附件快照（与 Claude / Antigravity 对齐）。
                 let original = queue[index].clone();
                 if let Some(expected) = payload["expectedImageSources"].as_array() {
                     let current: Vec<_> = original.payload["images"]

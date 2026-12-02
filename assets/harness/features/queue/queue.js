@@ -29,33 +29,49 @@ import {
   editingQueuedMessage, moveQueueDrag, moveQueueItem, notifiedQueue, pendingSteer, queueDrag,
   queueMessageIdentity, queueMessageText, queueReorder, queueRequest, queueSnapshotIsVersioned,
   queueSnapshotRemovedMessage, queueSnapshotVersion, queueVersion, queuedActionBusy,
-  queuedEditActions, queuedEditCheckVersion, queuedEdits, retiredQueueEpochs, sameQueueOrder,
-  scrollQueueDrag, setNotifiedQueue, setNotifiedQueueEdits, setPendingSteer, setQueueDrag,
-  setQueueReorder, setQueueRequest, setQueueSnapshotVersion, setQueueVersion
+  queuedEditActions, queuedEditChain, queuedEditCheckVersion, queuedEditContainsMessage,
+  queuedEdits, retiredQueueEpochs, sameQueueOrder, scrollQueueDrag, setNotifiedQueue,
+  setNotifiedQueueEdits, setPendingSteer, setQueueDrag, setQueueReorder, setQueueRequest,
+  setQueueSnapshotVersion, setQueueVersion
 } from "./state.js";
 import { isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 
+function hiddenQueuedEditingIds(threadId = selectedId) {
+  if (typeof editingQueuedMessage === "undefined" || editingQueuedMessage?.threadId !== threadId) return null;
+  const chain = typeof queuedEditChain === "function" ? queuedEditChain(editingQueuedMessage) : [editingQueuedMessage];
+  const ids = new Set(chain.filter(edit => edit?.state === "editing" && edit.message?.id).map(edit => edit.message.id));
+  return ids.size ? ids : null;
+}
+function visibleServerQueuedMessages(messages = thread?.queuedMessages, threadId = selectedId) {
+  if (!Array.isArray(messages)) return [];
+  const hiddenIds = hiddenQueuedEditingIds(threadId);
+  return messages.filter(message => message && !confirmedSendDisplayFor(message) && !(hiddenIds && hiddenIds.has(message.id)));
+}
 function queueReorderAvailable() {
-  const messages = thread?.queuedMessages;
+  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(selectedId) : null;
+  const messages = Array.isArray(thread?.queuedMessages)
+    ? thread.queuedMessages.filter(message => !(hiddenIds && hiddenIds.has(message?.id))) : null;
   return (thread?.backend !== "claude" || thread.capabilities?.remoteQueue === true)
     && !!selectedId && thread?.id === selectedId && connected && !threadReadOnly()
     && !busy && !stopping && !pending && !queuedActionBusy.size
-    && editingQueuedMessage?.state !== "starting"
+    && editingQueuedMessage?.state !== "starting" && !editingQueuedMessage?.hydrating
     && Array.isArray(messages) && messages.length > 1
     && messages.every(message => message?.id && message.remoteDeliveryState !== "accepted"
       && !confirmedSendDisplayFor(message)
       && (!message.submission?.status || message.submission.status === "queued"));
 }
-function queueDisplayMessages(messages) {
+export function queueDisplayMessages(messages) {
   if (!Array.isArray(messages)) return messages;
+  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(selectedId) : null;
+  const visible = hiddenIds ? messages.filter(message => !hiddenIds.has(message?.id)) : messages;
   const reorder = queueReorder?.deviceId === session?.device.id ? queueReorder
     : pending?.action === "reorderQueued" && pending.deviceId === session?.device.id ? pending.payload : null;
   if (reorder?.threadId !== selectedId
-      || !sameQueueOrder(messages.map(message => message.id), reorder.expectedMessageIds))
-    return messages.filter(message => !confirmedSendDisplayFor(message));
-  const byId = new Map(messages.map(message => [message.id, message]));
+      || !sameQueueOrder(visible.map(message => message.id), reorder.expectedMessageIds))
+    return visible.filter(message => !confirmedSendDisplayFor(message));
+  const byId = new Map(visible.map(message => [message.id, message]));
   return reorder.messageIds.map(id => byId.get(id)).filter(message => message && !confirmedSendDisplayFor(message));
 }
 export function applyQueueReorderResult(id, result, readVersion) {
@@ -68,7 +84,9 @@ export function applyQueueReorderResult(id, result, readVersion) {
 async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, focusId = null) {
   if (threadId !== selectedId || !queueReorderAvailable()
       || sameQueueOrder(expectedMessageIds, messageIds)) return;
-  if (!sameQueueOrder((thread.queuedMessages || []).map(message => message.id), expectedMessageIds)) {
+  const currentIds = (typeof visibleServerQueuedMessages === "function"
+    ? visibleServerQueuedMessages(thread.queuedMessages, threadId) : (thread.queuedMessages || [])).map(message => message.id);
+  if (!sameQueueOrder(currentIds, expectedMessageIds)) {
     notice("队列已变化，请重新调整顺序", true);
     return;
   }
@@ -114,7 +132,9 @@ export function finishQueueDrag({ commit = false, render = true, hapticEnd = fal
   if (root) delete root.dataset.queueSignature;
   if (commit && drag.active && selectedId === drag.threadId
       && !sameQueueOrder(drag.ids, drag.order) && queueReorderAvailable()) {
-    const hapticEndAllowed = sameQueueOrder((thread?.queuedMessages || []).map(message => message.id), drag.ids);
+    const currentIds = (typeof visibleServerQueuedMessages === "function"
+      ? visibleServerQueuedMessages(thread?.queuedMessages, drag.threadId) : (thread?.queuedMessages || [])).map(message => message.id);
+    const hapticEndAllowed = sameQueueOrder(currentIds, drag.ids);
     void reorderQueuedMessages(drag.threadId, drag.ids, drag.order);
     if (hapticEnd && drag.userInitiated && hapticEndAllowed) performAndroidHapticFeedback("drag-end");
   } else if (render) renderQueueArea();
@@ -124,7 +144,9 @@ function beginQueueDrag(event, handle, row, queue, messageId) {
   event.preventDefault();
   closePopup(); closeComposerMenus();
   const drag = {
-    threadId: selectedId, ids: thread.queuedMessages.map(message => message.id),
+    threadId: selectedId,
+    ids: (typeof visibleServerQueuedMessages === "function"
+      ? visibleServerQueuedMessages(thread.queuedMessages, selectedId) : thread.queuedMessages).map(message => message.id),
     messageId, handle, row, queue, pointerId: event.pointerId,
     x: event.clientX, y: event.clientY, startY: event.clientY,
     userInitiated: event.isTrusted === true, active: false, order: [], timer: null, frame: null
@@ -168,11 +190,16 @@ function beginQueueDrag(event, handle, row, queue, messageId) {
 function reconcileQueuedEditRecovery(threadId, edits) {
   if (!Array.isArray(edits)) return;
   const activeIds = new Set(edits.map(edit => edit?.editId).filter(id => typeof id === "string"));
-  for (const [id, edit] of queuedEdits) {
-    if (id !== threadId || activeIds.has(edit.editId) || edit.completing) continue;
-    const current = receiptForPayload({ threadId });
-    if (queuedEditActions.has(current?.action) && current.deviceId === session?.device?.id
-        && current.payload?.threadId === threadId && current.payload?.editId === edit.editId) continue;
+  const current = receiptForPayload({ threadId });
+  const pendingEditId = queuedEditActions.has(current?.action) && current.deviceId === session?.device?.id
+    && current.payload?.threadId === threadId ? current.payload?.editId : null;
+  // 连续切换编辑时可能存在多层 previousEdit 栈：自底向上核对每条，已由其他端结束的条目安全剥离并保留冲突稿。
+  const head = queuedEdits.get(threadId);
+  if (!head) return;
+  const chain = typeof queuedEditChain === "function" ? queuedEditChain(head) : [head];
+  for (let index = chain.length - 1; index >= 0; --index) {
+    const edit = chain[index];
+    if (activeIds.has(edit.editId) || edit.completing || pendingEditId === edit.editId) continue;
     finishQueuedMessageEdit(edit, { preserveDraft: true });
   }
 }
@@ -289,8 +316,14 @@ export function confirmQueuedSteerDisplay(id, messageId, result) {
 }
 function renderQueuedMessages(messages, previous = null) {
   messages = queueDisplayMessages(messages);
-  if (editingQueuedMessage?.threadId === selectedId && editingQueuedMessage.state === "editing")
-    messages = messages?.filter(message => message?.id !== editingQueuedMessage.message.id);
+  if (editingQueuedMessage?.threadId === selectedId) {
+    const hiddenIds = new Set(
+      (typeof queuedEditChain === "function" ? queuedEditChain(editingQueuedMessage) : [editingQueuedMessage])
+        .filter(edit => edit?.state === "editing" && edit.message?.id)
+        .map(edit => edit.message.id)
+    );
+    if (hiddenIds.size) messages = messages?.filter(message => !hiddenIds.has(message?.id));
+  }
   if (!Array.isArray(messages) || !messages.length) return null;
   const threadId = selectedId, active = isActiveThread();
   const previousAttachments = new Map([...previous?.querySelectorAll(".queued-message") || []]
@@ -332,7 +365,8 @@ function renderQueuedMessages(messages, previous = null) {
     queueIcon.onkeydown = event => {
       if (!["ArrowUp", "ArrowDown"].includes(event.key) || queueDrag || !queueReorderAvailable()) return;
       event.preventDefault();
-      const ids = thread.queuedMessages.map(message => message.id);
+      const ids = (typeof visibleServerQueuedMessages === "function"
+        ? visibleServerQueuedMessages(thread.queuedMessages, threadId) : thread.queuedMessages).map(message => message.id);
       const next = moveQueueItem(ids, messageId,
         ids.indexOf(messageId) + (event.key === "ArrowUp" ? -1 : 1));
       if (event.isTrusted === true && !sameQueueOrder(ids, next))
@@ -389,7 +423,12 @@ function renderQueuedMessages(messages, previous = null) {
       ...(!compact ? [{
         label: "编辑消息",
         icon: "edit",
-        disabled: accepted || !!editingQueuedMessage || !!editingMessage || busy || !!pending
+        // 用户要求参考 Codex App：编辑某条排队消息时允许直接点击编辑其他排队消息，
+        // 仅在取回/加载进行中、历史消息编辑中、请求在途、编辑栈达上限或当前消息缺少编辑身份时禁用。
+        disabled: accepted || editingQueuedMessage?.state === "starting" || !!editingQueuedMessage?.hydrating
+          || !!editingMessage || busy || !!pending || queuedActionBusy.size > 0
+          || (typeof queuedEditChain === "function" && queuedEditChain(editingQueuedMessage).length >= 32)
+          || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(editingQueuedMessage, messageId))
           || typeof message?.clientUserMessageId !== "string" || !Number.isFinite(message?.createdAt),
         action: () => beginQueuedMessageEdit(threadId, message)
       }] : []),
@@ -439,6 +478,10 @@ export function renderQueueArea() {
   const signature = JSON.stringify([selectedId, messages, ready, isActiveThread(), thread?.queuedEdits,
     thread?.capabilities?.queueSendNow, thread?.capabilities?.remoteQueue, session?.device.id, threadReadOnly(), connected,
     compactionLocked(), [...queuedActionBusy], editingQueuedMessage?.message.id, editingQueuedMessage?.state,
+    !!editingQueuedMessage?.hydrating,
+    typeof queuedEditChain === "function"
+      ? queuedEditChain(editingQueuedMessage).map(edit => [edit.editId, edit.state, edit.message?.id])
+      : editingQueuedMessage?.editId,
     !!editingMessage, busy, stopping, pending?.id, queueReorder, queuedEditCheckVersion,
     queueDisplayMessages(messages)?.map(message => message.id)]);
   if (root.dataset.queueSignature === signature) return;
@@ -446,8 +489,10 @@ export function renderQueueArea() {
     ? root.querySelector(".queued-messages") : null;
   const scrollTop = previous?.scrollTop || 0;
   if (queueDrag) {
+    const visibleIds = (typeof visibleServerQueuedMessages === "function"
+      ? visibleServerQueuedMessages(messages || [], selectedId) : (messages || [])).map(message => message.id);
     const changed = queueDrag.threadId === selectedId
-      && !sameQueueOrder(queueDrag.ids, (messages || []).map(message => message.id));
+      && !sameQueueOrder(queueDrag.ids, visibleIds);
     finishQueueDrag({ render: false });
     if (changed) notice("队列已更新，拖动已取消，请重新调整顺序");
   }

@@ -28,7 +28,7 @@ import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
 import { completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
 import { clearSentMessageDisplays, sentMessageDisplayFor } from "../queue/sent-display.js";
 import {
-  pendingSteer, queueSnapshotIsVersioned, queueVersion, queuedEditActions, queuedEdits,
+  pendingSteer, queueSnapshotIsVersioned, queueVersion, queuedEditActions, queuedEditById, queuedEdits,
   setPendingSteer
 } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
@@ -425,8 +425,16 @@ async function checkOriginalReceipt(current) {
           current.selectionToken === selectionToken ? queueReadVersion : -1);
         // 结果已反映在队列或编辑器里，自动恢复不额外发“回执已确认”通知。
       } else {
-        if (current.action === "beginQueuedEdit")
-          finishQueuedMessageEdit(queuedEdits.get(current.payload.threadId));
+        if (current.action === "beginQueuedEdit") {
+          // 严格按 editId 精确匹配；若目标编辑已不在栈中绝不回退误杀同会话另一条正在编辑的消息。
+          const target = typeof queuedEditById === "function"
+            ? queuedEditById(current.payload.threadId, current.payload.editId)
+            : (() => {
+              const head = queuedEdits.get(current.payload.threadId);
+              return head?.editId === current.payload.editId ? head : null;
+            })();
+          if (target) finishQueuedMessageEdit(target);
+        }
         notice(receipt.result?.message || "队列编辑操作未完成，草稿已保留", true);
       }
       updateComposer();

@@ -199,7 +199,10 @@ impl Store {
         // 用户要求异常退出后不自动续发：保留上一轮依赖，重启后重新核对正常完成凭据。
         // 旧版本没有记录依赖轮次的队列也需要核对，不能把恢复后的 idle 当成正常结束。
         for (id, queue) in &data.queues {
-            if queue.iter().any(|message| message.state == "queued") {
+            if queue
+                .iter()
+                .any(|message| matches!(message.state.as_str(), "queued" | "editing"))
+            {
                 let gate = data
                     .queue_gates
                     .entry(id.clone())

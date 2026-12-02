@@ -279,6 +279,16 @@ impl RemoteQueue {
                 }
             }
         }
+        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused，
+        // 避免后续提交其中一条并清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued。
+        for edit in self.edits.values_mut() {
+            if edit.state == "editing" && !edit.original.direct && edit.original.state == "queued" {
+                edit.original.state = "paused".into();
+                if edit.original.reason.is_empty() {
+                    edit.original.reason = reason.to_owned();
+                }
+            }
+        }
         self.revision += 1;
     }
 
@@ -291,6 +301,18 @@ impl RemoteQueue {
                 message.state = "paused".into();
                 if message.reason.is_empty() {
                     message.reason = "原队列已暂停，请手动重试".into();
+                }
+            }
+        }
+        for edit in self.edits.values_mut() {
+            if edit.state == "editing"
+                && edit.original.id != excluded_id
+                && !edit.original.direct
+                && edit.original.state == "queued"
+            {
+                edit.original.state = "paused".into();
+                if edit.original.reason.is_empty() {
+                    edit.original.reason = "原队列已暂停，请手动重试".into();
                 }
             }
         }
@@ -405,13 +427,18 @@ impl RemoteQueue {
     }
     pub(super) fn recover(&mut self) {
         // 用户要求断线不丢消息；派发中断只能待核对，服务重启绝不能把未知结果恢复成可自动发送。
+        let mut had_sending = false;
         for message in &mut self.messages {
             if message.state == "sending" {
                 message.state = "unknown".into();
                 message.reason = "消息送达结果待核对，未自动重发".into();
                 // 从服务重启起算：重启后对端重新接上原生会话，这段时间里仍可能出现接收记录。
                 message.since = now_ms();
+                had_sending = true;
             }
+        }
+        if had_sending {
+            self.pause_with_reason("服务曾重启，队列已暂停，请核对后手动重试");
         }
     }
 
@@ -577,6 +604,7 @@ impl Conversation {
             )
             && self.queued_messages.is_empty()
             && !self.remote_queue.paused
+            && !self.remote_queue.delivery_pending()
             && self.remote_queue.awaiting_turn.is_none()
             && self.remote_queue.awaiting_compaction.is_none()
             && self
@@ -1298,30 +1326,41 @@ impl RemoteQueue {
     fn edit(&mut self, action: &str, payload: &Value) -> anyhow::Result<Value> {
         let mut response = json!({"ok":true});
         if action == "reorderQueued" {
-            let visible: Vec<_> = self.messages.iter().filter(|m| m.state != "editing").collect();
-            let ids = payload["messageIds"].as_array().context("队列顺序无效")?;
+            let visible: Vec<_> = self
+                .messages
+                .iter()
+                .filter(|m| !m.direct && m.state != "editing")
+                .collect();
+            let ids = payload["messageIds"]
+                .as_array()
+                .ok_or_else(|| error(400, "队列顺序无效"))?;
             let expected = payload["expectedMessageIds"]
                 .as_array()
-                .context("缺少队列顺序基线")?;
-            anyhow::ensure!(
-                ids.len() == visible.len()
-                    && expected.len() == visible.len()
-                    && visible
-                        .iter()
-                        .zip(expected)
-                        .all(|(m, id)| id == &json!(m.id))
-                    && ids.iter().collect::<HashSet<_>>().len() == ids.len()
-                    && visible
-                        .iter()
-                        .all(|m| matches!(m.state.as_str(), "queued" | "paused"))
-                    && ids
-                        .iter()
-                        .all(|id| visible.iter().any(|m| id == &json!(m.id))),
-                "队列顺序已变化，请刷新后重试"
-            );
+                .ok_or_else(|| error(400, "缺少队列顺序基线"))?;
+            if !(ids.len() == visible.len()
+                && expected.len() == visible.len()
+                && visible
+                    .iter()
+                    .zip(expected)
+                    .all(|(m, id)| id == &json!(m.id))
+                && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+                && visible
+                    .iter()
+                    .all(|m| matches!(m.state.as_str(), "queued" | "paused"))
+                && ids
+                    .iter()
+                    .all(|id| visible.iter().any(|m| id == &json!(m.id))))
+            {
+                return Err(error(409, "队列顺序已变化，请刷新后重试"));
+            }
             let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
             reordered.sort_by_key(|m| ids.iter().position(|id| id == &json!(m.id)).unwrap());
-            for (slot, message) in self.messages.iter_mut().filter(|m| m.state != "editing").zip(reordered) {
+            for (slot, message) in self
+                .messages
+                .iter_mut()
+                .filter(|m| !m.direct && m.state != "editing")
+                .zip(reordered)
+            {
                 *slot = message;
             }
             return Ok(response);
@@ -1331,32 +1370,36 @@ impl RemoteQueue {
             "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit"
         ) {
             let edit_id = required(payload, "editId")?;
+            if action == "dismissQueuedEdit" {
+                if payload["confirmed"] != true {
+                    return Err(error(409, "编辑尚未结束"));
+                }
+                if let Some(edit) = self.edits.get(edit_id) {
+                    if edit.state == "editing" {
+                        return Err(error(409, "编辑尚未结束"));
+                    }
+                    self.edits.remove(edit_id);
+                }
+                // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等返回。
+                return Ok(json!({"ok":true,"editId":edit_id,"editState":"missing"}));
+            }
             let edit = self
                 .edits
                 .get(edit_id)
                 .cloned()
                 .ok_or_else(|| error(409, "队列编辑已失效"))?;
-            if action == "dismissQueuedEdit" {
-                anyhow::ensure!(
-                    payload["confirmed"] == true && edit.state != "editing",
-                    "编辑尚未结束"
-                );
-                self.edits.remove(edit_id);
-                return Ok(json!({"ok":true,"editId":edit_id,"editState":"missing"}));
-            }
             let operation = edit_fingerprint(action, payload);
             if edit.state != "editing" {
-                anyhow::ensure!(
-                    edit.fingerprint.as_deref() == Some(&operation),
-                    "此次编辑已按其他内容完成"
-                );
+                if edit.fingerprint.as_deref() != Some(&operation) {
+                    return Err(error(409, "此次编辑已按其他内容完成"));
+                }
                 return Ok(edit.result);
             }
             let message = self
                 .messages
                 .iter_mut()
                 .find(|m| m.id == edit.original.id && m.state == "editing")
-                .context("编辑中的消息已变化")?;
+                .ok_or_else(|| error(409, "编辑中的消息已变化"))?;
             if action == "cancelQueuedEdit" {
                 *message = edit.original.clone();
                 // 取消编辑必须保留原暂停状态；若编辑期间队列转为暂停，则还原后的待发项也须保持暂停。
@@ -1384,11 +1427,11 @@ impl RemoteQueue {
                     Vec::new()
                 };
                 if let Some(retained) = retained {
-                    anyhow::ensure!(
-                        retained.iter().all(|source| sources.contains(source))
-                            && retained.iter().collect::<HashSet<_>>().len() == retained.len(),
-                        "保留图片的来源已变化"
-                    );
+                    if !(retained.iter().all(|source| sources.contains(source))
+                        && retained.iter().collect::<HashSet<_>>().len() == retained.len())
+                    {
+                        return Err(error(409, "保留图片的来源已变化"));
+                    }
                 }
                 let mut images: Vec<_> = original
                     .into_iter()
@@ -1423,13 +1466,9 @@ impl RemoteQueue {
                 },
             );
             if action == "editQueued" && self.paused {
-                // 用户再次发送只授权这条编辑稿；原任务失败/停止留下的其他消息继续暂停。
-                for other in &mut self.messages {
-                    if other.id != response["messageId"].as_str().unwrap_or("") && other.state == "queued" {
-                        other.state = "paused".into();
-                        other.reason = "原队列已暂停，请手动重试".into();
-                    }
-                }
+                // 用户再次发送只授权这条编辑稿；原任务失败/停止留下的其他消息与其余并发编辑继续保持暂停。
+                let committed_id = response["messageId"].as_str().unwrap_or("");
+                self.freeze_other_queued_if_paused(committed_id);
                 self.paused = false;
             }
             return Ok(response);
@@ -1440,32 +1479,32 @@ impl RemoteQueue {
             .iter()
             .position(|m| m.id == message_id)
             .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
-        anyhow::ensure!(
-            matches!(self.messages[index].state.as_str(), "queued" | "paused"),
-            "消息正在编辑、发送或等待核对"
-        );
+        if !matches!(self.messages[index].state.as_str(), "queued" | "paused") {
+            return Err(error(409, "消息正在编辑、发送或等待核对"));
+        }
         if action == "removeQueued" {
             self.messages.remove(index);
             return Ok(response);
         }
-        anyhow::ensure!(
-            !self.messages[index].compact,
-            "排队压缩不能编辑，只能删除或调整顺序"
-        );
-        anyhow::ensure!(
-            &payload["originalText"] == crate::queue_input::prompt(&self.messages[index].payload)
-                && payload["clientUserMessageId"]
-                    == self.messages[index].payload["clientUserMessageId"]
-                && payload["createdAt"] == self.messages[index].created_at,
-            "队列消息的内容或身份已变化"
-        );
-        anyhow::ensure!(action == "beginQueuedEdit", "不支持的队列操作");
+        if self.messages[index].compact {
+            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+        }
+        if &payload["originalText"] != crate::queue_input::prompt(&self.messages[index].payload)
+            || payload["clientUserMessageId"]
+                != self.messages[index].payload["clientUserMessageId"]
+            || payload["createdAt"] != self.messages[index].created_at
+        {
+            return Err(error(409, "队列消息的内容或身份已变化"));
+        }
+        if action != "beginQueuedEdit" {
+            return Err(error(400, "不支持的队列操作"));
+        }
         let edit_id = required(payload, "editId")?;
-        anyhow::ensure!(!self.edits.contains_key(edit_id), "编辑标识已使用");
-        anyhow::ensure!(
-            !self.edits.values().any(|e| e.state == "editing"),
-            "请先完成当前队列编辑"
-        );
+        if self.edits.contains_key(edit_id) {
+            return Err(error(409, "编辑标识已使用"));
+        }
+        // 用户要求参考 Codex App 的队列编辑逻辑：允许编辑某条排队消息时继续取回编辑其他排队消息，
+        // 不再按会话互斥阻断；各条通过独立 editId 保留各自原位槽位与原始附件快照。
         if let Some(expected) = payload["expectedImageSources"].as_array() {
             let images: Vec<_> = self.messages[index].payload["images"]
                 .as_array()
@@ -1473,7 +1512,9 @@ impl RemoteQueue {
                 .flatten()
                 .map(|i| json!(image_source(i)))
                 .collect();
-            anyhow::ensure!(expected == &images, "队列图片已变化");
+            if expected != &images {
+                return Err(error(409, "队列图片已变化"));
+            }
         }
         let original = self.messages[index].clone();
         self.messages[index].state = "editing".into();
@@ -2373,6 +2414,82 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_commit_or_undo() {
+        let make = |id: &str, prompt: &str, created_at: u64| Message {
+            native_command_id: None,
+            since: 0,
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": prompt, "clientUserMessageId": id}),
+            created_at,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: "queued".into(),
+            direct: false,
+            steer: false,
+            reason: String::new(),
+            native_intent: None,
+            native_edit: None,
+        };
+        let mut queue = RemoteQueue {
+            messages: vec![make("m1", "第一条", 1), make("m2", "第二条", 2), make("m3", "第三条", 3)],
+            ..Default::default()
+        };
+        // 连续取回第一条和第二条，不互相阻塞且不影响第三条可执行
+        queue
+            .edit("beginQueuedEdit", &json!({"messageId":"m1","editId":"e1","originalText":"第一条","clientUserMessageId":"m1","createdAt":1}))
+            .unwrap();
+        queue
+            .edit("beginQueuedEdit", &json!({"messageId":"m2","editId":"e2","originalText":"第二条","clientUserMessageId":"m2","createdAt":2}))
+            .unwrap();
+        assert_eq!(queue.edits().len(), 2);
+        let visible = queue.messages(&[]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0]["id"], "m3");
+        // 先提交第二条修改，再撤销取回第一条（Ctrl+Z 放回队列原位）
+        queue
+            .edit("editQueued", &json!({"editId":"e2","prompt":"第二条修改"}))
+            .unwrap();
+        queue
+            .edit("cancelQueuedEdit", &json!({"editId":"e1"}))
+            .unwrap();
+        assert_eq!(queue.edits().len(), 0);
+        let after = queue.messages(&[]);
+        let ids: Vec<_> = after.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
+        let texts: Vec<_> = after.iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
+        assert_eq!(texts, vec!["第一条", "第二条修改", "第三条"]);
+
+        // 多条并发编辑期间发生暂停，提交一条后再撤销另一条，被撤销项必须保留 paused 不绕过暂停自动发送
+        let mut paused_q = RemoteQueue {
+            messages: vec![make("a", "A", 1), make("b", "B", 2), make("c", "C", 3)],
+            ..Default::default()
+        };
+        paused_q
+            .edit("beginQueuedEdit", &json!({"messageId":"a","editId":"ea","originalText":"A","clientUserMessageId":"a","createdAt":1}))
+            .unwrap();
+        paused_q
+            .edit("beginQueuedEdit", &json!({"messageId":"b","editId":"eb","originalText":"B","clientUserMessageId":"b","createdAt":2}))
+            .unwrap();
+        paused_q.pause_with_reason("轮次失败暂停");
+        paused_q
+            .edit("editQueued", &json!({"editId":"eb","prompt":"B-修改"}))
+            .unwrap();
+        paused_q
+            .edit("cancelQueuedEdit", &json!({"editId":"ea"}))
+            .unwrap();
+        assert_eq!(paused_q.messages[0].state, "paused", "撤销 A 须保留原暂停态");
+        assert_eq!(paused_q.messages[1].state, "queued", "提交的 B 应恢复 queued");
+        assert_eq!(paused_q.messages[2].state, "paused", "未授权的 C 仍为 paused");
+
+        // dismissQueuedEdit 对服务端已 missing 的 editId 幂等成功
+        let dismissed = paused_q
+            .edit("dismissQueuedEdit", &json!({"editId":"non-existent","confirmed":true}))
+            .unwrap();
+        assert_eq!(dismissed["editState"], "missing");
     }
 
     #[tokio::test]
