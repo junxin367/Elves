@@ -167,6 +167,31 @@ impl RequestContext {
             .map(ToString::to_string)
     }
 
+    pub(crate) fn is_conversation_naming(&self, request: &serde_json::Value) -> bool {
+        // 仅识别 Elves 独立命名客户端发起的原生 thread_title 请求；不改变 Codex App 及普通会话代理行为。
+        // 单请求 client_metadata 存在时绝不回退到可能陈旧的连接头。
+        if self
+            .headers
+            .get("originator")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            != Some(crate::protocol_proxy::CONVERSATION_NAMING_CLIENT)
+        {
+            return false;
+        }
+        let metadata =
+            if let Some(value) = request.pointer("/client_metadata/x-codex-turn-metadata") {
+                value.as_str()
+            } else {
+                self.headers
+                    .get("x-codex-turn-metadata")
+                    .and_then(|value| value.to_str().ok())
+            };
+        metadata
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+            .is_some_and(|metadata| metadata["thread_source"] == "thread_title")
+    }
+
     pub(crate) fn is_primary_agent_request(&self, request: &serde_json::Value) -> bool {
         // 每个请求的元数据优先于连接头，WebSocket 连接头可能属于更早的请求。
         let metadata =
@@ -432,5 +457,51 @@ mod tests {
             with_header.cache_window_identity().as_deref(),
             Some("header-win")
         );
+    }
+
+    #[test]
+    fn conversation_naming_requires_originator_and_per_request_thread_title_metadata() {
+        let title_meta = json!({"thread_source": "thread_title"}).to_string();
+        let user_meta = json!({"thread_source": "user"}).to_string();
+        let naming_header_ctx = RequestContext::from_http_request(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\noriginator: {}\r\nx-codex-turn-metadata: {title_meta}\r\n\r\n",
+                crate::protocol_proxy::CONVERSATION_NAMING_CLIENT
+            )
+            .as_bytes(),
+        );
+        assert!(naming_header_ctx.is_conversation_naming(&json!({})));
+        // WS 连接复用时，单请求 client_metadata 为 user 必须覆盖连接头返回 false
+        assert!(!naming_header_ctx.is_conversation_naming(&json!({
+            "client_metadata": {"x-codex-turn-metadata": user_meta}
+        })));
+        // 单请求 client_metadata 存在但非法（null / 数字 / 对象 / 非法 JSON）时不得回退到旧连接头
+        for bad in [json!(null), json!(123), json!({"nested": true}), json!("not-json")] {
+            assert!(
+                !naming_header_ctx.is_conversation_naming(&json!({
+                    "client_metadata": {"x-codex-turn-metadata": bad}
+                })),
+                "非法单请求 metadata {bad} 不得回退连接头"
+            );
+        }
+        // 非命名 originator 即使带 thread_title 也不得命中
+        let other_ctx = RequestContext::from_http_request(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\noriginator: codex_cli_rs\r\nx-codex-turn-metadata: {title_meta}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(!other_ctx.is_conversation_naming(&json!({})));
+        // originator 含前后空白仍正确识别
+        let padded_ctx = RequestContext::from_http_request(
+            format!(
+                "POST /v1/responses HTTP/1.1\r\noriginator:  {} \r\n\r\n",
+                crate::protocol_proxy::CONVERSATION_NAMING_CLIENT
+            )
+            .as_bytes(),
+        );
+        assert!(padded_ctx.is_conversation_naming(&json!({
+            "client_metadata": {"x-codex-turn-metadata": title_meta}
+        })));
     }
 }

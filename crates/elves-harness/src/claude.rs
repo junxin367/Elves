@@ -1636,6 +1636,15 @@ impl Claude {
         id: &str,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<()> {
+        self.sync_discovered_inner(id, authorization, true).await
+    }
+
+    async fn sync_discovered_inner(
+        self: &Arc<Self>,
+        id: &str,
+        authorization: Option<&HarnessAuthorization>,
+        clear_unread_on_missing: bool,
+    ) -> anyhow::Result<()> {
         // 用户要求缩短操作等待：多数读取（会话已由本程序接入，或本来就不是发现项）不需要补读，
         // 不能为了做这个判断而排在可能持续数十秒的发送、停止之后；确实要补读时才取会话锁并重新判断。
         if !self.needs_discovery_sync(id).await? {
@@ -1668,8 +1677,11 @@ impl Claude {
         let frame = match result {
             Ok(frame) => frame,
             Err(failure) => {
-                self.clear_missing_history_unread(&c, &failure, authorization)
-                    .await?;
+                // 后台命名等只读调用传入 clear_unread_on_missing = false，避免绕过权限校验静默清除未读。
+                if clear_unread_on_missing {
+                    self.clear_missing_history_unread(&c, &failure, authorization)
+                        .await?;
+                }
                 return Err(failure);
             }
         };
@@ -1831,9 +1843,22 @@ impl Claude {
         }
     }
 
-    pub async fn naming_context(&self, id: &str, initial: bool) -> anyhow::Result<Value> {
+    pub async fn naming_context(
+        self: &Arc<Self>,
+        id: &str,
+        initial: bool,
+        sync: bool,
+    ) -> anyhow::Result<Value> {
         anyhow::ensure!(!Self::is_subagent_id(id), "子智能体会话不参与自动命名");
-        let c = self.conversation(id).await?;
+        let mut c = self.conversation(id).await?;
+        // 仅在允许同步且需要最新轮次（刷新模式或首次命名尚无首条文字）时按需只读补读磁盘历史；
+        // unknown 核对（sync=false）直接读本地元数据，且绝不在此路径静默清除未读标记。
+        if sync
+            && (!initial || super::conversation_naming::first_user_message(&c.turns).is_none())
+        {
+            self.sync_discovered_inner(id, None, false).await?;
+            c = self.conversation(id).await?;
+        }
         let first = super::conversation_naming::first_user_message(&c.turns);
         let fallback = first
             .as_deref()
@@ -1845,13 +1870,17 @@ impl Claude {
             .take(30)
             .collect::<String>();
         let eligible = c.native_title.is_empty() && (c.title.is_empty() || c.title == fallback);
+        let refresh = (!initial).then(|| {
+            super::conversation_naming::refresh_context(
+                &c.turns[c.turns.len().saturating_sub(8)..],
+            )
+        });
         Ok(json!({"title":c.title,"expectedName":c.title,
         "eligible":eligible,
         "titleSource":if eligible {"preview"} else if c.native_title.is_empty() && first.is_none() {"unknown"} else {"external"},
         "firstUserMessage":if initial { first } else { None },
-        "messages":if initial { Vec::new() } else {
-            super::conversation_naming::messages(&c.turns[c.turns.len().saturating_sub(8)..])
-        }}))
+        "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
+        "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))
     }
 
     #[cfg(test)]

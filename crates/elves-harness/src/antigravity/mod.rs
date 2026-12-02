@@ -2997,17 +2997,19 @@ impl Antigravity {
             || c.title == "Antigravity 会话"
             || c.title == "新会话"
             || (!fallback.is_empty() && c.title == fallback);
+        let refresh = (!initial).then(|| {
+            super::conversation_naming::refresh_context(
+                &c.turns[c.turns.len().saturating_sub(8)..],
+            )
+        });
         Ok(json!({
             "title": c.title,
             "expectedName": c.title,
             "eligible": eligible,
             "titleSource": if eligible { "preview" } else if first.is_none() { "unknown" } else { "external" },
             "firstUserMessage": if initial { first } else { None },
-            "messages": if initial {
-                Vec::new()
-            } else {
-                super::conversation_naming::messages(&c.turns[c.turns.len().saturating_sub(8)..])
-            }
+            "messages": refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
+            "contextStats": refresh.as_ref().map(|ctx| ctx.stats_json()),
         }))
     }
 

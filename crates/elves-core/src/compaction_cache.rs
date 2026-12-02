@@ -648,7 +648,9 @@ impl CacheResponseObserver {
         is_stream: bool,
         started_at: Instant,
     ) -> Option<Self> {
-        if crate::layered_compaction::is_any_compaction_request(source_request) {
+        if crate::layered_compaction::is_any_compaction_request(source_request)
+            || request_context.is_conversation_naming(source_request)
+        {
             return None;
         }
         let key = cache_lease_key(

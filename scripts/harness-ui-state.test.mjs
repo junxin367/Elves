@@ -27,8 +27,19 @@ import {
 test("会话命名设置保存消息或文字门槛，关闭后保留数值且不显示主题解释块", async () => {
   const source = await loadHarnessAppSource(), nodes = [], saves = [];
   const element = (tag, className = "", textContent = "") => {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
     const node = { tag, className, textContent, children: [], attrs: {}, isConnected: true,
-      classList: { add() {} }, append(...children) { this.children.push(...children); },
+      classList: {
+        add(...names) { for (const name of names) classes.add(name); node.className = [...classes].join(" "); },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name); else classes.delete(name);
+          node.className = [...classes].join(" ");
+          return next;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      append(...children) { this.children.push(...children); },
       setAttribute(key, value) { this.attrs[key] = value; }, closest() { return null; } };
     nodes.push(node); return node;
   };
@@ -37,11 +48,14 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
   };
   const state = { ready: true, revision: 1, epoch: "naming-settings", settings: defaultSharedSettings() };
   Object.assign(state.settings.conversationNaming, { enabled: true, model: "fixture", systemPrompt: "fixture" });
+  const runtime = { connected: true, readOnly: false };
   const context = rawVm.createContext({
     Set, Map, JSON, String, Number, Object, Array, Promise, Error, structuredClone,
-    element, button, icon: () => element("span"), connected: true,
-    session: { readOnly: false, capabilities: { conversationNamingMessages: true } },
-    privateInputScope: () => "local", sharedSettingsState: state, sharedSettingsWritable: () => true,
+    element, button, icon: () => element("span"),
+    get connected() { return runtime.connected; },
+    session: { get readOnly() { return runtime.readOnly; }, capabilities: { conversationNamingMessages: true } },
+    privateInputScope: () => "local", sharedSettingsState: state,
+    sharedSettingsWritable: s => state.ready && !state.saving && s && !s.readOnly,
     subscribeSharedSettings: () => () => {}, notice() {}, confirmAction: async () => true,
     openSettingsPrompt() {}, configureModelMenuWidth() {}, settingsEnvironments: async () => {},
     availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
@@ -65,23 +79,97 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
   const page = element("div"), mounted = context.mountConversationNaming(page);
   await mounted.show();
   const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
-  const messages = byLabel("新增用户消息"), chars = byLabel("新增用户文字");
-  assert.equal(messages.value, "20"); assert.equal(chars.value, "6000");
+  const byId = id => nodes.find(node => node.id === id);
+  const saveBtn = byLabel("保存会话命名设置");
+  const titleMax = byLabel("标题长度上限"), messages = byLabel("消息数"), chars = byLabel("字数");
+  const refresh = byLabel("自动更新命名"), enabled = byLabel("自动命名");
+  const thresholdsRow = nodes.find(node => node.classList.contains("conversation-naming-thresholds-row"));
+  const thresholdsHint = byId("conversation-naming-thresholds-hint");
+  const lengthError = byId("conversation-naming-length-error");
+  // 1) 卡片结构与无障碍契约：「命名更新」卡片仅 2 行，无“检查条件”头部，无裸 div aria-disabled，输入框绑定 aria-describedby
+  const refreshSection = page.children[1];
+  assert.equal(refreshSection.children[0].textContent, "命名更新");
+  assert.equal(refreshSection.children[1].children.length, 2, "命名更新卡片应仅包含自动更新命名与触发阈值 2 行");
+  assert.equal(thresholdsRow.attrs["aria-disabled"], undefined, "裸 div 不设置 aria-disabled，改由 .is-disabled 控制样式");
+  assert.equal(messages.attrs["aria-describedby"], "conversation-naming-thresholds-hint");
+  assert.equal(chars.attrs["aria-describedby"], "conversation-naming-thresholds-hint");
+  assert.equal(thresholdsHint.attrs["aria-live"], "polite");
+  assert.equal(nodes.find(node => node.classList.contains("conversation-naming-thresholds-controls")).attrs.role, "group");
+  // 2) 新默认值 10 条 / 200 字符
+  assert.equal(messages.value, "10"); assert.equal(chars.value, "200");
   assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
+  // 3) 纯整数校验与原位副标题替换（不新增第三行），拦截空串、0、小数、科学计数法与超上限，并禁用保存按钮
+  for (const bad of ["", "0", "-1", "10.0", "1.5", "1e2", "1001"]) {
+    messages.value = bad; messages.oninput();
+    assert.equal(messages.attrs["aria-invalid"], "true", `消息数 ${JSON.stringify(bad)} 应判为无效`);
+    assert.equal(thresholdsHint.classList.contains("is-error"), true);
+    assert.equal(thresholdsHint.textContent, "消息数需为 1～1000 的整数。");
+    assert.equal(saveBtn.disabled, true);
+  }
+  messages.value = "10"; messages.oninput();
+  assert.equal(messages.attrs["aria-invalid"], "false");
+  assert.equal(thresholdsHint.classList.contains("is-error"), false);
+  assert.equal(thresholdsHint.textContent, "仅统计用户文字消息，满足任一条件时检查。");
+  chars.value = "1000001"; chars.oninput();
+  assert.equal(chars.attrs["aria-invalid"], "true");
+  assert.equal(thresholdsHint.textContent, "字数需为 1～1000000 的整数。");
+  assert.equal(saveBtn.disabled, true);
+  messages.value = "0"; messages.oninput();
+  assert.equal(thresholdsHint.textContent, "消息数需 1～1000，字数需 1～1000000。");
+  // 4) 输入非法阈值后关闭「自动更新命名」开关：非法草稿回退上次有效基线，不阻断保存
+  refresh.checked = false; refresh.onchange();
+  assert.equal(messages.value, "10"); assert.equal(chars.value, "200");
+  assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
+  assert.equal(thresholdsRow.classList.contains("is-disabled"), true);
+  assert.equal(messages.attrs["aria-invalid"], "false");
+  assert.equal(thresholdsHint.classList.contains("is-error"), false);
+  assert.equal(saveBtn.disabled, false, "关闭自动更新命名后应可正常保存，不被非法草稿卡死");
+  refresh.checked = true; refresh.onchange();
+  // 5) 标题长度上限同步零增高校验
+  titleMax.value = "9"; titleMax.oninput();
+  assert.equal(titleMax.attrs["aria-invalid"], "true");
+  assert.equal(lengthError.hidden, false);
+  assert.equal(saveBtn.disabled, true);
+  titleMax.value = "36"; titleMax.oninput();
+  assert.equal(titleMax.attrs["aria-invalid"], "false");
+  assert.equal(lengthError.hidden, true);
+  // 6) 合法阈值修改后关闭开关应保留修改值，重开后可正常保存
   messages.value = "30"; messages.oninput(); chars.value = "8000"; chars.oninput();
-  const refresh = byLabel("自动更新标题"); refresh.checked = false; refresh.onchange();
+  assert.equal(messages.attrs["aria-invalid"], "false");
+  assert.equal(chars.attrs["aria-invalid"], "false");
+  refresh.checked = false; refresh.onchange();
   assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
   assert.equal(messages.value, "30"); assert.equal(chars.value, "8000");
   refresh.checked = true; refresh.onchange();
   assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
-  const enabled = byLabel("自动命名"); enabled.checked = false; enabled.onchange();
+  enabled.checked = false; enabled.onchange();
   assert.equal(refresh.disabled, true); assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
+  assert.equal(thresholdsRow.classList.contains("is-disabled"), true);
   enabled.checked = true; enabled.onchange();
-  await byLabel("保存会话命名设置").onclick();
+  await saveBtn.onclick();
+  await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(saves[0].patch, { conversationNaming: { refreshEveryMessages: 30, refreshAfterChars: 8000 } });
   assert.equal(saves[0].base.expectedRevision, 1);
-  assert.match(nodes.map(node => node.textContent).join(" "), /满足任一条件时检查/);
-  assert.doesNotMatch(nodes.map(node => node.textContent).join(" "), /主题未变|压缩后|保留原标题/);
+  // 7) 只读与离线态禁用控件并清除错误高亮
+  messages.value = "0"; messages.oninput();
+  assert.equal(messages.attrs["aria-invalid"], "true");
+  runtime.readOnly = true; await mounted.show();
+  assert.equal(messages.disabled, true);
+  assert.equal(messages.attrs["aria-invalid"], "false");
+  assert.equal(thresholdsHint.classList.contains("is-error"), false);
+  runtime.readOnly = false; runtime.connected = false; await mounted.show();
+  assert.equal(messages.disabled, true);
+  assert.equal(saveBtn.disabled, true);
+  // 8) 文案与 CSS 防回归契约
+  const allText = nodes.map(node => node.textContent).join(" ");
+  assert.match(allText, /命名更新/);
+  assert.match(allText, /触发阈值/);
+  assert.match(allText, /满足任一条件时检查/);
+  assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
+  const styleCss = await readFile("assets/harness/style.css", "utf8");
+  assert.match(styleCss, /@media\(max-width:980px\)\{[\s\S]*?\.conversation-naming-thresholds-row\{flex-direction:column/);
+  assert.match(styleCss, /@media\(max-width:520px\)\{[\s\S]*?\.conversation-naming-threshold-sep\{display:none\}/);
+  assert.doesNotMatch(styleCss, /\.conversation-naming-threshold-item>\.ui-input-unit\{[^}]*width:auto/, "窄屏不得破坏公共带单位输入框连续线性收缩");
   mounted.dispose();
 });
 

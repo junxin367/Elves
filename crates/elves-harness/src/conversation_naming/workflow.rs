@@ -297,9 +297,10 @@ impl ConversationNaming {
         controller: &HarnessController,
         id: &str,
         initial: bool,
+        sync: bool,
     ) -> anyhow::Result<Value> {
         if crate::claude::Claude::owns_id(id) {
-            controller.claude.naming_context(id, initial).await
+            controller.claude.naming_context(id, initial, sync).await
         } else if crate::antigravity::Antigravity::owns_id(id) {
             controller.antigravity.naming_context(id, initial).await
         } else {
@@ -308,7 +309,7 @@ impl ConversationNaming {
     }
 
     async fn run(&self, controller: &Arc<HarnessController>, id: &str) -> anyhow::Result<()> {
-        let _slot = self.slots.acquire().await?;
+        let run_started = std::time::Instant::now();
         let settings = self.settings(controller).await?;
         let config = configuration(&settings);
         let record = {
@@ -349,7 +350,10 @@ impl ConversationNaming {
         let authorization = controller.authorization(device, Some("rename"));
         authorization.check().await?;
         let initial = record.generated_title.is_none() && !record.force;
-        let context = self.context(controller, id, initial).await?;
+        // unknown 核对只检查本地预期标题，不触发外部 WSL 同步，避免临时 WSL 异常将 unknown 永久降级为 unresolved。
+        let context = self
+            .context(controller, id, initial, record.phase != "unknown")
+            .await?;
         let current_name = context["expectedName"].as_str().unwrap_or("");
         if record.phase == "unknown" {
             if let Some(attempt) = record.attempt.as_ref()
@@ -402,22 +406,69 @@ impl ConversationNaming {
             }
             return Ok(());
         }
+        let mut effective_mode = if initial { "initial" } else { "refresh" };
+        let mut new_turns_count: Option<usize> = None;
+        let mut initial_user_chars: Option<usize> = None;
         let input = if initial {
             let first = context["firstUserMessage"]
                 .as_str()
                 .and_then(ordinary_text)
                 .or_else(|| record.first_prompt.as_deref().and_then(ordinary_text));
             let Some(first) = first else { return Ok(()) };
+            initial_user_chars = Some(first.chars().count());
             json!({"mode":"initial","maxTitleChars":settings.max_title_chars,"firstUserMessage":first})
         } else {
-            let messages = &context["messages"];
+            let turns = context["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             anyhow::ensure!(
-                messages
-                    .as_array()
-                    .is_some_and(|messages| messages.iter().any(|m| m["role"] == "user")),
+                turns.iter().any(|turn| {
+                    turn["users"]
+                        .as_array()
+                        .is_some_and(|users| !users.is_empty())
+                }),
                 "当前会话没有可用于命名的用户文字"
             );
-            json!({"mode":"refresh","maxTitleChars":settings.max_title_chars,"currentTitle":title,"conversation":messages})
+            // 尚未生成过正式标题且仍为默认/预览名时，不能把截断预览或占位名当作已确认的 currentTitle 锚定模型：
+            // 单轮场景直接走 initial 重新生成；多轮显式重生成则置空 currentTitle 并传入全量采样轮次。
+            let uninitialized_title =
+                record.generated_title.is_none() && context["eligible"] == true;
+            if uninitialized_title && turns.len() == 1 {
+                let first = turns[0]["users"][0]
+                    .as_str()
+                    .and_then(ordinary_text)
+                    .or_else(|| record.first_prompt.as_deref().and_then(ordinary_text));
+                let Some(first) = first else { return Ok(()) };
+                effective_mode = "initial";
+                initial_user_chars = Some(first.chars().count());
+                json!({"mode":"initial","maxTitleChars":settings.max_title_chars,"firstUserMessage":first})
+            } else if record.force {
+                // 用户显式触发“重新生成标题 / 恢复自动命名”时，不再按 delta==0 只切末轮（避免末轮为提交短词时锁死旧名），
+                // 将全部近期有效轮次作为评估主体并附带 forceRegenerate 标记。
+                new_turns_count = Some(turns.len());
+                let current_title_for_model = if uninitialized_title { "" } else { title };
+                json!({
+                    "mode": "refresh",
+                    "forceRegenerate": true,
+                    "maxTitleChars": settings.max_title_chars,
+                    "currentTitle": current_title_for_model,
+                    "earlierContext": [],
+                    "newTurnsSinceLastCheck": turns,
+                })
+            } else {
+                let delta_messages = record.messages.saturating_sub(record.checked_messages);
+                let (earlier_context, new_turns) =
+                    super::split_refresh_turns(turns, delta_messages);
+                new_turns_count = Some(new_turns.len());
+                json!({
+                    "mode": "refresh",
+                    "maxTitleChars": settings.max_title_chars,
+                    "currentTitle": title,
+                    "earlierContext": earlier_context,
+                    "newTurnsSinceLastCheck": new_turns,
+                })
+            }
         };
         let mut attempt = Attempt {
             revision: record.revision,
@@ -441,13 +492,19 @@ impl ConversationNaming {
             current.attempted = true;
             self.persist(&state)?;
         }
-        let generated = match self
-            .generate(controller, &settings, &input, &authorization)
-            .await
-        {
-            Ok(text) => checked_title(&text, settings.max_title_chars),
-            Err(error) => Err(error),
+        // 仅在真正发起模型推理期间占用全局并发槽位，避免上下文读取或 WSL I/O 长期占坑拖慢其他实例命名。
+        let generate_started = std::time::Instant::now();
+        let generated = {
+            let _slot = self.slots.acquire().await?;
+            match self
+                .generate(controller, &settings, &input, &authorization)
+                .await
+            {
+                Ok(text) => checked_title(&text, settings.max_title_chars),
+                Err(error) => Err(error),
+            }
         };
+        let generate_ms = generate_started.elapsed().as_millis() as u64;
         let lock = self.rename_lock(id).await;
         let _rename = lock.lock().await;
         let _configuration = self.configuration.read().await;
@@ -493,7 +550,44 @@ impl ConversationNaming {
                 .await
                 .map_err(unknown)?;
         }
-        self.complete(controller, id, &attempt, &generated)
+        self.complete(controller, id, &attempt, &generated)?;
+        // 释放锁后再执行同步诊断日志写盘，避免持锁阻塞写操作。
+        drop((_configuration, _rename));
+        let stats = &context["contextStats"];
+        let log_payload = if effective_mode == "initial" {
+            json!({
+                "threadId": id,
+                "mode": "initial",
+                "force": record.force,
+                "userChars": initial_user_chars.unwrap_or(0),
+                "assistantChars": 0,
+                "truncated": false,
+                "changed": current_name != generated,
+                "generateMs": generate_ms,
+                "elapsedMs": run_started.elapsed().as_millis() as u64,
+            })
+        } else {
+            json!({
+                "threadId": id,
+                "mode": "refresh",
+                "force": record.force,
+                "turnsPassed": stats["turnsPassed"],
+                "validTurns": stats["validTurns"],
+                "turnsIncluded": stats["turnsIncluded"],
+                "newTurns": new_turns_count,
+                "truncated": stats["truncated"],
+                "userChars": stats["userChars"],
+                "assistantChars": stats["assistantChars"],
+                "changed": current_name != generated,
+                "generateMs": generate_ms,
+                "elapsedMs": run_started.elapsed().as_millis() as u64,
+            })
+        };
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "remote_access.conversation_naming.completed",
+            log_payload,
+        );
+        Ok(())
     }
 
     fn complete(
@@ -596,7 +690,8 @@ impl ConversationNaming {
             "子智能体会话不参与自动命名"
         );
         authorization.check().await?;
-        self.context(controller, id, false).await?;
+        // 仅校验会话存在与可访问，不在此同步等外部 WSL 历史；真正后台执行 run() 时再按需同步。
+        self.context(controller, id, false, false).await?;
         let side = controller.harness.any_side(id).await;
         let lock = self.rename_lock(id).await;
         let _rename = lock.lock().await;

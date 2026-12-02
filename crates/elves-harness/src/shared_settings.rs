@@ -230,12 +230,16 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
             put(&mut result, &path, value);
         }
     }
-    // 用户已将“压缩后轮次”改为消息数或文字量。旧间隔不再具有相同含义，采用新默认 20/6000；
+    // 用户已将“压缩后轮次”改为消息数或文字量。旧间隔不再具有相同含义，采用新默认 10/200；
     // 只忽略旧字段，保留原开关、实例、模型、自定义提示词及已经保存的新门槛。
     if let Some(naming) = result["conversationNaming"].as_object_mut() {
         naming.remove("refreshEveryTurns");
     }
-    if [super::conversation_naming::PREVIOUS_DEFAULT_PROMPT, super::conversation_naming::PREVIOUS_TASK_PROMPT]
+    if [
+        super::conversation_naming::PREVIOUS_DEFAULT_PROMPT,
+        super::conversation_naming::PREVIOUS_TASK_PROMPT,
+        super::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT,
+    ]
         .iter().any(|prompt| result["conversationNaming"]["systemPrompt"] == *prompt) {
         result["conversationNaming"]["systemPrompt"] =
             json!(super::conversation_naming::DEFAULT_PROMPT);
@@ -344,7 +348,7 @@ impl SharedSettings {
     ) -> Result<Value, ApiError> {
         let patch = &payload["patch"];
         if patch["conversationNaming"].get("refreshEveryTurns").is_some() {
-            return Err(ApiError::new(409, "标题更新条件已升级，请刷新设置页后重新保存"));
+            return Err(ApiError::new(409, "命名更新触发阈值已升级，请刷新设置页后重新保存"));
         }
         if !patch.as_object().is_some_and(|object| !object.is_empty())
             || serde_json::to_vec(patch).unwrap().len() > MAX_BYTES
@@ -503,8 +507,8 @@ mod shared_settings_development {
             "enabled":true,"instanceId":"codex:local","model":"fixture","refreshEveryTurns":50,
             "systemPrompt":"自定义提示词"
         }})).unwrap();
-        assert_eq!(old["conversationNaming"]["refreshEveryMessages"], 20);
-        assert_eq!(old["conversationNaming"]["refreshAfterChars"], 6000);
+        assert_eq!(old["conversationNaming"]["refreshEveryMessages"], 10);
+        assert_eq!(old["conversationNaming"]["refreshAfterChars"], 200);
         assert_eq!(old["conversationNaming"]["systemPrompt"], "自定义提示词");
         assert!(old["conversationNaming"].get("refreshEveryTurns").is_none());
         let current = effective(&json!({"conversationNaming":{
@@ -512,6 +516,13 @@ mod shared_settings_development {
         }})).unwrap();
         assert_eq!(current["conversationNaming"]["refreshEveryMessages"], 30);
         assert_eq!(current["conversationNaming"]["refreshAfterChars"], 8000);
+        let upgraded_prompt = effective(&json!({"conversationNaming":{
+            "systemPrompt": crate::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT
+        }})).unwrap();
+        assert_eq!(
+            upgraded_prompt["conversationNaming"]["systemPrompt"],
+            crate::conversation_naming::DEFAULT_PROMPT
+        );
     }
 
     async fn fixture() -> (tempfile::TempDir, HarnessAuthorization) {
@@ -639,7 +650,11 @@ mod shared_settings_development {
         );
         assert_eq!(
             first["settings"]["conversationNaming"]["refreshEveryMessages"],
-            20
+            10
+        );
+        assert_eq!(
+            first["settings"]["conversationNaming"]["refreshAfterChars"],
+            200
         );
     }
 

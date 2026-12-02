@@ -57,9 +57,11 @@ impl CodexHarness {
                 };
                 // 持久侧边的正文可能晚于默认名写回；缺少首条文字时只等待同步，不能登记外部或手动保护。
                 let source = if eligible {"default"} else if side && first.is_none() {"unknown"} else {"external"};
+                let refresh = (!initial).then(|| super::super::conversation_naming::refresh_context(&turns));
                 Ok(json!({"title":thread["title"],"expectedName":name,"eligible":eligible,"titleSource":source,
                     "side":side,"firstUserMessage":if initial { first } else { None },
-                    "messages":if initial { Vec::new() } else { super::super::conversation_naming::messages(&turns) }}))
+                    "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
+                    "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))
             }).await
     }
 }

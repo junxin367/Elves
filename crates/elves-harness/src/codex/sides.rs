@@ -461,11 +461,13 @@ impl SideThread {
             None
         };
         let recent = &self.turns[self.turns.len().saturating_sub(8)..];
+        let refresh = (!initial).then(|| crate::conversation_naming::refresh_context(recent));
         Ok(json!({
             "title":self.view()?["title"],"expectedName":self.metadata["name"],
             "eligible":self.default_title,"titleSource":if self.default_title {"default"} else {"external"},
             "side":true,"firstUserMessage":first,
-            "messages":if initial {Vec::new()} else {crate::conversation_naming::messages(recent)}
+            "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
+            "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())
         }))
     }
 

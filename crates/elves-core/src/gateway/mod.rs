@@ -511,10 +511,10 @@ impl Gateway {
         let started_at = Instant::now();
         let timestamp_ms = current_timestamp_ms();
         let req_id = uuid::Uuid::new_v4().to_string();
-        let request_bytes_len = req.body.len();
-        let request_body_text = String::from_utf8_lossy(&req.body).to_string();
+        let mut request_bytes_len = req.body.len();
+        let mut request_body_text = String::from_utf8_lossy(&req.body).to_string();
 
-        let req_json: Value = match serde_json::from_slice::<Value>(&req.body) {
+        let mut req_json: Value = match serde_json::from_slice::<Value>(&req.body) {
             Ok(v) if v.is_object() => v,
             _ => {
                 return json_error_response(400, "invalid_json", "请求正文必须是合法 JSON 对象");
@@ -523,6 +523,22 @@ impl Gateway {
 
         let request_context = RequestContext::from_headers(req.headers.clone())
             .with_responses_path(&req.path);
+        // 用户要求命名请求经本地代理时独立于普通编码会话：HTTP 与 WS 均在此统一清洗，
+        // 仅保留专用命名提示词与命名输入，剥离 Codex 原生注入的编码规则、AGENTS.md 及全部工具定义；
+        // 同时跳过上游 WS 连接池（一次性临时线程零复用且避免占坑 10 分钟驱逐主会话）与缓存租约登记。
+        let is_conversation_naming = req.inbound_protocol == RelayProtocol::Responses
+            && req.responses_operation == ResponsesRequestOperation::Create
+            && request_context.is_conversation_naming(&req_json);
+        if is_conversation_naming
+            && let Some(sanitized) =
+                sanitize_conversation_naming_responses_request(&req_json, &request_context)
+        {
+            if let Ok(serialized) = serde_json::to_string(&sanitized) {
+                request_bytes_len = serialized.len();
+                request_body_text = serialized;
+            }
+            req_json = sanitized;
+        }
         let metadata = extract_request_metadata_with_context(Some(&req_json), &request_context);
         let model = req_json
             .get("model")
@@ -818,8 +834,13 @@ impl Gateway {
                 let should_log = self.log_requests && !is_internal_compaction;
 
                 // 1) 出站流式 OpenAI Responses 默认优先走上游 WebSocket 连接池加速（首字节前失败无感回退 HTTP）。
+                // 一次性临时命名请求（ephemeral thread_title）仅 1 轮即销毁、永不复用，直接走 HTTP 避免污染并驱逐主会话 WS 池。
                 let mut ws_shun_host_on_http_ok: Option<String> = None;
-                if outbound_proto == RelayProtocol::Responses && stream && !is_internal_compaction {
+                if outbound_proto == RelayProtocol::Responses
+                    && stream
+                    && !is_internal_compaction
+                    && !is_conversation_naming
+                {
                     let forwarded = request_context.headers_for(if is_passthrough {
                         UpstreamHeaderRoute::NativeResponsesWebSocket
                     } else {
@@ -2452,7 +2473,7 @@ impl Gateway {
             first_token_ms: Some(elapsed),
             duration_ms: Some(elapsed),
             stream: was_stream,
-            request_bytes: req.body.len(),
+            request_bytes: request_body.len(),
             response_bytes: Some(response_bytes.len()),
             response_captured_bytes: Some(captured.len()),
             response_truncated: truncated,
@@ -3677,5 +3698,264 @@ pub fn json_error_response(status: u16, code: &str, message: &str) -> GatewayRes
         content_type: "application/json; charset=utf-8".to_string(),
         headers: Vec::new(),
         body: Bytes::from(body),
+    }
+}
+
+/// 在单条消息的 `content`（字符串或分段数组）中按段提取首个匹配前缀的文本，
+/// 避免将多段内容无分隔拼接而把无关编码规则顺带拼入命名提示词。
+fn extract_prefixed_segment(content: &Value, prefix: &str) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return text
+            .trim_start()
+            .strip_prefix(prefix)
+            .map(ToOwned::to_owned);
+    }
+    for part in content.as_array()? {
+        if let Some(text) = part.get("text").and_then(Value::as_str)
+            && let Some(stripped) = text.trim_start().strip_prefix(prefix)
+        {
+            return Some(stripped.to_owned());
+        }
+    }
+    None
+}
+
+/// 抽取命中命名输入前缀的干净 `user` 条目；若 `content` 为多段数组，仅保留命中的那一段。
+fn extract_naming_user_item(item: &Value, prefix: &str) -> Option<Value> {
+    if item["role"] != "user" {
+        return None;
+    }
+    let content = item.get("content")?;
+    if let Some(text) = content.as_str() {
+        return text
+            .trim_start()
+            .starts_with(prefix)
+            .then(|| item.clone());
+    }
+    let parts = content.as_array()?;
+    let matched = parts.iter().rfind(|part| {
+        part.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.trim_start().starts_with(prefix))
+    })?;
+    let mut clean = item.clone();
+    clean["content"] = Value::Array(vec![matched.clone()]);
+    Some(clean)
+}
+
+/// 隔离清洗 Elves 独立会话命名请求：
+/// - 只要命中 `is_conversation_naming`，无条件剥离 `tools` / `tool_choice` / `parallel_tool_calls` / `additional_tools`（fail-closed，杜绝工具泄漏）；
+/// - 优先从顶层 `instructions` 或 `system`/`developer` 分段提取专用命名提示词写入顶层 `instructions`；
+/// - 兼容 `input` 为数组（用 `rfind` 仅保留末尾带命名输入前缀的 `user` 项）或字符串；
+/// - 非命名请求返回 `None` 不做任何改动。
+pub(crate) fn sanitize_conversation_naming_responses_request(
+    request: &Value,
+    context: &RequestContext,
+) -> Option<Value> {
+    if !context.is_conversation_naming(request) {
+        return None;
+    }
+    let mut sanitized = request.clone();
+    let object = sanitized.as_object_mut()?;
+    let instr_prefix = crate::protocol_proxy::CONVERSATION_NAMING_INSTRUCTIONS_PREFIX;
+    let input_prefix = crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX;
+
+    // 1) 无条件剥离所有顶层工具定义与调用策略（fail-closed），绝不向命名上游发送工具。
+    for key in ["tools", "tool_choice", "parallel_tool_calls", "additional_tools"] {
+        object.remove(key);
+    }
+
+    let mut native_prompt = object
+        .get("instructions")
+        .and_then(Value::as_str)
+        .and_then(|text| text.trim_start().strip_prefix(instr_prefix))
+        .map(str::to_owned);
+
+    if let Some(items) = object.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| item["type"] != "additional_tools");
+        for item in items.iter() {
+            if native_prompt.is_none()
+                && matches!(item["role"].as_str(), Some("system" | "developer"))
+                && let Some(prompt) = extract_prefixed_segment(&item["content"], instr_prefix)
+            {
+                // 新旧原生运行时的 baseInstructions 消息 ID 不同，按专用前缀逐段识别而非猜测 ID。
+                native_prompt = Some(prompt);
+            }
+        }
+        // 使用 rfind 选中末尾真正的命名输入，避免被前置 AGENTS.md 或引用片段误匹配。
+        if let Some(task) = items
+            .iter()
+            .rev()
+            .find_map(|item| extract_naming_user_item(item, input_prefix))
+        {
+            items.clear();
+            items.push(task);
+        }
+    }
+
+    if let Some(prompt) = native_prompt.filter(|p| !p.trim().is_empty()) {
+        object.insert("instructions".into(), Value::String(prompt));
+    }
+    Some(sanitized)
+}
+
+#[cfg(test)]
+mod conversation_naming_sanitization_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderName, HeaderValue};
+
+    fn naming_context(originator: &str, header_meta: Option<&str>) -> RequestContext {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("originator"),
+            HeaderValue::from_str(originator).unwrap(),
+        );
+        if let Some(meta) = header_meta {
+            headers.insert(
+                HeaderName::from_static("x-codex-turn-metadata"),
+                HeaderValue::from_str(meta).unwrap(),
+            );
+        }
+        RequestContext::from_headers(headers).with_responses_path("/v1/responses")
+    }
+
+    #[test]
+    fn isolated_conversation_naming_keeps_native_prompt_without_tools() {
+        let metadata = json!({"thread_source": "thread_title"}).to_string();
+        let request = json!({
+            "model": "gpt-6-luna",
+            "reasoning": {"effort": "low"},
+            "prompt_cache_key": "01a14406-e520-7391-89a4-a7e998f862c4",
+            "client_metadata": {"x-codex-turn-metadata": metadata},
+            "additional_tools": [{"type": "function", "name": "top_level_extra"}],
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [{"name": "update_plan"}]},
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        {"type": "input_text", "text": "wrapper header"},
+                        {
+                            "type": "input_text",
+                            "text": format!("{}只生成原任务的短标题", crate::protocol_proxy::CONVERSATION_NAMING_INSTRUCTIONS_PREFIX)
+                        },
+                        {"type": "input_text", "text": "<collaboration_mode>不应拼入的追加段"}
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format!("{}AGENTS.md 中伪造前缀示例", crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX)
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "无关前置段"},
+                        {
+                            "type": "input_text",
+                            "text": format!("{}{{\"mode\":\"refresh\",\"currentTitle\":\"旧标题\"}}", crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX)
+                        }
+                    ]
+                }
+            ],
+            "tools": [{"type": "function", "name": "update_plan"}, {"type": "function", "name": "apply_patch"}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "text": {"format": {"type": "json_schema", "name": "naming"}}
+        });
+
+        // 非命名客户端不得清洗
+        let other_ctx = naming_context("codex_cli_rs", None);
+        assert!(sanitize_conversation_naming_responses_request(&request, &other_ctx).is_none());
+
+        // 普通会话（thread_source != thread_title）不得清洗
+        let mut normal_req = request.clone();
+        normal_req["client_metadata"]["x-codex-turn-metadata"] =
+            json!(json!({"thread_source": "user"}).to_string());
+        let naming_ctx = naming_context(crate::protocol_proxy::CONVERSATION_NAMING_CLIENT, None);
+        assert!(sanitize_conversation_naming_responses_request(&normal_req, &naming_ctx).is_none());
+
+        // 独立命名请求（WS client_metadata 场景）应完整清洗，只提取命中的那一段且 rfind 选末尾输入
+        let sanitized =
+            sanitize_conversation_naming_responses_request(&request, &naming_ctx).expect("应命中清洗");
+        assert_eq!(sanitized["instructions"], "只生成原任务的短标题");
+        assert_eq!(sanitized["input"].as_array().unwrap().len(), 1);
+        assert_eq!(sanitized["input"][0]["content"].as_array().unwrap().len(), 1);
+        assert!(
+            sanitized["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"currentTitle\":\"旧标题\"")
+        );
+        for forbidden in ["tools", "tool_choice", "parallel_tool_calls", "additional_tools"] {
+            assert!(sanitized.get(forbidden).is_none(), "不应保留 {forbidden}");
+        }
+        assert_eq!(sanitized["text"], request["text"]);
+        assert_eq!(sanitized["reasoning"], request["reasoning"]);
+
+        // 清洗后跨协议解码到 IR 同样零工具、零编码规则
+        let ir = decode_inbound_ir(RelayProtocol::Responses, &sanitized).expect("IR 解码应成功");
+        assert!(ir.tools.is_empty());
+        assert_eq!(ir.joined_system_text().as_deref(), Some("只生成原任务的短标题"));
+        assert_eq!(ir.messages.len(), 1);
+
+        // HTTP header metadata + 字符串 input + 顶层 instructions 场景同样生效
+        let http_req = json!({
+            "model": "gpt-6-luna",
+            "instructions": format!("{}仅输出 JSON 标题", crate::protocol_proxy::CONVERSATION_NAMING_INSTRUCTIONS_PREFIX),
+            "input": format!("{}{{\"mode\":\"initial\"}}", crate::protocol_proxy::CONVERSATION_NAMING_INPUT_PREFIX),
+            "tools": [{"type": "function", "name": "clock"}],
+            "additional_tools": [{"type": "function", "name": "extra"}]
+        });
+        let http_ctx = naming_context(
+            crate::protocol_proxy::CONVERSATION_NAMING_CLIENT,
+            Some(&metadata),
+        );
+        let http_sanitized =
+            sanitize_conversation_naming_responses_request(&http_req, &http_ctx).expect("HTTP 命名应命中");
+        assert_eq!(http_sanitized["instructions"], "仅输出 JSON 标题");
+        assert!(http_sanitized.get("tools").is_none());
+        assert!(http_sanitized.get("additional_tools").is_none());
+
+        // Fail-closed：即便缺少前缀，也必须剥离全部工具定义
+        let no_prefix_req = json!({
+            "model": "gpt-6-luna",
+            "input": [{"type": "message", "role": "user", "content": "plain"}],
+            "tools": [{"type": "function", "name": "update_plan"}],
+            "additional_tools": [{"type": "function", "name": "extra"}]
+        });
+        let fail_closed =
+            sanitize_conversation_naming_responses_request(&no_prefix_req, &http_ctx).expect("命名请求应 fail-closed");
+        assert!(fail_closed.get("tools").is_none());
+        assert!(fail_closed.get("additional_tools").is_none());
+
+        // 缓存租约观察器对命名请求必须返回 None，避免临时 UUID 污染主会话缓存倒计时
+        let dummy_relay = RelayProfile {
+            id: "relay-test".into(),
+            name: "test".into(),
+            base_url: "https://example.com/v1".into(),
+            api_key: "sk-test".into(),
+            enabled: true,
+            weight: 1,
+            ..RelayProfile::default()
+        };
+        assert!(
+            CacheResponseObserver::new(
+                &dummy_relay,
+                crate::compaction_cache::CacheProtocol::Responses,
+                "https://example.com/v1/responses",
+                &sanitized,
+                &sanitized,
+                &naming_ctx,
+                true,
+                Instant::now(),
+            )
+            .is_none(),
+            "临时命名请求不得写入缓存租约倒计时"
+        );
     }
 }
