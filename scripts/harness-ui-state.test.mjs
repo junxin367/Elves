@@ -5250,8 +5250,8 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
   assert.equal(defaults.uiFont, ""); assert.equal(defaults.codeFont, "");
   assert.equal(defaults.themePreset, "elver");
   assert.deepEqual(JSON.parse(JSON.stringify(defaults.colors)), {
-    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#16a34a", button: "#16a34a", contrast: 45 },
-    dark: { background: "#1e1e1e", foreground: "#cccccc", accent: "#16a34a", button: "#16a34a", contrast: 60 }
+    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
   });
   assert.equal(defaults.backgroundOpacity, 35);
   disk.setItem("codex-elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 13, conversationWidth: 100000,

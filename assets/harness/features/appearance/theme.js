@@ -10,10 +10,11 @@ const appearancePresets = {
 };
 // 用户要求主题与明暗模式独立；各套主题分别保存浅色/深色调色，切换主题不覆盖其他主题的自定义颜色。
 export const appearanceThemes = {
-  // 用户要求默认值取 Elver 预设：明暗均使用 #16A34A 作为强调色和普通按钮色，对比度分别为 45% 和 60%。
+  // 用户要求默认值取 Elver 预设：明暗默认强调色均为 #0078D4、普通按钮色均为 #16A34A；
+  // 浅色背景 #FFFFFF / 前景 #1A1C1F / 对比度 45%，深色背景 #222222 / 前景 #D4D4D4 / 对比度 60%。
   elver: { label: "Elver", colors: {
-    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#16a34a", button: "#16a34a", contrast: 45 },
-    dark: { background: "#1e1e1e", foreground: "#cccccc", accent: "#16a34a", button: "#16a34a", contrast: 60 }
+    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
   } },
   chatgpt: { label: "ChatGPT", colors: appearancePresets },
   "vscode-plus": { label: "VS Code Plus", colors: {
