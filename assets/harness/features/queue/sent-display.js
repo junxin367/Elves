@@ -61,7 +61,8 @@ export function confirmSendDisplay(payload, result, { steering = false } = {}) {
       || !steering && result?.clientUserMessageId && result.clientUserMessageId !== payload.clientUserMessageId
       || result?.ok === false || result?.outcomeUnknown === true
       || !steering && result?.deliveryState !== "accepted" && result?.result?.status !== "sent"
-        && !(result?.ok === true && (result.queued === false || !Array.isArray(result.queuedMessages)) && !result.queueSyncPending)) return false;
+        && !(result?.ok === true && result.queued !== true && result.deliveryState !== "queued"
+          && (result.queued === false || !Array.isArray(result.queuedMessages)) && !result.queueSyncPending)) return false;
   const record = rememberSendDisplay(payload);
   if (!record) return false;
   const changed = !record.confirmed;

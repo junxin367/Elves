@@ -72,7 +72,7 @@ export function resetMessages() {
   setNotifiedStatus(null);
   setNotifiedQueue(null); setNotifiedQueueEdits(null); setQueueSnapshotVersion(null); retiredQueueEpochs.clear(); setQueueVersion(queueVersion + 1);
 }
-export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false } = {}) {
+export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false } = {}) {
   rememberThreadDisplay();
   if (!session || !selectedId || !historyInitialized || threadDeleted(selectedId)) return;
   const ephemeral = threadEphemeralState(selectedId);
@@ -133,10 +133,11 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       knownTurnCount = thread.historyFingerprint.turnCount;
     }
     const existingLive = typeof getLiveThreadStore === "function" ? getLiveThreadStore(scope, selectedId) : null;
-    const inFlightReload = markFresh
+    const historyInFlight = (markFresh || finishingHistoryRead)
       ? (typeof historyRequest !== "undefined" && historyRequest?.latestPending === true)
-      : ((typeof historyRequest !== "undefined" && historyRequest != null)
-        || (typeof threadRequest !== "undefined" && threadRequest != null));
+      : (typeof historyRequest !== "undefined" && historyRequest != null);
+    const threadInFlight = !markFresh && typeof threadRequest !== "undefined" && threadRequest != null;
+    const inFlightReload = historyInFlight || threadInFlight;
     const pendingReload = (typeof connected === "boolean" && !connected)
       || (typeof transcriptChecking === "boolean" && transcriptChecking)
       || (typeof partialItems !== "undefined" && partialItems.size > 0)

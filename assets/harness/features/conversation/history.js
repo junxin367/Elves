@@ -213,7 +213,7 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     recordDiagnostic("remote.history", {
       phase: "complete", durationMs: performance.now() - historyStartedAt
     });
-    rememberTranscript({ markFresh: latestPage });
+    rememberTranscript({ markFresh: latestPage, finishingHistoryRead: true });
     if (latestPage && sideThreadExpired(id) && (thread?.hasUnreadTurn === true
         || sidebar?.unreadSideThreads?.some(item => item.id === id)))
       void markVisibleThreadRead(id).catch(error => notice(error.message, true));
@@ -563,7 +563,8 @@ export async function reloadThread() {
       mergeBlockingRequestsRead(id, thread, requestsReadVersion);
       if (questionReadVersion !== questionVersion && notifiedQuestions)
         replaceAsyncQuestions(thread, notifiedQuestions);
-      replaceTranscriptEvents(thread.transcriptEvents, transcriptReadVersion);
+      if (Array.isArray(thread.transcriptEvents))
+        replaceTranscriptEvents(thread.transcriptEvents, transcriptReadVersion);
       refreshTranscriptEvents();
       syncEditableMessageMetadata();
       if (!$("#model-settings").hidden) renderModelMenu();

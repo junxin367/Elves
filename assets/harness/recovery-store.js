@@ -538,6 +538,12 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
           const touched = accessedAtOverlay.get(entry.key);
           return Number.isFinite(touched) && touched > entry.accessedAt ? { ...entry, accessedAt: touched } : entry;
         }).sort((left, right) => left.accessedAt - right.accessedAt);
+        // 排队期间若已超过入队时刻确定的 expiresAt，禁止在落盘时按新时钟续命复活，仅落盘清理后的索引。
+        if (expiresAt <= time) {
+          tx.objectStore("meta").put(next, "index");
+          done(false);
+          return;
+        }
         let total = next.reduce((sum, entry) => sum + entry.bytes, 0);
         while (next.length >= maxEntries || total + bytes > maxBytes) {
           const expired = next.shift();
@@ -545,13 +551,14 @@ export function createReadCache({ indexedDB = globalThis.indexedDB,
           total -= expired.bytes; store.delete(expired.key); evictedKeys.push(expired.key);
         }
         store.put(serialized, key);
-        next.push({ key, kind, bytes, accessedAt: time, expiresAt: time + maxAge });
+        next.push({ key, kind, bytes, accessedAt: time, expiresAt });
         tx.objectStore("meta").put(next, "index");
         done(true);
       })).then(ok => {
-        if (ok && owner === scope && generation === revision) {
+        if (owner === scope && generation === revision) {
           for (const removedKey of evictedKeys) accessedAtOverlay.delete(removedKey);
-          accessedAtOverlay.set(key, committedTime);
+          if (ok) accessedAtOverlay.set(key, committedTime);
+          else accessedAtOverlay.delete(key);
         }
         return ok;
       }).finally(() => {

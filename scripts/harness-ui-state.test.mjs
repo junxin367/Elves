@@ -31046,11 +31046,12 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     await assert.rejects(() => cache.invalidate("scope-a", "thread"));
     assert.deepEqual(await cache.get("scope-b", "thread", "t-1"), { id: "t-1", owner: "b" }, "旧授权写入/删除/失效绝不能影响新授权读取");
 
-    // 过期 pendingWrites 命中时返回 null
+    // 过期 pendingWrites 命中时返回 null，且落盘后绝不得按新时钟续命复活
     const pendingPut = cache.put("scope-b", "thread", "t-short", { id: "t-short" }, { maxAge: 50 });
     fakeNow += 100;
     assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "在途 pendingWrites 过期后必须返回 null");
-    await pendingPut;
+    assert.equal(await pendingPut, false, "排队期间已过期的 put 事务不得写入复活");
+    assert.equal(await cache.get("scope-b", "thread", "t-short"), null, "过期 put 事务提交后再次读取仍必须为 null");
 
     // 孤儿索引条目（meta.index 存在但 records 缺失非字符串）应返回 null 并清理孤儿索引
     await cache.put("scope-b", "thread", "t-orphan", { id: "t-orphan" }, { maxAge: 60_000 });
@@ -31167,6 +31168,30 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
       nativeError: { threadId: "codex-bg", turnId: "t-2", terminal: true, turnError: { message: "boom" } }
     });
     assert.equal(bgStore.turns.get("t-2").status, "failed", "nativeError 兜底 threadId/turnId 必须生效");
+
+    // 第三轮 P2-A：未入 turns 但已记录在 lastTurnOutcome 的终态轮收到迟到 turn/started，不得递增 knownTurnCount 或写幽灵 inProgress 空轮
+    const ghostStore = live.putLiveThreadStore("s1", "ghost-guard", {
+      thread: { id: "ghost-guard", status: { type: "idle" }, lastTurnOutcome: { turnId: "t-old-done", status: "completed" } },
+      turns: [{ id: "t-current", status: "completed", items: [] }],
+      active: false, knownTurnCount: 2, syncState: "live",
+    });
+    live.ingestBackgroundThreadEvent("s1", { method: "turn/started" }, {
+      threadId: "ghost-guard", turn: { id: "t-old-done", items: [] }
+    }, { selectedId: "other" });
+    assert.equal(ghostStore.turns.has("t-old-done"), false, "已由 lastTurnOutcome 终结的迟到 turn/started 不得写入幽灵 inProgress 轮");
+    assert.equal(ghostStore.knownTurnCount, 2, "已忽略的迟到 turn/started 不得递增 knownTurnCount");
+
+    // 第三轮 P1-B：Codex（messageEditHistory: true）后台 turn/completed 且 userMessage 缺 messageMetadata 时按需标 stale；AGY 保持 live
+    const codexEditStore = live.putLiveThreadStore("s1", "codex-edit-meta", {
+      thread: { id: "codex-edit-meta", status: { type: "active" }, capabilities: { messageEditHistory: true } },
+      turns: [{ id: "t-c1", status: "inProgress", items: [{ id: "u-c1", type: "userMessage", status: "completed" }] }],
+      active: true, knownTurnCount: 1, syncState: "live",
+    });
+    live.ingestBackgroundThreadEvent("s1", { method: "turn/completed" }, {
+      threadId: "codex-edit-meta", turnId: "t-c1",
+      turn: { id: "t-c1", status: "completed", items: [{ id: "a-c1", type: "agentMessage", status: "completed", text: "ok" }] }
+    }, { selectedId: "other" });
+    assert.equal(codexEditStore.syncState, "stale", "Codex 后台完成且缺 messageMetadata 时须按需标 stale 静默补齐编辑元数据");
   }
 
   // 3) P0-1：restoreTranscript 先恢复 Claude sessionPlan 再写 turnFieldVersions；mergeHistoryTurn 保护 liveTouched 定稿/流式条目与终态轮次
@@ -31421,6 +31446,17 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
     // 明确 markFresh: true 且无其他挂起条件时恢复为 live
     trApi.rememberTranscript({ markFresh: true });
     assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "最新页历史加载完成传 markFresh: true 后应恢复 live");
+    // 第三轮 P1-A：健康 live 会话上翻旧页（markFresh: false, finishingHistoryRead: true）收尾时 historyRequest 仍未清零，绝不得误标 stale
+    trCtx.historyRequest = { latestPending: false };
+    trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live", "上翻旧页正常收尾不得把健康 live 会话误毒化为 stale");
+    // 若原先已是 stale，仅上翻旧页收尾仍须保持 stale
+    realLive.markLiveThreadStale("s-tr", "t-stale-check");
+    trApi.rememberTranscript({ markFresh: false, finishingHistoryRead: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "已有 stale 态在上翻旧页收尾后仍须保留 stale");
+    trCtx.historyRequest = null;
+    trApi.rememberTranscript({ markFresh: true, finishingHistoryRead: true });
+    assert.equal(realLive.getLiveThreadStore("s-tr", "t-stale-check").syncState, "live");
     // 断线或有在途 threadRequest 时离开必须标 stale
     trCtx.threadRequest = { controller: { abort() {} } };
     trApi.rememberTranscript({ retainView: true });

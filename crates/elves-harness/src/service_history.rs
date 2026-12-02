@@ -553,8 +553,8 @@ pub fn build_history_fingerprint(
         .map(|item| {
             let states_obj = item
                 .get("agentsStates")
-                .or_else(|| item.get("agents_states"))
-                .and_then(Value::as_object);
+                .and_then(Value::as_object)
+                .or_else(|| item.get("agents_states").and_then(Value::as_object));
             let mut agents: Vec<(&str, &str)> = states_obj
                 .into_iter()
                 .flatten()
@@ -973,6 +973,7 @@ mod tests {
                     "displayStatus": "active",
                     "agentThreadId": "antigravity-agent-p__c",
                     "completedAtMs": 1500,
+                    "agentsStates": null,
                     "agents_states": { "a-agent": "active", "B-agent": { "status": "completed" } }
                 },
                 { "id": "a-2", "type": "agentMessage", "text": "done" }

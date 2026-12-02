@@ -348,6 +348,17 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
 
   const turnId = params.turnId || params.turn?.id || nativeError?.turnId;
   if (!turnId) return false;
+  const existed = store.turns.has(turnId);
+  const existingTurn = existed ? store.turns.get(turnId) : null;
+  // 迟到 turn/started 若命中已终态轮次（无论仍在 turns 中还是已记录于 lastTurnOutcome），
+  // 必须先直接返回，禁止递增 knownTurnCount 或向 turns 写入幽灵 inProgress 空轮。
+  if (method === "turn/started" && (
+    (existed && ["completed", "failed", "interrupted"].includes(statusTypeOf(existingTurn?.status)))
+    || (store.thread?.lastTurnOutcome?.turnId === turnId
+      && ["completed", "failed", "interrupted"].includes(store.thread.lastTurnOutcome.status))
+  )) {
+    return true;
+  }
   const normalizedParams = {
     ...params,
     ...(params.item ? { item: normalizeDisplayedUserMessage(params.item) } : {}),
@@ -372,67 +383,66 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
       beforeItemId: item?.beforeItemId ?? null
     });
   }
-  const existed = store.turns.has(turnId);
-  let turn = existed ? { ...store.turns.get(turnId), items: [...(store.turns.get(turnId).items || [])] }
+  let turn = existed ? { ...existingTurn, items: [...(existingTurn.items || [])] }
     : { id: turnId, status: "inProgress", items: [] };
   if (!existed && Number.isInteger(store.knownTurnCount)) store.knownTurnCount += 1;
 
   if (method === "turn/started" || method === "turn/completed") {
-    const alreadyTerminalTurn = method === "turn/started" && (
-      (existed && ["completed", "failed", "interrupted"].includes(statusTypeOf(turn.status)))
-      || (store.thread?.lastTurnOutcome?.turnId === turnId
-        && ["completed", "failed", "interrupted"].includes(store.thread.lastTurnOutcome.status))
-    );
-    if (!alreadyTerminalTurn) {
-      const timing = Object.fromEntries(["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
-        .filter(field => Number.isFinite(turn[field])).map(field => [field, turn[field]]));
-      const preservedTerminalError = method === "turn/completed" && turn.error && !normalizedParams.turn?.error
-        ? turn.error : null;
-      const items = new Map((turn.items || []).map(item => [item.id, item]));
-      for (const item of normalizedParams.turn?.items || []) {
-        const skipRemoteCompleted = item?.type === "collabAgentToolCall" && item.source === "antigravity" && !completedItem(item);
-        const incoming = method === "turn/completed" && !skipRemoteCompleted
-          ? { ...item, remoteItemCompleted: true } : item;
-        items.set(item.id, mergeItemProjection(items.get(item.id), incoming,
-          method === "turn/completed" ? { fromTurnCompleted: true } : null));
-        if (typeof item?.id === "string") {
-          store.touchedItems?.add(`${turnId}:${item.id}`);
-          store.partialItems?.delete(`${turnId}:${item.id}`);
-        }
+    const timing = Object.fromEntries(["startedAt", "completedAt", "durationMs", "turnStartedAtMs", "turnCompletedAtMs"]
+      .filter(field => Number.isFinite(turn[field])).map(field => [field, turn[field]]));
+    const preservedTerminalError = method === "turn/completed" && turn.error && !normalizedParams.turn?.error
+      ? turn.error : null;
+    const items = new Map((turn.items || []).map(item => [item.id, item]));
+    for (const item of normalizedParams.turn?.items || []) {
+      const skipRemoteCompleted = item?.type === "collabAgentToolCall" && item.source === "antigravity" && !completedItem(item);
+      const incoming = method === "turn/completed" && !skipRemoteCompleted
+        ? { ...item, remoteItemCompleted: true } : item;
+      items.set(item.id, mergeItemProjection(items.get(item.id), incoming,
+        method === "turn/completed" ? { fromTurnCompleted: true } : null));
+      if (typeof item?.id === "string") {
+        store.touchedItems?.add(`${turnId}:${item.id}`);
+        store.partialItems?.delete(`${turnId}:${item.id}`);
       }
-      Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
-      if (preservedTerminalError) { turn.error = preservedTerminalError; turn.status = "failed"; }
-      if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
-      for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
-      if (Number.isFinite(normalizedParams.startedAtMs)) turn.turnStartedAtMs = normalizedParams.startedAtMs;
-      if (Number.isFinite(normalizedParams.completedAtMs)) turn.turnCompletedAtMs = normalizedParams.completedAtMs;
-      turn.status = method === "turn/started" ? "inProgress" : (turn.error ? "failed" : normalizedParams.turn?.status || "completed");
-      store.touchedTurns?.add(turnId);
-      if (store.thread) {
-        if (method === "turn/started") {
-          store.thread = {
-            ...store.thread,
-            status: { type: "active" },
-            lastTurnOutcome: null,
-            priority: { ...(store.thread.priority || {}), active: true, attentionState: "active" },
-            messageEditReady: false,
-            editableMessage: null
-          };
-        } else {
-          const outcome = normalizeBackgroundOutcome(turn);
-          store.thread = {
-            ...store.thread,
-            status: turn.status,
-            lastTurnOutcome: outcome,
-            priority: {
-              ...(store.thread.priority || {}),
-              active: false,
-              attentionState: outcome?.status === "failed" ? "error" : "unread"
-            }
-          };
-        }
+    }
+    Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
+    if (preservedTerminalError) { turn.error = preservedTerminalError; turn.status = "failed"; }
+    if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
+    for (const [field, value] of Object.entries(timing)) if (!Number.isFinite(turn[field])) turn[field] = value;
+    if (Number.isFinite(normalizedParams.startedAtMs)) turn.turnStartedAtMs = normalizedParams.startedAtMs;
+    if (Number.isFinite(normalizedParams.completedAtMs)) turn.turnCompletedAtMs = normalizedParams.completedAtMs;
+    turn.status = method === "turn/started" ? "inProgress" : (turn.error ? "failed" : normalizedParams.turn?.status || "completed");
+    store.touchedTurns?.add(turnId);
+    if (store.thread) {
+      if (method === "turn/started") {
+        store.thread = {
+          ...store.thread,
+          status: { type: "active" },
+          lastTurnOutcome: null,
+          priority: { ...(store.thread.priority || {}), active: true, attentionState: "active" },
+          messageEditReady: false,
+          editableMessage: null
+        };
+      } else {
+        const outcome = normalizeBackgroundOutcome(turn);
+        store.thread = {
+          ...store.thread,
+          status: turn.status,
+          lastTurnOutcome: outcome,
+          priority: {
+            ...(store.thread.priority || {}),
+            active: false,
+            attentionState: outcome?.status === "failed" ? "error" : "unread"
+          }
+        };
       }
-      store.active = method === "turn/started";
+    }
+    store.active = method === "turn/started";
+    // Codex 逐条编辑元数据（messageMetadata.editable）与 sentAtMs 仅由 /api/read/history 下发，
+    // 且前端 syncEditableMessageMetadata 对 messageEditHistory=true 会跳过；仅在该能力启用且本轮用户消息缺元数据时按需标 stale 静默补齐。
+    if (method === "turn/completed"
+        && store.thread?.capabilities?.messageEditHistory === true
+        && (turn.items || []).some(item => item?.type === "userMessage" && !item.messageMetadata)) {
+      store.syncState = "stale";
     }
   }
   if (normalizedParams.item) {

@@ -43,7 +43,7 @@ import {
 } from "./event-sync.js";
 import {
   clearThreadInlineError, historyController, historyError, historyInitialized, historyLoading,
-  historyLoadingOlder, historyRequest, latestHistoryReadFailed,
+  historyLoadingOlder, historyLoadingTurnId, historyRequest, latestHistoryReadFailed,
   messageVersion, setHistoryCursor, setHistoryInitialized, setRecentHistoryPage,
   setTranscriptChecking, threadRequest, transcriptChecking
 } from "./history-state.js";
@@ -394,7 +394,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
         // 补拉前必须开启 transcriptChecking 并中止在途上翻旧页请求，
         // 确保 readHistoryPage 清理断层旧缓存并重设 nextCursor，不被过期分页结果覆盖。
         setTranscriptChecking(true);
-        if (typeof historyLoadingOlder === "boolean" && historyLoadingOlder
+        if (((typeof historyLoadingOlder === "boolean" && historyLoadingOlder)
+            || (typeof historyLoadingTurnId !== "undefined" && historyLoadingTurnId != null))
             && typeof historyController !== "undefined") {
           historyController?.abort();
         }

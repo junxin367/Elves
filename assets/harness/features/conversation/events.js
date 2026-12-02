@@ -816,7 +816,8 @@ export function receive(event) {
       scheduleReload(params.turn?.id && !params.turn.items?.length
         ? { threadId: selectedId, turnId: params.turn.id } : null);
     }
-  } else if (typeof eventThreadId === "string" && eventThreadId !== selectedId
+  } else if (typeof (eventThreadId ?? nativeError?.threadId) === "string"
+      && (eventThreadId ?? nativeError?.threadId) !== selectedId
       && typeof ingestBackgroundThreadEvent === "function") {
     // 后台会话持续吸收全量实时事件（零后台 DOM 操作），切换回去时直接展示最新思考与回复。
     ingestBackgroundThreadEvent(privateInputScope(session), event, params, { nativeError, selectedId });
