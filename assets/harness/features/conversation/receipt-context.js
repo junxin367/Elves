@@ -89,7 +89,14 @@ export function syncReceiptNotices() {
 export function beginReceiptActivity(payload, kind = "write", submission = null) {
   const token = { ...captureReceiptOwner(payload), kind, submission };
   activities.add(token); syncReceiptActivity();
-  return () => { if (activities.delete(token)) syncReceiptActivity(); };
+  const finish = () => { if (activities.delete(token)) syncReceiptActivity(); };
+  // 新建或切换目标会话拿到正式 threadId 后同步迁移活动归属，避免“同步中…”在切页瞬间失效或串回空白新建页。
+  finish.rebind = nextPayload => {
+    if (!activities.has(token) || !nextPayload) return;
+    token.payload = nextPayload;
+    syncReceiptActivity();
+  };
+  return finish;
 }
 export function clearReceiptActivity() {
   activities.clear(); deferredErrors.clear(); syncReceiptActivity();

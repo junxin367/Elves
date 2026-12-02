@@ -28,7 +28,7 @@ import {
 } from "../../core/actions.js";
 import {
   busy, connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionToken,
-  selectionVersion, session, sidebar, stopping, thread
+  selectionVersion, session, sidebar, stopping, thread, turns
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -67,7 +67,7 @@ import { composerPrompt, effortLabels, resizeComposerInput, syncRequestedPromptE
 import { updatePromptOptimization } from "./prompt-optimization.js";
 import {
   claudeGiveUpDelayMs, clearPendingFeedbackTimer, composerDiagnosticState, pendingFeedbackReady,
-  prepareClaudeProjectCreation, queuedEditHasOriginalImages, sending, setComposerDiagnosticState,
+  prepareClaudeProjectCreation, queuedEditHasOriginalImages, sendSyncSatisfied, sending, setComposerDiagnosticState,
   setPendingFeedbackTimer, setThreadOwnershipRetry, threadOwnershipRetry
 } from "./send-state.js";
 import { beginSendTiming } from "./send-timing.js";
@@ -302,6 +302,11 @@ export function updateComposer({ followEnd = false } = {}) {
   const active = isActiveThread(), prompt = composerPrompt(typedGoal && !selectedGoal
     ? $("#prompt").value.slice(typedGoal.end) : $("#prompt").value, selectedSkills, goalMode),
     hasAttachments = composerHasAttachments(), send = $("#send");
+  // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，立即释放按钮。
+  if (sending?.phase === "syncing" && typeof sendSyncSatisfied === "function"
+      && sendSyncSatisfied(sending, { creating, selectedId, thread, turns: typeof turns !== "undefined" ? turns : null, active })) {
+    sending.release?.();
+  }
   const goalReason = goalMode ? goalComposerReason({ submitting: true }) : "";
   const deleting = threadDeletionLocked();
   const unsupportedProjectless = creating && !$("#project-select").value && !backendCapability("projectlessCreation");
@@ -865,10 +870,18 @@ export async function sendMessage() {
     id: randomId(), action, payload, draft, goalReadVersion: goalVersion,
     ...captureReceiptOwner(payload), selectionToken, time: Date.now()
   } : null;
-  const submission = { payload, phase: "sending" };
   const sendDisplay = action === "send" ? rememberSendDisplay(payload) : null;
+  const submission = {
+    payload, phase: "sending",
+    threadId: wasCreating ? null : id || null,
+    turnId: null,
+    clientUserMessageId: payload.clientUserMessageId || null,
+    sendDisplay,
+    release: null
+  };
   const owner = captureReceiptOwner(payload);
   const finishActivity = beginReceiptActivity(payload, "send", submission);
+  submission.release = finishActivity;
   updateComposer();
   timing?.setContext({
     action,
@@ -935,28 +948,67 @@ export async function sendMessage() {
       return;
     }
     timing?.setContext({ outcome: "completed" });
-    submission.phase = "syncing"; updateComposer();
-    void loadSidebar(null, { fresh: true }).catch(error => {
-      if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", {
-        phase: "failure", errorType: error?.name || "Error"
+    const targetThreadId = result.threadId || result.conversationId || id || null;
+    submission.threadId = targetThreadId;
+    submission.turnId = result.turnId || null;
+    const needsSwitch = !!(targetThreadId && targetThreadId !== selectedId);
+    const activeNow = typeof isActiveThread === "function" && isActiveThread();
+    // 统一三端同步收敛：已有会话直发若已确认入正文或已进入思考/回复/执行态，立即释放发送按钮并后台补同步，
+    // 避免 AGY 等实例在已开始思考回复后仍卡在“同步中…”并压住停止生成入口。
+    const alreadySynced = !wasCreating && !needsSwitch && typeof sendSyncSatisfied === "function"
+      && sendSyncSatisfied(submission, {
+        creating, selectedId, thread, turns: typeof turns !== "undefined" ? turns : null, active: activeNow
       });
-    });
     const postSyncStartedAt = timingNow();
     if (selectionVersion === version) {
-      if (result.threadId && result.threadId !== selectedId) {
-        if (wasCreating) await selectCreatedThread(result.threadId);
-        else await selectThread(result.threadId);
+      if (alreadySynced) {
+        finishActivity();
+        updateComposer();
+        timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+        timing?.markVisible();
+        void reloadThread().catch(error => {
+          if (currentAuthorization()) recordDiagnostic("remote.send.reload", {
+            phase: "failure", errorType: error?.name || "Error"
+          });
+        });
+        void loadSidebar(null, { fresh: true }).catch(error => {
+          if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", {
+            phase: "failure", errorType: error?.name || "Error"
+          });
+        });
+        return;
       }
-      else await reloadThread();
+      submission.phase = "syncing";
+      // 新建或切换目标会话先迁移活动归属到正式 threadId，确保切页后正确显示“同步中…”且不串回空白新建页。
+      if (needsSwitch && typeof finishActivity.rebind === "function") finishActivity.rebind({ threadId: targetThreadId });
+      else updateComposer();
+      const syncTask = needsSwitch
+        ? (wasCreating ? selectCreatedThread(targetThreadId) : selectThread(targetThreadId))
+        : reloadThread();
+      void loadSidebar(null, { fresh: true }).catch(error => {
+        if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", {
+          phase: "failure", errorType: error?.name || "Error"
+        });
+      });
+      await syncTask;
+    } else {
+      void loadSidebar(null, { fresh: true }).catch(error => {
+        if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", {
+          phase: "failure", errorType: error?.name || "Error"
+        });
+      });
     }
     timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
     timing?.markVisible();
   } catch (error) {
-    timing?.setContext({
-      outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
-        : error?.outcomeUnknown ? "unknown" : "failed",
-      ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {}),
-    });
+    // 已收到成功回执仅后续同步刷新失败时，不得将本次发送的统计结果覆写为 failed。
+    if (submission.phase !== "syncing") {
+      timing?.setContext({
+        outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
+          : error?.outcomeUnknown ? "unknown" : "failed",
+        ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {}),
+      });
+    }
     if (!currentAuthorization()) return;
     if (!requestStarted) submittedDrafts.delete(payload);
     finishSendDisplay(sendDisplay, !receiptForPayload(payload));

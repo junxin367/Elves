@@ -243,21 +243,31 @@ export async function reloadQueue() {
 }
 export function applyQueuedSendResult(id, result, readVersion, payload = null) {
   if (!id || result?.threadId && result.threadId !== id) return false;
+  const queued = isQueuedSendResult(result);
   if (payload && confirmSendDisplay(payload, result) && id === selectedId) {
     renderMessages();
-    scheduleReload();
+    // 直发结果由调用方统一安排同步刷新，避免额外启动 450ms 定时器与随后的 reloadThread 串联重读。
+    if (queued) scheduleReload();
   }
-  if (!Array.isArray(result?.queuedMessages) && !result?.queueSyncPending) return false;
-  if (id !== selectedId) reconcileSentMessageDisplays(id, result.queuedMessages, { removeMissing: false });
-  if (id === selectedId) {
-    if (!Array.isArray(result.queuedMessages)
-        || readVersion !== queueVersion && !queueSnapshotIsVersioned(result)
-        || !applyQueueSnapshot(id, result.queuedMessages, result.queuedEdits, result))
-      void reloadQueue().catch(error => recordDiagnostic("remote.send.queue", {
-        phase: "failure", errorType: error?.name || "Error"
-      }));
+  if (Array.isArray(result?.queuedMessages) || result?.queueSyncPending) {
+    if (id !== selectedId) reconcileSentMessageDisplays(id, result.queuedMessages, { removeMissing: false });
+    if (id === selectedId) {
+      if (!Array.isArray(result.queuedMessages)
+          || readVersion !== queueVersion && !queueSnapshotIsVersioned(result)
+          || !applyQueueSnapshot(id, result.queuedMessages, result.queuedEdits, result))
+        void reloadQueue().catch(error => recordDiagnostic("remote.send.queue", {
+          phase: "failure", errorType: error?.name || "Error"
+        }));
+    }
   }
-  return true;
+  return queued;
+}
+// 统一三端排队判定口径（与服务端 queued / deliveryState 对齐）：
+// Claude 共享会话直发回包虽附带 queuedMessages 快照，但 deliveryState 为 accepted，不得误判为排队。
+export function isQueuedSendResult(result) {
+  if (result?.queued === true || result?.deliveryState === "queued" || result?.queueSyncPending === true) return true;
+  if (result?.deliveryState === "accepted" || result?.queued === false) return false;
+  return Array.isArray(result?.queuedMessages);
 }
 export function confirmQueuedSteerDisplay(id, messageId, result) {
   let record = sentMessageDisplayFor({ id: messageId }, id);

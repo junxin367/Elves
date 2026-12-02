@@ -137,7 +137,14 @@ function receiveClaudeHistory(params) {
     clearThreadInlineError(id);
   }
   // 正文流只刷新消息；完整原生快照再保存缓存和更新侧栏，避免逐字重复写历史。
-  if (params.preview) { if (applied) scheduleMessages(); return; }
+  // 同步阶段收到 Claude 实时预览时同样立即刷新发送按钮以退出“同步中…”。
+  if (params.preview) {
+    if (applied) {
+      scheduleMessages();
+      if (typeof sending !== "undefined" && sending?.phase === "syncing") updateComposer();
+    }
+    return;
+  }
   reconcileSentMessageDisplays(id, thread.queuedMessages);
   rememberThreadDisplay(thread);
   if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
@@ -764,6 +771,8 @@ export function receive(event) {
       }
       turns.set(turnId, enrichTurnTranscriptEvents(turn));
       scheduleMessages();
+      // 同步阶段一旦收到本轮思考/回复/工具等实时条目，立即刷新按钮以退出“同步中…”并恢复停止入口。
+      if (sending?.phase === "syncing") updateComposer();
       if (event.method === "turn/completed") rememberTranscript();
     }
     // AGY 的手动压缩 turn/started 只含真实压缩项；开始所需正文已齐，不为该轮再触发整页下载。

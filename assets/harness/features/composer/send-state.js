@@ -7,6 +7,37 @@ export let threadOwnershipRetry = null;
 export function setThreadOwnershipRetry(value) { return threadOwnershipRetry = value; }
 export let sending = null;
 export function setSending(value) { return sending = value; }
+// 用户要求统一收敛三端“同步中…”并修复 AGY 已进入思考/回复后仍持续显示“同步中…”：
+// 只要目标会话已收到本轮非用户输出（思考/回复/工具），或会话详情已加载且处于执行中/本次直发消息已确认可见，
+// 即视为视图已同步到位，立即释放按钮并交给后台静默刷新，不阻塞停止生成与后续排队输入。
+export function sendSyncSatisfied(submission, { creating = false, selectedId = null, thread = null, turns = null, active = false } = {}) {
+  const targetId = submission?.threadId || submission?.payload?.threadId || null;
+  if (!targetId || creating || selectedId !== targetId) return false;
+  const clientId = submission?.clientUserMessageId || submission?.payload?.clientUserMessageId || null;
+  const turnId = submission?.turnId || null;
+  const turnList = turns && typeof turns.values === "function" ? [...turns.values()] : [];
+  const matchesUserItem = item => item?.type === "userMessage" && !item.remotePendingInput
+    && (!clientId || [item.clientId, item.clientUserMessageId, item.serverClientUserMessageId, item.id].includes(clientId));
+  let targetTurn = turnId && turns && typeof turns.get === "function" ? turns.get(turnId) || null : null;
+  if (!targetTurn && turnList.length) {
+    for (let i = turnList.length - 1; i >= 0; i--) {
+      const candidate = turnList[i];
+      if (!candidate) continue;
+      if (clientId && (candidate.items || []).some(matchesUserItem)) { targetTurn = candidate; break; }
+      // 仅当本次发送尚未返回明确 turnId 时，才允许回退匹配当前执行中的最新轮次，避免误命中尚未收敛的旧活跃轮次。
+      if (!turnId && candidate.status === "inProgress") { targetTurn = candidate; break; }
+    }
+  }
+  const hasReplyOutput = !!(targetTurn && (targetTurn.items || []).some(item =>
+    item && item.type && item.type !== "userMessage" && !item.remoteCompactionInput));
+  // 新建会话 thread 尚未加载完成且非执行态时，不提前释放为无响应的假“发送”按钮；
+  // 已有执行态（可立即展示停止按钮）或目标会话详情已到位时立即释放同步中。
+  if (hasReplyOutput && (active || thread?.id === targetId)) return true;
+  if (thread?.id !== targetId) return false;
+  if (active) return true;
+  if (submission?.sendDisplay?.confirmed === true) return true;
+  return !!(targetTurn && (targetTurn.items || []).some(matchesUserItem));
+}
 export let composerDiagnosticState = "";
 export function setComposerDiagnosticState(value) { return composerDiagnosticState = value; }
 // 仅在 Claude / AGY 已明确送达不明时，沿用 3 分钟后的“放弃等待”；正常在途多久都不弹回执。

@@ -4,7 +4,7 @@ import { recoveryStorageMessage } from "../../recovery-store.js";
 import {
   applyQueuedSendResult, reloadThread, renderMessages, selectThread, updateComposer
 } from "../../core/actions.js";
-import { creating, selectedId, selectionToken, selectionVersion, session, thread } from "../../core/state.js";
+import { creating, selectedId, selectionToken, selectionVersion, session, thread, turns } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
@@ -14,10 +14,11 @@ import {
   recoveryGeneration, setRecoveryScope, smallInputStorageRecord, snapshotDraft, submittedDrafts
 } from "../composer/drafts.js";
 import { selectCreatedThread } from "../composer/new-chat-settings.js";
+import { sendSyncSatisfied } from "../composer/send-state.js";
 import { applyScheduledMessageWithdrawal, reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { confirmPendingSend, pending, sendNotDelivered } from "./pending-state.js";
 import { receiptById, reserveReceipt, retryReceipt } from "./receipt-registry.js";
-import { receiptNotice, receiptSurface } from "./receipt-context.js";
+import { beginReceiptActivity, receiptNotice, receiptSurface } from "./receipt-context.js";
 import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState, goalVersion } from "../goal/state.js";
@@ -25,12 +26,12 @@ import { cancelMessageEdit, editingMessage } from "../messages/message-edit.js";
 import { applyQueueReorderResult, applyQueueSnapshot, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
 import { completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
-import { clearSentMessageDisplays } from "../queue/sent-display.js";
+import { clearSentMessageDisplays, sentMessageDisplayFor } from "../queue/sent-display.js";
 import {
   pendingSteer, queueSnapshotIsVersioned, queueVersion, queuedEditActions, queuedEdits,
   setPendingSteer
 } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 
 export async function mutate(action, payload, { reliable = false, receiptId = null, recoveryData = null, recoveryDraft = null, timing = null } = {}) {
   if (payload?.threadId && threadActionReadOnly(action, payload.threadId))
@@ -442,11 +443,49 @@ async function checkOriginalReceipt(current) {
         (selectedId === current.payload.threadId || (creating && current.action === "create")) && current.selectionToken === selectionToken);
     } else notice(receipt.result?.message || "上一条消息未发送", true);
     if (current.action === "create" && receipt.result?.threadId && creating
-        && current.selectionToken === selectionToken && version === selectionVersion) await selectCreatedThread(receipt.result.threadId);
-    else if (selectedId === current.payload.threadId) {
+        && current.selectionToken === selectionToken && version === selectionVersion) {
+      // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
+      const finishSync = typeof beginReceiptActivity === "function" ? (() => {
+        const syncSubmission = {
+          payload: { threadId: receipt.result.threadId }, phase: "syncing",
+          threadId: receipt.result.threadId, turnId: receipt.result?.turnId || null,
+          clientUserMessageId: current.payload?.clientUserMessageId || null, sendDisplay: null, release: null
+        };
+        const finish = beginReceiptActivity(syncSubmission.payload, "send", syncSubmission);
+        syncSubmission.release = finish;
+        return finish;
+      })() : null;
+      try { await selectCreatedThread(receipt.result.threadId); }
+      finally { finishSync?.(); }
+    } else if (selectedId === current.payload.threadId) {
       if (current.action === "editMessage" && receipt.state === "completed")
         await selectThread(selectedId, { closeSidebar: false, force: true });
-      else if (!queued) await reloadThread();
+      else if (!queued) {
+        const canCheckSync = receipt.state === "completed" && typeof sendSyncSatisfied === "function";
+        const syncSubmission = canCheckSync ? {
+          payload: current.payload, phase: "syncing",
+          threadId: current.payload.threadId, turnId: receipt.result?.turnId || null,
+          clientUserMessageId: current.payload?.clientUserMessageId || null,
+          sendDisplay: typeof sentMessageDisplayFor === "function"
+            ? sentMessageDisplayFor({ clientId: current.payload?.clientUserMessageId }, current.payload.threadId) : null,
+          release: null
+        } : null;
+        const alreadySynced = !!(syncSubmission && sendSyncSatisfied(syncSubmission, {
+          creating, selectedId, thread,
+          turns: typeof turns !== "undefined" ? turns : null,
+          active: typeof isActiveThread === "function" && isActiveThread()
+        }));
+        if (alreadySynced) {
+          updateComposer();
+          void reloadThread().catch(() => {});
+        } else if (syncSubmission && typeof beginReceiptActivity === "function") {
+          const finishSync = beginReceiptActivity(current.payload, "send", syncSubmission);
+          syncSubmission.release = finishSync;
+          updateComposer();
+          try { await reloadThread(); }
+          finally { finishSync(); }
+        } else await reloadThread();
+      }
     }
     updateComposer();
   } catch (error) {

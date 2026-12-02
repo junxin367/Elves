@@ -29995,6 +29995,252 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
   assert.match(historySource, /!Object\.hasOwn\(latest, "backgroundTaskItems"\)/);
 });
 
+test("三端排队判定口径统一：Claude 共享直发附带 queuedMessages 不误判排队，真正入队仍返回 true", async () => {
+  const source = await loadHarnessAppSource();
+  let rendered = 0, scheduled = 0, appliedSnapshots = 0, reloadedQueue = 0;
+  const ctx = rawVm.createContext({
+    selectedId: "claude-1",
+    queueVersion: 1,
+    confirmSendDisplay: (_payload, result) => result?.deliveryState === "accepted",
+    renderMessages: () => { rendered += 1; },
+    scheduleReload: () => { scheduled += 1; },
+    reconcileSentMessageDisplays: () => {},
+    queueSnapshotIsVersioned: result => typeof result?.queueEpoch === "string",
+    applyQueueSnapshot: () => { appliedSnapshots += 1; return true; },
+    reloadQueue: async () => { reloadedQueue += 1; },
+    recordDiagnostic: () => {},
+  });
+  rawVm.runInContext(sourceSection("function applyQueued", "function con"), ctx);
+  const claudeDirect = ctx.applyQueuedSendResult("claude-1", {
+    ok: true, threadId: "claude-1", deliveryState: "accepted",
+    queuedMessages: [], queueEpoch: "ep-1", queueRevision: 3, clientUserMessageId: "c-1",
+  }, 1, { threadId: "claude-1", clientUserMessageId: "c-1", prompt: "hi" });
+  assert.equal(claudeDirect, false, "Claude 共享直发附带空队列快照不得误判为排队");
+  assert.equal(rendered, 1);
+  assert.equal(scheduled, 0, "直发分支不应额外埋设 450ms scheduleReload 撞车");
+  assert.equal(appliedSnapshots, 1, "直发回包中的最新队列快照仍须同步");
+  assert.equal(reloadedQueue, 0);
+
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "claude-1", deliveryState: "queued", queuedMessages: [{ id: "q1" }] }), true);
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "codex-1", deliveryState: "accepted", turnId: "t1" }), false);
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "codex-1", deliveryState: "queued", queuedMessages: [{ id: "q1" }] }), true);
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "antigravity-1", deliveryState: "accepted", turnId: "agy-t1" }), false);
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "antigravity-1", queued: true, queuedMessages: [{ id: "q1" }] }), true);
+  assert.equal(ctx.isQueuedSendResult({ ok: true, threadId: "main", deliveryState: "accepted", queueSyncPending: true, queuedMessages: [] }), true);
+  assert.ok(source.moduleText("features/queue/queue.js").includes("function isQueuedSendResult"));
+});
+
+test("同步中判定与提前释放：AGY/三端已有思考或回复、或直发已可见时立即释放同步中，不压住停止入口", async () => {
+  const source = await loadHarnessAppSource();
+  const ctx = rawVm.createContext({ confirmAction: async () => false, api: async () => ({}) });
+  rawVm.runInContext(source.moduleText("features/composer/send-state.js"), ctx);
+
+  // 1) 新建会话尚未切入或目标会话未加载且尚无回复：继续显示“同步中…”
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-t1" }, {
+    creating: true, selectedId: null, thread: null, turns: new Map(), active: false,
+  }), false);
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-t1" }, {
+    creating: false, selectedId: "antigravity-1", thread: null, turns: new Map(), active: false,
+  }), false);
+
+  // 2) AGY 已有“思考中”（reasoning）或回复（agentMessage）到达：即便 thread 尚未读完，也立即满足同步
+  const thinkingTurns = new Map([["agy-t1", {
+    id: "agy-t1", status: "inProgress",
+    items: [{ id: "u1", type: "userMessage", clientId: "c1" }, { id: "r1", type: "reasoning", summary: ["思考中"] }],
+  }]]);
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-t1", clientUserMessageId: "c1" }, {
+    creating: false, selectedId: "antigravity-1", thread: null, turns: thinkingTurns, active: true,
+  }), true, "AGY 已进入思考中且已处于执行态（可显示停止按钮）时不得继续停留同步中");
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-t1", clientUserMessageId: "c1" }, {
+    creating: false, selectedId: "antigravity-1", thread: null, turns: thinkingTurns, active: false,
+  }), false, "新建会话 thread 尚未加载且非执行态时不得提前释放为无响应的假发送按钮");
+
+  // 2b) 指定明确 turnId 尚未到达时，不能误匹配尚未收敛的旧 inProgress 轮次
+  const staleRunningTurns = new Map([["agy-prev-running", {
+    id: "agy-prev-running", status: "inProgress",
+    items: [{ id: "u-prev", type: "userMessage", clientId: "old" }, { id: "r-prev", type: "reasoning", summary: ["旧轮次思考"] }],
+  }]]);
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-new-turn", clientUserMessageId: "new-c" }, {
+    creating: false, selectedId: "antigravity-1", thread: { id: "antigravity-1" }, turns: staleRunningTurns, active: false,
+  }), false, "明确指定 turnId 时不得误匹配其他旧 inProgress 轮次");
+
+  // 3) 旧的已完成历史轮次不能误判为本次发送已同步
+  const oldTurns = new Map([["agy-t0", {
+    id: "agy-t0", status: "completed",
+    items: [{ id: "u0", type: "userMessage", clientId: "old" }, { id: "a0", type: "agentMessage", text: "旧回复" }],
+  }]]);
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "antigravity-1", turnId: "agy-t1", clientUserMessageId: "c1" }, {
+    creating: false, selectedId: "antigravity-1", thread: { id: "antigravity-1" }, turns: oldTurns, active: false,
+  }), false);
+
+  // 4) 目标会话已加载且处于执行中（需立即开放停止入口）或本次直发已确认入正文：立即满足同步
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "codex-1", turnId: "t2" }, {
+    creating: false, selectedId: "codex-1", thread: { id: "codex-1" }, turns: new Map(), active: true,
+  }), true);
+  assert.equal(ctx.sendSyncSatisfied({ threadId: "claude-1", sendDisplay: { confirmed: true } }, {
+    creating: false, selectedId: "claude-1", thread: { id: "claude-1" }, turns: new Map(), active: false,
+  }), true);
+});
+
+test("新建会话迁移活动归属、已有会话直发立即释放且同步失败不污染成功埋点", async () => {
+  const source = await loadHarnessAppSource();
+  const buildHarness = (overrides = {}) => {
+    const h = sendRecoveryHarness(), c = h.context;
+    const timingEvents = [];
+    const diagnostics = [];
+    const reloadDeferred = deferred();
+    const createSelectDeferred = deferred();
+    let activeNow = false;
+    Object.assign(c, {
+      turns: new Map(),
+      creationBackend: "antigravity",
+      creationInstanceId: "antigravity:local",
+      creationProject: "proj-1",
+      activeBackend: () => c.creating ? c.creationBackend : (c.selectedId?.startsWith("claude") ? "claude" : "antigravity"),
+      activeInstanceId: () => c.creating ? c.creationInstanceId : `${c.activeBackend()}:local`,
+      isClaude: () => c.activeBackend() === "claude",
+      isAntigravity: () => c.activeBackend() === "antigravity",
+      sessionInstanceEnabled: () => true,
+      backendCapability: () => true,
+      isActiveThread: () => activeNow,
+      setActiveNow: v => { activeNow = v; },
+      setBusy: v => { c.busy = v; },
+      setStopping: v => { c.stopping = v; },
+      setSending: v => { c.sending = v; },
+      syncNoticeOwner: () => {},
+      recordDiagnostic: (name, fields) => diagnostics.push({ name, fields }),
+      beginSendTiming: () => ({
+        now: () => 10,
+        setContext: patch => timingEvents.push({ type: "context", ...patch }),
+        markStage: (name, ms) => timingEvents.push({ type: "stage", name, ms }),
+        markAccepted: () => timingEvents.push({ type: "accepted" }),
+        markVisible: () => timingEvents.push({ type: "visible" }),
+        flush: () => timingEvents.push({ type: "flush" }),
+      }),
+      reloadThread: () => { h.reads.push("thread"); return reloadDeferred.promise; },
+      selectCreatedThread: async newId => {
+        c.selectedId = newId;
+        c.creating = false;
+        c.thread = null;
+        c.syncReceiptActivity();
+        c.updateComposer();
+        await createSelectDeferred.promise;
+      },
+      ...overrides,
+    });
+    const origQuery = c.$;
+    c.$ = (selector, root) => selector === "#project-select" ? { value: "proj-1" } : origQuery(selector, root);
+    rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), c);
+    rawVm.runInContext(source.moduleText("features/composer/send-state.js"), c);
+    rawVm.runInContext(sourceSection("function applyQueued", "function con"), c);
+    rawVm.runInContext("function currentSending() { return sending; }", c);
+    Object.assign(c, {
+      setSending: v => { c._sending = v; rawVm.runInContext("sending = _sending;", c); },
+      confirmSendDisplay: (payload, result) => {
+        if (!c._sendRecord || result?.deliveryState !== "accepted") return false;
+        c._sendRecord.confirmed = true;
+        return true;
+      },
+      rememberSendDisplay: payload => {
+        c._sendRecord = { payload, confirmed: false };
+        return c._sendRecord;
+      },
+      renderMessages: () => {},
+      scheduleReload: () => {},
+      reconcileSentMessageDisplays: () => {},
+      queueSnapshotIsVersioned: r => typeof r?.queueEpoch === "string",
+      applyQueueSnapshot: () => true,
+      reloadQueue: async () => {},
+    });
+    return { h, c, timingEvents, diagnostics, reloadDeferred, createSelectDeferred };
+  };
+
+  // A) 新建 AGY 会话：迁移归属到新 threadId，新会话显示同步中，切回空白新建页不串状态，思考到达立即释放
+  {
+    const { h, c, createSelectDeferred } = buildHarness();
+    c.creating = true; c.selectedId = null; c.thread = null;
+    const sendPromise = c.sendMessage();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.actions.length, 1, `应发起 create 请求，实际 notices=${JSON.stringify(h.notices)}`);
+    assert.equal(c.currentSending()?.phase, "sending");
+    h.actions[0].resolve({
+      requestId: h.actions[0].requestId, state: "completed",
+      result: { ok: true, threadId: "antigravity-new", turnId: "agy-t1", deliveryState: "accepted" },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.selectedId, "antigravity-new");
+    assert.equal(c.currentSending()?.phase, "syncing", "新建切入目标会话后应保持同步中而非瞬间失效");
+    assert.equal(c.busy, true);
+
+    // 切回同一项目空白新建页：旧活动已迁移到 antigravity-new，不得串回新建页
+    c.creating = true; c.selectedId = null;
+    c.syncReceiptActivity();
+    assert.equal(c.currentSending(), null, "同步活动已迁移，空白新建页不应误显示同步中");
+
+    // 切回目标会话并收到思考中条目：立即释放同步中，不等慢 history
+    c.creating = false; c.selectedId = "antigravity-new";
+    c.syncReceiptActivity();
+    assert.equal(c.currentSending()?.phase, "syncing");
+    c.turns.set("agy-t1", { id: "agy-t1", status: "inProgress", items: [{ id: "r1", type: "reasoning", summary: ["思考中"] }] });
+    if (c.sendSyncSatisfied(c.currentSending(), { creating: c.creating, selectedId: c.selectedId, thread: c.thread, turns: c.turns, active: true })) {
+      c.currentSending().release();
+    }
+    assert.equal(c.currentSending(), null, "收到思考中条目后应立即释放同步中");
+    assert.equal(c.busy, false);
+    createSelectDeferred.resolve();
+    await sendPromise;
+  }
+
+  // B) AGY 已有会话直发 & Claude 共享会话直发：不锁死等待慢 reloadThread，且 outcome 均为 completed
+  for (const [threadId, extra] of [
+    ["antigravity-old", { turnId: "agy-t2", deliveryState: "accepted" }],
+    ["claude-old", { deliveryState: "accepted", queuedMessages: [], queueEpoch: "ep", queueRevision: 2 }],
+  ]) {
+    const { h, c, timingEvents, reloadDeferred } = buildHarness();
+    c.creating = false; c.selectedId = threadId; c.thread = { id: threadId };
+    c.session.capabilities.queueSendRecovery = true;
+    const sendPromise = c.sendMessage();
+    await new Promise(resolve => setImmediate(resolve));
+    h.actions[0].resolve({
+      requestId: h.actions[0].requestId, state: "completed",
+      result: { ok: true, threadId, clientUserMessageId: h.actions[0].payload.clientUserMessageId, ...extra },
+    });
+    await sendPromise;
+    assert.equal(c.currentSending(), null, `${threadId} 直发已确认可见时应立即释放按钮，不等慢 reloadThread`);
+    assert.equal(c.busy, false);
+    assert.ok(h.reads.includes("thread"), `${threadId} 仍须触发后台 reloadThread 补齐状态`);
+    const outcomes = timingEvents.filter(e => e.type === "context" && e.outcome).map(e => e.outcome);
+    assert.deepEqual(outcomes, ["completed"], `${threadId} 直发埋点结果必须为 completed`);
+    reloadDeferred.resolve();
+  }
+
+  // C) 同步阶段 reloadThread 失败时，不得把已成功的 outcome 覆写为 failed
+  {
+    const { h, c, timingEvents, diagnostics, reloadDeferred } = buildHarness();
+    c.creating = false; c.selectedId = "antigravity-legacy"; c.thread = { id: "antigravity-legacy" };
+    c.session.capabilities.queueSendRecovery = false;
+    c.rememberSendDisplay = () => null;
+    const sendPromise = c.sendMessage();
+    await new Promise(resolve => setImmediate(resolve));
+    h.actions[0].resolve({
+      requestId: h.actions[0].requestId, state: "completed",
+      result: { ok: true, threadId: "antigravity-legacy" },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.currentSending()?.phase, "syncing");
+    reloadDeferred.reject(new Error("后台重读超时"));
+    await sendPromise;
+    assert.equal(c.currentSending(), null);
+    const outcomes = timingEvents.filter(e => e.type === "context" && e.outcome).map(e => e.outcome);
+    assert.deepEqual(outcomes, ["completed"], "同步刷新失败不得覆写发送成功 outcome");
+    assert.ok(diagnostics.some(entry => entry.name === "remote.send.reload" && entry.fields?.phase === "failure"));
+  }
+
+  // D) 源码契约：events.js 收到流式回复/思考条目在 syncing 阶段立即刷新输入区
+  const eventsSource = await readFile(new URL("../assets/harness/features/conversation/events.js", import.meta.url), "utf8");
+  assert.match(eventsSource, /if \(sending\?\.phase === "syncing"\) updateComposer\(\);/);
+});
+
 test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次、按压期延后后台重绘并释放补绘、整行消除右侧死区", async () => {
   const { button: realDomButton } = await import("../assets/harness/ui/dom.js");
   const disk = storage();
