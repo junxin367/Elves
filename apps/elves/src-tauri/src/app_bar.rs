@@ -209,6 +209,91 @@ pub fn install(window: &tauri::Window, title: &str, close_to_tray: bool) -> taur
     Ok(())
 }
 
+unsafe fn gdi_font_face_available(face_name: &str) -> bool {
+    let wide: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hdc = GetDC(null_mut());
+        if hdc.is_null() {
+            return false;
+        }
+        let font = CreateFontW(
+            -13,
+            0,
+            0,
+            0,
+            FW_NORMAL as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide.as_ptr(),
+        );
+        let mut matched = false;
+        if !font.is_null() {
+            let old = SelectObject(hdc, font);
+            let mut actual = [0u16; LF_FACESIZE as usize];
+            let actual_len = GetTextFaceW(hdc, actual.len() as i32, actual.as_mut_ptr()) as usize;
+            SelectObject(hdc, old);
+            DeleteObject(font);
+            if actual_len > 0 {
+                let slice = &actual[..actual_len.min(actual.len())];
+                let trimmed = slice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map_or(slice, |pos| &slice[..pos]);
+                matched = String::from_utf16_lossy(trimmed).eq_ignore_ascii_case(face_name);
+            }
+        }
+        ReleaseDC(null_mut(), hdc);
+        matched
+    }
+}
+
+/// 顶栏与自绘菜单共用的 Win32 GDI 中英文 UI 字体解析：
+/// 用户反馈实际自绘菜单中文明显偏大且与 HTML 效果稿比例不符——原因在于 Win32 GDI 使用纯英文字体
+/// `Segoe UI` 绘制中文时会触发注册表 `FontLink (MSYH.TTC, Microsoft YaHei UI, 128, 96)` 缩放，
+/// 在 96 DPI 下把 `-13` 汉字放大为等价 `16px` 微软雅黑（`-11` 放大为 `13px`），且在 125%/150% DPI 下同样失真。
+/// 此处优先选用原生内置简中与 Segoe 风格拉丁字形的 `Microsoft YaHei UI`（字号严格线性递增、与浏览器 DirectWrite 13px/11px 一致），
+/// 缺失时依次回退系统 `SPI_GETNONCLIENTMETRICS.lfMenuFont` 与 `Segoe UI`；须与 `app_menu.rs` 同步核对。
+pub(crate) fn ui_font_face() -> windows_sys::core::PCWSTR {
+    static FACE: OnceLock<Vec<u16>> = OnceLock::new();
+    FACE.get_or_init(|| unsafe {
+        if gdi_font_face_available("Microsoft YaHei UI") {
+            return "Microsoft YaHei UI\0".encode_utf16().collect();
+        }
+        let mut ncm = NONCLIENTMETRICSW {
+            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        if SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            ncm.cbSize,
+            std::ptr::from_mut(&mut ncm).cast(),
+            0,
+        ) != 0
+        {
+            let len = ncm
+                .lfMenuFont
+                .lfFaceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(ncm.lfMenuFont.lfFaceName.len());
+            if len > 0 {
+                let mut wide = Vec::with_capacity(len + 1);
+                wide.extend_from_slice(&ncm.lfMenuFont.lfFaceName[..len]);
+                wide.push(0);
+                return wide;
+            }
+        }
+        "Segoe UI\0".encode_utf16().collect()
+    })
+    .as_ptr()
+}
+
 pub fn resize(window: &tauri::Window, width: u32, height: u32, scale: f64) -> tauri::Result<()> {
     let parent = window.hwnd()?.0 as HWND;
     ensure_ui_thread(parent)?;
@@ -233,7 +318,7 @@ pub fn resize(window: &tauri::Window, width: u32, height: u32, scale: f64) -> ta
                 0,
                 CLEARTYPE_QUALITY as u32,
                 0,
-                windows_sys::core::w!("Segoe UI"),
+                ui_font_face(),
             );
             if font.is_null() {
                 return Err(native_error("无法创建应用顶栏字体"));

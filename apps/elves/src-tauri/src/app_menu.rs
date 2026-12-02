@@ -500,8 +500,11 @@ pub fn show_popup(
 
     let scale = window.scale_factor()?;
     let palette = MenuPalette::from_titlebar(&theme);
-    let font_regular = create_font(13.0, scale, windows_sys::core::w!("Segoe UI"));
-    let font_small = create_font(11.0, scale, windows_sys::core::w!("Segoe UI"));
+    // 复用 app_bar::ui_font_face()（优先 Microsoft YaHei UI，回退系统 lfMenuFont / Segoe UI），
+    // 避免 Win32 GDI 使用 Segoe UI 绘制中文时因 FontLink (128, 96) 把 13px 汉字放大成 16px、11px 放大成 13px。
+    let ui_face = crate::app_bar::ui_font_face();
+    let font_regular = create_font(13.0, scale, ui_face);
+    let font_small = create_font(11.0, scale, ui_face);
     let font_mono = create_font(11.5, scale, windows_sys::core::w!("Consolas"));
 
     let strip_btn_text_w = spec
@@ -1447,5 +1450,38 @@ mod tests {
         assert!(dark.dark);
         assert!(light.bg[0] > 240 && light.fg[0] < 40);
         assert!(dark.bg[0] < 60 && dark.fg[0] > 220);
+    }
+
+    #[test]
+    fn ui_font_avoids_gdi_fontlink_cjk_inflation_at_menu_sizes() {
+        let ui_face = crate::app_bar::ui_font_face();
+        assert!(!ui_face.is_null());
+        let font_11 = create_font(11.0, 1.0, ui_face);
+        let font_12 = create_font(12.0, 1.0, ui_face);
+        let font_13 = create_font(13.0, 1.0, ui_face);
+        assert!(!font_11.is_null() && !font_12.is_null() && !font_13.is_null());
+        unsafe {
+            let w11 = measure_text_width(font_11, "打开");
+            let w12 = measure_text_width(font_12, "打开");
+            let w13 = measure_text_width(font_13, "打开");
+            let tail11 = measure_text_width(font_11, "仅本次");
+            let tail13 = measure_text_width(font_13, "仅本次");
+            DeleteObject(font_11);
+            DeleteObject(font_12);
+            DeleteObject(font_13);
+
+            assert!(
+                w11 > 0 && w11 < w12 && w12 < w13,
+                "11/12/13px 中文字体宽度应严格单调递增，实际 w11={w11}, w12={w12}, w13={w13}"
+            );
+            assert!(
+                w13 <= 28,
+                "13px 菜单主文字 2 个汉字宽应接近 26px（13px/字），不得触发 Segoe UI FontLink 放大至 32px（16px/字），实际 w13={w13}"
+            );
+            assert!(
+                tail11 < tail13,
+                "11px 尾部提示文字应明显小于 13px 主菜单文字，实际 tail11={tail11}, tail13={tail13}"
+            );
+        }
     }
 }
