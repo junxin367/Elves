@@ -19,7 +19,7 @@ export function isElvesClient() {
 
 let disposeNavigation = null;
 let chooseNavigation = null;
-export function showConversationPage() { chooseNavigation?.("conversation"); }
+export function showConversationPage(options) { return chooseNavigation ? chooseNavigation("conversation", options) : true; }
 export function disposeMainNavigation() {
   disposeNavigation?.();
   disposeNavigation = null;
@@ -57,7 +57,9 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   });
   const controls = new Map();
   const canChoose = id => id === "conversation" || id === "settings" || items.some(item => item.id === id);
-  const choose = id => {
+  let leaveGuardEpoch = 0;
+  let pendingLeave = null;
+  const performChoose = id => {
     if (current === id || !canChoose(id)) return;
     closePopup();
     if (current === "settings") {
@@ -114,6 +116,38 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       remoteAccessPage.setAttribute("aria-label", "远程会话");
       disposeRemoteAccess = openRemoteAccess?.(remoteAccessPage) || null;
     }
+  };
+  // 定时任务二级表单页存在未保存改动时，切换左侧主导航先确认再离开；无守卫或同步放行时保持同步切页。
+  // 确认框打开期间若收到重复/并发切页请求，复用同一挂起确认并更新待切目标，避免第二次 confirmAction 冲掉当前弹窗。
+  const choose = (id, { skipConfirm = false } = {}) => {
+    if (current === id) return true;
+    if (!canChoose(id)) return false;
+    if (!skipConfirm && current === "scheduled" && typeof disposeScheduled?.confirmLeave === "function") {
+      if (pendingLeave) {
+        pendingLeave.targetId = id;
+        return pendingLeave.promise;
+      }
+      const guard = disposeScheduled.confirmLeave();
+      if (guard === false) return false;
+      if (guard && typeof guard.then === "function") {
+        const epoch = ++leaveGuardEpoch;
+        const entry = { targetId: id, promise: null };
+        entry.promise = Promise.resolve(guard).then(confirmed => {
+          if (pendingLeave === entry) pendingLeave = null;
+          if (confirmed && epoch === leaveGuardEpoch && current === "scheduled") {
+            performChoose(entry.targetId);
+            return true;
+          }
+          return false;
+        });
+        pendingLeave = entry;
+        return entry.promise;
+      }
+    }
+    pendingLeave = null;
+    ++leaveGuardEpoch;
+    performChoose(id);
+    return true;
   };
   for (const item of items) {
     const control = button("", item.label, () => choose(item.id), "main-navigation-button");
@@ -191,6 +225,8 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   workspace.before(shell);
   shell.append(navigation, workspace, scheduledPage, remoteAccessPage, settingsPage);
   disposeNavigation = () => {
+    pendingLeave = null;
+    ++leaveGuardEpoch;
     mobileMedia.removeEventListener("change", syncMobileNavigation);
     footer.remove();
     disposeSettings?.();

@@ -5191,12 +5191,13 @@ async fn read(
             | "backgroundTasks" | "backgroundTaskRecords" | "backgroundTaskDetail"
             | "harnessDiagnostics"
             | "scheduledTasks"
+            | "scheduledTaskPreview"
             | "scheduledMessages"
             | "scheduledMessage"
     ) {
         return Err(ApiError::new(404, "不支持的读取操作"));
     }
-    if action == "scheduledTasks" && !state.desktop {
+    if matches!(action.as_str(), "scheduledTasks" | "scheduledTaskPreview") && !state.desktop {
         return Err(ApiError::new(403, "定时任务仅可在 Elves 本机工作区使用"));
     }
     if action == "harnessDiagnostics" && !state.desktop {
@@ -5249,6 +5250,19 @@ async fn read(
         let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
             .await
             .map_err(|_| ApiError::new(503, "定时任务数据处理暂时失败，请重试读取"))??;
+        authorization.check().await.map_err(authorization_error)?;
+        return Ok(response);
+    }
+    if action == "scheduledTaskPreview" {
+        let value = state
+            .controller
+            .scheduled_tasks
+            .preview_schedule(&payload)
+            .await?;
+        let gzip = accepts_gzip(&headers);
+        let response = tokio::task::spawn_blocking(move || read_json_response(value, gzip))
+            .await
+            .map_err(|_| ApiError::new(503, "定时任务计划预览处理暂时失败，请重试"))??;
         authorization.check().await.map_err(authorization_error)?;
         return Ok(response);
     }

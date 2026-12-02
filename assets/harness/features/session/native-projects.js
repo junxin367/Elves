@@ -31,7 +31,8 @@ export function openPendingNativeProject() {
       if (!sidebar?.projects?.some(project => project.id === pending.projectId)) {
         throw new Error("所选文件夹尚未出现在项目列表，请刷新后重试。");
       }
-      showConversationPage();
+      if (await showConversationPage() === false) return;
+      if (!current()) return;
       showWelcome({ startNew: false });
       const selected = startNewChat(pending.projectId);
       navigation = selectionVersion;

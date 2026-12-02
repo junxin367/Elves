@@ -22,8 +22,15 @@ function openNotificationThread(threadId) {
     pendingNotificationOpen = threadId;
     return;
   }
-  // 通知跳转需要显示目标会话，不能在已改为独立页面的设置后面切换。
-  showConversationPage();
+  // 通知跳转需要显示目标会话，不能在已改为独立页面的设置后面切换；若定时任务页有未保存改动则等待确认。
+  const switched = showConversationPage();
+  if (switched === false) return;
+  if (switched && typeof switched.then === "function") {
+    void switched.then(ok => {
+      if (ok !== false) void selectThread(threadId).catch(error => notice(`无法打开通知关联的会话：${error.message}`, true));
+    });
+    return;
+  }
   void selectThread(threadId).catch(error => notice(`无法打开通知关联的会话：${error.message}`, true));
 }
 export function drainPendingNotificationOpen() {

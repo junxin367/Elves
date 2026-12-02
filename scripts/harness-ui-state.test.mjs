@@ -32877,11 +32877,13 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [buttonSrc, inputSrc, stateBlockSrc, switchSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+  const [buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
@@ -32899,7 +32901,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   let taskReadCalls = 0;
   const schDoc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
   const schCtx = rawVm.createContext({
-    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error,
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
     setTimeout, clearTimeout,
     document: schDoc,
     window: {
@@ -32909,8 +32911,11 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     },
     element: el, button: btn, icon: n => el("span", "ui-icon", n),
     confirmAction: async () => true, notice() {},
+    sidebar: { projects: [] },
+    selectThread: () => {},
+    showConversationPage: () => {},
     createDateTimePicker: () => el("input", "ui-datetime"),
-    setDateTimeValue() {}, closeDateTimePicker() {},
+    setDateTimeValue() {}, setDateTimeInvalid() {}, setDateTimePresets() {}, closeDateTimePicker() {},
     formatUnifiedDateTime: () => "2026-12-02 12:00",
     formatDateTimeLocalInput: () => "2026-12-02T12:00",
     sessionInstanceEnabled: () => true,
@@ -32919,7 +32924,6 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
       { id: "claude:wsl", backend: "claude", label: "Claude", ready: true },
     ],
     loadSessionInstances: async () => {},
-    action: async () => ({}),
     api: (path, payload) => {
       if (path === "/api/read/scheduledTasks") {
         taskReadCalls += 1;
@@ -32933,14 +32937,14 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
       return Promise.resolve({});
     },
   });
-  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
   const schRoot = el("div");
   schDoc.body.append(schRoot);
   const disposeSch = schCtx.mountScheduledTasksPage(schRoot);
   await new Promise(resolve => setImmediate(resolve));
   const skelRows = schRoot.querySelectorAll(".scheduled-row-skeleton");
   assert.equal(skelRows.length, 3, "定时任务冷启动应渲染 3 张纯骨架卡");
-  assert.equal(skelRows[0].querySelector(".scheduled-row-actions").children.length, 4, "骨架操作区应与真实 4 个图标按钮对齐");
+  assert.equal(skelRows[0].querySelector(".scheduled-row-actions").children.length, 4, "骨架操作区应与真实 4 个主操作控件对齐");
   resolveTasks1({ tasks: [] });
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(schRoot.querySelector(".scheduled-empty"), "空列表加载完成后应渲染空状态块");
@@ -33237,4 +33241,462 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
   assert.match(shellSrc, /suppressHistoryBeforeInputUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
   assert.match(shellSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
   assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
+});
+
+test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引导、方案 B 二级表单页、6 模式计划与 5 次运行记录", async () => {
+  const { default: rawVm } = await import("node:vm");
+  const stripModule = text => text
+    .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?function|const|let|var|class)/gm, "");
+
+  class DomNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = String(tag || "div").toLowerCase();
+      this.tagName = this.tag.toUpperCase();
+      this.nodeType = 1;
+      this.id = "";
+      this.name = "";
+      this.type = "";
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.hidden = false;
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.title = "";
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.childNodes = [];
+      this.parentElement = null;
+      this.isConnected = false;
+      this._className = String(className || "");
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this._className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this._className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this._className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this._className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const has = this.classList.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(n); else this.classList.remove(n);
+          return next;
+        },
+        contains: n => this._className.split(/\s+/).includes(n),
+      };
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v || ""); }
+    get textContent() {
+      if (this.childNodes.length) return this.childNodes.map(c => c.textContent || "").join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+      this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : [];
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (n.parentElement) {
+          n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+          n.parentElement.childNodes = n.parentElement.childNodes.filter(c => c !== n);
+        }
+        n.parentElement = this;
+        this.childNodes.push(n);
+        if (n.nodeType === 1) { this.children.push(n); n.setConnected?.(this.isConnected); }
+      }
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); }
+      this.children = []; this.childNodes = []; this._text = "";
+      this.append(...items);
+    }
+    insertBefore(item, before) {
+      const idx = this.childNodes.indexOf(before);
+      if (idx < 0) { this.append(item); return item; }
+      if (item.parentElement) {
+        item.parentElement.children = item.parentElement.children.filter(c => c !== item);
+        item.parentElement.childNodes = item.parentElement.childNodes.filter(c => c !== item);
+      }
+      item.parentElement = this;
+      this.childNodes.splice(idx, 0, item);
+      if (item.nodeType === 1) { this.children = this.childNodes.filter(c => c.nodeType === 1); item.setConnected?.(this.isConnected); }
+      return item;
+    }
+    before(item) { this.parentElement?.insertBefore(item, this); }
+    prepend(...items) {
+      const first = this.childNodes[0] || null;
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (first) this.insertBefore(n, first); else this.append(n);
+      }
+    }
+    removeChild(item) {
+      this.children = this.children.filter(c => c !== item);
+      this.childNodes = this.childNodes.filter(c => c !== item);
+      if (item) { item.parentElement = null; item.setConnected?.(false); }
+    }
+    remove() { this.parentElement?.removeChild(this); }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+      if (event.type === "change") this.onchange?.(event);
+      if (event.type === "input") this.oninput?.(event);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(target) { return this === target || this.children.some(c => c.contains?.(target)); }
+    closest() { return null; }
+    focus() {}
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 600, right: 320, bottom: 600 }; }
+    click() {
+      if (this.disabled) return;
+      this.onclick?.({ preventDefault() {} });
+      for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const visit = n => { for (const c of n.children || []) { out.push(c); visit(c); } };
+      visit(this);
+      return out.filter(node => selector.split(",").some(part => {
+        const p = part.trim();
+        if (p.startsWith(".")) return node.classList.contains(p.slice(1));
+        if (p.startsWith("#")) return node.id === p.slice(1);
+        return node.tag === p;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const el = (tag, className = "", text = "") => new DomNode(tag, className, text);
+  const btn = (text, label, action, className = "") => {
+    const n = el("button", className, text);
+    n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
+    return n;
+  };
+  const [buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/segmented.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  const now = Date.now();
+  const initialTasks = [
+    {
+      id: "task-cron",
+      name: "工作日 CI 巡检",
+      prompt: "检查昨晚全部流水线状态\n第二行详细排查失败日志\n" + "补充说明".repeat(45),
+      backend: "codex",
+      instanceId: "codex:local",
+      model: "gpt-6.1-sol",
+      reasoningEffort: "high",
+      projectId: "proj-elves",
+      schedule: { kind: "cron", cron: "30 9 * * 1-5", timezone: "Asia/Shanghai" },
+      enabled: true,
+      status: "active",
+      nextRunAtMs: now + 3_600_000,
+      lastRunAtMs: now - 1_800_000,
+      lastRunStatus: "success",
+      lastThreadId: "thread-ci-1",
+      recentRuns: [
+        { atMs: now - 1_800_000, source: "scheduled", status: "success", threadId: "thread-ci-1", error: null },
+        { atMs: now - 86_400_000, source: "manual", status: "failed", threadId: "thread-ci-0", error: "上游超时" },
+      ],
+    },
+    {
+      id: "task-interval",
+      name: "每 2 小时错误监控",
+      prompt: "检查服务健康指标",
+      backend: "claude",
+      instanceId: "claude:wsl",
+      model: "claude-sonnet",
+      reasoningEffort: "medium",
+      projectId: "proj-elves",
+      schedule: { kind: "interval", startAtMs: now - 7_200_000, intervalMinutes: 120, timezone: "Asia/Shanghai" },
+      enabled: true,
+      status: "error",
+      nextRunAtMs: now + 1_800_000,
+      lastRunAtMs: now - 600_000,
+      lastRunStatus: "failed",
+      lastError: "接口响应 503",
+      lastThreadId: "thread-mon-2",
+      recentRuns: [],
+    },
+    {
+      id: "task-expired-once",
+      name: "昨日发布回顾",
+      prompt: "整理昨日发版报告",
+      backend: "codex",
+      instanceId: "codex:local",
+      model: "gpt-6.1-sol",
+      reasoningEffort: "",
+      projectId: null,
+      schedule: { kind: "once", startAtMs: now - 3_600_000, timezone: "Asia/Shanghai" },
+      enabled: false,
+      status: "completed",
+      nextRunAtMs: null,
+      lastRunAtMs: now - 3_500_000,
+      lastRunStatus: "success",
+      lastThreadId: "thread-rel-3",
+      recentRuns: [],
+    },
+  ];
+
+  const apiCalls = [];
+  const selectedThreads = [];
+  let showedConversation = 0;
+  let confirmResponses = [false, true];
+  const localInputFormat = ts => {
+    const d = new Date(ts);
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  let currentTasks = initialTasks;
+  const winListeners = new Map();
+  let confirmCalls = 0;
+
+  const doc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const ctx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: {
+      innerWidth: 1280, innerHeight: 800,
+      addEventListener: (k, fn) => { if (!winListeners.has(k)) winListeners.set(k, new Set()); winListeners.get(k).add(fn); },
+      removeEventListener: (k, fn) => winListeners.get(k)?.delete(fn),
+    },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => { confirmCalls += 1; return confirmResponses.shift() ?? true; },
+    notice() {},
+    sidebar: { projects: [{ id: "proj-elves", name: "Elves 仓库", roots: ["E:/code/Elves"] }] },
+    selectThread: id => selectedThreads.push(id),
+    showConversationPage: () => { showedConversation += 1; return true; },
+    createDateTimePicker: ({ id }) => {
+      const node = el("input", "ui-datetime");
+      if (id) node.id = id;
+      return node;
+    },
+    setDateTimeValue: (node, value) => { node.value = value; node.valueMs = Date.parse(value) || 0; },
+    setDateTimeInvalid: (node, invalid) => { if (invalid) node.setAttribute("aria-invalid", "true"); else node.removeAttribute("aria-invalid"); },
+    setDateTimePresets() {},
+    closeDateTimePicker() {},
+    formatUnifiedDateTime: ts => ts ? `T:${ts}` : "未安排",
+    formatDateTimeLocalInput: localInputFormat,
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [
+      { id: "codex:local", backend: "codex", label: "Codex 本机", ready: true },
+      { id: "claude:wsl", backend: "claude", label: "Claude WSL", ready: true },
+    ],
+    loadSessionInstances: async () => {},
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload });
+      if (path === "/api/read/scheduledTasks") return { ok: true, tasks: currentTasks };
+      if (path === "/api/read/models") {
+        return {
+          data: payload.instanceId === "claude:wsl"
+            ? [{ id: "claude-sonnet", displayName: "Claude Sonnet", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }]
+            : [{ id: "gpt-6.1-sol", displayName: "GPT 6.1 Sol", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+        };
+      }
+      if (path === "/api/read/scheduledTaskPreview") {
+        return { ok: true, valid: true, timezone: "Asia/Shanghai", nextRunsMs: [now + 600_000, now + 1_200_000, now + 1_800_000] };
+      }
+      return { ok: true };
+    },
+  });
+  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), ctx);
+
+  const root = el("div");
+  doc.body.append(root);
+  const dispose = ctx.mountScheduledTasksPage(root);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 1) 列表渲染 3 张卡片 + 状态分段过滤 + 无匹配清除筛选
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 3);
+  const statusTabs = root.querySelectorAll(".ui-segmented-item");
+  statusTabs.find(item => item.dataset.segmentedValue === "error").click();
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 1, "异常筛选应只保留 1 条异常任务");
+  const searchEl = root.querySelector("#scheduled-search");
+  searchEl.value = "不存在关键词";
+  searchEl.dispatchEvent(new Event("input"));
+  assert.ok(root.querySelector(".scheduled-no-results"), "筛选无结果时应展示无匹配状态块而非空列表");
+  root.querySelector(".scheduled-no-results").querySelector("button").click();
+  assert.equal(root.querySelectorAll(".scheduled-row").length, 3, "点击清除筛选应恢复全部任务");
+
+  // 1.5) running -> active 状态转换时 is-pulse 必须被正确清理（不被 setBadgeVariant 永久残留）
+  currentTasks = initialTasks.map((t, idx) => idx === 0 ? { ...t, status: "running" } : t);
+  for (const fn of winListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  const firstBadge = root.querySelectorAll(".scheduled-row")[0].querySelector(".scheduled-status-badge");
+  assert.equal(firstBadge.classList.contains("is-pulse"), true, "执行中状态徽章应带脉动类");
+  currentTasks = initialTasks;
+  for (const fn of winListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(firstBadge.classList.contains("is-pulse"), false, "离开执行中状态后必须移除脉动类");
+
+  // 2) 长提示词展开/收起 + 上次会话直达 + 按钮均使用合规 variant=text 而非不存在的 ghost
+  const firstRow = root.querySelectorAll(".scheduled-row")[0];
+  const promptToggle = firstRow.querySelector(".scheduled-prompt-toggle");
+  assert.equal(promptToggle.hidden, false, "长多行提示词应提供展开按钮");
+  promptToggle.click();
+  assert.equal(firstRow.querySelector(".scheduled-row-prompt").classList.contains("is-expanded"), true);
+  const sessionBtn = firstRow.querySelector(".scheduled-session-btn");
+  assert.equal(sessionBtn.classList.contains("ui-button--text"), true, "上次会话按钮须使用合规 text 变体");
+  sessionBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(showedConversation, 1);
+  assert.deepEqual(selectedThreads, ["thread-ci-1"]);
+
+  // 3) 对已过期一次性任务点击 Switch 启用 -> 复位 Switch 并进入二级编辑页提示重设未来时间；
+  //    且切到 interval 模式时绝不泄露原 once 的过去时间戳，面包屑 h2 不嵌套在 button 内
+  root.scrollTop = 240;
+  const expiredRow = root.querySelectorAll(".scheduled-row")[2];
+  const expiredSwitch = expiredRow.querySelector(".scheduled-row-switch");
+  expiredSwitch.checked = true;
+  expiredSwitch.dispatchEvent(new Event("change"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(expiredSwitch.checked, false, "过期一次性任务不得直接打开开关");
+  assert.equal(root.querySelector(".scheduled-list-view").hidden, true, "方案 B 应隐藏列表页并进入二级表单页");
+  assert.equal(root.querySelector(".scheduled-editor").hidden, false);
+  assert.equal(root.scrollTop, 0, "进入二级表单页应滚回顶部");
+  assert.equal(apiCalls.some(c => c.path === "/api/action/toggleScheduledTask"), false);
+  assert.equal(
+    root.querySelector(".scheduled-breadcrumb-back").contains(root.querySelector(".scheduled-breadcrumb-current")),
+    false,
+    "面包屑当前页 h2 不得嵌套在返回 button 内部"
+  );
+  const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
+  modeTabs.find(t => t.dataset.segmentedValue === "interval").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const expiredToIntervalPreview = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+  assert.ok(expiredToIntervalPreview.payload.schedule.startAtMs > now, "过期 once 切 interval 不得偷换回旧 once 的过去时间戳");
+
+  // 切回 once 保持未改动返回（先复位为 dirty=true 会消耗一次 confirm，这里先强制取消再确认或直接切回）
+  modeTabs.find(t => t.dataset.segmentedValue === "once").click();
+  await new Promise(resolve => setImmediate(resolve));
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector(".scheduled-list-view").hidden, false);
+  assert.equal(root.scrollTop, 240, "返回列表应恢复原滚动位置");
+
+  // 4) 编辑 Cron 任务回显工作日模式、切到 Cron 自动同步表达式 + 展示 2 条 recentRuns + 脏表单退出确认守卫
+  firstRow.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"), "true", "30 9 * * 1-5 应回显为工作日模式");
+  assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
+  assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
+  modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
+  assert.equal(root.querySelector("#scheduled-cron").value, "30 9 * * 1-5", "从工作日切到自定义 Cron 应自动同步等效表达式");
+  modeTabs.find(t => t.dataset.segmentedValue === "weekday").click();
+
+  // 触发脏状态：取消确认时留在编辑页，确认后允许离开
+  const nameInput = root.querySelector("#scheduled-name");
+  nameInput.value = "修改后的任务名";
+  nameInput.dispatchEvent(new Event("input"));
+  assert.equal(await dispose.confirmLeave(), false, "用户取消放弃更改时导航守卫应阻止离开");
+  assert.equal(confirmCalls, 1);
+  assert.equal(await dispose.confirmLeave(), true, "用户确认放弃更改时导航守卫应放行");
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 5) 编辑自定义间隔任务不降级为 once，预览携带 taskId，保留原 startAtMs 锚点且显式清空 projectId 时传空串
+  const intervalRow = root.querySelectorAll(".scheduled-row")[1];
+  intervalRow.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "interval").getAttribute("aria-selected"), "true", "自定义 120 分钟间隔编辑时不得降级为 once");
+  assert.equal(root.querySelector("#scheduled-interval-value").value, "2");
+  assert.equal(root.querySelector("#scheduled-interval-unit").value, "hours");
+  const intervalPreviewCall = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+  assert.equal(intervalPreviewCall.payload.taskId, "task-interval", "编辑态计划预览须携带 taskId 以复用既有任务锚点校验");
+  root.querySelector("#scheduled-project").value = "";
+  root.querySelector(".scheduled-editor-actions").querySelector(".primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const updateCall = apiCalls.find(c => c.path === "/api/action/updateScheduledTask");
+  assert.ok(updateCall, "编辑间隔任务应成功提交 updateScheduledTask");
+  assert.equal(updateCall.payload.task.projectId, "", "切换回独立工作区应显式传空串清空 projectId");
+  assert.equal(updateCall.payload.task.schedule.kind, "interval");
+  assert.equal(updateCall.payload.task.schedule.intervalMinutes, 120);
+  assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
+
+  // 6) CSS 契约：不再使用 order:-1 或 #scheduled-model 240px，且使用复合选择器避免被后置 .ui-* 覆盖
+  assert.doesNotMatch(styleCss, /\.scheduled-editor\{[^}]*order\s*:\s*-1/, "二级表单页不再使用 order:-1 列表上方挤压布局");
+  assert.doesNotMatch(styleCss, /#scheduled-model\{[^}]*240/, "执行目标 2×2 网格不再保留割裂的 240px 模型定宽");
+  assert.match(styleCss, /\.ui-segmented\.scheduled-mode-segmented\{[^}]*display:grid/, "6 模式分段须提升特指度覆盖后置 .ui-segmented");
+  assert.match(styleCss, /\.ui-input\.scheduled-cron-input\{[^}]*font-family:ui-monospace/, "Cron 输入框须提升特指度保留等宽字体");
+  assert.match(styleCss, /\.text-button\.scheduled-prompt-toggle\{[^}]*padding:0/, "展开提示按钮须提升特指度对齐左侧正文");
+  assert.match(styleCss, /\.ui-button\.scheduled-retry-btn\{[^}]*color:var\(--danger\)/, "错误重试按钮须保留危险语义色");
+  dispose();
+
+  // 7) main-navigation.js 确认弹窗重入：挂起确认期间再次切页仅更新目标且不破坏原弹窗确认
+  let resolveLeave;
+  let leaveCalls = 0;
+  const navWithGuard = await (async () => {
+    const media = { matches: false, addEventListener() {}, removeEventListener() {} };
+    const host = el("div");
+    const ws = el("div"); ws.id = "workspace";
+    const sidebarEl = el("aside"); sidebarEl.id = "session-sidebar"; ws.append(sidebarEl);
+    host.append(ws);
+    const navCtx = rawVm.createContext({
+      document: { activeElement: null },
+      requestAnimationFrame: cb => cb(),
+      element: el, button: btn, icon: n => el("span", "ui-icon", n),
+      closePopup() {}, openPopup() {}, togglePopup() {},
+      session: { transport: "desktop", capabilities: { desktopRemoteAccess: true } },
+      isAndroidContainer: () => false,
+      matchMedia: () => media,
+      __ELVES_CLIENT__: { open() {} },
+      workspace: ws,
+      openSettings: () => () => {},
+      openRemoteAccess: () => () => {},
+      openScheduledTasks: () => {
+        const d = () => {};
+        d.confirmLeave = () => {
+          leaveCalls += 1;
+          return new Promise(resolve => { resolveLeave = resolve; });
+        };
+        return d;
+      },
+      logout() {},
+    });
+    const navSrc = await readFile(new URL("../assets/harness/features/main-navigation.js", import.meta.url), "utf8");
+    rawVm.runInContext(stripModule(navSrc) + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout });", navCtx);
+    return navCtx.nav;
+  })();
+  navWithGuard.choose("scheduled");
+  const p1 = navWithGuard.choose("settings");
+  const p2 = navWithGuard.choose("remoteAccess");
+  assert.equal(leaveCalls, 1, "挂起确认框期间重入 choose 不得重复弹出第二个确认框");
+  assert.equal(p1, p2, "重入应复用同一挂起确认 Promise");
+  resolveLeave(true);
+  assert.equal(await p1, true);
+  assert.equal(navWithGuard.remoteAccessPage.hidden, false, "确认后应切换到最后点击的目标页");
 });

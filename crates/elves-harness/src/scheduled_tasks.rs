@@ -4,12 +4,12 @@
 //! 这样 Codex 与 Claude 共用同一套 UI 和任务生命周期，同时仍由各自实例
 //! 的原生目录、权限和执行适配器负责实际派发。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use chrono::{Datelike, TimeZone, Timelike, Utc};
+use chrono::{Datelike, LocalResult, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +22,24 @@ const MAX_TASKS: usize = 256;
 const MAX_NAME_BYTES: usize = 160;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const MAX_CRON_BYTES: usize = 128;
-const MAX_SCHEDULE_MINUTES: u64 = 366 * 24 * 60;
+// 最长向后搜索 8 年（覆盖闰年 2 月 29 日与世纪非闰年跨度），按本地日历天迭代毫秒级完成。
+const MAX_CRON_SEARCH_DAYS: usize = 8 * 366;
+// 限制起始时间不晚于 2100-01-01T00:00:00Z，防止 u64::MAX 饱和重复预览及 JS Date 溢出。
+const MAX_START_AT_MS: u64 = 4_102_444_800_000;
+// 用户确认保留最近 5 次运行记录（向后兼容旧版存储文件），供二级编辑页回看并直达历史会话。
+const MAX_RECENT_RUNS: usize = 5;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScheduledTaskRunRecord {
+    pub(crate) at_ms: u64,
+    pub(crate) source: String,
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) thread_id: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,11 +67,15 @@ pub(crate) struct ScheduledTask {
     pub(crate) last_error: Option<String>,
     #[serde(default)]
     pub(crate) last_thread_id: Option<String>,
+    #[serde(default)]
+    pub(crate) recent_runs: Vec<ScheduledTaskRunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prior_status: Option<String>,
     pub(crate) created_at_ms: u64,
     pub(crate) updated_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Schedule {
     pub(crate) kind: String,
@@ -78,6 +99,8 @@ struct Stored {
 struct State {
     stored: Stored,
     load_failed: bool,
+    // 每次运行分配唯一代际令牌，确保只有当前在途运行能回写终态，彻底杜绝双重记账或并发误杀。
+    active_runs: HashMap<String, Uuid>,
 }
 
 pub(crate) struct ScheduledTasks {
@@ -88,7 +111,7 @@ pub(crate) struct ScheduledTasks {
 impl ScheduledTasks {
     pub(crate) fn new(directory: &Path) -> anyhow::Result<Self> {
         let path = directory.join("harness-scheduled-tasks.json");
-        let (stored, load_failed) = match std::fs::read(&path) {
+        let (mut stored, load_failed) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Stored>(&bytes) {
                 Ok(mut stored) => {
                     stored.tasks.retain(|task| valid_task_id(&task.id));
@@ -107,11 +130,25 @@ impl ScheduledTasks {
                 (Stored::default(), true)
             }
         };
+        if !load_failed {
+            let now = super::now_ms();
+            if recover_interrupted_running_tasks(&mut stored.tasks, now) {
+                if let Some(next_rev) = stored.revision.checked_add(1) {
+                    stored.revision = next_rev;
+                }
+                if let Ok(bytes) = serde_json::to_vec(&stored) {
+                    if let Err(error) = crate::settings::atomic_write(&path, &bytes) {
+                        Self::log_failure(&error);
+                    }
+                }
+            }
+        }
         Ok(Self {
             path,
             state: Mutex::new(State {
                 stored,
                 load_failed,
+                active_runs: HashMap::new(),
             }),
         })
     }
@@ -138,6 +175,67 @@ impl ScheduledTasks {
         }))
     }
 
+    /// 只读计算计划的未来 N 次预计触发时刻，复用与真实调度器完全一致的 Cron/时区解析引擎。
+    /// 编辑态传入可选 taskId 时按既有任务锚点与启用态校验，保证预览与 updateScheduledTask 校验一致。
+    pub(crate) async fn preview_schedule(&self, payload: &Value) -> Result<Value, ApiError> {
+        let schedule_value = payload.get("schedule").unwrap_or(payload).clone();
+        let count = payload["count"]
+            .as_u64()
+            .unwrap_or(3)
+            .clamp(1, 5) as usize;
+        let requested_task_id = payload
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let (existing_schedule, existing_enabled) = if let Some(id) = requested_task_id {
+            let state = self.state.lock().await;
+            if state.load_failed {
+                return Err(ApiError::new(
+                    503,
+                    "定时任务存储暂不可用，请重启 Harness 后重试",
+                ));
+            }
+            match state.stored.tasks.iter().find(|task| task.id == id) {
+                Some(task) => (Some(task.schedule.clone()), Some(task.enabled)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let enabled = payload
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .or(existing_enabled)
+            .unwrap_or(true);
+        let now = super::now_ms();
+        let computed = tokio::task::spawn_blocking(move || {
+            preview_schedule_runs(
+                &schedule_value,
+                existing_schedule.as_ref(),
+                enabled,
+                now,
+                count,
+            )
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "定时任务计划预览暂时失败，请重试"))?;
+        match computed {
+            Ok((timezone, runs)) => Ok(json!({
+                "ok": true,
+                "valid": true,
+                "timezone": timezone,
+                "nextRunsMs": runs,
+            })),
+            Err(error) => Ok(json!({
+                "ok": true,
+                "valid": false,
+                "message": error.message,
+                "nextRunsMs": [],
+            })),
+        }
+    }
+
     pub(crate) async fn action(
         &self,
         controller: &HarnessController,
@@ -160,8 +258,9 @@ impl ScheduledTasks {
             }
             "updateScheduledTask" => {
                 let task_id = task_id(payload)?;
+                let task_payload = payload.get("task").unwrap_or(payload);
                 let now = super::now_ms();
-                let task = {
+                let (candidate, expected_updated_at_ms) = {
                     let state = self.state.lock().await;
                     if state.load_failed {
                         return Err(ApiError::new(
@@ -177,11 +276,22 @@ impl ScheduledTasks {
                         .find(|task| task.id == task_id)
                         .cloned()
                         .ok_or_else(|| ApiError::new(404, "定时任务不存在"))?;
-                    task_from_payload(payload.get("task").unwrap_or(payload), Some(&existing), now)?
+                    if existing.status == "running" {
+                        return Err(
+                            ApiError::new(409, "定时任务正在执行，请等待本次运行结束后再编辑")
+                                .into(),
+                        );
+                    }
+                    let expected = existing.updated_at_ms;
+                    let candidate = task_from_payload(task_payload, Some(&existing), now)?;
+                    (candidate, expected)
                 };
-                self.validate_target(controller, &task, authorization)
+                self.validate_target(controller, &candidate, authorization)
                     .await?;
-                self.replace(task.clone()).await?;
+                // 重新加锁做版本 CAS 校验并用最新时间落库，防止异步 validate_target 期间并发运行/编辑丢失更新。
+                let task = self
+                    .replace_checked(&task_id, task_payload, expected_updated_at_ms)
+                    .await?;
                 controller.publish_event(json!({
                     "method":"remote/scheduledTasksChanged",
                     "params":{"taskId":task.id,"reason":"updated"}
@@ -211,20 +321,32 @@ impl ScheduledTasks {
             }
             "runScheduledTask" => {
                 let task_id = task_id(payload)?;
-                let task = self.begin_manual(&task_id, super::now_ms()).await?;
+                let (task, run_id) = self.begin_manual(&task_id, super::now_ms()).await?;
+                // 立即广播 running 状态，让前端在首条会话创建期间就能看到“执行中”脉动徽章。
+                controller.publish_event(json!({
+                    "method":"remote/scheduledTasksChanged",
+                    "params":{"taskId":task_id,"reason":"running"}
+                }));
                 match self
-                    .run_one(controller, task, authorization, "manual")
+                    .run_one(controller, task, run_id, authorization, "manual")
                     .await
                 {
                     Ok(result) => {
+                        let unknown = result
+                            .get("outcomeUnknown")
+                            .and_then(Value::as_bool)
+                            == Some(true);
                         controller.publish_event(json!({
                             "method":"remote/scheduledTasksChanged",
-                            "params":{"taskId":task_id,"reason":"run"}
+                            "params":{"taskId":task_id,"reason": if unknown { "failed" } else { "run" }}
                         }));
-                        Ok(json!({"ok":true,"taskId":task_id,"result":result}))
+                        if unknown {
+                            Ok(result)
+                        } else {
+                            Ok(json!({"ok":true,"taskId":task_id,"result":result}))
+                        }
                     }
                     Err(error) => {
-                        self.finish_error(&task_id, &error.to_string()).await;
                         controller.publish_event(json!({
                             "method":"remote/scheduledTasksChanged",
                             "params":{"taskId":task_id,"reason":"failed"}
@@ -248,23 +370,55 @@ impl ScheduledTasks {
             return;
         }
         let due = self.claim_due(super::now_ms()).await;
-        for task in due {
-            let device = controller.desktop_device.lock().await.clone();
-            let Some(device) = device else {
-                self.finish_error(&task.id, "Elves 本机授权尚未就绪").await;
-                continue;
-            };
-            let authorization = controller.authorization(device, Some("runScheduledTask"));
-            if let Err(error) = self
-                .run_one(controller, task.clone(), &authorization, "scheduled")
-                .await
-            {
-                self.finish_error(&task.id, &error.to_string()).await;
-            }
+        if due.is_empty() {
+            return;
+        }
+        // 并发派发到期任务并立即广播 running，避免多个到期任务在主后台循环中串行阻塞定时消息与彼此调度。
+        for (task, run_id) in due {
             controller.publish_event(json!({
                 "method":"remote/scheduledTasksChanged",
-                "params":{"taskId":task.id,"reason":"completed"}
+                "params":{"taskId":task.id,"reason":"running"}
             }));
+            let service = Arc::clone(self);
+            let controller = Arc::clone(controller);
+            tokio::spawn(async move {
+                let device = controller.desktop_device.lock().await.clone();
+                let Some(device) = device else {
+                    service
+                        .finish_error_with_thread(
+                            &task.id,
+                            run_id,
+                            "Elves 本机授权尚未就绪",
+                            None,
+                            "scheduled",
+                        )
+                        .await;
+                    controller.publish_event(json!({
+                        "method":"remote/scheduledTasksChanged",
+                        "params":{"taskId":task.id,"reason":"failed"}
+                    }));
+                    return;
+                };
+                let authorization = controller.authorization(device, Some("runScheduledTask"));
+                let reason = match service
+                    .run_one(&controller, task.clone(), run_id, &authorization, "scheduled")
+                    .await
+                {
+                    Ok(result)
+                        if result
+                            .get("outcomeUnknown")
+                            .and_then(Value::as_bool)
+                            != Some(true) =>
+                    {
+                        "completed"
+                    }
+                    Ok(_) | Err(_) => "failed",
+                };
+                controller.publish_event(json!({
+                    "method":"remote/scheduledTasksChanged",
+                    "params":{"taskId":task.id,"reason":reason}
+                }));
+            });
         }
     }
 
@@ -318,7 +472,12 @@ impl ScheduledTasks {
         Ok(())
     }
 
-    async fn replace(&self, task: ScheduledTask) -> Result<(), ApiError> {
+    async fn replace_checked(
+        &self,
+        task_id: &str,
+        task_payload: &Value,
+        expected_updated_at_ms: u64,
+    ) -> Result<ScheduledTask, ApiError> {
         let mut state = self.state.lock().await;
         if state.load_failed {
             return Err(ApiError::new(
@@ -326,23 +485,39 @@ impl ScheduledTasks {
                 "定时任务存储暂不可用，请重启 Harness 后重试",
             ));
         }
-        if !state
+        let Some(existing) = state
             .stored
             .tasks
             .iter()
-            .any(|current| current.id == task.id)
-        {
+            .find(|current| current.id == task_id)
+            .cloned()
+        else {
             return Err(ApiError::new(404, "定时任务不存在"));
+        };
+        if existing.status == "running" {
+            return Err(ApiError::new(
+                409,
+                "定时任务正在执行，请等待本次运行结束后再编辑",
+            ));
         }
+        if existing.updated_at_ms != expected_updated_at_ms {
+            return Err(ApiError::new(
+                409,
+                "定时任务在保存期间已被更新或执行，请刷新后重试",
+            ));
+        }
+        let now = super::now_ms();
+        let updated = task_from_payload(task_payload, Some(&existing), now)?;
         save_locked(&self.path, &mut state, |stored| {
             let current = stored
                 .tasks
                 .iter_mut()
-                .find(|current| current.id == task.id)
+                .find(|current| current.id == task_id)
                 .context("定时任务不存在")?;
-            *current = task.clone();
+            *current = updated.clone();
             Ok(())
-        })
+        })?;
+        Ok(updated)
     }
 
     async fn remove(&self, id: &str) -> Result<(), ApiError> {
@@ -353,8 +528,14 @@ impl ScheduledTasks {
                 "定时任务存储暂不可用，请重启 Harness 后重试",
             ));
         }
-        if !state.stored.tasks.iter().any(|task| task.id == id) {
+        let Some(existing) = state.stored.tasks.iter().find(|task| task.id == id) else {
             return Err(ApiError::new(404, "定时任务不存在"));
+        };
+        if existing.status == "running" {
+            return Err(ApiError::new(
+                409,
+                "定时任务正在执行，请等待本次运行结束后再删除",
+            ));
         }
         save_locked(&self.path, &mut state, |stored| {
             stored.tasks.retain(|task| task.id != id);
@@ -362,7 +543,7 @@ impl ScheduledTasks {
         })
     }
 
-    async fn begin_manual(&self, id: &str, now: u64) -> Result<ScheduledTask, ApiError> {
+    async fn begin_manual(&self, id: &str, now: u64) -> Result<(ScheduledTask, Uuid), ApiError> {
         let mut state = self.state.lock().await;
         if state.load_failed {
             return Err(ApiError::new(
@@ -380,7 +561,9 @@ impl ScheduledTasks {
         if task.status == "running" {
             return Err(ApiError::new(409, "定时任务正在执行，请等待本次运行结束"));
         }
-        // 手动运行也先持久化 running，避免连续点击或调度线程并发创建多个会话。
+        let prior_status = task.status.clone();
+        // 手动运行也先持久化 running 与原状态，避免连续点击、并发调度或重启恢复丢失原语义。
+        task.prior_status = Some(prior_status);
         task.status = "running".into();
         task.updated_at_ms = now;
         save_locked(&self.path, &mut state, |stored| {
@@ -392,7 +575,9 @@ impl ScheduledTasks {
             *current = task.clone();
             Ok(())
         })?;
-        Ok(task)
+        let run_id = Uuid::new_v4();
+        state.active_runs.insert(id.to_owned(), run_id);
+        Ok((task, run_id))
     }
 
     async fn toggle(&self, id: &str, enabled: bool, now: u64) -> Result<ScheduledTask, ApiError> {
@@ -410,8 +595,25 @@ impl ScheduledTasks {
             .find(|task| task.id == id)
             .cloned()
             .ok_or_else(|| ApiError::new(404, "定时任务不存在"))?;
+        if updated.status == "running" {
+            return Err(ApiError::new(409, "定时任务正在执行，请等待本次运行结束"));
+        }
+        // 重新启用一次性任务前必须核验目标时刻仍在未来，防止对已完成或已过期任务打开开关瞬间静默触发。
+        if enabled
+            && updated.schedule.kind == "once"
+            && updated.schedule.start_at_ms.is_none_or(|at| at <= now)
+        {
+            return Err(ApiError::new(
+                400,
+                "一次性任务的执行时间已过，请编辑并重新设置未来时间",
+            ));
+        }
         updated.enabled = enabled;
         updated.status = if enabled { "active" } else { "paused" }.into();
+        if enabled {
+            // 重新启用后清理卡片顶部当前告警条，历史失败记录仍在 recent_runs 保留可查。
+            updated.last_error = None;
+        }
         updated.next_run_at_ms = enabled
             .then(|| next_run_at(&updated.schedule, now))
             .transpose()
@@ -430,44 +632,65 @@ impl ScheduledTasks {
         Ok(updated)
     }
 
-    async fn claim_due(&self, now: u64) -> Vec<ScheduledTask> {
+    async fn claim_due(&self, now: u64) -> Vec<(ScheduledTask, Uuid)> {
         let mut state = self.state.lock().await;
         if state.load_failed {
             return Vec::new();
         }
-        let mut due = Vec::new();
-        for task in &mut state.stored.tasks {
-            if !task.enabled
-                || !matches!(task.status.as_str(), "active" | "error")
-                || task.next_run_at_ms.is_none_or(|at| at > now)
-            {
-                continue;
-            }
-            due.push(task.clone());
-            task.status = "running".into();
-            task.updated_at_ms = now;
-            task.next_run_at_ms = if task.schedule.kind == "once" {
-                None
-            } else {
-                next_run_at(&task.schedule, now).ok().flatten()
-            };
+        let has_due = state.stored.tasks.iter().any(|task| {
+            task.enabled
+                && matches!(task.status.as_str(), "active" | "error")
+                && task.next_run_at_ms.is_some_and(|at| at <= now)
+        });
+        if !has_due {
+            return Vec::new();
         }
-        if !due.is_empty() {
-            if let Err(error) = save_locked(&self.path, &mut state, |_| Ok(())) {
-                Self::log_failure(&anyhow::anyhow!("{error}"));
+        // 在 save_locked 克隆体闭包内原子修改并落盘，写盘失败不污染内存也不派发会话。
+        let mut claimed = Vec::new();
+        if let Err(error) = save_locked(&self.path, &mut state, |stored| {
+            for task in &mut stored.tasks {
+                if !task.enabled
+                    || !matches!(task.status.as_str(), "active" | "error")
+                    || task.next_run_at_ms.is_none_or(|at| at > now)
+                {
+                    continue;
+                }
+                let run_id = Uuid::new_v4();
+                let prior = task.status.clone();
+                task.prior_status = Some(prior);
+                task.status = "running".into();
+                task.updated_at_ms = now;
+                task.next_run_at_ms = if task.schedule.kind == "once" {
+                    None
+                } else {
+                    next_run_at(&task.schedule, now).ok().flatten()
+                };
+                claimed.push((task.clone(), run_id));
             }
+            Ok(())
+        }) {
+            Self::log_failure(&anyhow::anyhow!("{error}"));
+            return Vec::new();
         }
-        due
+        for (task, run_id) in &claimed {
+            state.active_runs.insert(task.id.clone(), *run_id);
+        }
+        claimed
     }
 
     async fn run_one(
         &self,
         controller: &HarnessController,
         task: ScheduledTask,
+        run_id: Uuid,
         authorization: &HarnessAuthorization,
         source: &str,
     ) -> anyhow::Result<Value> {
-        authorization.check().await?;
+        if let Err(error) = authorization.check().await {
+            self.finish_error_with_thread(&task.id, run_id, &error.to_string(), None, source)
+                .await;
+            return Err(error);
+        }
         let mut payload = json!({
             "backend":task.backend,
             "instanceId":task.instance_id,
@@ -480,57 +703,129 @@ impl ScheduledTasks {
         if let Some(project_id) = task.project_id.as_deref() {
             payload["projectId"] = json!(project_id);
         }
-        let result = controller
+        let result = match controller
             .call_backend("create", payload, authorization)
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                self.finish_error_with_thread(&task.id, run_id, &error.to_string(), None, source)
+                    .await;
+                return Err(error);
+            }
+        };
         let thread_id = result["conversationId"]
             .as_str()
             .or_else(|| result["threadId"].as_str())
             .map(str::to_owned);
+        // 严格核验首轮发送回执 ok === true 且非 outcomeUnknown；
+        // 会话已建但首轮结果待核对时必须按失败落库并保留已建会话 ID，同时向上透出 outcomeUnknown 避免误标 notSent。
+        let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
+        let outcome_unknown = result
+            .get("outcomeUnknown")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !ok || outcome_unknown {
+            let message = result["message"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("会话已创建，但首条定时提示派发结果未确认");
+            self.finish_error_with_thread(&task.id, run_id, message, thread_id.clone(), source)
+                .await;
+            if outcome_unknown {
+                return Ok(json!({
+                    "ok": false,
+                    "outcomeUnknown": true,
+                    "taskId": task.id,
+                    "threadId": thread_id,
+                    "message": message,
+                }));
+            }
+            return Err(ApiError::new(409, message).into());
+        }
         let now = super::now_ms();
-        self.finish_success(&task, now, thread_id, source).await?;
+        self.finish_success(&task, run_id, now, thread_id, source)
+            .await;
         Ok(result)
     }
 
     async fn finish_success(
         &self,
         task: &ScheduledTask,
+        run_id: Uuid,
         now: u64,
         thread_id: Option<String>,
-        _source: &str,
-    ) -> Result<(), ApiError> {
+        source: &str,
+    ) {
         let mut state = self.state.lock().await;
         if state.load_failed {
-            return Err(ApiError::new(
-                503,
-                "定时任务存储暂不可用，请重启 Harness 后重试",
-            ));
+            state.active_runs.remove(&task.id);
+            return;
         }
-        let mut updated = state
+        if state.active_runs.get(&task.id) != Some(&run_id) {
+            return;
+        }
+        state.active_runs.remove(&task.id);
+        let Some(mut updated) = state
             .stored
             .tasks
             .iter()
             .find(|current| current.id == task.id)
             .cloned()
-            .ok_or_else(|| ApiError::new(404, "定时任务不存在"))?;
+        else {
+            return;
+        };
+        let prior_status = updated.prior_status.take().unwrap_or_default();
         updated.last_run_at_ms = Some(now);
         updated.last_run_status = Some("success".into());
         updated.last_error = None;
-        updated.last_thread_id = thread_id;
+        if thread_id.is_some() {
+            updated.last_thread_id = thread_id.clone();
+        }
+        push_recent_run(
+            &mut updated,
+            ScheduledTaskRunRecord {
+                at_ms: now,
+                source: source.to_owned(),
+                status: "success".into(),
+                thread_id,
+                error: None,
+            },
+        );
         updated.updated_at_ms = now;
         if updated.schedule.kind == "once" {
-            updated.enabled = false;
-            updated.status = "completed".into();
-            updated.next_run_at_ms = None;
+            // 用户确认：手动「立即运行」仅记录本次试跑结果，不取消尚在未来的原定一次性计划；
+            // 到期自动触发、过期失败重试成功或计划时刻已过时，仍标记 completed 并停用。
+            let keep_future_once = source == "manual"
+                && updated.enabled
+                && updated.schedule.start_at_ms.is_some_and(|at| at > now);
+            if keep_future_once {
+                updated.status = "active".into();
+                updated.next_run_at_ms = updated.schedule.start_at_ms;
+            } else if source == "manual" && !updated.enabled {
+                let expired = updated.schedule.start_at_ms.is_none_or(|at| at <= now);
+                updated.status = if prior_status == "completed"
+                    || (prior_status == "error" && expired)
+                {
+                    "completed"
+                } else {
+                    "paused"
+                }
+                .into();
+                updated.next_run_at_ms = None;
+            } else {
+                updated.enabled = false;
+                updated.status = "completed".into();
+                updated.next_run_at_ms = None;
+            }
         } else if updated.enabled {
             updated.status = "active".into();
-            updated.next_run_at_ms = next_run_at(&updated.schedule, now)
-                .map_err(|error| ApiError::new(400, error.to_string()))?;
+            updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
         } else {
             updated.status = "paused".into();
             updated.next_run_at_ms = None;
         }
-        save_locked(&self.path, &mut state, |stored| {
+        if let Err(error) = save_locked(&self.path, &mut state, |stored| {
             let current = stored
                 .tasks
                 .iter_mut()
@@ -538,15 +833,37 @@ impl ScheduledTasks {
                 .context("定时任务不存在")?;
             *current = updated.clone();
             Ok(())
-        })?;
-        Ok(())
+        }) {
+            Self::log_failure(&anyhow::anyhow!("{error}"));
+            // 会话已真实创建，若落盘遇瞬时错误仍更新内存终态，避免任务永久卡死在 running 且不丢失 threadId。
+            if let Some(current) = state
+                .stored
+                .tasks
+                .iter_mut()
+                .find(|current| current.id == task.id)
+            {
+                *current = updated;
+            }
+        }
     }
 
-    async fn finish_error(&self, id: &str, message: &str) {
+    async fn finish_error_with_thread(
+        &self,
+        id: &str,
+        run_id: Uuid,
+        message: &str,
+        thread_id: Option<String>,
+        source: &str,
+    ) {
         let mut state = self.state.lock().await;
         if state.load_failed {
+            state.active_runs.remove(id);
             return;
         }
+        if state.active_runs.get(id) != Some(&run_id) {
+            return;
+        }
+        state.active_runs.remove(id);
         let now = super::now_ms();
         let Some(mut updated) = state
             .stored
@@ -557,15 +874,56 @@ impl ScheduledTasks {
         else {
             return;
         };
+        if updated.status != "running" {
+            return;
+        }
+        let prior_status = updated.prior_status.take().unwrap_or_default();
+        let truncated: String = message.chars().take(512).collect();
         updated.last_run_at_ms = Some(now);
         updated.last_run_status = Some("failed".into());
-        updated.last_error = Some(message.chars().take(512).collect());
+        updated.last_error = Some(truncated.clone());
+        if thread_id.is_some() {
+            updated.last_thread_id = thread_id.clone();
+        }
+        push_recent_run(
+            &mut updated,
+            ScheduledTaskRunRecord {
+                at_ms: now,
+                source: source.to_owned(),
+                status: "failed".into(),
+                thread_id,
+                error: Some(truncated),
+            },
+        );
         updated.updated_at_ms = now;
-        updated.status = if updated.enabled { "error" } else { "paused" }.into();
-        if updated.enabled && updated.schedule.kind != "once" {
-            updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
+        if updated.schedule.kind == "once" {
+            let keep_future_once = source == "manual"
+                && updated.enabled
+                && updated.schedule.start_at_ms.is_some_and(|at| at > now);
+            if keep_future_once {
+                updated.status = "error".into();
+                updated.next_run_at_ms = updated.schedule.start_at_ms;
+            } else if updated.enabled {
+                updated.enabled = false;
+                updated.status = "error".into();
+                updated.next_run_at_ms = None;
+            } else {
+                // 过期一次性任务失败态（enabled=false, status=error）手动重试再失败时保留 error 语义。
+                updated.status = match prior_status.as_str() {
+                    "error" => "error",
+                    "completed" => "completed",
+                    _ => "paused",
+                }
+                .into();
+                updated.next_run_at_ms = None;
+            }
         } else {
-            updated.next_run_at_ms = None;
+            updated.status = if updated.enabled { "error" } else { "paused" }.into();
+            if updated.enabled {
+                updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
+            } else {
+                updated.next_run_at_ms = None;
+            }
         }
         if let Err(error) = save_locked(&self.path, &mut state, |stored| {
             let current = stored
@@ -577,8 +935,69 @@ impl ScheduledTasks {
             Ok(())
         }) {
             Self::log_failure(&anyhow::anyhow!("{error}"));
+            if let Some(current) = state
+                .stored
+                .tasks
+                .iter_mut()
+                .find(|current| current.id == id)
+            {
+                *current = updated;
+            }
         }
     }
+}
+
+fn push_recent_run(task: &mut ScheduledTask, record: ScheduledTaskRunRecord) {
+    task.recent_runs.insert(0, record);
+    task.recent_runs.truncate(MAX_RECENT_RUNS);
+}
+
+fn recover_interrupted_running_tasks(tasks: &mut [ScheduledTask], now: u64) -> bool {
+    let mut changed = false;
+    for task in tasks.iter_mut() {
+        if task.status != "running" {
+            continue;
+        }
+        changed = true;
+        let prior = task.prior_status.take();
+        let reason = "上次执行因服务重启中断".to_owned();
+        task.last_run_at_ms = Some(now);
+        task.last_run_status = Some("failed".into());
+        task.last_error = Some(reason.clone());
+        push_recent_run(
+            task,
+            ScheduledTaskRunRecord {
+                at_ms: now,
+                source: "recovery".into(),
+                status: "failed".into(),
+                thread_id: None,
+                error: Some(reason),
+            },
+        );
+        task.updated_at_ms = now;
+        if !task.enabled {
+            task.status = match prior.as_deref() {
+                Some("completed") => "completed",
+                Some("error") => "error",
+                _ => "paused",
+            }
+            .into();
+            task.next_run_at_ms = None;
+        } else if task.schedule.kind == "once" {
+            if task.schedule.start_at_ms.is_some_and(|at| at > now) {
+                task.status = "error".into();
+                task.next_run_at_ms = task.schedule.start_at_ms;
+            } else {
+                task.enabled = false;
+                task.status = "error".into();
+                task.next_run_at_ms = None;
+            }
+        } else {
+            task.status = "error".into();
+            task.next_run_at_ms = next_run_at(&task.schedule, now).ok().flatten();
+        }
+    }
+    changed
 }
 
 fn save_locked(
@@ -700,29 +1119,38 @@ fn task_from_payload(
     if backend == "antigravity" {
         super::antigravity::validate_goal_control_prompt(&prompt)?;
     }
-    let project_id = object
-        .get("projectId")
-        .and_then(Value::as_str)
-        .or_else(|| existing.and_then(|task| task.project_id.as_deref()))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    // 显式传入 projectId: "" 或 null 时允许清空项目绑定回独立工作区；仅未传键时继承旧值。
+    let project_id = if object.contains_key("projectId") {
+        object
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        existing.and_then(|task| task.project_id.clone())
+    };
     if project_id.as_deref().is_some_and(|value| {
         value.len() > 160 || !value.bytes().all(|byte| byte.is_ascii_graphic())
     }) {
         return Err(ApiError::new(400, "项目标识无效"));
     }
-    let schedule_value = object
-        .get("schedule")
-        .cloned()
-        .or_else(|| existing.map(|task| serde_json::to_value(&task.schedule).unwrap()))
-        .ok_or_else(|| ApiError::new(400, "缺少执行计划"))?;
-    let schedule = parse_schedule(&schedule_value, now)?;
     let enabled = object
         .get("enabled")
         .and_then(Value::as_bool)
         .or_else(|| existing.map(|task| task.enabled))
         .unwrap_or(true);
+    let schedule_value = object
+        .get("schedule")
+        .cloned()
+        .or_else(|| existing.map(|task| serde_json::to_value(&task.schedule).unwrap()))
+        .ok_or_else(|| ApiError::new(400, "缺少执行计划"))?;
+    let schedule = parse_schedule(
+        &schedule_value,
+        existing.map(|task| &task.schedule),
+        enabled,
+        now,
+    )?;
     let id = existing
         .map(|task| task.id.clone())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -732,6 +1160,16 @@ fn task_from_payload(
         None
     };
     let created_at_ms = existing.map(|task| task.created_at_ms).unwrap_or(now);
+    let status = if enabled {
+        "active"
+    } else if existing.is_some_and(|task| task.status == "completed")
+        && schedule.kind == "once"
+        && schedule.start_at_ms.is_none_or(|at| at <= now)
+    {
+        "completed"
+    } else {
+        "paused"
+    };
     Ok(ScheduledTask {
         id,
         name,
@@ -743,12 +1181,16 @@ fn task_from_payload(
         project_id,
         schedule,
         enabled,
-        status: if enabled { "active" } else { "paused" }.into(),
+        status: status.into(),
         next_run_at_ms,
         last_run_at_ms: existing.and_then(|task| task.last_run_at_ms),
         last_run_status: existing.and_then(|task| task.last_run_status.clone()),
         last_error: None,
         last_thread_id: existing.and_then(|task| task.last_thread_id.clone()),
+        recent_runs: existing
+            .map(|task| task.recent_runs.clone())
+            .unwrap_or_default(),
+        prior_status: None,
         created_at_ms,
         updated_at_ms: now,
     })
@@ -766,7 +1208,12 @@ fn valid_instance_id(id: &str) -> bool {
         )
 }
 
-fn parse_schedule(value: &Value, now: u64) -> Result<Schedule, ApiError> {
+fn parse_schedule(
+    value: &Value,
+    existing: Option<&Schedule>,
+    enabled: bool,
+    now: u64,
+) -> Result<Schedule, ApiError> {
     let object = value
         .as_object()
         .ok_or_else(|| ApiError::new(400, "执行计划无效"))?;
@@ -796,6 +1243,12 @@ fn parse_schedule(value: &Value, now: u64) -> Result<Schedule, ApiError> {
     {
         return Err(ApiError::new(400, "时区标识无效"));
     }
+    if timezone.is_some() && parse_timezone(timezone.as_deref()).is_err() {
+        return Err(ApiError::new(400, "时区标识无效"));
+    }
+    if start_at_ms.is_some_and(|at| at > MAX_START_AT_MS) {
+        return Err(ApiError::new(400, "首次执行时间超出有效范围"));
+    }
     let schedule = Schedule {
         kind,
         start_at_ms,
@@ -805,7 +1258,11 @@ fn parse_schedule(value: &Value, now: u64) -> Result<Schedule, ApiError> {
     };
     match schedule.kind.as_str() {
         "once" => {
-            if schedule.start_at_ms.is_none_or(|at| at <= now) {
+            let allow_existing_past = !enabled
+                && existing.is_some_and(|prev| {
+                    prev.kind == "once" && prev.start_at_ms == schedule.start_at_ms
+                });
+            if !allow_existing_past && schedule.start_at_ms.is_none_or(|at| at <= now) {
                 return Err(ApiError::new(400, "一次性任务必须选择未来时间"));
             }
         }
@@ -814,24 +1271,87 @@ fn parse_schedule(value: &Value, now: u64) -> Result<Schedule, ApiError> {
             if !(1..=525_600).contains(&minutes) {
                 return Err(ApiError::new(400, "周期必须为 1–525600 分钟"));
             }
-            if schedule.start_at_ms.is_none_or(|at| at <= now) {
+            // 编辑已有周期任务时允许保留原历史起始锚点（由 next_run_at 自动推进到未来槽位），
+            // 避免只修改提示词或模型时因 startAtMs 已过期被拒。
+            let keep_existing_anchor = existing.is_some_and(|prev| {
+                prev.kind == "interval"
+                    && prev.start_at_ms.is_some()
+                    && prev.start_at_ms == schedule.start_at_ms
+            });
+            if !keep_existing_anchor && schedule.start_at_ms.is_none_or(|at| at <= now) {
                 return Err(ApiError::new(400, "周期任务必须选择未来的首次执行时间"));
             }
         }
         "cron" => {
             let expression = schedule.cron.as_deref().unwrap_or("");
             if expression.len() > MAX_CRON_BYTES
-                || next_cron_after(expression, schedule.timezone.as_deref(), now).is_none()
+                || ParsedCron::parse(expression, schedule.timezone.as_deref())
+                    .and_then(|parsed| parsed.next_after(now))
+                    .is_none()
             {
                 return Err(ApiError::new(
                     400,
-                    "Cron 表达式无效或一年内没有下一次执行时间",
+                    "Cron 表达式无效或未来没有可匹配的触发时间",
                 ));
             }
         }
         _ => return Err(ApiError::new(400, "执行计划类型无效")),
     }
     Ok(schedule)
+}
+
+fn preview_schedule_runs(
+    value: &Value,
+    existing: Option<&Schedule>,
+    enabled: bool,
+    now: u64,
+    count: usize,
+) -> Result<(String, Vec<u64>), ApiError> {
+    let schedule = parse_schedule(value, existing, enabled, now)?;
+    let timezone = schedule
+        .timezone
+        .clone()
+        .unwrap_or_else(|| "UTC".to_owned());
+    let mut runs = Vec::with_capacity(count);
+    match schedule.kind.as_str() {
+        "once" => {
+            if let Some(at) = schedule.start_at_ms {
+                if at > now {
+                    runs.push(at);
+                }
+            }
+        }
+        "interval" => {
+            let mut cursor = now;
+            for _ in 0..count {
+                let Some(next) = next_run_at(&schedule, cursor)
+                    .map_err(|error| ApiError::new(400, error.to_string()))?
+                else {
+                    break;
+                };
+                if next > MAX_START_AT_MS {
+                    break;
+                }
+                runs.push(next);
+                cursor = next;
+            }
+        }
+        "cron" => {
+            let expression = schedule.cron.as_deref().unwrap_or("");
+            if let Some(parsed) = ParsedCron::parse(expression, schedule.timezone.as_deref()) {
+                let mut cursor = now;
+                for _ in 0..count {
+                    let Some(next) = parsed.next_after(cursor) else {
+                        break;
+                    };
+                    runs.push(next);
+                    cursor = next;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok((timezone, runs))
 }
 
 fn next_run_at(schedule: &Schedule, now: u64) -> anyhow::Result<Option<u64>> {
@@ -870,54 +1390,128 @@ fn parse_timezone(value: Option<&str>) -> anyhow::Result<Tz> {
         .map_err(|_| anyhow::anyhow!("时区标识无效"))
 }
 
-fn next_cron_after(expression: &str, timezone: Option<&str>, now: u64) -> Option<u64> {
-    let fields = expression.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return None;
-    }
-    let timezone = parse_timezone(timezone).ok()?;
-    let minute = parse_cron_field(fields[0], 0, 59).ok()?;
-    let hour = parse_cron_field(fields[1], 0, 23).ok()?;
-    let day = parse_cron_field(fields[2], 1, 31).ok()?;
-    let month = parse_cron_field(fields[3], 1, 12).ok()?;
-    let weekday = parse_cron_field(fields[4], 0, 6).ok()?;
-    let day_restricted = !cron_field_is_wildcard(fields[2]);
-    let weekday_restricted = !cron_field_is_wildcard(fields[4]);
-    // 按保存的 IANA 时区解释 Cron 字段，再在 UTC 分钟上扫描，覆盖夏令时跳变和重复时刻。
-    let mut cursor = (now / 60_000 + 1).saturating_mul(60_000);
-    for _ in 0..MAX_SCHEDULE_MINUTES {
-        let timestamp = Utc
-            .timestamp_millis_opt(i64::try_from(cursor).ok()?)
-            .single()?;
-        let local = timestamp.with_timezone(&timezone);
-        let day_matches = day.contains(&local.day());
-        let weekday_matches = weekday.contains(&local.weekday().num_days_from_sunday());
-        // 标准五段 Cron 在日期和星期都受限时采用 OR；其中一项为 * 时只看另一项。
-        let calendar_matches = match (day_restricted, weekday_restricted) {
-            (false, false) => true,
-            (true, false) => day_matches,
-            (false, true) => weekday_matches,
-            (true, true) => day_matches || weekday_matches,
-        };
-        if minute.contains(&local.minute())
-            && hour.contains(&local.hour())
-            && month.contains(&local.month())
-            && calendar_matches
-        {
-            return Some(cursor);
+struct ParsedCron {
+    timezone: Tz,
+    minutes: Vec<u32>,
+    hours: Vec<u32>,
+    days: HashSet<u32>,
+    months: HashSet<u32>,
+    weekdays: HashSet<u32>,
+    day_restricted: bool,
+    weekday_restricted: bool,
+}
+
+impl ParsedCron {
+    fn parse(expression: &str, timezone: Option<&str>) -> Option<Self> {
+        let fields = expression.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5 {
+            return None;
         }
-        cursor = cursor.saturating_add(60_000);
+        let timezone = parse_timezone(timezone).ok()?;
+        let mut minutes: Vec<u32> = parse_cron_field(fields[0], 0, 59, false)
+            .ok()?
+            .into_iter()
+            .collect();
+        minutes.sort_unstable();
+        let mut hours: Vec<u32> = parse_cron_field(fields[1], 0, 23, false)
+            .ok()?
+            .into_iter()
+            .collect();
+        hours.sort_unstable();
+        let days = parse_cron_field(fields[2], 1, 31, false).ok()?;
+        let months = parse_cron_field(fields[3], 1, 12, false).ok()?;
+        // 允许标准 POSIX/Vixie Cron 的星期 7（周日），统一归一到 0。
+        let weekdays = parse_cron_field(fields[4], 0, 7, true).ok()?;
+        let day_restricted = !cron_field_is_wildcard(fields[2]);
+        let weekday_restricted = !cron_field_is_wildcard(fields[4]);
+        Some(Self {
+            timezone,
+            minutes,
+            hours,
+            days,
+            months,
+            weekdays,
+            day_restricted,
+            weekday_restricted,
+        })
     }
-    None
+
+    fn next_after(&self, now_ms: u64) -> Option<u64> {
+        // 按本地日历天递增并直接求解 IANA 本地时刻：
+        // 1) 夏令时春季跳过不存在时刻（LocalResult::None）；
+        // 2) 夏令时秋季回拨仅触发最早一次（Ambiguous(earliest, _)），不重复触发；
+        // 3) 覆盖 8 年跨度以支持闰年 2 月 29 日，且非法日期（如 2 月 31 日）微秒级结束。
+        let min_utc_ms = (now_ms / 60_000 + 1).saturating_mul(60_000);
+        let start_utc = Utc
+            .timestamp_millis_opt(i64::try_from(min_utc_ms).ok()?)
+            .single()?;
+        let mut date = start_utc.with_timezone(&self.timezone).date_naive();
+        for _ in 0..MAX_CRON_SEARCH_DAYS {
+            if !self.months.contains(&date.month()) {
+                let (next_year, next_month) = if date.month() == 12 {
+                    (date.year().checked_add(1)?, 1)
+                } else {
+                    (date.year(), date.month() + 1)
+                };
+                date = chrono::NaiveDate::from_ymd_opt(next_year, next_month, 1)?;
+                continue;
+            }
+            let day_matches = self.days.contains(&date.day());
+            let weekday_matches = self
+                .weekdays
+                .contains(&date.weekday().num_days_from_sunday());
+            // 标准五段 Cron 在日期和星期都受限时采用 OR；其中一项为 * 时只看另一项。
+            let calendar_matches = match (self.day_restricted, self.weekday_restricted) {
+                (false, false) => true,
+                (true, false) => day_matches,
+                (false, true) => weekday_matches,
+                (true, true) => day_matches || weekday_matches,
+            };
+            if calendar_matches {
+                for &hour in &self.hours {
+                    for &minute in &self.minutes {
+                        let resolved = match self.timezone.with_ymd_and_hms(
+                            date.year(),
+                            date.month(),
+                            date.day(),
+                            hour,
+                            minute,
+                            0,
+                        ) {
+                            LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => Some(dt),
+                            LocalResult::None => None,
+                        };
+                        if let Some(dt) = resolved {
+                            if let Ok(ts) = u64::try_from(dt.timestamp_millis()) {
+                                if ts >= min_utc_ms {
+                                    return Some(ts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            date = date.succ_opt()?;
+        }
+        None
+    }
+}
+
+fn next_cron_after(expression: &str, timezone: Option<&str>, now: u64) -> Option<u64> {
+    ParsedCron::parse(expression, timezone)?.next_after(now)
 }
 
 fn cron_field_is_wildcard(value: &str) -> bool {
-    value
-        .split(',')
-        .all(|part| part == "*" || part.starts_with("*/"))
+    // 遵循标准 Vixie Cron：仅字面量 `*` 视为无限制通配符，`*/2` 等步长表达式属于受限字段。
+    value.trim() == "*"
 }
 
-fn parse_cron_field(value: &str, min: u32, max: u32) -> anyhow::Result<HashSet<u32>> {
+fn parse_cron_field(
+    value: &str,
+    min: u32,
+    max: u32,
+    map_seven_to_zero: bool,
+) -> anyhow::Result<HashSet<u32>> {
     anyhow::ensure!(!value.is_empty(), "Cron 字段不能为空");
     let mut values = HashSet::new();
     for part in value.split(',') {
@@ -927,13 +1521,16 @@ fn parse_cron_field(value: &str, min: u32, max: u32) -> anyhow::Result<HashSet<u
         };
         anyhow::ensure!(step > 0, "Cron 步长必须大于 0");
         let (start, end) = if base == "*" {
-            (min, max)
+            // 星期字段 `*/N` 以 0..=6 展开（避免把 7 作为第 8 个步进槽位）。
+            let wildcard_max = if map_seven_to_zero { 6 } else { max };
+            (min, wildcard_max)
         } else if let Some((left, right)) = base.split_once('-') {
             (left.parse::<u32>()?, right.parse::<u32>()?)
         } else {
             let single = base.parse::<u32>()?;
             if part.contains('/') {
-                (single, max)
+                let step_max = if map_seven_to_zero { 6.max(single) } else { max };
+                (single, step_max)
             } else {
                 (single, single)
             }
@@ -941,7 +1538,12 @@ fn parse_cron_field(value: &str, min: u32, max: u32) -> anyhow::Result<HashSet<u
         anyhow::ensure!(start >= min && end <= max && start <= end, "Cron 范围无效");
         let mut current = start;
         while current <= end {
-            values.insert(current);
+            let normalized = if map_seven_to_zero && current == 7 {
+                0
+            } else {
+                current
+            };
+            values.insert(normalized);
             current = current.saturating_add(step);
             if current == 0 {
                 break;
@@ -1036,19 +1638,366 @@ mod tests {
         )
         .unwrap();
         let inserted = service.insert(task).await.unwrap();
-        assert_eq!(
-            service
-                .begin_manual(&inserted.id, now + 1)
-                .await
-                .unwrap()
-                .status,
-            "running"
-        );
+        let (claimed, _run_id) = service.begin_manual(&inserted.id, now + 1).await.unwrap();
+        assert_eq!(claimed.status, "running");
+        assert_eq!(claimed.prior_status.as_deref(), Some("active"));
         let error = service
             .begin_manual(&inserted.id, now + 2)
             .await
             .unwrap_err();
         assert_eq!(error.code, 409);
+        let remove_conflict = service.remove(&inserted.id).await.unwrap_err();
+        assert_eq!(remove_conflict.code, 409);
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_interrupted_running_tasks_and_records_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let now = super::super::now_ms();
+        let path = directory.path().join("harness-scheduled-tasks.json");
+        let mut periodic = task_from_payload(
+            &json!({
+                "name":"周期任务",
+                "prompt":"检查构建",
+                "instanceId":"codex:local",
+                "model":"gpt-6.1-sol",
+                "schedule":{"kind":"interval","startAtMs":now + 60_000,"intervalMinutes":30}
+            }),
+            None,
+            now,
+        )
+        .unwrap();
+        periodic.status = "running".into();
+        periodic.next_run_at_ms = None;
+
+        let mut past_once = task_from_payload(
+            &json!({
+                "name":"过期一次性任务",
+                "prompt":"发汇报",
+                "instanceId":"codex:local",
+                "model":"gpt-6.1-sol",
+                "schedule":{"kind":"once","startAtMs":now + 60_000}
+            }),
+            None,
+            now,
+        )
+        .unwrap();
+        past_once.schedule.start_at_ms = Some(now.saturating_sub(120_000));
+        past_once.status = "running".into();
+
+        let stored = Stored {
+            revision: 3,
+            tasks: vec![periodic.clone(), past_once.clone()],
+        };
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let service = ScheduledTasks::new(directory.path()).unwrap();
+        let snapshot = service.snapshot().await.unwrap();
+        assert_eq!(snapshot["revision"].as_u64(), Some(4));
+        let tasks = snapshot["tasks"].as_array().unwrap();
+        let recovered_periodic = tasks
+            .iter()
+            .find(|item| item["id"] == periodic.id)
+            .unwrap();
+        assert_eq!(recovered_periodic["status"], "error");
+        assert_eq!(recovered_periodic["enabled"], true);
+        assert!(recovered_periodic["nextRunAtMs"].as_u64().is_some());
+        assert_eq!(
+            recovered_periodic["recentRuns"][0]["source"],
+            "recovery"
+        );
+        assert_eq!(recovered_periodic["recentRuns"][0]["status"], "failed");
+
+        let recovered_once = tasks
+            .iter()
+            .find(|item| item["id"] == past_once.id)
+            .unwrap();
+        assert_eq!(recovered_once["status"], "error");
+        assert_eq!(recovered_once["enabled"], false);
+        assert!(recovered_once["nextRunAtMs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn edit_interval_with_past_anchor_cas_conflict_and_preview_with_task_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = ScheduledTasks::new(directory.path()).unwrap();
+        let now = super::super::now_ms();
+        let mut created = task_from_payload(
+            &json!({
+                "name":"周期巡检",
+                "prompt":"巡检一次",
+                "instanceId":"codex:local",
+                "model":"gpt-6.1-sol",
+                "projectId":"proj-alpha",
+                "schedule":{"kind":"interval","startAtMs":now + 60_000,"intervalMinutes":30}
+            }),
+            None,
+            now,
+        )
+        .unwrap();
+        // 模拟原 startAtMs 已成历史。
+        let past_anchor = now.saturating_sub(3_600_000);
+        created.schedule.start_at_ms = Some(past_anchor);
+        let inserted = service.insert(created).await.unwrap();
+
+        // 传入 taskId 预览编辑中的历史锚点周期任务必须返回 valid: true 与 3 个未来时刻。
+        let preview = service
+            .preview_schedule(&json!({
+                "taskId": inserted.id,
+                "schedule": {"kind":"interval","startAtMs":past_anchor,"intervalMinutes":30,"timezone":"Asia/Shanghai"},
+                "count": 3
+            }))
+            .await
+            .unwrap();
+        assert_eq!(preview["valid"], true);
+        let runs = preview["nextRunsMs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].as_u64().unwrap() > now);
+
+        // 显式清空 projectId + CAS 版本正确时保存成功；陈旧 updated_at_ms 返回 409 防 TOCTOU。
+        let update_payload = json!({
+            "name":"周期巡检（更新）",
+            "prompt":"新提示词",
+            "instanceId":"codex:local",
+            "model":"gpt-6.1-sol",
+            "projectId":"",
+            "schedule":{"kind":"interval","startAtMs":past_anchor,"intervalMinutes":30}
+        });
+        let stale_err = service
+            .replace_checked(&inserted.id, &update_payload, inserted.updated_at_ms.saturating_sub(1))
+            .await
+            .unwrap_err();
+        assert_eq!(stale_err.code, 409);
+
+        let updated = service
+            .replace_checked(&inserted.id, &update_payload, inserted.updated_at_ms)
+            .await
+            .unwrap();
+        assert_eq!(updated.project_id, None);
+        assert!(updated.next_run_at_ms.is_some_and(|next| next > now));
+
+        let (_running, run_id) = service.begin_manual(&updated.id, now + 1).await.unwrap();
+        let conflict = service
+            .replace_checked(&updated.id, &update_payload, updated.updated_at_ms)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, 409);
+        let toggle_conflict = service.toggle(&updated.id, false, now + 2).await.unwrap_err();
+        assert_eq!(toggle_conflict.code, 409);
+        let delete_conflict = service.remove(&updated.id).await.unwrap_err();
+        assert_eq!(delete_conflict.code, 409);
+
+        // 错误结束后重新启用应清理 last_error。
+        service
+            .finish_error_with_thread(&updated.id, run_id, "临时失败", None, "manual")
+            .await;
+        let re_enabled = service.toggle(&updated.id, true, now + 3).await.unwrap();
+        assert_eq!(re_enabled.status, "active");
+        assert_eq!(re_enabled.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn manual_run_preserves_future_once_schedule_and_error_retry_semantics() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = ScheduledTasks::new(directory.path()).unwrap();
+        let now = 1_800_000_000_000u64;
+        let future = now + 3_600_000;
+        let created = task_from_payload(
+            &json!({
+                "name":"一次性上线检查",
+                "prompt":"检查健康状态",
+                "instanceId":"codex:local",
+                "model":"gpt-6.1-sol",
+                "schedule":{"kind":"once","startAtMs":future}
+            }),
+            None,
+            now,
+        )
+        .unwrap();
+        let inserted = service.insert(created).await.unwrap();
+
+        // 连续手动试跑 6 次：保持原计划 active 且 recent_runs 截断保留最近 5 条。
+        for index in 0..6u64 {
+            let run_at = now + 1_000 + index * 1_000;
+            let (claimed, run_id) = service.begin_manual(&inserted.id, run_at).await.unwrap();
+            service
+                .finish_success(
+                    &claimed,
+                    run_id,
+                    run_at + 100,
+                    Some(format!("thread-{index}")),
+                    "manual",
+                )
+                .await;
+        }
+        let snapshot = service.snapshot().await.unwrap();
+        let task = &snapshot["tasks"][0];
+        assert_eq!(task["enabled"], true);
+        assert_eq!(task["status"], "active");
+        assert_eq!(task["nextRunAtMs"].as_u64(), Some(future));
+        assert_eq!(task["lastThreadId"], "thread-5");
+        let recent_runs = task["recentRuns"].as_array().unwrap();
+        assert_eq!(recent_runs.len(), 5);
+        assert_eq!(recent_runs[0]["threadId"], "thread-5");
+        assert_eq!(recent_runs[0]["source"], "manual");
+        assert_eq!(recent_runs[4]["threadId"], "thread-1");
+
+        // 到期自动执行失败 -> enabled=false, status=error。
+        let due = service.claim_due(future + 10).await;
+        assert_eq!(due.len(), 1);
+        service
+            .finish_error_with_thread(&due[0].0.id, due[0].1, "接口超时", None, "scheduled")
+            .await;
+        let failed = &service.snapshot().await.unwrap()["tasks"][0];
+        assert_eq!(failed["enabled"], false);
+        assert_eq!(failed["status"], "error");
+
+        // 对过期一次性失败任务手动重试再失败 -> 仍保持 status=error（不退化为 paused）。
+        let (retry1, run_id1) = service.begin_manual(&inserted.id, future + 20).await.unwrap();
+        service
+            .finish_error_with_thread(&retry1.id, run_id1, "再次超时", None, "manual")
+            .await;
+        assert_eq!(service.snapshot().await.unwrap()["tasks"][0]["status"], "error");
+
+        // 陈旧 run_id 不能干扰新的运行。
+        let (retry2, run_id2) = service.begin_manual(&inserted.id, future + 30).await.unwrap();
+        service
+            .finish_error_with_thread(&retry2.id, run_id1, "陈旧令牌误杀", None, "manual")
+            .await;
+        assert_eq!(service.snapshot().await.unwrap()["tasks"][0]["status"], "running");
+
+        // 手动重试成功 -> 转为 completed 并保持停用。
+        service
+            .finish_success(&retry2, run_id2, future + 40, Some("thread-retry-ok".into()), "manual")
+            .await;
+        let completed = &service.snapshot().await.unwrap()["tasks"][0];
+        assert_eq!(completed["enabled"], false);
+        assert_eq!(completed["status"], "completed");
+        assert!(completed["nextRunAtMs"].is_null());
+
+        // 对已过期一次性任务直接重新启用必须返回 400。
+        let toggle_err = service
+            .toggle(&inserted.id, true, future + 5_000)
+            .await
+            .unwrap_err();
+        assert_eq!(toggle_err.code, 400);
+    }
+
+    #[test]
+    fn cron_step_fields_weekday_seven_leap_day_dst_and_preview_bounds() {
+        // H4: */2 不得被当成通配符 *
+        let nov1 = Utc
+            .with_ymd_and_hms(2026, 11, 1, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let nov3 = Utc
+            .with_ymd_and_hms(2026, 11, 3, 9, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(next_cron_after("0 9 */2 * *", Some("UTC"), nov1), Some(nov3));
+
+        // 0 9 * * */2 在 2026-11-01(周日) 10:00 后应命中 2026-11-03(周二) 09:00，而不是周一 11-02。
+        assert_eq!(next_cron_after("0 9 * * */2", Some("UTC"), nov1), Some(nov3));
+
+        // L1: 星期 7 归一为周日 0
+        let nov8 = Utc
+            .with_ymd_and_hms(2026, 11, 8, 9, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(next_cron_after("0 9 * * 7", Some("UTC"), nov1), Some(nov8));
+
+        // L2: 闰年 2 月 29 日可正确跨越 2026 -> 2028，且非法 2 月 31 日迅速返回 None
+        let leap = Utc
+            .with_ymd_and_hms(2028, 2, 29, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(next_cron_after("0 0 29 2 *", Some("UTC"), nov1), Some(leap));
+        assert_eq!(next_cron_after("0 0 31 2 *", Some("UTC"), nov1), None);
+
+        // L2: America/New_York 2026-11-01 秋季夏令时回拨 01:30 只触发一次（EDT 05:30Z），随后直跳 11-02 01:30 EST(06:30Z)
+        let before_fallback = Utc
+            .with_ymd_and_hms(2026, 11, 1, 5, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let first_dst = next_cron_after("30 1 * * *", Some("America/New_York"), before_fallback).unwrap();
+        let expected_first = Utc
+            .with_ymd_and_hms(2026, 11, 1, 5, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let second_dst = next_cron_after("30 1 * * *", Some("America/New_York"), first_dst).unwrap();
+        let expected_second = Utc
+            .with_ymd_and_hms(2026, 11, 2, 6, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(first_dst, expected_first);
+        assert_eq!(second_dst, expected_second);
+
+        // L1: 非法时区与超大 startAtMs 均被拒绝
+        let tz_err = preview_schedule_runs(
+            &json!({"kind":"once","startAtMs":nov1 + 60_000,"timezone":"Invalid/Zone"}),
+            None,
+            true,
+            nov1,
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(tz_err.code, 400);
+        let cap_err = preview_schedule_runs(
+            &json!({"kind":"once","startAtMs":u64::MAX,"timezone":"UTC"}),
+            None,
+            true,
+            nov1,
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(cap_err.code, 400);
+    }
+
+    #[test]
+    fn preview_schedule_returns_next_runs_and_validation_errors() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 11, 18, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let (tz, cron_runs) = preview_schedule_runs(
+            &json!({"kind":"cron","cron":"0 9 * * 1-5","timezone":"Asia/Shanghai"}),
+            None,
+            true,
+            now,
+            3,
+        )
+        .unwrap();
+        assert_eq!(tz, "Asia/Shanghai");
+        assert_eq!(cron_runs.len(), 3);
+        assert!(cron_runs[0] < cron_runs[1] && cron_runs[1] < cron_runs[2]);
+
+        let (_, once_runs) = preview_schedule_runs(
+            &json!({"kind":"once","startAtMs":now + 60_000,"timezone":"Asia/Shanghai"}),
+            None,
+            true,
+            now,
+            3,
+        )
+        .unwrap();
+        assert_eq!(once_runs, vec![now + 60_000]);
+
+        let err = preview_schedule_runs(
+            &json!({"kind":"cron","cron":"bad cron","timezone":"Asia/Shanghai"}),
+            None,
+            true,
+            now,
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 400);
     }
 
     #[test]
