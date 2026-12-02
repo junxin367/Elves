@@ -167,8 +167,15 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
         && permissionModeKnown(permissionBackend, draft.permissionMode))
       draftPermissionChoices.set(id, draft.permissionMode);
   }
-  for (const { id, value: record } of savedFailures)
-    if (record.deviceId === value.device.id && record.recoveryScope === scope) failedInputRecoveries.set(id, record);
+  for (const { id, value: record } of savedFailures) {
+    if (record.deviceId !== value.device.id || record.recoveryScope !== scope) continue;
+    if (record.recoveryReason === "queue-edit-ended") {
+      // 用户已明确移除“排队消息已在其他操作中完成”提示，启动恢复时顺手清理历史遗留记录。
+      void recoveryStore.remove(scope, "failed", id).catch(() => {});
+      continue;
+    }
+    failedInputRecoveries.set(id, record);
+  }
 }
 export async function recoverFailedInput(record) {
   if (!ordinaryInputRecord(record) || record.deviceId !== session?.device.id

@@ -669,16 +669,16 @@ export function updateComposer({ followEnd = false } = {}) {
 }
 function renderFailedInputRecovery(root) {
   const key = draftKey(), scope = privateInputScope(session);
+  // 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
   const record = [...failedInputRecoveries.values()].find(record => record.deviceId === session?.device.id
-    && record.recoveryScope === scope && (record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId)) === key);
+    && record.recoveryScope === scope && record.recoveryReason !== "queue-edit-ended"
+    && (record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId)) === key);
   if (!record) return;
   const empty = !editingQueuedMessage && !editingMessage && inputDraftEmpty(snapshotDraft());
   const box = element("div", "pending-banner", record.recoveryReason === "scheduled-withdrawal"
     ? "定时消息已撤回，完整内容已保留；清空当前输入后可恢复，不会自动发送。"
     : record.recoveryReason === "scheduled-edit-backup"
     ? "取回定时消息前的草稿已保留；清空当前输入后可恢复。"
-    : record.recoveryReason === "queue-edit-ended"
-    ? "排队消息已在其他操作中完成，本页修改已保留。清空当前输入后可恢复；原队列附件需重新添加，不会自动重发。"
     : record.action === "editMessage"
     ? empty ? "上次历史编辑未完成，修改文字已保留；恢复后请核对当前历史和原附件。"
       : "上次历史编辑未完成，修改文字已保留；清空当前输入后可恢复，当前草稿不会被覆盖。"

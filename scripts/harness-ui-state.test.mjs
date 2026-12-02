@@ -10536,14 +10536,14 @@ test("服务端已返回编辑完成后，刷新不会再次恢复旧编辑记�
   h.context.renderQueueArea = () => {};
   h.context.persistQueuedEdits = () => {};
   h.context.persistQueuedEditDraft = (_edit, remove) => { assert.equal(remove, true); return Promise.resolve(); };
-  const recovered = [];
-  h.context.finishQueuedMessageEdit = (value, { preserveDraft }) => {
-    assert.equal(preserveDraft, true); recovered.push(value.text); h.context.queuedEdits.delete(value.threadId);
+  const finished = [];
+  h.context.finishQueuedMessageEdit = (value, options) => {
+    assert.equal(options, undefined); finished.push(value.text); h.context.queuedEdits.delete(value.threadId);
   };
   nodeVm.runInContext(sourceSection("function reconcileQueuedEditRecovery(", "function applyQueueSnapshot("), h.context);
   h.context.reconcileQueuedEditRecovery("main", []);
   assert.equal(h.context.queuedEdits.size, 0);
-  assert.deepEqual(recovered, ["已修改"]);
+  assert.deepEqual(finished, ["已修改"]);
   const pending = { action: "editQueued", deviceId: "device-a", payload: { threadId: "main", editId: "pending-edit" } };
   const waiting = { ...edit, editId: "pending-edit" };
   h.context.queuedEdits = new Map([["main", waiting]]);
@@ -10624,36 +10624,107 @@ test("客户端丢失会话存储后，从持久草稿恢复最新队列修改�
   }
 });
 
-test("另一窗口结束队列编辑时先保存本页完整冲突稿，不把旧普通草稿备份写回", async () => {
+test("另一窗口结束队列编辑时直接清理编辑记录且不生成冲突提示，同时不把旧普通草稿备份写回", async () => {
   const edit = { threadId: "main", editId: "edit", deviceId: "device", state: "editing",
     text: "本页修改", skills: [{ name: "review", path: "/skill", _offset: 1 }],
     attachments: [{ kind: "remote-file", name: "资料.txt", source: "a".repeat(64) }],
     backup: { text: "过期备份" } };
-  const saved = [], order = [], prompt = { value: edit.text };
+  const removed = [], prompt = { value: edit.text };
   const context = nodeVm.createContext({ queuedEdits: new Map([["main", edit]]),
     selectedId: "main", thread: { id: "main", queuedEdits: [] }, editingQueuedMessage: edit,
     notifiedQueueEdits: [], modelChoiceVersion: 2, session: { device: { id: "device" } },
-    recoveryScope: "scope", failedInputRecoveries: new Map(), randomId: () => "recovery",
-    snapshotDraft: () => ({ text: prompt.value, skills: edit.skills, attachments: edit.attachments }),
-    recoveryStore: { put: async (_scope, entries) => { saved.push(...structuredClone(entries)); order.push("preserved"); } },
+    recoveryScope: "scope", failedInputRecoveries: new Map(),
+    recoveryStore: { put: async () => assert.fail("不再写入 queue-edit-ended 冲突恢复记录") },
     persistSmallInputRecoveries() {}, persistQueuedEdits() {}, notice: message => assert.fail(message),
-    persistQueuedEditDraft: async (_edit, remove) => { assert.equal(remove, true); order.push("removed"); },
+    persistQueuedEditDraft: async (value, remove) => { assert.equal(remove, true); removed.push(value.editId); },
     storeDraft: () => assert.fail("不能用旧 backup 覆盖其他窗口的新草稿"),
     restoreDraft: () => { prompt.value = "另一窗口的新普通草稿"; }, $: () => prompt,
   });
   nodeVm.runInContext([
     sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
-    sourceSection("async function preserveEndedQueuedDraft(", "function matchingDraft("),
     sourceSection("function finishQueuedMessageEdit(", "function completeQueuedEditAction("),
   ].join("\n"), context);
-  context.finishQueuedMessageEdit(edit, { preserveDraft: true });
+  context.finishQueuedMessageEdit(edit);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(order, ["preserved", "removed"]);
-  assert.equal(saved[0].value.draft.text, "本页修改");
-  assert.equal(saved[0].value.draft.skills[0].name, "review");
-  assert.equal(saved[0].value.draft.attachments[0].name, "资料.txt");
+  assert.deepEqual(removed, ["edit"]);
+  assert.equal(context.failedInputRecoveries.size, 0);
   assert.equal(prompt.value, "另一窗口的新普通草稿");
   assert.equal(context.editingQueuedMessage, null);
+});
+
+test("启动恢复与输入恢复横幅自动清理并忽略历史遗留的 queue-edit-ended 提示", async () => {
+  const removedIds = [], storage = new Map();
+  const legacy = { id: "queue-old", action: "send", payload: { threadId: "main" }, deviceId: "dev",
+    recoveryScope: "scope-1", recoveryReason: "queue-edit-ended", draft: { text: "旧冲突稿", skills: [], attachments: [] } };
+  const realFailed = { id: "send-fail", action: "send", payload: { threadId: "main" }, deviceId: "dev",
+    recoveryScope: "scope-1", draft: { text: "真发送失败", skills: [], attachments: [] } };
+  const otherScopeFailed = { id: "other-fail", action: "send", payload: { threadId: "main" }, deviceId: "other-dev",
+    recoveryScope: "scope-2", sessionRecovery: true, draft: { text: "其他授权失败稿", skills: [], attachments: [] } };
+  storage.set("codex-elves-failed-inputs", JSON.stringify([legacy, { ...realFailed, sessionRecovery: true }, otherScopeFailed]));
+  const context = nodeVm.createContext({
+    Set, Map, WeakMap, Array, Promise, Object, JSON,
+    session: { device: { id: "dev", createdAtMs: 1 } },
+    selectedId: "main", creating: false, busy: false, stopping: false, pending: null,
+    editingQueuedMessage: null, editingMessage: null,
+    privateInputScope: () => "scope-1",
+    draftKey: () => "main", newDraftKey: () => "$new:",
+    threadReadOnly: () => false,
+    snapshotDraft: () => ({ text: "", skills: [], attachments: [], goalMode: null, scheduledAtMs: null }),
+    recoveryGeneration: 1, recoveryScope: "scope-1",
+    setRecoveryScope() {},
+    validSkillSelection: Array.isArray,
+    sessionStorage: {
+      getItem: key => storage.has(key) ? storage.get(key) : null,
+      setItem: (key, val) => storage.set(key, val),
+      removeItem: key => storage.delete(key),
+    },
+    recoveryStore: {
+      activate: async () => {},
+      list: async (_scope, kind) => kind === "failed"
+        ? [{ id: legacy.id, value: structuredClone(legacy) }, { id: realFailed.id, value: structuredClone(realFailed) }] : [],
+      remove: async (_scope, kind, id) => { if (kind === "failed") removedIds.push(id); },
+    },
+    allReceipts: () => [], receiptBelongsHere: () => false, receiptById: () => null, installReceipt() {},
+    goalComposerRecoveries: new Map(), submittedDrafts: new WeakMap(), failedInputRecoveries: new Map(),
+    queuedEdits: new Map(), drafts: new Map(), skillDrafts: new Map(), attachmentDrafts: new Map(),
+    goalDrafts: new Map(), scheduledAtDrafts: new Map(), scheduledMessageDrafts: new Map(), draftPermissionChoices: new Map(),
+    draftKeyBackend: () => "", permissionModeKnown: () => false,
+    element: (tag, className, text) => ({ tag, className, text, children: [], append(...c) { this.children.push(...c); } }),
+    createButton: opts => ({ tag: "button", ...opts }),
+  });
+  nodeVm.runInContext([
+    sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
+    sourceSection("function restoreSmallInputRecoveries(", "function ordinaryInputRecord("),
+    sourceSection("async function restorePrivateInputs(", "async function recoverFailedInput("),
+    sourceSection("function renderFailedInputRecovery(", "async function sendMessage("),
+  ].join("\n"), context);
+
+  context.restoreSmallInputRecoveries();
+  assert.equal(context.failedInputRecoveries.has(legacy.id), false, "sessionStorage 中的旧 queue-edit-ended 应被丢弃");
+  assert.equal(context.failedInputRecoveries.has(realFailed.id), true);
+  assert.equal(context.failedInputRecoveries.has(otherScopeFailed.id), false, "其他授权的记录不能载入当前作用域内存");
+  const storedAfterRestore = JSON.parse(storage.get("codex-elves-failed-inputs"));
+  assert.deepEqual(storedAfterRestore.map(item => item.id), [realFailed.id, otherScopeFailed.id],
+    "清理旧 queue-edit-ended 时不得误删其他授权作用域的有效恢复记录");
+
+  context.failedInputRecoveries.clear();
+  await context.restorePrivateInputs(context.session);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(removedIds, [legacy.id], "IndexedDB 中的历史 queue-edit-ended 记录应自动清理");
+  assert.equal(context.failedInputRecoveries.has(legacy.id), false);
+  assert.equal(context.failedInputRecoveries.has(realFailed.id), true);
+
+  // 即使内存里人为塞入 queue-edit-ended，渲染层也不得再展示该提示，且不能遮挡后续有效失败记录。
+  context.failedInputRecoveries.clear();
+  context.failedInputRecoveries.set(legacy.id, legacy);
+  const root = { children: [], append(...c) { this.children.push(...c); } };
+  context.renderFailedInputRecovery(root);
+  assert.equal(root.children.length, 0);
+
+  context.failedInputRecoveries.set(realFailed.id, realFailed);
+  context.renderFailedInputRecovery(root);
+  assert.equal(root.children.length, 1, "排在前面的 queue-edit-ended 不得遮挡有效发送失败恢复横幅");
+  assert.match(root.children[0].text, /上次发送失败/);
 });
 
 function queuedEditFeedbackHarness() {
@@ -32539,7 +32610,6 @@ test("参考 Codex App：连续编辑队列 A→B 压栈保留 A 草稿，B 提�
     reportMutationError: error => notices.push({ text: error.message, error: true }),
     notice: (text, error) => notices.push({ text, error: !!error }),
     applyQueuedSendResult() {},
-    preserveEndedQueuedDraft: async () => {},
     persistQueuedEditDraft: async () => {},
     mutate: async (action, payload) => {
       calls.push({ action, payload });
@@ -32552,7 +32622,7 @@ test("参考 Codex App：连续编辑队列 A→B 压栈保留 A 草稿，B 提�
     sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
     sourceSection("function queuedEditChain("),
     sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
-    sourceSection("function persistQueuedEdits(", "async function preserveEndedQueuedDraft("),
+    sourceSection("function persistQueuedEdits(", "function matchingDraft("),
     sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
     sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
     sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),
@@ -32657,7 +32727,7 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
   assert.match(shellSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
 });
 
-test("参考 Codex App：跨窗口结束底层排队编辑时剥离并保稿不打断栈顶，持久恢复优先选栈顶", async () => {
+test("参考 Codex App：跨窗口结束底层排队编辑时直接剥离不打断栈顶，持久恢复优先选栈顶", async () => {
   const editA = { threadId: "t1", editId: "edit-a", deviceId: "dev", state: "editing", recoveryScope: "scope-1",
     message: { id: "q-a" }, originalText: "A 原文", text: "A 冲突稿", skills: [], attachments: [],
     backup: { text: "", skills: [], attachments: [], goalMode: null }, previousEdit: null };
@@ -32665,8 +32735,8 @@ test("参考 Codex App：跨窗口结束底层排队编辑时剥离并保稿不�
     message: { id: "q-b" }, originalText: "B 原文", text: "B 正在写", skills: [], attachments: [],
     backup: { text: "A 冲突稿", skills: [], attachments: [], goalMode: null }, previousEdit: editA };
 
-  // 1) reconcileQueuedEditRecovery：服务端仅剩 edit-b，底层 edit-a 已被另一端结束 -> 剥离 edit-a 并保稿，edit-b 不受影响
-  const preserved = [], removed = [];
+  // 1) reconcileQueuedEditRecovery：服务端仅剩 edit-b，底层 edit-a 已被另一端结束 -> 直接剥离 edit-a 且不生成冲突恢复，edit-b 不受影响
+  const removed = [];
   const reconcileCtx = nodeVm.createContext({
     Set, Map, Array, Promise,
     selectedId: "t1", session: { device: { id: "dev" } },
@@ -32677,7 +32747,6 @@ test("参考 Codex App：跨窗口结束底层排队编辑时剥离并保稿不�
     $: () => ({ value: "B 正在写" }),
     persistQueuedEdits() {},
     persistQueuedEditDraft: async (e, rm) => { if (rm) removed.push(e.editId); },
-    preserveEndedQueuedDraft: async (e, draft) => { preserved.push([e.editId, draft.text]); },
     notice: msg => assert.fail(msg),
   });
   nodeVm.runInContext([
@@ -32692,7 +32761,6 @@ test("参考 Codex App：跨窗口结束底层排队编辑时剥离并保稿不�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reconcileCtx.editingQueuedMessage, editB, "剥离底层已结束编辑不得打断当前正在编辑的栈顶 B");
   assert.equal(editB.previousEdit, null, "已结束的底层 A 应从 B.previousEdit 链中移除");
-  assert.deepEqual(preserved, [["edit-a", "A 冲突稿"]]);
   assert.deepEqual(removed, ["edit-a"]);
 
   // 2) IndexedDB 持久化恢复：同时存在 edit-a（排在前面）与 edit-b（引用 edit-a），必须恢复栈顶 edit-b
@@ -33587,7 +33655,6 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
     reportMutationError: error => notices.push({ text: error.message, error: true }),
     notice: (text, error) => notices.push({ text, error: !!error }),
     applyQueuedSendResult() {},
-    preserveEndedQueuedDraft: async () => {},
     persistQueuedEditDraft: async (e, rm) => { if (rm) deletedIdb.push(e.editId); },
     mutate: async (action, payload) => {
       calls.push({ action, payload });
@@ -33598,7 +33665,7 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
     sourceSection("function validQueuedMessageEdit(", "function restoreQueuedEdits("),
     sourceSection("function queuedEditChain("),
     sourceSection("function inputDraftEmpty(", "function persistInputDraft("),
-    sourceSection("function persistQueuedEdits(", "async function preserveEndedQueuedDraft("),
+    sourceSection("function persistQueuedEdits(", "function matchingDraft("),
     sourceSection("function restoreQueuedMessageEdit(", "function clearSubmittedDraft("),
     sourceSection("async function beginQueuedMessageEdit(", "async function submitQueuedMessageEdit("),
     sourceSection("function sameQueuedSkills(", "function maybeEditLastQueuedMessageFromKeydown("),

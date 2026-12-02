@@ -17,7 +17,7 @@ import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restor
 import { composerInputContent, queuedMessageInputDraft } from "../composer/input-content.js";
 import {
   inputDraftEmpty, persistQueuedEditDraft, persistQueuedEdits, recoveryGeneration, rememberDraft,
-  rememberQueuedMessageEdit, snapshotDraft, preserveEndedQueuedDraft
+  rememberQueuedMessageEdit, snapshotDraft
 } from "../composer/drafts.js";
 import {
   modelChoiceVersion, selectedEffort, selectedModel, setSelectedEffort, setSelectedModel
@@ -288,7 +288,7 @@ async function requestQueuedMessageEdit(edit) {
     if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
   }
 }
-export function finishQueuedMessageEdit(edit, { preserveDraft = false } = {}) {
+export function finishQueuedMessageEdit(edit) {
   if (!edit) return;
   const head = queuedEdits.get(edit.threadId);
   const isHead = head === edit;
@@ -299,8 +299,6 @@ export function finishQueuedMessageEdit(edit, { preserveDraft = false } = {}) {
     }
     if (!parent) return;
   }
-  const draft = preserveDraft ? editingQueuedMessage === edit && selectedId === edit.threadId ? snapshotDraft()
-    : { text: edit.text, skills: edit.skills || [], attachments: edit.attachments || [], goalMode: null } : null;
   const previous = edit.previousEdit
     && (typeof validQueuedMessageEdit !== "function" || validQueuedMessageEdit(edit.previousEdit))
     ? edit.previousEdit : null;
@@ -313,9 +311,8 @@ export function finishQueuedMessageEdit(edit, { preserveDraft = false } = {}) {
   } else {
     parent.previousEdit = previous;
   }
-  // 先保存冲突稿，再移除编辑恢复记录；保存失败仍留原记录，不能以空队列当作丢稿理由。
-  const preserved = draft && !inputDraftEmpty(draft) ? preserveEndedQueuedDraft(edit, draft) : Promise.resolve();
-  void preserved.then(() => persistQueuedEditDraft(edit, true)).catch(error => notice(error.message, true));
+  // 用户明确要求移除“排队消息已在其他操作中完成”冲突恢复提示，结束编辑后直接移除对应编辑恢复记录。
+  void persistQueuedEditDraft(edit, true).catch(error => notice(error.message, true));
   if (selectedId === edit.threadId && thread?.id === edit.threadId) {
     thread.queuedEdits = (thread.queuedEdits || []).filter(value => value.editId !== edit.editId);
     if (notifiedQueueEdits) setNotifiedQueueEdits(notifiedQueueEdits.filter(value => value.editId !== edit.editId));
@@ -395,8 +392,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
       edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
     }
     persistQueuedEdits();
-  } else finishQueuedMessageEdit(edit, { preserveDraft: action === "editQueued"
-    && edit.submittedRevision != null && edit.draftRevision !== edit.submittedRevision });
+  } else finishQueuedMessageEdit(edit);
   updateComposer();
 }
 export async function submitQueuedMessageEdit() {
@@ -427,7 +423,6 @@ export async function submitQueuedMessageEdit() {
   if ((draft.skills?.length || content.retainedFileSources.length) && (!edit.completeInput || !queueCapability("queuedDraftEditing"))) {
     notice("当前服务尚不支持完整队列编辑，请更新后重试；Skill 和附件已保留。", true); return;
   }
-  edit.submittedRevision = (edit.draftRevision || 0) + 1;
   try { rememberQueuedMessageEdit(true); }
   catch (error) { notice(error.message, true); return; }
   const { threadId, message } = edit, messageId = message.id;

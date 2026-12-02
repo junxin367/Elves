@@ -193,14 +193,15 @@ function reconcileQueuedEditRecovery(threadId, edits) {
   const current = receiptForPayload({ threadId });
   const pendingEditId = queuedEditActions.has(current?.action) && current.deviceId === session?.device?.id
     && current.payload?.threadId === threadId ? current.payload?.editId : null;
-  // 连续切换编辑时可能存在多层 previousEdit 栈：自底向上核对每条，已由其他端结束的条目安全剥离并保留冲突稿。
+  // 连续切换编辑时可能存在多层 previousEdit 栈：自底向上核对每条，已结束的条目直接剥离；
+  // 用户明确要求移除“排队消息已在其他操作中完成”提示，不再为其写入冲突恢复记录。
   const head = queuedEdits.get(threadId);
   if (!head) return;
   const chain = typeof queuedEditChain === "function" ? queuedEditChain(head) : [head];
   for (let index = chain.length - 1; index >= 0; --index) {
     const edit = chain[index];
     if (activeIds.has(edit.editId) || edit.completing || pendingEditId === edit.editId) continue;
-    finishQueuedMessageEdit(edit, { preserveDraft: true });
+    finishQueuedMessageEdit(edit);
   }
 }
 export function applyQueueSnapshot(id, messages, edits, snapshot = null, { authoritative = false, readVersion = null } = {}) {

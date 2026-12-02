@@ -122,10 +122,21 @@ export function persistInputDraft(key, remove = false) {
 export function restoreSmallInputRecoveries() {
   try {
     const records = JSON.parse(sessionStorage.getItem("codex-elves-failed-inputs") || "[]");
-    if (Array.isArray(records)) for (const record of records)
-      if (record?.deviceId === session?.device.id && record.recoveryScope === privateInputScope(session)
+    const deviceId = session?.device.id, scope = privateInputScope(session);
+    let droppedLegacy = false;
+    const retained = [];
+    if (Array.isArray(records)) for (const record of records) {
+      // 用户已明确移除“排队消息已在其他操作中完成”提示，恢复会话存储时只剔除该类历史记录，保留其他作用域的有效记录。
+      if (record?.recoveryReason === "queue-edit-ended") { droppedLegacy = true; continue; }
+      retained.push(record);
+      if (record?.deviceId === deviceId && record.recoveryScope === scope
           && typeof record.draft?.text === "string" && validSkillSelection(record.draft.skills))
         failedInputRecoveries.set(record.id, record);
+    }
+    if (droppedLegacy) try {
+      if (retained.length) sessionStorage.setItem("codex-elves-failed-inputs", JSON.stringify(retained));
+      else sessionStorage.removeItem("codex-elves-failed-inputs");
+    } catch {}
   } catch {}
 }
 export function smallInputStorageRecord(record) {
@@ -215,20 +226,7 @@ export function rememberQueuedMessageEdit(required = false) {
   // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
   editingQueuedMessage.skills = selectedSkills.map(skill => ({ ...skill }));
   editingQueuedMessage.attachments = composerAttachmentSnapshot();
-  editingQueuedMessage.draftRevision = (editingQueuedMessage.draftRevision || 0) + 1;
   persistQueuedEdits(required);
-}
-export async function preserveEndedQueuedDraft(edit, draft) {
-  // 另一窗口结束编辑不等于本页修改已经提交；独立保存为可恢复输入，不覆盖普通草稿。
-  const record = { id: `queue-${randomId()}`, action: "send", payload: { threadId: edit.threadId },
-    deviceId: edit.deviceId, recoveryScope: recoveryScope || privateInputScope(session),
-    draft, recoveryReason: "queue-edit-ended", time: Date.now() };
-  failedInputRecoveries.set(record.id, record);
-  try { await recoveryStore.put(record.recoveryScope, [{ kind: "failed", id: record.id, value: record }]); }
-  catch (error) {
-    record.sessionRecovery = true;
-    persistSmallInputRecoveries();
-  }
 }
 export function matchingDraft(draft, payload) {
   // Skill 跨过空白时可能得到相同 prompt，回执还需核对提交时的实际位置。
