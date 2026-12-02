@@ -33903,3 +33903,31 @@ test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光
   assert.ok(details.genericToolView);
   assert.equal(details.children[0].children[1].className, "tool-description working-label");
 });
+
+test("设置页全部行容器统一使用非交互 div，点击标题与说明不通过 <label> 误触右侧开关或控件", async () => {
+  const settingsFiles = [
+    "../assets/harness/features/settings/instance-settings.js",
+    "../assets/harness/features/settings/conversation-naming.js",
+    "../assets/harness/features/settings/remote-settings.js",
+    "../assets/harness/permissions.js",
+    "../assets/harness/features/session/instance-catalog.js",
+    "../assets/harness/features/appearance/dialog.js",
+    "../assets/harness/features/appearance/apply.js",
+  ];
+  for (const rel of settingsFiles) {
+    const src = await readFile(new URL(rel, import.meta.url), "utf8");
+    assert.doesNotMatch(
+      src,
+      /<label\b[^>]*class="[^"]*(?:appearance-field|appearance-notification-row)/,
+      `${rel} 不得使用 <label> 包裹设置行（点击标题会误触右侧开关/控件）`
+    );
+    assert.doesNotMatch(
+      src,
+      /element\(\s*["']label["']\s*,\s*["'][^"']*(?:appearance-field|appearance-notification-row|conversation-naming-threshold-item)/,
+      `${rel} 不得使用 element("label", ...) 创建设置行容器`
+    );
+  }
+  const namingSrc = await readFile(new URL("../assets/harness/features/settings/conversation-naming.js", import.meta.url), "utf8");
+  assert.match(namingSrc, /tag\s*=\s*"div"/, "会话命名行辅助函数默认容器必须为 div");
+  assert.doesNotMatch(namingSrc, /row\([^)]*,\s*["']label["']/, "会话命名行不得显式传入 label 容器");
+});

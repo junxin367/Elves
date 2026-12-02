@@ -197,7 +197,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   const identityLabel = element("span", "instance-identity-label", "接入方式");
   const identityValue = element("div", "instance-identity-value");
   if (name === "general") {
-    const row = element("label", "appearance-field");
+    // 用户要求设置行标题与说明不通过 <label> 转发点击触发右侧开关或控件；控件本体已具备完整 aria-label。
+    const row = element("div", "appearance-field");
     row.append(fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。"), display);
     head.append(row);
     // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址。
@@ -424,7 +425,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   }
 
   function addSwitch(card, key, label, description, value, unsupported = false, disabledTitle = "") {
-    const row = element("label", "appearance-field");
+    // 用户要求设置行使用非交互 div 容器，避免点击标题、说明或空白区误触右侧开关。
+    const row = element("div", "appearance-field");
     const control = switchControl(label, value);
     control.id = `settings-${name}-${key}`; control.settingsUnsupported = unsupported;
     if (disabledTitle && unsupported) control.title = disabledTitle;
@@ -565,7 +567,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       // 上下文大小三端统一按各自配置回显，未配置时输入框留空并仅在存在 cliPreview 时于左侧显示当前状态。
       const unit = option.unit || "";
       const hasMeta = Boolean(option.cliPreview || unit);
-      const row = element("label", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
+      // 整数设置行同样使用非交互 div，避免点击左侧标题或空白区聚焦输入框。
+      const row = element("div", hasMeta ? "appearance-field instance-setting-number-row" : "appearance-field");
       const input = element("input");
       input.type = "number"; input.step = "1"; input.setAttribute("inputmode", "numeric");
       input.id = `settings-${name}-${option.id}`; input.setAttribute("aria-label", option.label);

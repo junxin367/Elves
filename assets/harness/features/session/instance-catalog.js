@@ -92,7 +92,8 @@ export function renderSessionInstances() {
     const group = element("section", "session-instance-group");
     group.append(element("h4", "", `${kind.label}（${instances.length}）`));
     for (const instance of instances) {
-      const row = element("label", "appearance-notification-row session-instance-row");
+      // 用户要求设置内实例开关行使用非交互 div 容器，避免点击实例名称或路径误切开关。
+      const row = element("div", "appearance-notification-row session-instance-row");
       const copy = element("span", "appearance-environment-copy");
       copy.append(element("strong", "", instance.label), element("small", "muted", instance.status || "可接入"));
       if (instance.executable) copy.append(element("small", "muted session-instance-path", instance.executable));

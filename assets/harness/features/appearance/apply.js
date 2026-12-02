@@ -109,7 +109,8 @@ function setAutomaticThemeLightLux(value) {
   return true;
 }
 export function mountAutomaticThemeLightSetting(host) {
-  const row = element("label", "appearance-field"), controls = element("span", "appearance-font");
+  // 用户要求设置行统一使用非交互 div 容器，避免点击左侧标题误触右侧滑块；无障碍名称由 input aria-label 提供。
+  const row = element("div", "appearance-field"), controls = element("span", "appearance-font");
   const input = element("input"), output = element("output");
   input.id = "appearance-auto-light-lux"; input.type = "range";
   input.min = String(automaticThemeLightLuxMin); input.max = String(automaticThemeLightLuxMax); input.step = "1";

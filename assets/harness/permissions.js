@@ -108,7 +108,8 @@ export function mountInstancePermissions({
     for (const control of fieldControls) control.disabled = !allowed() || busy || control.permissionUnsupported;
   };
   function addField(label, name, options, value, disabled = false) {
-    const row = element("label", "appearance-field instance-permission-field");
+    // 用户要求设置行统一使用非交互 div 容器，仅点击选择器本体展开菜单，不通过 <label> 转发点击。
+    const row = element("div", "appearance-field instance-permission-field");
     row.append(element("span", "", label));
     if (name === "permissionMode" && ["default", "manual"].includes(value))
       value = options.find(option => ["default", "manual"].includes(option.value))?.value || value;

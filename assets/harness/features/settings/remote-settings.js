@@ -238,11 +238,12 @@ export function mountClaudeRecapSettings({
   let disposed = false, generation = 0, selected = "", current = null, loading = false, saving = false, needsRead = false;
   const alive = () => !disposed && page.isConnected && authorizationScope() === scope;
   const instances = selectControl("claude-recap-instance", "离开期间回顾的 Claude 实例", [], "");
-  const heading = element("label", "appearance-field");
+  // 用户要求设置行统一使用非交互 div 容器，避免点击标题或说明误触右侧选择器或开关。
+  const heading = element("div", "appearance-field");
   const instanceSlot = element("div");
   instanceSlot.append(instances);
   heading.append(element("span", "", "Claude 实例"), instanceSlot);
-  const row = element("label", "appearance-field appearance-notification-row");
+  const row = element("div", "appearance-field appearance-notification-row");
   const copy = element("span", "appearance-environment-copy");
   copy.append(element("strong", "", "离开期间回顾"),
     element("small", "muted", "离开后返回时自动回顾会话进展；关闭后保留已有回顾。"));

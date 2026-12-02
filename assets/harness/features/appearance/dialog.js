@@ -375,10 +375,11 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户确认“个人 → 会话”改为“常规”；Claude 专属选项移入所选实例，不再混在设备显示偏好中。 -->
     <h3 class="appearance-panel-title">常规</h3>
     <section class="appearance-section"><h4>会话显示</h4><div class="appearance-card">
-    <label class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-conversation-width" class="ui-input-unit-field" type="number" inputmode="numeric" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
+    <!-- 用户要求设置页行容器统一使用非交互 div，避免点击左侧标题或说明误触右侧控件；各控件均保留独立 aria-label。 -->
+    <div class="appearance-field appearance-width-field"><span class="appearance-field-copy"><span>会话正文宽度上限</span><small>默认 950px，仅在右侧可用空间不足时自动收窄。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-conversation-width" class="ui-input-unit-field" type="number" inputmode="numeric" min="${conversationWidthMin}" max="${conversationWidthMax}" step="10" value="${appearance.conversationWidth}" aria-label="会话正文宽度上限"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
     <div class="appearance-field appearance-thread-limit-field"><span>每个项目显示会话数</span><div id="appearance-project-thread-limit-slot"></div></div>
     <!-- 用户要求在常规设置中配置快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。 -->
-    <label class="appearance-field appearance-live-cache-field"><span class="appearance-field-copy"><span>快速切换保留会话数</span><small>默认 ${liveThreadCacheDefault} 个，仅保存于当前客户端。已打开会话在后台持续同步最新内容，切换直接显示；执行中会话始终保留。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-live-thread-limit" class="ui-input-unit-field" type="number" inputmode="numeric" min="${liveThreadCacheMin}" max="${liveThreadCacheMax}" step="1" value="${appearance.liveThreadCacheLimit}" aria-label="快速切换保留会话数"><span class="ui-input-unit-suffix" aria-hidden="true">个</span></span></label>
+    <div class="appearance-field appearance-live-cache-field"><span class="appearance-field-copy"><span>快速切换保留会话数</span><small>默认 ${liveThreadCacheDefault} 个，仅保存于当前客户端。已打开会话在后台持续同步最新内容，切换直接显示；执行中会话始终保留。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-live-thread-limit" class="ui-input-unit-field" type="number" inputmode="numeric" min="${liveThreadCacheMin}" max="${liveThreadCacheMax}" step="1" value="${appearance.liveThreadCacheLimit}" aria-label="快速切换保留会话数"><span class="ui-input-unit-suffix" aria-hidden="true">个</span></span></div>
     </div>
     <!-- 用户要求离线缓存提示置于常规页卡片外底部，消除卡片末行多余底边并避免窄屏挤压重试按钮。 -->
     <div id="appearance-cache-state" class="appearance-cache-banner" role="status" hidden></div>
@@ -428,14 +429,14 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div class="appearance-card">
       <div class="appearance-field"><span>主题</span><div id="appearance-preset-slot"></div></div>
       <div id="appearance-colors"></div>
-      <!-- 用户要求对比度使用滑块，拖动时实时应用，只更新当前主题的明暗模式。 -->
-      <label class="appearance-field"><span>对比度</span><span class="appearance-font"><input id="appearance-contrast" type="range" min="${appearanceContrastMin}" max="${appearanceContrastMax}" step="1" aria-label="外观对比度"><output id="appearance-contrast-value" for="appearance-contrast" aria-hidden="true"></output></span></label>
+      <!-- 用户要求对比度使用滑块，拖动时实时应用，只更新当前主题的明暗模式；行容器使用非交互 div 不转发标题点击。 -->
+      <div class="appearance-field"><span>对比度</span><span class="appearance-font"><input id="appearance-contrast" type="range" min="${appearanceContrastMin}" max="${appearanceContrastMax}" step="1" aria-label="外观对比度"><output id="appearance-contrast-value" for="appearance-contrast" aria-hidden="true"></output></span></div>
     </div></section>
     <section class="appearance-section appearance-background-section"><h4>背景图片</h4><div class="appearance-card">
     <div class="appearance-field appearance-background-field"><span>图片</span><div class="appearance-background-actions"><input id="appearance-background-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden><button type="button" id="appearance-background-action" class="ui-button ui-button--secondary ui-button--md"></button></div></div>
     <div id="appearance-background-preview" class="appearance-background-preview" hidden><img id="appearance-background-thumbnail" alt=""><span id="appearance-background-name"></span></div>
     <!-- 用户要求背景透明度改为数字输入，统一接入带单位后缀数字框组件（ui/input.js），保留 1～100% 和无背景图片时禁用的约束；补齐 .appearance-field-copy--compact 保证校验错误 0 增高、0 挤压。 -->
-    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">透明度</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-background-opacity" class="ui-input-unit-field" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span class="ui-input-unit-suffix" aria-hidden="true">%</span></span></label>
+    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">透明度</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-background-opacity" class="ui-input-unit-field" type="number" inputmode="numeric" min="${backgroundOpacityMin}" max="${backgroundOpacityMax}" step="1" aria-label="背景透明度"><span class="ui-input-unit-suffix" aria-hidden="true">%</span></span></div>
     <div class="appearance-field"><span>图片铺法</span><div id="appearance-background-fit-slot"></div></div>
     </div>
     <!-- 背景状态提示移出卡片外并保留固定占位槽，消除末行多余底边框与出错时推动下方区域跳动。 -->
@@ -446,11 +447,11 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <!-- 用户要求界面字体位于界面字号上方；两者同属字体与排版分组。 -->
     <div class="appearance-field"><span>界面字体</span><div id="appearance-ui-font-slot"></div></div>
     <!-- 用户要求字号均改为数值输入并统一使用带单位后缀数字框组件（ui/input.js）；界面 10～20、代码 8～24、阅读 6～14 的原有范围与校验同步保留，并接入 0 增高错误容器。 -->
-    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">界面字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
+    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">界面字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-font" class="ui-input-unit-field" type="number" inputmode="numeric" min="10" max="20" step="1" aria-label="界面字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
     <div class="appearance-field"><span>界面字重</span><div id="appearance-ui-font-weight-slot"></div></div>
     <p class="appearance-font-preview">Elves · 你好，开始新的会话 Aa 012345</p>
     <div class="appearance-field"><span>代码字体</span><div id="appearance-code-font-slot"></div></div>
-    <label class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">代码字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></label>
+    <div class="appearance-field"><span class="appearance-field-copy appearance-field-copy--compact"><span class="appearance-field-title">代码字号</span></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-code-font-size" class="ui-input-unit-field" type="number" inputmode="numeric" min="8" max="24" step="1" aria-label="代码字号"><span class="ui-input-unit-suffix" aria-hidden="true">px</span></span></div>
     <div class="appearance-field"><span>代码字重</span><div id="appearance-code-font-weight-slot"></div></div>
     <pre class="appearance-code-preview">const greeting = "Hello, 你好";\n0123456789  () [] {} =&gt;</pre>
     <!-- 文件阅读字号说明收归 .appearance-field-copy，去除原说明行上方的多余横线；右侧“恢复默认”与 36px 输入框等高同行，出错时原位替换说明文字（0 增高）。 -->
@@ -649,7 +650,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     rows.setAttribute("aria-busy", "true");
     const controls = new Map();
     const addSwitch = (key, label, destination) => {
-      const row = element("label", "appearance-notification-row");
+      // 用户要求设置内开关行使用非交互 div 容器，仅点击开关本体触发切换，不因点击标题误触。
+      const row = element("div", "appearance-notification-row");
       const text = element("span", "", label);
       const control = createSwitch({ ariaLabel: label, disabled: true });
       control.dataset.notificationSetting = key;

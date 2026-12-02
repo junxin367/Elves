@@ -64,7 +64,8 @@ export function mountConversationNaming(page) {
   // 用户确认两个可编辑门槛，20 条或 6000 个 Unicode 字符满足任一项检查；与服务端 Settings 同步。
   const interval = numberControl(namingLabels.refreshEveryMessages, 1, 1000);
   const characters = numberControl(namingLabels.refreshAfterChars, 1, 1000000);
-  const row = (label, description, control, tag = "label", parent = card) => {
+  // 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；无障碍名称由各控件 aria-label 提供。
+  const row = (label, description, control, tag = "div", parent = card) => {
     const field = element(tag, "appearance-field"), copy = element("span", "appearance-field-copy");
     copy.append(element("span", "", label));
     if (description) copy.append(element("small", "", description));
@@ -90,13 +91,13 @@ export function mountConversationNaming(page) {
   });
   promptSettings.setAttribute("aria-haspopup", "dialog");
   row(namingLabels.systemPrompt, "", promptSettings, "div");
-  row(namingLabels.refresh, "手动命名的会话不自动更新。", refresh, "label", refreshCard);
+  row(namingLabels.refresh, "手动命名的会话不自动更新。", refresh, "div", refreshCard);
   // 用户要求按确认稿分组，但不显示“主题未变保留原标题”及底部解释块；仅保留必要的条件和单位。
   const condition = element("p", "conversation-naming-check-heading");
   condition.append(element("span", "", "检查条件"), element("small", "", "满足任一条件时检查"));
   thresholds.append(condition);
-  row(namingLabels.refreshEveryMessages, "仅统计已接收的用户文字消息。", unitControl(interval, "条"), "label", thresholds);
-  row(namingLabels.refreshAfterChars, "不包含助手回复和工具输出。", unitControl(characters, "字符", true), "label", thresholds);
+  row(namingLabels.refreshEveryMessages, "仅统计已接收的用户文字消息。", unitControl(interval, "条"), "div", thresholds);
+  row(namingLabels.refreshAfterChars, "不包含助手回复和工具输出。", unitControl(characters, "字符", true), "div", thresholds);
   refreshCard.append(thresholds);
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
