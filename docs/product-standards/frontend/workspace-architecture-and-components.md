@@ -14,9 +14,34 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | --- | --- | --- | --- |
 | 入口 | `app.js` | 注册上层动作，按固定顺序调用各模块的启动函数，最后发起连接 | 全部 |
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
-| 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js` | `core/`、`ui/`、根目录独立模块 |
+| 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
-| 独立模块 | 根目录其余文件 | `format.js`、`channels.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
+| 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
+
+```mermaid
+flowchart TB
+    Entry["app.js (入口装配与动作注册)"]
+    Features["features/ (会话 · 侧栏 · 输入区 · 正文 · 队列 · 目标 · 设置 · api.js / shell.js)"]
+    Core["core/ (state.js · stores.js · util.js · actions.js · request-scheduler.js)"]
+    Ui["ui/ (纯展示组件 · button / input / select / popup / dialog / state-block)"]
+    RootStorage["根目录本地恢复与基础模块 (recovery-store.js · format.js · diagnostics.js)"]
+    RootTransport["根目录传输与事件层 (events-client.js · events-worker.js elves-events-v4 · channels.js)"]
+    RootTools["根目录工作区工具 (session-files.js · session-tools.js · markdown.js · attachments.js)"]
+    HarnessWs["Harness /api/events/ws?bin=1 (实时事件 + Read-Over-WS + 6 字节 gzip)"]
+    HarnessHttp["Harness HTTP/2 & HTTP/1.1 (写操作 /api/action/* · 413 回落 · 4 MiB Range 媒体)"]
+
+    Entry --> Features
+    Features --> Core
+    Features --> Ui
+    Features --> RootTransport
+    Features --> RootTools
+    Core --> Ui
+    Core --> RootStorage
+    RootTools --> Ui
+    RootTools --> RootTransport
+    RootTransport -->|"白名单只读 JSON + rpcCancel"| HarnessWs
+    RootTransport -->|"写操作 / 回落 / 媒体流"| HarnessHttp
+```
 
 `features/` 按领域分目录：
 

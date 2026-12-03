@@ -6,7 +6,7 @@
 
 Harness 的 Codex 实例使用独立 app-server。Elves 本机、网页和 Android 共用这一执行规则，不再提供运行模式开关、CDP 会话桥接、自动降级或自动切回。旧设备模式文件不再参与执行路径选择，已有设备授权、会话权限、回执和草稿继续保留。
 
-启动时只复用管理协议版本匹配的后台。当前版本为 `12`，以 [`service.rs`](../crates/elves-harness/src/service.rs) 的 `PROTOCOL_VERSION` 为准；新版将管理能力限定到本机身份，不能继续复用向远程开放管理的旧后台。客户端与 Harness 内嵌于同一个 `elves.exe`；源码变更需要重新构建并升级 Elves，本机工作区与已启用的远程入口分别验收。仅更新网页资源或编译安装包不表示正在运行的程序已更新，具体流程见 [Elves 与 Harness 更新](remote-service-update.md)。
+启动时只复用管理协议版本匹配的后台。当前版本为 `13`，以 [`service.rs`](../crates/elves-harness/src/service.rs) 的 `PROTOCOL_VERSION` 为准；新版将管理能力限定到本机身份，不能继续复用向远程开放管理的旧后台。客户端与 Harness 内嵌于同一个 `elves.exe`；源码变更需要重新构建并升级 Elves，本机工作区与已启用的远程入口分别验收。仅更新网页资源或编译安装包不表示正在运行的程序已更新，具体流程见 [Elves 与 Harness 更新](remote-service-update.md)。
 
 Codex 的读取和写入统一进入 `Harness`，只使用服务独立启动的 app-server。远程功能不依赖 Codex App 运行，不连接桌面 IPC、调试端口或页面内部对象，也不转发给代理管理器代执行。项目已删除 Codex App 注入、CDP 和旧 launcher；代理管理器仅管理供应商、独立本地代理和本地会话数据。
 
@@ -50,18 +50,20 @@ Harness 执行作用域、目录预热、队列派发和事件监听固定使用
 
 ## 服务职责
 
-网页继续使用原有 HTTP 业务接口。`HarnessController` 区分本机和远程身份，管理授权、回执与实例路由；Codex 执行适配器负责会话、队列、编辑事务、缓存、审批和通知，Claude 使用所属实例的 CLI；Codex app-server 是底层执行引擎。
+工作区前端（本机与远程共用）经 `RequestScheduler` 分级调度后采用双平面接入：白名单只读 JSON（`/api/read/*`、`/api/workspace/*` 与只读 `/api/settings/*`）优先经 `SharedWorker (elves-events-v4)` 复用单条 `/api/events/ws?bin=1`（支持 6 字节头二进制 gzip 与 `rpcCancel` 穿透取消），写操作、超限 `413`/断连回落及 4 MiB 分片媒体流走 HTTP/2 与 HTTP/1.1。`HarnessController` 经细粒度锁与 RFC 9113 `:authority` / 多 `cookie` 校验区分本机和远程身份，管理授权、回执与实例路由；Codex 执行适配器负责会话、队列、编辑事务、共享缓存、审批和通知，Claude 与 Antigravity 使用各自独立原生 CLI；持久业务与回执由 `harness.db`（SQLite WAL + 单写线程 + 4 读连接池）承接。完整系统与传输视图见 [Elves 与 Harness 架构](harness-architecture.md#总体架构图)。
 
 ```mermaid
 flowchart LR
-    Web[远程页面] --> Access[鉴权、回执、实例路由]
-    Access --> Harness[会话服务]
-    Harness --> Store[队列、编辑事务、设置]
-    Harness --> Runtime[常驻连接与请求关联]
-    Runtime --> Codex[Codex app-server]
-    Codex --> Projection[状态与事件整理]
-    Projection --> Filter[按设备过滤事件与回放]
-    Filter --> Web
+    Web["工作区页面 (本机 / 远程 / 侧边 iframe)"] --> Sched["RequestScheduler + SharedWorker elves-events-v4"]
+    Sched -->|"只读快车道 (/api/events/ws?bin=1 · 二进制 gzip)"| Access["访问边界 (RFC 9113 · 细粒度锁 · 回执 · 实例路由)"]
+    Sched -->|"写操作 / 413 回落 / 4 MiB Range (HTTP/2 & H1)"| Access
+    Access --> Harness["会话服务与 WS 只读分发 (单连接 32 并发 · SWR/共享缓存)"]
+    Harness --> Store["harness.db (SQLite WAL+NORMAL · 单写 + 4 读池 · 队列/编辑/回执)"]
+    Harness --> Runtime["常驻连接与请求关联 (私有 Unix Socket Proxy / stdio 兜底)"]
+    Runtime --> Codex["Codex 独立 app-server"]
+    Codex --> Projection["状态与事件整理 (Projection::push Notify 直推)"]
+    Projection --> Filter["按设备权限过滤与游标回放"]
+    Filter -->|"/api/events/ws?bin=1"| Sched
 ```
 
 Harness 本机入口启动后，异步启动隐藏的 app-server，预热会话、项目和模型目录。预热与事件监听并行，不阻塞 Elves 启动；失败记录诊断，后续访问继续按需重试。预热不恢复会话、不发送消息，也不改变会话写入归属。
@@ -94,7 +96,7 @@ Harness 本机入口启动后，异步启动隐藏的 app-server，预热会话�
 | 提示词优化、浏览器隧道 | 沿用已有独立服务，不增加 CDP 依赖 |
 | 通知、断线重连、双线路回放 | 独立事件记录；按设备过滤定向事件，保留连续游标 |
 
-队列保存于状态目录的 `remote-harness-state.json`。旧 `remote-access-device-runtimes.json` 不再读取，保留磁盘文件不改变执行路径。已有 HTTP 回执继续保存在原回执文件，不另建第二套请求去重规则。
+队列、编辑事务与 HTTP 回执已统一落盘到状态目录的 `harness.db`（运行时 `SQLite WAL + NORMAL`，单写线程 + 4 读连接池，见 [Harness 统一存储与共享缓存](harness-architecture.md#harness-统一存储与共享缓存)），不另建第二套请求去重规则。旧 `remote-harness-state.json`、`remote-access-receipts.json` 及 `remote-access-device-runtimes.json` 不再由运行时读取或改写，历史文件按安装迁移规则归档备份。
 
 进程中断时，已经派发但未确认的消息恢复为“待核对”，不能自动重发。服务只在历史中找到相同客户端消息标识的接受记录后确认成功。引擎内部错误与参数拒绝分别处理，不能把写入后的内部错误解释为“尚未发送”。
 

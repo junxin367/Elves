@@ -1,6 +1,74 @@
 # Elves 与 Harness 架构
 
-Elves 是用户安装的桌面产品。Harness 是独立执行产品，提供原生会话、实例设置、共享偏好及可选远程接入。代理设置、供应商切换、代理日志、本地会话管理和上下文压缩配置由独立的 Elves 代理管理器提供。“远程会话”只表示网页、PWA、Android 访问 Harness 的能力，不表示整个项目或后台架构。
+Elves 是用户安装的桌面产品。Harness 是独立执行产品，提供原生会话、实例设置、共享偏好及可选远程接入。渠道管理、本地协议代理和上下文压缩配置由独立的 Elves 代理管理器提供（固定三页结构，不提供会话管理页；会话删除由 Elves 工作区侧栏完成）。“远程会话”只表示网页、PWA、Android 访问 Harness 的能力，不表示整个项目或后台架构。
+
+## 总体架构图
+
+正式存档图纸（可编辑源文件：[elves-system-architecture.drawio](architecture/elves-system-architecture.drawio) · 矢量图：[elves-system-architecture.drawio.svg](architecture/elves-system-architecture.drawio.svg) · 归档索引：[architecture/README.md](architecture/README.md)）：
+
+![Elves 总体分层架构](architecture/elves-system-architecture.drawio.png)
+
+```mermaid
+flowchart TB
+    subgraph Clients["客户端与独立管理端"]
+        ElvesWin["Elves Windows 客户端 (elves.exe / WebView2)"]
+        RemoteClients["远程网页 / PWA / Android"]
+        ProxyManager["独立代理管理器 (elves-manager.exe / Tauri 三页)"]
+    end
+
+    subgraph FrontendTransport["前端调度与多路复用层 (assets/harness/)"]
+        ReqSched["RequestScheduler (P0-P3 优先级 · 去重 · 跨 iframe 限流)"]
+        SharedW["SharedWorker elves-events-v4 (移动/受限环境直连)"]
+        WsFast["Read-Over-WS 快车道 (/api/events/ws?bin=1 · 6 字节 gzip)"]
+        HttpMedia["HTTP 写/回落与媒体流 (413/429 回落 · 4 MiB Range)"]
+    end
+
+    subgraph AccessEntry["本机 / 远程 / 代理三路隔离入口"]
+        LocalListener["本机回环入口 (127.0.0.1:45223 · HTTP/1.1 + H2 · 本机 Cookie)"]
+        RemoteListener["远程入口 (默认 45222 · HTTP/2 + H1 · FRP ALPN h2 / zrok / ngrok)"]
+        LocalProxy["独立本地协议代理 (127.0.0.1:45221 · --proxy-service)"]
+    end
+
+    subgraph HarnessCore["Harness 核心服务 (elves.exe --harness-service)"]
+        AccessGuard["访问边界与鉴权 (RFC 9113 :authority 与多 Cookie · 细粒度锁)"]
+        WsRpc["WS 只读分发与实时推送 (单连接 32 并发 · rpcCancel · Notify 直推)"]
+        BizCore["业务控制器与共享缓存 (会话 · 工作区预览 · 回执 · SWR 环境缓存)"]
+        SqliteWal["harness.db (SQLite WAL+NORMAL · 单写线程 + 4 读连接池 · 提交后发布)"]
+    end
+
+    subgraph NativeEngines["原生执行引擎与上游服务 (禁止桥接 Codex App)"]
+        CodexEngine["Codex 私有 app-server (Unix Socket Proxy / stdio 兜底)"]
+        ClaudeEngine["WSL Claude CLI (stream-json · host.py + claude_shared.py)"]
+        AgyEngine["Antigravity 官方 agy CLI (agy acp + 本地非敏感配置/转录)"]
+        UpstreamApi["上游模型 API (Responses / Chat Completions / Anthropic / Gemini)"]
+    end
+
+    ElvesWin --> ReqSched
+    RemoteClients --> ReqSched
+    ReqSched --> SharedW
+    SharedW --> WsFast
+    ReqSched --> HttpMedia
+
+    WsFast --> LocalListener
+    WsFast --> RemoteListener
+    HttpMedia --> LocalListener
+    HttpMedia --> RemoteListener
+
+    LocalListener --> AccessGuard
+    RemoteListener --> AccessGuard
+    AccessGuard --> WsRpc
+    AccessGuard --> BizCore
+    WsRpc --> BizCore
+    BizCore --> SqliteWal
+    BizCore --> CodexEngine
+    BizCore --> ClaudeEngine
+    BizCore --> AgyEngine
+
+    ProxyManager -->|"Tauri 命令桥 (仅核心配置)"| LocalProxy
+    CodexEngine -.->|"可选指向 45221"| LocalProxy
+    ClaudeEngine -.->|"可选指向 45221"| LocalProxy
+    LocalProxy -->|"统一 IR / 透传 / 双段 WS"| UpstreamApi
+```
 
 ## 代码边界
 
@@ -22,7 +90,7 @@ Elves 是用户安装的桌面产品。Harness 是独立执行产品，提供原
 
 默认运行 `elves.exe` 创建原生窗口，自动启动同一程序的 `--harness-service` 后台模式。后台先启动本机回环工作区，再启动会话执行和可选远程接入。代理服务由 Elves 客户端按启动策略单独拉起，也可以由代理管理器单独启动；代理管理器只通过核心设置管理代理，不接管 Harness 会话请求。
 
-当前已启用供应商的本地代理开关和“随 Elves 启动”开关同时为真时，Elves 客户端会启动独立的 `--proxy-service` 子进程；代理管理器也可以按同一启动策略启动该进程。Harness 只负责本机工作区和会话执行，不再嵌入代理监视器。关闭启动策略只阻止自动拉起，不改变供应商请求是否走代理；管理器或 Harness 退出不会回收已运行的独立代理，代理默认端口 `45221`，与远程开关无关。供应商和显式协议配置按既有规则读取，不更改 Responses、Chat Completions、Anthropic 或 Gemini Interactions 的路由语义。
+当前启用开关和“随 Elves 启动”策略同时为真时，Elves 客户端会启动独立的 `--proxy-service` 子进程；代理管理器也可以按同一策略启停该进程。Harness 只负责本机工作区和会话执行，不再嵌入代理监视器。关闭启动策略只阻止自动拉起，不改变实例请求是否指向本地代理；管理器或 Harness 退出不会回收已运行的独立代理，代理默认端口 `45221`，与远程开关无关。本地协议代理与各 CLI 配置文件彻底解耦，不覆写 `~/.codex/config.toml`、`auth.json` 或 Claude `settings.json`，作为纯 API 聚合与自动协议网关统一接收 OpenAI Responses（HTTP / WS）、Chat Completions 与 Anthropic Messages 请求，通过统一 IR、同协议透传、异协议互转与双段解耦 WebSocket 转发上游。
 
 ## 本机与远程隔离
 
@@ -37,6 +105,60 @@ Elves 是用户安装的桌面产品。Harness 是独立执行产品，提供原
 Harness 不提供代理设置和会话管理页面或管理 API；代理管理器使用本机 Tauri 命令桥读取核心设置和本地会话数据。远程网页、PWA、Android 只提供会话和普通设置；旧 `/management/` 资源不再进入 Harness 清单，旧缓存入口继续拒绝该路径。
 
 本机客户端不使用远程密码登录。Cookie 失效后，受限原生命令重新建立或恢复本机 Cookie，随后只恢复会话读取；草稿与待确认回执保留，不重发写操作。本机恢复命令不接受目标地址，也不向网页返回令牌。
+
+## 传输与并发架构
+
+为消除 HTTP/1.1 同源 6 连接池拥塞、大读响应队头阻塞、后端全局大锁竞争及视频长连接占位，Elves 与 Harness 采用“前端调度 + 双平面传输 + 后端细粒度锁与 WAL 读写分离”架构（可编辑源文件：[elves-transport-concurrency.drawio](architecture/elves-transport-concurrency.drawio) · 矢量图：[elves-transport-concurrency.drawio.svg](architecture/elves-transport-concurrency.drawio.svg)）：
+
+![Elves 双平面传输与并发架构](architecture/elves-transport-concurrency.drawio.png)
+
+```mermaid
+flowchart LR
+    subgraph Client["前端工作区 (主窗口 / 侧边 iframe / 移动端)"]
+        UI["业务模块 (api.js / session-files.js / session-tools.js)"]
+        Sched["RequestScheduler (P0 核心直通 · P1-P3 分级 · 在途去重 · 跨 iframe 限流)"]
+        Worker["SharedWorker elves-events-v4 (多标签/iframe 共享单 WS · FIFO 解码链)"]
+        VideoUI["媒体播放器 (弹窗打开卸载页内流 · 关窗恢复进度)"]
+    end
+
+    subgraph DualPlane["双平面传输"]
+        WS["Read-Over-WS (/api/events/ws?bin=1 · 6 字节头 gzip · rpcCancel)"]
+        HTTP["HTTP/2 与 HTTP/1.1 (H2 256 并发流 / 20s PING · H1 95s keep-alive)"]
+    end
+
+    subgraph Server["Harness 服务并发核心"]
+        Guard["AccessBoundary (RFC 9113 :authority + 多 Cookie · 拆分细粒度锁)"]
+        RpcPool["WS 只读分发 (单连接 32 并发 · >=4 KiB gzip · 1 MiB 线/8 MiB 明文上限)"]
+        Notify["Projection::push Notify (微秒级实时事件直推)"]
+        SwrCache["SWR 环境缓存 + 共享查询缓存 (TTL 过期秒回旧值 + 后台单飞刷新)"]
+        DbPool["SQLite WAL + NORMAL (单写线程 + 4 读连接池 + 同域写栅栏)"]
+        MediaStream["视频与媒体流 (开放式 Range 封顶 4 MiB/片 206 · 闭区间/HEAD 原样)"]
+    end
+
+    UI --> Sched
+    Sched -->|"白名单只读 JSON (/api/read/* · /api/workspace/* · 只读 /api/settings/*)"| Worker
+    Worker --> WS
+    Sched -->|"写操作 /api/action/* · 回执 · 413/429/断连回落"| HTTP
+    VideoUI -->|"GET Range /api/workspace/media/* & /api/videos/*"| HTTP
+
+    WS --> Guard
+    HTTP --> Guard
+    Guard --> RpcPool
+    Guard --> SwrCache
+    Guard --> MediaStream
+    RpcPool --> SwrCache
+    SwrCache --> DbPool
+    Notify --> WS
+```
+
+| 层级 | 关键机制 | 已落地参数与边界 |
+| --- | --- | --- |
+| 前端请求调度 (`core/request-scheduler.js`) | P0–P3 四级优先级、同参数在途只读去重、多调用方独立 `AbortSignal`、跨 iframe 经 `window.top` 协调槽位 | P0（`thread` / `history` / `session` / 写操作 / 回执）直通且让 P2/P3 让路；HTTP 降级路径 P2 限并发 `<= 2`（侧边 iframe `<= 1`） |
+| 共享连接与只读快车道 (`events-client.js` / `events-worker.js` / `channels.js`) | `SharedWorker (elves-events-v4)` 复用单条 `/api/events/ws?bin=1`（不支持时自动直连）；覆盖 `/api/read/*`、`/api/workspace/*`、只读 `/api/settings/*` | 单连接最多 `32` 路在途只读 RPC；前端取消发 `rpcCancel` 穿透中止后端任务；遇 `413` / `429` / 断连自动回落 HTTP 并经非枚举 `excludedOrigins` 规避单次故障次通道 |
+| WS 二进制 gzip 帧 (`lib.rs` / `channels.js`) | 固定 6 字节协议头 `[0x7A][0x01][inflatedLen u32 LE]` + RFC 1952 gzip；前端串行 `decodeChain` 保序解压 | `>= 4 KiB` 启用 fast gzip，`< 4 KiB` 保持明文；线上单帧上限 `1 MiB`，明文与 Zip Bomb 硬上限 `8 MiB`（超限回 `413` 改走 HTTP）；支持 `ELVES_DISABLE_WS_GZIP=1` 应急降级 |
+| HTTP/2 与隧道兼容 (`configure_http_server` / `frp_tunnel.rs`) | 本机回环、远程监听、FRP 隧道与后台服务统一开启 H1 + H2；FRP TLS 协商 ALPN `["h2", "http/1.1"]` | H1 `keep_alive(true)` + `95s` `header_read_timeout`；H2 自适应窗口 + `20s` PING / `30s` 超时 + `256` 并发流；不开 RFC 8441 Extended CONNECT 保持 WS 通用 H1 Upgrade；`request_host` 支持 `:authority` 并拒重名冲突 `Host`，`cookie_value` 合并 RFC 9113 多条 `cookie` 头 |
+| 媒体分片与流槽位保护 (`video.rs` / `workspace/preview/media.rs` / `file-preview.js`) | 开放式 `Range: bytes=start-` 按单片封顶返回 `206`；闭区间、后缀 Range、`HEAD` 与无 Range `200` 保持原样 | 开放式 Range 单片上限 `4 MiB`（`MAX_OPEN_RANGE_CHUNK_BYTES`）；全屏视频弹窗打开时卸载页内 `<video>` 释放流连接，关窗自动恢复进度 |
+| 后端并发与实时推送 (`lib.rs` / `preferences.rs` / `storage.rs`) | 核心大锁拆分为 `auth` / `access_policy` / `event_seq` 等细粒度锁；`Projection::push` `Notify` 唤醒推送取代 650ms 轮询；环境探测 SWR 缓存 | `harness.db` 运行时采用 `WAL + NORMAL` + 单写线程 + 4 连接只读池 + 提交后发布与同域写栅栏；退出时持 `USE_LOCK` 执行 `wal_checkpoint(TRUNCATE)` 并切回 `DELETE` |
 
 ## Codex 执行引擎
 
@@ -258,7 +380,7 @@ Codex 的各业务字段分别落表；Claude / AGY 按会话保存元数据，�
 - 内存缓存继续使用已有请求合并与代次失效机制，不引入 Moka、Redis 或额外缓存库。原生只读缓存最多 64 项、单项 256 KiB；关联汇总最多 64 个主会话。客户端既有容量继续保持：只读 IndexedDB 32 MiB / 64 条 / 单条 6 MiB / 默认 7 天，正文内存 5 会话 / 6 MiB / 250 轮 / 3000 条目，额度页面内存最近 16 个实例。
 - `harness.db` 与可重建缓存分开管理。缓存维护不能清除业务回执、删除保护或完整额度观测。格式通过 SQLite `application_id` 与 `user_version=1` 校验，独立 `harness-storage-format.json` 证明目录已使用过业务库；破坏兼容的格式变更必须递增版本并增加安装转换。
 - 结构目录缺失但分表仍有记录时，整域与单条读写均报错，不用默认空值重建目录；整域读取与提交还核对记录所属表和已登记字段，异常时保留原数据。文件状态检查失败与文件不存在分开处理，损坏链接也算已有数据的证据。
-- 继续使用锁定的 `rusqlite 0.32.1` / `libsqlite3-sys 0.30.1`，采用 `DELETE` journal、`FULL` synchronous、5 秒锁等待，不启用 WAL。本轮未升级依赖，也未测已安装程序的 SQLite 运行时版本。
+- 继续使用锁定的 `rusqlite 0.32.1` / `libsqlite3-sys 0.30.1` 与 5 秒 `busy_timeout`。2026-11-30 初版采用 `DELETE` journal + `FULL` synchronous 单连接；后续并发升级后，运行时主库已改为 `WAL` journal + `NORMAL` synchronous + `wal_autocheckpoint=1000` + 单写线程与最多 4 连接只读池（`MAX_READ_POOL_SIZE = 4`），无关域实现零阻塞并发 WAL 读，同域在途异步写插入短 FIFO 写栅栏保障“读己所写”与提交后发布，正常退出或句柄关闭时在持有 `USE_LOCK` 期间执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并切回 `DELETE` 避免残留 `-wal/-shm` 文件；安装迁移与离线校验仍保持 `DELETE + FULL`。
 - 保持 `Harness → core / data`、`data → core` 的依赖方向，不让 core 反向依赖 Harness，也不以统一存储为由让代理复用 Harness 业务库。共享 `settings.json` 的跨进程读改写问题仍是已知边界，本次数据库改造不能声称顺带解决代理设置竞争。
 
 ### 安装专用迁移与失败处理

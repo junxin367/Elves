@@ -18,7 +18,8 @@
 ## 产品与架构
 
 - [产品规范索引](product-standards/README.md)：按主规范、会话、客户端与前端实现查阅；通用 UI 规则在根目录 [DESIGN.md](../DESIGN.md)。
-- [Elves 与 Harness 架构](harness-architecture.md)：代码边界、启动、本地代理和本机/远程隔离。
+- [Elves 与 Harness 架构](harness-architecture.md)：总体架构图、传输与并发架构、代码边界、启动、本地代理和本机/远程隔离。
+- [项目架构图存档](architecture/README.md)：总体分层架构与双平面传输并发架构的 `.drawio` / `.drawio.svg` / `.drawio.png` 正式图纸归档。
 - [工作区前端架构与公共组件](product-standards/frontend/workspace-architecture-and-components.md)：模块分层、Select 与弹层、共享管理前端及网页资源构建。
 - [公共 UI 组件效果稿存档](ui-components/README.md)：Button、Select & Input、DateTime 公共组件独立 HTML 效果稿归档。
 - [工作区文件查看规划：本机与远程](workspace-file-preview-plan.md)：文本、音视频、图片、PDF、Office 和 ZIP 的读取边界及验收要求；文件面板不提供原文件下载。
