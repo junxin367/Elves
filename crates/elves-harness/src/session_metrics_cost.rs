@@ -160,9 +160,23 @@ pub(super) fn parts_total(parts: &Value) -> Option<u64> {
     })
 }
 
-fn model_price<'a>(models: &'a Value, model: &str) -> Option<&'a Value> {
+/// Antigravity 会话统计的来源标记，由 antigravity/projection.rs 的 `compute_session_metrics` 写入，
+/// 前端 features/composer/metrics.js 也按它识别；修改时须同步这两处。
+const ANTIGRAVITY_SOURCE: &str = "antigravity-acp";
+
+fn antigravity_metrics(metrics: &Value) -> bool {
+    metrics["source"] == ANTIGRAVITY_SOURCE
+}
+
+fn model_price<'a>(models: &'a Value, model: &str, antigravity: bool) -> Option<&'a Value> {
     // 统一复用 public_prices::lookup（精确匹配优先，再兼容变体与跨源版本写法，不猜新型号）。
-    crate::public_prices::lookup(models, model)
+    // 用户要求（2026-12-03）：Antigravity 会话的调用型号可能带子代理服务标签（如 `gemini-4-hydrogen-tiered`），
+    // 改用 lookup_antigravity 按基础型号计价；在会话层按来源判断，已保存的旧计费明细无需迁移即可补算。
+    if antigravity {
+        crate::public_prices::lookup_antigravity(models, model)
+    } else {
+        crate::public_prices::lookup(models, model)
+    }
 }
 
 fn finite(value: &Value) -> Option<f64> {
@@ -235,12 +249,18 @@ fn part_rate(row: &Value, part: &Value, key: &str) -> Option<f64> {
     price.is_finite().then_some(price)
 }
 
-fn component_cost(models: &Value, part: &Value, field: &str, kind: &str) -> Option<f64> {
+fn component_cost(
+    models: &Value,
+    part: &Value,
+    field: &str,
+    kind: &str,
+    antigravity: bool,
+) -> Option<f64> {
     let tokens = count(&part[field])?;
     if tokens == 0 {
         return Some(0.0);
     }
-    let row = model_price(models, part["model"].as_str().unwrap_or(""))?;
+    let row = model_price(models, part["model"].as_str().unwrap_or(""), antigravity)?;
     let key = match kind {
         "input" => "input_cost_per_token",
         "output" => "output_cost_per_token",
@@ -269,6 +289,7 @@ fn component_cost(models: &Value, part: &Value, field: &str, kind: &str) -> Opti
 }
 
 pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
+    let antigravity = antigravity_metrics(&metrics);
     let Some(object) = metrics.as_object_mut() else {
         return metrics;
     };
@@ -296,7 +317,7 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
                     .filter(|sum| *sum <= SAFE_INTEGER)
             });
             let cost = parts.iter().try_fold(0.0, |sum, part| {
-                let value = sum + component_cost(prices, part, field, kind)?;
+                let value = sum + component_cost(prices, part, field, kind, antigravity)?;
                 value.is_finite().then_some(value)
             });
             total_cost = total_cost.zip(cost).map(|(total, cost)| total + cost);
@@ -346,12 +367,14 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
 /// 需要读盘或下载时在后台进行，统计响应不等待文件读取或网络。
 pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
+    let antigravity = antigravity_metrics(&metrics);
     if prices.is_object()
         && let Some(parts) = metrics["_billingParts"].as_array()
     {
         for part in parts {
+            // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。
             if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
-                && model_price(&prices, model).is_none()
+                && model_price(&prices, model, antigravity).is_none()
             {
                 crate::public_prices::notify_missing(directory, model);
             }
@@ -598,8 +621,15 @@ mod tests {
             &with_prices(value, &prices)["billing"]["totalCostUsd"],
             0.000105,
         );
-        assert!(model_price(&prices, "gemini-example-new").is_none());
-        assert!(model_price(&json!({"vertex_ai/gemini-example":{}}), "gemini-example").is_none());
+        assert!(model_price(&prices, "gemini-example-new", false).is_none());
+        assert!(
+            model_price(
+                &json!({"vertex_ai/gemini-example":{}}),
+                "gemini-example",
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -663,5 +693,44 @@ mod tests {
         let diff_billed = with_prices(diff_value, &prices);
         assert!(diff_billed["billing"]["rows"][1]["costUsd"].is_null());
         assert!(diff_billed["billing"]["totalCostUsd"].is_null());
+    }
+
+    #[test]
+    fn antigravity_session_cost_prices_subagent_serving_tags_with_the_base_model() {
+        // 2026-12-03 实测 agy 子代理调用名 `gemini-4-hydrogen-tiered-high`，公开价格表只有基础型号。
+        let prices = json!({"gemini-4-hydrogen":{"input_cost_per_token":0.0000015,
+            "output_cost_per_token":0.0000075,"cache_read_input_token_cost":0.000000075}});
+        let part = responses_part(
+            "gemini-4-hydrogen-tiered",
+            &json!({"inputTokens":1000,"outputTokens":100,"cachedInputTokens":400}),
+            true,
+            &Value::Null,
+        );
+        let turns = [
+            json!({"id":"turn","_acpUsage":{"inputTokens":1000,"uncachedInputTokens":600,
+            "cachedReadTokens":400,"outputTokens":100,"totalTokens":1100,
+            "billingParts":[part.clone()],"billingComplete":true}}),
+        ];
+        // 经 AGY 真实统计入口生成，同时锁定来源标记与计价规则之间的约定。
+        let metrics = crate::antigravity::projection::compute_session_metrics(
+            &turns,
+            &Value::Null,
+            "gemini-4-neon",
+            1000,
+        );
+        let billed = with_prices(metrics, &prices);
+        close(
+            &billed["billing"]["totalCostUsd"],
+            600.0 * 1.5e-6 + 100.0 * 7.5e-6 + 400.0 * 7.5e-8,
+        );
+        assert_eq!(
+            billed["billing"]["models"],
+            json!(["gemini-4-hydrogen-tiered"]),
+            "明细仍显示原生调用型号"
+        );
+        // 其他实例不套用 AGY 服务标签规则。
+        let mut codex = json!({"source":"codex-rollout","turnId":"turn","turnTokens":1100});
+        attach(&mut codex, json!([part]), true);
+        assert!(with_prices(codex, &prices)["billing"]["totalCostUsd"].is_null());
     }
 }

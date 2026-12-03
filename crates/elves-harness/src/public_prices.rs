@@ -1131,6 +1131,130 @@ pub(crate) fn lookup<'a>(models: &'a Value, model: &str) -> Option<&'a Value> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Antigravity 服务标签匹配
+// ---------------------------------------------------------------------------
+
+/// 用户要求（2026-12-03）：agy 子代理等原生调用的模型名会在基础型号后附带服务标签（实测
+/// `gemini-4-hydrogen-tiered-high`：`-high` 是思考深度，`-tiered` 是服务标签），公开价格表只收录基础型号。
+/// 自动同步价格必须能把这类变体匹配到基础型号价格，不能因缺价让额度详情只剩 Token，也不靠弹窗提醒补救。
+/// 上限 2 级：实测只有 1 级，另留 1 级给后续新增的标签；超过即视为不符合 AGY 命名，保持缺价。
+const ANTIGRAVITY_MAX_SERVING_TAGS: usize = 2;
+
+/// 代表其他型号、能力或价格档的名称段，永远不当作 Antigravity 服务标签剥离。
+/// 2026-12-03 用本机已同步的 1.4 万条公开价格逐一核对：Gemini / Claude / GPT 系列中
+/// `fast`、`lite`、`preview`、`instruct`、`mini`、`search`、`transcribe`、`tts`、`ultra` 接在基础名后都会变价，
+/// 其余为常见的型号档位、速度档、能力和 Claude 家族词。`max` 等思考深度词已由 `VARIANT_SUFFIXES` 先行处理。
+const ANTIGRAVITY_SKU_WORDS: &[&str] = &[
+    "lite",
+    "flash",
+    "pro",
+    "ultra",
+    "mini",
+    "nano",
+    "micro",
+    "plus",
+    "turbo",
+    "large",
+    "small",
+    "base",
+    "long",
+    "fast",
+    "ultrafast",
+    "highspeed",
+    "instant",
+    "priority",
+    "flex",
+    "batch",
+    "free",
+    "preview",
+    "exp",
+    "experimental",
+    "image",
+    "images",
+    "audio",
+    "tts",
+    "transcribe",
+    "live",
+    "realtime",
+    "embedding",
+    "embeddings",
+    "vision",
+    "search",
+    "research",
+    "deep",
+    "code",
+    "codex",
+    "chat",
+    "computer",
+    "instruct",
+    "reasoning",
+    "omni",
+    "haiku",
+    "sonnet",
+    "opus",
+];
+
+/// Antigravity 会话费用与额度详情专用查表，其他实例仍只用 [`lookup`]。
+/// 统一规则未命中时，按 AGY 原生命名 `<基础型号>[-服务标签]-<思考深度>` 剥离至多
+/// [`ANTIGRAVITY_MAX_SERVING_TAGS`] 个服务标签后重查（`gemini-4-hydrogen-tiered` → `gemini-4-hydrogen`）。
+/// 必须保留的边界：价格表已收录带标签的完整名称时先用它；型号代号与版本号永不剥离，不猜新型号；
+/// 规则变更须同步 docs/product-standards/core/product-behavior.md「费用复用项目统一的公开模型价格表」一段。
+pub(crate) fn lookup_antigravity<'a>(models: &'a Value, model: &str) -> Option<&'a Value> {
+    if let Some(row) = lookup(models, model) {
+        return Some(row);
+    }
+    let mut name = model.trim().to_ascii_lowercase();
+    for _ in 0..ANTIGRAVITY_MAX_SERVING_TAGS {
+        // 思考深度后缀不占服务标签名额（原生名可能仍带 `-high` 等）。
+        while let Some(base) = strip_variant_once(&name) {
+            name = base.to_owned();
+        }
+        name = strip_antigravity_serving_tag(&name)?.to_owned();
+        if let Some(row) = lookup(models, &name) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+fn starts_with_digit(segment: &str) -> bool {
+    segment.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// 剥离 AGY 模型名末尾的一个服务标签；末段可能属于型号身份或名称不符合 AGY 命名时返回 None。
+fn strip_antigravity_serving_tag(name: &str) -> Option<&str> {
+    if name.contains(['/', ':', '(', '[', ' ']) {
+        return None;
+    }
+    let (head, tag) = name.rsplit_once('-')?;
+    if !(3..=16).contains(&tag.len())
+        || !tag.bytes().all(|b| b.is_ascii_lowercase())
+        || ANTIGRAVITY_SKU_WORDS.contains(&tag)
+    {
+        return None;
+    }
+    let segments: Vec<&str> = name.split('-').collect();
+    // 型号身份规则只按 AGY 提供的这三个系列核对过（gemini-4-neon、claude-sonnet-5-5、gpt-oss-120b 等）。
+    if !matches!(segments[0], "gemini" | "claude" | "gpt") {
+        return None;
+    }
+    let version = segments.iter().position(|s| starts_with_digit(s))?;
+    let mut identity_end = version;
+    while segments
+        .get(identity_end + 1)
+        .is_some_and(|s| starts_with_digit(s))
+    {
+        identity_end += 1;
+    }
+    if version == 1 {
+        // 版本号紧跟系列名（gemini-4-neon、gemini-3.5-flash、gpt-5.5-codex、claude-3-5-sonnet）时，
+        // 其后第一个名称段是型号代号，属于型号身份：不能把未收录的 `gemini-4-xenon` 退化成 `gemini-4`。
+        identity_end += 1;
+    }
+    (segments.len() - 1 > identity_end).then_some(head)
+}
+
 #[cfg(not(test))]
 async fn fetch_json(client: &reqwest::Client, url: &str) -> anyhow::Result<Value> {
     let mut response = client
@@ -1397,6 +1521,50 @@ mod tests {
         assert!(lookup(&models, "claude-opus-4-6-fast").is_none());
         assert!(lookup(&models, "claude-opus-4-6-free").is_none());
         assert!(lookup(&models, "gemini-example").is_none());
+    }
+
+    #[test]
+    fn lookup_antigravity_strips_serving_tags_without_guessing_new_models() {
+        let models = json!({
+            "gemini-4-hydrogen": { "input_cost_per_token": 1.5e-6, "output_cost_per_token": 7.5e-6 },
+            "google/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5 },
+            "gemini-4-neon-tiered": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5 },
+            "gemini-4": { "input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5 },
+            "gemini-3.5-flash": { "input_cost_per_token": 5e-7, "output_cost_per_token": 3e-6 },
+            "anthropic/claude-sonnet-5-5": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5 },
+            "gpt-oss-120b": { "input_cost_per_token": 1e-7, "output_cost_per_token": 5e-7 },
+            "qwen3-coder-480b": { "input_cost_per_token": 2e-6, "output_cost_per_token": 8e-6 }
+        });
+        let input = |model: &str| {
+            lookup_antigravity(&models, model)
+                .map(|row| row["input_cost_per_token"].as_f64().unwrap())
+        };
+        // 2026-12-03 实测的子代理调用名：统一规则仍不命中，AGY 规则按基础型号计价。
+        assert!(lookup(&models, "gemini-4-hydrogen-tiered").is_none());
+        assert_eq!(input("gemini-4-hydrogen-tiered"), Some(1.5e-6));
+        assert_eq!(input("gemini-4-hydrogen-tiered-high"), Some(1.5e-6));
+        assert_eq!(input("gemini-4-hydrogen-tiered-agent"), Some(1.5e-6));
+        assert_eq!(input("gemini-3.5-flash-tiered"), Some(5e-7));
+        assert_eq!(input("claude-sonnet-5-5-tiered-high"), Some(3e-6));
+        assert_eq!(input("gpt-oss-120b-tiered"), Some(1e-7));
+        // 价格表收录了带标签的完整名称时优先使用它。
+        assert_eq!(input("gemini-4-neon-tiered"), Some(4e-6));
+        // 型号代号与版本号属于型号身份：未收录的新代号不退化成 `gemini-4`。
+        assert_eq!(input("gemini-4-xenon"), None);
+        assert_eq!(input("gemini-4.5-hydrogen-tiered"), None);
+        // 代表其他型号或价格档的词不剥离；超过 2 级、非 AGY 系列或带路由前缀的名称不处理。
+        for model in [
+            "gemini-4-hydrogen-lite",
+            "gemini-4-hydrogen-fast",
+            "gemini-4-hydrogen-preview",
+            "gemini-3.5-flash-lite",
+            "claude-sonnet-5-5-fast",
+            "gemini-4-hydrogen-tiered-agent-extra",
+            "qwen3-coder-480b-tiered",
+            "team/gemini-4-hydrogen-tiered",
+        ] {
+            assert_eq!(input(model), None, "{model}");
+        }
     }
 
     #[test]

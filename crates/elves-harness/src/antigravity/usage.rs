@@ -1263,8 +1263,10 @@ fn estimate_step_cost_usd(
     if model.is_empty() || !prices.is_object() {
         return None;
     }
-    // 统一复用 public_prices::lookup（三源合并表 + 变体/跨源写法匹配）及动态长上下文阶梯解析。
-    let row = crate::public_prices::lookup(prices, model)?;
+    // 统一复用公开价格表（三源合并表 + 变体/跨源写法匹配）及动态长上下文阶梯解析。
+    // 用户要求（2026-12-03）：子代理调用名带服务标签（如 `gemini-4-hydrogen-tiered`）时按基础型号计价，
+    // 不能因一类调用缺价让整个额度窗口只剩 Token；匹配边界见 public_prices::lookup_antigravity。
+    let row = crate::public_prices::lookup_antigravity(prices, model)?;
     let context_len = uncached_input.saturating_add(cache_read) as f64;
     let mut long_threshold = (0_f64, String::new());
     if let Some(obj) = row.as_object() {
@@ -2312,6 +2314,66 @@ while ($true) {
             metrics["thirdParty:fiveHour"].get("usedCostUsd").is_none(),
             "缺少公开模型价格时保留真实 Token 统计且不伪造金额"
         );
+    }
+
+    #[test]
+    fn scans_local_transcript_windows_pricing_subagent_serving_tags_by_base_model() {
+        // 2026-12-03 实测：5 小时窗口里子代理调用 `gemini-4-hydrogen-tiered-high` 缺价，整个窗口只剩 Token。
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        let logs = gemini
+            .join("antigravity")
+            .join("brain")
+            .join("sess-1")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            [
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:10:00Z","model":"gemini-4-hydrogen-tiered-high","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300,"content":"sub"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let end_ms = chrono::DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let specs = vec![ActiveWindowSpec {
+            group_id: "gemini".into(),
+            window_key: "fiveHour".into(),
+            start_ms: end_ms - 5 * 3600 * 1000,
+            end_ms,
+        }];
+        let prices = json!({
+            "gemini-4-neon": {
+                "input_cost_per_token": 3e-6,
+                "cache_read_input_token_cost": 3e-7,
+                "output_cost_per_token": 1.5e-5
+            },
+            "gemini-4-hydrogen": {
+                "input_cost_per_token": 1.5e-6,
+                "cache_read_input_token_cost": 7.5e-8,
+                "output_cost_per_token": 7.5e-6
+            }
+        });
+        let metrics = scan_local_transcript_windows(&gemini, &specs, &prices, now);
+        let window = &metrics["gemini:fiveHour"];
+        assert_eq!(window["usedTokens"], 15_800);
+        let expected = 1000.0 * 3e-6
+            + 4000.0 * 3e-7
+            + 500.0 * 1.5e-5
+            + 2000.0 * 1.5e-6
+            + 8000.0 * 7.5e-8
+            + 300.0 * 7.5e-6;
+        let cost = window["usedCostUsd"]
+            .as_f64()
+            .expect("子代理调用按基础型号计价后窗口应有金额");
+        assert!((cost - expected).abs() < 1e-12, "{window}");
     }
 
     #[tokio::test]
