@@ -157,7 +157,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     }
     const elicitationParts = [
       "toggleQuestionClass",
-      "splitQuestionOptionDisplay", "questionLeadText", "pairElicitationQuestions",
+      "splitQuestionOptionDisplay", "appendQuestionOptionLabel", "questionLeadText", "pairElicitationQuestions",
       "effectiveQuestionCount", "appendQuestionHeader", "createQuestionFieldHead",
       "syncQuestionOptionState", "createQuestionOptionRow",
       "elicitationContent", "renderElicitationForm"

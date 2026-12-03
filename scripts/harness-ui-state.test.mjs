@@ -38902,7 +38902,8 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     appendLinkedText() {},
   });
   rawVm.runInContext(
-    source.moduleText("features/messages/activity-state.js") + "\n"
+    source.moduleText("features/elicitation-form.js") + "\n"
+    + source.moduleText("features/messages/activity-state.js") + "\n"
     + source.moduleText("features/messages/activity.js") + "\n"
     + source.moduleText("features/messages/items.js") + "\n"
     + source.moduleText("features/conversation/history-state.js") + "\n"
@@ -39749,4 +39750,355 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
   ctx.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
   assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
   assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
+});
+
+test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文位置（前置/后置）、header 标签、说明拆层与多选逗号防误拆", async () => {
+  const source = await loadHarnessAppSource();
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+
+  // 1) CSS 静态门禁：前置推荐徽标、题干自然折行、header/补充标签、说明拆层与多题轻分隔线
+  assert.match(styleCss, /\.question-rec-badge--prefix\{margin-left:0;margin-right:5px\}/);
+  const qRule = styleCss.match(/\.user-reply-question\{([^}]+)\}/)?.[1] || "";
+  assert.ok(qRule, "缺少 .user-reply-question 样式");
+  assert.doesNotMatch(qRule, /white-space:nowrap/, "方案 A 长题干须自然折行，不再单行强制省略");
+  assert.match(styleCss, /\.user-question-reply\+\.user-question-reply\{[^}]*border-top:1px solid/);
+  assert.match(styleCss, /\.user-reply-header-tag,\.user-reply-note-tag\{/);
+  assert.match(styleCss, /\.user-reply-desc\{/);
+
+  // 2) 提问卡片：AGY 表单前置 `(Recommended) ` 显示在文案前，后缀 `(Recommended)` / `（推荐）` 显示在文案后
+  const formH = elicitationFormHarness([
+    {
+      id: "q1", question: "技术栈基线？", kind: "singleSelect", options: [
+        { value: "1", label: "(Recommended) 原生 ES Module — 零构建成本" },
+        { value: "2", label: "React 方案 (Recommended)" },
+        { value: "3", label: "（推荐）渐进迁移" },
+        { value: "4", label: "（推荐）" },
+      ],
+    },
+  ]);
+  const { card } = formH.render();
+  const choices = card.children[0].children[1].children;
+  // 第 1 项：前置推荐徽标在正文之前
+  const opt0Title = choices[0].children[1].children[0];
+  assert.equal(opt0Title.children.length, 2);
+  assert.equal(opt0Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+  assert.equal(opt0Title.children[0].textContent, "推荐");
+  assert.equal(opt0Title.children[1].textContent, "原生 ES Module");
+  assert.equal(choices[0].children[1].children[1].textContent, "零构建成本");
+  assert.equal(choices[0].attributes["aria-label"], "原生 ES Module（推荐），零构建成本");
+  // 第 2 项：后缀推荐徽标在正文之后
+  const opt1Title = choices[1].children[1].children[0];
+  assert.equal(opt1Title.children[0].textContent, "React 方案");
+  assert.equal(opt1Title.children[1].className, "question-rec-badge");
+  // 第 3 项：中文前置“（推荐）”同样前置
+  const opt2Title = choices[2].children[1].children[0];
+  assert.equal(opt2Title.children[0].className, "question-rec-badge question-rec-badge--prefix");
+  assert.equal(opt2Title.children[1].textContent, "渐进迁移");
+  // 第 4 项：仅含“（推荐）”字样时回退原文不生成徽标
+  const opt3Title = choices[3].children[1].children[0];
+  assert.equal(opt3Title.children.length, 1);
+  assert.equal(opt3Title.children[0].textContent, "（推荐）");
+
+  // 3) 校验 splitQuestionOptionDisplay 覆盖“ — ”左侧主体后缀推荐
+  const splitMid = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("仅提交源码 (Recommended) — 不推送不打包")));
+  assert.deepEqual(splitMid, {
+    label: "仅提交源码",
+    description: "不推送不打包",
+    recommended: true,
+    recommendedPosition: "suffix",
+  });
+
+  // 4) 三实例已回答用户气泡（Antigravity、Claude、Codex）与 Codex 异步问答卡片统一按方案 A 渲染且保留原位推荐
+  const makeNode = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      dataset: {},
+      children: [],
+      parentElement: null,
+      _text: text == null ? "" : String(text),
+      get textContent() {
+        return this.children.length ? this.children.map(c => c.textContent).join("") : this._text;
+      },
+      set textContent(v) { this._text = v == null ? "" : String(v); this.children = []; },
+      classList: {
+        add(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        remove(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          node.className = [...set].join(" ");
+        },
+        contains(n) { return node.className.split(/\s+/).filter(Boolean).includes(n); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          if (typeof item === "string") this.children.push({ textContent: item, children: [] });
+          else { item.parentElement = this; this.children.push(item); }
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      querySelector(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        for (const c of this.children) {
+          if (match(c)) return c;
+          const nested = c.querySelector?.(clean);
+          if (nested) return nested;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        const out = [];
+        for (const c of this.children) {
+          if (match(c)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(clean));
+        }
+        return out;
+      },
+    };
+    return node;
+  };
+  const ctx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Boolean,
+    element: (tag, className = "", text = null) => makeNode(tag, className, text),
+    $: (sel, root) => root?.querySelector?.(sel) || null,
+    icon: name => makeNode("span", `ui-icon icon-${name}`),
+    selectedId: "t-qr", editingMessage: null,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+    messageImage: (asset, alt, src) => makeNode("a", "message-image-link", `${alt}:${src}`),
+    setMarkdown(node, text) { node.textContent = text; },
+    syncStreamText() {}, appendLinkedText() {},
+    bindMessageVideos() {}, renderMessageFileAttachment: () => null, videoPreviewMarkup: () => "",
+    prepareRemoteTunnelAccess() {}, messageEditor: () => null,
+    transcriptEventTypes: new Set(), renderTranscriptEvent: () => makeNode("div"),
+    renderActivityErrorItem: () => makeNode("div"), renderImageViewItem: () => makeNode("div"),
+    renderSkillReadItem: () => makeNode("div"), skillReadInfo: () => null,
+    isSubagentItem: () => false, renderSubagentItem: () => makeNode("div"),
+    genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+    commandText: () => "", renderToolOutput() {}, textContent: item => item?.text || "",
+    userMessageSkillOptions: () => ({}),
+    userDisplayContent: item => ({ text: "", questionReplies: item._replies }),
+  });
+  rawVm.runInContext(
+    source.moduleText("features/elicitation-form.js") + "\n"
+    + source.moduleText("features/messages/question-reply.js") + "\n"
+    + source.moduleText("features/messages/items.js"),
+    ctx,
+  );
+
+  // 4a) Antigravity：前置推荐、含内部逗号多选精准拆分不误拆 + 自由补充标签 + 未回答
+  const agyItem = {
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: {
+      questions: JSON.stringify([
+        {
+          question: "1. 技术栈基线？",
+          options: ["(Recommended) 原生 ES Module", "React"],
+        },
+        {
+          question: "2. 校验范围？",
+          is_multi_select: true,
+          options: ["(Recommended) 保留原 DOM 复用, 避免打断 hover", "启用 320ms 空窗宽限"],
+        },
+        { question: "3. 额外说明？", options: [] },
+      ]),
+    },
+    questionAnswers: [
+      { question: "1. 技术栈基线？", answer: "(Recommended) 原生 ES Module" },
+      { question: "2. 校验范围？", answer: "(Recommended) 保留原 DOM 复用, 避免打断 hover, 启用 320ms 空窗宽限, 补测窄屏" },
+      { question: "3. 额外说明？", answer: null },
+    ],
+  };
+  const agyReplies = ctx.claudeQuestionReplies(agyItem);
+  assert.equal(agyReplies[1].multi, true);
+  assert.equal(agyReplies[1].options.length, 2);
+  const agyNode = ctx.renderClaudeQuestionReply(agyReplies, null, "antigravity");
+  const agyPairs = agyNode.querySelectorAll(".user-question-reply");
+  assert.equal(agyPairs.length, 3);
+  // 第 1 题：前置徽标在文案前
+  const agyEntry0 = agyPairs[0].querySelector(".user-reply-entry");
+  assert.equal(agyEntry0.children[0].className, "question-rec-badge question-rec-badge--prefix");
+  assert.equal(agyEntry0.children[1].textContent, "原生 ES Module");
+  // 第 2 题：2 个选项（第 1 个含逗号未被误拆且前置推荐）+ 1 条自由“补充”
+  const agyEntries1 = agyPairs[1].querySelectorAll(".user-reply-entry");
+  assert.equal(agyEntries1.length, 3);
+  assert.equal(agyEntries1[0].children[0].className, "user-reply-multi-dot");
+  assert.equal(agyEntries1[0].children[1].className, "question-rec-badge question-rec-badge--prefix");
+  assert.equal(agyEntries1[0].children[2].textContent, "保留原 DOM 复用, 避免打断 hover");
+  assert.equal(agyEntries1[1].children[1].textContent, "启用 320ms 空窗宽限");
+  assert.equal(agyEntries1[2].querySelector(".user-reply-note-tag").textContent, "补充");
+  assert.match(agyEntries1[2].textContent, /补测窄屏/);
+  // 第 3 题：未回答
+  assert.equal(agyPairs[2].querySelector(".user-reply-answer").classList.contains("unanswered"), true);
+  assert.equal(agyPairs[2].querySelector(".user-reply-answer").textContent, "未回答");
+
+  // 4b) Claude：header 轻标签 + 后缀推荐 + 图片附件
+  const claudeItem = {
+    type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
+    arguments: { questions: [{ header: "交互策略", question: "空窗如何处理？", options: [{ label: "延迟 320ms (Recommended)" }] }] },
+    questionAnswers: [{ question: "空窗如何处理？", answer: "延迟 320ms (Recommended)", images: [{ url: "inline:pic1" }] }],
+    remoteImages: [{ source: "inline:pic1", url: "/api/images/pic1" }],
+  };
+  const claudeNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(claudeItem), null, "claude");
+  assert.equal(claudeNode.querySelector(".user-reply-header-tag").textContent, "交互策略");
+  assert.equal(claudeNode.querySelector(".user-reply-question-text").textContent, "空窗如何处理？");
+  assert.equal(claudeNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+  const claudeEntry = claudeNode.querySelector(".user-reply-entry");
+  assert.equal(claudeEntry.children[0].textContent, "延迟 320ms");
+  assert.equal(claudeEntry.children[1].className, "question-rec-badge", "Claude 后缀推荐须保持后置");
+  assert.ok(claudeNode.querySelector(".message-image-link"), "Claude 回答附图须保留");
+
+  // 4c) Codex：通过 items.js renderItem 复用同一方案 A 渲染（后缀推荐 + “ — ” 说明拆层）
+  const codexNode = ctx.renderItem({
+    id: "u-codex-q", type: "userMessage",
+    _replies: [{ question: "构建产物范围？", answer: "仅提交源码 — 不执行推送与安装包构建 (Recommended)" }],
+  }, null, false, false);
+  const codexEntry = codexNode.querySelector(".user-reply-entry");
+  assert.equal(codexEntry.children[0].textContent, "仅提交源码");
+  assert.equal(codexEntry.children[1].className, "question-rec-badge");
+  assert.equal(codexNode.querySelector(".user-reply-desc").textContent, "不执行推送与安装包构建");
+  assert.equal(codexNode.querySelector(".user-reply-question").hasAttribute("title"), false);
+
+  // 4d) Codex 异步问答提问卡片（approvals.js renderAsyncQuestion）同样按原文位置渲染前置/后置推荐徽标
+  const asyncSection = sourceSection("function renderAsyncQuestion(", "function renderApprovals(");
+  const asyncCtx = rawVm.createContext({
+    Map, JSON, String, Number, Object, Array, Boolean,
+    session: { device: { id: "dev-1" } },
+    questionReplyReceipts: new Map(), questionDrafts: new Map(),
+    threadReadOnly: () => false, approvalsAllowed: () => true, connected: true,
+    element: (tag, className = "", text = null) => makeNode(tag, className, text),
+    createTextarea: ({ value = "", className = "" } = {}) => Object.assign(makeNode("textarea", className, value), { value }),
+    createButton: ({ label = "" } = {}) => makeNode("button", "ui-button", label),
+    submitAsyncQuestion: async () => {},
+    appendQuestionHeader: (card, title) => card.append(makeNode("div", "question-card-header", title)),
+    splitQuestionOptionDisplay: formH.context.splitQuestionOptionDisplay,
+    appendQuestionOptionLabel: formH.context.appendQuestionOptionLabel,
+    toggleQuestionClass() {},
+  });
+  rawVm.runInContext(asyncSection, asyncCtx);
+  const codexCard = makeNode("section", "approval-card question-card");
+  asyncCtx.renderAsyncQuestion(codexCard, {
+    id: "req-codex",
+    params: {
+      questions: [{
+        id: "q-async", question: "构建策略？",
+        options: [
+          { label: "(Recommended) 仅编客户端" },
+          { label: "完整安装包 (Recommended)" },
+        ],
+      }],
+    },
+  }, "t-codex");
+  const codexOptLabels = codexCard.querySelectorAll(".question-option-label");
+  assert.equal(codexOptLabels.length, 2);
+  assert.equal(codexOptLabels[0].children[0].className, "question-rec-badge question-rec-badge--prefix", "Codex 异步问答前置推荐须在左侧");
+  assert.equal(codexOptLabels[0].children[1].textContent, "仅编客户端");
+  assert.equal(codexOptLabels[1].children[0].textContent, "完整安装包");
+  assert.equal(codexOptLabels[1].children[1].className, "question-rec-badge", "Codex 异步问答后缀推荐须在右侧");
+
+  // 5) 边界回归：说明内含“（推荐）”不误伤、纯自由/多行文本不误拆“ — ”、重复题干按同位优先、多余逗号与单选不误判多选
+  const nonRecMid = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("普通方案 — 仅在无法使用（推荐）方案时选择")));
+  assert.deepEqual(nonRecMid, {
+    label: "普通方案",
+    description: "仅在无法使用（推荐）方案时选择",
+    recommended: false,
+    recommendedPosition: null,
+  }, "说明正文自然包含“（推荐）”时不得误判为推荐项或删字");
+  const cnSuffixLeft = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("原生脚本（推荐） — 零依赖")));
+  assert.deepEqual(cnSuffixLeft, {
+    label: "原生脚本",
+    description: "零依赖",
+    recommended: true,
+    recommendedPosition: "suffix",
+  });
+  const paddedPrefix = JSON.parse(JSON.stringify(formH.context.splitQuestionOptionDisplay("  (Recommended) 快速编译  ")));
+  assert.deepEqual(paddedPrefix, {
+    label: "快速编译",
+    description: "",
+    recommended: true,
+    recommendedPosition: "prefix",
+  });
+
+  // 同题干两题按同位优先匹配各自 header/options/multi；header 与题干相同时不重复渲染 tag
+  const dupQItem = {
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: {
+      questions: [
+        { header: "前端", question: "确认范围？", options: [{ title: "React" }, { text: "Vue" }] },
+        { header: "确认范围？", question: "确认范围？", is_multi_select: true, options: ["单测", "集成"] },
+      ],
+    },
+    questionAnswers: [
+      { question: "确认范围？", answer: "React, 仅改样式" },
+      { question: "确认范围？", answer: "单测, 集成, " },
+    ],
+  };
+  const dupReplies = ctx.claudeQuestionReplies(dupQItem);
+  assert.equal(dupReplies[0].header, "前端");
+  assert.equal(dupReplies[0].multi, false);
+  assert.deepEqual([...dupReplies[0].options], ["React", "Vue"]);
+  assert.equal(dupReplies[1].multi, true);
+  const dupNode = ctx.renderClaudeQuestionReply(dupReplies, null, "antigravity");
+  const dupPairs = dupNode.querySelectorAll(".user-question-reply");
+  assert.equal(dupPairs[0].querySelector(".user-reply-header-tag").textContent, "前端");
+  // 第 1 题为单选 + 补充：只能命中 1 项且无多选圆点
+  const dupEntries0 = dupPairs[0].querySelectorAll(".user-reply-entry");
+  assert.equal(dupEntries0.length, 2);
+  assert.equal(dupEntries0[0].querySelector(".user-reply-multi-dot"), null);
+  assert.equal(dupEntries0[0].textContent, "React");
+  assert.equal(dupEntries0[1].querySelector(".user-reply-note-tag").textContent, "补充");
+  assert.match(dupEntries0[1].textContent, /仅改样式/);
+  // 第 2 题 header 与题干同文时不重复显示标签，且末尾多余 ", " 不残留逗号
+  assert.equal(dupPairs[1].querySelector(".user-reply-header-tag"), null);
+  const dupEntries1 = dupPairs[1].querySelectorAll(".user-reply-entry");
+  assert.equal(dupEntries1.length, 2);
+  assert.equal(dupEntries1[1].children[1].textContent, "集成");
+
+  // 有明确 options（或为空数组）但用户自由输入含 “ — ” 或“（推荐）”，以及无 options 时的多行自由文本，均不得误拆成次级说明
+  const freeProseItem = {
+    type: "dynamicToolCall", source: "antigravity", tool: "ask_question", status: "completed",
+    arguments: {
+      questions: [
+        { question: "方案选择？", options: ["方案 A", "方案 B"] },
+        { question: "自由说明？", options: [] },
+      ],
+    },
+    questionAnswers: [
+      { question: "方案选择？", answer: "自定义路线 — 优先兼容旧版（推荐）" },
+      { question: "自由说明？", answer: "先做检查 — 再跑回归" },
+    ],
+  };
+  const freeProseNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(freeProseItem), null, "antigravity");
+  assert.equal(freeProseNode.querySelectorAll(".user-reply-desc").length, 0, "未命中已知选项的自由输入不得误拆为 .user-reply-desc");
+  assert.equal(freeProseNode.querySelectorAll(".question-rec-badge").length, 0, "未命中已知选项的自由输入不得误提取推荐徽标");
+  assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[0].textContent, "自定义路线 — 优先兼容旧版（推荐）");
+  assert.equal(freeProseNode.querySelectorAll(".user-reply-entry")[1].textContent, "先做检查 — 再跑回归");
+
+  const codexMultiLineNode = ctx.renderItem({
+    id: "u-codex-multiline", type: "userMessage",
+    _replies: [{ question: "补充要求？", answer: "第一行：保持默认\n第二行：不要改动 — 保留原有配置" }],
+  }, null, false, false);
+  assert.equal(codexMultiLineNode.querySelector(".user-reply-desc"), null, "多行自由输入不得按“ — ”误拆为说明");
+  assert.equal(codexMultiLineNode.querySelector(".user-reply-entry").textContent, "第一行：保持默认\n第二行：不要改动 — 保留原有配置");
+
+  // 重复选项 + 冗余逗号 + 超过 32 项多选仍完整解析
+  const manyOptions = Array.from({ length: 35 }, (_, idx) => `选项${idx + 1}`);
+  const manyItem = {
+    type: "dynamicToolCall", source: "claude", tool: "AskUserQuestion", status: "completed",
+    arguments: { questions: [{ question: "全选？", multiSelect: true, options: ["选项1", ...manyOptions] }] },
+    questionAnswers: [{ question: "全选？", answer: `${manyOptions.slice(0, 34).join(", ")}, , ${manyOptions[34]}, ` }],
+  };
+  const manyNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(manyItem), null, "claude");
+  assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
 });

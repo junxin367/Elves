@@ -12,7 +12,7 @@ import { appendLinkedText, renderActivityErrorItem } from "../conversation/turn-
 import { genericToolPresentation, reconcileChildren, renderTranscriptEvent } from "./item-presentation.js";
 import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
-import { claudeQuestionReplies, renderClaudeQuestionReply } from "./question-reply.js";
+import { claudeQuestionReplies, renderClaudeQuestionReply, renderQuestionReplyPairs } from "./question-reply.js";
 import { isSubagentItem, renderSubagentItem } from "./subagents.js";
 import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js";
 import { renderToolOutput } from "./tool-output.js";
@@ -30,12 +30,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       bubble.classList.remove("markdown");
       bubble.markdownHtml = null;
       bubble.replaceChildren();
-      for (const reply of display.questionReplies) {
-        const pair = element("div", "user-question-reply");
-        const question = element("strong", "user-reply-question", reply.question.trim());
-        pair.append(question, document.createTextNode("\n"), element("div", "user-reply-answer", reply.answer));
-        bubble.append(pair);
-      }
+      renderQuestionReplyPairs(bubble, display.questionReplies);
     } else {
       bubble.classList.add("markdown");
       setMarkdown(bubble, display.text, item.remoteImages, { userMessage: true, ...userMessageSkillOptions(item), remoteVideos: item.remoteVideos });

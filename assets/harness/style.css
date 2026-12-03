@@ -1975,12 +1975,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .mermaid-ready{border-color:transparent;background:transparent}
 .mermaid-ready .code-header{border:0;padding-inline:0}
 .mermaid-ready .code-header>:first-child{visibility:hidden}
+/* 用户确认三实例问答气泡采用方案 A（卡片同源原位推荐徽标 + header 轻标签 + “ — ”说明拆层 + 多题轻分隔线）：
+ * 长题干自然折行不再单行一刀切省略；推荐徽标沿用 .question-rec-badge（后置）与 .question-rec-badge--prefix（前置）。 */
 .user-question-reply{white-space:normal;min-width:0}
-.user-question-reply+.user-question-reply{margin-top:10px}
-.user-reply-question{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:.93em;font-weight:400}
-.user-reply-answer{white-space:pre-wrap}
-/* Claude 提问中未作答的题目：沿用问题行的弱化颜色，与已回答内容区分。 */
-.user-reply-answer.unanswered{color:var(--muted)}
+.user-question-reply+.user-question-reply{margin-top:11px;padding-top:11px;border-top:1px solid color-mix(in srgb,currentColor 10%,transparent)}
+.user-reply-question{display:block;margin-bottom:3px;color:color-mix(in srgb,currentColor 72%,transparent);font-size:.93em;font-weight:400;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.user-reply-header-tag,.user-reply-note-tag{display:inline-flex;align-items:center;max-width:100%;height:19px;padding:0 6px;margin-right:6px;border-radius:4px;background:color-mix(in srgb,currentColor 8%,transparent);color:color-mix(in srgb,currentColor 82%,transparent);font-size:.78571rem;font-weight:500;line-height:1;vertical-align:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-reply-answer{display:flex;flex-direction:column;gap:4px;white-space:pre-wrap}
+.user-reply-entry{min-width:0;line-height:1.65;overflow-wrap:anywhere}
+.user-reply-multi-dot{display:inline-block;width:5px;height:5px;margin-right:7px;border-radius:50%;background:currentColor;opacity:.45;vertical-align:2px}
+.user-reply-desc{display:block;margin-top:2px;font-size:.88em;line-height:1.5;color:color-mix(in srgb,currentColor 72%,transparent)}
+/* 未作答题目沿用弱化颜色，与已回答内容区分。 */
+.user-reply-answer.unanswered{color:color-mix(in srgb,currentColor 72%,transparent);font-style:italic}
 .message-action-space{min-height:26px;width:100%}
 .message-actions{display:flex;align-items:center;gap:6px;min-height:26px;color:var(--muted);font-size:.78571rem}
 .user-message-action{justify-content:flex-end;opacity:0;transition:opacity var(--duration-control)}
@@ -2251,7 +2257,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .question-option-copy,.async-question-option-copy{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
 .question-option-label{font-weight:500;color:var(--text)}
 .question-option-desc,.async-question-option-copy small{font-size:.78571rem;line-height:1.45}
-.question-rec-badge{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--green) 14%,transparent);color:var(--green);font-size:.71429rem;font-weight:600;line-height:1.45;vertical-align:1px}
+.question-rec-badge{display:inline-block;margin-left:5px;padding:0 5px;border-radius:4px;background:color-mix(in srgb,var(--green) 14%,transparent);color:color-mix(in srgb,var(--green) 72%,currentColor);font-size:.71429rem;font-weight:600;line-height:1.45;vertical-align:1px;white-space:nowrap}
+/* 用户确认推荐徽标跟随各实例原文位置：前置（如 AGY `(Recommended) `）改用右侧间距，提问卡片与已回答气泡共用。 */
+.question-rec-badge--prefix{margin-left:0;margin-right:5px}
 .question-limit-hint{margin:4px 0 0;font-size:.78571rem;line-height:1.5}
 .question-secret-wrap{width:100%}
 /* 兼容保留旧选择器防止外部引用回退，具体选中态已收口至 .question-option */

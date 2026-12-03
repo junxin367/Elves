@@ -17,27 +17,25 @@ export function toggleQuestionClass(node, token, enabled) {
   node.className = parts.join(" ");
 }
 
-// 温和拆分选项展示文本：提取前置或末尾的 (Recommended) /（推荐）及无显式说明时的 “ — ” 说明，不改动原生提交值。
+// 用户确认三实例问答的“推荐”标记须按对应实例原文位置展示（如 AGY 前置 `(Recommended) ` 显示在文案前，
+// Claude / Codex 后置 `(Recommended)` / `（推荐）` 显示在文案后），且提问卡片与已回答用户气泡共用同一规则；
+// 温和拆分推荐标记与无显式说明时的 “ — ” 说明，不改动原生提交值。
 export function splitQuestionOptionDisplay(rawLabel, explicitDescription = "") {
+  const prefixRecRe = /^(?:\(Recommended\)|（推荐）|\(推荐\))\s*/i;
+  const suffixRecRe = /\s*(?:\(Recommended\)|（推荐）|\(推荐\))$/i;
   const original = String(rawLabel ?? "");
-  let text = original;
-  let recommended = false;
-  if (/^\(Recommended\)\s*/i.test(text)) {
-    recommended = true;
-    text = text.replace(/^\(Recommended\)\s*/i, "");
-  } else if (/\s*\(Recommended\)$/i.test(text)) {
-    recommended = true;
-    text = text.replace(/\s*\(Recommended\)$/i, "").trim();
-  } else if (text.includes("（推荐）")) {
-    recommended = true;
-    text = text.replace(/（推荐）/g, "").trim();
-  } else if (/\s*\(推荐\)$/.test(text)) {
-    recommended = true;
-    text = text.replace(/\s*\(推荐\)$/, "").trim();
+  let text = original.trim();
+  let recommendedPosition = null;
+  if (prefixRecRe.test(text)) {
+    recommendedPosition = "prefix";
+    text = text.replace(prefixRecRe, "").trim();
+  } else if (suffixRecRe.test(text)) {
+    recommendedPosition = "suffix";
+    text = text.replace(suffixRecRe, "").trim();
   }
-  if (!text.trim()) {
+  if (!text) {
     // 若原文仅含推荐字样，取消徽标回退原文，避免正文与“推荐”徽章重复展示。
-    recommended = false;
+    recommendedPosition = null;
     text = original;
   }
   let description = typeof explicitDescription === "string" ? explicitDescription.trim() : "";
@@ -51,12 +49,45 @@ export function splitQuestionOptionDisplay(rawLabel, explicitDescription = "") {
     if (separator > 0) {
       label = text.slice(0, separator).trim();
       description = text.slice(separator + 3).trim();
+      if (!recommendedPosition && suffixRecRe.test(label)) {
+        const stripped = label.replace(suffixRecRe, "").trim();
+        if (stripped) {
+          recommendedPosition = "suffix";
+          label = stripped;
+        }
+      }
     }
   }
   if (description && description === label) {
     description = "";
   }
-  return { label: label || original, description, recommended };
+  return {
+    label: label || original,
+    description,
+    recommended: recommendedPosition !== null,
+    recommendedPosition,
+  };
+}
+
+// 提问卡片与已回答用户气泡共用的推荐徽标渲染：根据 recommendedPosition 决定前置或后置，
+// 使用内联 span 节点包裹正文以同时兼容浏览器 DOM 与无 document.createTextNode 的单元测试环境。
+export function appendQuestionOptionLabel(container, display) {
+  const label = typeof display === "string" ? display : String(display?.label ?? "");
+  const position = display && typeof display === "object" && display.recommended
+    ? (display.recommendedPosition === "prefix" ? "prefix" : "suffix")
+    : null;
+  const textNode = element("span", "question-option-label-text", label);
+  if (!position) {
+    container.append(textNode);
+    return;
+  }
+  const badge = element(
+    "span",
+    position === "prefix" ? "question-rec-badge question-rec-badge--prefix" : "question-rec-badge",
+    "推荐",
+  );
+  if (position === "prefix") container.append(badge, textNode);
+  else container.append(textNode, badge);
 }
 
 // 过滤裸露 RPC 方法名与 AGY 英文题数模板（已由标题栏“共 N 题”徽章承接），仅展示有业务意义的自然语言说明。
@@ -155,8 +186,8 @@ export function createQuestionOptionRow({
   );
   indicator.setAttribute("aria-hidden", "true");
   const copy = element("span", "question-option-copy");
-  const titleNode = element("span", "question-option-label", display.label);
-  if (display.recommended) titleNode.append(element("span", "question-rec-badge", "推荐"));
+  const titleNode = element("span", "question-option-label");
+  appendQuestionOptionLabel(titleNode, display);
   copy.append(titleNode);
   if (display.description) copy.append(element("span", "question-option-desc muted", display.description));
   row.append(indicator, copy);

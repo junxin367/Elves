@@ -11,6 +11,7 @@ import { renderQueueArea, renderSidebar } from "../core/actions.js";
 import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import {
   appendQuestionHeader,
+  appendQuestionOptionLabel,
   createQuestionFieldHead,
   createQuestionOptionRow,
   effectiveQuestionCount,
@@ -122,8 +123,8 @@ function renderAsyncQuestion(card, request, requestThreadId) {
       radio.checked = !input.value && draft.get(question.id) === option.label;
       radio.disabled = !allowed || !!submissionState;
       const text = element("span", "async-question-option-copy question-option-copy");
-      const titleNode = element("span", "question-option-label", display.label);
-      if (display.recommended) titleNode.append(element("span", "question-rec-badge", "推荐"));
+      const titleNode = element("span", "question-option-label");
+      appendQuestionOptionLabel(titleNode, display);
       text.append(titleNode);
       if (display.description) text.append(element("small", "question-option-desc muted", display.description));
       const numberBadge = element("span", "async-question-option-number question-option-indicator", String(optionIndex + 1));
