@@ -105,8 +105,9 @@ export function messageEditor() {
     const input = element("textarea", "message-editor-input");
     input.setAttribute("aria-label", thread?.capabilities?.messageEditHistory === true ? "编辑历史消息" : "编辑最后一条消息");
     input.value = edit.text; input.rows = 2;
+    // 行内编辑器的“取消”与“发送”均为带文字按钮，均显式关闭原生 title，保留 aria-label。
     const cancel = createButton({
-      label: "取消", accessibleLabel: "取消编辑消息", variant: "secondary", size: "sm", compact: true,
+      label: "取消", accessibleLabel: "取消编辑消息", title: false, variant: "secondary", size: "sm", compact: true,
       className: "message-editor-cancel", onClick: () => cancelMessageEdit(),
     });
     const send = createButton({

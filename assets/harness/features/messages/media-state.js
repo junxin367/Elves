@@ -73,8 +73,8 @@ export function openImagePreview(link, image) {
   const viewport = element("div", "image-preview-viewport");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "group");
+  // 放大预览视口不设原生 title，避免鼠标停留看图时弹出系统提示遮挡画面，缩放说明由 aria-label 保留。
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
-  viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
   const caption = element("figcaption", "image-preview-caption", image?.alt || "图片");
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   let disposeZoom = null, presenting = false, loadingTimer = null;

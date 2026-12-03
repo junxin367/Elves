@@ -428,8 +428,8 @@ export function renderTurnErrorNotice(error, {
     retryBtn.type = "button";
     retryBtn.disabled = !!retrying;
     retryBtn.setAttribute("aria-busy", String(!!retrying));
+    // 带可见文字的“重试 / 重试中…”按钮不设原生 title，仅保留 aria-label。
     retryBtn.setAttribute("aria-label", retrying ? "正在重试" : "重试");
-    retryBtn.title = retrying ? "正在重试…" : "重试当前请求";
     const retryIcon = icon("retry");
     retryIcon.setAttribute("aria-hidden", "true");
     retryBtn.append(retryIcon, element("span", "", retrying ? "重试中…" : "重试"));

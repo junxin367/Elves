@@ -611,8 +611,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         trigger.className = "mermaid-diagram-trigger";
         trigger.hidden = true;
         trigger.setAttribute("aria-haspopup", "dialog");
+        // 用户要求减少会话正文非必要默认 hover，流程图触发器仅保留 aria-label，悬停看图时不弹浏览器原生提示。
         trigger.setAttribute("aria-label", `放大查看${label}`);
-        trigger.title = `点击放大查看${label}`;
         trigger.onclick = event => {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           const current = trigger.querySelector(".mermaid-diagram");
@@ -649,7 +649,6 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         block.insertBefore(trigger, pre);
       } else if (trigger) {
         trigger.setAttribute("aria-label", `放大查看${label}`);
-        trigger.title = `点击放大查看${label}`;
       }
       status = block.querySelector(".mermaid-status");
       if (!status) {

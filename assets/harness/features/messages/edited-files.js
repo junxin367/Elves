@@ -407,9 +407,11 @@ export function renderEditedFiles(turn, previous) {
     rows.forEach((row, index) => { row.hidden = !expanded && index >= 3; });
     if (!more) return;
     const remaining = files.size - 3;
+    const moreLabel = expanded ? "收起文件列表" : `再显示 ${remaining} 个文件`;
     more.replaceChildren(document.createTextNode(expanded ? "收起" : `再显示 ${remaining} 个文件`), icon("chevron"));
-    more.title = expanded ? "收起文件列表" : `再显示 ${remaining} 个文件`;
-    more.setAttribute("aria-label", more.title);
+    // 文件行上方继续保留 summary.title = file.path 以便查看被省略的完整路径；带文字的“再显示/收起”按钮不设原生 title，仅保留 aria-label。
+    more.removeAttribute("title");
+    more.setAttribute("aria-label", moreLabel);
     more.setAttribute("aria-expanded", String(expanded));
   };
   card.replaceChildren(heading, list, ...(more ? [more] : []));

@@ -163,9 +163,13 @@ export function renderSubagentItem(item, previous, running = false) {
     event.preventDefault(); node.click();
   } : null;
   if (canOpen) {
-    node.tabIndex = 0; node.setAttribute("role", "button"); node.title = `查看 ${name} 的会话`;
+    // 用户要求减少会话正文非必要默认 hover，子智能体卡片可点击语义改由 aria-label 与光标承载，不设原生 title。
+    node.tabIndex = 0; node.setAttribute("role", "button");
+    node.setAttribute("aria-label", `${name}，${presentation.label}，查看会话`);
+    node.removeAttribute("title");
   } else {
     node.removeAttribute("tabindex"); node.removeAttribute("title");
+    node.setAttribute("aria-label", `${name}，${presentation.label}`);
   }
   return node;
 }

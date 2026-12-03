@@ -73,8 +73,9 @@ export function videoPreviewMarkup(asset, label = "") {
   const escape = value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
   const name = escape(label || asset.name || "视频");
-  // 正文只包含静态封面；这里不能创建 video、source 或指向视频的链接。
-  return `<button type="button" class="message-video-preview" title="${name}">`
+  // 正文只包含静态封面；这里不能创建 video、source 或指向视频的链接，也不设重复原生 title；
+  // 完整 aria-label / aria-haspopup 统一在 DOMPurify 净化后由 bindMessageVideos 注入（避免被 ALLOW_ARIA_ATTR:false 剥离）。
+  return `<button type="button" class="message-video-preview">`
     + `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escape(asset.poster)}" alt="${name}" loading="lazy" decoding="async">`
     + `<span class="message-video-badge">▶</span></span><span class="message-video-name">${name}</span></button>`;
 }
@@ -644,6 +645,7 @@ export function bindMessageVideos(root, prepareAccess = () => {}) {
     const source = posterUrl.replace(/\/poster$/u, "");
     if (!remoteVideoPattern.test(source) || posterUrl !== `${source}/poster`) continue;
     const name = button.querySelector(".message-video-name")?.textContent || "视频";
+    button.removeAttribute("title");
     button.setAttribute("aria-label", `预览视频：${name}`);
     button.setAttribute("aria-haspopup", "dialog");
     loadVideoPoster(poster, posterUrl);
@@ -1707,8 +1709,9 @@ export function renderMessageFileAttachment(content, previous = null) {
   root.className = "message-file-attachment";
   root.messageFileName = content.name;
   root.messageFileKind = kind;
-  root.title = `${kind === "folder" ? "文件夹" : "文件"}：${content.name}`;
-  root.setAttribute("aria-label", root.title);
+  // 用户要求减少会话正文非必要默认 hover，文件附件胶囊已展示名称，仅保留 aria-label。
+  const label = `${kind === "folder" ? "文件夹" : "文件"}：${content.name}`;
+  root.setAttribute("aria-label", label);
   root.append(icon(kind === "folder" ? "folderClosed" : "document"));
   const name = document.createElement("span");
   name.className = "message-file-attachment-name";

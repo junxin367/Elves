@@ -148,7 +148,8 @@ function bindMessageImages(node, mediaVersion = 0) {
     if (link && (/^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(link.getAttribute("href") || "")
         || safeInlineImageSource(image.getAttribute("src")))) {
       bindImageContextMenu(link, image);
-      link.title = image.alt ? `预览图片：${image.alt}` : "预览图片";
+      // 用户要求减少会话正文鼠标悬停时弹出的默认 title，图片链接改由 aria-label 提供无障碍名称。
+      link.setAttribute("aria-label", image.alt ? `预览图片：${image.alt}` : "预览图片");
       link.onclick = event => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); openImagePreview(link, image);
@@ -184,7 +185,7 @@ export function messageImage(asset, label, inlineSource, previous) {
   if (desktopUrl) {
     // 本机暂存原图缩略图同样支持右键“复制图片”，与普通消息图片及放大预览保持一致。
     bindImageContextMenu(link, image);
-    link.title = image.alt ? `预览图片：${image.alt}` : "预览图片";
+    link.setAttribute("aria-label", image.alt ? `预览图片：${image.alt}` : "预览图片");
     link.onclick = () => openImagePreview(link, image);
   }
   else bindMessageImages(link, mediaVersion);
@@ -342,6 +343,8 @@ function bindMarkdownSubtree(container, mediaVersion) {
   for (const reference of container.querySelectorAll(".message-skill-reference")) {
     const skill = skillToken({ name: reference.textContent, path: reference.title, displayName: reference.textContent });
     skill.classList.add("message-skill");
+    // 正文 Skill 胶囊已直接展示名称，移除原生 title 避免冗余悬停提示，保留 aria-label。
+    skill.removeAttribute("title");
     reference.replaceWith(skill);
   }
   for (const copy of container.querySelectorAll(".copy-code")) {

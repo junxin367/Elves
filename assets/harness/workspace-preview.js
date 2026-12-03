@@ -96,8 +96,8 @@ function previewImage(link, image) {
   // 独立文件预览窗与主页面共用 .image-preview-viewport 与 enableImagePreviewZoom，完整适配整个窗口可视区并支持缩放查看。
   const viewport = document.createElement("div"); viewport.className = "image-preview-viewport";
   viewport.tabIndex = 0; viewport.setAttribute("role", "group");
+  // 独立预览窗同步不设原生 title，防止悬停遮挡画面，操作说明保留在 aria-label。
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
-  viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
   const picture = document.createElement("img"); picture.className = isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image"; picture.alt = image?.alt || "图片预览";
   if (isDiagram) {
     const surfaceBg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();

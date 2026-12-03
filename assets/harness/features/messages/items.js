@@ -33,7 +33,6 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       for (const reply of display.questionReplies) {
         const pair = element("div", "user-question-reply");
         const question = element("strong", "user-reply-question", reply.question.trim());
-        question.title = reply.question.trim();
         pair.append(question, document.createTextNode("\n"), element("div", "user-reply-answer", reply.answer));
         bubble.append(pair);
       }
@@ -195,7 +194,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       if (view.statusLabel.textContent !== state) view.statusLabel.textContent = state;
     }
     const { summary } = view;
-    summary.title = presentation.description;
+    // 用户要求减少会话正文非必要默认 hover，工具/思考/命令折叠行不再设置原生 title，仅保留 aria-label。
     summary.setAttribute("aria-label", active ? `${presentation.description}，执行中`
       : state ? `${presentation.description}，${state}` : presentation.description);
     details.setAttribute("aria-busy", String(active));
@@ -220,7 +219,6 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       element("small", "muted", active && !background ? "进行中" : item.exitCode != null && item.exitCode !== 0 ? `退出码 ${item.exitCode}`
         : failed ? "失败" : interrupted ? "已中断" : unknown ? "状态未知" : ""));
     if (["commandExecution", "reasoning"].includes(item.type)) {
-      summary.title = item.type === "reasoning" ? "查看思考内容" : name;
       const chevron = icon("chevron");
       chevron.classList.add(item.type === "reasoning" ? "tool-chevron" : "command-chevron");
       summary.append(chevron);

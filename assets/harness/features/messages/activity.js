@@ -95,9 +95,9 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   if (group.className !== groupClass) group.className = groupClass;
   if (group.getAttribute("aria-busy") !== String(active)) group.setAttribute("aria-busy", String(active));
   const label = `${presentation.text}，${presentation.description}`;
+  // 用户要求减少会话正文鼠标悬停时弹出的冗余浏览器默认 title，过程/思考汇总行仅保留 aria-label。
   if (state.summary.getAttribute("aria-label") !== label) {
     state.summary.setAttribute("aria-label", label);
-    state.summary.title = label;
   }
   if (state.icon !== presentation.icon) {
     state.visual.replaceChildren(icon(presentation.icon));

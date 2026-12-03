@@ -696,7 +696,8 @@ export function historyPlaceholder() {
   const node = element("div", "empty-conversation");
   if (historyError) {
     node.append(element("p", "error-text", historyError),
-      createButton({ label: "重试", accessibleLabel: "重试加载最新消息", variant: "text", onClick: () => void loadHistory() }));
+      // 带可见文字的重试按钮不设原生 title，仅保留 aria-label。
+      createButton({ label: "重试", accessibleLabel: "重试加载最新消息", title: false, variant: "text", onClick: () => void loadHistory() }));
   } else {
     node.setAttribute("role", "status");
     node.append(element("span", "spinner"), document.createTextNode(" 正在加载最新消息…"));

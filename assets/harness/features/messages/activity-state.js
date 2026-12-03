@@ -84,8 +84,8 @@ export function updateActivitySummary(activity) {
     passiveStartedAtMs: activity.passiveStartedAtMs ?? null
   });
   activity.ticking = activity.showSummary && presentation.ticking;
+  // 活动摘要文字已直接展示在行内，仅保留 aria-label，不设重复的浏览器默认 hover 提示。
   activity.summary.setAttribute("aria-label", `${presentation.text}${activity.workCount ? `，${activity.workCount} 条记录` : ""}${activity.running ? "，仍在处理" : ""}`);
-  activity.summary.title = presentation.text;
   if (activity.label.textContent !== presentation.text) activity.label.textContent = presentation.text;
 }
 export function stopActivityTimer() {

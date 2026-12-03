@@ -162,7 +162,10 @@ export function createButton({
   if (typeof button === "function" && guardedClick) {
     node = button(structured ? "" : label, resolvedAria, guardedClick, classes);
     if (type && type !== "button") node.type = type;
-    if (title === false) node.title = "";
+    if (title === false) {
+      if (typeof node.removeAttribute === "function") node.removeAttribute("title");
+      else node.title = "";
+    }
     else if (effectiveTitle) node.title = effectiveTitle;
   } else {
     node = createNode("button", classes, structured ? "" : label);

@@ -31,7 +31,8 @@ function renderGenericToolOutput(body, item) {
     return { ...part, node: section, output };
   });
   let shown = 20_000;
-  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
+  // 用户要求减少会话正文非必要浏览器默认 hover，带可见文字的“显示更多输出”按钮不设原生 title，仅保留 aria-label。
+  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", title: false, variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
   const update = () => {
     let remaining = shown, truncated = false;
     for (const entry of outputs) {
@@ -105,6 +106,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     const more = createButton({
       label: "显示更多输出",
       accessibleLabel: "显示更多输出",
+      title: false,
       variant: "text",
       size: "sm",
       onClick: () => {
@@ -178,6 +180,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     const more = createButton({
       label: "显示更多输出",
       accessibleLabel: "显示更多输出",
+      title: false,
       variant: "text",
       size: "sm",
       onClick: () => {
@@ -208,7 +211,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   const body = element("div", "tool-body");
   let shown = 20_000;
   const output = element("pre", "tool-output");
-  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
+  const more = createButton({ label: "显示更多输出", accessibleLabel: "显示更多输出", title: false, variant: "text", size: "sm", onClick: () => { shown += 20_000; update(); } });
   const update = () => {
     output.textContent = text.slice(0, shown);
     more.hidden = shown >= text.length;

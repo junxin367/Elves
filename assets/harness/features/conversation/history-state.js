@@ -74,6 +74,8 @@ export function syncHistoryButtons() {
 }
 export function historyLoadButton(label, action, turnId = "") {
   const node = button(label, label, action, "load-more history-load");
+  // 带可见文字的历史加载按钮不重复弹出原生 title 提示，仅保留 aria-label。
+  node.removeAttribute("title");
   node.dataset.label = label; node.dataset.turnId = turnId;
   return node;
 }
@@ -107,7 +109,8 @@ export function renderTurnPlan(plan, turnId, expansionId = turnId) {
   if (existing && existing.planSignature === planSignature) return block;
   const title = existing?.title || element("summary", "turn-plan-title");
   title.textContent = renderTurnPlanTitle(plan).textContent;
-  title.title = "展开或收起任务清单";
+  // 用户要求减少会话正文不必要的默认 hover 提示，任务清单折叠行仅保留 aria-label 语义。
+  title.setAttribute?.("aria-label", `${title.textContent}，展开或收起任务清单`);
   const chevron = icon("chevron");
   chevron.classList.add("turn-plan-chevron");
   title.append(chevron);

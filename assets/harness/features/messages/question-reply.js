@@ -54,8 +54,8 @@ export function renderClaudeQuestionReply(replies, previous, source = "claude") 
   const bubble = element("div", "user-bubble");
   for (const reply of replies) {
     const pair = element("div", "user-question-reply");
+    // 问题文案已在气泡内完整展示，不再设置重复的原生 title 悬停提示。
     const question = element("strong", "user-reply-question", [reply.header, reply.question].filter(Boolean).join(" · "));
-    question.title = reply.question;
     const answer = reply.answer === null ? element("div", "user-reply-answer unanswered", "未回答")
       : element("div", "user-reply-answer", reply.answer);
     pair.append(question, document.createTextNode("\n"), answer);

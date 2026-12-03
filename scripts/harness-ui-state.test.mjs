@@ -32693,7 +32693,8 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   assert.equal(typeof node.onclick, "function");
   assert.equal(node.tabIndex, 0);
   assert.equal(node.getAttribute("role"), "button");
-  assert.equal(node.title, "查看 Frontend Stream Render Auditor 的会话");
+  assert.equal(node.title || "", "", "子智能体卡片不再设置原生 title，避免悬停弹出默认提示框");
+  assert.equal(node.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
   node.click();
   let prevented = 0;
   node.onkeydown({ key: "Enter", preventDefault() { prevented++; } });
@@ -34995,7 +34996,7 @@ test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光
   const firstDesc = firstSummary.children[1];
   assert.equal(firstDesc.className, "tool-description working-label");
   assert.equal(firstDesc.textContent, "正在读取文件 A");
-  assert.equal(firstSummary.title, "正在读取文件 A");
+  assert.equal(firstSummary.title || "", "", "通用工具折叠行不再设置原生 title，避免悬停弹出默认提示框");
   assert.equal(firstSummary.getAttribute("aria-label"), "正在读取文件 A，执行中");
   assert.equal(details.getAttribute("aria-busy"), "true");
 
@@ -35045,7 +35046,7 @@ test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光
   itemsApi.renderItem({ id: "tool-1", type: "dynamicToolCall", tool: "read", status: "completed", desc: "已读取文件 A" }, details, true, false);
   assert.equal(details.children[0].children[2].textContent, "", "completed 终态须清空状态副标签");
   assert.equal(firstSummary.getAttribute("aria-label"), "已读取文件 A");
-  assert.equal(firstSummary.title, "已读取文件 A");
+  assert.equal(firstSummary.title || "", "");
 
   // 首位节点非 view.summary 时（summaryAttached === false）必须安全重建
   details.children.unshift(makeEl("div", "stray"));
@@ -38567,7 +38568,7 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     assert.ok(trigger, "Mermaid 图表应由原生 button.mermaid-diagram-trigger 包裹");
     assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
     assert.equal(trigger.getAttribute("aria-label"), "放大查看流程图");
-    assert.equal(trigger.title, "点击放大查看流程图");
+    assert.equal(trigger.title || "", "", "流程图触发器不再设置原生 title，避免看图停顿时弹出默认提示框");
     assert.equal(trigger.hidden, true, "渲染就绪前应隐藏触发按钮");
     assert.equal(trigger.imageContextMenuBound, true, "正文流程图触发器应绑定右键复制菜单");
 
@@ -38756,4 +38757,411 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
     { message: "重新生成标题未完成：命名模型不可用", isError: true },
     { message: "重新生成标题未完成，请检查会话命名设置。", isError: true },
   ]);
+});
+
+test("会话正文清理非必要浏览器默认 hover（title），保留 aria-label 与有信息增量的路径/图标提示", async () => {
+  const source = await loadHarnessAppSource();
+  const makeNode = (tag, className = "", text = "") => {
+    const attrs = new Map();
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(),
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); },
+        remove(...names) { for (const n of names) classes.delete(n); },
+        contains(n) { return classes.has(n); },
+      },
+      children: [],
+      dataset: {},
+      textContent: text == null ? "" : String(text),
+      isConnected: true,
+      get title() { return attrs.get("title") || ""; },
+      set title(v) { attrs.set("title", String(v)); },
+      get href() { return attrs.get("href") || ""; },
+      set href(v) { attrs.set("href", String(v)); },
+      get src() { return attrs.get("src") || ""; },
+      set src(v) { attrs.set("src", String(v)); },
+      get firstChild() { return this.children[0] || null; },
+      get firstElementChild() { return this.children[0] || null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel.startsWith(".") ? cur.classList?.contains(sel.slice(1)) : cur.tagName === sel.toUpperCase()) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          if (typeof item === "string") this.textContent += item;
+          else { item.parentElement = this; this.children.push(item); }
+        }
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      querySelector(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        for (const child of this.children) {
+          if (match(child)) return child;
+          const nested = child.querySelector?.(clean);
+          if (nested) return nested;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList?.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        const out = [];
+        for (const child of this.children) {
+          if (match(child)) out.push(child);
+          if (child.querySelectorAll) out.push(...child.querySelectorAll(clean));
+        }
+        return out;
+      },
+      insertBefore(child, before) {
+        const idx = before ? this.children.indexOf(before) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child); else this.children.push(child);
+      },
+      remove() {},
+    };
+    return node;
+  };
+  const element = (tag, className = "", text = null) => makeNode(tag, className, text);
+  const button = (text, label, action, className = "") => {
+    const n = element("button", className, text);
+    n.type = "button"; n.title = label; n.setAttribute("aria-label", label); n._clickAction = action; return n;
+  };
+  const document = {
+    createElement: tag => makeNode(tag),
+    createTextNode: text => ({ textContent: String(text) }),
+    hidden: false,
+  };
+  const ctx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
+    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
+    HTMLDetailsElement: function HTMLDetailsElement() {},
+    selectedId: "t-hover", turnPlanNodes: new Map(), turnPlanExpansion: new Map(),
+    pageLeaving: false, session: { id: "s1" }, thread: { cwd: "/repo" },
+    formatDurationMs: () => "5秒",
+    currentThreadDisplay: () => null,
+    scheduleMessages() {}, scheduleHistoryLoad() {}, dropStreamPacerKey() {},
+    compactionLocked: () => false,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+    renderImageViewGroup: () => makeNode("details"),
+    setMarkdown(node, text) { node.textContent = text; },
+    skillReadInfo: () => null,
+    renderToolOutput() {},
+    textContent: item => item?.text || "",
+    claudeToolPresentation: item => ({ icon: "tools", description: item.tool || "工具" }),
+    genericToolPresentation: item => ({ icon: "tools", description: item.tool || "工具", explore: false }),
+    reasoningPreviewText: item => item?.summary?.[0] || "Zero P0/P1 issues flagged...",
+    commandText: item => item?.command || "git status",
+    editingMessage: null, $: () => null,
+    userDisplayContent: () => ({ text: "", questionReplies: [{ question: "是否继续？", answer: "继续" }] }),
+    userMessageSkillOptions: () => ({}),
+    renderMessageFileAttachment: () => null,
+    messageImage: () => null,
+    renderActivityErrorItem: () => makeNode("div"),
+    renderImageViewItem: () => makeNode("details"),
+    renderSkillReadItem: () => makeNode("div"),
+    isSubagentItem: () => false,
+    transcriptEventTypes: new Set(),
+    renderTranscriptEvent: () => makeNode("div"),
+    renderSubagentItem: () => makeNode("div"),
+    bindMessageVideos() {},
+    prepareRemoteTunnelAccess() {},
+    videoPreviewMarkup: () => "",
+    messageEditor: () => null,
+    syncStreamText() {},
+    appendLinkedText() {},
+  });
+  rawVm.runInContext(
+    source.moduleText("features/messages/activity-state.js") + "\n"
+    + source.moduleText("features/messages/activity.js") + "\n"
+    + source.moduleText("features/messages/items.js") + "\n"
+    + source.moduleText("features/conversation/history-state.js") + "\n"
+    + source.moduleText("features/messages/question-reply.js"),
+    ctx,
+  );
+
+  // 1) 折叠思考/过程汇总行（command-group-summary）不再设置原生 title，仅保留 aria-label
+  const cmdGroup = ctx.renderCommandGroup(
+    [{ id: "r1", type: "reasoning", summary: ["Zero P0/P1 issues flagged in the review"] }],
+    null, () => makeNode("details"), true, null,
+  );
+  assert.equal(cmdGroup.commandGroupState.summary.hasAttribute("title"), false, "过程/思考汇总行不得设置原生 title");
+  assert.match(cmdGroup.commandGroupState.summary.getAttribute("aria-label") || "", /Zero P0\/P1/);
+
+  // 2) 活动耗时摘要行（activity-summary）不再设置重复原生 title
+  const actSummary = makeNode("summary", "activity-summary");
+  const actLabel = makeNode("span");
+  ctx.updateActivitySummary({
+    turn: { id: "turn-1", durationMs: 5000, items: [] }, running: false, showSummary: true,
+    workCount: 2, summary: actSummary, label: actLabel,
+  });
+  assert.equal(actSummary.hasAttribute("title"), false, "活动摘要行不得设置重复原生 title");
+  assert.match(actSummary.getAttribute("aria-label") || "", /用时 5秒/);
+
+  // 3) 任务清单折叠行（turn-plan-title）与历史加载按钮（history-load）不再设置原生 title
+  const planNode = ctx.renderTurnPlan([{ status: "inProgress", step: "排查" }], "turn-1");
+  const planSummary = planNode.children[0];
+  assert.equal(planSummary.hasAttribute("title"), false, "任务清单折叠行不得设置原生 title");
+  assert.match(planSummary.getAttribute("aria-label") || "", /展开或收起任务清单/);
+  const historyBtn = ctx.historyLoadButton("加载更早消息", () => {});
+  assert.equal(historyBtn.hasAttribute("title"), false, "带文字历史加载按钮不得设置重复原生 title");
+  assert.equal(historyBtn.getAttribute("aria-label"), "加载更早消息");
+
+  // 4) 通用工具、思考条目、命令条目与问答重复标题均不再设置原生 title
+  const genericTool = ctx.renderItem({ id: "g1", type: "dynamicToolCall", tool: "read_file", status: "completed" }, null, true, false);
+  assert.equal(genericTool.genericToolView.summary.hasAttribute("title"), false, "通用工具行不得设置原生 title");
+  assert.equal(genericTool.genericToolView.summary.getAttribute("aria-label"), "read_file");
+  const reasoningItem = ctx.renderItem({ id: "r2", type: "reasoning", status: "completed" }, null, true, false);
+  assert.equal(reasoningItem.firstChild.hasAttribute("title"), false, "思考条目行不得设置原生 title");
+  const commandItem = ctx.renderItem({ id: "c1", type: "commandExecution", command: "git status", status: "completed" }, null, true, false);
+  assert.equal(commandItem.firstChild.hasAttribute("title"), false, "命令条目行不得设置原生 title");
+  const userQ = ctx.renderItem({ id: "u1", type: "userMessage" }, null, false, false);
+  assert.equal(userQ.querySelector(".user-reply-question").hasAttribute("title"), false, "用户问答问题标题不得设置重复原生 title");
+  const claudeQ = ctx.renderClaudeQuestionReply([{ header: "确认", question: "是否继续？", answer: "是", images: [] }], null, "claude");
+  assert.equal(claudeQ.querySelector(".user-reply-question").hasAttribute("title"), false, "问答回复问题标题不得设置重复原生 title");
+
+  // 5) 折叠区“显示更多输出”按钮、行内消息编辑器“取消/发送”、历史错误“重试”及终态错误“重试”带文字按钮均不设原生 title，
+  //    纯图标命令复制按钮与压缩 ⓘ 详情按钮及消息底栏图标按钮/时间戳仍保留 title
+  const toolCtx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
+    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
+    copyText: async () => {},
+    dropStreamPacerKey() {},
+    syncStreamText: (_k, text) => ({ text, streaming: false }),
+    setMarkdown(node, text) { node.textContent = text; },
+    messageImage: () => null,
+    commandText: item => item.command || "echo hi",
+    toolResultParts: () => [{ type: "text", text: "x".repeat(21_000) }],
+    thread: { id: "t-hover", cwd: "/repo", capabilities: { messageEditHistory: false } },
+    resizeEditorInput() {},
+    busy: false, pending: null, connected: true, stopping: false,
+    compactionLocked: () => false, isActiveThread: () => false,
+    threadReadOnly: () => false, threadSentMessageEditAllowed: () => true,
+    selectedModel: "", selectedEffort: "",
+    cancelMessageEdit() {},
+    randomId: () => "id1",
+    historyError: "加载失败",
+    loadHistory: async () => {},
+    selectedId: "t-hover",
+    turns: new Map(),
+    transcriptEvents: new Map(),
+    setRecentHistoryPage() {}, setHistoryCursor() {}, setHistoryInitialized() {},
+    setTranscriptChecking() {}, setHistoryError() {}, renderMessages() {},
+    cancelPendingTranscriptPersist() {},
+    transcriptCache: { remove() {} },
+    removeLiveThreadStore() {},
+    discardPersistentThreadDisplay() {},
+    privateInputScope: () => "local",
+    session: { device: { id: "d1" } },
+    historyLoadVisibleItems: false, setHistoryLoadVisibleItems() {},
+    historyLoadFrame: null, setHistoryLoadFrame() {},
+    requestAnimationFrame: fn => { fn(); return 1; },
+    $: () => null,
+    historyInitialized: true, transcriptChecking: false, historyLoading: false,
+    historyAutoFailed: false, pageLeaving: false,
+  });
+  rawVm.runInContext(
+    source.moduleText("ui/button.js") + "\n"
+    + source.moduleText("features/messages/tool-output.js") + "\n"
+    + source.moduleText("features/messages/message-edit.js") + "\n"
+    + source.moduleText("features/messages/edited-files.js") + "\n"
+    + source.moduleText("features/conversation/history.js"),
+    toolCtx,
+  );
+  const longText = "a".repeat(21_000);
+  for (const [kind, item] of [
+    ["genericTool", { id: "t1", type: "dynamicToolCall", tool: "read", status: "completed" }],
+    ["reasoning", { id: "t2", type: "reasoning", content: [longText] }],
+    ["commandExecution", { id: "t3", type: "commandExecution", command: "cat big.log", output: longText }],
+    ["fileChange", { id: "t4", type: "fileChange", changes: [{ path: "a.js", diff: longText }] }],
+  ]) {
+    const details = makeNode("details");
+    details.open = true;
+    toolCtx.renderToolOutput(details, item);
+    const body = details.querySelector(".tool-body");
+    const moreBtn = body.children.find(n => n.tagName === "BUTTON" && n.textContent === "显示更多输出");
+    assert.ok(moreBtn, `${kind} 超长输出应渲染“显示更多输出”按钮`);
+    assert.equal(moreBtn.hasAttribute("title"), false, `${kind} “显示更多输出”按钮不得设置原生 title`);
+    assert.equal(moreBtn.getAttribute("aria-label"), "显示更多输出");
+    if (kind === "commandExecution") {
+      const copyBtn = body.querySelector(".command-shell-copy");
+      assert.equal(copyBtn.title, "复制完整命令输出", "命令纯图标复制按钮须保留 title");
+    }
+  }
+  toolCtx.setEditingMessage({ threadId: "t-hover", turnId: "turn1", messageId: "m1", text: "旧内容", form: null });
+  const editorForm = toolCtx.messageEditor();
+  const cancelBtn = editorForm.querySelector(".message-editor-cancel");
+  const sendBtn = editorForm.querySelector(".message-editor-send");
+  assert.equal(cancelBtn.hasAttribute("title"), false, "行内编辑器“取消”按钮不得设置原生 title");
+  assert.equal(cancelBtn.getAttribute("aria-label"), "取消编辑消息");
+  assert.equal(sendBtn.hasAttribute("title"), false, "行内编辑器“发送”按钮不得设置原生 title");
+  const placeholderNode = toolCtx.historyPlaceholder();
+  const historyRetryBtn = placeholderNode.children.find(n => n.tagName === "BUTTON");
+  assert.equal(historyRetryBtn.hasAttribute("title"), false, "历史错误区带文字“重试”按钮不得设置原生 title");
+  assert.equal(historyRetryBtn.getAttribute("aria-label"), "重试加载最新消息");
+
+  // 终态报错带文字“重试”按钮（turn-error.js）同样不设原生 title，仅保留 aria-label
+  const origDocument = globalThis.document;
+  globalThis.document = document;
+  try {
+    const turnErrNode = renderTurnErrorNotice(
+      { code: "rate_limit", message: "请求过于频繁", retryable: true },
+      { canRetry: true, retrying: false, onRetry() {} },
+    );
+    const retryBtn = turnErrNode.querySelector(".turn-error-retry-inline");
+    assert.equal(retryBtn.hasAttribute("title"), false, "终态报错带文字“重试”按钮不得设置原生 title");
+    assert.equal(retryBtn.getAttribute("aria-label"), "重试");
+  } finally {
+    globalThis.document = origDocument;
+  }
+
+  // 6) 已编辑文件卡片（edited-files.js）：文件行保留完整路径 summary.title，带文字“再显示/收起”按钮展开前后均无 title
+  const editedCard = toolCtx.renderEditedFiles(
+    {
+      items: [{
+        type: "fileChange",
+        changes: [
+          { path: "/repo/src/a.js", kind: "update", diff: "+1" },
+          { path: "/repo/src/b.js", kind: "update", diff: "+1" },
+          { path: "/repo/src/c.js", kind: "update", diff: "+1" },
+          { path: "/repo/src/d.js", kind: "update", diff: "+1" },
+        ],
+      }],
+    },
+    null,
+  );
+  const firstFileSummary = editedCard.querySelector(".edited-files-summary");
+  assert.equal(firstFileSummary.title, "src/a.js", "已编辑文件行须继续保留路径悬停提示");
+  const editedMore = editedCard.querySelector(".edited-files-more");
+  assert.equal(editedMore.hasAttribute("title"), false, "已编辑文件“再显示 N 个文件”按钮不得设置原生 title");
+  assert.equal(editedMore.getAttribute("aria-label"), "再显示 1 个文件");
+  // 切换展开 -> 收起态仍不得重新挂上 title
+  editedMore._clickAction?.();
+  assert.equal(editedMore.hasAttribute("title"), false, "切换展开态后按钮仍不得设置原生 title");
+
+  // 7) 视频卡片（经 bindMessageVideos 注入 aria-label，不依赖被 DOMPurify 剥离的内联 aria-label）与正文文件附件胶囊
+  const attachments = await import("../assets/harness/attachments.js");
+  const videoId = "a".repeat(64);
+  const videoHtml = attachments.videoPreviewMarkup({ url: `/api/videos/${videoId}`, poster: `/api/videos/${videoId}/poster`, name: "demo.mp4" });
+  assert.doesNotMatch(videoHtml, /\stitle="/, "视频卡片按钮不得设置重复原生 title");
+  assert.doesNotMatch(videoHtml, /\saria-label="/, "视频卡片内联 HTML 不依赖会被 DOMPurify(ALLOW_ARIA_ATTR:false) 剥离的 aria-label");
+  const boundVideoBtn = makeNode("button", "message-video-preview");
+  boundVideoBtn.title = "legacy-title";
+  const posterEl = makeNode("img", "message-video-poster");
+  posterEl.setAttribute("data-remote-media", `/api/videos/${videoId}/poster`);
+  const nameEl = makeNode("span", "message-video-name", "demo.mp4");
+  boundVideoBtn.append(posterEl, nameEl);
+  const origLocation = globalThis.location;
+  globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
+  try {
+    attachments.bindMessageVideos({ querySelectorAll: () => [boundVideoBtn] });
+  } finally {
+    if (origLocation === undefined) delete globalThis.location; else globalThis.location = origLocation;
+  }
+  assert.equal(boundVideoBtn.hasAttribute("title"), false, "bindMessageVideos 应确保无原生 title");
+  assert.equal(boundVideoBtn.getAttribute("aria-label"), "预览视频：demo.mp4");
+  assert.equal(boundVideoBtn.getAttribute("aria-haspopup"), "dialog");
+
+  globalThis.document = document;
+  try {
+    const fileChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "file", name: "README.md" });
+    assert.equal(fileChip.hasAttribute("title"), false, "正文文件附件胶囊不得设置重复原生 title");
+    assert.equal(fileChip.getAttribute("aria-label"), "文件：README.md");
+    const folderChip = attachments.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "docs" });
+    assert.equal(folderChip.hasAttribute("title"), false, "正文文件夹附件胶囊不得设置重复原生 title");
+    assert.equal(folderChip.getAttribute("aria-label"), "文件夹：docs");
+  } finally {
+    globalThis.document = origDocument;
+  }
+
+  // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界
+  const mediaCtx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Date, Math, document,
+    element, button, icon: name => makeNode("span", `ui-icon icon-${name}`),
+    bindMessageVideos() {}, loadAttachmentThumbnail() {}, retryOriginalImage: () => false,
+    safeInlineImageSource: v => (typeof v === "string" && v.startsWith("data:image/")) ? v : null,
+    prepareRemoteTunnelAccess() {},
+    desktopImagePattern: /^\/api\/desktop\/input-files\/[A-Za-z0-9_-]+$/,
+    bindLocalFileReferences() {}, markdown: t => t, markdownBlocks: null,
+    prepareMessageImage() {}, settleMessageImage() {}, stabilizeStreamingMarkdown: t => t,
+    withStableMessageLayout: fn => fn(), copyText: async () => {},
+    $: (sel, root) => root?.querySelector?.(sel) || null,
+    bindImageContextMenu() {}, renderMessages() {}, turns: new Map(), api: async () => ({}),
+    skillToken(skill) {
+      const s = makeNode("span", "inline-skill", skill.displayName || skill.name);
+      s.title = skill.displayName || skill.name;
+      s.dataset.skillPath = skill.path;
+      s.setAttribute("aria-label", `Skill：${skill.displayName || skill.name}`);
+      return s;
+    },
+    followMessages: true, renderedItems: new Map(), setHistoryScrollTop() {}, updateScrollControl() {},
+    scheduleHistoryLoad() {}, prefersReducedMotion: () => true, mergeRemoteImageProjection() {},
+    localFileReferenceActions: () => ({}),
+    assetMediaReadVersion: () => 1, currentMessageImageOwner: () => true,
+    messageImageOwner: () => null, openImagePreview() {}, refreshMessageImageAsset: async () => null,
+    renderMermaidBlocks() {}, scheduleMermaidRenders() {}, sessionTools: null,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+  });
+  rawVm.runInContext(source.moduleText("features/messages/media.js"), mediaCtx);
+  const remoteImgLink = mediaCtx.messageImage({ url: "/api/images/12345678901234567890" }, "架构图", undefined, null);
+  assert.equal(remoteImgLink.hasAttribute("title"), false, "远程图片链接不得设置原生 title");
+  assert.equal(remoteImgLink.getAttribute("aria-label"), "预览图片：架构图");
+  const desktopImgLink = mediaCtx.messageImage(null, "本地截图", "/api/desktop/input-files/abc123", null);
+  assert.equal(desktopImgLink.hasAttribute("title"), false, "本机暂存图片链接不得设置原生 title");
+  assert.equal(desktopImgLink.getAttribute("aria-label"), "预览图片：本地截图");
+  // bindMarkdownSubtree：先读取 reference.title 传给 skillToken，再清除正文 .message-skill 的原生 title
+  let replacedSkill = null;
+  const skillRef = makeNode("span", "message-skill-reference", "my-skill");
+  skillRef.title = "/home/user/.skills/my-skill";
+  skillRef.replaceWith = next => { replacedSkill = next; };
+  mediaCtx.bindMarkdownSubtree({
+    querySelectorAll: sel => sel === ".message-skill-reference" ? [skillRef] : [],
+  }, 1);
+  assert.equal(replacedSkill.dataset.skillPath, "/home/user/.skills/my-skill", "正文 Skill 须先读取原 reference.title 路径");
+  assert.equal(replacedSkill.hasAttribute("title"), false, "正文 .message-skill 胶囊不得保留原生 title");
+  assert.equal(replacedSkill.getAttribute("aria-label"), "Skill：my-skill");
+  // 已查看图像卡片行保留原路径 row.title
+  const imgViewNode = mediaCtx.renderImageViewGroup([{ id: "iv1", path: "docs/arch.png", status: "completed" }], null);
+  const imgViewRow = imgViewNode.querySelector(".image-view-entry");
+  assert.equal(imgViewRow.title, "docs/arch.png", "已查看图像卡片行须继续保留路径悬停提示");
+  // 预览弹窗与独立文件预览窗视口不再设置 viewport.title（保留 aria-label）
+  const [mediaStateJs, workspacePreviewJs, historyViewJs] = await Promise.all([
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
+  ]);
+  assert.doesNotMatch(mediaStateJs, /viewport\.title\s*=/, "主页面图片预览视口不得设置原生 title");
+  assert.doesNotMatch(workspacePreviewJs, /viewport\.title\s*=/, "独立预览窗图片视口不得设置原生 title");
+  assert.match(historyViewJs, /note\.title\s*=\s*`Claude 原生中断记录：/, "Claude 原生中断原文悬停提示须保留");
+
+  // 9) 正文文件引用链接、压缩 ⓘ 按钮与消息底栏纯图标按钮/时间戳仍按规范保留 title
+  const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+  const { createMarkdownRenderer } = await import("../assets/harness/markdown-renderer.js");
+  const mdRenderer = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: () => ({ addHook() {}, sanitize: h => h }) });
+  assert.match(mdRenderer.markdown("参见 [渲染器](assets/harness/markdown-renderer.js)"), /title="assets\/harness\/markdown-renderer\.js"/,
+    "正文文件引用链接须继续保留原路径悬停提示");
+  const actionRoot = makeNode("article", "message agent-message");
+  actionRoot.ownerDocument = document;
+  renderMessageActions(
+    actionRoot,
+    { id: "m1", type: "agentMessage", text: "ok", status: "completed", messageMetadata: { sentAtMs: 1700000000000 } },
+    { threadId: "t-hover", inActivity: false, completed: true },
+    { icon: name => makeNode("span", `ui-icon icon-${name}`), copy() {} },
+  );
+  const copyActionBtn = actionRoot.querySelector(".message-action-button");
+  const timeEl = actionRoot.querySelector(".message-time");
+  assert.equal(copyActionBtn?.title, "复制回复", "消息底部纯图标操作按钮须继续保留 title");
+  assert.ok(timeEl?.title, "消息相对时间戳须继续保留完整时间 title");
 });
