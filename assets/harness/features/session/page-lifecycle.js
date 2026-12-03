@@ -3,6 +3,7 @@
 import { notice } from "../../ui/notice.js";
 import { $ } from "../../ui/dom.js";
 import { selectThread, showWelcome } from "../../core/actions.js";
+import { notifySidePanesVisibilityChanged } from "../../core/pane-registry.js";
 import { connected, pageLeaving, selectedId, selectionToken, session, setPageLeaving } from "../../core/state.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
@@ -41,8 +42,7 @@ function rememberPromptFocus(target = document.activeElement) {
 }
 function restorePromptFocus() {
   const snapshot = promptFocusSnapshot;
-  if (!snapshot || document.hidden || document.hasFocus?.() === false
-      || document.documentElement?.dataset?.workspaceSidePanelVisible === "false") return;
+  if (!snapshot || document.hidden || document.hasFocus?.() === false) return;
   const prompt = $("#prompt");
   const active = document.activeElement;
   if (snapshot.prompt !== prompt || snapshot.threadId !== selectedId || snapshot.selectionToken !== selectionToken
@@ -84,6 +84,7 @@ function resumePage() {
   if (!wasLeaving) return;
   refreshCachedCatalogs();
   syncGoalLiveTimer();
+  if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
   startConnectionPoll(session.device.id);
   scheduleRelatedOperationCheck();
   ensureStream({ suppressErrors: wasLeaving });
@@ -134,6 +135,7 @@ export function installPageLifecycle() {
       stopConnectionPoll();
       cancelConnectionProbe();
       clearTimeout(streamRetry); setStreamRetry(null);
+      if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
       startClientUnreadBadgePolling();
       return;
     }
@@ -146,15 +148,12 @@ export function installPageLifecycle() {
     syncComposerMetrics();
     syncActivityTimer();
     syncGoalLiveTimer();
+    if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(true);
     scheduleRelatedSessionCheck();
     if (session) startConnectionPoll(session.device.id);
     retryConnectionRecovery({ suppressStreamErrors: true });
   });
   window.addEventListener("pagehide", suspendPage);
-  window.addEventListener("codex-elves-side-panel-visible", () => {
-    if (!pageLeaving && !document.hidden && typeof connected === "boolean" && !connected)
-      retryConnectionRecovery({ suppressStreamErrors: true });
-  });
   window.addEventListener("blur", () => { rememberPromptFocus(); finishQueueDrag(); });
   window.addEventListener("focus", restorePromptFocus);
   window.addEventListener("beforeunload", () => {

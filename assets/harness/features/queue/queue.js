@@ -11,7 +11,9 @@ import {
   closeComposerMenus, mutate, reloadThread, renderMessages, renderQueuedEditRecoveryControls,
   updateComposer
 } from "../../core/actions.js";
+import { getConversationPanesForThread } from "../../core/pane-registry.js";
 import { busy, connected, selectedId, selectionVersion, session, stopping, thread } from "../../core/state.js";
+import { getLiveThreadStore } from "../conversation/live-store.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { api } from "../api.js";
@@ -300,8 +302,20 @@ export function isQueuedSendResult(result) {
 }
 export function confirmQueuedSteerDisplay(id, messageId, result) {
   let record = sentMessageDisplayFor({ id: messageId }, id);
-  if (!record && thread?.id === id) {
-    const message = thread.queuedMessages?.find(message => message.id === messageId);
+  if (!record) {
+    let message = thread?.id === id
+      ? thread.queuedMessages?.find(item => item.id === messageId) : null;
+    if (!message && typeof getConversationPanesForThread === "function") {
+      for (const pane of getConversationPanesForThread(id, { includeMain: true })) {
+        const found = pane?.state?.thread?.queuedMessages?.find(item => item.id === messageId);
+        if (found) { message = found; break; }
+      }
+    }
+    if (!message && typeof getLiveThreadStore === "function") {
+      const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
+      const store = scope ? getLiveThreadStore(scope, id) : null;
+      message = store?.thread?.queuedMessages?.find(item => item.id === messageId) || null;
+    }
     // 刷新后查询原回执也不能把压缩操作恢复成一条用户消息。
     if (message?.action === "compact") return;
     if (message) {

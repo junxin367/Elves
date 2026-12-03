@@ -5,6 +5,7 @@ import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
+import { getMainPaneRef } from "../../core/pane-registry.js";
 import { creating, selectedId, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -39,7 +40,7 @@ export function newDraftKey(projectId, backend = "codex", instanceId = "") {
 export function snapshotDraft() {
   syncSelectedSkillsFromPrompt();
   return {
-    text: $("#prompt").value,
+    text: (getMainPaneRef("prompt") || $("#prompt")).value,
     skills: selectedSkills.map(skill => ({ ...skill })),
     attachments: composerAttachmentSnapshot(),
     goalMode: selectedGoal,
@@ -221,8 +222,9 @@ export function persistQueuedEdits(required = false) {
     void persistQueuedEditDraft(queuedEdits.get(selectedId)).catch(() => {});
 }
 export function rememberQueuedMessageEdit(required = false) {
-  if (editingQueuedMessage?.state !== "editing" || !$("#prompt")) return;
-  editingQueuedMessage.text = $("#prompt").value;
+  const prompt = getMainPaneRef("prompt") || $("#prompt");
+  if (editingQueuedMessage?.state !== "editing" || !prompt) return;
+  editingQueuedMessage.text = prompt.value;
   // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
   editingQueuedMessage.skills = selectedSkills.map(skill => ({ ...skill }));
   editingQueuedMessage.attachments = composerAttachmentSnapshot();

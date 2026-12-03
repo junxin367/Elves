@@ -14,6 +14,7 @@ import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, sele
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, receiptResultState } from "../api.js";
+import { buildSchedulePresets, maxScheduledAtMs, minScheduledAtMs, scheduleInputValueMs } from "./composer-rules.js";
 import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGeneration, rememberDraft,
   snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
 import { restoreDraft } from "./draft-restore.js";
@@ -56,32 +57,10 @@ function editBlock(message) {
 export function scheduledMessagesSupported() {
   return session?.capabilities?.scheduledMessages === true;
 }
-function inputValueMs(value) {
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : 0;
-}
-function minScheduledAt() {
-  return Math.ceil((Date.now() + 60_000) / 60_000) * 60_000;
-}
-function maxScheduledAt() {
-  return Date.now() + 24 * 60 * 60 * 1000;
-}
-function scheduledMessagePresets() {
-  return [
-    { label: "+15 分钟", resolve: () => Math.ceil((Date.now() + 15 * 60_000) / 60_000) * 60_000 },
-    { label: "+1 小时", resolve: () => Math.ceil((Date.now() + 60 * 60_000) / 60_000) * 60_000 },
-    { label: "+3 小时", resolve: () => Math.ceil((Date.now() + 180 * 60_000) / 60_000) * 60_000 },
-    {
-      label: "明天 09:00",
-      resolve: () => {
-        const next = new Date();
-        next.setDate(next.getDate() + 1);
-        next.setHours(9, 0, 0, 0);
-        return next.getTime();
-      }
-    }
-  ];
-}
+function inputValueMs(value) { return scheduleInputValueMs(value); }
+function minScheduledAt() { return minScheduledAtMs(); }
+function maxScheduledAt() { return maxScheduledAtMs(); }
+function scheduledMessagePresets() { return buildSchedulePresets(); }
 
 function ensureDialog() {
   if (scheduledDialog?.isConnected) return scheduledDialog;

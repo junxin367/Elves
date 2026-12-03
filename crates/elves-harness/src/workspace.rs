@@ -4656,18 +4656,16 @@ mod tests {
             assert_eq!(response.text().await.unwrap(), body);
         }
 
-        for (path, ancestors) in [("/", "'none'"), ("/side-thread", "'self'")] {
-            let response = client.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(response.status(), 200);
-            let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap();
-            assert!(policy.contains("script-src 'self';"));
-            assert!(policy.contains("style-src 'self';"));
-            assert!(policy.contains(&format!("frame-ancestors {ancestors}")));
-            assert!(!policy.contains("'unsafe-inline'"));
-            assert!(!policy.contains("sandbox allow-scripts"));
-        }
+        let response = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("script-src 'self';"));
+        assert!(policy.contains("style-src 'self';"));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(!policy.contains("'unsafe-inline'"));
+        assert!(!policy.contains("sandbox allow-scripts"));
         for (url, authorized, status) in [
             (file_url.clone(), false, 401),
             (

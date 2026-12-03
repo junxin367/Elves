@@ -57,8 +57,8 @@ export async function loadHarnessAppSource(root = defaultRoot) {
   const builtinThemeAssets = await readBuiltinThemeAssets(root);
   const setters = new Map();
   for (const module of modules) {
-    for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{ return (\w+) = value; \}$/gm))
-      setters.set(match[1], match[2]);
+    for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{\s*(?:return (\w+) = value;|(\w+) = value;\s*syncMainPaneField\("\3",\s*value\);\s*return \3;)\s*\}$/gm))
+      setters.set(match[1], match[2] || match[3]);
   }
   const corpus = modules.map(module => module.text).join("\n");
 
@@ -193,6 +193,55 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/segmented.js")}\nreturn { ${segmentedParts.join(", ")} };\n})()`, context);
       for (const name of segmentedParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    const overlayParts = [
+      "WORKSPACE_READER_SELECTOR", "eventPathNodes", "pathContainsNode", "pathMatchesSelector",
+      "resolveOverlayOwnerPaneId", "resolvePaneFromEvent", "registerOverlay", "unregisterOverlay",
+      "dismissOverlaysOutside", "dismissUnfocusedOverlays", "closeOverlaysForOwner", "handleOverlayEscape", "getOpenOverlaySnapshot"
+    ];
+    if (overlayParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const defaults = {
+        activeDateTimePicker: null, closeDateTimePicker: () => {}, isDateTimeOwnedPopup: () => false,
+        activePopup: null, closePopup: () => {}, conversationPaneFromNode: () => null,
+        getFocusedConversationPane: () => null,
+      };
+      for (const [k, v] of Object.entries(defaults)) if (!Object.hasOwn(context, k)) context[k] = v;
+      const implementations = runInContext(`(() => {\n${moduleText("core/overlay-coordinator.js")}\nreturn { ${overlayParts.join(", ")} };\n})()`, context);
+      for (const name of overlayParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const sessionModelParts = [
+      "createSessionLifecycleState", "isEphemeralSideSession", "resolveAvailabilityFromThread",
+      "isSessionMissing", "isSessionMissingChecking", "isSessionExpired",
+      "isSessionClosed", "isSessionHardEnded", "isSessionEnded", "canSessionAcceptEvents",
+      "canSessionReadHistory", "isSessionReadOnlyByLifecycle", "resolveSessionBodyPlaceholder",
+      "resolveSessionComposerMode", "applySideIdleReleasedToThread", "reduceSessionLifecycle",
+      "acquireSessionLease", "releaseSessionLease", "getSessionLeaseCount", "getSessionLeaseOwners",
+      "isMissingThreadErrorForSession", "mergeThreadMetaEvent", "reconcileThreadReadSnapshot",
+      "stripLiveThreadFields", "subscribeSessionStore", "publishSessionStoreUpdate"
+    ];
+    if (sessionModelParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("features/conversation/session-model.js")}\nreturn { ${sessionModelParts.join(", ")} };\n})()`, context);
+      for (const name of sessionModelParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const composerRulesParts = [
+      "isPersistentSideThread", "supportsSessionGoalComposer", "sessionHasUnfinishedGoal",
+      "isThreadOwnedElsewhere", "isThreadReleasableElsewhere", "externalHolderLabelFor",
+      "isSideThreadExpired", "supportedModelEffortsFor", "resolveFastRequestModel",
+      "isFastModelSupported", "evaluateFastModePolicy", "scheduleInputValueMs",
+      "minScheduledAtMs", "maxScheduledAtMs", "buildSchedulePresets",
+      "readSlashQuery", "parseGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
+      "classifyInlineSendFailure", "fitFloatingModelMenu", "fitFloatingApprovalArea",
+      "buildComposerAddMenuOptions"
+    ];
+    if (composerRulesParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      if (!Object.hasOwn(context, "MODEL_MENU_MIN_WIDTH")) context.MODEL_MENU_MIN_WIDTH = 250;
+      if (!Object.hasOwn(context, "MODEL_MENU_MAX_WIDTH")) context.MODEL_MENU_MAX_WIDTH = 350;
+      if (!Object.hasOwn(context, "menuHorizontalLeft")) {
+        const posImpl = runInContext(`(() => {\n${moduleText("ui/position.js")}\nreturn { menuHorizontalLeft };\n})()`, context);
+        context.menuHorizontalLeft = posImpl.menuHorizontalLeft;
+      }
+      const implementations = runInContext(`(() => {\n${moduleText("features/composer/composer-rules.js")}\nreturn { ${composerRulesParts.join(", ")} };\n})()`, context);
+      for (const name of composerRulesParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     const elicitationParts = [
       "toggleQuestionClass",
       "splitQuestionOptionDisplay", "appendQuestionOptionLabel", "questionLeadText", "pairElicitationQuestions",
@@ -323,7 +372,32 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       definitions.push(section("function sidebarSummaryForId(", "function availableSessionInstances("));
     }
     if (!Object.hasOwn(context, "turnPlanNodes") && /\bturnPlanNodes\b/.test(code)) context.turnPlanNodes = new Map();
-    for (const [setter, name] of setters) if (missing(setter)) definitions.push(`function ${setter}(value) { return ${name} = value; }`);
+    const mainBridgeParts = [
+      "syncMainSessionGlobals", "rebindMainSession", "bumpMainSessionBinding",
+      "updateMainSessionThread", "replaceMainSessionTurns", "clearMainSessionBinding"
+    ];
+    const needsMainBridge = mainBridgeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
+    if (needsMainBridge) {
+      for (const [setter, name] of [
+        ["setSelectedId", "selectedId"], ["setThread", "thread"], ["setTurns", "turns"],
+        ["setSelectionVersion", "selectionVersion"], ["setSelectionToken", "selectionToken"],
+        ["setCreating", "creating"]
+      ]) {
+        if (!Object.hasOwn(context, setter) && !code.includes(`function ${setter}(`)) {
+          definitions.push(`function ${setter}(value) { if (typeof ${name} !== "undefined") return ${name} = value; return value; }`);
+        }
+      }
+      definitions.push(moduleText("core/main-session-bridge.js"));
+    }
+    for (const [setter, name] of setters) if (missing(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
+      definitions.push(`function ${setter}(value) { return ${name} = value; }`);
+    }
+    if (missing("getMainPaneRef"))
+      definitions.push("function getMainPaneRef() { return null; }");
+    if (missing("dispatchBusEvent"))
+      definitions.push(section("function dispatchBusEvent(", "function receiveClaudeHistory("));
+    if (missing("dispatchReceiptEvent"))
+      definitions.push(section("async function dispatchReceiptEvent(", "async function mutate("));
     if (missing("closeAppMenus"))
       definitions.push('function closeAppMenus() { if (typeof closeComposerMenus === "function") closeComposerMenus(); }');
     if (definitions.length) runInContext(definitions.join("\n"), context);

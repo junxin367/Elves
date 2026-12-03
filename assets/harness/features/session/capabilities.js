@@ -1,5 +1,6 @@
 // 会话能力与访问限制：后端类型与实例能力、授权范围键、关联视图校验，以及只读/侧边/子代理等访问限制的统一查询；依赖模型目录与关联视图的动作能力在 action-capabilities.js。
 
+import { getConversationPanesForThread } from "../../core/pane-registry.js";
 import { creating, selectedId, session, thread, turns } from "../../core/state.js";
 import { creationBackend } from "../composer/creation-state.js";
 import { relatedNavigationOwner, relatedSessionView, relatedThreadViews } from "./related-state.js";
@@ -96,11 +97,21 @@ export function threadForkAllowed(id = selectedId) {
 export function threadOwnedElsewhere(id = selectedId) {
   // 用户要求 Claude 与 Codex 一样：会话被别的应用（终端里的 claude、旧版 Elves 的后台任务等）持有时，
   // 输入区原位提示“已在另一个应用中打开”；占用由服务端核对原生进程登记后给出，网页不自行判断。
-  return !!id && thread?.id === id && thread.externalWriter === true;
+  const target = !id ? null : thread?.id === id ? thread
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null : null);
+  return !!id && target?.externalWriter === true;
 }
 export function threadReadOnly(id = selectedId) {
+  const target = !id ? null : thread?.id === id ? thread
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null : null);
+  const missingPane = !!id && (!thread || thread.id !== id) && typeof getConversationPanesForThread === "function"
+    && getConversationPanesForThread(id).some(pane => pane?.state?.threadMissing === true || pane?.state?.threadMissingChecking === true);
   return !!session?.readOnly || !!id && (
-    thread?.id === id && (thread.readOnly === true || thread.viewKind === "subagent")
+    missingPane
+    || !!target && (target.readOnly === true || target.viewKind === "subagent"
+      || target.sideThreadClosed === true || target.sideThreadExpired === true)
     || normalizeRelatedView(relatedThreadViews.get(id), id)?.kind === "subagent"
     || relatedSessionView?.threadId === id && relatedSessionView.kind === "subagent"
   );
@@ -109,7 +120,13 @@ export function threadReadOnly(id = selectedId) {
 // 这里去掉“因占用而只读”这一个原因；设备只读授权、子代理等其他只读原因仍然生效。
 export function threadReadOnlyApartFromOwnership(id = selectedId) {
   if (!threadOwnedElsewhere(id)) return threadReadOnly(id);
-  return !!session?.readOnly || thread?.viewKind === "subagent"
+  const target = !id ? null : thread?.id === id ? thread
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null : null);
+  const missingPane = !!id && (!thread || thread.id !== id) && typeof getConversationPanesForThread === "function"
+    && getConversationPanesForThread(id).some(pane => pane?.state?.threadMissing === true || pane?.state?.threadMissingChecking === true);
+  return !!session?.readOnly || missingPane || target?.viewKind === "subagent"
+    || target?.sideThreadClosed === true || target?.sideThreadExpired === true
     || normalizeRelatedView(relatedThreadViews.get(id), id)?.kind === "subagent"
     || relatedSessionView?.threadId === id && relatedSessionView.kind === "subagent";
 }
@@ -117,16 +134,22 @@ export function threadReadOnlyApartFromOwnership(id = selectedId) {
 // 不做设备特殊处理：条件只有服务端声明能力（让内置旧网页包连到旧后台时不显示会 404 的按钮）、会话带有服务端核对出的
 // 外部持有者清单（只有 Claude 会话提供，Codex 的占用提示仍只有重试）、设备不是只读授权。
 export function threadReleasableElsewhere(id = selectedId) {
+  const target = !id ? null : thread?.id === id ? thread
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null : null);
   return threadOwnedElsewhere(id) && session?.capabilities?.releaseExternalHolders === true
-    && Array.isArray(thread?.externalHolders) && !threadReadOnlyApartFromOwnership(id);
+    && Array.isArray(target?.externalHolders) && !threadReadOnlyApartFromOwnership(id);
 }
 export function threadActionReadOnly(action, id = selectedId) {
   // “关闭其他占用”本身就是占用提示上的操作：会话因被占用而只读时仍要能提交，其他只读原因照旧拒绝。
   if (action === "releaseExternalHolders") return threadReadOnlyApartFromOwnership(id);
   if (!threadReadOnly(id)) return false;
+  const target = !id ? null : thread?.id === id ? thread
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null : null);
   // 用户要求过期侧边阅读后可确认已读；三个操作入口共用此判断，设备只读授权和子代理仍禁止提交。
-  return !(action === "markRead" && !session?.readOnly && thread?.id === id
-    && thread.viewKind === "side" && thread.sideThreadExpired === true);
+  return !(action === "markRead" && !session?.readOnly && target?.id === id
+    && target.viewKind === "side" && target.sideThreadExpired === true);
 }
 export function threadReadOnlyMessage() {
   return session?.readOnly ? "当前设备为只读模式"

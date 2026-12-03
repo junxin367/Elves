@@ -32,12 +32,10 @@ function libraryGlobals(ts) {
 const virtualGlobals = "/__harness_globals__.d.ts";
 // 2304 找不到名字、2552 找不到名字（并建议了相近名字）、18004 简写属性 { name } 没有对应的值。
 const undeclaredCodes = new Set([2304, 2552, 18004]);
+// 1117 对象字面量声明了重复属性键（曾导致 syncLiveStore 重复定义）。
+const duplicatePropertyCode = 1117;
 
-/**
- * 返回 [{ file, line, name }]：在 sources（文件名 → 源码）里使用了未声明、未导入、也不是已知全局的名字。
- * `typeof 名字` 的写法在运行时不会抛错，不计入。
- */
-export function findUndeclaredNames(ts, sources) {
+function createHarnessProgram(ts, sources) {
   const globals = libraryGlobals(ts).map(name => `declare var ${name}: ${name === "NaN" || name === "Infinity" ? "number" : "any"};`)
     .join("\n");
   const options = {
@@ -62,18 +60,43 @@ export function findUndeclaredNames(ts, sources) {
   host.directoryExists = () => false;
   const files = [...byName.keys()];
   const program = ts.createProgram([virtualGlobals, ...files], options, host);
-  const findings = [];
+  return { files, program };
+}
+
+/**
+ * 返回 { undeclared: [{ file, line, name }], duplicates: [{ file, line, name }] }，单次编译同时完成两项检查。
+ */
+export function analyzeHarnessModules(ts, sources) {
+  const { files, program } = createHarnessProgram(ts, sources);
+  const undeclared = [];
+  const duplicates = [];
   for (const file of files) {
     const sourceFile = program.getSourceFile(file);
     if (!sourceFile) continue;
     for (const diagnostic of program.getSemanticDiagnostics(sourceFile)) {
-      if (!undeclaredCodes.has(diagnostic.code)) continue;
-      const name = sourceFile.text.slice(diagnostic.start, diagnostic.start + diagnostic.length);
-      if (insideTypeof(ts, sourceFile, diagnostic.start)) continue;
-      findings.push({ file, line: sourceFile.getLineAndCharacterOfPosition(diagnostic.start).line + 1, name });
+      if (undeclaredCodes.has(diagnostic.code)) {
+        const name = sourceFile.text.slice(diagnostic.start, diagnostic.start + diagnostic.length);
+        if (insideTypeof(ts, sourceFile, diagnostic.start)) continue;
+        undeclared.push({ file, line: sourceFile.getLineAndCharacterOfPosition(diagnostic.start).line + 1, name });
+      } else if (diagnostic.code === duplicatePropertyCode) {
+        const name = sourceFile.text.slice(diagnostic.start, diagnostic.start + diagnostic.length);
+        duplicates.push({ file, line: sourceFile.getLineAndCharacterOfPosition(diagnostic.start).line + 1, name });
+      }
     }
   }
-  return findings;
+  return { undeclared, duplicates };
+}
+
+/**
+ * 返回 [{ file, line, name }]：在 sources（文件名 → 源码）里使用了未声明、未导入、也不是已知全局的名字。
+ * `typeof 名字` 的写法在运行时不会抛错，不计入。
+ */
+export function findUndeclaredNames(ts, sources) {
+  return analyzeHarnessModules(ts, sources).undeclared;
+}
+
+export function findDuplicateObjectKeys(ts, sources) {
+  return analyzeHarnessModules(ts, sources).duplicates;
 }
 
 function insideTypeof(ts, sourceFile, position) {

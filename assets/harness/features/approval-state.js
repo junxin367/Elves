@@ -150,16 +150,25 @@ export function renderCommandApproval(card, params) {
   preview.append(code, toggle); card.append(preview);
 }
 export function observeApprovalCommands(root) {
+  root._approvalCommandResizeObserver?.disconnect?.();
+  root._approvalCommandResizeObserver = null;
   const previews = root.querySelectorAll(".approval-command-preview");
   if (!previews.length) return;
-  approvalResizeObserver = new ResizeObserver(entries => {
+  const observer = new ResizeObserver(entries => {
     for (const { target: code } of entries) {
       const preview = code.parentElement;
-      if (preview.classList.contains("collapsed"))
-        preview.querySelector(".approval-command-toggle").hidden = code.scrollHeight <= code.clientHeight + 1;
+      if (preview?.classList?.contains("collapsed")) {
+        const toggle = preview.querySelector(".approval-command-toggle");
+        if (toggle) toggle.hidden = code.scrollHeight <= code.clientHeight + 1;
+      }
     }
   });
-  for (const preview of previews) approvalResizeObserver.observe(preview.querySelector(".approval-command-code"));
+  root._approvalCommandResizeObserver = observer;
+  if (root.id === "approval-area") approvalResizeObserver = observer;
+  for (const preview of previews) {
+    const code = preview.querySelector(".approval-command-code");
+    if (code) observer.observe(code);
+  }
 }
 export function mcpToolApprovalPresentation(params = {}) {
   const record = value => value && typeof value === "object" && !Array.isArray(value);
@@ -219,7 +228,7 @@ export function renderMcpToolApproval(card, view) {
     card.append(details);
   }
 }
-export function updateBlockingApprovalControls(card, key) {
+export function updateBlockingApprovalControls(card, key, { onReload } = {}) {
   card.remoteReplyStatus?.remove(); card.remoteReplyStatus = null;
   const footerStatus = typeof card.querySelector === "function" ? card.querySelector(".question-footer > .question-status") : null;
   if (footerStatus) footerStatus.hidden = false;
@@ -248,7 +257,8 @@ export function updateBlockingApprovalControls(card, key) {
   if (replyState !== "submitting") {
     const check = createButton({
       label: "核对状态", accessibleLabel: "重新读取原生待处理状态", variant: "text", size: "sm",
-      disabled: !connected, onClick: () => void reloadThread().catch(error => notice(error.message, true)),
+      disabled: !connected,
+      onClick: () => void (typeof onReload === "function" ? onReload() : reloadThread()).catch(error => notice(error.message, true)),
     });
     status.append(check);
   }

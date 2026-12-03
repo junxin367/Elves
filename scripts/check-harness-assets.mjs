@@ -3,7 +3,7 @@ import { dirname, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
-import { findUndeclaredNames, loadTypeScript } from "./harness-undeclared-names.mjs";
+import { analyzeHarnessModules, loadTypeScript } from "./harness-undeclared-names.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -157,12 +157,61 @@ if (linkCheck.status !== 0) {
 // TypeScript 随管理端前端安装；没有安装时跳过并提示，不让检查因缺依赖而失败。
 {
   const ts = loadTypeScript(resolve(root, "apps/elves-management/package.json"));
-  if (!ts) console.warn("未找到 TypeScript，已跳过网页模块的未声明名字检查（先在 apps/elves-management 执行 npm ci）。");
+  if (!ts) console.warn("未找到 TypeScript，已跳过网页模块的未声明名字与重复属性键检查（先在 apps/elves-management 执行 npm ci）。");
   else {
     const checked = new Map([...sources].filter(([file]) => !file.startsWith("vendor/"))
       .map(([file, text]) => [resolve(assetRoot, file), text]));
-    for (const finding of findUndeclaredNames(ts, checked))
+    const { undeclared, duplicates } = analyzeHarnessModules(ts, checked);
+    for (const finding of undeclared)
       errors.push(`${finding.file.includes(":") ? finding.file : relative(root, finding.file)}:${finding.line}: 使用了没有导入也没有声明的名字 ${finding.name}`);
+    for (const finding of duplicates)
+      errors.push(`${finding.file.includes(":") ? finding.file : relative(root, finding.file)}:${finding.line}: 对象字面量存在重复属性键 ${finding.name}`);
+  }
+}
+
+// 静态架构契约门禁：
+// 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
+// 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 lib.rs 白名单内；
+// 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归。
+{
+  const iconsSource = sources.get("ui/icons.js") || "";
+  const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
+  const registeredIcons = new Set([...iconsPathsBlock.matchAll(/(?:^|[{,\s])([a-zA-Z0-9_]+)\s*:\s*['"`]/gm)].map(m => m[1]));
+  const libRs = await readFile(resolve(root, "crates/elves-harness/src/lib.rs"), "utf8");
+  const actionBlock = libRs.match(/if !matches!\(\s*action\.as_str\(\),([\s\S]*?)\)\s*\{\s*return Err\(ApiError::new\(404,\s*"不支持的会话操作"\)\);/)?.[1] || "";
+  const allowedActions = new Set([...actionBlock.matchAll(/"([a-zA-Z0-9_]+)"/g)].map(m => m[1]));
+
+  for (const [file, text] of sources) {
+    if (file.startsWith("vendor/")) continue;
+    const stripped = text.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ""))
+      .replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+    if (registeredIcons.size && file !== "ui/icons.js") {
+      for (const match of stripped.matchAll(/\bicon\(\s*"([A-Za-z0-9_]+)"\s*\)/g)) {
+        if (!registeredIcons.has(match[1])) {
+          errors.push(`assets/harness/${file}: 调用了 ui/icons.js 未注册的图标名 icon("${match[1]}")`);
+        }
+      }
+      for (const match of stripped.matchAll(/createMenuItem\([\s\S]{0,400}?\bicon:\s*"([A-Za-z0-9_]+)"/g)) {
+        if (!registeredIcons.has(match[1])) {
+          errors.push(`assets/harness/${file}: createMenuItem 使用了未注册图标名 "${match[1]}"`);
+        }
+      }
+    }
+    if (allowedActions.size) {
+      for (const match of stripped.matchAll(/\/api\/action\/([a-zA-Z0-9_]+)/g)) {
+        if (!allowedActions.has(match[1])) {
+          errors.push(`assets/harness/${file}: 调用了后端 lib.rs 白名单之外的操作 /api/action/${match[1]}`);
+        }
+      }
+      for (const match of stripped.matchAll(/\bmutate\(\s*"([a-zA-Z0-9_]+)"/g)) {
+        if (!allowedActions.has(match[1])) {
+          errors.push(`assets/harness/${file}: mutate("${match[1]}") 不在后端 lib.rs 白名单内`);
+        }
+      }
+    }
+    if (stripped.includes(".workspace-reader-dock")) {
+      errors.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
+    }
   }
 }
 

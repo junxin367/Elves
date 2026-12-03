@@ -26,6 +26,7 @@ import {
   renderGoalStatus, renderQueueArea, renderQueuedEditRecoveryControls,
   resolvePending, scheduleMessages, selectThread
 } from "../../core/actions.js";
+import { getMainPaneRef } from "../../core/pane-registry.js";
 import {
   busy, connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionToken,
   selectionVersion, session, sidebar, stopping, thread, turns
@@ -36,8 +37,9 @@ import { api } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { renderClaudeControlNotices } from "../claude-notices.js";
 import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
-import { flushStreamPacer } from "../conversation/stream-pacer.js";
+import { flushMainStreamPacer, flushStreamPacer } from "../conversation/stream-pacer.js";
 import { syncClaudeUsage } from "./claude-usage.js";
+import { externalHolderLabelFor } from "./composer-rules.js";
 import { refitComposerMenus } from "./composer-menus.js";
 import {
   codexCreationDefaultsState, creationInstanceId, creationProject, syncNewChatProjectPicker
@@ -118,7 +120,7 @@ import {
   activeInstanceId, availableSessionInstances, newChatBackendOptions, sessionInstanceEnabled
 } from "../session/instances.js";
 import { renderRelatedOperationStatus, syncRelatedSessionLayout } from "../session/related.js";
-import { syncRequestedSideInput, syncWorkspaceSidePanelState } from "../session/side-panel.js";
+import { syncRequestedSideInput } from "../session/side-panel.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay, syncRelatedModelDisplay } from "../session/thread-display.js";
 import { sessionMenu, sessionTools, workspaceOpenIn } from "../shell-state.js";
@@ -133,7 +135,7 @@ function currentThreadOwnershipRetry(record = threadOwnershipRetry) {
     && record.scope === privateInputScope(session) && record.connectionVersion === nativeConnectionVersion;
 }
 function renderThreadOwnership() {
-  const retry = $("#thread-ownership-retry");
+  const retry = getMainPaneRef("ownershipRetryBtn") || $("#thread-ownership-retry");
   if (!retry) return;
   // 重试与“关闭其他占用”共用一个进行中记录：任一操作进行时两个按钮都禁用，只有发起的那个显示处理中状态。
   const working = currentThreadOwnershipRetry();
@@ -141,7 +143,7 @@ function renderThreadOwnership() {
   retry.disabled = !connected || working;
   retry.textContent = working && !releasing ? "重试中…" : "重试";
   retry.setAttribute("aria-busy", String(working && !releasing));
-  const release = $("#thread-ownership-release");
+  const release = getMainPaneRef("ownershipReleaseBtn") || $("#thread-ownership-release");
   if (!release) return;
   release.hidden = !threadReleasableElsewhere();
   release.disabled = !connected || working;
@@ -157,9 +159,10 @@ export async function retryThreadOwnership() {
   try {
     // 用户要求这里只重新核对占用；不恢复其他客户端的会话、不创建分支，也不重发草稿或排队消息。
     await reloadThread();
+    const form = getMainPaneRef("form") || $("#composer"), promptEl = getMainPaneRef("prompt") || $("#prompt");
     if (currentThreadOwnershipRetry(record) && !document.hidden && !threadOwnedElsewhere()
-        && !threadReadOnly() && !$("#composer")?.hidden && !$("#prompt")?.disabled)
-      $("#prompt")?.focus({ preventScroll: true });
+        && !threadReadOnly() && !form?.hidden && !promptEl?.disabled)
+      promptEl?.focus({ preventScroll: true });
   } catch (error) {
     if (currentThreadOwnershipRetry(record)) notice(
       `检查会话占用失败：${error.message}`, true);
@@ -173,15 +176,7 @@ export async function retryThreadOwnership() {
 
 // 用户要求提示里能看出是什么在占用：只按服务端核对出的进程类型和 PID 描述，不含命令行、目录或环境。
 function externalHolderLabel(holder) {
-  const entrypoint = typeof holder?.entrypoint === "string" ? holder.entrypoint : "";
-  const background = holder?.kind === "bg";
-  const what = background ? "后台任务"
-    : entrypoint.startsWith("sdk") ? "其他应用里的 Claude 会话"
-    : holder?.kind === "interactive" && entrypoint === "cli" ? "终端里打开的 claude"
-    : "其他 Claude 进程";
-  const detail = [background ? "旧版 Elves 或 claude --bg 启动" : "",
-    Number.isSafeInteger(holder?.pid) && holder.pid > 0 ? `PID ${holder.pid}` : ""].filter(Boolean).join("，");
-  return detail ? `${what}（${detail}）` : what;
+  return externalHolderLabelFor(holder);
 }
 export async function releaseThreadHolders() {
   if (!threadReleasableElsewhere() || !connected || currentThreadOwnershipRetry()) return;
@@ -215,8 +210,9 @@ export async function releaseThreadHolders() {
       if (threadOwnedElsewhere()) notice("已结束其他进程，但这个会话仍被占用，请点“重试”再核对。", true);
       else {
         notice("已关闭其他占用，可以继续使用这个会话。");
-        if (!document.hidden && !threadReadOnly() && !$("#composer")?.hidden && !$("#prompt")?.disabled)
-          $("#prompt")?.focus({ preventScroll: true });
+        const form = getMainPaneRef("form") || $("#composer"), promptEl = getMainPaneRef("prompt") || $("#prompt");
+        if (!document.hidden && !threadReadOnly() && !form?.hidden && !promptEl?.disabled)
+          promptEl?.focus({ preventScroll: true });
       }
     }
   } catch (error) {
@@ -268,16 +264,23 @@ export function updateComposer({ followEnd = false } = {}) {
   workspaceOpenIn?.updateContext();
   sessionTools?.updateContext();
   syncRelatedSessionLayout();
-  if (!$("#composer")) return;
+  const form = getMainPaneRef("form") || $("#composer");
+  if (!form) return;
+  const promptEl = getMainPaneRef("prompt") || $("#prompt");
+  const send = getMainPaneRef("sendBtn") || $("#send");
+  const permissionBtn = getMainPaneRef("permissionsBtn") || $("#permission-button");
+  const projectSelectEl = getMainPaneRef("projectSelect") || $("#project-select");
+  const backendSelect = getMainPaneRef("backendSelect") || $("#new-chat-backend");
+  const modelButton = getMainPaneRef("modelBtn") || $("#model-button");
+  const skillMenuEl = getMainPaneRef("skillMenu") || $("#skill-menu");
   // 用户要求仅在当前对应会话存在实时后台任务时点亮编辑框发光描边；切换会话、新建会话、断线或任务归零后立即熄灭。
-  $("#composer").classList?.toggle("has-background-tasks", currentSessionHasBackgroundTasks());
+  form.classList?.toggle("has-background-tasks", currentSessionHasBackgroundTasks());
   renderThreadOwnership();
   if (typeof restoreUnfinishedQueuedMessageEdit === "function") restoreUnfinishedQueuedMessageEdit();
   // 先恢复当前会话的缓存及保存状态，再决定发送按钮是否等待该会话的 Fast 写入。
   updateRemoteFast();
-  if ($("#permission-button")) updateComposerPermissions();
+  if (permissionBtn) updateComposerPermissions();
   const sessionTypeEnabled = sessionInstanceEnabled(activeInstanceId());
-  const backendSelect = $("#new-chat-backend");
   const distribution = JSON.stringify([availableSessionInstances(), appearance.sessionInstances, creationInstanceId]);
   if (backendSelect && backendSelect.dataset.wslDistribution !== distribution) {
     backendSelect.dataset.wslDistribution = distribution;
@@ -299,11 +302,11 @@ export function updateComposer({ followEnd = false } = {}) {
   renderQueueArea();
   renderScheduledMessages();
   updateScrollControl();
-  const typedGoal = goalPrefix($("#prompt").value);
+  const typedGoal = goalPrefix(promptEl.value);
   const goalMode = !!selectedGoal || !!typedGoal;
   const active = isActiveThread(), prompt = composerPrompt(typedGoal && !selectedGoal
-    ? $("#prompt").value.slice(typedGoal.end) : $("#prompt").value, selectedSkills, goalMode),
-    hasAttachments = composerHasAttachments(), send = $("#send");
+    ? promptEl.value.slice(typedGoal.end) : promptEl.value, selectedSkills, goalMode),
+    hasAttachments = composerHasAttachments();
   // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，立即释放按钮。
   if (sending?.phase === "syncing" && typeof sendSyncSatisfied === "function"
       && sendSyncSatisfied(sending, { creating, selectedId, thread, turns: typeof turns !== "undefined" ? turns : null, active })) {
@@ -311,7 +314,7 @@ export function updateComposer({ followEnd = false } = {}) {
   }
   const goalReason = goalMode ? goalComposerReason({ submitting: true }) : "";
   const deleting = threadDeletionLocked();
-  const unsupportedProjectless = creating && !$("#project-select").value && !backendCapability("projectlessCreation");
+  const unsupportedProjectless = creating && !projectSelectEl?.value && !backendCapability("projectlessCreation");
   const compaction = currentCompaction(), compacting = compactionLocked();
   const editing = !!editingMessage || !!editingQueuedMessage;
   // 定时发送只是保存消息、到期才走普通发送：执行中或压缩中都能设置，不受下面的即时发送限制。
@@ -372,7 +375,7 @@ export function updateComposer({ followEnd = false } = {}) {
   setComposerAttachmentsDisabled(!sessionTypeEnabled || threadReadOnly() || deleting || busy || stopping
     || !!editingMessage || editing && !!pending || editingQueuedMessage?.state === "starting"
     || !!editingQueuedMessage?.hydrating || (!creating && !selectedId));
-  const add = $("#composer-add");
+  const add = getMainPaneRef("addBtn") || $("#composer-add");
   const usage = contextUsage(currentThreadDisplay()?.tokenUsage);
   // 用户指定左侧“+”菜单从上到下为定时发送、压缩、目标、文件和文件夹、图片；本机文件入口仍仅在支持原生选择器的独立客户端显示。
   add.menuOptions = [
@@ -423,7 +426,8 @@ export function updateComposer({ followEnd = false } = {}) {
       : creating && pending.selectionToken === selectionToken);
   const sendingLabel = sending ? sending.phase === "syncing" ? "同步中…" : "发送中…"
     : receiptSending ? "发送中…" : queuedEditAction === "cancelQueuedEdit" ? "处理中…" : queuedEditAction === "editQueued" ? "发送中…" : "";
-  if ($("#send-status").textContent !== sendingLabel) $("#send-status").textContent = sendingLabel;
+  const sendStatus = getMainPaneRef("sendStatus") || $("#send-status");
+  if (sendStatus && sendStatus.textContent !== sendingLabel) sendStatus.textContent = sendingLabel;
   // 用户要求压缩执行中空输入显示停止；有正文或附件时仍可加入原生队列，旧 print 会话保留原停止行为。
   // 用户要求排队取回后沿用普通发送图标和文案；空草稿不能误显示停止当前任务。
   // 只有定时标记、还没有正文时仍按空输入处理，执行中保留停止按钮。
@@ -459,7 +463,7 @@ export function updateComposer({ followEnd = false } = {}) {
     : editingMessage ? "message-edit" : editingQueuedMessage?.state === "starting" || editingQueuedMessage?.hydrating ? "queue-edit-loading"
     : deleting ? "delete" : busy ? "busy" : stopping ? "stopping"
     // 保存档位仅防止新消息抢先提交，停止当前任务无需等待 Fast 请求。
-    : action !== "stop" && $("#permission-button")?.dataset?.saving === "true" ? "permissions-saving"
+    : action !== "stop" && (getMainPaneRef("permissionsBtn") || (typeof $ === "function" ? $("#permission-button") : null))?.dataset?.saving === "true" ? "permissions-saving"
     : action !== "stop" && remoteFastWriting?.key === remoteFastKey() ? "fast-saving"
     : action !== "stop" && compactionSendReason ? compaction.deviceId && compaction.deviceId !== session?.device.id ? "compaction-scope"
       : compaction.state === "unknown" ? "compaction-unknown" : compaction.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed
@@ -477,16 +481,15 @@ export function updateComposer({ followEnd = false } = {}) {
     recordRuntimeDiagnostic("composer.state", { blockedBy, draftChars: prompt.length,
       attachmentCount: composerAttachmentSnapshot().length });
   }
-  $("#prompt").disabled = !sessionTypeEnabled || threadReadOnly() || deleting || !!editingMessage || editing && (busy || !!pending)
+  (getMainPaneRef("prompt") || $("#prompt")).disabled = !sessionTypeEnabled || threadReadOnly() || deleting || !!editingMessage || editing && (busy || !!pending)
     || editingQueuedMessage?.state === "starting" || !!editingQueuedMessage?.hydrating || (!creating && !selectedId);
   syncRequestedSideInput();
   syncRequestedPromptEndFocus();
-  syncWorkspaceSidePanelState();
   // 外部占用只限制当前会话，仍允许新建其他聊天及使用侧栏菜单。
   $("#new-chat").disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere()
     || !connected && !((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN);
   // 用户要求主会话和侧边队列编辑时仍可选择后续模型；执行中选择不写进排队消息，后续新发送才应用。
-  $("#model-button").disabled = !sessionTypeEnabled || threadReadOnly() || deleting
+  (getMainPaneRef("modelBtn") || $("#model-button")).disabled = !sessionTypeEnabled || threadReadOnly() || deleting
     || !!(editingMessage || editingQueuedMessage) && (busy || stopping || !!pending || !connected);
   $("#sidebar-view-toggle").disabled = !sidebar;
   syncNewChatProjectPicker();
@@ -495,7 +498,7 @@ export function updateComposer({ followEnd = false } = {}) {
   for (const control of document.querySelectorAll(".row-menu-button")) control.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere() || sidebarBusy || !connected;
   fitPopup();
   // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
-  $("#prompt").placeholder = withBackgroundTaskPlaceholder(
+  (getMainPaneRef("prompt") || $("#prompt")).placeholder = withBackgroundTaskPlaceholder(
     threadReadOnly() ? threadReadOnlyMessage() : compacting && !editing && !goalMode
       ? queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…"
       : goalMode ? goalComposerPlaceholder
@@ -515,7 +518,6 @@ export function updateComposer({ followEnd = false } = {}) {
     ? (nativeChange.state === "confirmation" ? "待确认"
       : nativeChange.state === "confirming" ? "确认中" : "待生效")
     : "";
-  const modelButton = $("#model-button");
   const effortText = effort ? effortLabels[effort] || effort : "";
   const modelViewSig = JSON.stringify([name, effortText, nativeChangeState]);
   // 展示内容未变时不重建 #model-button 子节点，避免流式 updateComposer 期间无谓重建 DOM 及干扰悬停提示。
@@ -536,16 +538,19 @@ export function updateComposer({ followEnd = false } = {}) {
   updateContextUsage();
   syncClaudeUsage();
   syncComposerMetrics();
-  if ($("#skill-menu") && !$("#skill-menu").hidden) renderSkillMenu();
+  if (skillMenuEl && !skillMenuEl.hidden) renderSkillMenu();
   if (threadReadOnly()) closeComposerMenus({ keepContextUsage: !threadOwnedElsewhere() });
   refitComposerMenus();
-  const pendingArea = $("#pending-area");
+  const pendingArea = getMainPaneRef("pendingArea") || $("#pending-area");
   // 先在暂存节点组装待处理横幅并对比结构与业务对象签名；内容未变时不调用 pendingArea.replaceChildren()，
   // 避免打字或流式输出期间反复销毁“核对删除结果 / 查回执 / 恢复”等横幅按钮引发 hover 闪烁。
   const pendingStage = element("div");
   if (pendingArea) pendingArea._pendingStage = pendingStage;
-  if (!sessionTypeEnabled) ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner",
-    "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。"));
+  if (!sessionTypeEnabled) {
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    (pendingTarget?._pendingStage || pendingTarget).append(element("div", "pending-banner",
+      "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。"));
+  }
   const deletion = threadDeletions.get(threadDeletionKey(selectedId));
   if (deletion && !["confirming", "deleted"].includes(deletion.state) && pendingFeedbackReady(deletion)) {
     const box = element("div", "pending-banner", "正在确认会话删除结果。");
@@ -557,13 +562,22 @@ export function updateComposer({ followEnd = false } = {}) {
       });
       box.append(check);
     }
-    ($("#pending-area")._pendingStage || $("#pending-area")).append(box);
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    (pendingTarget?._pendingStage || pendingTarget).append(box);
   }
-  if (unsupportedProjectless && !threadReadOnly()) ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner",
-    "当前运行的服务尚不支持无项目会话；更新程序后可直接发送，或先选择已有项目。"));
-  if (goalMode && goalReason && !busy && !pending && !threadReadOnly())
-    ($("#pending-area")._pendingStage || $("#pending-area")).append(element("div", "pending-banner goal-composer-note", goalReason));
-  renderClaudeControlNotices($("#pending-area")._pendingStage || $("#pending-area"));
+  if (unsupportedProjectless && !threadReadOnly()) {
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    (pendingTarget?._pendingStage || pendingTarget).append(element("div", "pending-banner",
+      "当前运行的服务尚不支持无项目会话；更新程序后可直接发送，或先选择已有项目。"));
+  }
+  if (goalMode && goalReason && !busy && !pending && !threadReadOnly()) {
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    (pendingTarget?._pendingStage || pendingTarget).append(element("div", "pending-banner goal-composer-note", goalReason));
+  }
+  {
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    renderClaudeControlNotices(pendingTarget?._pendingStage || pendingTarget);
+  }
   if (pending && (!sending || pending.payload !== sending.payload) && receiptInView(pending)
       && (pending.invalid || pending.deviceId && pending.deviceId !== session.device.id
         || !pending.agySending && pendingFeedbackReady(pending))) {
@@ -656,7 +670,8 @@ export function updateComposer({ followEnd = false } = {}) {
           updateComposer();
         },
       }));
-    ($("#pending-area")._pendingStage || $("#pending-area")).append(box);
+    const pendingTarget = getMainPaneRef("pendingArea") || $("#pending-area");
+    (pendingTarget?._pendingStage || pendingTarget).append(box);
   }
   renderFailedInputRecovery(pendingStage);
   renderGoalComposerRecovery(pendingStage);
@@ -735,7 +750,8 @@ export async function sendMessage() {
   if (editingMessage) return;
   if (busy || stopping || pending || threadReadOnly() || !connected) return;
   if (remoteFastWriting?.key === remoteFastKey()) { notice("正在保存 Fast 设置，请稍后发送"); return; }
-  if ($("#permission-button")?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
+  const permissionBtn = getMainPaneRef("permissionsBtn") || $("#permission-button");
+  if (permissionBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
   if (composerAttachmentsLoading()) { notice("附件正在读取，请稍后发送"); return; }
   const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
   // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
@@ -836,8 +852,12 @@ export async function sendMessage() {
   }
   if (!prompt && !images.length && !files.length) { notice(goalMode ? "请描述目标或添加附件" : "请输入消息或添加附件"); return; }
   if (!creating && (!selectedId || thread?.id !== selectedId)) return;
+  if (!scheduledAt && !creating && isClaude() && typeof claudeNativeQueue === "function" && !claudeNativeQueue() && isActiveThread()) {
+    notice("当前 Claude 会话仍在执行，请等待完成或停止后再发送。", true);
+    return;
+  }
   const queueOnly = !scheduledAt && !isClaude() && !isAntigravity() && !creating && !goalMode && compactionLocked();
-  if (queueOnly) {
+  if (!scheduledAt && !creating && !goalMode && compactionLocked()) {
     const reason = compactionQueueSendReason();
     if (reason) { notice(reason, true); return; }
   }
@@ -856,7 +876,7 @@ export async function sendMessage() {
   const explicitDraftPermission = typeof draft.permissionMode === "string"
     && permissionModeKnown(activeBackend(), draft.permissionMode) ? draft.permissionMode : "";
   const payload = {
-    prompt, instanceId: activeInstanceId(), ...(creating ? { projectId: $("#project-select").value, backend: activeBackend() } : {
+    prompt, instanceId: activeInstanceId(), ...(creating ? { projectId: (getMainPaneRef("projectSelect") || $("#project-select")).value, backend: activeBackend() } : {
       threadId: id,
       ...(!goalMode && session.capabilities?.queueSendRecovery === true ? { clientUserMessageId: randomId() } : {})
     }),
@@ -867,10 +887,10 @@ export async function sendMessage() {
     ...(!creating && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
     // 显式草稿优先且须属于当前后端；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖或带入其他后端权限。
     ...(creating && session.capabilities?.sessionPermissions === true
-      && (explicitDraftPermission || (isClaude() && newClaudePermissionMode()) || (isAntigravity() && newAntigravityPermissionMode()) || $("#permission-button")?.value)
+      && (explicitDraftPermission || (isClaude() && newClaudePermissionMode()) || (isAntigravity() && newAntigravityPermissionMode()) || (getMainPaneRef("permissionsBtn") || $("#permission-button"))?.value)
       ? { permissionMode: explicitDraftPermission || (isClaude() ? newClaudePermissionMode() || "configured"
         : isAntigravity() ? newAntigravityPermissionMode() || "default"
-        : nativeCodexDefaults ? newCodexPermissionMode() : $("#permission-button").value) } : {}),
+        : nativeCodexDefaults ? newCodexPermissionMode() : (getMainPaneRef("permissionsBtn") || $("#permission-button"))?.value) } : {}),
     // 新建只传本次草稿的显式选择；已有会话由原生会话偏好控制，发送不增加额外设置请求。
     ...(creating && session.capabilities?.fastMode && !isClaude() && !isAntigravity() ? {
       fastMode: remoteFastState?.key === remoteFastKey() && remoteFastState.supported && selectedDraftFast
@@ -926,7 +946,7 @@ export async function sendMessage() {
     if (wasCreating && payload.backend === "claude" && session.capabilities?.claudeProjectTrust === true) {
       const trustStartedAt = timingNow();
       const currentCreation = () => currentAuthorization() && creating && selectionVersion === version
-        && activeInstanceId() === payload.instanceId && $("#project-select").value === payload.projectId;
+        && activeInstanceId() === payload.instanceId && ((getMainPaneRef("projectSelect") || $("#project-select"))?.value || "") === payload.projectId;
       const trusted = await prepareClaudeProjectCreation(payload, currentCreation);
       timing?.markStage("projectTrustMs", timingNow() - trustStartedAt);
       if (!trusted) {
@@ -1088,7 +1108,8 @@ export async function stopGeneration() {
       || !isActiveThread() && !compactionInProgress()) return;
   const id = selectedId, version = selectionVersion, claude = isClaude(), antigravity = isAntigravity();
   const owner = captureReceiptOwner({ threadId: id });
-  if (typeof flushStreamPacer === "function") flushStreamPacer();
+  if (typeof flushMainStreamPacer === "function") flushMainStreamPacer();
+  else if (typeof flushStreamPacer === "function") flushStreamPacer();
   const finishActivity = beginReceiptActivity(owner.payload, "stop"); updateComposer();
   try {
     const result = await mutate("stop", { threadId: id });
@@ -1103,8 +1124,16 @@ export async function stopGeneration() {
   finally { finishActivity(); updateComposer(); }
 }
 
-export function mountComposerScroll() {
-  const form = $("#composer"), input = $(".composer-input", form), messages = $("#messages");
+export function mountComposerScroll(refs = null) {
+  const form = refs?.form || getMainPaneRef("form") || $("#composer");
+  const input = form ? $(".composer-input", form) : null;
+  const messages = refs?.messages || getMainPaneRef("messages") || $("#messages");
+  const promptEl = () => refs?.prompt || getMainPaneRef("prompt") || $("#prompt");
+  const skillMenuEl = () => refs?.skillMenu || getMainPaneRef("skillMenu") || $("#skill-menu");
+  const modelMenuEl = () => refs?.modelMenu || getMainPaneRef("modelMenu") || $("#model-settings");
+  if (!form || !input || !messages) {
+    return { expand() {}, scrollConversation() {}, get collapsed() { return false; }, dispose() {} };
+  }
   const mobile = matchMedia("(max-width: 760px)");
   let reveal = 1, touch = null;
   const setReveal = value => {
@@ -1117,9 +1146,10 @@ export function mountComposerScroll() {
   };
   const expand = () => setReveal(1);
   const scroll = (delta, target) => {
+    const prompt = promptEl(), skillMenu = skillMenuEl(), modelMenu = modelMenuEl();
     if (!mobile.matches || !delta || !selectedId || creating || editingMessage || editingQueuedMessage
-        || document.activeElement === $("#prompt") || !$("#skill-menu").hidden || !$("#model-settings").hidden
-        || activePopup || document.querySelector("dialog[open]") || $(".workspace").classList.contains("sidebar-open")) return;
+        || document.activeElement === prompt || (skillMenu && !skillMenu.hidden) || (modelMenu && !modelMenu.hidden)
+        || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) return;
     for (let node = target instanceof Element ? target : target.parentElement; node && node !== messages; node = node.parentElement) {
       if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)
           && (delta < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight - 1)) return;
@@ -1149,7 +1179,7 @@ export function mountComposerScroll() {
   const onTouchEnd = () => { touch = null; };
   const onFormClick = event => {
     if (reveal < 1 && event.target === form) {
-      expand(); $("#prompt").focus({ preventScroll: true });
+      expand(); promptEl()?.focus({ preventScroll: true });
     }
   };
   const onMediaChange = () => { touch = null; expand(); resizeComposerInput(); };
@@ -1180,7 +1210,7 @@ export function mountComposerScroll() {
 }
 
 export function syncComposerMetrics() {
-  if (!$("#session-metrics")) return;
+  if (!(getMainPaneRef("metricsNode") || $("#session-metrics"))) return;
   const context = composerMetricsContext();
   if (!context) { resetComposerMetrics(); return; }
   const usageVersion = typeof tokenUsageVersion === "number" ? tokenUsageVersion : 0;

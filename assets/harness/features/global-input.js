@@ -1,15 +1,18 @@
-// 页面级输入路由：点击/焦点切换时收起弹层与提示、Esc 与原生返回键的分层处理。
+// 页面级输入路由：点击/焦点切换/失焦/Esc 统一收口到 overlay-coordinator 单一仲裁路径，以及原生返回键分层处理。
 
-import { activeDateTimePicker, closeDateTimePicker, isDateTimeOwnedPopup } from "../ui/datetime.js";
+import { activeDateTimePicker, closeDateTimePicker } from "../ui/datetime.js";
 import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup } from "../ui/popup.js";
-import { closeComposerMenus } from "../core/actions.js";
+import {
+  WORKSPACE_READER_SELECTOR, dismissOverlaysOutside, dismissUnfocusedOverlays, eventPathNodes,
+  handleOverlayEscape, pathMatchesSelector, resolvePaneFromEvent
+} from "../core/overlay-coordinator.js";
+import {
+  conversationPaneFromNode, getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane
+} from "../core/pane-registry.js";
 import { selectedId, selectionToken } from "../core/state.js";
-import { claudeUsageState, closeClaudeUsageTip } from "./composer/claude-usage.js";
 import { stopGeneration } from "./composer/composer.js";
-import { closeModelMenu } from "./composer/composer-menus.js";
-import { closeContextUsageTip, contextUsageTip } from "./composer/metrics.js";
 import { finishQueueDrag } from "./queue/queue.js";
 import { queueDrag } from "./queue/state.js";
 import {
@@ -22,71 +25,65 @@ import {
 } from "./session/related.js";
 import { isComputerUseActive } from "./session/capabilities.js";
 import { closeMobileSidebar } from "./shell-state.js";
-import { workspaceSidePanel } from "./session/side-panel.js";
 
-// 点击、焦点切换与键盘输入时收起弹层和提示，并处理 Tab 输入模式与 Esc 分层关闭。
+// 点击、焦点切换与键盘输入统一经 overlay-coordinator 按登记浮层与单一 Esc 优先级收起，不再保留主/侧两套并行路径。
 export function installGlobalInputHandlers() {
   document.addEventListener("pointerdown", event => {
     document.documentElement.dataset.inputModality = "pointer";
-    const ownedDateTimePopup = isDateTimeOwnedPopup(activePopup) && activePopup.node.contains(event.target);
-    if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
-    if (activeDateTimePicker && !activeDateTimePicker.node.contains(event.target)
-        && !activeDateTimePicker.trigger.contains(event.target) && !ownedDateTimePopup) closeDateTimePicker();
-    if (contextUsageTip && !event.target.closest("#context-info,#context-usage-tooltip")) closeContextUsageTip();
-    if (claudeUsageState?.tip && !event.target.closest("#claude-usage,#claude-usage-tooltip")) closeClaudeUsageTip();
-    if (!event.target.closest("#model-button,#model-settings,#skill-menu,#prompt,#context-info,#context-usage-tooltip")) closeComposerMenus();
+    const targetPane = typeof resolvePaneFromEvent === "function"
+      ? resolvePaneFromEvent(event)
+      : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
+    if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
+    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu"] });
   });
   document.addEventListener("focusin", event => {
-    const ownedDateTimePopup = isDateTimeOwnedPopup(activePopup) && activePopup.node.contains(event.target);
-    if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
-    if (activeDateTimePicker && !activeDateTimePicker.node.contains(event.target)
-        && !activeDateTimePicker.trigger.contains(event.target) && !ownedDateTimePopup) closeDateTimePicker();
-    if (contextUsageTip && !event.target.closest("#context-info,#context-usage-tooltip")) closeContextUsageTip();
-    if (claudeUsageState?.tip && !event.target.closest("#claude-usage,#claude-usage-tooltip")) closeClaudeUsageTip();
-    if (!event.target.closest("#model-button,#model-settings")) closeModelMenu();
+    const targetPane = typeof resolvePaneFromEvent === "function"
+      ? resolvePaneFromEvent(event)
+      : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
+    if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
+    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu"] });
   });
   document.addEventListener("focusout", event => {
-    if (event.target.closest("#model-button,#model-settings")
-        && !event.relatedTarget?.closest?.("#model-button,#model-settings")) checkModelMenuFocus();
+    if (event.target?.closest?.("#model-button,#model-settings,.model-button,.model-settings")
+        && !event.relatedTarget?.closest?.("#model-button,#model-settings,.model-button,.model-settings")) checkModelMenuFocus();
   });
   window.addEventListener("blur", checkModelMenuFocus);
-  // 输入框右键打开上下文菜单后焦点仍停留在输入框内；在捕获阶段优先收起 activePopup，
-  // 防止冒泡阶段先销毁历史消息编辑器或清空搜索词并阻断冒泡导致弹层悬空不关。
-  // 若展开了二级子菜单且事件落在当前弹层内，则放行给 ui/popup.js 仅关闭子菜单。
+  // 捕获阶段先由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
+  // 防止冒泡阶段先触发编辑器/搜索框 Esc 并阻断冒泡导致弹层悬空；展开二级子菜单时放行给 ui/popup.js 仅关闭子菜单。
   document.addEventListener("keydown", event => {
-    if (event.isComposing || event.key !== "Escape" || !activePopup) return;
-    if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation?.();
-    closePopup(true);
+    if (event.isComposing || event.key !== "Escape") return;
+    handleOverlayEscape(event, { kinds: ["popup"], capture: true });
   }, { capture: true });
   document.addEventListener("keydown", event => {
     if (event.isComposing) return;
     if (!$(".workspace[hidden]") && handleSideThreadShortcut(event)) return;
     if (event.key === "Tab") document.documentElement.dataset.inputModality = "keyboard";
     if (event.key === "Escape") {
+      const path = eventPathNodes(event);
       if (queueDrag) { event.preventDefault(); finishQueueDrag(); return; }
-      if (contextUsageTip) { event.preventDefault(); closeContextUsageTip(); return; }
-      if (claudeUsageState?.tip) { event.preventDefault(); closeClaudeUsageTip(); return; }
-      if (activePopup) { event.preventDefault(); event.stopPropagation(); closePopup(true); return; }
-      if (activeDateTimePicker) { event.preventDefault(); event.stopPropagation(); closeDateTimePicker({ restoreFocus: true, revert: true }); return; }
-      const modelOpen = $("#model-settings") && !$("#model-settings").hidden;
-      const skillOpen = $("#skill-menu") && !$("#skill-menu").hidden;
-      closeComposerMenus();
-      if (modelOpen) { event.preventDefault(); $("#model-button").focus(); return; }
-      if (skillOpen) { event.preventDefault(); return; }
+      const focusedPane = typeof resolvePaneFromEvent === "function"
+        ? (resolvePaneFromEvent(event) || (typeof getFocusedConversationPane === "function" ? getFocusedConversationPane() : null))
+        : (typeof conversationPaneFromNode === "function"
+          ? (conversationPaneFromNode(event.target) || (typeof getFocusedConversationPane === "function" ? getFocusedConversationPane() : null))
+          : null);
+      // 单一 Esc 仲裁入口：按 overlay-coordinator 注册优先级（tooltip 10 -> popup 20 -> datetime 30 -> model 40 -> skill 45）
+      // 逐层消费，同级优先当前焦点所属面板，彻底消除主/侧两套重复 Esc 顺序。
+      if (handleOverlayEscape(event, { preferredOwnerPaneId: focusedPane?.id || null })) return;
       if (!document.querySelector("dialog[open]") && $(".workspace")?.classList.contains("sidebar-open")) {
         event.preventDefault(); closeMobileSidebar();
         return;
       }
-      // 用户要求侧边会话标签不再响应 Esc 关闭/隐藏，也不能在 iframe 内返回主会话；菜单关闭和弹窗原生取消保持原样。
-      if (workspaceSidePanel) return;
-      if (!event.defaultPrevented && !relatedSessionView && isComputerUseActive()
-          && !document.querySelector("dialog[open]")) {
+      // 用户要求右侧侧边会话与子智能体标签不再响应 Esc 关闭/隐藏，也不能借机触发主会话中断或返回；菜单关闭和弹窗原生取消保持原样。
+      if ((focusedPane && focusedPane.mode !== "main") || pathMatchesSelector(path, WORKSPACE_READER_SELECTOR, event.target)) return;
+      const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+      if (!event.defaultPrevented && !relatedSessionView
+          && (!mainPane || mainPane.capabilities?.escComputerUseStop !== false)
+          && isComputerUseActive() && !document.querySelector("dialog[open]")) {
         // Codex App 的 Escape 会中断当前 computer-use 轮次；已有 stop action 会发送 turn/interrupt，
         // 由 bundled computer-use 的 Interrupt/Stop hook 结束其控制层，不停止普通会话轮次。
         event.preventDefault();
-        void stopGeneration().catch(error => notice(error.message, true));
+        const stop = mainPane?.stopGeneration ? () => mainPane.stopGeneration() : stopGeneration;
+        void stop().catch(error => notice(error.message, true));
         return;
       }
       if (!event.defaultPrevented && relatedSessionView && !document.querySelector("dialog[open]")) {
@@ -101,10 +98,7 @@ export function installGlobalInputHandlers() {
 }
 function checkModelMenuFocus() {
   queueMicrotask(() => {
-    const menu = $("#model-settings");
-    if (!menu || menu.hidden) return;
-    if (document.hasFocus() && document.activeElement?.closest("#model-button,#model-settings")) return;
-    closeModelMenu();
+    dismissUnfocusedOverlays({ kinds: ["model-menu"] });
   });
 }
 // 原生返回键与浏览器后退：依次关闭预览、弹层、侧边会话创建页和关联会话。

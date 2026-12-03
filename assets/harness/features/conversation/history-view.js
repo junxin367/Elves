@@ -7,9 +7,10 @@ import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, reloadThread, renderItem, renderQueueArea, selectThread, updateComposer } from "../../core/actions.js";
+import { replaceMainSessionTurns, updateMainSessionThread } from "../../core/main-session-bridge.js";
+import { getMainConversationPane } from "../../core/pane-registry.js";
 import {
-  busy, connected, creating, selectedId, selectionVersion, session, setThread, setTurns, stopping, thread,
-  turns
+  busy, connected, creating, selectedId, selectionVersion, session, stopping, thread, turns
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
@@ -168,6 +169,11 @@ function clearPendingStreamItems() {
 }
 
 export function scheduleMessages() {
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.scheduleMessages();
+    return;
+  }
   clearPendingStreamItems();
   if (messageFrame != null) return;
   setMessageFrame(requestAnimationFrame(() => { setMessageFrame(null); renderMessages(); }));
@@ -217,6 +223,11 @@ function flushPendingStreamItems() {
 // 防止每条 delta 击穿 flushStreamingTick() 退化为 60fps 全量 renderMessages() 拖慢切会话与点击响应；
 // 仅在快路径确实接管渲染时才推进 cached.item，避免 prefers-reduced-motion 或同帧回退全量渲染时误判未变化而丢增量。
 export function scheduleStreamItemUpdate(turnId, item) {
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.scheduleStreamItemUpdate(turnId, item);
+    return;
+  }
   if (!turnId || !item?.id) { scheduleMessages(); return; }
   const key = `${turnId}:${item.id}`;
   const cached = renderedItems.get(key);
@@ -264,6 +275,11 @@ export function scheduleStreamItemUpdate(turnId, item) {
 // StreamTextPacer 每帧推进优先走同帧局部原位更新快路径：直接复用当前 RAF 帧仅刷新脏节点并保持贴底，
 // 消除二次 RAF 跳数与 60fps 全量遍历历史轮次/操作栏的开销；仅在节点未挂载、类型替换或退场收尾时回退完整 renderMessages()。
 export function flushStreamingTick(dirtyKeys) {
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.flushStreamingTick(dirtyKeys);
+    return;
+  }
   if (messageFrame != null || !Array.isArray(dirtyKeys) || !dirtyKeys.length) {
     scheduleMessages();
     return;
@@ -308,6 +324,99 @@ export function flushStreamingTick(dirtyKeys) {
   setHistoryScrollTop(root.scrollTop);
   updateScrollControl();
 }
+export function flushStreamingTickFor(pane, dirtyKeys) {
+  if (!pane || pane.disposed || !pane.visible || !Array.isArray(dirtyKeys) || !dirtyKeys.length) return;
+  if (pane.hasPendingRenderFrame?.()) {
+    pane.scheduleMessages?.();
+    return;
+  }
+  const root = pane.root;
+  if (!root?.isConnected) return;
+  const prefix = pane.streamKeyPrefix || "";
+  const bottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
+  const oldTop = root.scrollTop;
+  const itemCtx = pane.isMainHost ? null : {
+    mode: pane.mode,
+    threadId: pane.threadId,
+    streamKeyPrefix: prefix,
+    markdownOptions: pane.markdownOptions || null
+  };
+  let needsFullRender = false;
+  for (const fullKey of dirtyKeys) {
+    const key = prefix && fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey;
+    const cached = pane.renderedItems.get(key);
+    if (!cached || !cached.node?.isConnected) {
+      needsFullRender = true;
+      break;
+    }
+    const streamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    if (cached.streamDisplayedLength === streamState.displayedLength
+        && cached.streamActive === streamState.active) continue;
+    if (streamState.displayedLength < 0) {
+      needsFullRender = true;
+      break;
+    }
+    const nextNode = renderItem(cached.item, cached.node, cached.inActivity, cached.running, key, itemCtx);
+    if (nextNode !== cached.node) {
+      needsFullRender = true;
+      break;
+    }
+    const nextStreamState = typeof streamPacerRenderState === "function"
+      ? streamPacerRenderState(fullKey) : { displayedLength: -1, active: false };
+    cached.streamDisplayedLength = nextStreamState.displayedLength;
+    cached.streamActive = nextStreamState.active;
+  }
+  if (needsFullRender) {
+    pane.renderMessages?.();
+    return;
+  }
+  if (bottom) root.scrollTop = root.scrollHeight;
+  pane.widthAnchor?.noteProgrammaticScroll?.(root, oldTop);
+  pane.setHistoryScrollTop?.(root.scrollTop);
+  pane.updateScrollControl?.();
+}
+
+export function scheduleStreamItemUpdateFor(pane, turnId, item) {
+  if (!pane || pane.disposed || !pane.visible) return;
+  if (!turnId || !item?.id) { pane.scheduleMessages?.(); return; }
+  const key = `${turnId}:${item.id}`;
+  const fullKey = pane.streamKeyPrefix ? `${pane.streamKeyPrefix}${key}` : key;
+  const cached = pane.renderedItems.get(key);
+  if (!cached || !cached.node?.isConnected || cached.item?.type !== item.type) {
+    pane.scheduleMessages?.();
+    return;
+  }
+  if (item.type === "reasoning" || item.type === "commandExecution") {
+    if (cached.node.tagName === "DETAILS" && !cached.node.open) {
+      cached.item = item;
+      cached.node._toolOutputItem = item;
+      return;
+    }
+    if (item.type === "reasoning") {
+      const text = [item.summary, item.content]
+        .flatMap(value => Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])
+        .join("\n\n");
+      if (typeof feedStreamText === "function" && feedStreamText(fullKey, text)) {
+        cached.item = item;
+        if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = item;
+        return;
+      }
+    }
+    pane.schedulePendingStreamItem?.(key, item);
+    return;
+  }
+  if (item.type === "agentMessage" || item.type === "plan") {
+    const text = textContent(item);
+    if (!text.trim()) { pane.scheduleMessages?.(); return; }
+    if (typeof feedStreamText === "function" && feedStreamText(fullKey, text)) {
+      cached.item = item;
+      return;
+    }
+  }
+  pane.scheduleMessages?.();
+}
+
 function historyGapIndex(turn) {
   const items = turn.items || [];
   let index = items.findIndex(item => item.id === turn.itemsCursorAnchor);
@@ -316,54 +425,102 @@ function historyGapIndex(turn) {
   while (index > 0 && transcriptEventTypes.has(items[index - 1].type) && !items[index - 1].remoteHistoryContext) index--;
   return index;
 }
-export function renderMessages(keepScroll = true) {
-  if (typeof clearPendingStreamItems === "function") clearPendingStreamItems();
-  cancelAnimationFrame(messageFrame); setMessageFrame(null);
-  const root = $("#messages");
+export function renderMessages(keepScroll = true, paneCtx = null) {
+  const mainPane = !paneCtx && typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.renderMessages(keepScroll);
+    return;
+  }
+  const pane = paneCtx || null;
+  const mainBehavior = !pane || pane.isMainHost === true;
+  if (!pane) {
+    if (typeof clearPendingStreamItems === "function") clearPendingStreamItems();
+    cancelAnimationFrame(messageFrame); setMessageFrame(null);
+  }
+  const root = pane ? pane.root : $("#messages");
   if (!root) return;
   scheduleMermaidBlocks();
-  const bottom = followMessages && !composerScroll?.collapsed;
+  const activeThreadId = pane ? pane.threadId : selectedId;
+  const activeTurns = pane ? pane.turns : turns;
+  const activeFollow = pane ? pane.followMessages : followMessages;
+  const activeSessionPlan = pane ? pane.sessionPlan : sessionPlan;
+  const activeCreating = pane ? (pane.creating === true) : (typeof creating !== "undefined" && creating === true);
+  const bottom = pane
+    ? (pane.isMainHost ? activeFollow && !(pane.isComposerCollapsed?.() === true) : activeFollow)
+    : activeFollow && !composerScroll?.collapsed;
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
   const anchor = !keepScroll || !bottom ? visibleMessageAnchor(root) : null;
   const children = [], itemKeys = new Set(), turnKeys = new Set(), activityKeys = new Set();
-  const relatedViewKind = relatedSessionView?.kind || "";
-  if (reconcileSentMessageDisplays(selectedId, currentThreadDisplay()?.queuedMessages)) renderQueueArea();
-  const sorted = withSentMessageDisplays().map(visibleTaskTurn);
-  const origin = currentThreadDisplay()?.forkedFrom;
-  if (origin?.threadId && origin.threadId !== selectedId) {
+  const relatedViewKind = mainBehavior ? (relatedSessionView?.kind || "") : pane.mode;
+  if (pane && !pane.isMainHost) {
+    pane.reconcileSentDisplays?.();
+  } else if (reconcileSentMessageDisplays(activeThreadId, currentThreadDisplay()?.queuedMessages)) {
+    renderQueueArea();
+  }
+  const sorted = (pane ? pane.getSortedTurns() : withSentMessageDisplays()).map(visibleTaskTurn);
+  const origin = mainBehavior ? currentThreadDisplay()?.forkedFrom : null;
+  if (origin?.threadId && origin.threadId !== activeThreadId) {
     const source = element("button", "fork-source text-button", `继续自聊天：${origin.title || "原会话"}`);
     source.type = "button"; source.prepend(icon("fork"));
-    const scope = privateInputScope(session), sourceId = selectedId;
+    const scope = privateInputScope(session), sourceId = activeThreadId;
     source.onclick = () => {
       if (scope === privateInputScope(session) && selectedId === sourceId) void selectThread(origin.threadId);
     };
     children.push(source);
   }
-  const lastRealTurn = [...sorted].reverse().find(turn => turns.has(turn.id));
-  const currentBackend = typeof activeBackend === "function" ? activeBackend() : "codex";
+  const lastRealTurn = [...sorted].reverse().find(turn => activeTurns.has(turn.id));
+  const currentBackend = mainBehavior
+    ? (typeof activeBackend === "function" ? activeBackend() : (pane ? pane.backend : "codex"))
+    : pane.backend;
   const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
     ? computeRetryChainState(sorted, currentBackend)
     : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
-  const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(sessionPlan);
-  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []));
-  if (historyError && sorted.length)
-    children.push(historyLoadButton("最新记录加载失败，重试", () => void loadHistory()));
-  if (historyCursor) {
+  const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
+  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), mainBehavior ? null : { threadId: activeThreadId, backend: currentBackend });
+  const activeThread = pane ? pane.thread : thread;
+  const activeRenderedItems = pane ? pane.renderedItems : renderedItems;
+  const activeRenderedTurns = pane ? pane.renderedTurns : renderedTurns;
+  const activeRenderedActivities = pane ? pane.renderedActivities : renderedActivities;
+  const activeHistoryCursor = pane ? pane.historyCursor : historyCursor;
+  const activeHistoryError = pane ? pane.historyError : historyError;
+  const activeHistoryInitialized = pane ? pane.historyInitialized : historyInitialized;
+  const activeWidthAnchor = pane ? pane.widthAnchor : (typeof messagesWidthAnchor !== "undefined" ? messagesWidthAnchor : null);
+  const streamKeyPrefix = pane?.streamKeyPrefix || "";
+  const isThreadRunning = () => pane ? pane.isActiveThread() : isActiveThread();
+  const isCompactionLocked = () => pane ? pane.compactionLocked() : compactionLocked();
+  const itemCtx = !mainBehavior ? {
+    mode: pane.mode,
+    threadId: activeThreadId,
+    streamKeyPrefix,
+    markdownOptions: pane.markdownOptions || null
+  } : null;
+  const activityCtx = !mainBehavior ? {
+    renderedActivities: activeRenderedActivities,
+    thread: activeThread,
+    scheduleMessages: pane.scheduleMessages,
+    scheduleHistoryLoad: pane.scheduleHistoryLoad,
+    compactionLocked: isCompactionLocked,
+    nativeDialog: pane.nativeDialog ?? null
+  } : null;
+  if (activeHistoryError && sorted.length)
+    children.push(historyLoadButton("最新记录加载失败，重试", () => void (pane ? pane.loadHistory(false) : loadHistory())));
+  if (activeHistoryCursor) {
     const load = root.querySelector(":scope > .history-load[data-history-page='older']")
-      || historyLoadButton("加载更早的消息", () => void loadHistory(true));
+      || historyLoadButton("加载更早的消息", () => void (pane ? pane.loadHistory(true) : loadHistory(true)));
     load.dataset.turnId = "";
     load.dataset.historyPage = "older";
     children.push(load);
   }
   for (const turn of sorted) {
     if (hiddenTurnIds.has(turn.id)) continue;
-    const group = renderedTurns.get(turn.id) || element("section", "turn"), items = [];
-    group.dataset.turnId = turn.id; renderedTurns.set(turn.id, group); turnKeys.add(turn.id);
+    const group = activeRenderedTurns.get(turn.id) || element("section", "turn"), items = [];
+    group.dataset.turnId = turn.id; activeRenderedTurns.set(turn.id, group); turnKeys.add(turn.id);
     let historyLoad = null;
     if (turn.itemsNextCursor) {
       historyLoad = group.querySelector(".history-load")
-        || historyLoadButton("加载更早的过程记录", () => void loadHistory(true, selectionVersion, turn.id), turn.id);
+        || historyLoadButton("加载更早的过程记录",
+          () => void (pane ? pane.loadHistory(true, turn.id) : loadHistory(true, selectionVersion, turn.id)), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
     const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
@@ -378,31 +535,40 @@ export function renderMessages(keepScroll = true) {
     // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。
     const passiveAgyRunning = turn === lastRealTurn
       && currentBackend === "antigravity"
-      && thread != null
-      && thread.viewKind !== "subagent"
-      && thread.passiveActiveTurnId === turn.id
-      && isActiveThread()
-      && turn.status !== "inProgress"
-      && !compactionLocked();
+      && (pane
+        ? activeThread != null
+          && activeThread.viewKind !== "subagent"
+          && pane.mode !== "subagent"
+          && activeThread.passiveActiveTurnId === turn.id
+          && isThreadRunning()
+          && turn.status !== "inProgress"
+          && !isCompactionLocked()
+        : thread != null
+          && thread.viewKind !== "subagent"
+          && thread.passiveActiveTurnId === turn.id
+          && isActiveThread()
+          && turn.status !== "inProgress"
+          && !compactionLocked());
     const turnRunning = turn === lastRealTurn
       && (turn.status === "inProgress" || passiveAgyRunning)
-      && (thread == null || isActiveThread());
+      && (activeThread == null || isThreadRunning());
     const finalIndex = finalMessageIndex(turn, {
       ignoreItem: isDuplicateAgyErrorMessage,
       running: turnRunning
     });
     for (const item of turnItems) itemKeys.add(`${turn.id}:${item.id}`);
     const renderMessage = (item, inActivity = false) => {
-      const key = `${turn.id}:${item.id}`, cached = renderedItems.get(key);
+      const key = `${turn.id}:${item.id}`, cached = activeRenderedItems.get(key);
+      const streamKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
       const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === turnItems.at(-1));
-      const editing = item.type === "userMessage" && editingMessage?.threadId === selectedId && editingMessage.messageId === item.id;
+      const editing = mainBehavior && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
       const relatedEnabled = subagentsEnabled();
       // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。
       const mediaVersion = itemMediaReadVersion(item);
       const streamState = typeof streamPacerRenderState === "function"
-        ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
+        ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
       const node = cached?.item === item
         && cached.inActivity === inActivity && cached.running === running
         && cached.editing === editing && cached.skillKey === skillKey && cached.markdownVersion === markdownRenderVersion
@@ -411,11 +577,12 @@ export function renderMessages(keepScroll = true) {
         && cached.streamDisplayedLength === streamState.displayedLength
         && cached.streamActive === streamState.active
         ? cached.node
-        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key);
+        : renderItem(item, cached?.item.type === item.type ? cached.node : null, inActivity, running, key, itemCtx);
       const nextStreamState = typeof streamPacerRenderState === "function"
-        ? streamPacerRenderState(key) : { displayedLength: -1, active: false };
+        ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
       node.dataset.key = key;
-      renderedItems.set(key, {
+      if (streamKeyPrefix) node.dataset.streamKey = streamKey;
+      activeRenderedItems.set(key, {
         item, node, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion,
         markdownVersion: markdownRenderVersion,
         streamDisplayedLength: nextStreamState.displayedLength,
@@ -423,26 +590,28 @@ export function renderMessages(keepScroll = true) {
       });
       if (editing) node.messageActionBinding?.dispose();
       else if (item.type === "userMessage" || item.type === "agentMessage") {
-        const threadId = selectedId;
+        const threadId = activeThreadId;
+        const paneReadOnly = pane ? pane.isReadOnly() : threadReadOnly(threadId);
         renderMessageActions(node, item, {
-          threadId, inActivity, readOnly: threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId),
-          turnInProgress: isActiveThread(),
-          editSupported: !item.remoteDirectSend && thread?.id === selectedId && connected && !busy && !stopping && !pending
-            && !editingMessage && !editingQueuedMessage && !compactionLocked()
+          threadId, inActivity,
+          readOnly: !mainBehavior ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
+          turnInProgress: isThreadRunning(),
+          editSupported: mainBehavior && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending
+            && !editingMessage && !editingQueuedMessage && !isCompactionLocked()
             && threadSentMessageEditAllowed(threadId),
           completed: !turnRunning || item.status === "completed",
           turnId: turn.id,
-          forkSupported: threadForkAllowed(threadId) && !inActivity
+          forkSupported: mainBehavior && threadForkAllowed(threadId) && !inActivity
             && ["completed", "failed", "interrupted"].includes(turn.status),
-          forkDisabled: !forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage
+          forkDisabled: !mainBehavior ? true : (!forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage)
         }, {
           icon,
           copy: message => {
             const text = messageCopyText(message);
             if (text) void copyText(text); else notice("这条消息没有可复制的文字");
           },
-          edit: message => beginMessageEdit(threadId, message),
-          fork: turnId => void forkThread(turnId, threadId)
+          edit: message => { if (mainBehavior) beginMessageEdit(threadId, message); },
+          fork: turnId => { if (mainBehavior) void forkThread(turnId, threadId); }
         });
       }
       return node;
@@ -489,13 +658,13 @@ export function renderMessages(keepScroll = true) {
     }
     flushActivity();
     if (historyLoad && historyGap === turnItems.length) content.push({ historyLoad });
-    const activeFlags = thread?.status?.status?.activeFlags || thread?.status?.activeFlags || [];
+    const activeFlags = activeThread?.status?.status?.activeFlags || activeThread?.status?.activeFlags || [];
     // 轮次开始事件可能先于用户消息；空活动占位须等本轮用户消息可见后再出现。
     // 例外：Codex 空输入原位重试轮次没有 userMessage，启动后须立即显示处理中占位，避免短暂空白。
     const awaitingClaude = turn === lastRealTurn && claudeTurnAwaitingStart(turn);
     if ((turnRunning || awaitingClaude) && finalIndex < 0 && !content.at(-1)?.work
         && (turnItems.some(item => item.type === "userMessage") || continuationTurnIds.has(turn.id))
-        && !compactionLocked() && !thread?.requests?.length
+        && !isCompactionLocked() && !activeThread?.requests?.length
         && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)))
       content.push({ work: [], collapsible: false });
     if (historyLoad) {
@@ -508,12 +677,15 @@ export function renderMessages(keepScroll = true) {
       activity.historyLoad = historyLoad;
     }
     const activities = content.filter(part => part.work);
-    const passiveStartedAtMs = passiveAgyRunning ? thread.passiveStartedAtMs ?? null : null;
-    const live = activityPresentation(turn, turnRunning, Date.now(), { passiveStartedAtMs }).live;
+    const passiveStartedAtMs = passiveAgyRunning ? activeThread.passiveStartedAtMs ?? null : null;
+    const live = activityPresentation(turn, turnRunning, Date.now(), {
+      passiveStartedAtMs,
+      ...(pane ? { nativeDialog: pane.nativeDialog ?? null } : {})
+    }).live;
     const header = live ? activities[0] : activities.at(-1);
     for (const part of content) {
       if (part.item) { items.push(renderMessage(part.item)); continue; }
-      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad, passiveStartedAtMs);
+      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad, passiveStartedAtMs, activityCtx);
       activityKeys.add(activity.dataset.activityKey); items.push(activity);
     }
     if (finalIndex >= 0) {
@@ -521,17 +693,34 @@ export function renderMessages(keepScroll = true) {
       for (const item of afterFinalEvents) items.push(renderMessage(item));
     }
     if (finalIndex >= 0 && (!turnRunning || turnItems[finalIndex].phase === "final_answer")) {
-      const editedFiles = renderEditedFiles(turn, group.querySelector(":scope > .edited-files-card"));
+      const editedFiles = renderEditedFiles(turn, group.querySelector(":scope > .edited-files-card"), activeThread?.cwd);
       if (editedFiles) items.push(editedFiles);
     }
     // 三实例终态错误统一采用无边框扁平提示；已被后续原位重试接替或折叠的失败轮次不再展示旧错误。
     if (turn.error && !suppressedErrorTurnIds.has(turn.id)) {
       const existingNotice = group.querySelector?.(":scope > .turn-error-notice") || null;
-      items.push(renderTurnError(turn.error, turn, {
-        nativeTexts: nativeErrorTexts,
-        canRetry: canRetryFailedTurn(turn, lastRealTurn, currentBackend),
-        existing: existingNotice
-      }));
+      if (!mainBehavior) {
+        const canRetry = pane.canRetryFailedTurn?.(turn, lastRealTurn, currentBackend) === true;
+        const retrying = canRetry && pane.isRetryingTurn?.(turn.id) === true;
+        const sig = typeof turnErrorSignature === "function"
+          ? turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying }) : "";
+        if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
+          items.push(existingNotice);
+        } else {
+          items.push(renderTurnErrorNotice(turn.error, {
+            nativeTexts: nativeErrorTexts,
+            canRetry,
+            retrying,
+            onRetry: canRetry ? () => void pane.retryFailedTurn?.(turn.id) : null
+          }));
+        }
+      } else {
+        items.push(renderTurnError(turn.error, turn, {
+          nativeTexts: nativeErrorTexts,
+          canRetry: canRetryFailedTurn(turn, lastRealTurn, currentBackend),
+          existing: existingNotice
+        }));
+      }
     }
     // 原生已结束但没有回复时保留已接收消息，结束等待提示；不把未知的结束原因说成用户主动停止。
     // 出字前停止由连接端按终端输入框确认为原生撤回（Rust _nativeWithdrawn）：原文回到原版终端输入框，不进入对话。
@@ -555,19 +744,24 @@ export function renderMessages(keepScroll = true) {
     const latestClaudeTurn = claudeSession && turn === lastRealTurn;
     const plan = claudeSession
       ? latestClaudeTurn
-        ? Array.isArray(sessionPlan) ? sessionPlan : Array.isArray(turn.plan) ? turn.plan : null
+        ? Array.isArray(activeSessionPlan) ? activeSessionPlan : Array.isArray(turn.plan) ? turn.plan : null
         : null
       : turn.plan;
-    const turnPlan = renderTurnPlan(plan, turn.id, claudeSession ? "claude-session" : turn.id);
+    const turnPlan = renderTurnPlan(
+      plan,
+      turn.id,
+      claudeSession ? "claude-session" : turn.id,
+      pane?.turnPlanNodes ? { threadId: activeThreadId, nodesMap: pane.turnPlanNodes } : undefined
+    );
     if (turnPlan) items.push(turnPlan);
     for (const item of afterTurnEvents) items.push(renderMessage(item));
     reconcileChildren(group, items);
     if (items.length) children.push(group);
   }
   // 场景 04b：已有会话发送遇到鉴权失效、未登录或 CLI 启动/退出失败时，在会话流末尾展示统一无边框错误提示。
-  const inlineError = (typeof creating === "undefined" || !creating) && selectedId && !isActiveThread()
+  const inlineError = !activeCreating && activeThreadId && !isThreadRunning()
     && typeof threadInlineError === "function"
-    ? threadInlineError(selectedId) : null;
+    ? threadInlineError(activeThreadId) : null;
   if (inlineError && typeof renderTurnErrorNotice === "function") {
     const existingInlineSection = root.querySelector?.(":scope > .turn-inline-error") || null;
     const existingInlineNotice = existingInlineSection?.querySelector?.(":scope > .turn-error-notice") || null;
@@ -582,24 +776,40 @@ export function renderMessages(keepScroll = true) {
       children.push(inlineSection);
     }
   }
-  if (!sorted.length && !inlineError) children.push(creating ? welcomeNode()
-    : selectedId && (!historyInitialized || historyError) ? historyPlaceholder()
-    : element("div", "empty-conversation", "此会话暂无消息。"));
-  reconcileChildren(root, children);
-  resizeEditorInput(editingMessage?.input);
-  for (const key of renderedItems.keys()) if (!itemKeys.has(key)) {
-    renderedItems.get(key).node.messageActionBinding?.dispose(); renderedItems.delete(key);
+  if (!sorted.length && !inlineError) {
+    if (!mainBehavior) {
+      children.push(!activeHistoryInitialized || activeHistoryError
+        ? pane.renderPlaceholder()
+        : element("div", "empty-conversation", "此会话暂无消息。"));
+    } else {
+      children.push(activeCreating ? welcomeNode()
+        : activeThreadId && (!activeHistoryInitialized || activeHistoryError)
+          ? (pane?.renderPlaceholder ? pane.renderPlaceholder() : historyPlaceholder())
+        : !activeThreadId ? welcomeNode()
+        : element("div", "empty-conversation", "此会话暂无消息。"));
+    }
   }
-  if (typeof pruneStreamPacer === "function") pruneStreamPacer(itemKeys);
-  for (const key of renderedTurns.keys()) if (!turnKeys.has(key)) renderedTurns.delete(key);
+  reconcileChildren(root, children);
+  if (mainBehavior) resizeEditorInput(editingMessage?.input);
+  for (const key of activeRenderedItems.keys()) if (!itemKeys.has(key)) {
+    activeRenderedItems.get(key).node.messageActionBinding?.dispose(); activeRenderedItems.delete(key);
+  }
+  if (typeof pruneStreamPacer === "function") {
+    pruneStreamPacer(
+      streamKeyPrefix ? new Set([...itemKeys].map(key => `${streamKeyPrefix}${key}`)) : itemKeys,
+      streamKeyPrefix
+    );
+  }
+  for (const key of activeRenderedTurns.keys()) if (!turnKeys.has(key)) activeRenderedTurns.delete(key);
   const retiredActivities = [];
-  for (const key of [...renderedActivities.keys()]) if (!activityKeys.has(key)) {
-    retiredActivities.push(renderedActivities.get(key));
-    renderedActivities.delete(key);
+  const activitiesMap = typeof activeRenderedActivities !== "undefined" ? activeRenderedActivities : renderedActivities;
+  for (const key of [...activitiesMap.keys()]) if (!activityKeys.has(key)) {
+    retiredActivities.push(activitiesMap.get(key));
+    activitiesMap.delete(key);
   }
   if (retiredActivities.length) {
     const activeCommandGroups = new Set();
-    for (const activity of renderedActivities.values()) {
+    for (const activity of activitiesMap.values()) {
       if (!activity?.commandGroups) continue;
       for (const group of activity.commandGroups.values()) activeCommandGroups.add(group);
     }
@@ -611,19 +821,27 @@ export function renderMessages(keepScroll = true) {
     }
   }
   syncActivityTimer();
-  syncHistoryButtons();
+  if (pane) pane.syncHistoryButtons?.();
+  else syncHistoryButtons();
   if (keepScroll && bottom) root.scrollTop = root.scrollHeight;
   else {
-    const node = anchor?.key ? renderedItems.get(anchor.key)?.node : anchor?.node;
+    const node = anchor?.key ? activeRenderedItems.get(anchor.key)?.node : anchor?.node;
     if (node?.isConnected && node.getBoundingClientRect().height)
       root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
     else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
   }
-  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  setHistoryScrollTop(root.scrollTop);
-  if (!followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
-  updateScrollControl();
-  scheduleHistoryLoad();
+  activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
+  if (pane) {
+    pane.setHistoryScrollTop?.(root.scrollTop);
+    if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
+    pane.updateScrollControl?.();
+    pane.scheduleHistoryLoad?.();
+  } else {
+    setHistoryScrollTop(root.scrollTop);
+    if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
+    updateScrollControl();
+    scheduleHistoryLoad();
+  }
 }
 export function restoreTranscript(id) {
   const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
@@ -652,34 +870,64 @@ export function restoreTranscript(id) {
       syncRelatedSessionLayout();
     }
     const restoredTurns = new Map([...liveStore.turns.entries()].filter(([, turn]) => !legacySentDisplayTurn(turn)));
-    setTurns(restoredTurns);
-    if (liveStore.thread?.id === id && typeof setThread === "function") setThread(liveStore.thread);
-    if (Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
-      restoreClaudeHistoryOrder(liveStore.claudeOrder);
-    }
-    // 仅 Claude 恢复会话级 sessionPlan；须在登记 turnFieldVersions 之前执行，避免刚写入 "$session:plan" 后把自己拦截清空。
-    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
-    if (typeof partialItems !== "undefined" && liveStore.partialItems?.size) {
-      for (const partialKey of liveStore.partialItems) partialItems.add(partialKey);
-    }
-    // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，配合 mergeHistoryTurn 的 liveTouched 保护，
-    // 防止随后触发的静默历史校准把已定稿或流式领先的实时条目回滚到较慢快照。
-    if ((liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
-        && typeof setMessageVersion === "function" && typeof turnVersions !== "undefined"
-        && typeof itemVersions !== "undefined") {
-      const nextVer = setMessageVersion((typeof messageVersion === "number" ? messageVersion : 0) + 1);
-      for (const turnId of liveStore.touchedTurns || []) turnVersions.set(turnId, nextVer);
-      for (const itemKey of liveStore.touchedItems || []) itemVersions.set(itemKey, nextVer);
-      for (const fieldKey of liveStore.touchedFields || []) turnFieldVersions.set(fieldKey, nextVer);
-    }
-    if (view) {
-      for (const [key, value] of view.items) renderedItems.set(key, value);
-      for (const [key, value] of view.groups) renderedTurns.set(key, value);
-      for (const [key, value] of view.activities) renderedActivities.set(key, value);
+    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    if (mainPane) {
+      const restoredEvents = [...(liveStore.transcriptEvents?.values?.() || [])];
+      replaceTranscriptEvents(restoredEvents);
+      if (view) {
+        for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
+        for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
+        for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
+      }
+      mainPane.hydrateFromSnapshot({
+        turns: restoredTurns,
+        thread: liveStore.thread?.id === id ? liveStore.thread : undefined,
+        claudeOrder: Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null,
+        sessionPlan: !turnFieldVersions.has("$session:plan")
+          ? (claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null)
+          : undefined,
+        partialItems: liveStore.partialItems,
+        touchedTurns: liveStore.touchedTurns,
+        touchedItems: liveStore.touchedItems,
+        touchedFields: liveStore.touchedFields,
+        historyCursor: liveStore.historyCursor,
+        knownTurnCount: liveStore.knownTurnCount,
+        sideHistoryVersion: liveStore.sideHistoryVersion,
+        followMessages: liveStore.followMessages,
+        scrollTop: liveStore.scrollTop,
+        syncState: liveStore.syncState
+      });
+    } else {
+      replaceMainSessionTurns(restoredTurns);
+      if (liveStore.thread?.id === id) updateMainSessionThread(liveStore.thread);
+      if (Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
+        restoreClaudeHistoryOrder(liveStore.claudeOrder);
+      }
+      // 仅 Claude 恢复会话级 sessionPlan；须在登记 turnFieldVersions 之前执行，避免刚写入 "$session:plan" 后把自己拦截清空。
+      if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
+      if (typeof partialItems !== "undefined" && liveStore.partialItems?.size) {
+        for (const partialKey of liveStore.partialItems) partialItems.add(partialKey);
+      }
+      // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，配合 mergeHistoryTurn 的 liveTouched 保护，
+      // 防止随后触发的静默历史校准把已定稿或流式领先的实时条目回滚到较慢快照。
+      if ((liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
+          && typeof setMessageVersion === "function" && typeof turnVersions !== "undefined"
+          && typeof itemVersions !== "undefined") {
+        const nextVer = setMessageVersion((typeof messageVersion === "number" ? messageVersion : 0) + 1);
+        for (const turnId of liveStore.touchedTurns || []) turnVersions.set(turnId, nextVer);
+        for (const itemKey of liveStore.touchedItems || []) itemVersions.set(itemKey, nextVer);
+        for (const fieldKey of liveStore.touchedFields || []) turnFieldVersions.set(fieldKey, nextVer);
+      }
+      if (view) {
+        for (const [key, value] of view.items) renderedItems.set(key, value);
+        for (const [key, value] of view.groups) renderedTurns.set(key, value);
+        for (const [key, value] of view.activities) renderedActivities.set(key, value);
+      }
+      const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
+      replaceTranscriptEvents(eventsList);
+      setHistoryCursor(liveStore.historyCursor); setHistoryInitialized(true);
     }
     const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
-    replaceTranscriptEvents(eventsList);
-    setHistoryCursor(liveStore.historyCursor); setHistoryInitialized(true);
     const snapshot = {
       turns: [...restoredTurns.values()],
       transcriptEvents: eventsList,
@@ -737,19 +985,43 @@ export function restoreTranscript(id) {
     if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
     syncRelatedSessionLayout();
   }
-  setTurns(view?.turns || new Map(cached.turns.filter(turn => !legacySentDisplayTurn(turn)).map(turn => [turn.id, turn])));
-  if (Array.isArray(cached.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
-    restoreClaudeHistoryOrder(cached.claudeOrder);
+  const nextTurns = view?.turns || new Map(cached.turns.filter(turn => !legacySentDisplayTurn(turn)).map(turn => [turn.id, turn]));
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    replaceTranscriptEvents(cached.transcriptEvents);
+    if (view) {
+      for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
+      for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
+      for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
+    }
+    mainPane.hydrateFromSnapshot({
+      turns: nextTurns,
+      claudeOrder: Array.isArray(cached.claudeOrder) ? cached.claudeOrder : null,
+      sessionPlan: !turnFieldVersions.has("$session:plan")
+        ? (claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null)
+        : undefined,
+      historyCursor: cached.historyCursor,
+      knownTurnCount: cached.knownTurnCount ?? null,
+      sideHistoryVersion: cached.sideHistoryVersion ?? null,
+      followMessages: cached.followMessages,
+      scrollTop: cached.scrollTop,
+      syncState: "stale"
+    });
+  } else {
+    replaceMainSessionTurns(nextTurns);
+    if (Array.isArray(cached.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
+      restoreClaudeHistoryOrder(cached.claudeOrder);
+    }
+    // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
+    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
+    if (view) {
+      for (const [key, value] of view.items) renderedItems.set(key, value);
+      for (const [key, value] of view.groups) renderedTurns.set(key, value);
+      for (const [key, value] of view.activities) renderedActivities.set(key, value);
+    }
+    replaceTranscriptEvents(cached.transcriptEvents);
+    setHistoryCursor(cached.historyCursor); setHistoryInitialized(true);
   }
-  // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
-  if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
-  if (view) {
-    for (const [key, value] of view.items) renderedItems.set(key, value);
-    for (const [key, value] of view.groups) renderedTurns.set(key, value);
-    for (const [key, value] of view.activities) renderedActivities.set(key, value);
-  }
-  replaceTranscriptEvents(cached.transcriptEvents);
-  setHistoryCursor(cached.historyCursor); setHistoryInitialized(true);
   setRecentHistoryPage(cached);
   setFollowMessages(cached.followMessages); setTranscriptChecking(true);
   if (typeof seedStreamPacerFromTurns === "function") seedStreamPacerFromTurns(turns);

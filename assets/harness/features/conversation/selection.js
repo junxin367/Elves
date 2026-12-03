@@ -11,9 +11,10 @@ import {
   loadSidebar, reloadThread, renderApprovals, renderMessages, renderSidebar, scheduleMessages,
   updateComposer
 } from "../../core/actions.js";
+import { rebindMainSession, updateMainSessionThread } from "../../core/main-session-bridge.js";
+import { getMainConversationPane } from "../../core/pane-registry.js";
 import {
-  connected, creating, pageLeaving, selectedId, selectionVersion, session, setCreating,
-  setSelectedId, setSelectionToken, setSelectionVersion, setThread, sidebar, thread, turns
+  connected, creating, pageLeaving, selectedId, selectionVersion, session, sidebar, thread, turns
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -115,9 +116,9 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
   setSelectValue($("#project-select"), project);
-  setSelectionVersion(selectionVersion + 1); setCreating(true); setSelectedId(null); setThread(null); setHistoryCursor(null); setHistoryInitialized(false); turns.clear(); transcriptEvents.clear();
+  rebindMainSession({ threadId: null, creating: true });
+  setHistoryCursor(null); setHistoryInitialized(false); transcriptEvents.clear();
   setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();
-  setSelectionToken(randomId());
   setCreationProject($("#project-select").value); setNotifiedTokenUsage(null); setThreadReadVersion(threadReadVersion + 1);
   const instance = newChatBackendOptions().find(value => value.value === creationInstanceId) || newChatBackendOptions()[0];
   setCreationInstanceId(instance?.value || "codex:local"); assignCreationBackend(instance?.backend || "codex");
@@ -206,7 +207,9 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     syncRelatedSessionLayout(); syncThreadHash(id, { replace: replaceHistory });
     if (closeSidebar) { closePopup(); closeMobileSidebar(); }
     if (returningToParent && sessionMenu?.isSuspended()) sessionMenu.resume();
-    if (selectedThreadReadIncomplete() && !selectionController && !threadRequest && !historyRequest)
+    const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    if (selectedThreadReadIncomplete() && !selectionController && !threadRequest && !historyRequest
+        && !activeMainPane?.hasInFlightRead?.())
       await reloadThread();
     if (focusRelatedInput) syncRequestedSideInput();
     // 用户要求当前会话再次点击也能立即清除蓝点；同一会话的快速路径不会重新读取详情，
@@ -236,9 +239,17 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setPendingSteer(null);
   setEditingQueuedMessage(null);
-  const version = setSelectionVersion(selectionVersion + 1);
-  setSelectionToken(randomId());
-  setSelectedId(id); setCreating(false); setThread(initialSide); turns.clear(); transcriptEvents.clear(); setHistoryCursor(null); setHistoryInitialized(false);
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const binding = rebindMainSession({
+    threadId: id,
+    creating: false,
+    initialThread: initialSide,
+    relatedView: nextRelatedView
+  });
+  const version = binding.bindingEpoch;
+  if (!mainPane) {
+    turns.clear(); transcriptEvents.clear(); setHistoryCursor(null); setHistoryInitialized(false);
+  }
   syncReceiptSelection();
   if (focusRelatedInput) requestSideComposerFocus(id);
   // 用户反馈切换会话后旧消息被补插、时序错乱：清空旧轮次后，之前已被原生接替的成功记录以本次读取的历史为准。
@@ -267,12 +278,18 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (initialSide) {
     rememberThreadDisplay();
     if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(thread);
-    setHistoryInitialized(true); setTranscriptChecking(false);
+    if (mainPane) {
+      mainPane.state.sideHistoryVersion = 1;
+      mainPane.setHistoryState({ initialized: true, checking: false, error: "" });
+    } else {
+      setHistoryInitialized(true); setTranscriptChecking(false);
+    }
     setRecentHistoryPage({ turns: [], transcriptEvents: [], historyCursor: null,
       followMessages: true, scrollTop: 0, sideHistoryVersion: 1 });
     mergeBlockingRequestsRead(id, thread, requestsReadVersion);
     applyQueueRead(id, thread, queueReadVersion);
     reconcileCompaction(id, thread.compaction);
+    if (mainPane) mainPane.syncLiveStore({ markFresh: true, broadcast: true });
     renderMessages();
   } else if (!cached) $("#messages").replaceChildren(historyPlaceholder());
   const hadCachedDisplay = !!currentThreadDisplay();
@@ -302,9 +319,19 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   renderSidebar();
   // 在线切会话时先于 updateComposer / scheduledMessages 等辅助读取发起核心 /api/read/history 与 /api/read/thread，
   // 确保主干数据优先占领浏览器连接槽位，且不被 50ms 磁盘读与退出动画延后首包 RTT。
-  let latest = null, controller = null, threadReadPromise = null;
+  let latest = null, controller = null, threadReadPromise = null, mainReadPromise = null;
   const startCoreReads = () => {
     if (initialSide || pageLeaving || document.hidden) return;
+    if (mainPane) {
+      if (mainReadPromise) return;
+      mainReadPromise = mainPane.reloadThread({
+        skipInitialHistoryIfFresh: liveFresh,
+        expectedEpoch: version,
+        initialSelection: true
+      });
+      mainReadPromise.catch(() => {});
+      return;
+    }
     if (threadReadPromise && !controller?.signal?.aborted) return;
     const restarting = !!controller?.signal?.aborted;
     // 在首次延后启动（如离线回退分支）或预发请求因短时离线/切后台被中止后补发时，刷新 read 代次防被旧代次丢弃。
@@ -318,6 +345,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     threadReadPromise.catch(() => {});
   };
   const cancelPrestartedRead = () => {
+    if (mainPane) {
+      if (version === mainPane.bindingEpoch) mainPane.abortReads("切换会话");
+      return;
+    }
     if (controller && selectionController === controller) {
       controller.abort();
       setSelectionController(null);
@@ -393,6 +424,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     return;
   }
   startCoreReads();
+  if (mainPane) {
+    await mainReadPromise;
+    return;
+  }
   try {
     const result = await threadReadPromise;
     if (version !== selectionVersion || read !== threadReadVersion || selectedId !== id || threadDeleted(id)) return;
@@ -401,7 +436,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
         && Array.isArray(thread.backgroundTaskItems)) {
       result.thread.backgroundTaskItems = thread.backgroundTaskItems;
     }
-    setThread(reconcileRemoteFastPreference(result.thread, fastReadVersion));
+    updateMainSessionThread(reconcileRemoteFastPreference(result.thread, fastReadVersion));
     if (thread?.id !== id) throw new Error("会话返回内容与当前会话不一致");
     setThreadReadFailed(false);
     applyRelatedThreadMetadata(thread);
@@ -519,8 +554,9 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
-  setSelectionVersion(selectionVersion + 1); setThreadReadVersion(threadReadVersion + 1); setSelectionToken(randomId());
-  setSelectedId(null); setThread(null); setCreating(false); setHistoryCursor(null); setHistoryInitialized(false); turns.clear(); transcriptEvents.clear(); setNotifiedTokenUsage(null);
+  rebindMainSession({ threadId: null, creating: false });
+  setThreadReadVersion(threadReadVersion + 1);
+  setHistoryCursor(null); setHistoryInitialized(false); transcriptEvents.clear(); setNotifiedTokenUsage(null);
   syncReceiptSelection();
   if (clearHash) {
     const hash = new URLSearchParams(location.hash.slice(1));

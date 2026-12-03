@@ -6,6 +6,7 @@ import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessa
 import {
   getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, touchLiveThreadStore
 } from "./live-store.js";
+import { applySideIdleReleasedToThread } from "./session-model.js";
 import {
   enrichTurnTranscriptEvents, mergeItemProjection, mergeTranscriptEventEntry
 } from "./transcript-events.js";
@@ -160,10 +161,15 @@ function replaceBackgroundAsyncQuestions(existingRequests, nextAsync) {
   return [...blocking, ...nextAsync];
 }
 
-export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeError = null, selectedId = null } = {}) {
+export function ingestBackgroundThreadEvent(scope, event, rawParams, {
+  nativeError = null,
+  selectedId = null,
+  allowSelected = false,
+  unread = undefined
+} = {}) {
   const params = rawParams || {};
   const threadId = params.threadId ?? params.conversationId ?? params.thread?.id ?? nativeError?.threadId;
-  if (!scope || typeof threadId !== "string" || !threadId || threadId === selectedId) return false;
+  if (!scope || typeof threadId !== "string" || !threadId || (!allowSelected && threadId === selectedId)) return false;
   const store = getLiveThreadStore(scope, threadId);
   if (!store || !store.hydrated) return false;
   const method = event?.method;
@@ -236,7 +242,19 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
     return true;
   }
 
-  if (method === "remote/resync" || method === "remote/sideIdleReleased") {
+  if (method === "remote/sideIdleReleased") {
+    // 与 conversation-pane.js 共用 session-model 的单一分流规则：仅临时侧边写入过期终态，
+    // 持久侧边（ephemeral === false）仅更新为 notLoaded 并标 stale，切回仍可恢复对话。
+    const result = applySideIdleReleasedToThread(store.thread?.id === threadId ? store.thread : null, params, store.ephemeral);
+    if (store.thread?.id === threadId && result.nextThread) {
+      store.thread = result.nextThread;
+    }
+    store.ephemeral = result.ephemeral;
+    store.active = false;
+    store.syncState = "stale";
+    return true;
+  }
+  if (method === "remote/resync") {
     store.syncState = "stale";
     return true;
   }
@@ -305,6 +323,8 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
       const next = { ...store.thread };
       if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
       if (typeof params.permissionMode === "string") next.permissionMode = params.permissionMode;
+      if (typeof params.model === "string" && params.model) next.model = params.model;
+      if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
       if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
         next.nativeCapabilities = { ...(next.nativeCapabilities || {}), ...params.nativeCapabilities };
         next.capabilities = {
@@ -343,7 +363,8 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
         next.passiveStartedAtMs = null;
       }
       if (becomingIdle && params.passiveSettled === true) {
-        next.hasUnreadTurn = true;
+        const markUnread = typeof unread === "boolean" ? unread : true;
+        if (markUnread) next.hasUnreadTurn = true;
       }
       if (["active", "inProgress", "running", "idle", "completed", "failed", "interrupted", "waiting", "pending"].includes(statusType)) {
         const { attentionState: _attention, ...priority } = next.priority || {};
@@ -455,16 +476,18 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, { nativeErr
         };
       } else {
         const outcome = normalizeBackgroundOutcome(turn);
+        const markUnread = typeof unread === "boolean" ? unread : true;
         store.thread = {
           ...store.thread,
           status: turn.status,
           passiveActiveTurnId: null,
           passiveStartedAtMs: null,
           lastTurnOutcome: outcome,
+          ...(typeof unread === "boolean" && store.thread.viewKind === "side" ? { hasUnreadTurn: unread } : {}),
           priority: {
             ...(store.thread.priority || {}),
             active: false,
-            attentionState: outcome?.status === "failed" ? "error" : "unread"
+            attentionState: outcome?.status === "failed" ? "error" : (markUnread ? "unread" : "idle")
           }
         };
       }

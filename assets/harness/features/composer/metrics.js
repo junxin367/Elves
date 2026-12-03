@@ -20,7 +20,7 @@ export let contextUsageTip = null;
 let contextUsageHover = null;
 export let composerMetricsState = null;
 export function setComposerMetricsState(value) { return composerMetricsState = value; }
-function composerMetricsNumber(value) {
+export function composerMetricsNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
 }
 export function composerMetricsHasTurn(value) {
@@ -71,10 +71,10 @@ export function normalizeComposerMetrics(value, previous = null) {
   return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
 }
 // 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
-function composerMetricsCompact(value) {
+export function composerMetricsCompact(value) {
   return formatTokenCount(value);
 }
-function composerMetricsDuration(value) {
+export function composerMetricsDuration(value) {
   return formatDurationMs(value);
 }
 export function composerMetricsCacheCountdown(value, now = Date.now()) {
@@ -189,7 +189,6 @@ export function composerMetricsContext() {
   const owner = privateInputScope(session), instanceId = activeInstanceId();
   if (!owner || !instanceId || creating || !selectedId || thread?.id !== selectedId
       || thread.viewKind === "subagent" || thread.sideThreadClosed || pageLeaving || document.hidden
-      || document.documentElement?.dataset?.workspaceSidePanelVisible === "false"
       || session?.capabilities?.sessionMetrics !== true) return null;
   const backend = activeBackend();
   // 侧边只承认独立统计源；旧缓存及迟到的主会话统计不能填入侧边底栏。
@@ -240,7 +239,7 @@ export function composerMetricsLatestTurn(state) {
   }
   return state.latestTurn;
 }
-function composerMetricsTurnTimings(turn, source) {
+export function composerMetricsTurnTimings(turn, source) {
   const intervals = [], compactions = new Map();
   if (!Array.isArray(turn?.items) || turn.itemsComplete === false || turn.itemsNextCursor)
     return { tool: null, compaction: null };
@@ -303,7 +302,7 @@ function composerMetricsFee(value) {
   if (!composerMetricsNumber(value)) return "—";
   return value > 0 && value < .005 ? "<$0.01" : composerMetricsUsd.format(value);
 }
-function composerMetricsDetail(metrics, timings) {
+export function composerMetricsDetail(metrics, timings) {
   let billing = metrics.billing;
   if (!billing) {
     const rows = [];
@@ -502,8 +501,8 @@ export function contextUsage(info) {
   return { used, total, percent: Math.round(used / total * 100) };
 }
 // 精简用量提示，保留上次请求的统计口径及容量未知状态。
-function contextUsageText() {
-  const info = currentThreadDisplay()?.tokenUsage, usage = contextUsage(info);
+function contextUsageText(info = currentThreadDisplay()?.tokenUsage) {
+  const usage = contextUsage(info);
   if (usage) {
     return {
       value: `${tokenCount(usage.used)} / ${usage.percent}%，${tokenCount(usage.total)}`,
@@ -536,7 +535,7 @@ export function closeContextUsageTip() {
 export function fitContextUsageTip() {
   if (!contextUsageTip) return;
   const { node, trigger, point } = contextUsageTip;
-  if (!trigger.isConnected || trigger.hidden || document.documentElement.dataset.workspaceSidePanelVisible === "false") {
+  if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")) {
     closeContextUsageTip(); return;
   }
   const viewport = window.visualViewport, gap = 4, padding = 8;
@@ -564,10 +563,9 @@ export function fitContextUsageTip() {
     top + height - actual.height - padding))}px`;
   node.dataset.direction = upwards ? "up" : "down";
 }
-export function updateContextUsage() {
-  const trigger = $("#context-info");
+export function updateContextUsageFor(trigger, info) {
   if (!trigger) return;
-  const usage = contextUsage(currentThreadDisplay()?.tokenUsage), text = contextUsageText();
+  const usage = contextUsage(info), text = contextUsageText(info);
   let ring = $(".context-usage-ring", trigger);
   if (!ring) {
     ring = element("span", "context-usage-ring");
@@ -582,9 +580,26 @@ export function updateContextUsage() {
     fitContextUsageTip();
   }
 }
-function showContextUsageTip(pinned = false, point = null) {
+export function updateContextUsage() {
+  const trigger = $("#context-info"); if (!trigger) return;
+  const info = currentThreadDisplay()?.tokenUsage, usage = contextUsage(info), text = contextUsageText(info);
+  let ring = $(".context-usage-ring", trigger);
+  if (!ring) {
+    ring = element("span", "context-usage-ring");
+    ring.setAttribute("aria-hidden", "true"); trigger.append(ring);
+  }
+  ring.textContent = usage ? `${usage.percent}%` : "—";
+  ring.style.setProperty("--context-progress", `${(usage?.percent || 0) * 3.6}deg`);
+  trigger.setAttribute("aria-label", `${text.value}。${text.description}`);
+  if (contextUsageTip?.trigger === trigger) {
+    const { node } = contextUsageTip;
+    if (node.firstElementChild.textContent !== text.value) node.firstElementChild.textContent = text.value;
+    fitContextUsageTip();
+  }
+}
+function showContextUsageTip(pinned = false, point = null, triggerOverride = null, getTokenUsage = null) {
   if (typeof clearContextUsageHover === "function") clearContextUsageHover();
-  const trigger = $("#context-info");
+  const trigger = triggerOverride || $("#context-info");
   if (!trigger?.isConnected) return;
   if (contextUsageTip?.trigger === trigger) {
     clearTimeout(contextUsageTip.closeTimer);
@@ -603,7 +618,8 @@ function showContextUsageTip(pinned = false, point = null) {
   trigger.setAttribute("aria-describedby", node.id);
   if (typeof node.showPopover === "function") node.setAttribute("popover", "manual");
   document.body.append(node);
-  updateContextUsage();
+  if (triggerOverride && typeof getTokenUsage === "function") updateContextUsageFor(trigger, getTokenUsage());
+  else updateContextUsage();
   if (contextUsageTip?.node !== node) return;
   if (node.hasAttribute("popover")) node.showPopover();
   fitContextUsageTip();
@@ -617,7 +633,7 @@ function scheduleContextUsageTipClose() {
   clearTimeout(tip.closeTimer);
   tip.closeTimer = setTimeout(() => { if (contextUsageTip === tip) closeContextUsageTip(); }, 120);
 }
-function scheduleContextUsageTipOpen(trigger, point = null) {
+function scheduleContextUsageTipOpen(trigger, point = null, getTokenUsage = null) {
   if (contextUsageTip?.trigger === trigger) {
     clearTimeout(contextUsageTip.closeTimer);
     contextUsageTip.point = contextUsageTip.pinned ? null : point;
@@ -630,11 +646,39 @@ function scheduleContextUsageTipOpen(trigger, point = null) {
   pending.timer = setTimeout(() => {
     if (contextUsageHover !== pending) return;
     contextUsageHover = null;
-    if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")
-        || document.documentElement.dataset.workspaceSidePanelVisible === "false") return;
-    showContextUsageTip(false, pending.point);
+    if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")) return;
+    showContextUsageTip(false, pending.point, getTokenUsage ? trigger : null, getTokenUsage);
   }, HOVER_POPUP_DELAY_MS);
   contextUsageHover = pending;
+}
+export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null } = {}) {
+  if (!trigger) return;
+  trigger.onclick = () => {
+    if (contextUsageTip?.trigger === trigger && contextUsageTip.pinned) closeContextUsageTip();
+    else showContextUsageTip(true, null, trigger, getTokenUsage);
+  };
+  trigger.onpointerenter = event => {
+    if (event.pointerType === "mouse") scheduleContextUsageTipOpen(trigger, sideTooltipPoint(event, trigger), getTokenUsage);
+  };
+  trigger.onpointermove = event => {
+    if (contextUsageHover?.trigger === trigger && event.pointerType === "mouse") {
+      contextUsageHover.point = sideTooltipPoint(event, trigger) ?? contextUsageHover.point;
+    }
+  };
+  trigger.onpointerleave = () => {
+    clearContextUsageHover();
+    scheduleContextUsageTipClose();
+  };
+  trigger.onfocus = () => {
+    if (document.documentElement.dataset.inputModality === "keyboard") showContextUsageTip(false, null, trigger, getTokenUsage);
+  };
+  trigger.onblur = () => {
+    clearContextUsageHover();
+    if (!contextUsageTip?.pinned) scheduleContextUsageTipClose();
+  };
+  trigger.onpointerdown = event => {
+    if (event.isPrimary && event.button === 0 && prompt && document.activeElement === prompt) event.preventDefault();
+  };
 }
 export function mountContextUsage() {
   const trigger = $("#context-info");

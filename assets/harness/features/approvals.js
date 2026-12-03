@@ -34,7 +34,6 @@ import { pendingFeedbackReady } from "./composer/send-state.js";
 import { reconcileChildren } from "./messages/item-presentation.js";
 import { setMarkdown } from "./messages/media.js";
 import { approvalsAllowed, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
-import { syncWorkspaceSidePanelState } from "./session/side-panel.js";
 
 function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput }) {
   if (typeof createActionInput === "function" && typeof icon === "function") {
@@ -82,7 +81,7 @@ function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput })
   return { control: input, input };
 }
 
-function renderAsyncQuestion(card, request, requestThreadId) {
+function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   const receipt = questionReplyReceipts.get(key);
   const submissionState = receipt?.state || request.params?.submissionState;
@@ -150,7 +149,10 @@ function renderAsyncQuestion(card, request, requestThreadId) {
   actions.hidden = threadReadOnly(requestThreadId);
   const skip = createButton({
     label: "跳过", accessibleLabel: "跳过此次问答", variant: "secondary", size: "sm",
-    onClick: () => { if (!skip.disabled) void submitAsyncQuestion(requestThreadId, request, null, { skip: true }); },
+    onClick: () => {
+      if (!skip.disabled) void submitAsyncQuestion(requestThreadId, request, null,
+        target ? { skip: true, thread: target.thread, onRefresh: target.onRefresh, onReload: target.onReload } : { skip: true });
+    },
   });
   const submit = createButton({ label: "提交回答", accessibleLabel: "提交问答选择", variant: "primary", size: "sm", type: "submit" });
   actions.append(skip, submit);
@@ -173,40 +175,60 @@ function renderAsyncQuestion(card, request, requestThreadId) {
     event.preventDefault();
     if (submit.disabled) return;
     void submitAsyncQuestion(requestThreadId, request, Object.fromEntries(fields.map(question =>
-      [question.id, { answers: [draft.get(question.id).trim()] }])));
+      [question.id, { answers: [draft.get(question.id).trim()] }])),
+      target ? { thread: target.thread, onRefresh: target.onRefresh, onReload: target.onReload } : undefined);
   };
   update(); footer.append(status, actions); form.append(footer); card.append(form);
 }
 
 export function renderApprovals() {
-  // 用户要求请求出现和处理完成时同步主侧栏与侧边标签，不能仅刷新审批卡片或等待执行状态变化。
-  syncWorkspaceSidePanelState();
-  const root = $("#approval-area"); if (!root) return;
-  const requests = thread?.requests || [];
-  const signature = JSON.stringify([session?.device.id, thread?.id, requests, threadReadOnly(), approvalsAllowed(), connected,
-    thread?.id ? [blockingRequestState(thread.id).epoch, blockingRequestState(thread.id).sourceVersion] : null,
-    [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === thread?.id)
+  const target = arguments[0] || null;
+  const custom = !!(target && target.root);
+  const root = custom ? target.root : $("#approval-area"); if (!root) return;
+  const activeThread = custom ? target.thread : thread;
+  const activeThreadId = activeThread?.id || null;
+  const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
+  const requests = activeThread?.requests || [];
+  const signature = JSON.stringify([session?.device.id, activeThreadId, requests, readOnly, approvalsAllowed(), connected,
+    activeThreadId ? [blockingRequestState(activeThreadId).epoch, blockingRequestState(activeThreadId).sourceVersion] : null,
+    [...approvalReplies].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)]),
-    [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === thread?.id)
+    [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
-  if (signature === approvalSignature) return;
-  const hadSignature = approvalSignature !== null;
-  setApprovalSignature(signature);
-  // 切换普通无审批会话时 thread?.id 会先置空再变为新会话；仅当待处理请求归属或内容实际变化（或首次渲染）时
-  // 才同步主侧栏，避免单次切换会话额外触发两次无意义的侧栏重绘。
-  const sidebarRequestsSignature = JSON.stringify([session?.device.id, requests.length ? thread?.id : null, requests]);
-  const sidebarNeedsUpdate = !hadSignature || root._approvalSidebarSignature !== sidebarRequestsSignature;
-  root._approvalSidebarSignature = sidebarRequestsSignature;
-  // AGY 表单出现和消失时立即更新引导按钮，不能等下一条队列或正文事件才禁用/恢复。
-  if (thread?.backend === "antigravity") renderQueueArea();
-  if (sidebarNeedsUpdate) renderSidebar();
+  const prevSig = custom ? (root._paneApprovalSignature ?? null) : approvalSignature;
+  if (signature === prevSig) return;
+  const hadSignature = prevSig !== null;
+  if (custom) root._paneApprovalSignature = signature;
+  else {
+    setApprovalSignature(signature);
+    // 切换普通无审批会话时 thread?.id 会先置空再变为新会话；仅当待处理请求归属或内容实际变化（或首次渲染）时
+    // 才同步主侧栏，避免单次切换会话额外触发两次无意义的侧栏重绘。
+    const sidebarRequestsSignature = JSON.stringify([session?.device.id, requests.length ? activeThreadId : null, requests]);
+    const sidebarNeedsUpdate = !hadSignature || root._approvalSidebarSignature !== sidebarRequestsSignature;
+    root._approvalSidebarSignature = sidebarRequestsSignature;
+    // AGY 表单出现和消失时立即更新引导按钮，不能等下一条队列或正文事件才禁用/恢复。
+    if (activeThread?.backend === "antigravity") renderQueueArea();
+    if (sidebarNeedsUpdate) renderSidebar();
+  }
+  if (custom) {
+    if (typeof renderApprovalCards === "function") renderApprovalCards(root, activeThread, target);
+    return;
+  }
   approvalResizeObserver?.disconnect(); setApprovalResizeObserver(null);
+  renderApprovalCards(root, activeThread, null);
+}
+
+function renderApprovalCards(root, activeThread, target = null) {
+  const custom = !!(target && target.root);
+  const activeThreadId = activeThread?.id || null;
+  const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
+  const requests = activeThread?.requests || [];
   const previousCards = new Map([...root.children].filter(card => card.remoteRequestSignature)
     .map(card => [card.remoteRequestSignature, card]));
   const cards = [];
-  const draftKeys = new Set(requests.map(request => blockingApprovalDraftKey(thread.id, request)));
+  const draftKeys = new Set(activeThreadId ? requests.map(request => blockingApprovalDraftKey(activeThreadId, request)) : []);
   for (const [key, record] of approvalDrafts) {
-    if (record.deviceId === session?.device.id && record.threadId === thread?.id && !draftKeys.has(key))
+    if (record.deviceId === session?.device.id && record.threadId === activeThreadId && !draftKeys.has(key))
       approvalDrafts.delete(key);
   }
   root.classList.toggle("multiple-requests", requests.length > 1);
@@ -219,17 +241,18 @@ export function renderApprovals() {
     cards.push(summary);
   }
   for (const [index, request] of requests.entries()) {
-    const requestThreadId = thread.id;
+    const requestThreadId = activeThread.id;
     const asyncQuestion = request.method === "remote/requestUserInputAsync";
     const questionKey = asyncQuestion ? JSON.stringify([session.device.id, requestThreadId, request.id]) : null;
     const requestSignature = JSON.stringify([blockingApprovalIdentity(requestThreadId, request),
       request.params?.nativeQuestion ? request.params.questions?.map(question => question.multiSelect === true) : null,
-      threadReadOnly(), approvalsAllowed(), connected,
+      readOnly, approvalsAllowed(), connected,
       asyncQuestion ? [questionReplyReceipts.get(questionKey)?.state,
         pendingFeedbackReady(questionReplyReceipts.get(questionKey))] : null]);
     const previous = previousCards.get(requestSignature);
     if (previous) {
-      if (!asyncQuestion) updateBlockingApprovalControls(previous, approvalReplyKey(requestThreadId, request));
+      if (!asyncQuestion) updateBlockingApprovalControls(previous, approvalReplyKey(requestThreadId, request),
+        custom ? { onReload: target.onReload } : undefined);
       previous.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
       cards.push(previous); continue;
     }
@@ -237,7 +260,7 @@ export function renderApprovals() {
     const card = element("section", `approval-card${questionCard ? " question-card" : ""}`);
     card.remoteRequestSignature = requestSignature;
     card.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
-    if (asyncQuestion) { renderAsyncQuestion(card, request, requestThreadId); cards.push(card); continue; }
+    if (asyncQuestion) { renderAsyncQuestion(card, request, requestThreadId, custom ? target : null); cards.push(card); continue; }
     const toolApproval = request.method === "mcpServer/elicitation/request" ? mcpToolApprovalPresentation(request.params) : null;
     const nativeDialog = request.params?.nativeDialog;
     if (nativeDialog) {
@@ -265,7 +288,10 @@ export function renderApprovals() {
     else if (request.method === "item/commandExecution/requestApproval") renderCommandApproval(card, request.params);
     else if (request.method === "item/tool/requestUserInput") {
       // 用户确认三实例问答统一去噪：不再渲染裸露 RPC 方法名或英文计数模板，统一使用标题 + 题数角标 + 可选正文说明。
-      const brand = isClaude() ? "Claude" : isAntigravity() ? "Antigravity" : "Codex";
+      const isCustomTarget = typeof custom !== "undefined" && custom;
+      const targetIsClaude = isCustomTarget ? activeThread?.backend === "claude" : isClaude();
+      const targetIsAgy = isCustomTarget ? activeThread?.backend === "antigravity" : isAntigravity();
+      const brand = targetIsClaude ? "Claude" : targetIsAgy ? "Antigravity" : "Codex";
       const count = effectiveQuestionCount(request.params?.questions, request.params?.nativeForm === true);
       appendQuestionHeader(card, `${brand} 需要你回答`, count, questionLeadText(request.params, request.method));
     } else {
@@ -273,13 +299,16 @@ export function renderApprovals() {
       const description = request.params?.command || request.params?.reason || request.params?.message || request.method;
       card.append(element("pre", "approval-description", typeof description === "string" ? description : JSON.stringify(description, null, 2)));
     }
-    if (threadReadOnly() || !approvalsAllowed()) {
+    if (readOnly || !approvalsAllowed()) {
       card.append(element("small", "muted", questionCard ? "此设备没有问答回复权限，请使用有权限的远程设备处理。" : "此设备没有远程审批权限。"));
       cards.push(card); continue;
     }
     const nativeQuestionSubmitted = request.params?.nativeQuestion?.state === "submitted";
     const requestIdentity = blockingApprovalIdentity(requestThreadId, request);
-    const reply = (action, value) => submitBlockingRequest(requestThreadId, request, action, value, requestIdentity);
+    const reply = (action, value) => submitBlockingRequest(
+      requestThreadId, request, action, value, requestIdentity,
+      custom ? { thread: activeThread, onRefresh: target.onRefresh, onReload: target.onReload } : null
+    );
     const actions = element("div", questionCard ? "approval-actions question-actions" : "approval-actions");
     if (nativeDialog) {
       // 仅使用原生确认框提供的两项决策；未知弹窗和已提交确认不提供猜测按键或重复提交。
@@ -328,7 +357,7 @@ export function renderApprovals() {
             const deviceId = session?.device.id;
             if (!await confirmAction("关闭终端回退菜单",
               "将取消原版终端里打开的回退菜单，不会回退任何内容。如果终端那边有人正在操作，会被打断。", "关闭菜单")) return;
-            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed()) return;
             void reply("approve", { decision: "decline" });
           },
         }));
@@ -342,7 +371,7 @@ export function renderApprovals() {
           onClick: async () => {
             const deviceId = session?.device.id;
             if (decision === "acceptForSession" && !await confirmAction("本会话允许", "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。", "允许本会话")) return;
-            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly() || !approvalsAllowed()) return;
+            if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed()) return;
             void reply("approve", { decision });
           },
         }));
@@ -437,7 +466,7 @@ export function renderApprovals() {
             onClick: () => {
               if (question.multiSelect) {
                 selected.has(optionValue) ? selected.delete(optionValue) : selected.add(optionValue);
-              } else if (selected.has(optionValue) && !isClaude()) {
+              } else if (selected.has(optionValue) && !((typeof custom !== "undefined" && custom) ? activeThread?.backend === "claude" : isClaude())) {
                 // AGY 选项提问与 Codex 同步问答允许再次点击已选项取消选择，避免误选后只能去输入栏删改。
                 selected.clear();
               } else {
@@ -505,8 +534,9 @@ export function renderApprovals() {
       actions.append(createButton({
         label: "提交回答", accessibleLabel: "提交所有问题的回答", variant: "primary", size: "sm",
         onClick: () => {
+          const targetIsClaude = (typeof custom !== "undefined" && custom) ? activeThread?.backend === "claude" : isClaude();
           const values = fields.map(([id, getAnswer, question]) => [id, getAnswer(), question]);
-          if (values.some(([, answer, question]) => (isClaude() || question.optionsOnly) && !String(answer || "").trim())) {
+          if (values.some(([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim())) {
             notice("请回答所有问题", true); return;
           }
           return reply("answer", {
@@ -579,12 +609,17 @@ export function renderApprovals() {
       }
       if (!questionCard && !connected) card.append(element("small", "muted", "连接恢复后可以处理此请求。"));
     }
-    updateBlockingApprovalControls(card, approvalReplyKey(requestThreadId, request));
+    updateBlockingApprovalControls(card, approvalReplyKey(requestThreadId, request),
+      custom ? { onReload: target.onReload } : undefined);
     cards.push(card);
   }
   const scrollTop = root.scrollTop;
   reconcileChildren(root, cards);
   root.scrollTop = scrollTop;
   observeApprovalCommands(root);
-  fitApprovalArea();
+  if (!custom) {
+    fitApprovalArea();
+  } else {
+    target.onFit?.();
+  }
 }

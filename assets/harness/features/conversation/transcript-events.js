@@ -8,26 +8,29 @@ export const transcriptEvents = new Map();
 // 后台任务的原生续跑由所属适配器确认；旧 Claude 原始通知不是续跑凭证，两者只随所属轮次恢复。
 export const transcriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction",
   "backgroundTaskContinuation", "claudeTaskNotification", "claudeLocalCommand", "claudeNotice"]);
-export function replaceTranscriptEvents(entries, readVersion = null) {
+export function replaceTranscriptEvents(entries, readVersion = null, {
+  targetMap = transcriptEvents,
+  versionsMap = itemVersions
+} = {}) {
   // 用户要求切回/刷新不丢压缩记录；读取开始后收到的事件比这次快照新，不能被空列表清掉。
-  const live = Number.isFinite(readVersion) ? [...transcriptEvents.entries()]
-    .filter(([key]) => (itemVersions.get(key) || 0) > readVersion).map(([, entry]) => entry) : [];
-  const retained = new Map(transcriptEvents);
-  transcriptEvents.clear();
+  const live = Number.isFinite(readVersion) ? [...targetMap.entries()]
+    .filter(([key]) => (versionsMap?.get(key) || 0) > readVersion).map(([, entry]) => entry) : [];
+  const retained = new Map(targetMap);
+  targetMap.clear();
   for (const entry of entries || []) {
     const item = entry?.item;
     if (typeof entry?.turnId !== "string" || typeof item?.id !== "string"
         || !transcriptEventTypes.has(item.type) || item.type === "claudeTaskNotification"
         || item.type === "backgroundTaskContinuation") continue;
     const key = `${entry.turnId}:${item.id}`;
-    transcriptEvents.set(key, {
+    targetMap.set(key, {
       turnId: entry.turnId,
       // 切换会话已清空映射；这里只升级新快照中仍存在的同一条目，不复活已回退的压缩。
       item: item.type === "contextCompaction" && retained.has(key) ? mergeItemProjection(retained.get(key).item, item) : item,
       beforeItemId: typeof entry.beforeItemId === "string" ? entry.beforeItemId : null
     });
   }
-  mergeTranscriptEvents(live);
+  mergeTranscriptEvents(live, targetMap);
 }
 export function mergeTranscriptEventEntry(targetMap, entry) {
   const item = entry?.item;
@@ -44,8 +47,8 @@ export function mergeTranscriptEventEntry(targetMap, entry) {
   });
   return true;
 }
-export function mergeTranscriptEvents(entries) {
-  for (const entry of entries || []) mergeTranscriptEventEntry(transcriptEvents, entry);
+export function mergeTranscriptEvents(entries, targetMap = transcriptEvents) {
+  for (const entry of entries || []) mergeTranscriptEventEntry(targetMap, entry);
 }
 export function compactionAfterTurn(item, items, index) {
   // 用户要求 Claude 起止位置一致：只有原生确认在轮次结束后开始，才放到该轮附属卡片之后。

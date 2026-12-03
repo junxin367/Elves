@@ -13,7 +13,12 @@ import { selectedGoal, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
-function createPromptEditHistory(prompt, getScope, now = () => Date.now()) {
+function createPromptEditHistory(prompt, getScope, now = () => Date.now(), editorState = null) {
+  const getSkills = () => editorState ? editorState.getSelectedSkills() : selectedSkills;
+  const setSkills = value => editorState ? editorState.setSelectedSkills(value) : setSelectedSkills(value);
+  const getGoal = () => editorState ? editorState.getSelectedGoal() : selectedGoal;
+  const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
+  const onInput = (event, options) => editorState?.onInput ? editorState.onInput(event, options) : handlePromptInput(event, options);
   // 用户要求 Ctrl+Z 撤销编辑内容：DOM 重绘不能依赖浏览器原生历史；只记录文字、Skill、目标与光标，不回滚附件或已发送消息。
   // 每个草稿独立保留最多 100 次编辑、约 4MiB 快照；连续输入在 1 秒内合并，粘贴、换行、选区替换与输入法提交各自独立。
   const entries = [], limit = 100, memoryLimit = 4 * 1024 * 1024;
@@ -21,10 +26,11 @@ function createPromptEditHistory(prompt, getScope, now = () => Date.now()) {
   let composing = false, applying = false, generation = 0, bytes = 0, canGroup = false;
   const capture = () => {
     const selection = promptSelection(prompt);
-    const skills = selectedSkills.map(skill => ({ ...skill }));
+    const skills = getSkills().map(skill => ({ ...skill }));
+    const goalMode = !!getGoal();
     return {
-      text: promptPlainText(prompt), skills, goalMode: !!selectedGoal,
-      signature: JSON.stringify([skills.map(skill => [skillIdentity(skill), skill._offset ?? 0]), !!selectedGoal]),
+      text: promptPlainText(prompt), skills, goalMode,
+      signature: JSON.stringify([skills.map(skill => [skillIdentity(skill), skill._offset ?? 0]), goalMode]),
       selection: { ...selection, startTokens: new Set(selection.startTokens || []), endTokens: new Set(selection.endTokens || []) },
       scrollTop: prompt.scrollTop || 0, scrollLeft: prompt.scrollLeft || 0
     };
@@ -90,14 +96,14 @@ function createPromptEditHistory(prompt, getScope, now = () => Date.now()) {
     index += direction;
     applying = true; pending = null; scheduled = false; canGroup = false; ++generation;
     try {
-      setSelectedSkills(snapshot.skills.map(skill => ({ ...skill })));
+      setSkills(snapshot.skills.map(skill => ({ ...skill })));
       // 恢复目标标签时使用当前/新草稿标识，不复活旧请求的目标标识而让迟到回执清空新输入。
-      setSelectedGoal(snapshot.goalMode ? selectedGoal || randomId() : null);
+      setGoal(snapshot.goalMode ? getGoal() || randomId() : null);
       writePromptContent(prompt, snapshot.text);
       prompt.focus({ preventScroll: true });
       setPromptSelection(prompt, snapshot.selection.start, snapshot.selection.end, snapshot.selection);
       prompt.scrollTop = snapshot.scrollTop; prompt.scrollLeft = snapshot.scrollLeft;
-      handlePromptInput({ inputType: direction < 0 ? "historyUndo" : "historyRedo" }, { preserveCanonical: true });
+      onInput({ inputType: direction < 0 ? "historyUndo" : "historyRedo" }, { preserveCanonical: true });
       current = capture();
     } finally { applying = false; }
     return true;
@@ -109,13 +115,15 @@ function createPromptEditHistory(prompt, getScope, now = () => Date.now()) {
     get composing() { return composing; }
   };
 }
-export function configurePromptEditor(prompt) {
+export function configurePromptEditor(prompt, editorState = null) {
+  if (editorState) prompt._editorState = editorState;
+  const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
   Object.defineProperties(prompt, {
     value: {
       configurable: true,
       get: () => promptPlainText(prompt),
       set: value => {
-        setSelectedGoal(null);
+        setGoal(null);
         writePromptContent(prompt, String(value ?? ""), [], false);
         // 载入其他草稿或发送后清空均建立新基线，不能用撤销找回上一会话或已发送的内容。
         prompt.editHistory?.reset();
@@ -145,9 +153,14 @@ export function configurePromptEditor(prompt) {
   });
   prompt.setRangeText = (replacement, start = prompt.selectionStart, end = prompt.selectionEnd, mode = "preserve") =>
     replacePromptRange(prompt, replacement, start, end, mode);
-  prompt.editHistory = createPromptEditHistory(prompt, () => JSON.stringify([
-    privateInputScope(session), draftKey(), editingQueuedMessage?.editId || null
-  ]));
+  prompt.editHistory = createPromptEditHistory(
+    prompt,
+    editorState?.getScope || (() => JSON.stringify([
+      privateInputScope(session), draftKey(), editingQueuedMessage?.editId || null
+    ])),
+    undefined,
+    editorState
+  );
   prompt.placeholder = prompt.dataset.placeholder;
   prompt.disabled = false;
 }

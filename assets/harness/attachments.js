@@ -34,15 +34,6 @@ const remoteVideoPattern = /^\/api\/videos\/[a-f0-9]{64}$/u;
 const MEDIA_RECOVERY_TIMEOUT_MS = 15_000;
 const VIDEO_PREVIEW_LOADING_DELAY_MS = 180;
 
-export function requestWorkspaceMediaPreview(resource) {
-  if (document.documentElement.dataset.workspaceSidePanel !== "true" || window.parent === window) return false;
-  // 用户要求 PC 标签中的资源在整个页面预览；只转交当前可见侧边页，手机整页及主会话仍走原入口。
-  // 仅传资源身份，由主页面沿用既有图片/视频校验与加载，不传 DOM、任意地址或新的文件读取权限。
-  if (document.documentElement.dataset.workspaceSidePanelVisible !== "false")
-    window.parent.postMessage({ ...resource, type: "codex-elves-workspace-media-preview" }, location.origin);
-  return true;
-}
-
 function loadVideoPoster(image, path, loaded = () => {}) {
   if (image.posterRecovery?.path === path) return;
   image.posterRecovery?.dispose();
@@ -232,18 +223,23 @@ export function closeActiveMediaPreviews() {
   for (const dialog of openDialogs) dialog.close?.();
 }
 
+let videoPreviewObserver = null;
+export function setVideoPreviewObserver(observer) {
+  videoPreviewObserver = typeof observer === "function" ? observer : null;
+}
+
 export function openVideoPreview(trigger, source, poster, name, prepareAccess = () => {}, fileAccess = null) {
   const validStagedVideo = /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u.test(source || "")
     && poster === `${source}/poster`;
   // 工作区视频有独立的项目/设备授权；编辑区暂存视频走 /api/input-files/<uuid>/<index>/video（按 device.id 隔离）。
   if (fileAccess ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || (poster != null && poster !== `${source}/poster`)
     : (!remoteVideoPattern.test(source) && !validStagedVideo) || poster !== `${source}/poster`) return;
-  if (!fileAccess && requestWorkspaceMediaPreview({ kind: "video", source, poster, name })) return;
   const sourceRoutes = () => fileAccess ? [source] : remoteMediaCandidates(source);
   prepareAccess();
   closeActiveMediaPreviews();
   const dialog = document.createElement("dialog");
   dialog.id = "video-preview-dialog";
+  videoPreviewObserver?.(trigger, dialog);
   dialog.className = "image-preview-dialog video-preview-dialog";
   dialog.setAttribute("aria-label", `视频预览：${name}`);
   const panel = document.createElement("div");
@@ -1423,6 +1419,16 @@ export function mountComposerAttachments({
 } = {}) {
   if (!(form instanceof HTMLElement) || !(prompt instanceof HTMLElement))
     throw new Error("图片附件组件缺少编辑框");
+  // 重建主工作区前强制重置模块级附件状态并中止在途上传，防止前一次已登出授权的私有附件泄露或串写新草稿。
+  attachmentVersion += 1;
+  localInputUpload?.abort();
+  localInputUpload = null;
+  readingFiles = false;
+  attachments = [];
+  disabled = false;
+  locked = false;
+  remoteRemovalAllowed = false;
+  stagedImageConversion = { version: -1, converting: false, note: "" };
   composerPrompt = prompt;
   changeListener = typeof onChange === "function" ? onChange : () => {};
   showNotice = typeof notice === "function" ? notice : () => {};
@@ -1940,7 +1946,8 @@ export function setComposerAttachmentsDisabled(value) {
   }
 }
 
-export function clearComposerAttachments() {
+export function clearComposerAttachments({ resetDisabled = false } = {}) {
+  if (resetDisabled) disabled = false;
   setComposerAttachments([]);
 }
 
@@ -2041,4 +2048,660 @@ export function renderMessageFileAttachment(content, previous = null) {
   name.textContent = content.name;
   root.append(name);
   return root;
+}
+
+// 多实例输入区附件控制器（供同文档可写侧边会话面板复用）：
+// 复用模块内全部校验、图片解码、流式暂存、视频封面与桌面原生桥接逻辑，状态与 DOM 完全按面板隔离。
+export function createComposerAttachmentsController({
+  form, prompt, onChange, notice, onPreview, allowDesktopImages, canReadDesktopImages,
+  allowUnifiedStagedInputs, allowStagedVideoPreview, allowFileInputs, prepareAccess
+} = {}) {
+  if (!(form instanceof HTMLElement) || !(prompt instanceof HTMLElement))
+    throw new Error("图片附件组件缺少编辑框");
+  let list = [];
+  let isDisabled = false, isLocked = false, isRemoteRemovalAllowed = false, isReading = false;
+  let versionCounter = 0, pasteShortcutCounter = 0;
+  let conversion = { version: -1, converting: false, note: "" };
+  let uploadController = null;
+  const renderedNodes = new Map();
+  let renderedOrder = [];
+  const notifyChange = typeof onChange === "function" ? onChange : () => {};
+  const reportNotice = typeof notice === "function" ? notice : () => {};
+  const openPreview = typeof onPreview === "function" ? onPreview : () => {};
+  const allowDesktop = typeof allowDesktopImages === "function" ? allowDesktopImages : () => false;
+  const canReadDesktop = typeof canReadDesktopImages === "function" ? canReadDesktopImages : () => false;
+  const allowUnified = typeof allowUnifiedStagedInputs === "function" ? allowUnifiedStagedInputs : () => false;
+  const allowVideoPreview = typeof allowStagedVideoPreview === "function" ? allowStagedVideoPreview : () => false;
+  const allowFiles = typeof allowFileInputs === "function" ? allowFileInputs : () => true;
+  const prepMedia = typeof prepareAccess === "function" ? prepareAccess : () => {};
+
+  const isUnified = () => allowUnified();
+  const isStagedSupported = () => isUnified() || desktopStagedInputsSupported();
+  const uploadEndpoint = () => isUnified() ? "/api/input-files" : "/api/desktop/input-files";
+  const canStageImages = () => isUnified() || allowDesktop();
+  const isVideo = entry => entry?.kind === "file" && !!entry.staged && allowVideoPreview()
+    && typeof stagedVideoUrl === "function" && !!stagedVideoUrl(entry);
+
+  const root = document.createElement("div");
+  root.className = "composer-attachments";
+  root.setAttribute("aria-label", "待发送附件");
+  root.hidden = true;
+  prompt.before(root);
+
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = (globalThis.window?.ElvesAndroid || globalThis.window?.CodexElvesAndroid) ? "image/*"
+    : "image/*,.apng,.jfif,.jpe,.avif,.bmp,.svg,.ico,.cur";
+  input.multiple = true;
+  input.hidden = true;
+  input.setAttribute("aria-hidden", "true");
+  input.onchange = event => void addImageFiles([...(event.target.files || [])]);
+  form.append(input);
+
+  async function stageOrReadImage(file, staged, signal) {
+    if (!staged || !(file instanceof Blob) || !file.size) return readImageFile(file);
+    const declared = canonicalImageMime(file.type);
+    let mime = detectImageMime(new Uint8Array(await file.slice(0, 256).arrayBuffer()));
+    if (!mime && (declared === "image/svg+xml" || /\.svg$/iu.test(file.name || ""))) mime = "image/svg+xml";
+    if ((supportedMimes.has(declared) || convertibleMimes.has(declared)) && declared !== mime)
+      throw new Error("图片扩展类型与实际内容不一致");
+    let uploadBlob = file;
+    if (!supportedMimes.has(mime)) {
+      if (!isUnified() || !convertibleMimes.has(mime)) return readImageFile(file);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const sourceBlob = new Blob([bytes], { type: mime });
+      if (mime === "image/svg+xml") await validateSvgBytes(bytes, sourceBlob, 4 * 1024 * 1024);
+      const converted = await convertInputImage(sourceBlob, { enforceInlineLimit: false });
+      uploadBlob = converted.blob;
+      mime = "image/png";
+    }
+    const ext = desktopRasterExtensions[mime];
+    let name = attachmentName(file.name, `图片.${ext}`);
+    if (!new RegExp(`\\.${ext === "jpg" ? "(?:jpe?g)" : ext}$`, "iu").test(name))
+      name = `${name.replace(/\.[^.]+$/u, "")}.${ext}`;
+    const [reference] = await stageTransferredInputs(
+      [{ kind: "file", name, size: uploadBlob.size, files: [{ path: name, size: uploadBlob.size }], directories: [] }],
+      [uploadBlob], signal, { endpoint: uploadEndpoint() }
+    );
+    return verifyStagedImage(reference, mime, signal);
+  }
+
+  async function verifyStagedImage(reference, mime, signal) {
+    const entry = { kind: "staged-image", name: reference.name, size: reference.size, mime, staged: reference.staged };
+    let url = stagedImageUrl(entry);
+    if (!url) throw new Error("暂存图片回执不完整，请重新添加");
+    let response = await fetch(url, { method: "HEAD", signal, cache: "no-store", redirect: "error", credentials: "same-origin" });
+    if (response.status === 404 && !isUnified() && allowDesktop()) {
+      entry.legacyDesktop = true;
+      url = stagedImageUrl(entry);
+      response = await fetch(url, { method: "HEAD", signal, cache: "no-store", redirect: "error", credentials: "same-origin" });
+    }
+    if (!response.ok || response.headers.get("Content-Type") !== mime)
+      throw new Error("暂存图片无法读取、格式不一致或尺寸过大");
+    return entry;
+  }
+
+  function validateBatch(inputs, images) {
+    const { localFiles, rootCount, entryCount } = countFileAttachmentEntries(list, inputs);
+    if (rootCount > 16) throw new Error("每条消息最多添加 16 个文件或文件夹");
+    if (entryCount > 512) throw new Error("每条消息最多包含 512 个文件和目录项");
+    validateLocalInputs(localFiles, { allowStaged: localFiles.some(entry => entry.staged) && isStagedSupported() });
+    if (list.filter(entry => !isFileAttachment(entry)).length + images.length > MAX_IMAGE_COUNT)
+      throw new Error(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`);
+    const total = [...list, ...images].reduce((sum, entry) => sum + (entry.kind === "inline" ? entry.size : 0), 0);
+    if (total > MAX_TOTAL_BYTES) throw new Error("图片总大小不能超过 12 MiB");
+  }
+
+  function makeRemoveBtn(item, entry) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "composer-attachment-remove";
+    const label = isFileAttachment(entry)
+      ? (["folder", "remote-folder"].includes(entry.kind) ? "文件夹" : isVideo(entry) ? "视频" : "文件")
+      : "图片";
+    remove.setAttribute("aria-label", `移除${label} ${entry.name}`);
+    remove.title = `移除${label}`;
+    remove.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+    remove.disabled = isDisabled || isReading;
+    remove.onclick = () => {
+      const current = item._attachmentEntry;
+      if (!current || isDisabled || isReading || isLocked && !(isRemoteRemovalAllowed && current.kind === "remote")) return;
+      const idx = list.indexOf(current);
+      if (idx < 0) return;
+      list.splice(idx, 1);
+      conversion = list.some(value => value.kind === "staged-image")
+        ? { version: -1, converting: false, note: "" }
+        : { version: versionCounter, converting: false, note: "" };
+      render();
+      notifyChange();
+    };
+    return remove;
+  }
+
+  function buildNode(entry) {
+    const item = document.createElement("figure");
+    item.className = "composer-attachment";
+    item._attachmentEntry = entry;
+    if (isVideo(entry)) {
+      item.classList.add("composer-local-attachment", "composer-video-attachment");
+      const videoUrl = stagedVideoUrl(entry);
+      const posterUrl = stagedVideoPosterUrl(entry);
+      const poster = document.createElement("img");
+      poster.className = "composer-attachment-image composer-video-poster";
+      poster.alt = entry.name;
+      poster.decoding = "async";
+      loadVideoPoster(poster, posterUrl);
+      const badge = document.createElement("span");
+      badge.className = "composer-video-play-badge";
+      badge.setAttribute("aria-hidden", "true");
+      badge.innerHTML = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.5 3.8v8.4L12.2 8 5.5 3.8z"/></svg>';
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "composer-attachment-preview composer-video-preview-trigger";
+      preview.setAttribute("aria-label", `预览视频 ${entry.name}`);
+      preview.setAttribute("aria-haspopup", "dialog");
+      preview.title = `预览视频 ${entry.name}`;
+      preview.onclick = () => openVideoPreview(preview, videoUrl, posterUrl, entry.name, prepMedia);
+      preview.append(poster, badge);
+      const caption = document.createElement("figcaption");
+      caption.textContent = entry.name; caption.title = entry.name;
+      item.append(preview, caption);
+    } else if (isFileAttachment(entry)) {
+      item.classList.add("composer-local-attachment");
+      const preview = document.createElement("span");
+      preview.className = "composer-attachment-preview composer-local-attachment-icon";
+      const folder = ["folder", "remote-folder"].includes(entry.kind);
+      preview.title = `${folder ? "文件夹" : "文件"}：${entry.name}`;
+      preview.setAttribute("aria-label", preview.title);
+      preview.append(icon(folder ? "folderClosed" : "document"));
+      const caption = document.createElement("figcaption");
+      caption.textContent = entry.name; caption.title = entry.name;
+      item.append(preview, caption);
+    } else {
+      const image = document.createElement("img");
+      image.className = "composer-attachment-image";
+      loadAttachmentThumbnail(image, entry.kind === "inline" ? entry.dataUrl
+        : entry.kind === "staged-image" ? stagedImageUrl(entry) : entry.url, entry.mime);
+      image.alt = entry.name;
+      image.title = entry.name;
+      image.decoding = "async";
+      const preview = document.createElement("button");
+      preview.type = "button";
+      preview.className = "composer-attachment-preview";
+      preview.setAttribute("aria-label", `查看图片 ${entry.name}`);
+      preview.setAttribute("aria-haspopup", "dialog");
+      preview.title = `查看图片 ${entry.name}`;
+      preview.onclick = () => openPreview(preview, image);
+      bindImageContextMenu(preview, image);
+      preview.append(image);
+      const caption = document.createElement("figcaption");
+      caption.textContent = entry.name;
+      item.append(preview, caption);
+    }
+    return item;
+  }
+
+  function render() {
+    if (!list.length) {
+      if (renderedOrder.length || root.children?.length) {
+        for (const item of renderedNodes.values()) disposeAttachmentNode(item);
+        renderedNodes.clear();
+        renderedOrder = [];
+        root.replaceChildren();
+      }
+      root.hidden = true;
+      root.classList.toggle("attachments-locked", isLocked);
+      input.disabled = isDisabled || isLocked || isReading;
+      return;
+    }
+    const nextKeys = [], nextNodes = [], seen = new Set();
+    for (const entry of list) {
+      let key = entry.kind === "staged-image" && entry.staged
+        ? `staged-image:${entry.staged.id}:${entry.staged.index}:${entry.legacyDesktop === true ? "legacy" : "unified"}`
+        : entry.kind === "remote" ? `remote:${entry.source || entry.url}`
+        : isLocalInput(entry) && entry.staged
+          ? `staged-${entry.kind}:${entry.staged.id}:${entry.staged.index}:${isVideo(entry) ? "video" : "file"}`
+        : isQueuedFile(entry) ? `queued-${entry.kind}:${entry.source}`
+        : `entry:${attachmentStableId(entry)}`;
+      if (seen.has(key)) key = `${key}#${attachmentStableId(entry)}`;
+      seen.add(key);
+      nextKeys.push(key);
+      let item = renderedNodes.get(key);
+      if (!item) {
+        item = buildNode(entry);
+        renderedNodes.set(key, item);
+      } else {
+        item._attachmentEntry = entry;
+      }
+      const canRemove = !isLocked || isRemoteRemovalAllowed && entry.kind === "remote";
+      if (canRemove) {
+        if (!item._removeButton) {
+          item._removeButton = makeRemoveBtn(item, entry);
+          item.append(item._removeButton);
+        }
+        item._removeButton.disabled = isDisabled || isReading;
+      } else if (item._removeButton) {
+        item._removeButton.remove?.();
+        item._removeButton = null;
+      }
+      nextNodes.push(item);
+    }
+    for (const [key, item] of renderedNodes) {
+      if (!seen.has(key)) { disposeAttachmentNode(item); item.remove?.(); renderedNodes.delete(key); }
+    }
+    const orderChanged = nextKeys.length !== renderedOrder.length
+      || nextKeys.some((key, index) => key !== renderedOrder[index]);
+    if (orderChanged) {
+      for (let index = 0; index < nextNodes.length; index++) {
+        const target = nextNodes[index];
+        const current = root.children?.[index] || null;
+        if (current !== target) root.insertBefore(target, current);
+      }
+      renderedOrder = nextKeys;
+    }
+    root.hidden = false;
+    root.classList.toggle("attachments-locked", isLocked);
+    input.disabled = isDisabled || isLocked || isReading;
+  }
+
+  async function addImageFiles(files) {
+    const candidates = [...files];
+    if (!candidates.length) return false;
+    if (isDisabled || isLocked || isReading) {
+      reportNotice(isLocked
+        ? isRemoteRemovalAllowed ? "编辑排队消息时只能删除原图片，不能添加图片" : "编辑时保留原附件，不能增删图片"
+        : "当前不能添加图片", true);
+      return true;
+    }
+    if (list.filter(entry => !isFileAttachment(entry)).length + candidates.length > MAX_IMAGE_COUNT) {
+      reportNotice(`每条消息最多添加 ${MAX_IMAGE_COUNT} 张图片`, true);
+      return true;
+    }
+    const staged = canStageImages();
+    const currentBytes = list.reduce((total, entry) => total + (entry.kind === "inline" ? entry.size : 0), 0);
+    if (!staged && currentBytes + candidates.reduce((total, file) => total + file.size, 0) > MAX_TOTAL_BYTES) {
+      reportNotice("图片总大小不能超过 12 MiB", true);
+      return true;
+    }
+    isReading = true; render(); notifyChange();
+    const version = versionCounter;
+    try {
+      if (staged) uploadController = new AbortController();
+      const signal = uploadController?.signal;
+      const next = [], errors = [];
+      for (const file of candidates) {
+        try { next.push(await stageOrReadImage(file, staged, signal)); }
+        catch (error) { errors.push(`${attachmentName(file?.name)}：${error?.message || "无法添加图片"}`); }
+        if (version !== versionCounter) return true;
+      }
+      validateBatch([], next);
+      list.push(...next);
+      render(); notifyChange();
+      if (errors.length) reportNotice(`已添加 ${next.length} 张图片；${errors.join("；")}`, true);
+    } catch (error) {
+      reportNotice(error?.message || "无法添加图片", true);
+    } finally {
+      if (version === versionCounter) {
+        uploadController = null;
+        isReading = false;
+        input.value = "";
+        render(); notifyChange();
+      }
+    }
+    return true;
+  }
+
+  function focusPromptIfOwned() {
+    if (!prompt.isConnected || prompt.disabled || prompt.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]")) return;
+    const activeEl = document.activeElement;
+    const ownerRoot = form.closest?.(".conversation-pane, main.conversation") || form;
+    if (!activeEl || activeEl === document.body || activeEl === document.documentElement || ownerRoot.contains(activeEl)) {
+      prompt.focus({ preventScroll: true });
+    }
+  }
+
+  async function addTransferred(captured) {
+    if (isDisabled || isLocked || isReading) {
+      reportNotice("当前不能添加附件，请先完成读取或退出编辑", true);
+      return;
+    }
+    const version = versionCounter;
+    isReading = true; render(); notifyChange();
+    try {
+      const useStagedFiles = isStagedSupported();
+      const stageImages = canStageImages();
+      const batch = await readTransferInputs(captured, {
+        isImageFile: imageInputFile,
+        isCurrent: () => version === versionCounter,
+        forStaged: useStagedFiles
+      });
+      if (version !== versionCounter) return;
+      const checkInputs = useStagedFiles ? [] : batch.inputs;
+      if (useStagedFiles) {
+        const { rootCount, entryCount } = countFileAttachmentEntries(list, batch.inputs);
+        if (rootCount > 16) throw new Error("每条消息最多添加 16 个文件或文件夹");
+        if (entryCount > 512) throw new Error("每条消息最多包含 512 个文件和目录项");
+      }
+      validateBatch(checkInputs, batch.images.map(file => ({ kind: stageImages ? "staged-image" : "inline", size: file.size })));
+      if (stageImages || useStagedFiles && batch.inputs.length) uploadController = new AbortController();
+      const signal = uploadController?.signal;
+      const images = [];
+      for (const file of batch.images) {
+        images.push(await stageOrReadImage(file, stageImages, signal));
+        if (version !== versionCounter) return;
+        validateBatch(checkInputs, images);
+      }
+      let inputs = batch.inputs;
+      if (useStagedFiles && inputs.length) {
+        inputs = await stageTransferredInputs(inputs, batch.blobs, signal, { endpoint: uploadEndpoint() });
+        if (version !== versionCounter) return;
+      }
+      validateBatch(inputs, images);
+      list.push(...inputs, ...images);
+    } catch (error) {
+      if (version === versionCounter) reportNotice(error?.message || "无法读取附件，请重新拖入或粘贴", true);
+    } finally {
+      if (version === versionCounter) {
+        uploadController = null;
+        isReading = false; render(); notifyChange();
+        focusPromptIfOwned();
+      }
+    }
+  }
+
+  async function addLocal(read, fallback = null, classifyImages = false) {
+    if (!canAddLocalInputs()) { reportNotice("当前不能添加文件和文件夹", true); return; }
+    const version = versionCounter;
+    const staged = canStageImages();
+    isReading = true; render(); notifyChange();
+    try {
+      const next = await read();
+      if (version !== versionCounter) return;
+      if (next.length) {
+        const checked = validateLocalInputs(next, { allowStaged: desktopStagedInputsSupported() });
+        const images = [], inputs = [], converted = [];
+        if (staged && classifyImages) uploadController = new AbortController();
+        const signal = uploadController?.signal;
+        for (const entry of checked) {
+          const mime = classifyImages && staged && entry.kind === "file" && entry.staged
+            ? ({ png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" })[entry.name.split(".").at(-1).toLowerCase()]
+            : null;
+          if (mime) {
+            converted.push(await verifyStagedImage(entry, mime, signal));
+            if (version !== versionCounter) return;
+          } else if (classifyImages && !entry.staged && entry.kind === "file" && imageFileExtensions.test(entry.name)) {
+            const bytes = Uint8Array.from(atob(entry.files[0].data), character => character.charCodeAt(0));
+            images.push(Object.assign(new Blob([bytes]), { name: entry.name }));
+          } else inputs.push(entry);
+        }
+        validateBatch(inputs, [...converted, ...images.map(file => ({ kind: "inline", size: file.size }))]);
+        for (const file of images) {
+          converted.push(await readImageFile(file));
+          if (version !== versionCounter) return;
+          validateBatch(inputs, converted);
+        }
+        validateBatch(inputs, converted);
+        list.push(...inputs, ...converted);
+      } else if (fallback) {
+        isReading = false;
+        await fallback();
+      }
+    } catch (error) {
+      if (version === versionCounter) reportNotice(error?.message || String(error) || "无法添加附件", true);
+    } finally {
+      if (version === versionCounter) {
+        uploadController = null;
+        isReading = false; render(); notifyChange();
+        focusPromptIfOwned();
+      }
+    }
+  }
+
+  const canAddLocalInputs = () => composerLocalInputsSupported() && !isDisabled && !isLocked && !isReading;
+  const canAddImages = () => !isDisabled && !isLocked && !isReading;
+  const pasteLocal = () => {
+    const bridge = localInputBridge();
+    return typeof bridge?.pasteStaged === "function" ? bridge.pasteStaged(canStageImages()) : bridge?.paste() || [];
+  };
+  const shouldFoldText = text => {
+    if (typeof text !== "string" || text.length < LONG_PASTE_TEXT_THRESHOLD
+        || isDisabled || isLocked || isReading || !allowFiles()) return false;
+    const { rootCount, entryCount } = countFileAttachmentEntries(list);
+    return rootCount < 16 && entryCount + 2 <= 512;
+  };
+
+  async function foldText(text) {
+    if (!shouldFoldText(text)) return false;
+    const { rootCount, entryCount } = countFileAttachmentEntries(list);
+    if (rootCount + 1 > 16 || entryCount + 2 > 512) return false;
+    const bytes = new TextEncoder().encode(text);
+    const existing = new Set(list.map(entry => String(entry?.name || "").toLowerCase()));
+    let name = `pasted-text-${Date.now()}.txt`;
+    for (let index = 1; index < 1000; index++) {
+      const candidate = `pasted-text-${index}.txt`;
+      if (!existing.has(candidate)) { name = candidate; break; }
+    }
+    const useStagedFiles = isStagedSupported();
+    if (!useStagedFiles && bytes.length > MAX_TOTAL_BYTES) {
+      reportNotice("粘贴文本超过 12 MiB 内联附件上限，未能折叠为附件", true);
+      return true;
+    }
+    const version = versionCounter;
+    isReading = true; render(); notifyChange();
+    try {
+      let entry;
+      if (useStagedFiles) {
+        uploadController = new AbortController();
+        const blob = new Blob([bytes], { type: "text/plain;charset=utf-8" });
+        const [staged] = await stageTransferredInputs(
+          [{ kind: "file", name, size: bytes.length, files: [{ path: name, size: bytes.length }], directories: [] }],
+          [blob], uploadController.signal, { endpoint: uploadEndpoint() }
+        );
+        if (version !== versionCounter) return true;
+        entry = staged;
+      } else {
+        entry = { kind: "file", name, size: bytes.length, directories: [], files: [{ path: name, data: encodeBase64Bytes(bytes) }] };
+      }
+      validateBatch([entry], []);
+      list.push(entry);
+      return true;
+    } catch (error) {
+      if (version !== versionCounter) return true;
+      reportNotice(error?.message || "无法折叠长文本为文件附件，请重试", true);
+      return true;
+    } finally {
+      if (version === versionCounter) {
+        uploadController = null;
+        isReading = false; render(); notifyChange();
+        focusPromptIfOwned();
+      }
+    }
+  }
+
+  const onDragOver = event => {
+    if (!hasTransferFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (!isDisabled && !isLocked && !isReading) form.classList.add("composer-image-dragover");
+  };
+  const onDragLeave = event => {
+    if (!form.contains(event.relatedTarget)) form.classList.remove("composer-image-dragover");
+  };
+  const onDrop = event => {
+    form.classList.remove("composer-image-dragover");
+    if (!hasTransferFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    try { void addTransferred(captureTransferInputs(event.dataTransfer)); }
+    catch (error) { reportNotice(error?.message || "无法读取拖入的附件", true); }
+  };
+  form.addEventListener("dragover", onDragOver);
+  form.addEventListener("dragleave", onDragLeave);
+  form.addEventListener("drop", onDrop);
+  render();
+
+  return {
+    root,
+    hasAttachments: () => list.length > 0,
+    isLoading: () => isReading,
+    isConvertingStagedImages: () => conversion.converting === true,
+    stagedImageConversionNote: () => conversion.note || "",
+    canAddImages,
+    canAddLocalInputs,
+    chooseImages: () => { if (canAddImages()) input.click(); },
+    chooseLocalInputs: () => {
+      const bridge = localInputBridge();
+      if (!bridge || !canAddLocalInputs()) return;
+      if (typeof bridge.pickStaged === "function") return addLocal(() => bridge.pickStaged());
+      if (typeof bridge.pickAny === "function") return addLocal(() => bridge.pickAny());
+      const version = versionCounter;
+      return addLocal(async () => {
+        const inputs = await bridge.pick(false);
+        if (version === versionCounter)
+          reportNotice("此客户端版本只能在窗口中选文件。可拖放或粘贴文件夹，更新 Elves 后可在同一窗口选择。");
+        return inputs;
+      });
+    },
+    handleImagePaste: event => {
+      const files = [...event?.clipboardData?.files || []];
+      if (!files.length || !files.every(imageInputFile)) return false;
+      event.preventDefault();
+      void addImageFiles(files);
+      return true;
+    },
+    handleLocalPaste: event => {
+      ++pasteShortcutCounter;
+      const files = [...event.clipboardData?.files || []];
+      const text = event.clipboardData?.getData("text/plain") || "";
+      const fileTransfer = hasTransferFiles(event.clipboardData);
+      let captured = [];
+      if (fileTransfer) {
+        try { captured = captureTransferInputs(event.clipboardData); }
+        catch (error) {
+          event.preventDefault(); reportNotice(error?.message || "无法读取粘贴的附件", true); return true;
+        }
+      }
+      const onlyImages = files.length && files.every(imageInputFile) && captured.every(candidate =>
+        !candidate.entry?.isDirectory && !candidate.handle && candidate.file && imageInputFile(candidate.file));
+      if (text && !fileTransfer || onlyImages) return false;
+      if (!composerLocalInputsSupported()) {
+        if (!hasTransferFiles(event.clipboardData)) return false;
+        event.preventDefault();
+        void addTransferred(captured);
+        return true;
+      }
+      event.preventDefault();
+      void addLocal(pasteLocal, captured.length ? () => addTransferred(captured) : null, true);
+      return true;
+    },
+    handleLocalPasteShortcut: event => {
+      if (!composerLocalInputsSupported() || !event.ctrlKey || event.altKey || event.shiftKey
+          || event.key.toLowerCase() !== "v" || event.repeat) return;
+      const version = versionCounter, shortcut = ++pasteShortcutCounter;
+      setTimeout(() => {
+        if (version === versionCounter && shortcut === pasteShortcutCounter)
+          void addLocal(pasteLocal, null, true);
+      }, 0);
+    },
+    pasteFromContextMenu: async () => {
+      if (isDisabled) return { handled: true };
+      const allowAttachments = !isLocked && !isReading;
+      if (allowAttachments && composerLocalInputsSupported()) {
+        try {
+          const local = await pasteLocal();
+          if (Array.isArray(local) && local.length) {
+            await addLocal(() => Promise.resolve(local), null, true);
+            return { handled: true };
+          }
+        } catch (error) {
+          reportNotice(error?.message || String(error) || "无法读取剪贴板附件", true);
+          return { handled: true };
+        }
+      }
+      const clip = await readClipboardContent();
+      if (!clip.ok) return { handled: false, failed: true };
+      if (clip.images.length && !clip.text) {
+        if (allowAttachments) await addImageFiles(clip.images);
+        return { handled: true };
+      }
+      if (!isLocked && clip.text) {
+        const normalized = clip.text.replace(/\r\n?/g, "\n");
+        if (normalized.length >= LONG_PASTE_TEXT_THRESHOLD && allowFiles() && isReading) {
+          reportNotice("附件正在读取，请稍后再粘贴长文本", true);
+          return { handled: true };
+        }
+        if (shouldFoldText(normalized) && await foldText(normalized)) return { handled: true };
+      }
+      return { handled: true, text: clip.text };
+    },
+    shouldFoldPastedText: shouldFoldText,
+    foldPastedTextToAttachment: foldText,
+    snapshot: () => list.map(copyAttachment),
+    imagesPayload: () => list.flatMap(entry => entry.kind === "inline"
+      ? [{ name: entry.name, mime: entry.mime, dataUrl: entry.dataUrl, size: entry.size }]
+      : entry.kind === "staged-image" ? [imageAttachmentPayload(entry)] : []),
+    localInputsPayload: () => list.filter(isLocalInput).map(copyLocalInput),
+    remoteAttachmentSources: () => list.flatMap(entry =>
+      entry.kind === "remote" && typeof entry.source === "string" ? [entry.source] : []),
+    remoteFileSources: () => list.filter(isQueuedFile).map(entry => entry.source),
+    setAttachments: (value = [], { readOnly = false, removableRemote = false } = {}) => {
+      versionCounter += 1;
+      uploadController?.abort();
+      uploadController = null;
+      isReading = false;
+      input.value = "";
+      conversion = { version: -1, converting: false, note: "" };
+      let imageCount = 0;
+      list = Array.isArray(value) ? value.flatMap(entry => {
+        if (isQueuedFile(entry)) return [copyAttachment(entry)];
+        if (isLocalInput(entry)) {
+          try { return validateLocalInputs([entry], { allowStaged: isStagedSupported() }); } catch { return []; }
+        }
+        if (entry?.kind === "inline" && supportedMimes.has(entry.mime)
+            && typeof entry.dataUrl === "string" && Number.isFinite(entry.size) && imageCount++ < MAX_IMAGE_COUNT)
+          return [copyAttachment(entry)];
+        if (entry?.kind === "staged-image" && supportedMimes.has(entry.mime) && stagedImageUrl(entry)
+            && typeof entry.name === "string" && Number.isSafeInteger(entry.size) && entry.size > 0 && imageCount++ < MAX_IMAGE_COUNT)
+          return [copyAttachment(entry)];
+        if (entry?.kind === "remote" && (remoteImagePattern.test(entry.url) || safeInlineImageSource(entry.url))
+            && imageCount++ < MAX_IMAGE_COUNT)
+          return [copyAttachment(entry)];
+        return [];
+      }) : [];
+      isLocked = readOnly;
+      isRemoteRemovalAllowed = readOnly && removableRemote;
+      render();
+    },
+    setDisabled: value => {
+      const next = value === true;
+      if (isDisabled === next) return;
+      isDisabled = next;
+      input.disabled = isDisabled || isLocked || isReading;
+      for (const item of renderedNodes.values()) {
+        if (item._removeButton) item._removeButton.disabled = isDisabled || isReading;
+      }
+    },
+    clear: () => {
+      versionCounter += 1;
+      uploadController?.abort();
+      uploadController = null;
+      isReading = false;
+      input.value = "";
+      list = [];
+      isLocked = false;
+      isRemoteRemovalAllowed = false;
+      render();
+    },
+    dispose: () => {
+      versionCounter += 1;
+      uploadController?.abort();
+      uploadController = null;
+      form.removeEventListener("dragover", onDragOver);
+      form.removeEventListener("dragleave", onDragLeave);
+      form.removeEventListener("drop", onDrop);
+      for (const item of renderedNodes.values()) disposeAttachmentNode(item);
+      renderedNodes.clear();
+      root.remove();
+      input.remove();
+    },
+    canReadDesktopImages: () => canReadDesktop()
+  };
 }

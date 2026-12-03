@@ -14,10 +14,34 @@ const BACKLOG_CATCHUP_FACTOR = 0.12;
 const FIRST_FRAME_STEP_MS = 16.67;
 
 const entries = new Map();
+const tickListeners = new Map();
 let tickCallback = null;
 let frameId = null;
 let lastFrameAt = 0;
 let listenersInstalled = false;
+
+const PANE_KEY_PREFIX = "pane:";
+
+function keyBelongsToScope(key, keyPrefix = "") {
+  if (!keyPrefix) return !String(key || "").startsWith(PANE_KEY_PREFIX);
+  return String(key || "").startsWith(keyPrefix);
+}
+
+function notifyTickListeners(dirtyKeys) {
+  if (!dirtyKeys) {
+    tickCallback?.();
+    for (const listener of tickListeners.values()) listener();
+    return;
+  }
+  const mainKeys = dirtyKeys.filter(key => !String(key).startsWith(PANE_KEY_PREFIX));
+  if (mainKeys.length) tickCallback?.(mainKeys);
+  if (tickListeners.size) {
+    const paneKeys = dirtyKeys.filter(key => String(key).startsWith(PANE_KEY_PREFIX));
+    if (paneKeys.length) {
+      for (const listener of tickListeners.values()) listener(paneKeys);
+    }
+  }
+}
 
 function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function"
@@ -108,7 +132,7 @@ function stepFrame(timestamp) {
     }
     if (keyDirty) dirtyKeys.push(key);
   }
-  if (dirtyKeys.length) tickCallback?.(dirtyKeys);
+  if (dirtyKeys.length) notifyTickListeners(dirtyKeys);
   if (hasPending) scheduleLoop();
   else lastFrameAt = 0;
 }
@@ -153,9 +177,19 @@ export function setStreamPacerTickHandler(onTick) {
   tickCallback = typeof onTick === "function" ? onTick : null;
 }
 
+export function registerStreamPacerListener(id, onTick) {
+  if (!id || typeof onTick !== "function") return;
+  tickListeners.set(id, onTick);
+}
+
+export function unregisterStreamPacerListener(id) {
+  if (!id) return;
+  tickListeners.delete(id);
+}
+
 // 切回多会话实时状态池中的活跃会话或初次加载运行中历史时调用：
 // 仅对尚未进入调度器的条目以当前全文长度打底，确保切回后不从第 0 字重播打字机，且不打扰已在平稳推进的条目。
-export function seedStreamPacerFromTurns(turnsCollection) {
+export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "") {
   if (!turnsCollection) return;
   const list = turnsCollection instanceof Map ? turnsCollection.values()
     : Array.isArray(turnsCollection) ? turnsCollection : [];
@@ -169,7 +203,7 @@ export function seedStreamPacerFromTurns(turnsCollection) {
       if (!item?.id) continue;
       const text = itemTextForSeed(item);
       if (text == null) continue;
-      const key = `${turn.id}:${item.id}`;
+      const key = `${keyPrefix}${turn.id}:${item.id}`;
       if (entries.has(key)) continue;
       entries.set(key, {
         targetText: text,
@@ -325,34 +359,81 @@ export function feedStreamText(key, fullText) {
 
 export function flushStreamPacer(key = null) {
   let flushed = false;
-  if (key != null) {
+  let flushedKeys = null;
+  if (key != null && !String(key).endsWith(":")) {
     const entry = entries.get(key);
     if (!entry) return false;
     if (entry.displayedLength < entry.targetText.length || entry.draining) {
       entry.displayedLength = entry.targetText.length;
       entry.draining = false;
       flushed = true;
+      flushedKeys = [key];
     }
     if (!entry.running) entries.delete(key);
+  } else if (typeof key === "string" && key.endsWith(":")) {
+    flushedKeys = [];
+    for (const [entryKey, entry] of entries) {
+      if (!entryKey.startsWith(key)) continue;
+      if (entry.displayedLength < entry.targetText.length || entry.draining) {
+        entry.displayedLength = entry.targetText.length;
+        entry.draining = false;
+        flushed = true;
+        flushedKeys.push(entryKey);
+      }
+      if (!entry.running) entries.delete(entryKey);
+    }
   } else {
+    flushedKeys = [];
     for (const [entryKey, entry] of entries) {
       if (entry.displayedLength < entry.targetText.length || entry.draining) {
         entry.displayedLength = entry.targetText.length;
         entry.draining = false;
         flushed = true;
+        flushedKeys.push(entryKey);
       }
       if (!entry.running) entries.delete(entryKey);
     }
     cancelLoop();
   }
   if (!hasAnyPendingEntry()) cancelLoop();
-  if (flushed) tickCallback?.();
+  if (flushed) notifyTickListeners(flushedKeys?.length ? flushedKeys : undefined);
   return flushed;
 }
 
-export function clearStreamPacer() {
-  entries.clear();
-  cancelLoop();
+// 仅冲刷主会话流式条目（排除 "pane:" 前缀的侧边/子智能体面板），供主会话停止/终态/单会话重同步使用，
+// 避免打断正在独立平滑输出的侧边面板吐字节奏。
+export function flushMainStreamPacer() {
+  let flushed = false;
+  const flushedKeys = [];
+  for (const [entryKey, entry] of entries) {
+    if (String(entryKey).startsWith(PANE_KEY_PREFIX)) continue;
+    if (entry.displayedLength < entry.targetText.length || entry.draining) {
+      entry.displayedLength = entry.targetText.length;
+      entry.draining = false;
+      flushed = true;
+      flushedKeys.push(entryKey);
+    }
+    if (!entry.running) entries.delete(entryKey);
+  }
+  if (!hasAnyPendingEntry()) cancelLoop();
+  if (flushed) notifyTickListeners(flushedKeys);
+  return flushed;
+}
+
+export function clearStreamPacer(keyPrefix = null) {
+  if (keyPrefix == null) {
+    // 保持对既有单面板清空语义的兼容：未传前缀时仅清理主面板条目，不干扰独立挂载的右侧面板。
+    for (const key of [...entries.keys()]) {
+      if (keyBelongsToScope(key, "")) entries.delete(key);
+    }
+  } else if (keyPrefix === "*") {
+    entries.clear();
+  } else {
+    for (const key of [...entries.keys()]) {
+      if (keyBelongsToScope(key, keyPrefix)) entries.delete(key);
+    }
+  }
+  if (!hasAnyPendingEntry()) cancelLoop();
 }
 
 export function dropStreamPacerKey(key) {
@@ -361,11 +442,13 @@ export function dropStreamPacerKey(key) {
   return true;
 }
 
-// 清理已脱离当前会话（如被替换的临时预览 ID 或已卸载轮次）的僵尸条目，防止 entries 持续累积。
-export function pruneStreamPacer(validKeys) {
+// 清理已脱离当前面板（如被替换的临时预览 ID 或已卸载轮次）的僵尸条目，防止 entries 持续累积；
+// 按 keyPrefix 隔离主面板与各个右侧面板，避免一个面板重绘误清其他面板正在平滑吐字的条目。
+export function pruneStreamPacer(validKeys, keyPrefix = "") {
   if (!(validKeys instanceof Set) || !entries.size) return;
   let removed = false;
   for (const key of entries.keys()) {
+    if (!keyBelongsToScope(key, keyPrefix)) continue;
     if (!validKeys.has(key)) {
       entries.delete(key);
       removed = true;

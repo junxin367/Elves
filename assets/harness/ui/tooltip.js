@@ -8,9 +8,8 @@ export function installComposerTooltips() {
   const scope = ".composer-area,.composer-popover,.composer-add-popup,.queued-message-popup,.context-compaction";
   let pending = null, timer = null, closeTimer = null, node = null, observer = null;
   const contents = new WeakMap(), titles = new WeakMap();
-  const isMetrics = trigger => trigger?.id === "session-metrics";
-  const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]")
-    && document.documentElement.dataset.workspaceSidePanelVisible !== "false";
+  const isMetrics = trigger => trigger?.id === "session-metrics" || trigger?.classList?.contains?.("composer-metrics") === true;
+  const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]");
   const pinnedCompaction = () => pending?.pinned && pending.trigger.closest(".context-compaction");
   function repositionCompaction() {
     if (!node || !pinnedCompaction()) return false;
@@ -19,9 +18,9 @@ export function installComposerTooltips() {
     const anchor = trigger.getBoundingClientRect(), view = window.visualViewport;
     const left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
     const right = left + (view?.width || window.innerWidth), bottom = top + (view?.height || window.innerHeight);
-    const messages = trigger.closest("#messages")?.getBoundingClientRect();
+    const messages = trigger.closest("#messages,.messages")?.getBoundingClientRect();
     // 固定的压缩气泡随自动滚动和布局更新重新定位；只有原事件真正离开会话可见区时才收起。
-    // 同时检查消息滚动区与 visualViewport，避免侧边 iframe、手机缩放时把已离开的事件钳回屏幕。
+    // 同时检查消息滚动区与 visualViewport，避免同文档侧边面板、手机缩放时把已离开的事件钳回屏幕。
     if (anchor.width <= 0 || anchor.height <= 0
         || anchor.top >= Math.min(bottom, messages?.bottom ?? bottom)
         || anchor.bottom <= Math.max(top, messages?.top ?? top)
@@ -34,7 +33,7 @@ export function installComposerTooltips() {
     if (!pending || !node) return;
     const view = window.visualViewport, left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
     const width = view?.width || window.innerWidth, height = view?.height || window.innerHeight;
-    const { trigger } = pending, metrics = trigger.id === "session-metrics";
+    const { trigger } = pending, metrics = isMetrics(trigger);
     const point = metrics ? null : pending.point, anchor = trigger.getBoundingClientRect();
     // 用户要求 Token 统计弹窗仅点击/键盘触发，始终从底部统计文字左侧向右展开，主会话、手机与侧边一致。
     // 取第一组文字的位置，包含普通统计的 2px / 侧边统计的 14px 内边距；不以容器中心或鼠标点定位。
@@ -110,9 +109,9 @@ export function installComposerTooltips() {
   }
   function target(event) {
     const trigger = event.target?.closest?.("[title]") || pending?.trigger;
-    // Token 统计（#session-metrics）仅响应点击及键盘 Enter/Space，不参与鼠标 hover 或焦点自动弹出。
+    // Token 统计（#session-metrics / .composer-metrics）仅响应点击及键盘 Enter/Space，不参与鼠标 hover 或焦点自动弹出。
     return trigger && trigger.contains(event.target) && trigger.closest(scope)
-      && trigger.id !== "context-info" && !isMetrics(trigger) ? trigger : null;
+      && trigger.id !== "context-info" && !trigger.classList?.contains?.("context-info") && !isMetrics(trigger) ? trigger : null;
   }
   function prepare(trigger) {
     if (pending?.trigger === trigger) return true;
@@ -132,7 +131,7 @@ export function installComposerTooltips() {
     const { trigger, title } = pending;
     if (!available(trigger)) { close(); return; }
     // Token 统计宽度不足时自然换行；压缩正文提示仍按模型、前后 Token、缩减及耗时分行。
-    const className = trigger.id === "session-metrics" ? "composer-tooltip composer-metrics-tooltip"
+    const className = isMetrics(trigger) ? "composer-tooltip composer-metrics-tooltip"
       : trigger.closest(".context-compaction") ? "composer-tooltip compaction-tooltip" : "composer-tooltip";
     node = element("div", className + (pending.content ? " composer-metrics-detail" : ""), pending.content ? "" : title);
     node.id = "composer-hover-tooltip"; node.setAttribute("role", "tooltip");
@@ -147,7 +146,6 @@ export function installComposerTooltips() {
       if (!repositionCompaction() && !available(trigger)) close();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-workspace-side-panel-visible"] });
   }
   function schedule(trigger, point = null) {
     if (pending?.trigger === trigger || pending?.pinned || !prepare(trigger)) return;
@@ -208,19 +206,19 @@ export function installComposerTooltips() {
     if (pending.trigger.contains(event.target) || pending.content && node?.contains(event.target)) close();
   });
   document.addEventListener("click", event => {
-    const trigger = event.target?.closest?.("#session-metrics");
+    const trigger = event.target?.closest?.("#session-metrics,.composer-metrics");
     if (!trigger || !trigger.closest(scope)) return;
-    // 用户要求 Token 统计弹窗仅点击出现、去除 hover 出现逻辑；点击立即展开，再次点击收起，手机端共用同一交互。
+    // 用户要求 Token 统计弹窗仅点击出现、去除 hover 出现逻辑；点击立即展开，再次点击收起，手机端与侧边面板共用同一交互。
     togglePinned(trigger);
   });
   document.addEventListener("pointerdown", event => {
-    if (event.target?.closest?.("#session-metrics")) return;
+    if (event.target?.closest?.("#session-metrics,.composer-metrics")) return;
     if ((pending?.content || isMetrics(pending?.trigger) || pinnedCompaction()) && node?.contains(event.target)) return;
     if (pending?.trigger.closest(".context-compaction") && pending.trigger.contains(event.target)) return;
     close();
   }, true);
   document.addEventListener("keydown", event => {
-    const trigger = event.target?.closest?.("#session-metrics");
+    const trigger = event.target?.closest?.("#session-metrics,.composer-metrics");
     if (trigger && ["Enter", " "].includes(event.key) && !event.isComposing) {
       togglePinned(trigger); event.preventDefault(); event.stopPropagation(); return;
     }
@@ -252,9 +250,8 @@ export function installComposerTooltips() {
 
 export function sideTooltipPoint(event, trigger) {
   if (event.pointerType !== "mouse" || !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
-  if (document.documentElement.dataset.workspaceSidePanel !== "true"
-      && !trigger.closest(".workspace.related-session-view:not(.related-session-readonly)")) return null;
-  // 取当前页面视口坐标；右侧 iframe 已自带坐标原点，不叠加父页偏移或屏幕坐标。
+  if (!trigger.closest(".conversation-pane--side, .workspace.related-session-view:not(.related-session-readonly)")) return null;
+  // 取当前页面视口坐标；同文档侧边面板共享顶层坐标原点。
   return { x: event.clientX, y: event.clientY };
 }
 // 用户要求 hover 触发气泡、弹窗等提示至少延迟 300ms 后再显示；工作区各悬停提示统一复用此常量。

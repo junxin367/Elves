@@ -9,6 +9,17 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 
 let activityTimer = null;
 export const renderedActivities = new Map();
+const extraActivityMaps = new Set();
+export function registerActivityMap(map) {
+  if (map instanceof Map) extraActivityMaps.add(map);
+}
+export function unregisterActivityMap(map) {
+  if (map) extraActivityMaps.delete(map);
+}
+function* allActivityMaps() {
+  yield renderedActivities;
+  for (const map of extraActivityMaps) yield map;
+}
 export function finalMessageIndex(turn, { ignoreItem = null, running = turn.status === "inProgress" } = {}) {
   const items = turn.items || [];
   let trailingCompletedWork = false;
@@ -43,10 +54,10 @@ function activityTimestamp(value, milliseconds = false) {
   if (!Number.isFinite(value) || value <= 0) return null;
   return milliseconds || value >= 100_000_000_000 ? value : value * 1000;
 }
-export function activityPresentation(turn, running, now = Date.now(), { passiveStartedAtMs = null } = {}) {
+export function activityPresentation(turn, running, now = Date.now(), { passiveStartedAtMs = null, nativeDialog = undefined } = {}) {
   if (claudeTurnAwaitingStart(turn)) {
     // 原生确认等待须与执行区分；保留消息已接收事实，不假报执行中、停止或要求重发。
-    const dialog = currentThreadDisplay()?.nativeDialog;
+    const dialog = nativeDialog !== undefined ? nativeDialog : currentThreadDisplay()?.nativeDialog;
     const waiting = dialog?.state === "submitted" ? "正在确认操作结果"
       : dialog?.kind === "model" ? "等待确认模型切换"
       : dialog?.kind === "effort" ? "等待确认思考深度切换"
@@ -81,7 +92,8 @@ export function activityPresentation(turn, running, now = Date.now(), { passiveS
 }
 export function updateActivitySummary(activity) {
   const presentation = activityPresentation(activity.turn, activity.running, Date.now(), {
-    passiveStartedAtMs: activity.passiveStartedAtMs ?? null
+    passiveStartedAtMs: activity.passiveStartedAtMs ?? null,
+    ...(activity.nativeDialog !== undefined ? { nativeDialog: activity.nativeDialog } : {})
   });
   activity.ticking = activity.showSummary && presentation.ticking;
   // 活动摘要文字已直接展示在行内，仅保留 aria-label，不设重复的浏览器默认 hover 提示。
@@ -93,13 +105,16 @@ export function updateActivitySummary(activity) {
 export const WORK_SUMMARY_MIN_DWELL_MS = 420;
 export const WORK_SUMMARY_IDLE_GAP_MS = 320;
 export function flushCommandGroupTransitions({ flush = false } = {}) {
-  for (const activity of renderedActivities.values()) {
-    if (!activity?.commandGroups) continue;
-    for (const group of activity.commandGroups.values()) {
-      const state = group?.commandGroupState;
-      if (!state) continue;
-      if (flush && group.isConnected) state.flushTransition?.();
-      else state.cancelTransition?.();
+  const maps = typeof allActivityMaps === "function" ? allActivityMaps() : [renderedActivities];
+  for (const map of maps) {
+    for (const activity of map.values()) {
+      if (!activity?.commandGroups) continue;
+      for (const group of activity.commandGroups.values()) {
+        const state = group?.commandGroupState;
+        if (!state) continue;
+        if (flush && group.isConnected) state.flushTransition?.();
+        else state.cancelTransition?.();
+      }
     }
   }
 }
@@ -114,10 +129,13 @@ export function stopActivityTimer({ cancelTransitions = true } = {}) {
 export function syncActivityTimer() {
   if (pageLeaving || document.hidden || !session) { stopActivityTimer(); return; }
   let ticking = false;
-  for (const activity of renderedActivities.values()) {
-    if (!activity.node.isConnected || !activity.showSummary) continue;
-    updateActivitySummary(activity);
-    ticking ||= activity.ticking;
+  const maps = typeof allActivityMaps === "function" ? allActivityMaps() : [renderedActivities];
+  for (const map of maps) {
+    for (const activity of map.values()) {
+      if (!activity.node.isConnected || !activity.showSummary) continue;
+      updateActivitySummary(activity);
+      ticking ||= activity.ticking;
+    }
   }
   // 仅停止耗时读秒定时器，不误取消仍在运行中的无计时活动组渐缓过渡。
   if (!ticking) stopActivityTimer({ cancelTransitions: false });

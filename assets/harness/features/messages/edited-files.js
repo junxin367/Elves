@@ -11,9 +11,9 @@ function editedFilePathKey(path) {
   const normalized = String(path || "").trim().replaceAll("\\", "/");
   return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized;
 }
-function editedFileDisplayPath(path) {
+function editedFileDisplayPath(path, cwdOverride = undefined) {
   const normalized = String(path || "").trim().replaceAll("\\", "/");
-  const rawCwd = String(thread?.cwd || "").trim().replaceAll("\\", "/");
+  const rawCwd = String((cwdOverride !== undefined ? cwdOverride : thread?.cwd) || "").trim().replaceAll("\\", "/");
   if (!normalized || !rawCwd) return normalized;
   const cwd = rawCwd.replace(/\/+$/, "");
   const windows = /^[a-z]:\//i.test(normalized) && /^[a-z]:(?:\/|$)/i.test(cwd);
@@ -321,9 +321,10 @@ function editedFileStatistics(turn) {
   for (const key of unavailable) statistics.delete(key);
   return statistics;
 }
-export function renderEditedFiles(turn, previous) {
+export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
+  const effectiveCwd = cwdOverride !== undefined ? cwdOverride : thread?.cwd;
   const changedItems = (turn?.items || []).filter(item => item.type === "fileChange");
-  if (previous?.editedCwd === thread?.cwd && previous?.editedDiff === turn.diff && previous?.editedItemsComplete === turn.itemsComplete
+  if (previous?.editedCwd === effectiveCwd && previous?.editedDiff === turn.diff && previous?.editedItemsComplete === turn.itemsComplete
       && previous?.editedItems?.length === changedItems.length
       && changedItems.every((item, index) => previous.editedItems[index] === item)) return previous;
   const files = new Map();
@@ -337,7 +338,7 @@ export function renderEditedFiles(turn, previous) {
       const key = editedFilePathKey(path);
       let file = files.get(key);
       if (!file) {
-        file = { key, path: editedFileDisplayPath(path), records: [] };
+        file = { key, path: editedFileDisplayPath(path, effectiveCwd), records: [] };
         files.set(key, file);
       }
       file.records.push({ kind: editedFileKind(change.kind), diff: typeof change.diff === "string" ? change.diff : "" });
@@ -415,7 +416,7 @@ export function renderEditedFiles(turn, previous) {
     more.setAttribute("aria-expanded", String(expanded));
   };
   card.replaceChildren(heading, list, ...(more ? [more] : []));
-  card.editedItems = changedItems; card.editedCwd = thread?.cwd; card.editedDiff = turn.diff;
+  card.editedItems = changedItems; card.editedCwd = effectiveCwd; card.editedDiff = turn.diff;
   card.editedItemsComplete = turn.itemsComplete;
   update();
   return card;

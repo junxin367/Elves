@@ -10,10 +10,13 @@ import {
   loadModels, loadSidebar, receive, renderApprovals, renderSidebar, resolvePending, shell,
   showWelcome, syncSharedSettings, updateComposer
 } from "../../core/actions.js";
+import { bumpMainSessionBinding, clearMainSessionBinding } from "../../core/main-session-bridge.js";
+import {
+  getMainConversationPane, getSideConversationPanes, notifySidePanesVisibilityChanged
+} from "../../core/pane-registry.js";
 import {
   connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionVersion, session,
-  setConnected, setPageLeaving, setSelectedId, setSelectionVersion, setSession, setSidebar,
-  setThread, sidebar, turns
+  setConnected, setPageLeaving, setSession, setSidebar, sidebar, turns
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
@@ -60,10 +63,10 @@ import { readConnectionSession, setConnection, syncConnectionState } from "./con
 import { loadSessionInstances } from "./instance-catalog.js";
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { resetRelatedSessions } from "./related.js";
-import { applyWorkspaceWindowMode, installSessionWindowTitleSync, workspaceSidePanel } from "./side-panel.js";
+import { applyWorkspaceWindowMode, installSessionWindowTitleSync } from "./side-panel.js";
 import { rememberReadingPosition } from "./thread-cache.js";
 import { restoreReadViews } from "./thread-display.js";
-import { sessionMenu } from "../shell-state.js";
+import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
 import { setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
   setSidebarRequest, setSidebarVersion,
@@ -90,7 +93,7 @@ export function disconnect() {
   clearTimeout(refreshTimer); clearTimeout(sidebarTimer); stopReceiptChecks();
   setRefreshTimer(null);
   clearTimeout(streamRetry); setStreamRetry(null);
-  setSelectionVersion(selectionVersion + 1); setSidebarVersion(sidebarVersion + 1); setConnected(false);
+  bumpMainSessionBinding({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false);
   sidebarReadRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   resetMessages();
@@ -98,7 +101,13 @@ export function disconnect() {
 export async function reconnectChangedAuthorization() {
   disconnect();
   setPendingNotificationOpen(null);
-  setSession(null); setSelectedId(null); setSidebar(null); setThread(null);
+  if (typeof sessionTools !== "undefined") {
+    sessionTools?.dispose?.();
+    if (typeof setSessionTools === "function") setSessionTools(null);
+  }
+  retireForegroundReads("授权已变更");
+  clearMainSessionBinding({ keepVersion: true });
+  setSession(null); setSidebar(null);
   syncSharedSettings(null);
   turns.clear(); transcriptEvents.clear();
   await connect();
@@ -187,10 +196,7 @@ export function startConnectionPoll(deviceId) {
   if (pageLeaving) return;
   const version = connectionPollVersion;
   connect.poll = setInterval(async () => {
-    // 隐藏的右侧侧边/子智能体 iframe 依靠共享 WebSocket 实时事件保持状态同步，不发起 15s 轮询抢占 HTTP/1.1 连接池。
     if (pageLeaving || document.hidden
-        || (typeof workspaceSidePanel === "boolean" && workspaceSidePanel
-          && document.documentElement?.dataset?.workspaceSidePanelVisible !== "true")
         || session?.device.id !== deviceId || connectionPollPending) return;
     const source = stream, nativeVersion = nativeConnectionVersion, connectionVersion = connectionCycleVersion;
     const isCurrent = () => !pageLeaving && version === connectionPollVersion && stream === source
@@ -215,12 +221,12 @@ export function startConnectionPoll(deviceId) {
       setConnection(backendAvailable(current) && stream?.readyState === EventSource.OPEN);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
       if (connected && (!wasConnected || selectedThreadReadIncomplete()
-          && !selectionController && !threadRequest && !historyRequest))
+          && !selectionController && !threadRequest && !historyRequest
+          && !(typeof getMainConversationPane === "function" && getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       void recoverQuestionReceipts();
       renderApprovals();
-      if (!(typeof workspaceSidePanel === "boolean" && workspaceSidePanel))
-        void loadSidebar(null, { resourcePriority: "background" }).catch(() => {});
+      void loadSidebar(null, { resourcePriority: "background" }).catch(() => {});
     }
     finally { if (connectionPollPending === request) setConnectionPollPending(null); }
   }, 15000);
@@ -234,6 +240,10 @@ export function retireForegroundReads(reason = "页面进入后台") {
   setSelectionController(null); setHistoryController(null);
   setThreadRequest(null); setHistoryRequest(null); setRefreshRequest(null); setSidebarRequest(null);
   setHistoryLoading(false); setHistoryLoadingTurnId(null); setHistoryLoadingOlder(false);
+  if (typeof getMainConversationPane === "function") getMainConversationPane()?.abortReads?.(reason);
+  if (typeof getSideConversationPanes === "function") {
+    for (const pane of getSideConversationPanes()) pane?.abortReads?.(reason);
+  }
   for (const controller of controllers) controller?.abort(new DOMException(reason, "AbortError"));
   // 仅退役显示读取；保留草稿、当前内容、写请求及未知回执，不把取消当作读取失败。
   clearTimeout(refreshTimer); setRefreshTimer(null);
@@ -251,6 +261,7 @@ export function suspendPage() {
   resetClaudeUsage();
   resetComposerMetrics();
   setPageLeaving(true);
+  if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
   stopClientUnreadBadgePolling(true);
   retireForegroundReads();
   stopCatalogRefresh();
@@ -315,8 +326,7 @@ async function connectPage(signal) {
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
   setConnected(false); shell(); restoreGoalComposerDrafts();
-  void loadSessionInstances().then(() => (typeof workspaceSidePanel === "boolean" && workspaceSidePanel)
-    ? null : loadSidebar(null, { fresh: true })).catch(() => {});
+  void loadSessionInstances().then(() => loadSidebar(null, { fresh: true })).catch(() => {});
   if (sidebar) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);
   setConnection(false);

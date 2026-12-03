@@ -3,6 +3,7 @@
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, reloadThread, updateComposer } from "../../core/actions.js";
+import { notifySidePanesModelsUpdated } from "../../core/pane-registry.js";
 import { creating, nativeConnectionVersion, selectedId, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { renderModelMenu } from "./composer-menus.js";
@@ -99,6 +100,7 @@ export async function loadModels(force = false, { includeAvailable = false } = {
       setModelsPromise(null); updateComposer();
       // 展示偏好刷新后，即使完整目录暂未返回，也不能让已打开的菜单残留旧的可选模型。
       if (current() && $("#model-settings") && !$("#model-settings").hidden) renderModelMenu();
+      if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
       scheduleCatalogRefresh();
     }
   }

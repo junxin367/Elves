@@ -14,6 +14,7 @@ import { marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { defaultSharedSettings } from "../assets/harness/features/settings/shared-state.js";
 import { messageActionState, renderMessageActions } from "../assets/harness/message-actions.js";
 import { backgroundTaskCount, normalizeBackgroundTasks, preserveBackgroundTaskSnapshot, taskNoticeText, updateSessionMenuAria, visibleTaskTurn } from "../assets/harness/background-tasks.js";
+import { sessionStatusPresentation } from "../assets/harness/session-status.js";
 import {
   appendLinkedText, computeRetryChainState, isRetryableTurnError, nativeTurnErrorTexts, parseTurnError,
   renderActivityErrorItem, renderTurnErrorNotice
@@ -3398,7 +3399,7 @@ test("模型按钮允许编辑消息及队列草稿时选择，仅在编辑提�
   const context = nodeVm.createContext({ nativeConnectionVersion: 1, $: () => control, sessionTypeEnabled: true,
     threadReadOnly: () => false, deleting: false, serviceSideThread: () => false, temporarySideThread: () => false, active: true,
     editingMessage: null, editingQueuedMessage: null, busy: false, stopping: false, pending: null, connected: true });
-  const gate = sourceSection('  $("#model-button").disabled =', '  $("#sidebar-view-toggle").disabled =');
+  const gate = sourceSection('  (getMainPaneRef("modelBtn") || $("#model-button")).disabled =', '  $("#sidebar-view-toggle").disabled =');
   for (const kind of ["none", "message", "queue", "side", "side-queue"]) {
     context.serviceSideThread = () => kind.startsWith("side");
     context.temporarySideThread = context.serviceSideThread;
@@ -5219,8 +5220,8 @@ test("全局 Escape 只在 computer-use 活跃时发送 turn interrupt", () => {
   });
   vm.runInContext(sourceSection("function installGlobalInputHandlers()"), context);
   context.installGlobalInputHandlers();
-  const pressEscape = () => {
-    const event = { key: "Escape", isComposing: false, defaultPrevented: false,
+  const pressEscape = (target = null) => {
+    const event = { key: "Escape", isComposing: false, defaultPrevented: false, target,
       preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
     listeners.get("keydown")(event);
     return event;
@@ -5231,21 +5232,20 @@ test("全局 Escape 只在 computer-use 活跃时发送 turn interrupt", () => {
   assert.equal(pressEscape().defaultPrevented, false);
   assert.equal(stops.length, 1);
   let returned = 0, popupClosed = 0;
-  context.workspaceSidePanel = true;
+  const dockTarget = { closest: sel => sel === ".workspace-reader" ? {} : null };
   context.relatedSessionView = { kind: "side", threadId: "side-a" };
   context.returnToParentSession = async () => returned++;
-  assert.equal(pressEscape().defaultPrevented, false, "侧边 Esc 不拦截默认操作，也不关闭或返回");
+  assert.equal(pressEscape(dockTarget).defaultPrevented, false, "侧边 Esc 不拦截默认操作，也不关闭或返回");
   assert.equal(returned, 0);
   assert.equal(stops.length, 1);
   context.activePopup = {};
   context.closePopup = () => { popupClosed++; context.activePopup = null; };
-  assert.equal(pressEscape().defaultPrevented, true);
+  assert.equal(pressEscape(dockTarget).defaultPrevented, true);
   assert.equal(popupClosed, 1, "侧边菜单仍优先响应 Esc");
   context.document.querySelector = () => ({ open: true });
-  assert.equal(pressEscape().defaultPrevented, false, "弹窗原生 Escape 取消不能被侧边标签阻止");
+  assert.equal(pressEscape(dockTarget).defaultPrevented, false, "弹窗原生 Escape 取消不能被侧边标签阻止");
   assert.equal(returned, 0);
   context.document.querySelector = () => null;
-  context.workspaceSidePanel = false;
   assert.equal(pressEscape().defaultPrevented, true);
   assert.equal(returned, 1, "手机整页关联会话的返回行为保持");
 });
@@ -8863,16 +8863,24 @@ test("新建及已有会话的权限按钮单击只切换一次，鼠标和键�
   for (const backend of ["codex", "claude"]) {
     for (const creating of [true, false]) {
       const select = selectComponentHarness(), h = composerPermissionHarness({ backend, creating });
-      const reads = [], slot = {};
+      const reads = [];
       h.context.selectControl = select.selectControl;
       h.context.icon = name => select.element("span", "ui-icon", name);
       h.context.element = select.element;
       h.context.togglePopup = select.togglePopup;
-      h.context.add = { after(node) { slot.button = node; } };
+      h.context.lifecycleAbort = { signal: undefined };
+      h.context.capabilities = { permissions: true };
+      h.context.hostMode = true;
       h.context.loadInstancePermissionCatalog = id => { reads.push(id); };
-      nodeVm.runInContext(sourceSection('  const permissions = selectControl("permission-button"',
-        "  add.popupDirection ="), h.context);
-      const control = slot.button;
+      nodeVm.runInContext(
+        "let permissionsBtn = null;\n"
+        + sourceSection("  if (capabilities?.permissions === true && hostMode) {", "  const optimizeBtn =")
+        + "\n"
+        + sourceSection("    if (permissionsBtn) {", "    addBtn.popupDirection =")
+        + "\nglobalThis.__permissionsBtn = permissionsBtn;",
+        h.context
+      );
+      const control = h.context.__permissionsBtn;
       h.context.$ = () => control;
       h.context.setSelectOptions = select.setSelectOptions;
       h.context.updateComposerPermissions();
@@ -8903,14 +8911,22 @@ test("新建及已有会话的权限按钮单击只切换一次，鼠标和键�
 });
 
 test("Codex 四种权限选择后编辑区入口同步图标和短标题，重复选择不重新保存", async () => {
-  const select = selectComponentHarness(), h = composerPermissionHarness({ creating: true }), slot = {};
+  const select = selectComponentHarness(), h = composerPermissionHarness({ creating: true });
   h.context.selectControl = select.selectControl;
   h.context.icon = name => select.element("span", "ui-icon", name);
   h.context.element = select.element;
-  h.context.add = { after(node) { slot.button = node; } };
-  nodeVm.runInContext(sourceSection('  const permissions = selectControl("permission-button"',
-    "  add.popupDirection ="), h.context);
-  const control = slot.button;
+  h.context.lifecycleAbort = { signal: undefined };
+  h.context.capabilities = { permissions: true };
+  h.context.hostMode = true;
+  nodeVm.runInContext(
+    "let permissionsBtn = null;\n"
+    + sourceSection("  if (capabilities?.permissions === true && hostMode) {", "  const optimizeBtn =")
+    + "\n"
+    + sourceSection("    if (permissionsBtn) {", "    addBtn.popupDirection =")
+    + "\nglobalThis.__permissionsBtn = permissionsBtn;",
+    h.context
+  );
+  const control = h.context.__permissionsBtn;
   h.context.$ = () => control;
   h.context.setSelectOptions = select.setSelectOptions;
   h.context.updateComposerPermissions();
@@ -8989,14 +9005,21 @@ test("Claude 入口按原生实际模式和实例默认显示，不写入隐式�
 });
 
 test("Claude 五种模式选择后入口同步原生图标和标题", async () => {
-  const select = selectComponentHarness(), h = composerPermissionHarness({ backend: "claude", creating: true }), slot = {};
+  const select = selectComponentHarness(), h = composerPermissionHarness({ backend: "claude", creating: true });
   Object.assign(h.context, {
     selectControl: select.selectControl, icon: name => select.element("span", "ui-icon", name),
-    element: select.element, add: { after(node) { slot.button = node; } }
+    element: select.element, lifecycleAbort: { signal: undefined },
+    capabilities: { permissions: true }, hostMode: true
   });
-  nodeVm.runInContext(sourceSection('  const permissions = selectControl("permission-button"',
-    "  add.popupDirection ="), h.context);
-  const control = slot.button;
+  nodeVm.runInContext(
+    "let permissionsBtn = null;\n"
+    + sourceSection("  if (capabilities?.permissions === true && hostMode) {", "  const optimizeBtn =")
+    + "\n"
+    + sourceSection("    if (permissionsBtn) {", "    addBtn.popupDirection =")
+    + "\nglobalThis.__permissionsBtn = permissionsBtn;",
+    h.context
+  );
+  const control = h.context.__permissionsBtn;
   h.context.$ = () => control;
   h.context.setSelectOptions = select.setSelectOptions;
   h.context.updateComposerPermissions();
@@ -9056,7 +9079,9 @@ test("权限选择器可保留未确认占位，显式选择才触发 change", (
 });
 
 test("权限入口紧邻加号，手机固定图标宽度且底栏强制单行", async () => {
-  assert.match(app, /add\.after\(permissions\)/);
+  assert.match(remoteSource.moduleText("features/composer/session-composer.js"),
+    /controls\.append\(addBtn,\s*\.\.\.\(permissionsBtn \? \[permissionsBtn\] : \[\]\),/);
+  assert.match(remoteSource.moduleText("features/shell.js"), /mountComposer:\s*createSessionComposer/);
   assert.match(devServerSource, /"\/api\/settings\/permissions"/);
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.composer-toolbar\{gap:6px;flex-wrap:nowrap\}/);
@@ -11676,8 +11701,8 @@ function queuedEditFeedbackHarness() {
     sourceSection("function reportMutationError(", "function acceptedSendItem("),
     sourceSection("function pendingFeedbackReady(", "function clearPendingFeedbackTimer("),
     `function renderSendFeedback(){${sourceSection("  const queuedEditAction = queuedEditSubmittingAction();",
-      '  $("#prompt").disabled =')}}`,
-    `function renderComposerPlaceholder(){${sourceSection('  $("#prompt").placeholder =',
+      '  (getMainPaneRef("prompt") || $("#prompt")).disabled =')}}`,
+    `function renderComposerPlaceholder(){${sourceSection('  (getMainPaneRef("prompt") || $("#prompt")).placeholder =',
       "  const model = currentModel(), effort = currentEffort();")}}`,
   ].join("\n"), context);
   context.updateComposer = () => { context.renderSendFeedback(); context.renderComposerPlaceholder(); };
@@ -11706,10 +11731,10 @@ test("压缩期间的队列编辑保留发送按钮、输入框和附件操作",
   h.context.updateComposer();
   assert.equal(h.send.disabled, false);
   assert.equal(h.send.dataset.action, "send");
-  nodeVm.runInContext(sourceSection('  $("#prompt").disabled =', '  syncRequestedSideInput();'), h.context);
+  nodeVm.runInContext(sourceSection('  (getMainPaneRef("prompt") || $("#prompt")).disabled =', '  syncRequestedSideInput();'), h.context);
   assert.equal(h.prompt.disabled, false);
   h.context.setComposerAttachmentsDisabled = value => { h.context.attachmentsDisabled = value; };
-  nodeVm.runInContext(sourceSection("  setComposerAttachmentsDisabled(", '  const add = $("#composer-add");'), h.context);
+  nodeVm.runInContext(sourceSection("  setComposerAttachmentsDisabled(", '  const add = getMainPaneRef("addBtn") || $("#composer-add");'), h.context);
   assert.equal(h.context.attachmentsDisabled, false);
 });
 
@@ -12882,8 +12907,6 @@ test("当前主会话的回复用三点气泡、审批用文本加勾，处理�
   const h = recentSidebarHarness();
   h.context.selectedId = h.regular.id;
   h.context.thread = { ...h.regular, requests: [{ id: "question", method: "remote/requestUserInputAsync" }] };
-  let syncs = 0;
-  h.context.syncWorkspaceSidePanelState = () => ++syncs;
   h.context.renderSidebar();
   const row = () => h.root.querySelectorAll(".thread-row").find(node => node.dataset.threadId === h.regular.id);
   assert.equal(row().querySelector(".thread-state").classList.contains("waiting"), true);
@@ -12907,7 +12930,6 @@ test("当前主会话的回复用三点气泡、审批用文本加勾，处理�
   h.context.thread.requests = [];
   h.context.renderSidebar();
   assert.equal(row().querySelector(".thread-state"), null);
-  assert.equal(syncs, 5, "包括已读刷新在内的侧栏渲染同步侧边状态");
   assert.equal(h.context.selectedId, h.regular.id);
   assert.deepEqual(h.selected, []);
 });
@@ -13659,7 +13681,7 @@ function independentPromptOptimizationHarness(backend = "claude") {
   nodeVm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   nodeVm.runInContext(sourceSection("function promptOptimizationScope()")
-    + `\nfunction renderComposerTools(){${sourceSection('  const add = $("#composer-add");\n  const usage = contextUsage(',
+    + `\nfunction renderComposerTools(){${sourceSection('  const add = getMainPaneRef("addBtn") || $("#composer-add");\n  const usage = contextUsage(',
       "  const queuedEditAction = queuedEditSubmittingAction();")}}`, context);
   context.updateComposer = () => { context.renderComposerTools(); context.updatePromptOptimization(); };
   context.updateComposer();
@@ -13856,8 +13878,9 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
   ctx.ensureAntigravityCommandCatalog();
   assert.equal(loaded.length, 3);
 
-  // 校验 shell.js（+ 点击/键盘）、new-chat.js（新建切实例/项目）与 selection.js（未探测历史会话）均已接线。
-  assert.match(remoteSource.moduleText("features/shell.js"), /add\.onclick = \(\) => \{\s*ensureAntigravityCommandCatalog\(\{ interactive: true \}\);/);
+  // 校验 session-composer.js（+ 点击/键盘，由 shell.js 挂载）、new-chat.js（新建切实例/项目）与 selection.js（未探测历史会话）均已接线。
+  assert.match(remoteSource.moduleText("features/shell.js"), /mountComposer:\s*createSessionComposer/);
+  assert.match(remoteSource.moduleText("features/composer/session-composer.js"), /addBtn\.onclick = \(\) => \{\s*ensureAntigravityCommandCatalog\(\{ interactive: true \}\);/);
   assert.match(remoteSource.moduleText("features/composer/new-chat.js"), /ensureAntigravityCommandCatalog\(\)/);
   assert.match(remoteSource.moduleText("features/conversation/selection.js"), /ensureAntigravityCommandCatalog\(\)/);
 });
@@ -15193,18 +15216,16 @@ test("其他 Codex 持有时原编辑器隐藏，提示仅提供重试且保留�
   assert.equal(h.context.threadReadOnly(), true);
   assert.equal(h.nodes.get("#prompt").value, h.draft.text);
   assert.equal(h.context.draft, h.draft); assert.equal(h.context.queue, h.queue);
-  const inputArea = sourceSection('<div class="composer-area">', '    </main>');
-  assert.ok(inputArea.indexOf('id="thread-ownership"') > inputArea.indexOf('class="composer-anchor"'),
-    "占用提示复用原输入框的会话底部容器");
-  assert.ok(inputArea.indexOf('id="thread-ownership"') < inputArea.indexOf('<form id="composer"'),
-    "提示在原编辑器相邻位置替换，不放入消息区或页头");
-  const banner = sourceSection('<div id="thread-ownership"', '<form id="composer"');
-  assert.match(banner, /<strong>已在另一个应用中打开<\/strong>/);
+  const composerSrc = remoteSource.moduleText("features/composer/session-composer.js");
+  assert.match(composerSrc, /composerAnchor\.append\(\s*approvalArea,\s*expiredBanner,\s*ownershipBanner,\s*form,/);
+  assert.match(composerSrc, /ownershipBanner\.id\s*=\s*"thread-ownership"/, "占用提示在统一 session-composer 中挂于 composerAnchor");
+  const banner = sourceSection('  const ownershipBanner = element("div", "thread-ownership-banner");', '  const skillMenuId =');
+  assert.match(banner, /"已在另一个应用中打开"/);
   assert.match(banner, /请先在那边关闭会话，才能在这里继续。/);
-  assert.match(banner, /thread-ownership-retry/);
-  assert.ok(banner.indexOf("thread-ownership-retry") < banner.indexOf("thread-ownership-release"),
+  assert.match(banner, /ownershipRetryBtn/);
+  assert.ok(banner.indexOf("ownershipRetryBtn") < banner.indexOf("ownershipReleaseBtn"),
     "“关闭其他占用”排在重试按钮右侧");
-  assert.match(banner, /id="thread-ownership-release"[^>]*hidden>关闭其他占用</, "默认隐藏，由服务端能力决定是否显示");
+  assert.match(banner, /ownershipReleaseBtn\.hidden\s*=\s*true/, "默认隐藏，由服务端能力决定是否显示");
   assert.doesNotMatch(banner, /fork|分叉/);
   h.context.thread = { id: "another", backend: "codex", externalWriter: true, readOnly: true };
   assert.equal(h.context.threadOwnedElsewhere(), false, "其他会话的状态不能隐藏当前编辑器");
@@ -17703,7 +17724,7 @@ test("发送状态诊断区分未读完整、回执和压缩锁定，只在状�
   vm.createContext(context);
   context.nativeConnectionVersion ??= 1;
   const update = vm.runInContext(`() => {${sourceSection(
-    "  const blockedBy =", '  $("#prompt").disabled =')}}`, context);
+    "  const blockedBy =", '  (getMainPaneRef("prompt") || $("#prompt")).disabled =')}}`, context);
   update();
   assert.equal(context.send.disabled, true);
   assert.equal(events.at(-1).fields.blockedBy, "thread-not-loaded");
@@ -18124,7 +18145,7 @@ test("侧边关联读取不完整时保留持久标签，完整列表才确认�
 });
 
 test("关联列表和名称事件同步侧边标签标题，不依赖当前选中的会话", () => {
-  const h = sideCreationNavigationHarness(), c = h.context, titles = [], panelUpdates = [];
+  const h = sideCreationNavigationHarness(), c = h.context, titles = [];
   c.sessionTools = { updateThreadTitle: (...values) => titles.push(values) };
   c.discardPersistentThreadDisplay = () => {};
   c.retireNativeSideThreads = async () => {};
@@ -18134,7 +18155,6 @@ test("关联列表和名称事件同步侧边标签标题，不依赖当前选�
   ] });
   assert.deepEqual(titles, [["side-a", "列表中的新名称", "related"]]);
   c.applySidebarThreadTitle = () => false;
-  c.syncWorkspaceSidePanelState = () => panelUpdates.push(true);
   c.document.getElementById = () => null;
   vm.runInContext(`function receiveTitle(event) {
     const params = event.params, eventThreadId = params.threadId; let sidebarChanged = false;
@@ -18146,7 +18166,7 @@ test("关联列表和名称事件同步侧边标签标题，不依赖当前选�
   c.selectedId = "side-a"; c.thread = { id: "side-a", viewKind: "side", title: "旧名称" };
   c.receiveTitle({ method: "thread/name/updated", params: { threadId: "side-a", name: "当前侧边新名称" } });
   assert.equal(c.thread.title, "当前侧边新名称");
-  assert.equal(panelUpdates.length, 1, "名称变化立即通知外层，不能等待运行状态变化");
+  assert.deepEqual(titles.at(-1), ["side-a", "当前侧边新名称"], "名称变化立即同步已打开标签，不依赖运行状态变化");
 });
 
 test("临时侧边关闭回执确认后清理对应标签，未确认关闭时保留", async () => {
@@ -18170,25 +18190,28 @@ test("临时侧边关闭回执确认后清理对应标签，未确认关闭时�
   assert.equal(c.selectedId, "other");
 });
 
-test("嵌入侧边收到确认关闭后通知外层，不把主会话导航进原标签", async () => {
-  const h = sideCreationNavigationHarness(), c = h.context, sent = [];
+test("确认关闭侧边会话时关闭同文档标签，手机整页查看中则返回主会话", async () => {
+  const h = sideCreationNavigationHarness(), c = h.context, closed = [];
   let returned = 0;
-  c.selectedId = "temporary-side"; c.workspaceSidePanel = true;
-  c.relatedSessionView = { threadId: c.selectedId, kind: "side", parentThreadId: "main",
-    ephemeral: true, scope: c.privateInputScope(c.session) };
-  c.thread = { id: c.selectedId, viewKind: "side" };
+  c.selectedId = "main";
+  c.sessionTools = { closeThread: (...args) => closed.push(args) };
   c.sessionMenu.removeThread = () => {};
   c.transcriptCache = { remove() {} }; c.threadDisplays = new Map();
   c.threadDisplayKey = id => id; c.discardPersistentThreadDisplay = () => {};
   c.syncSideThreadUnread = () => {}; c.updateComposer = () => {};
-  c.syncWorkspaceSidePanelState = () => sent.push(c.thread.sideThreadClosed);
   c.returnToParentSession = async () => returned++;
   vm.runInContext(sourceSection("async function retireNativeSideThreads(", "async function openRelatedThread("), c);
   await c.retireNativeSideThreads(["temporary-side"]);
+  assert.deepEqual(closed, [["temporary-side", "side", null]], "同文档侧边标签同步卸载");
+  assert.equal(returned, 0, "主会话视图不变");
+  // 手机整页查看该侧边时返回父会话
+  c.selectedId = "temporary-side";
+  c.relatedSessionView = { threadId: c.selectedId, kind: "side", parentThreadId: "main",
+    ephemeral: true, scope: c.privateInputScope(c.session) };
+  c.thread = { id: c.selectedId, viewKind: "side" };
+  await c.retireNativeSideThreads(["temporary-side"]);
   assert.equal(c.thread.sideThreadClosed, true);
-  assert.deepEqual(sent, [true]);
-  assert.equal(returned, 0);
-  assert.equal(c.selectedId, "temporary-side", "等待外层移除 iframe，不在原 iframe 切换会话");
+  assert.equal(returned, 1);
 });
 
 test("菜单失败快照保留上次持久侧边行，临时侧边不由旧快照复活", () => {
@@ -18369,17 +18392,17 @@ test("PC 只隐藏等待面板时仍登记并接替创建结果，保留面板�
   assert.equal(h.writes.length, 1);
 });
 
-test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机和不可写会话不触发", () => {
-  const calls = [], forwarded = [];
+test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读与子智能体面板不触发", () => {
+  const calls = [];
+  let targetPane = null;
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    workspaceSidePanel: false, isAndroidContainer: () => false, matchMedia: () => ({ matches: true }),
+    isAndroidContainer: () => false, matchMedia: () => ({ matches: true }),
     session: {}, creating: false, relatedSessionView: null, connected: true,
     selectedId: "main", thread: { id: "main" }, sideThreadsEnabled: () => true, threadReadOnly: () => false,
     document: { hidden: false, querySelector: () => null, documentElement: { dataset: {} } },
     sessionMenu: { canCreateSideThread: () => true },
+    conversationPaneFromNode: () => targetPane,
     runRelatedOperation: async action => calls.push(action), notice() {},
-    window: { parent: { postMessage: (...args) => forwarded.push(args) } },
-    location: { origin: "http://127.0.0.1:45222" },
   });
   nodeVm.runInContext(sourceSection("function createDesktopSideThread(", "function showSideCreation("), context);
   const key = changes => ({ key: "s", code: "KeyS", ctrlKey: true, altKey: true, metaKey: false,
@@ -18399,20 +18422,29 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机和不可�
   context.threadReadOnly = () => false;
   context.sessionMenu.canCreateSideThread = () => false;
   assert.equal(context.handleSideThreadShortcut(key()), false);
+  context.sessionMenu.canCreateSideThread = () => true;
   assert.equal(calls.length, 2);
-  context.workspaceSidePanel = true;
-  assert.equal(context.handleSideThreadShortcut(key()), true);
-  assert.equal(forwarded.length, 1);
-  assert.equal(forwarded[0][0].type, "codex-elves-create-side-thread");
-  assert.equal(calls.length, 2, "侧边输入框只转交主页面，不从侧边再次派发");
-  context.document.documentElement.dataset.workspaceSidePanelVisible = "false";
-  assert.equal(context.handleSideThreadShortcut(key()), false);
+  // 同文档可写侧边面板允许触发创建；只读子智能体面板不得获得创建写入能力
+  targetPane = { mode: "subagent" };
+  assert.equal(context.handleSideThreadShortcut(key()), false, "只读子智能体面板不响应新建侧边快捷键");
+  targetPane = { mode: "side" };
+  assert.equal(context.handleSideThreadShortcut(key()), true, "同文档可写侧边面板直接触发主会话创建");
+  assert.equal(calls.length, 3);
 });
 
 test("隐藏的侧边标签即使请求打开确认也不标记已读，显示后沿用原确认流程", async () => {
-  const calls = [], document = { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "false" } } };
+  const calls = [], readNotified = [], synced = [];
+  const document = { hidden: false, documentElement: { dataset: {} } };
+  const pane = {
+    threadId: "side-a",
+    disposed: false, visible: false,
+    state: { thread: { id: "side-a", hasUnreadTurn: true }, historyInitialized: true, historyError: "",
+      transcriptChecking: false, followMessages: true, messageVersion: 1 },
+    callbacks: { onThreadRead: id => readNotified.push(id) },
+    syncTabState: force => synced.push(force),
+  };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    document, selectedId: "side-a", thread: { id: "side-a", hasUnreadTurn: true }, connected: true,
+    document, selectedId: "main", thread: { id: "main" }, connected: true,
     historyInitialized: true, historyError: "", transcriptChecking: false, followMessages: true,
     threadActionReadOnly: () => false, threadDeletionLocked: () => false, threadDeleted: () => false,
     readMarkRequests: new Map(), recentPrioritySelectionSuppressions: new Set(), sidebarReadRefreshSuppressions: new Set(),
@@ -18421,94 +18453,91 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
     markSidebarThreadReadLocally() {}, syncSideThreadUnread() {}, renderSidebar() {},
   });
   nodeVm.runInContext(sourceSection("async function markVisibleThreadRead("), context);
-  await context.markVisibleThreadRead("side-a", { opened: true });
+  await context.markVisibleThreadRead("side-a", { opened: true, pane });
   assert.equal(calls.length, 0);
-  assert.equal(context.thread.hasUnreadTurn, true);
-  document.documentElement.dataset.workspaceSidePanelVisible = "true";
-  await context.markVisibleThreadRead("side-a");
+  assert.equal(pane.state.thread.hasUnreadTurn, true);
+  pane.visible = true;
+  await context.markVisibleThreadRead("side-a", { pane });
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "markRead");
-  assert.equal(context.thread.hasUnreadTurn, false);
+  assert.equal(pane.state.thread.hasUnreadTurn, false);
+  assert.deepEqual(readNotified, ["side-a"]);
+  assert.deepEqual(synced, [true]);
 });
 
-test("侧边页面只接受同源父页面的显隐和聚焦请求，只聚焦可见且可编辑的侧边", async () => {
-  const messages = [], parent = { postMessage: (...args) => messages.push(args) };
-  const handlers = new Map(), marked = [], focused = [], synced = [];
-  const document = { documentElement: { dataset: { workspaceSidePanelVisible: "false" } }, querySelector: () => null,
+test("页面可见性监听同步主页面与所有同文档侧边面板租约，手机侧边输入框延迟聚焦一次", async () => {
+  const handlers = new Map(), focused = [], mainPresences = [], panePresences = [];
+  const document = { hidden: false, documentElement: { dataset: {} }, querySelector: () => null,
     addEventListener: (name, fn) => handlers.set(name, fn) };
   const prompt = { isConnected: true, isContentEditable: true, disabled: false,
     closest: () => null, focus: options => focused.push(options.preventScroll) };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    workspaceSidePanel: true, window: { parent, addEventListener: (name, fn) => handlers.set(name, fn) },
-    location: { origin: "http://127.0.0.1:45222" }, document,
+    window: { addEventListener: (name, fn) => handlers.set(name, fn) },
+    document,
     session: { readOnly: false }, privateInputScope: () => "scope", selectedId: "side-a", selectionVersion: 1,
     thread: { id: "side-a", viewKind: "side" }, creating: false, pageLeaving: false,
     $: () => prompt, threadReadOnly: () => context.session.readOnly,
-    markVisibleThreadRead: async () => marked.push(true),
-    syncWorkspaceSidePanelState() {}, syncSideThreadPresence() {}, reloadThread: async () => {},
-    updateComposer: () => synced.push(document.documentElement.dataset.workspaceSidePanelVisible),
+    focusPromptEnd: () => false,
+    syncSideThreadPresence: (leaving = false) => mainPresences.push(leaving),
+    syncAllSidePanePresences: (leaving = false) => panePresences.push(leaving),
   });
-  nodeVm.runInContext(sourceSection("function sideComposerEditor(", "function syncWorkspaceSidePanelState(")
-    + sourceSection("function installSidePanelMessageListener(", "let sidePresenceViewId"), context);
+  nodeVm.runInContext(sourceSection("function sideComposerEditor(", "let sidePresenceViewId"), context);
   context.installSidePanelMessageListener();
-  const listener = handlers.get("message"), data = { type: "codex-elves-side-panel-visibility", visible: true };
-  const focus = { type: "codex-elves-side-panel-focus", threadId: "side-a" };
-  assert.equal(messages.length, 0);
-  listener({ source: parent, origin: context.location.origin, data: focus });
-  assert.equal(focused.length, 0, "不可见时不能索取输入焦点");
-  listener({ source: {}, origin: context.location.origin, data });
-  listener({ source: parent, origin: "https://other.example", data });
-  assert.equal(marked.length, 0);
-  listener({ source: parent, origin: context.location.origin, data });
-  assert.equal(marked.length, 1);
-  assert.equal(document.documentElement.dataset.workspaceSidePanelVisible, "true");
-  listener({ source: {}, origin: context.location.origin, data: focus });
-  listener({ source: parent, origin: "https://other.example", data: focus });
-  listener({ source: parent, origin: context.location.origin, data: { ...focus, threadId: "side-b" } });
-  assert.equal(focused.length, 0);
-  listener({ source: parent, origin: context.location.origin, data: focus });
-  assert.deepEqual(focused, [true]);
+  // 页面可见性与 pagehide/pageshow 同步主页面与全部同文档侧边面板租约
+  handlers.get("visibilitychange")();
+  handlers.get("pagehide")();
+  handlers.get("pageshow")();
+  assert.deepEqual(mainPresences, [false, true, false]);
+  assert.deepEqual(panePresences, [false, true, false]);
+  // 手机整页侧边延迟聚焦：只读或过期不聚焦，中途交互取消聚焦，解锁后仅聚焦一次
   context.session.readOnly = true;
-  listener({ source: parent, origin: context.location.origin, data: focus });
-  context.session.readOnly = false; context.thread.sideThreadExpired = true;
-  listener({ source: parent, origin: context.location.origin, data: focus });
-  assert.deepEqual(focused, [true], "只读或已过期时不聚焦");
+  context.requestSideComposerFocus("side-a");
+  context.syncRequestedSideInput();
+  assert.equal(focused.length, 0, "只读时不聚焦");
+  context.session.readOnly = false;
+  context.thread.sideThreadExpired = true;
+  context.requestSideComposerFocus("side-a");
+  context.syncRequestedSideInput();
+  assert.equal(focused.length, 0, "已过期时不聚焦");
   context.thread.sideThreadExpired = false;
-  context.workspaceSidePanel = false;
   context.requestSideComposerFocus("side-a");
   handlers.get("pointerdown")();
   context.syncRequestedSideInput();
-  assert.deepEqual(focused, [true], "异步等待期间的新输入意图取消旧聚焦");
+  assert.equal(focused.length, 0, "异步等待期间的新输入意图取消旧聚焦");
   context.requestSideComposerFocus("side-a");
   prompt.disabled = true; context.syncRequestedSideInput();
   prompt.disabled = false; context.syncRequestedSideInput();
   context.syncRequestedSideInput();
-  assert.deepEqual(focused, [true, true], "手机只在输入框可编辑后聚焦一次");
-  context.workspaceSidePanel = true;
-  listener({ source: parent, origin: context.location.origin, data: { ...data, visible: false } });
-  assert.equal(marked.length, 1);
-  assert.equal(document.documentElement.dataset.workspaceSidePanelVisible, "false");
-  assert.deepEqual(synced, ["true", "false"]);
+  assert.deepEqual(focused, [true], "手机只在输入框可编辑后聚焦一次");
 });
 
-test("侧边查看租约只为可见页面续期，隐藏、切换与旧授权停止续租", () => {
-  let now = 1000;
+test("侧边查看租约只为可见页面与同文档可见面板续期，隐藏、切换与旧授权停止续租", () => {
+  let now = 1000, idSeq = 0;
   const timers = new Map(), calls = [];
   const c = nodeVm.createContext({
     sidePresenceViewId: null, sidePresenceSequence: 0, sidePresenceRecord: null, sidePresenceTimer: null,
-    SIDE_PRESENCE_INTERVAL: 30000, Date: { now: () => now },
+    SIDE_PRESENCE_INTERVAL: 30000, Date: { now: () => now }, Map, Math,
     session: { device: { id: "device" }, capabilities: { sideIdleRelease: true } },
-    scope: "scope-a", privateInputScope: () => c.scope, randomId: () => "page-id",
+    scope: "scope-a", privateInputScope: () => c.scope, randomId: () => `page-id-${++idSeq}`,
     selectedId: "side-a", thread: { id: "side-a", serviceSide: true }, connected: true,
-    creating: false, pageLeaving: false, workspaceSidePanel: true,
-    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "false" } } },
+    creating: false, pageLeaving: false,
+    document: { hidden: false, documentElement: { dataset: {} } },
     api: async (path, payload) => { calls.push({ path, payload }); return { ok: true }; },
     clearTimeout: token => timers.delete(token),
     setTimeout: (callback, delay) => { const token = {}; timers.set(token, { callback, delay }); return token; },
   });
   nodeVm.runInContext(sourceSection("function syncSideThreadPresence("), c);
-  c.syncSideThreadPresence(); assert.equal(calls.length, 0, "隐藏的 iframe 不能延长查看租约");
-  c.document.documentElement.dataset.workspaceSidePanelVisible = "true";
+  // 1) 同文档多面板租约：隐藏面板不续租，可见后独立 viewId 续租并支持释放
+  const sideThreadA = { id: "pane-side-1", serviceSide: true };
+  c.syncPaneSidePresence("pane-1", { threadId: "pane-side-1", thread: sideThreadA, visible: false });
+  assert.equal(calls.length, 0, "隐藏的同文档侧边面板不能延长查看租约");
+  c.syncPaneSidePresence("pane-1", { threadId: "pane-side-1", thread: sideThreadA, visible: true });
+  assert.equal(calls[0].payload.threadId, "pane-side-1");
+  assert.equal(calls[0].payload.visible, true);
+  c.releasePaneSidePresence("pane-1");
+  assert.equal(calls[1].payload.visible, false);
+  calls.length = 0;
+  // 2) 主页面/手机整页侧边租约：可见续租、后台/切换/换授权/离页停止续租
   c.syncSideThreadPresence(); assert.equal(calls[0].payload.visible, true);
   c.syncSideThreadPresence(); assert.equal(calls.length, 1, "普通重绘不重复发送心跳");
   assert.equal([...timers.values()][0].delay, 30000);
@@ -18522,32 +18551,29 @@ test("侧边查看租约只为可见页面续期，隐藏、切换与旧授权�
   const previous = calls.length; c.scope = "scope-b"; c.syncSideThreadPresence();
   assert.equal(calls.length, previous + 1, "新授权不能代替旧授权提交隐藏旧页面");
   assert.ok(calls.every((call, index) => call.path === "/api/read/sidePresence"
-    && call.payload.viewId === "page-id" && call.payload.sequence === index + 1));
+    && call.payload.sequence === index + 1));
   c.syncSideThreadPresence(true); assert.equal(calls.at(-1).payload.visible, false); assert.equal(timers.size, 0);
 });
 
 test("主会话和侧边的完整请求快照同步审批与异步问答，旧快照不恢复已处理请求", () => {
-  const sent = [], refreshes = [], states = new Map();
+  const paneNotified = [], refreshes = [], states = new Map();
   const row = { id: "side-a", hasUnreadTurn: false, priority: { active: true, attentionState: "active" } };
   const other = { id: "other-main", hasUnreadTurn: false, priority: { active: false, attentionState: "idle" } };
-  const parent = { postMessage: data => sent.push(data) };
   const context = nodeVm.createContext({
-    workspaceSidePanel: true, window: { parent }, location: { origin: "http://127.0.0.1:45222" },
-    workspaceSidePanelStateSignature: "", creating: false, selectedId: row.id, connected: true, pageLeaving: false,
-    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "true" } } }, followMessages: true,
+    creating: false, selectedId: row.id, connected: true, pageLeaving: false,
+    document: { hidden: false, documentElement: { dataset: {} } }, followMessages: true,
     session: { device: { id: "device" } }, thread: { ...row, status: { type: "active" }, requests: [] },
     sidebar: { recent: [row, other], pinnedThreads: [{ ...row }], projects: [{ threads: [{ ...row }] }] },
     blockingRequestStates: states, approvalReplies: new Map(), questionVersion: 0, notifiedQuestions: null,
     renderSidebar: () => refreshes.push(true),
-    renderApprovals: () => { context.syncWorkspaceSidePanelState(); context.renderSidebar(); },
+    renderApprovals: () => { context.renderSidebar(); },
+    notifySidePanesApprovalChanged: id => paneNotified.push(id),
   });
   nodeVm.runInContext([
     sourceSection("function blockingRequestState(", "function approvalReplyKey("),
     sourceSection("function replaceAsyncQuestions(", "function setQuestionReceipt("),
     sourceSection("function replaceRequestSnapshot(", "async function submitBlockingRequest("),
     sourceSection("function sidebarAttentionState("),
-    sourceSection("function sidePanelUnread(", "function sideComposerEditor("),
-    sourceSection("function sideComposerEditor(", "function installSidePanelMessageListener("),
   ].join("\n"), context);
   const snapshot = requestsRevision => ({ requestsEpoch: "native-epoch", requestsRevision });
   const approval = { id: "approve", method: "item/commandExecution/requestApproval" };
@@ -18556,17 +18582,14 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
   assert.equal(context.thread.requests.length, 2);
   assert.equal(context.notifiedQuestions[0].id, question.id);
   assert.equal(context.sidebarAttentionState(row), "waiting");
-  assert.equal(sent.at(-1).unread, false);
-  assert.equal(sent.at(-1).displayStatus.state, "approval");
-  assert.equal(sent.at(-1).running, false);
+  assert.equal(sessionStatusPresentation(context.thread).state, "approval");
+  assert.equal(paneNotified.at(-1), row.id, "请求快照变化立即广播到同文档侧边面板");
   assert.equal(context.sidebarAttentionState(context.sidebar.pinnedThreads[0]), "waiting");
   assert.equal(context.sidebarAttentionState(context.sidebar.projects[0].threads[0]), "waiting");
   context.thread.hasUnreadTurn = false;
-  context.syncWorkspaceSidePanelState(true);
-  assert.equal(sent.at(-1).unread, false, "等待请求不借用正文未读");
-  assert.equal(sent.at(-1).displayStatus.state, "approval", "正文已读不能消除审批、问答提醒");
+  assert.equal(sessionStatusPresentation(context.thread).state, "approval", "正文已读不能消除审批、问答提醒");
   context.applyBlockingRequestsSnapshot(row.id, [question], snapshot(2));
-  assert.equal(sent.at(-1).displayStatus.state, "reply", "审批处理后自动露出仍未回答的提问");
+  assert.equal(sessionStatusPresentation(context.thread).state, "reply", "审批处理后自动露出仍未回答的提问");
   const late = { id: row.id, requests: [approval, question], ...snapshot(1) };
   context.mergeBlockingRequestsRead(row.id, late, 0);
   assert.deepEqual(Array.from(late.requests, request => request.id), [question.id]);
@@ -18575,28 +18598,23 @@ test("主会话和侧边的完整请求快照同步审批与异步问答，旧�
   assert.equal(context.thread.requests.length, 0);
   assert.equal(context.notifiedQuestions.length, 0);
   assert.equal(context.sidebarAttentionState(row), "active");
-  assert.equal(sent.at(-1).unread, false);
-  assert.equal(sent.at(-1).running, true);
-  const before = sent.length;
   context.applyBlockingRequestsSnapshot(other.id, [question], snapshot(1));
   assert.equal(context.sidebarAttentionState(other), "waiting", "后台主会话的问答立即提醒");
   assert.equal(context.thread.id, row.id);
-  assert.equal(sent.length, before, "其他主会话请求不能覆盖侧边标签");
   context.applyBlockingRequestsSnapshot(other.id, [], snapshot(2));
   assert.equal(context.sidebarAttentionState(other), "idle");
   context.applyBlockingRequestsSnapshot(row.id, [question], snapshot(4));
   context.invalidateBlockingRequests(row.id, question.id, true);
   assert.equal(context.thread.requests.length, 0, "原生 resolved 也移除完整快照中的异步问答");
-  assert.equal(sent.at(-1).unread, false);
   context.mergeBlockingRequestsRead(row.id, { ...row, requests: [question], ...snapshot(4) }, 0);
   assert.equal(context.thread.requests.length, 0, "相同版本的迟到读取不恢复已处理问答");
   assert.ok(refreshes.length >= 5);
 });
 
-test("审批面板变化立即同步侧边未读和主侧栏，原卡片复用时仍补齐侧边状态", () => {
-  const calls = [], root = { children: [] };
+test("审批面板变化同步主侧栏，并支持按 target 隔离渲染同文档侧边面板审批区", () => {
+  const calls = [], root = { children: [] }, paneRoot = { children: [] };
   const context = nodeVm.createContext({
-    syncPendingFeedbackTimer() {}, syncWorkspaceSidePanelState: () => calls.push("side"),
+    syncPendingFeedbackTimer() {},
     renderSidebar: () => calls.push("sidebar"), renderQueueArea: () => calls.push("queue"), $: () => root,
     session: { device: { id: "device" } }, thread: { id: "main", requests: [] },
     connected: true, threadReadOnly: () => false, approvalsAllowed: () => true,
@@ -18606,80 +18624,44 @@ test("审批面板变化立即同步侧边未读和主侧栏，原卡片复用�
   });
   nodeVm.runInContext(sourceSection("function renderApprovals() {", "  approvalResizeObserver?.disconnect();") + "\n}", context);
   context.renderApprovals();
-  assert.deepEqual(calls, ["side", "sidebar"]);
+  assert.deepEqual(calls, ["sidebar"]);
   context.renderApprovals();
-  assert.deepEqual(calls, ["side", "sidebar", "side"]);
+  assert.deepEqual(calls, ["sidebar"], "无变化时跳过重复侧栏重绘");
   context.thread.backend = "antigravity";
   context.thread.requests = [{ id: "form", method: "item/tool/requestUserInput", params: { nativeForm: true } }];
   context.renderApprovals();
-  assert.deepEqual(calls.slice(-3), ["side", "queue", "sidebar"]);
+  assert.deepEqual(calls.slice(-2), ["queue", "sidebar"]);
   context.thread.requests = [];
   context.renderApprovals();
-  assert.deepEqual(calls.slice(-3), ["side", "queue", "sidebar"]);
+  assert.deepEqual(calls.slice(-2), ["queue", "sidebar"]);
+  const beforePane = calls.length;
+  context.renderApprovals({ root: paneRoot, thread: { id: "side-a", requests: [] } });
+  assert.equal(calls.length, beforePane, "渲染侧边面板审批区不影响主会话队列与侧栏签名");
+  assert.equal(typeof paneRoot._paneApprovalSignature, "string");
 });
 
-test("侧边标签执行状态沿用原生状态并去重，排队占位和等待用户不显示执行中", () => {
-  const sent = [], parent = { postMessage: (data, origin) => sent.push({ ...data, origin }) };
-  const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    workspaceSidePanel: true, window: { parent }, location: { origin: "http://127.0.0.1:45222" },
-    workspaceSidePanelStateSignature: "", creating: false, selectedId: "side-a", connected: true, pageLeaving: false,
-    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "true" } } }, followMessages: true,
-    session: { device: { id: "fixture-device" } },
-    thread: { id: "side-a", status: { type: "active" } },
-  });
-  nodeVm.runInContext(sourceSection("function sidebarAttentionState(")
-    + sourceSection("function sidePanelUnread(", "function sideComposerEditor(")
-    + sourceSection("function sideComposerEditor(", "function installSidePanelMessageListener("), context);
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, true);
-  assert.equal(sent.at(-1).threadId, "side-a");
-  assert.equal(sent.at(-1).origin, context.location.origin);
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.length, 1);
-  context.thread.status = { type: "idle" };
-  context.thread.queuedMessages = [{ text: "尚未执行" }];
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, false);
-  assert.equal(sent.at(-1).unread, false);
-  context.thread.status = { type: "pending" };
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.length, 2);
-  context.thread.status = { type: "running" };
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, true);
-  context.thread.status = { type: "active", activeFlags: ["waitingOnApproval"] };
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, false);
-  context.thread.status = "active";
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, true);
-  context.connected = false;
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).running, false);
-  context.thread.hasUnreadTurn = true;
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).unread, true, "执行状态不变时正文未读变化也要推送");
-  context.thread.hasUnreadTurn = false;
-  context.thread.priority = { attentionState: "unread" };
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).unread, false, "明确的已读回执优先于尚未更新的 priority");
-  const beforeRename = sent.length;
-  context.thread.title = "自动命名后的侧边";
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.length, beforeRename + 1, "仅名称变化也必须推送");
-  assert.equal(sent.at(-1).title, "自动命名后的侧边");
-  context.thread.sideThreadExpired = true;
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).closed, false, "过期或不可读取不能充当确认关闭");
-  context.thread.sideThreadClosed = true;
-  context.syncWorkspaceSidePanelState();
-  assert.equal(sent.at(-1).closed, true);
-  const count = sent.length;
-  context.syncWorkspaceSidePanelState(true);
-  assert.equal(sent.length, count + 1, "父页面握手后补发当前状态，不依赖之前的推送是否到达");
-  context.workspaceSidePanel = false;
-  context.syncWorkspaceSidePanelState(true);
-  assert.equal(sent.length, count + 1);
+test("同文档侧边面板九状态与执行判断沿用原生状态，排队占位和等待用户不显示执行中", () => {
+  const context = nodeVm.createContext({});
+  nodeVm.runInContext(sourceSection("function sidebarAttentionState("), context);
+  const runningFor = (thread, connected = true) => {
+    const status = thread.status?.status || thread.status;
+    const type = typeof status === "string" ? status : status?.type;
+    const attention = context.sidebarAttentionState(thread);
+    return connected && thread.sideThreadClosed !== true
+      && ["active", "inProgress", "running"].includes(type) && attention !== "waiting";
+  };
+  assert.equal(runningFor({ id: "side-a", status: { type: "active" } }), true);
+  assert.equal(runningFor({ id: "side-a", status: { type: "idle" }, queuedMessages: [{ text: "尚未执行" }] }), false);
+  assert.equal(runningFor({ id: "side-a", status: { type: "pending" } }), false);
+  assert.equal(runningFor({ id: "side-a", status: { type: "running" } }), true);
+  assert.equal(runningFor({ id: "side-a", status: { type: "active", activeFlags: ["waitingOnApproval"] } }), false);
+  assert.equal(runningFor({ id: "side-a", status: "active" }), true);
+  assert.equal(runningFor({ id: "side-a", status: "active" }, false), false);
+  assert.equal(runningFor({ id: "side-a", status: "active", sideThreadClosed: true }), false);
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state, "idle",
+    "明确的已读状态优先于尚未更新的 priority");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state, "unread");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true, requests: [{ method: "item/commandExecution/requestApproval" }] }).state, "approval");
 });
 
 test("自动进入新建页保留用户已经展开的侧栏，显式新建仍关闭侧栏", async () => {
@@ -20615,17 +20597,16 @@ test("侧边 turn/completed 与主会话共用可见跟随未读规则", () => {
 });
 
 test("侧边标签未读状态尊重正文已读和审批优先级", () => {
-  const context = nodeVm.createContext({
-    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "true" } } },
-    thread: { hasUnreadTurn: false }
-  });
-  nodeVm.runInContext(sourceSection("function sidePanelUnread(", "function sideComposerEditor("), context);
-  assert.equal(context.sidePanelUnread("unread"), false, "明确的正文已读不显示蓝点");
-  context.thread.hasUnreadTurn = true;
-  assert.equal(context.sidePanelUnread("unread"), true, "正文未读保留蓝点");
-  assert.equal(context.sidePanelUnread("waiting"), true, "等待期间仍保留真实正文未读记录");
-  context.thread.hasUnreadTurn = false;
-  assert.equal(context.sidePanelUnread("waiting"), false, "审批使用问号气泡，不制造正文未读蓝点");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false, priority: { attentionState: "unread" } }).state, "idle",
+    "明确的正文已读不显示蓝点");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true }).state, "unread",
+    "正文未读保留蓝点");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: true,
+    requests: [{ method: "item/commandExecution/requestApproval" }] }).state, "approval",
+    "等待期间审批优先显示，不覆盖真实正文未读记录");
+  assert.equal(sessionStatusPresentation({ id: "side-a", hasUnreadTurn: false,
+    requests: [{ method: "remote/requestUserInputAsync" }] }).state, "reply",
+    "问答使用三点气泡，不制造正文未读蓝点");
 });
 
 test("Claude 恢复后单独压缩的状态行始终位于已经完成的回复之后", () => {
@@ -21719,7 +21700,10 @@ function claudeHistoryModelMenuHarness({ cached = false, stale = false } = {}) {
   }
   const menu = element("div"), trigger = element("button");
   menu.hidden = true;
+  menu.isConnected = true;
+  menu.querySelector = () => null;
   const context = vm.createContext({ nativeConnectionVersion: 1,
+    disposed: false, modelBtn: trigger, modelMenu: menu,
     creating: false, selectedId: "claude-00000000-0000-4000-8000-000000000001",
     thread: { id: "claude-00000000-0000-4000-8000-000000000001", backend: "claude",
       instanceId: "claude:wsl:history", model: "history-haiku", reasoningEffort: "high" },
@@ -21745,7 +21729,7 @@ function claudeHistoryModelMenuHarness({ cached = false, stale = false } = {}) {
     },
   });
   vm.runInContext(sourceSection("async function loadModels(", "async functi"), context);
-  vm.runInContext(sourceSection('  $("#model-button").onclick = async () => {', '  $("#model-settings").onkeydown ='), context);
+  vm.runInContext(sourceSection("    modelBtn.onclick = async () => {", "    modelMenu.onkeydown ="), context);
   return { context, reads, cacheWrites, menu, trigger, catalog, settle: () => new Promise(resolve => setImmediate(resolve)) };
 }
 
@@ -22484,7 +22468,7 @@ test("新版多仓库页面连接旧后台时仅对旧白名单拒绝回退，�
   await assert.rejects(context.requestChanges({ threadId: "thread" }), error => error.code === 403);
 });
 
-test("主会话保留背景透明度与铺法，侧边页不重绘图片或叠加透明度", () => {
+test("主会话保留背景透明度与铺法，无底图时隐藏且同文档侧边面板天然共用顶层底图", () => {
   const attributes = new Map();
   const image = {
     hidden: true, style: {},
@@ -22493,7 +22477,7 @@ test("主会话保留背景透明度与铺法，侧边页不重绘图片或叠�
     set src(value) { attributes.set("src", value); },
   };
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
-    $: () => image, workspaceSidePanel: false,
+    $: () => image,
     remoteBackground: { dataUrl: "data:image/png;base64,cHJldmlldw==" },
     appearance: { backgroundOpacity: 30, backgroundFit: "cover" },
   });
@@ -22508,14 +22492,10 @@ test("主会话保留背景透明度与铺法，侧边页不重绘图片或叠�
   context.syncRemoteBackground();
   assert.equal(image.style.opacity, "0.03");
   assert.equal(image.style.objectFit, "contain");
-  context.workspaceSidePanel = true;
-  context.syncRemoteBackground();
-  assert.equal(image.hidden, true);
-  assert.equal(image.getAttribute("src"), null);
-  context.workspaceSidePanel = false;
   context.remoteBackground.dataUrl = "";
   context.syncRemoteBackground();
   assert.equal(image.hidden, true);
+  assert.equal(image.getAttribute("src"), null);
 });
 
 const appearanceColorModelSource = sourceSection("const appearanceContrastMin =", "const DEFAULT_LIGHT_CONTRAST =")
@@ -22773,7 +22753,7 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       closest(selector) { return selector === "[title]" ? attrs.has("title") ? this : null
         : selector === "[hidden],[inert]" ? this.hidden ? this : null
           : selector === ".context-compaction" ? this.isCompaction ? this : null
-            : selector === "#session-metrics" ? this.id === "session-metrics" ? this : null
+            : selector.includes("#session-metrics") ? this.id === "session-metrics" ? this : null
               : this.inScope ? this : null; },
       getBoundingClientRect: () => ({ left: 100, top: 200, bottom: 228, width: 120, height: 28 }),
       showPopover() {}, remove() { const index = nodes.indexOf(this); if (index >= 0) nodes.splice(index, 1); },
@@ -22870,8 +22850,13 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 0, "再次点击收起弹窗");
   assert.equal(metrics.getAttribute("aria-expanded"), "false");
-  const side = document.documentElement.dataset;
-  side.workspaceSidePanel = side.workspaceSidePanelVisible = "true";
+  let sideHidden = false;
+  const origClosest = metrics.closest.bind(metrics);
+  metrics.closest = selector => {
+    if (selector === "[hidden],[inert]") return sideHidden ? {} : null;
+    if (selector.includes(".conversation-pane--side")) return {};
+    return origClosest(selector);
+  };
   listeners.get("pointerover")({ target: metrics, pointerType: "mouse", clientX: 114, clientY: 203 });
   listeners.get("pointermove")({ target: metrics, pointerType: "mouse", clientX: 204, clientY: 226 });
   assert.equal(timers.size, 0, "侧边会话鼠标悬停 Token 统计同样不触发 hover 弹窗");
@@ -22887,9 +22872,9 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
   assert.equal(nodes.length, 0, "侧边 Token 提示点击后可再次收起");
   listeners.get("click")({ target: metrics });
   assert.equal(nodes.length, 1);
-  side.workspaceSidePanelVisible = "false"; observers.at(-1).callback();
-  assert.equal(nodes.length, 0, "隐藏侧边标签时收起原气泡");
-  side.workspaceSidePanelVisible = "true";
+  sideHidden = true; observers.at(-1).callback();
+  assert.equal(nodes.length, 0, "隐藏同文档侧边标签时收起原气泡");
+  sideHidden = false;
   context.window.visualViewport = { offsetLeft: 50, offsetTop: 30, width: 320, height: 260 };
   listeners.get("click")({ target: metrics });
   assert.equal(nodes[0].style.left, "114px", "窄视口仍左对齐，不按卡片宽度向左挪动");
@@ -23238,9 +23223,9 @@ test("侧边会话按自身身份读取 Token 统计，主会话迟到回执不�
     totalTokens: null, tokensPerSecond: null, totalIncomplete: true }); await h.flush();
   assert.equal(h.node.hidden, true, "有缺口时不能继续展示先前的总量");
   h.advance(2001); c.syncComposerMetrics();
-  c.document.documentElement = { dataset: { workspaceSidePanelVisible: "false" } };
+  c.document.hidden = true;
   c.syncComposerMetrics();
-  assert.equal(h.requests[4].signal.aborted, true, "外层隐藏标签立即停止侧边统计");
+  assert.equal(h.requests[4].signal.aborted, true, "页面隐藏立即停止统计读取");
   assert.equal(h.timers.size, 0);
 });
 
@@ -23697,13 +23682,6 @@ test("切换到有草稿的会话后只定位末尾一次，空编辑框在 PC �
     assert.equal(mobileEmpty.prompt.focusCalls, 1);
     assert.equal(mobileEmpty.restores[0][1], 0, "仅标签也按正文末尾定位，由选区函数越过不可编辑标记");
   }
-
-  // PC 侧边标签 iframe：空编辑框不通过主聚焦自动抢焦点，由外层 codex-elves-side-panel-focus 统一控制。
-  const sidePanelEmpty = promptEndFocusHarness();
-  sidePanelEmpty.document.documentElement.dataset.workspaceSidePanel = "true";
-  sidePanelEmpty.prompt.value = "";
-  sidePanelEmpty.context.requestPromptEndFocus();
-  assert.equal(sidePanelEmpty.prompt.focusCalls, 0, "侧边标签 iframe 的空编辑框不应绕过外层面板主动抢焦点");
 });
 
 test("会话输入框延迟启用后才定位，等待期间的新操作和归属变化取消旧请求", () => {
@@ -23724,7 +23702,6 @@ test("会话输入框延迟启用后才定位，等待期间的新操作和归�
     h => { h.context.selectedId = "thread-c"; }, h => { h.context.selectionVersion++; },
     h => { h.context.session.device.createdAtMs++; }, h => { h.context.pageLeaving = true; },
     h => { h.context.dialog = true; }, h => { h.context.inert = true; }, h => { h.document.hidden = true; },
-    h => { h.document.documentElement.dataset.workspaceSidePanelVisible = "false"; },
   ]) {
     const h = promptEndFocusHarness();
     h.prompt.value = "";
@@ -24015,8 +23992,9 @@ test("会话编辑区原生剪切快捷键（Ctrl+X）与原生粘贴不被旧�
   };
   const window = { getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {} }) };
   const context = rawVm.createContext({
-    Node, document, window,
+    Node, document, window, prompt, capabilities: { warmOnInput: true },
     $: () => prompt,
+    getMainPaneRef: () => null,
     element: (tag, className, textContent) => {
       const node = document.createElement(tag);
       if (className) node.className = className;
@@ -24037,7 +24015,7 @@ test("会话编辑区原生剪切快捷键（Ctrl+X）与原生粘贴不被旧�
     sourceSection("const skillIdentity =", "function promptHasContent(") + "\n" +
     sourceSection("function skillTokenIcon(", "function composerPrompt(") + "\n" +
     sourceSection("function handlePromptInput(") + "\n" +
-    sourceSection('  $("#prompt").oninput = event => {', '  $("#prompt").oncompositionstart ='),
+    sourceSection("    prompt.oninput = event => {", "    prompt.oncompositionstart ="),
     context
   );
 
@@ -24126,13 +24104,13 @@ test("编辑区加号保持正常前景色和交互背景，提示词优化始�
   assert.ok(css.includes(".composer-toolbar .composer-add-button:is(:focus-visible,:active,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}"));
   assert.ok(css.includes(".composer-toolbar .composer-add-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}"));
   assert.match(css, /\.composer-add-button:active:not\(:disabled\)\{opacity:1\}/);
-  const control = { replaceChildren(...children) { this.children = children; } };
+  const control = { children: [], append(...children) { this.children.push(...children); } };
   const context = rawVm.createContext({
-    $: () => control,
+    optimizeBtn: control,
     element: (tag, className, textContent) => ({ tag, className, textContent, setAttribute() {} }),
   });
   rawVm.runInContext(sourceSection("function promptOptimizationIcon(", "function icon(")
-    + sourceSection('  $("#prompt-optimize").replaceChildren(', '  $("#prompt-optimize").onclick'), context);
+    + sourceSection("  optimizeBtn.append(promptOptimizationIcon());", "  const contextInfoBtn ="), context);
   assert.equal(control.children.length, 1, "工具栏只创建彩色图标，不保留完成态单色替代图标");
   assert.equal(control.children[0].className, "prompt-optimize-emoji");
   assert.equal(control.children[0].textContent, "\u2728\uFE0F");
@@ -25178,30 +25156,35 @@ test("两条会话可以各自等待回执，重复发送仍被本会话阻止�
   assert.equal(c.pending, null); assert.equal(c.busy, false);
 });
 
-test("主会话和两个侧边 iframe 共用浏览器存储，隐藏、重开、迟到回执均只作用于来源线程", async () => {
-  const disk = storage(), names = ["main", "side-a", "side-b"];
-  const pages = names.map((id, i) => queuedReceiptHarness({ disk, side: i ? id : null }));
-  const writes = pages.map((h, i) => h.context.mutate("removeQueued", { threadId: names[i], messageId: `q-${i}` },
-    { reliable: true, receiptId: `receipt-${i}` }));
-  const keys = names.map((name, i) => `codex-elves-pending${i ? `:side:${name}` : ""}`);
-  for (const [i, h] of pages.entries()) {
-    assert.equal(JSON.parse(disk.getItem(keys[i])).id, `receipt-${i}`);
-    assert.equal(h.context.allReceipts().length, 1);
-    const reopened = queuedReceiptHarness({ disk, side: i ? names[i] : null });
-    assert.equal(reopened.context.pending.id, `receipt-${i}`);
-    assert.ok(names.every((_, j) => i === j || !reopened.context.receiptById(`receipt-${j}`)));
-  }
-  const side = pages[1].context, record = side.pending;
-  side.document = { documentElement: { dataset: { workspaceSidePanelVisible: "false" } } };
-  side.receiptNotice(record, "侧边 A 的错误", true);
-  assert.equal(pages[1].notices.length, 0);
-  side.document.documentElement.dataset.workspaceSidePanelVisible = "true"; side.syncReceiptActivity();
-  assert.deepEqual(pages[1].notices, [{ message: "侧边 A 的错误", error: true }]);
-  pages[1].receipt(0, "completed", { threadId: "side-a", messageId: "q-1" }); await writes[1];
-  assert.equal(disk.getItem(keys[1]), null);
-  assert.ok(disk.getItem(keys[0]) && disk.getItem(keys[2]));
-  assert.equal(pages[0].notices.length + pages[2].notices.length, 0);
-  for (const i of [0, 2]) { pages[i].receipt(0, "completed", { threadId: names[i], messageId: `q-${i}` }); await writes[i]; }
+test("同文档主会话与两个侧边面板共享存储并按 threadId 隔离回执与延迟错误提示", async () => {
+  const disk = storage();
+  let sideAVisible = false;
+  const sideAPane = { threadId: "side-a", isVisible: () => sideAVisible };
+  const sideBPane = { threadId: "side-b", isVisible: () => false };
+  const h = queuedReceiptHarness({ disk });
+  h.context.getConversationPanesForThread = id =>
+    id === "side-a" ? [sideAPane] : id === "side-b" ? [sideBPane] : [];
+  h.context.notifySidePanesReceiptChanged = () => {};
+  const wMain = h.context.mutate("removeQueued", { threadId: "main", messageId: "q-0" }, { reliable: true, receiptId: "receipt-0" });
+  const wSideA = h.context.mutate("removeQueued", { threadId: "side-a", messageId: "q-1" }, { reliable: true, receiptId: "receipt-1" });
+  const wSideB = h.context.mutate("removeQueued", { threadId: "side-b", messageId: "q-2" }, { reliable: true, receiptId: "receipt-2" });
+  assert.equal(h.context.allReceipts().length, 3);
+  assert.equal(h.context.pending.id, "receipt-0", "主会话仅绑定自身 threadId 回执，不被侧边面板回执覆盖");
+  assert.equal(h.context.receiptForPayload({ threadId: "side-a" }).id, "receipt-1");
+  assert.equal(h.context.receiptForPayload({ threadId: "side-b" }).id, "receipt-2");
+  // 隐藏的侧边面板 A 错误延后展示，切回可见后调用 syncReceiptActivity 立即弹出
+  const recordA = h.context.receiptForPayload({ threadId: "side-a" });
+  h.context.receiptNotice(recordA, "侧边 A 的错误", true);
+  assert.equal(h.notices.length, 0, "隐藏侧边面板不提前弹出错误提示");
+  sideAVisible = true;
+  h.context.syncReceiptActivity();
+  assert.deepEqual(h.notices, [{ message: "侧边 A 的错误", error: true }]);
+  h.receipt(1, "completed", { threadId: "side-a", messageId: "q-1" }); await wSideA;
+  assert.equal(h.context.receiptForPayload({ threadId: "side-a" }), null);
+  assert.ok(h.context.receiptForPayload({ threadId: "main" }) && h.context.receiptForPayload({ threadId: "side-b" }));
+  h.receipt(0, "completed", { threadId: "main", messageId: "q-0" }); await wMain;
+  h.receipt(2, "completed", { threadId: "side-b", messageId: "q-2" }); await wSideB;
+  assert.equal(disk.getItem("codex-elves-pending"), null);
 });
 
 test("新建首条回执按项目和实例隔离，换授权或没有归属的记录不能锁住当前草稿", () => {
@@ -25219,16 +25202,27 @@ test("新建首条回执按项目和实例隔离，换授权或没有归属的�
   c.receiptNotice(record, "旧授权失败", true); assert.deepEqual(h.notices, []);
 });
 
-test("侧边升级只接回旧单键中属于自己的回执，不覆盖主会话或兄弟记录", () => {
-  const disk = storage();
-  const base = { action: "removeQueued", deviceId: "device-a", time: 1 };
+test("同文档存储恢复保留主会话与所有侧边回执，清理授权同步移除历史 :side: 残留键", () => {
+  const records = new Map();
+  const disk = {
+    records,
+    get length() { return records.size; },
+    key: index => [...records.keys()][index] ?? null,
+    getItem: key => records.get(key) ?? null,
+    setItem: (key, value) => records.set(key, value),
+    removeItem: key => records.delete(key),
+  };
+  const base = { action: "removeQueued", deviceId: "device-a", operationScope: '["device-a",1]', time: 1 };
   const entries = ["main", "side-a", "side-b"].map(id => ({ ...base, id: `r-${id}`, payload: { threadId: id, messageId: "q" } }));
   disk.setItem("codex-elves-pending", JSON.stringify(entries));
-  const a = queuedReceiptHarness({ disk, side: "side-a" });
-  assert.equal(a.context.pending.id, "r-side-a");
-  assert.deepEqual(JSON.parse(disk.getItem("codex-elves-pending")).map(r => r.id), ["r-main", "r-side-b"]);
-  assert.equal(queuedReceiptHarness({ disk, side: "side-b" }).context.pending.id, "r-side-b");
-  assert.equal(queuedReceiptHarness({ disk }).context.pending.id, "r-main");
+  disk.setItem("codex-elves-pending:side:legacy-a", JSON.stringify({ ...base, id: "r-legacy", payload: { threadId: "legacy-a" } }));
+  const h = queuedReceiptHarness({ disk });
+  assert.equal(h.context.pending.id, "r-main");
+  assert.equal(h.context.receiptForPayload({ threadId: "side-a" }).id, "r-side-a");
+  assert.equal(h.context.receiptForPayload({ threadId: "side-b" }).id, "r-side-b");
+  h.context.clearStoredReceipts('["device-a",1]');
+  assert.equal(disk.getItem("codex-elves-pending"), null);
+  assert.equal(disk.getItem("codex-elves-pending:side:legacy-a"), null, "显式清理授权时连带清除历史 :side: 残留键");
 });
 
 test("三种实例正常等待只用原会话的发送按钮，不覆盖其他会话和真实执行中的停止入口", () => {
@@ -25757,8 +25751,8 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   assert.match(css, /\.inline-scheduled\{cursor:pointer\}/, "可用态鼠标悬停显示手型光标");
   assert.match(css, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-scheduled:hover>\.inline-skill-name\{text-decoration:underline;text-underline-offset:3px\}/, "悬停显示文字下划线反馈且不改变行内尺寸");
   assert.match(css, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-scheduled\{cursor:not-allowed\}/, "禁用态编辑框显示禁止光标");
-  const shellJs = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
-  assert.match(shellJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*event\.currentTarget\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
+  const composerJs = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  assert.match(composerJs, /closest\?\.\("\.inline-scheduled"\)\s*&&\s*event\.currentTarget\.getAttribute\("aria-disabled"\)\s*!==\s*"true"/, "禁用态点击定时标签不打开选择器");
 });
 
 test("Antigravity 权限模式、无限制警示色、会话身份与图标品牌标记符合约定", async () => {
@@ -27839,7 +27833,7 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
     sourceSection("function currentSessionHasBackgroundTasks(", "function syncPendingFeedbackTimer("),
     `function syncBackgroundUi() {
       $("#composer").classList?.toggle("has-background-tasks", currentSessionHasBackgroundTasks());
-      ${sourceSection('  $("#prompt").placeholder =', "  const model = currentModel(), effort = currentEffort();")}
+      ${sourceSection('  (getMainPaneRef("prompt") || $("#prompt")).placeholder =', "  const model = currentModel(), effort = currentEffort();")}
     }`,
   ].join("\n"), ctx);
 
@@ -28059,7 +28053,7 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
       getAttribute(name) { return attributes[name] ?? null; },
       removeAttribute(name) { delete attributes[name]; },
       hasAttribute(name) { return Object.hasOwn(attributes, name); },
-      closest() { return null; },
+      closest(selector) { return selector.includes(".conversation-pane--side") ? {} : null; },
       getBoundingClientRect() { return { left: 100, top: 200, bottom: 228, right: 140, width: 120, height: 28 }; },
       matches() { return false; },
       showPopover() {},
@@ -28336,11 +28330,13 @@ test("Harness 普通按钮 CSS 与页面迁移：.ui-button 遵循 DESIGN.md 规
   assert.match(taskViewsJs, /createButton\(\{[^}]*variant:"danger-soft"[^}]*className:"task-stop"/);
   assert.doesNotMatch(css, /\.task-stop\{[^}]*border-radius:6px/);
   assert.doesNotMatch(css, /\.task-stop:focus-visible/);
+  const sessionComposerJs = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
   assert.match(shellJs, /id="related-session-back" class="ui-button ui-button--text/);
-  assert.match(shellJs, /id="thread-ownership-retry" class="ui-button ui-button--text/);
-  assert.match(shellJs, /id="thread-ownership-release" class="ui-button ui-button--text/);
+  assert.match(shellJs, /mountComposer:\s*createSessionComposer/);
+  assert.match(sessionComposerJs, /ownershipRetryBtn = element\("button", "ui-button ui-button--text/);
+  assert.match(sessionComposerJs, /ownershipReleaseBtn = element\("button", "ui-button ui-button--text/);
   // 专用按钮保持豁免（#send 圆形发送按钮不误加 ui-button）
-  assert.match(shellJs, /<button id="send" class="send-button"/);
+  assert.match(sessionComposerJs, /sendBtn = element\("button", "send-button"\)/);
 });
 
 test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度、连续线性 10px/5px 边距、1px 内描边与等高防跳动", async () => {
@@ -28483,7 +28479,7 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
         if (target === node) return true;
         return node.children.some(child => child.contains?.(target));
       },
-      closest() { return null; },
+      closest(selector) { return selector.includes(".conversation-pane--side") ? {} : null; },
       getBoundingClientRect() { return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 }; },
       querySelector(selector) {
         const all = collectAll(node);
@@ -28738,9 +28734,12 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.match(scheduledTasksJs, /field\("首次执行",\s*runAtInput,\s*"",\s*\{\s*interactiveLabel:\s*false\s*\}\)/, "定时任务首次执行标题不使用 <label> 转发点击触发");
   assert.doesNotMatch(datetimeJs, /createNode\(["']select["']|element\(["']select["']|createElement\(["']select["']/);
 
-  // global-input 分层关闭：Escape 与原生返回先关 activePopup 子下拉，再撤销关闭 activeDateTimePicker
-  assert.match(globalInputJs, /if \(activePopup\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); closePopup\(true\); return; \}\r?\n\s*if \(activeDateTimePicker\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); closeDateTimePicker\(\{ restoreFocus: true, revert: true \}\); return; \}/);
-  assert.match(globalInputJs, /isDateTimeOwnedPopup\(activePopup\)/);
+  const overlayCoordinatorJs = await readFile(new URL("../assets/harness/core/overlay-coordinator.js", import.meta.url), "utf8");
+  // 阶段 B4：global-input 分层关闭统一委托 overlay-coordinator；Escape 先按优先级 20 关 activePopup 子下拉，再按优先级 30 撤销关闭 activeDateTimePicker，且外部点击识别 isDateTimeOwnedPopup。
+  assert.match(globalInputJs, /handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:/);
+  assert.match(globalInputJs, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu"\]\s*\}\)/);
+  assert.match(overlayCoordinatorJs, /id:\s*"global-popup"[\s\S]*?escPriority:\s*20[\s\S]*?closePopup\(true\)/);
+  assert.match(overlayCoordinatorJs, /id:\s*"global-datetime"[\s\S]*?escPriority:\s*30[\s\S]*?isDateTimeOwnedPopup\(activePopup\)[\s\S]*?closeDateTimePicker\(\{\s*restoreFocus:\s*true,\s*revert:\s*true\s*\}\)/);
 
   // CSS 几何契约：宽大于高日期格（38×28px）、列距 6px > 行距 3px、左快捷栏 118px、右日历列 326px、时间双 Select 80×32px、双触发模式与顶层 popover 显隐
   assert.match(css, /\.ui-datetime-trigger--mode-icon\{gap:0;padding:0;cursor:text\}/);
@@ -29626,14 +29625,17 @@ test("PC 主会话宽度变化锚定（createWidthScrollAnchor）：展开/收�
 
 test("主会话宽度锚定接线契约：shell.js 与 session-tools.js 覆盖标签开关、分隔线拖拽、侧栏切换与窗口缩放", async () => {
   const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  const paneSource = await readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8");
   const toolsSource = await readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8");
   const markdownSource = await readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8");
   assert.match(markdownSource, /export function captureReadingAnchor\(/);
   assert.match(markdownSource, /export function restoreReadingAnchor\(/);
   assert.match(markdownSource, /export function createWidthScrollAnchor\(/);
-  assert.match(shellSource, /createWidthScrollAnchor\(\{[\s\S]*getRoot:\s*\(\)\s*=>\s*\$\("#messages"\)/);
-  assert.match(shellSource, /widthAnchor\.consumeProgrammaticScroll\(messages\)/);
-  assert.match(shellSource, /widthAnchor\.handleResize\(\)/);
+  assert.match(shellSource, /createSessionPanel\(\{[\s\S]*mode:\s*"main"[\s\S]*messages:\s*\$\("#messages"\)/);
+  assert.match(shellSource, /const widthAnchor = mainPane\.widthAnchor;/);
+  assert.match(paneSource, /createWidthScrollAnchor\(\{[\s\S]*getRoot:\s*\(\)\s*=>\s*messagesEl/);
+  assert.match(paneSource, /widthAnchor\.consumeProgrammaticScroll\(messagesEl\)/);
+  assert.match(paneSource, /widthAnchor\.handleResize\(\)/);
   assert.match(shellSource, /preserveHostWidth:\s*change\s*=>\s*widthAnchor\.preserve\(change\)/);
   assert.match(shellSource, /beginHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.beginDrag\(\)/);
   assert.match(shellSource, /endHostWidthDrag:\s*\(\)\s*=>\s*widthAnchor\.endDrag\(\)/);
@@ -30677,27 +30679,17 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
     sourceSection("function syncRelatedSessionLayout()", "function finishRelatedSessionExit("),
   ].join("\n"), ctx);
 
-  // 1) PC 右侧只读子代理（AGY / Codex / Claude 统一）：恢复只读标识与模型/思考深度
-  for (const sample of [
-    { id: "antigravity-agent-p__c", model: "gemini-4-neon", effort: "xhigh", label: "极高" },
-    { id: "codex-sub-1", model: "gpt-5.4", effort: "high", label: "高" },
-    { id: "claude-agent-p-1", model: "claude-opus-4-6", effort: "max", label: "Max" },
-  ]) {
-    ctx.workspaceSidePanel = true;
-    ctx.selectedId = sample.id;
-    ctx.thread = { id: sample.id, viewKind: "subagent", readOnly: true, parentThreadId: "parent-1", model: sample.model, reasoningEffort: sample.effort };
-    ctx.relatedSessionView = { threadId: sample.id, kind: "subagent", parentThreadId: "parent-1" };
-    display = ctx.thread;
-    ctx.syncRelatedSessionLayout();
-    assert.equal(nodes.get(".workspace").classList.has("related-session-readonly"), true, sample.id);
-    assert.equal(nodes.get("#related-session-readonly-badge").hidden, false, `${sample.id} 应显示只读标识`);
-    assert.equal(nodes.get("#related-session-model").hidden, false, `${sample.id} 应显示模型与思考深度`);
-    assert.equal(nodes.get("#related-session-model").children[0].textContent, sample.model);
-    assert.equal(nodes.get("#related-session-model").children[1].textContent, sample.label);
-  }
+  // 1) PC 右侧同文档只读子代理面板（AGY / Codex / Claude 统一）：检查 conversation-pane.js 与 style.css 方案 B 结构与样式契约
+  const [paneSrc, styleSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  assert.match(paneSrc, /related-session-readonly-badge[^"]*",\s*"只读子智能体"/);
+  assert.match(paneSrc, /conversation-pane-meta/);
+  assert.match(styleSrc, /\.conversation-pane-meta\{display:flex;align-items:center;gap:8px;min-height:36px/);
+  assert.doesNotMatch(styleSrc, /html\[data-workspace-side-panel=true\]/, "旧 iframe data-workspace-side-panel 样式已彻底移除");
 
-  // 2) PC 右侧可写侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
-  ctx.workspaceSidePanel = true;
+  // 2) 主页面/手机整页侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
   ctx.selectedId = "side-1";
   ctx.thread = { id: "side-1", viewKind: "side", readOnly: false, parentThreadId: "parent-1", model: "gpt-5.4", reasoningEffort: "high" };
   ctx.relatedSessionView = { threadId: "side-1", kind: "side", parentThreadId: "parent-1" };
@@ -30707,26 +30699,24 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   assert.equal(nodes.get("#related-session-readonly-badge").hidden, true);
   assert.equal(nodes.get("#related-session-model").hidden, true);
 
-  // 3) 手机/Android 整页关联子代理（workspaceSidePanel = false）：保留返回按钮与模型，不显示 PC 专用只读标识
-  ctx.workspaceSidePanel = false;
-  ctx.selectedId = "antigravity-agent-p__c";
-  ctx.thread = { id: "antigravity-agent-p__c", viewKind: "subagent", readOnly: true, parentThreadId: "parent-1", model: "gemini-4-neon", reasoningEffort: "xhigh" };
-  ctx.relatedSessionView = { threadId: "antigravity-agent-p__c", kind: "subagent", parentThreadId: "parent-1" };
-  display = ctx.thread;
-  ctx.syncRelatedSessionLayout();
-  assert.equal(nodes.get("#related-session-readonly-badge").hidden, true);
-  assert.equal(nodes.get("#related-session-back").hidden, false);
-  assert.equal(nodes.get("#related-session-model").hidden, false);
-
-  // 4) 核对 shell.js 与 style.css 方案 B 结构与样式契约
-  const [shellSrc, styleSrc] = await Promise.all([
-    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-  ]);
-  assert.match(shellSrc, /id="related-session-readonly-badge"[^>]*>只读子智能体<\/span>/);
-  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.conversation-header\{display:none\}/);
-  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header\{display:flex;align-items:center;gap:8px;min-height:36px/);
-  assert.match(styleSrc, /html\[data-workspace-side-panel=true\] \.workspace\.related-session-readonly \.conversation-header :is\(#thread-title,#thread-path\)\{display:none!important\}/);
+  // 3) 手机/Android 整页关联子代理：保留返回按钮与模型，不显示 PC 专用只读标识
+  for (const sample of [
+    { id: "antigravity-agent-p__c", model: "gemini-4-neon", effort: "xhigh", label: "极高" },
+    { id: "codex-sub-1", model: "gpt-5.4", effort: "high", label: "高" },
+    { id: "claude-agent-p-1", model: "claude-opus-4-6", effort: "max", label: "Max" },
+  ]) {
+    ctx.selectedId = sample.id;
+    ctx.thread = { id: sample.id, viewKind: "subagent", readOnly: true, parentThreadId: "parent-1", model: sample.model, reasoningEffort: sample.effort };
+    ctx.relatedSessionView = { threadId: sample.id, kind: "subagent", parentThreadId: "parent-1" };
+    display = ctx.thread;
+    ctx.syncRelatedSessionLayout();
+    assert.equal(nodes.get(".workspace").classList.has("related-session-readonly"), true, sample.id);
+    assert.equal(nodes.get("#related-session-readonly-badge").hidden, true);
+    assert.equal(nodes.get("#related-session-back").hidden, false);
+    assert.equal(nodes.get("#related-session-model").hidden, false);
+    assert.equal(nodes.get("#related-session-model").children[0].textContent, sample.model);
+    assert.equal(nodes.get("#related-session-model").children[1].textContent, sample.label);
+  }
 });
 
 test("图片放大预览右键菜单宿主与交互隔离：模态 dialog 内弹层不挂到外部避免 inert，菜单展开时点空白先关菜单且弹窗关闭同步清理弹层", async () => {
@@ -34165,11 +34155,15 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
   context.thread.capabilities = { remoteQueue: false };
   assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
 
-  // 校验 shell.js 快捷键接线：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
-  const shellSrc = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
-  assert.match(shellSrc, /if\s*\(!redo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*void undoQueuedMessageEdit\(\)/);
-  assert.match(shellSrc, /if\s*\(undo\s*&&\s*!handled\)\s*void undoQueuedMessageEdit\(\)/);
-  assert.match(shellSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
+  // 校验 session-composer.js 快捷键接线（由 shell.js 挂载）：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
+  const [shellSrc, sessionComposerSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
+  assert.match(sessionComposerSrc, /if\s*\(capabilities\?\.queuedEdit === true && !redo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*void undoQueuedMessageEdit\(\)/);
+  assert.match(sessionComposerSrc, /if\s*\(capabilities\?\.queuedEdit === true && undo\s*&&\s*!handled\)\s*void undoQueuedMessageEdit\(\)/);
+  assert.match(sessionComposerSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
 });
 
 test("参考 Codex App：跨窗口结束底层排队编辑时直接剥离不打断栈顶，持久恢复优先选栈顶", async () => {
@@ -35151,18 +35145,20 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
   ].join("\n"), reorderCtx);
   assert.equal(reorderCtx.queueReorderAvailable(), false, "过滤隐藏的 editing 项后仅剩 1 条时不能启用排序");
 
-  // 3) 校验 thread-deletion.js、pending.js、shell.js、queued-edit-recovery.js 的防回归契约
-  const [delSrc, pendingSrc, shellSrc, recoverySrc] = await Promise.all([
+  // 3) 校验 thread-deletion.js、pending.js、session-composer.js（shell.js 挂载）、queued-edit-recovery.js 的防回归契约
+  const [delSrc, pendingSrc, shellSrc, sessionComposerSrc, recoverySrc] = await Promise.all([
     readFile(new URL("../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/pending.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/queue/queued-edit-recovery.js", import.meta.url), "utf8"),
   ]);
   assert.match(delSrc, /queuedEditChain\(queuedEdit\)/, "删除会话必须遍历整条 previousEdit 栈清理 IDB");
   assert.doesNotMatch(pendingSrc, /queuedEditById\([^)]+\)\s*:\s*null\)\s*\|\|\s*queuedEdits\.get/, "beginQueuedEdit 失败不得回退误杀无关在编项");
-  assert.match(shellSrc, /!redo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
-  assert.match(shellSrc, /suppressHistoryBeforeInputUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
-  assert.match(shellSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
+  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "主会话必须挂载统一 session-composer");
+  assert.match(sessionComposerSrc, /!redo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
+  assert.match(sessionComposerSrc, /suppressHistoryBeforeInputUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
+  assert.match(sessionComposerSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
   assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
 });
 
@@ -36652,6 +36648,9 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     thread: { id: "t-old", title: "旧会话" },
     setThread(v) { selCtx.thread = v; },
     turns: new Map(),
+    setTurns(v) { selCtx.turns = v; },
+    selectionToken: "tok-0",
+    getMainConversationPane: () => null,
     transcriptEvents: new Map(),
     connected: true,
     pageLeaving: false,
@@ -36747,6 +36746,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     markVisibleThreadRead: () => Promise.resolve(),
     clearTimeout() {},
   });
+  rawVm.runInContext(remoteSource.moduleText("core/main-session-bridge.js"), selCtx);
   rawVm.runInContext(sourceSection("async function selectThread(", "function showWelcome("), selCtx);
   const switching = selCtx.selectThread("t-target");
   // 此时 50ms IDB 尚未完成，但侧栏高亮、标题与核心读取必须已经同步发出！
@@ -36758,23 +36758,21 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   releaseDiskRead(null);
   await switching;
 
-  // 3) 隐藏侧边 iframe：loadSidebar 直接短路，startConnectionPoll 隐藏期间不发轮询。
+  // 3) 页面离页/隐藏态保护：loadSidebar 在 pageLeaving 时短路，startConnectionPoll 在 document.hidden 时不发轮询。
   let sidebarApiCalls = 0, sessionPollCalls = 0;
   const sideListCtx = rawVm.createContext({
-    pageLeaving: false,
-    workspaceSidePanel: true,
+    pageLeaving: true,
     document: { hidden: false },
     api() { sidebarApiCalls++; return Promise.resolve({}); },
   });
   rawVm.runInContext(sourceSection("async function loadSidebar(", "function captureSidebarPopup("), sideListCtx);
   await sideListCtx.loadSidebar();
-  assert.equal(sidebarApiCalls, 0, "侧边嵌入页无侧栏 DOM，loadSidebar 必须直接短路");
+  assert.equal(sidebarApiCalls, 0, "页面离开时 loadSidebar 必须直接短路");
 
   const pollIntervals = [];
   const sidePollCtx = rawVm.createContext({
     pageLeaving: false,
-    workspaceSidePanel: true,
-    document: { hidden: false, documentElement: { dataset: { workspaceSidePanelVisible: "false" } } },
+    document: { hidden: true, documentElement: { dataset: {} } },
     session: { device: { id: "dev-1" } },
     connectionPollVersion: 1,
     setConnectionPollVersion(v) { return sidePollCtx.connectionPollVersion = v; },
@@ -36792,7 +36790,7 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
   rawVm.runInContext(sourceSection("function stopConnectionPoll(", "function retireForegroundReads("), sidePollCtx);
   sidePollCtx.startConnectionPoll("dev-1");
   await pollIntervals[0]();
-  assert.equal(sessionPollCalls, 0, "隐藏的侧边 iframe 不得发起 15s /api/session 轮询");
+  assert.equal(sessionPollCalls, 0, "页面后台时不得发起 15s /api/session 轮询");
 
   // 4) session-menu.js：切换主会话时立即 abort 旧主会话挂起的 loadRelatedThreads 请求。
   let activeThread = "main-a";
@@ -39385,13 +39383,13 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   assert.match(mediaStateSrc, /&& !hasOpenDialog\)\s*trigger\.focus/, "图片弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
   assert.match(mediaStateSrc, /isDiagram\s*=\s*image\?\.isDiagram === true \|\| image\?\.classList\?\.contains\?\.\("mermaid-diagram"\) === true/,
     "openImagePreview 应识别流程图/Mermaid 图表并标记 isDiagram");
-  assert.match(mediaStateSrc, /\.\.\.\(isDiagram \? \{ diagram: true \} : \{\}\)/,
-    "侧边会话 iframe 转发预览时应透传 diagram: true");
+  assert.match(mediaStateSrc, /conversationPaneFromNode\(link \|\| image\)\?\.noteOpenedMediaPreview\?\.\(dialog\)/,
+    "同文档侧边会话与子智能体面板直接复用顶层预览容器并登记精确 dialog 归属以便隐藏/关闭时仅收起本面板预览");
   assert.match(mediaStateSrc, /image-preview-diagram/, "弹窗内图表应附加 .image-preview-diagram 样式类");
   assert.match(mediaStateSrc, /renderMermaidBlocks\(root,[\s\S]*openImagePreview\);/,
     "scheduleMermaidBlocks 必须将 openImagePreview 接入 Mermaid 渲染");
-  assert.match(sessionToolsSrc, /isDiagram:\s*resource\.diagram === true/,
-    "主页面接收侧边媒体预览消息时应透传 isDiagram");
+  assert.match(mediaStateSrc, /for \(const pane of getSideConversationPanes\(\)\)/,
+    "scheduleMermaidBlocks 必须同时渲染可见的同文档侧边面板中的 Mermaid 流程图");
   assert.match(sessionFilesSrc, /disposeDiagramPreview\.openDiagramPreview\s*=/,
     "文件预览 Markdown 中的图表点击应复用共享预览弹窗并随 releasePreview 生命周期关闭");
   assert.match(workspacePreviewSrc, /closeActiveMediaPreviews\(\);/,
@@ -41301,8 +41299,8 @@ function createEditHandoffHarness({
     stagedImageUrl: img => img.url || "",
     queueMessageIdentity: m => m?.clientUserMessageId || m?.id,
     queueMessageText: m => m?.text || "",
-    dispatchToSidePanes() {},
     getConversationPanesForThread: () => [],
+    getMainConversationPane: () => null,
     ingestBackgroundThreadEvent() {},
     messageCopyText: item => (item.content || []).filter(p => p.type === "text").map(p => p.text).join("\n") || item.text || "",
     currentModelId: () => "",
@@ -41392,6 +41390,7 @@ function createEditHandoffHarness({
 
   // 加载真实源码模块（不改任何生产逻辑）
   const modulePaths = [
+    "core/main-session-bridge.js",
     "features/conversation/pending-state.js",
     "features/conversation/receipt-registry.js",
     "features/conversation/pending-store.js",

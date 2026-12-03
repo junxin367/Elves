@@ -334,7 +334,7 @@ async fn client_recover_authentication(
     if state.lifecycle.is_exiting()
         || webview.label() != content_label(window.label())
         || !allows_service_url(&state, window.label(), &source)
-        || !matches!(source.path(), "/" | "/side-thread")
+        || source.path() != "/"
     {
         return Err("只有 Elves 本机会话工作区可以恢复本机授权。".into());
     }
@@ -585,7 +585,7 @@ fn trusted_input_page(webview: &tauri::Webview, state: &ClientState) -> Result<(
     // 选择和粘贴都只认发起操作的原生会话窗口，不接受其他 Elves 窗口或系统弹窗的句柄。
     if settings::is_startup_page(&url)
         || !allows_service_url(state, window.label(), &url)
-        || !matches!(url.path(), "/" | "/side-thread")
+        || url.path() != "/"
         || !matches!(url.scheme(), "http" | "https")
         || !window
             .hwnd()

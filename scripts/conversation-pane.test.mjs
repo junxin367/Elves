@@ -1,0 +1,1602 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+if (typeof globalThis.document === "undefined") {
+  globalThis.document = {
+    hidden: false,
+    documentElement: { dataset: {} },
+    head: { append() {} },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  };
+}
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { href: "http://127.0.0.1:45223/", origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  };
+  globalThis.location = globalThis.window.location;
+  globalThis.matchMedia = globalThis.window.matchMedia;
+}
+
+const {
+  clearPaneDispatchErrors,
+  closeAllSidePaneMenus,
+  conversationPaneFromNode,
+  dispatchToSubscribedPanes,
+  getConversationPanesForThread,
+  getFocusedConversationPane,
+  getPaneDispatchErrors,
+  getProtectedLiveThreadIds,
+  getSideConversationPanes,
+  getSubscribedConversationPanes,
+  isProtectedLiveThread,
+  notifySidePanesApprovalChanged,
+  notifySidePanesCompactionChanged,
+  notifySidePanesMarkdownRefresh,
+  notifySidePanesModelsUpdated,
+  notifySidePanesReceiptChanged,
+  notifySidePanesSkillsUpdated,
+  notifySidePanesThemeOrLayoutChanged,
+  refitAllSidePaneMenus,
+  registerConversationPane,
+  registerMainConversationPane,
+  setFocusedConversationPane,
+  syncAllSidePanePresences,
+  unregisterConversationPane,
+  unregisterMainConversationPane,
+} = await import("../assets/harness/core/pane-registry.js");
+const {
+  setDiagnosticSink,
+} = await import("../assets/harness/diagnostics.js");
+const {
+  clearLiveThreadStores,
+  getLiveThreadStore,
+  pruneLiveThreadStores,
+  putLiveThreadStore,
+} = await import("../assets/harness/features/conversation/live-store.js");
+const {
+  clearStreamPacer,
+  feedStreamText,
+  flushMainStreamPacer,
+  flushStreamPacer,
+  installStreamPacer,
+  pruneStreamPacer,
+  registerStreamPacerListener,
+  seedStreamPacerFromTurns,
+  syncStreamText,
+  unregisterStreamPacerListener,
+} = await import("../assets/harness/features/conversation/stream-pacer.js");
+const {
+  registerActivityMap,
+  unregisterActivityMap,
+} = await import("../assets/harness/features/messages/activity-state.js");
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function makeFakePane(id, threadId, mode = "side") {
+  const calls = [];
+  const childNodes = new Set();
+  const root = {
+    isConnected: true,
+    contains: target => target === root || childNodes.has(target),
+  };
+  const pane = {
+    id,
+    threadId,
+    mode,
+    root,
+    childNodes,
+    visible: true,
+    disposed: false,
+    calls,
+    closeMenus: opts => calls.push(["closeMenus", opts]),
+    refitMenus: () => calls.push(["refitMenus"]),
+    handleMarkdownRefresh: () => calls.push(["markdown"]),
+    handleModelsUpdated: () => calls.push(["models"]),
+    handleSkillsUpdated: () => calls.push(["skills"]),
+    handleReceiptChanged: () => calls.push(["receipt"]),
+    handleApprovalChanged: () => calls.push(["approval"]),
+    handleCompactionChanged: () => calls.push(["compaction"]),
+    handleLayoutChanged: () => calls.push(["theme"]),
+    syncPresence: leaving => calls.push(["presence", leaving]),
+    handleEvent: (ev) => calls.push(["event", ev]),
+  };
+  return pane;
+}
+
+test("pane-registry：注册/索引/派发隔离、焦点跟踪、互斥菜单与卸载清理", () => {
+  const p1 = makeFakePane("pane-1", "side-a", "side");
+  const p2 = makeFakePane("pane-2", "agent-a", "subagent");
+  const p3 = makeFakePane("pane-3", "side-a", "side");
+
+  registerConversationPane(p1);
+  registerConversationPane(p2);
+  registerConversationPane(p3);
+  try {
+    assert.equal(getSideConversationPanes().length, 3);
+    assert.deepEqual(getConversationPanesForThread("side-a").map(p => p.id), ["pane-1", "pane-3"]);
+    assert.deepEqual(getConversationPanesForThread("agent-a").map(p => p.id), ["pane-2"]);
+    assert.equal(isProtectedLiveThread("side-a"), true);
+    assert.equal(isProtectedLiveThread("agent-a"), true);
+    assert.equal(isProtectedLiveThread("unrelated"), false);
+    assert.deepEqual([...getProtectedLiveThreadIds()].sort(), ["agent-a", "side-a"]);
+
+    // 单个面板回调抛错不得阻断兄弟面板接收广播，且异常必须写入诊断记录（不得静默吞错）
+    clearPaneDispatchErrors();
+    const diagEvents = [];
+    setDiagnosticSink(entry => diagEvents.push(entry));
+    let siblingReached = false;
+    try {
+      const result = dispatchToSubscribedPanes("side-a", pane => {
+        if (pane.id === "pane-1") throw new Error("mock error");
+        siblingReached = pane.id === "pane-3";
+      }, { eventName: "test.broadcast" });
+      assert.equal(siblingReached, true);
+      assert.equal(result.errors.length, 1);
+      assert.equal(getPaneDispatchErrors().length, 1);
+      assert.equal(getPaneDispatchErrors()[0].event, "test.broadcast");
+      assert.equal(getPaneDispatchErrors()[0].paneId, "pane-1");
+      assert.ok(diagEvents.some(e => e.name === "pane.handler.error" && e.fields.threadId === "side-a"),
+        "处理器异常必须同步写入 recordDiagnostic 诊断记录");
+    } finally {
+      setDiagnosticSink(null);
+      clearPaneDispatchErrors();
+    }
+
+    // 焦点追踪与节点归属解析（含元素节点与文本节点 parentElement 回溯）
+    setFocusedConversationPane(p1);
+    assert.equal(getFocusedConversationPane(), p1);
+    const childNode = { nodeType: 1 };
+    p1.childNodes.add(childNode);
+    assert.equal(conversationPaneFromNode(childNode), p1);
+    assert.equal(conversationPaneFromNode({ nodeType: 3, parentElement: childNode }), p1);
+    assert.equal(conversationPaneFromNode({ nodeType: 1 }), null);
+
+    // 互斥关闭菜单（保留 exceptPane）
+    closeAllSidePaneMenus({ exceptPane: p1 });
+    assert.equal(p1.calls.length, 0);
+    assert.equal(p2.calls.length, 1);
+    assert.equal(p3.calls.length, 1);
+
+    // 全局广播钩子准确触达对应面板
+    refitAllSidePaneMenus();
+    notifySidePanesMarkdownRefresh();
+    notifySidePanesModelsUpdated();
+    notifySidePanesSkillsUpdated();
+    notifySidePanesReceiptChanged();
+    notifySidePanesApprovalChanged("side-a");
+    notifySidePanesCompactionChanged("agent-a");
+    notifySidePanesThemeOrLayoutChanged();
+    syncAllSidePanePresences(true);
+
+    assert.ok(p1.calls.some(([type]) => type === "refitMenus"));
+    assert.ok(p1.calls.some(([type]) => type === "markdown"));
+    assert.ok(p1.calls.some(([type]) => type === "models"));
+    assert.ok(p1.calls.some(([type]) => type === "skills"));
+    assert.ok(p1.calls.some(([type]) => type === "receipt"));
+    assert.ok(p1.calls.some(([type]) => type === "approval"));
+    assert.ok(!p2.calls.some(([type]) => type === "approval"), "按 threadId 隔离审批通知");
+    assert.ok(p2.calls.some(([type]) => type === "compaction"));
+    assert.ok(!p1.calls.some(([type]) => type === "compaction"), "按 threadId 隔离压缩通知");
+    assert.ok(p1.calls.some(([type]) => type === "theme"));
+    assert.deepEqual(p1.calls.find(([type]) => type === "presence"), ["presence", true]);
+
+    // 卸载后自动清空焦点和索引
+    unregisterConversationPane(p1);
+    assert.equal(getFocusedConversationPane(), null);
+    assert.deepEqual(getConversationPanesForThread("side-a").map(p => p.id), ["pane-3"]);
+    assert.equal(isProtectedLiveThread("side-a"), true, "同线程仍有其他面板时继续受保护");
+
+    unregisterConversationPane(p3);
+    assert.equal(isProtectedLiveThread("side-a"), false);
+  } finally {
+    unregisterConversationPane(p1);
+    unregisterConversationPane(p2);
+    unregisterConversationPane(p3);
+  }
+});
+
+test("live-store：多线程 LRU 淘汰自动保护主会话及所有已挂载侧边与子智能体面板", () => {
+  clearLiveThreadStores();
+  const scope = "test-scope-live";
+  const sidePane = makeFakePane("live-pane-1", "side-protected", "side");
+  const agentPane = makeFakePane("live-pane-2", "agent-protected", "subagent");
+  registerConversationPane(sidePane);
+  registerConversationPane(agentPane);
+  try {
+    const baseTime = 10_000;
+    // 先写入受保护线程（最旧时间戳），再灌入 12 个无关后台线程触发上限 8 条淘汰
+    putLiveThreadStore(scope, "main-protected", { updatedAt: baseTime + 1 }, { protectedThreadId: "main-protected" });
+    putLiveThreadStore(scope, "side-protected", { updatedAt: baseTime + 2 }, { protectedThreadId: "main-protected" });
+    putLiveThreadStore(scope, "agent-protected", { updatedAt: baseTime + 3 }, { protectedThreadId: "main-protected" });
+    for (let i = 0; i < 12; i++) {
+      putLiveThreadStore(scope, `bg-${i}`, { updatedAt: baseTime + 100 + i }, { protectedThreadId: "main-protected" });
+    }
+    pruneLiveThreadStores("main-protected");
+
+    assert.ok(getLiveThreadStore(scope, "main-protected"), "主会话缓存不得被淘汰");
+    assert.ok(getLiveThreadStore(scope, "side-protected"), "已挂载侧边面板线程不得被淘汰");
+    assert.ok(getLiveThreadStore(scope, "agent-protected"), "已挂载子智能体线程不得被淘汰");
+    assert.equal(getLiveThreadStore(scope, "bg-0"), null, "最早的未受保护后台线程应被淘汰");
+  } finally {
+    unregisterConversationPane(sidePane);
+    unregisterConversationPane(agentPane);
+    clearLiveThreadStores();
+  }
+});
+
+test("stream-pacer：多面板按 pane: 前缀彻底隔离，清理与剪枝互不干扰且支持多监听器广播", () => {
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  let rafCallback = null;
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  globalThis.document = { hidden: false, addEventListener() {} };
+  globalThis.requestAnimationFrame = fn => { rafCallback = fn; return 1; };
+  globalThis.cancelAnimationFrame = () => { rafCallback = null; };
+
+  const mainDirty = [];
+  const pane1Dirty = [];
+  const pane2Dirty = [];
+  try {
+    clearStreamPacer();
+    installStreamPacer({ onTick: keys => mainDirty.push(...keys) });
+    registerStreamPacerListener("p1", keys => pane1Dirty.push(...keys));
+    registerStreamPacerListener("p2", keys => pane2Dirty.push(...keys));
+
+    // 主会话与两个面板分别打底同一 turnId/itemId（不同前缀）
+    seedStreamPacerFromTurns([{ id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "主正文" }] }]);
+    seedStreamPacerFromTurns([{ id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "侧边一" }] }], "pane:p1:");
+    seedStreamPacerFromTurns([{ id: "t1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "侧边二" }] }], "pane:p2:");
+
+    assert.equal(syncStreamText("t1:m1", "主正文", { running: true }).text, "主正文");
+    assert.equal(syncStreamText("pane:p1:t1:m1", "侧边一", { running: true }).text, "侧边一");
+    assert.equal(syncStreamText("pane:p2:t1:m1", "侧边二", { running: true }).text, "侧边二");
+
+    // 增量喂入仅推给各自键，并触达全部已注册监听器
+    assert.equal(feedStreamText("pane:p1:t1:m1", "侧边一新增内容"), true);
+    if (rafCallback) rafCallback(performance.now() + 50);
+    assert.ok(pane1Dirty.includes("pane:p1:t1:m1"));
+
+    // 仅清理 pane:p1: 前缀，不影响主会话与 pane:p2:
+    clearStreamPacer("pane:p1:");
+    assert.equal(syncStreamText("t1:m1", "主正文", { running: true }).text, "主正文");
+    assert.equal(syncStreamText("pane:p2:t1:m1", "侧边二", { running: true }).text, "侧边二");
+
+    // 仅剪枝 pane:p2: 前缀，不影响主会话
+    pruneStreamPacer(new Set(), "pane:p2:");
+    assert.equal(syncStreamText("t1:m1", "主正文", { running: true }).text, "主正文");
+  } finally {
+    unregisterStreamPacerListener("p1");
+    unregisterStreamPacerListener("p2");
+    clearStreamPacer();
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test("activity-state：支持动态注册与注销侧边面板活动映射表", () => {
+  const paneMap = new Map();
+  registerActivityMap(paneMap);
+  assert.doesNotThrow(() => unregisterActivityMap(paneMap));
+  assert.doesNotThrow(() => registerActivityMap(null));
+  assert.doesNotThrow(() => unregisterActivityMap(null));
+});
+
+test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，后端强制 DENY 与 frame-ancestors 'none'", async () => {
+  async function walk(dir) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const out = [];
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...await walk(full));
+      else out.push(full);
+    }
+    return out;
+  }
+
+  const harnessFiles = (await walk(path.join(repoRoot, "assets/harness")))
+    .filter(file => !file.endsWith(".esm.js") && /\.(?:js|mjs|css|html)$/i.test(file));
+
+  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|codex-elves-side-panel|codex-elves-workspace-open-file|codex-elves-create-side-thread|codex-elves-workspace-media-preview|codex-elves-side-thread-read|\/side-thread|workspace-side-thread/;
+  for (const file of harnessFiles) {
+    const text = await readFile(file, "utf8");
+    assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);
+  }
+
+  const [paneSrc, composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc, libRs, desktopRs] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer-rules.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-menu-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
+    readFile(path.join(repoRoot, "apps/elves/src-tauri/src/desktop.rs"), "utf8"),
+  ]);
+  const allComposerSrc = [composerSrc, rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc].join("\n");
+
+  // 已归零移除旧版平行副本 pane-composer.js
+  await assert.rejects(
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/pane-composer.js"), "utf8"),
+    "旧版平行副本 pane-composer.js 必须彻底归零移除"
+  );
+
+  // ConversationPane 必须硬绑定 fixedThreadId，不篡改全局 hash 或触发欢迎页/主会话切换，且冷加载仅用骨架屏
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.doesNotMatch(stripComments(paneSrc), /location\.hash/, "ConversationPane 不得读写全局 location.hash");
+  assert.doesNotMatch(stripComments(paneSrc), /\bshowWelcome\s*\(/, "ConversationPane 不得切换主会话欢迎页");
+  assert.match(paneSrc, /conversation-pane-skeleton/, "冷加载必须使用纯结构骨架屏而非启动提示");
+  assert.match(paneSrc, /conversation-pane-meta/, "只读子智能体必须保留 36px 单行元信息条");
+
+  // SessionComposer 家族的非主宿主子控制器及侧边分支不得向 DOM 注入会与主会话冲突的全局 #id；
+  // 唯一主宿主面板仅在 if (hostMode) 块内设置标准语义 ID（且同一文档只存在一个 hostMode 实例）。
+  const nonHostComposerSrc = [rulesSrc, menuCtrlSrc, sendCtrlSrc, auxCtrlSrc].join("\n");
+  assert.doesNotMatch(nonHostComposerSrc, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
+    "SessionComposer 非主宿主控制器禁止写主会话全局 #id，避免多面板冲突");
+  const strippedComposerSrc = stripComments(composerSrc);
+  const hostIdBlockMatch = strippedComposerSrc.match(/if\s*\(\s*hostMode\s*\)\s*\{[\s\S]*?form\.id\s*=\s*"composer"[\s\S]*?\n  \}/);
+  assert.ok(hostIdBlockMatch, "session-composer.js 必须在 if (hostMode) 守卫内分配唯一主宿主语义 ID");
+  const composerWithoutHostIdBlock = strippedComposerSrc.replace(hostIdBlockMatch[0], "");
+  assert.doesNotMatch(composerWithoutHostIdBlock, /\.id\s*=\s*"(?:prompt|composer|model-button|model-settings|skill-menu|send|session-metrics|context-info|approval-area|queued-area|scheduled-area|goal-area|pending-area)"/,
+    "session-composer.js 在非 hostMode 路径中禁止写主会话全局 #id，避免侧边面板冲突");
+  assert.match(rulesSrc, /export function isPersistentSideThread/, "composer-rules.js 必须统一区分持久侧边与临时侧边的目标模式权限");
+
+  // pane-registry 广播的所有钩子方法必须在 conversation-pane.js 的返回接口中一一实现
+  const registrySrc = await readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8");
+  for (const match of registrySrc.matchAll(/pane\.([A-Za-z0-9_]+)\?\.\(/g)) {
+    const method = match[1];
+    assert.match(paneSrc, new RegExp(`\\b${method}\\b`),
+      `pane-registry 调用的 pane.${method}() 必须在 conversation-pane.js 接口中存在`);
+  }
+  assert.match(paneSrc, /\bisVisible:/, "conversation-pane.js 必须暴露 isVisible() 供 receipt-context.js 校验可见性");
+
+  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外
+  assert.doesNotMatch(libRs, /\.route\("\/side-thread"/, "Rust 后端不得再注册 /side-thread 路由");
+  assert.doesNotMatch(libRs, /side_thread_panel/, "Rust 后端不得再保留 /side-thread SAMEORIGIN 嵌入例外");
+  assert.match(libRs, /headers\.insert\("x-frame-options",\s*HeaderValue::from_static\("DENY"\)\)/);
+  assert.match(libRs, /frame-ancestors 'none'; form-action 'self'/);
+  assert.doesNotMatch(desktopRs, /"\/side-thread"/, "Windows 客户端白名单不得残留 /side-thread");
+});
+
+test("stream-pacer：无参 flushStreamPacer 传递侧边键组防崩溃，flushMainStreamPacer 仅冲刷主会话不打断侧边", () => {
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  try {
+    globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    globalThis.document = { hidden: false, addEventListener() {} };
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+
+    // 1) 无参 flushStreamPacer 必须把侧边键数组传给侧边监听器，不混入主会话键
+    clearStreamPacer();
+    clearStreamPacer("pane:r6:");
+    const received = [];
+    registerStreamPacerListener("r6", dirtyKeys => {
+      assert.ok(Array.isArray(dirtyKeys), "无参 flushStreamPacer 必须向侧边监听器传递数组而非 undefined");
+      received.push(...dirtyKeys);
+    });
+    syncStreamText("main:r6", "主会话首段文本。", { running: true });
+    syncStreamText("main:r6", "主会话首段文本。" + "追加流式正文。".repeat(8), { running: true });
+    syncStreamText("pane:r6:t1:m1", "侧边首段文本。", { running: true });
+    syncStreamText("pane:r6:t1:m1", "侧边首段文本。" + "侧边追加正文。".repeat(8), { running: true });
+
+    assert.equal(flushStreamPacer(), true);
+    assert.ok(received.includes("pane:r6:t1:m1"), "无参 flushStreamPacer 必须将刷新的侧边键广播给侧边监听器");
+    assert.ok(!received.includes("main:r6"), "主会话键不得混入侧边监听器数组");
+    unregisterStreamPacerListener("r6");
+
+    // 2) flushMainStreamPacer 绝不能冲刷正在独立吐字的侧边面板
+    clearStreamPacer();
+    clearStreamPacer("pane:r7:");
+    const sideReceived = [];
+    registerStreamPacerListener("r7", dirtyKeys => { sideReceived.push(...(dirtyKeys || [])); });
+    const mainFull = "主会话首段。" + "主会话流式新增内容。".repeat(8);
+    const sideFull = "侧边首段。" + "侧边流式新增内容。".repeat(8);
+    syncStreamText("main:r7", "主会话首段。", { running: true });
+    syncStreamText("main:r7", mainFull, { running: true });
+    syncStreamText("pane:r7:t1:m1", "侧边首段。", { running: true });
+    syncStreamText("pane:r7:t1:m1", sideFull, { running: true });
+
+    assert.equal(flushMainStreamPacer(), true);
+    assert.equal(sideReceived.length, 0, "flushMainStreamPacer 不得广播到侧边监听器");
+    assert.equal(syncStreamText("main:r7", mainFull, { running: true }).text, mainFull, "主会话条目应被冲刷到位");
+    assert.ok(syncStreamText("pane:r7:t1:m1", sideFull, { running: true }).text.length < sideFull.length,
+      "侧边面板流式推进不得被主会话 flushMainStreamPacer 打断");
+  } finally {
+    unregisterStreamPacerListener("r6");
+    unregisterStreamPacerListener("r7");
+    clearStreamPacer();
+    clearStreamPacer("pane:r6:");
+    clearStreamPacer("pane:r7:");
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordinator / 宿主桥接不变量", async () => {
+  const [
+    paneSrc,
+    readerSrc,
+    modelSrc,
+    overlaySrc,
+    globalInputSrc,
+    liveIngestSrc,
+    historySrc,
+    historyViewSrc,
+    eventsSrc,
+    approvalReqSrc,
+    approvalsSrc,
+    approvalStateSrc,
+    compactionSrc,
+    pendingSrc,
+    draftRestoreSrc,
+    sentDisplaySrc,
+    skillsSrc,
+    userContentSrc,
+    capSrc,
+    attachmentsSrc,
+    mediaStateSrc,
+    sessionToolsSrc,
+    deletionSrc,
+    loginSrc,
+    pageLifecycleSrc,
+    lifecycleSrc,
+    mainComposerSrc,
+    styleCss,
+  ] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/session-reader.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/session-model.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/core/overlay-coordinator.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/global-input.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/live-ingest.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/history.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/history-view.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/events.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/approval-requests.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/approvals.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/approval-state.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/compaction.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/pending.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/draft-restore.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/queue/sent-display.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/skills.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/messages/user-content.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/capabilities.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/attachments.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/messages/media-state.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/session-tools.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/sidebar/thread-deletion.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/login.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/page-lifecycle.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/lifecycle.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8"),
+  ]);
+
+  // 1) OverlayCoordinator 统一浮层与 Esc/pointerdown 边界（阶段 B4 彻底收口为单一路径）
+  assert.match(overlaySrc, /WORKSPACE_READER_SELECTOR = "\.workspace-reader"/);
+  assert.match(globalInputSrc, /dismissOverlaysOutside\(event,\s*\{\s*kinds:\s*\["popup",\s*"datetime",\s*"tooltip",\s*"model-menu",\s*"skill-menu"\]\s*\}\)/);
+  assert.match(globalInputSrc, /if \(\(focusedPane && focusedPane\.mode !== "main"\) \|\| pathMatchesSelector\(path,\s*WORKSPACE_READER_SELECTOR,\s*event\.target\)\) return;/);
+
+  // 2) SessionModel + SessionReader 权威生命周期、租约、同线程广播与同步落盘顺序
+  assert.match(modelSrc, /export function reduceSessionLifecycle\(/);
+  assert.match(modelSrc, /export function applySideIdleReleasedToThread\(/);
+  assert.match(modelSrc, /export function subscribeSessionStore\(/);
+  assert.match(modelSrc, /export function publishSessionStoreUpdate\(/);
+  assert.match(liveIngestSrc, /applySideIdleReleasedToThread\(/, "live-ingest 必须复用 session-model 单源判定持久/临时侧边回收");
+  assert.match(historySrc, /publishSessionStoreUpdate\(/, "主会话 reloadThread 完成后必须通知共享 SessionModel 订阅者");
+  assert.match(readerSrc, /subscribeSessionStore\(/, "SessionReader 必须订阅同会话多面板更新广播");
+  assert.match(readerSrc, /mergeBlockingRequestsRead\(threadId,\s*latest,\s*requestsReadVersion\)/, "SessionReader 必须经 mergeBlockingRequestsRead 合并审批版本");
+  assert.match(readerSrc, /compactionVersion/, "SessionReader 必须基于全局 compactionVersion 防护旧快照覆写压缩状态");
+  assert.match(readerSrc, /reconcileThreadReadSnapshot\(/, "SessionReader 必须通过 session-model 统一合并线程快照与保护字段");
+  assert.match(readerSrc, /threadDeleted\(threadId\)/, "SessionReader 落盘 liveStore 必须守卫 threadDeleted");
+  assert.doesNotMatch(readerSrc, /mainSelectedId|mainThread|mainTurns|mainSessionPlan|mainTranscriptEvents/,
+    "SessionReader 必须统一读取共享 liveStore，不得随主会话选中切换数据源");
+
+  // 3) ConversationPane 销毁顺序、可见性顺序、连接去重与租约释放（含主面板动态绑定与单向全局同步）
+  const disposeIdx = paneSrc.indexOf("dispose() {");
+  assert.ok(disposeIdx > 0);
+  const disposeBody = paneSrc.slice(disposeIdx, disposeIdx + 550).replace(/^\s*\/\/.*$/gm, "");
+  assert.ok(disposeBody.indexOf("dataController.syncLiveStore()") > 0
+    && disposeBody.indexOf("dataController.syncLiveStore()") < disposeBody.indexOf("disposed = true"),
+    "dispose() 必须在 disposed = true 之前落盘 liveStore");
+  assert.match(paneSrc, /acquireOwnedLease\(nextScope,\s*nextThreadId\)/);
+  assert.match(paneSrc, /const released = releaseOwnedLease\(\)/);
+  assert.match(paneSrc, /acquireOwnedLease\(scope,\s*id\)/);
+  assert.match(paneSrc, /releaseOwnedLease\(\{\s*prune:\s*true\s*\}\)/);
+  assert.match(paneSrc, /acquireSessionLease\(scope,\s*targetId,\s*paneId\)/);
+  assert.match(paneSrc, /releaseSessionLease\(lease\.scope,\s*lease\.threadId,\s*paneId\)/);
+  assert.match(paneSrc, /let lastConnectionAvailable = connected === true;[\s\S]*if \(disposed \|\| next === lastConnectionAvailable\) return;/);
+  assert.match(paneSrc, /\bsetConnection:\s*handleConnectionChange/);
+  assert.match(paneSrc, /resolveSessionBodyPlaceholder\(state\.lifecycle,\s*false\)/);
+  assert.match(paneSrc, /isSessionReadOnlyByLifecycle\(state\.lifecycle,\s*paneMode\)/);
+
+  // 4) 宿主桥接不变量（session-tools / events / approvals / compaction / pending / deletion / lifecycle）
+  const hideNotifyIdx = sessionToolsSrc.indexOf("record.renderer.setVisible?.(false)");
+  const dockHideIdx = sessionToolsSrc.indexOf("dock.hidden = !visible;");
+  const showNotifyIdx = sessionToolsSrc.indexOf("record.renderer.setVisible?.(true)");
+  assert.ok(hideNotifyIdx > 0 && hideNotifyIdx < dockHideIdx && dockHideIdx < showNotifyIdx,
+    "session-tools 必须先 setVisible(false) 再隐藏 DOM，解除 hidden 后再 setVisible(true)");
+  const clearBlock = sessionToolsSrc.slice(sessionToolsSrc.indexOf("function clearContexts()"), sessionToolsSrc.indexOf("function updateContext()"));
+  assert.doesNotMatch(clearBlock, /\bcloseTab\(/, "clearContexts 不得逐个调用 closeTab 引发瞬时拉取");
+  assert.match(sessionToolsSrc, /options\.handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:\s*activeRecord\?\.renderer\?\.id \|\| null\s*\}\)/);
+  assert.doesNotMatch(sessionToolsSrc, /renderer\?\.handleEscape/);
+  assert.match(sessionToolsSrc, /removeThreadContext\(threadId\)/);
+  assert.match(deletionSrc, /sessionTools\?\.removeThreadContext\?\.\(id\)/);
+
+  const recoverBlock = loginSrc.slice(loginSrc.indexOf("function recoverNativeAuthentication()"), loginSrc.indexOf("export function requireAuthentication()"));
+  assert.match(recoverBlock, /sessionTools\?\.dispose\(\)/);
+  assert.match(recoverBlock, /setSession\(null\)/);
+  const resumeBlock = pageLifecycleSrc.slice(pageLifecycleSrc.indexOf("function resumePage()"), pageLifecycleSrc.indexOf("export function retryConnectionRecovery"));
+  assert.match(resumeBlock, /notifySidePanesVisibilityChanged\(true\)/);
+  const suspendBlock = lifecycleSrc.slice(lifecycleSrc.indexOf("export function suspendPage()"), lifecycleSrc.indexOf("export function rememberPageInputs()"));
+  assert.match(suspendBlock, /notifySidePanesVisibilityChanged\(false\)/);
+
+  assert.match(eventsSrc, /flushMainStreamPacer\(\)/);
+  assert.match(eventsSrc, /syncAsyncQuestionsInBlockingState\(params\.threadId,\s*params\.requests\)/);
+  assert.match(eventsSrc, /const effectiveConnected = backendAvailable\(\) && stream\?\.readyState === EventSource\.OPEN;[\s\S]*dispatchBusEvent\(null,\s*\{\s*kind:\s*"connection",\s*event,\s*connected:\s*effectiveConnected\s*\},\s*dispatched\)/);
+  assert.match(paneSrc, /case "connection":[\s\S]*handleConnectionChange\(packet\.connected\)/);
+  assert.match(mainComposerSrc, /flushMainStreamPacer\(\)/);
+  assert.match(historyViewSrc, /streamKeyPrefix \? new Set\(\[\.\.\.itemKeys\]\.map\(key => `\$\{streamKeyPrefix\}\$\{key\}`\)\) : itemKeys/);
+  assert.match(sentDisplaySrc, /export function reconcileConfirmedInputOrder\(turn,\s*orderedItems,\s*threadId = selectedId\)/);
+  assert.match(historySrc, /reconcileConfirmedInputOrder\(merged,\s*snapshot\.items,\s*state\?\.threadId \|\| stateThread\?\.id \|\| selectedId\)/);
+
+  assert.match(approvalReqSrc, /export function syncAsyncQuestionsInBlockingState/);
+  assert.match(approvalReqSrc, /!pane\.state\.threadMissing && !pane\.state\.threadMissingChecking/);
+  assert.match(approvalStateSrc, /root\._approvalCommandResizeObserver/);
+  assert.match(approvalsSrc, /custom \? \{ onReload: target\.onReload \} : undefined/);
+  assert.match(compactionSrc, /export async function compactContextForThread/);
+  assert.match(compactionSrc, /export async function manuallyUnlockCompaction/);
+  assert.match(pendingSrc, /confirmPendingSend\(current\)[\s\S]*dispatchReceiptEvent\(current\.payload\?\.threadId,\s*\{[\s\S]*kind:\s*"send_404_confirmed"/);
+  assert.match(paneSrc, /case "send_404_confirmed":[\s\S]*confirmSendDisplay\(/);
+  assert.match(draftRestoreSrc, /pane\.clearSubmittedInput\?\.\(payload\)/);
+  assert.match(draftRestoreSrc, /pane\.restoreDraftFromRecovery\?\.\(record\.payload\)/);
+  assert.match(skillsSrc, /export async function loadPaneSkillChoices/);
+  assert.match(userContentSrc, /skillScopeKey\(scope\)/);
+  assert.match(capSrc, /pane\?\.state\?\.threadMissing === true/);
+  assert.match(attachmentsSrc, /export function setVideoPreviewObserver/);
+  assert.match(mediaStateSrc, /conversationPaneFromNode\([\s\S]*\)\?\.noteOpenedMediaPreview\?\.\(dialog\)/);
+
+  // 5) 关键样式不变量
+  assert.match(styleCss, /\.conversation-pane-skeleton-line\{display:block;height:13px;border-radius:6px\}/);
+  assert.doesNotMatch(styleCss, /\.conversation-pane--side\s+\.approval-area\{padding:/);
+});
+
+test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且 features/ 零直调 core/state.js 写接口", async () => {
+  async function walkJs(dir) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const out = [];
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...await walkJs(full));
+      else if (entry.name.endsWith(".js")) out.push(full);
+    }
+    return out;
+  }
+
+  const shellSrc = await readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8");
+  assert.match(shellSrc, /createSessionPanel\(\{[\s\S]*mode:\s*"main"[\s\S]*syncMainGlobals:\s*true/,
+    "shell.js 必须在生产入口挂载 mode: 'main' 且 syncMainGlobals: true 的主面板实例");
+  const stateImport = shellSrc.match(/import\s*\{([^}]+)\}\s*from\s*"\.\.\/core\/state\.js";/);
+  assert.ok(stateImport, "shell.js 应保留应用级全局导入（app/connected/session/sidebar）");
+  assert.doesNotMatch(stateImport[1], /\b(selectedId|thread|turns|creating|selectionVersion|selectionToken|setSelectedId|setThread|setTurns|setCreating|setSelectionVersion|setSelectionToken)\b/,
+    "shell.js 不得直接导入主会话全局状态或写接口");
+
+  const featureFiles = await walkJs(path.join(repoRoot, "assets/harness/features"));
+  const directSetterImport = /import\s*\{[^}]*\b(setSelectedId|setThread|setTurns|setSelectionVersion|setSelectionToken|setCreating)\b[^}]*\}\s*from\s*["'][^"']*core\/state\.js["']/;
+  for (const file of featureFiles) {
+    const src = await readFile(file, "utf8");
+    assert.doesNotMatch(src, directSetterImport,
+      `${path.relative(repoRoot, file)} 不得直接导入 core/state.js 主会话写接口，须经主面板与 core/main-session-bridge.js 单向同步`);
+  }
+
+  const readerSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/session-reader.js"), "utf8");
+  assert.doesNotMatch(readerSrc, /\b(mainSelectedId|mainThread|mainTurns|mainSessionPlan|mainTranscriptEvents)\b/,
+    "session-reader.js 必须彻底移除主全局兜底拷贝，全端统一以 liveStore 为单一数据源");
+});
+
+test("[B1] main-session-bridge、主面板动态重绑、固定面板拒绑与选中线程 liveStore 实时摄入", async () => {
+  const registry = await import("../assets/harness/core/pane-registry.js");
+  const bridge = await import("../assets/harness/core/main-session-bridge.js");
+  const stateMod = await import("../assets/harness/core/state.js");
+  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const { reduceSessionLifecycle, createSessionLifecycleState } = await import("../assets/harness/features/conversation/session-model.js");
+
+  clearLiveThreadStores();
+  const rebindCalls = [];
+  const fakeMainPane = {
+    id: "main-b1-test",
+    mode: "main",
+    disposed: false,
+    threadId: "",
+    bindingEpoch: 10,
+    bindingToken: "tok-init",
+    creating: false,
+    state: {
+      threadId: "",
+      bindingEpoch: 10,
+      bindingToken: "tok-init",
+      creating: false,
+      thread: null,
+      turns: new Map()
+    },
+    rebind({ threadId = null, creating = false, initialThread = null } = {}) {
+      rebindCalls.push({ threadId, creating });
+      this.bindingEpoch += 1;
+      this.bindingToken = `tok-${this.bindingEpoch}`;
+      this.threadId = threadId || "";
+      this.creating = creating === true;
+      this.state.threadId = this.threadId;
+      this.state.bindingEpoch = this.bindingEpoch;
+      this.state.bindingToken = this.bindingToken;
+      this.state.creating = this.creating;
+      this.state.thread = initialThread;
+      this.state.turns = new Map();
+      bridge.syncMainSessionGlobals(this.state);
+      return { bindingEpoch: this.bindingEpoch, bindingToken: this.bindingToken, threadId: this.threadId };
+    },
+    setThread(next) {
+      this.state.thread = next;
+      bridge.syncMainSessionGlobals(this.state);
+      return next;
+    },
+    setTurns(next) {
+      this.state.turns = next;
+      bridge.syncMainSessionGlobals(this.state);
+      return next;
+    },
+    bumpBinding({ resetToken = true } = {}) {
+      this.bindingEpoch += 1;
+      this.state.bindingEpoch = this.bindingEpoch;
+      if (resetToken) {
+        this.bindingToken = `tok-${this.bindingEpoch}`;
+        this.state.bindingToken = this.bindingToken;
+      }
+      bridge.syncMainSessionGlobals(this.state);
+      return { bindingEpoch: this.bindingEpoch, bindingToken: this.bindingToken };
+    },
+    clearBinding() {
+      return this.rebind({ threadId: null, creating: false });
+    }
+  };
+
+  registry.registerMainConversationPane(fakeMainPane);
+  try {
+    assert.equal(registry.getMainConversationPane(), fakeMainPane);
+    const b1 = bridge.rebindMainSession({ threadId: "side-shared-1", creating: false, initialThread: { id: "side-shared-1", title: "共享侧边" } });
+    assert.equal(b1.bindingEpoch, 11);
+    assert.equal(stateMod.selectedId, "side-shared-1", "主面板 rebind 必须单向同步 selectedId");
+    assert.equal(stateMod.selectionVersion, 11, "主面板 rebind 必须单向同步 selectionVersion=bindingEpoch");
+    assert.equal(stateMod.thread?.title, "共享侧边");
+    assert.equal(registry.isProtectedLiveThread("side-shared-1"), true, "主面板绑定线程必须自动进入 liveStore 保护集");
+    assert.equal(registry.getSideConversationPanes().includes(fakeMainPane), false, "主面板独立占位，不与侧边集合混淆");
+    assert.deepEqual(getSubscribedConversationPanes("side-shared-1").map(p => p.id), ["main-b1-test"],
+      "B2 统一订阅查询应自动包含绑定该线程的主面板");
+
+    const b2 = bridge.bumpMainSessionBinding();
+    assert.equal(b2.bindingEpoch, 12);
+    assert.equal(stateMod.selectionVersion, 12);
+
+    // 验证 session-model REBIND 动作重置正交生命周期并记录轨迹
+    let lc = createSessionLifecycleState();
+    lc = reduceSessionLifecycle(lc, { type: "THREAD_MISSING", message: "404" }).state;
+    assert.equal(lc.availability, "missing");
+    lc = reduceSessionLifecycle(lc, { type: "REBIND", threadId: "side-shared-1" }).state;
+    assert.equal(lc.availability, "unknown");
+    assert.equal(lc.trace.at(-1)?.type, "REBIND");
+
+    // 验证 allowSelected: true 可将主会话当前选中线程的实时事件写入 liveStore，彻底消除切换交接窗口
+    const scope = "b1-scope";
+    putLiveThreadStore(scope, "side-shared-1", {
+      thread: { id: "side-shared-1", title: "共享侧边", status: { type: "active" } },
+      turns: new Map([["turn-1", { id: "turn-1", status: "inProgress", items: [{ id: "m1", type: "agentMessage", status: "inProgress", text: "旧" }] }]]),
+      syncState: "live",
+      hydrated: true
+    }, { protectedThreadId: "side-shared-1" });
+    assert.equal(
+      ingestBackgroundThreadEvent(scope, { method: "item/agentMessage/delta" }, {
+        threadId: "side-shared-1", turnId: "turn-1", itemId: "m1", delta: "新片段"
+      }, { selectedId: "side-shared-1" }),
+      false,
+      "默认保持兼容：未传 allowSelected 时忽略 selectedId"
+    );
+    assert.equal(
+      ingestBackgroundThreadEvent(scope, { method: "item/agentMessage/delta" }, {
+        threadId: "side-shared-1", turnId: "turn-1", itemId: "m1", delta: "新片段"
+      }, { selectedId: "side-shared-1", allowSelected: true }),
+      true,
+      "传 allowSelected: true 时必须同步写入主会话选中线程的 liveStore"
+    );
+    const updatedStore = getLiveThreadStore(scope, "side-shared-1");
+    assert.equal(updatedStore.turns.get("turn-1").items[0].text, "旧新片段");
+
+    bridge.clearMainSessionBinding();
+    assert.equal(stateMod.selectedId, null);
+    assert.equal(rebindCalls.length, 2);
+  } finally {
+    registry.unregisterMainConversationPane(fakeMainPane);
+    clearLiveThreadStores();
+  }
+});
+
+test("[B2] 静态契约：消灭 dispatchToSidePanes、pending 面板循环及 pane-registry / session-model 静默 catch {}", async () => {
+  const paneRegistrySrc = await readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8");
+  const sessionModelSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/session-model.js"), "utf8");
+  const eventsSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/events.js"), "utf8");
+  const pendingSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/pending.js"), "utf8");
+  const sentDisplaySrc = await readFile(path.join(repoRoot, "assets/harness/features/queue/sent-display.js"), "utf8");
+
+  assert.doesNotMatch(paneRegistrySrc, /\bdispatchToSidePanes\b/, "pane-registry.js 不得保留旧 dispatchToSidePanes");
+  assert.doesNotMatch(eventsSrc, /\bdispatchToSidePanes\b/, "events.js 不得散落 dispatchToSidePanes");
+  assert.doesNotMatch(sentDisplaySrc, /\bdispatchToSidePanes\b/, "sent-display.js 不得保留 dispatchToSidePanes");
+  assert.doesNotMatch(pendingSrc, /\bgetConversationPanesForThread\b/, "pending.js 不得在回执分支手工循环面板");
+  assert.match(eventsSrc, /\bdispatchToSubscribedPanes\b/, "events.js 必须通过统一订阅分发派发事件");
+  assert.match(pendingSrc, /\bdispatchToSubscribedPanes\b/, "pending.js 必须通过统一订阅分发派发回执结果");
+  assert.doesNotMatch(paneRegistrySrc, /catch\s*\{\s*\}/, "pane-registry.js 不得静默吞错");
+  assert.doesNotMatch(sessionModelSrc, /catch\s*\{\s*\}/, "session-model.js 不得静默吞错");
+  assert.match(paneRegistrySrc, /recordDiagnostic\("pane\.handler\.error"/, "pane-registry.js 异常必须写入诊断记录");
+  assert.match(sessionModelSrc, /recordDiagnostic\("session_model\.subscriber\.error"/, "session-model.js 订阅者异常必须写入诊断记录");
+});
+
+test("[B2] 行为契约：主面板与侧边面板平等订阅同线程事件/回执、单次去重防重入且订阅者异常写入诊断记录", async () => {
+  const {
+    clearSessionSubscriberErrors,
+    getSessionSubscriberErrors,
+    publishSessionStoreUpdate,
+    subscribeSessionStore,
+  } = await import("../assets/harness/features/conversation/session-model.js");
+
+  const mainEvents = [];
+  const sideEvents = [];
+  const otherEvents = [];
+  const fakeMain = {
+    id: "main-b2-1",
+    mode: "main",
+    threadId: "thread-shared",
+    disposed: false,
+    handleBusEvent: packet => mainEvents.push(packet),
+  };
+  const fakeSide = {
+    id: "side-b2-1",
+    mode: "side",
+    threadId: "thread-shared",
+    disposed: false,
+    handleBusEvent: packet => sideEvents.push(packet),
+  };
+  const fakeOther = {
+    id: "side-b2-other",
+    mode: "side",
+    threadId: "thread-other",
+    disposed: false,
+    handleBusEvent: packet => otherEvents.push(packet),
+  };
+
+  registerMainConversationPane(fakeMain);
+  registerConversationPane(fakeSide);
+  registerConversationPane(fakeOther);
+  clearPaneDispatchErrors();
+  clearSessionSubscriberErrors();
+  const diagEntries = [];
+  setDiagnosticSink(entry => diagEntries.push(entry));
+  try {
+    // 1) 同线程单次分发：主面板与侧边面板各自收到且仅收到一次，非目标线程不串扰
+    const dispatched = new Set();
+    const first = dispatchToSubscribedPanes("thread-shared", pane => pane.handleBusEvent({ method: "remote/sidebarChanged" }), {
+      eventName: "remote/sidebarChanged",
+      dispatched,
+    });
+    const second = dispatchToSubscribedPanes("thread-shared", pane => pane.handleBusEvent({ method: "remote/sidebarChanged" }), {
+      eventName: "remote/sidebarChanged",
+      dispatched,
+    });
+    assert.equal(first.mainDelivered, true);
+    assert.deepEqual(first.deliveredPanes.map(p => p.id), ["main-b2-1", "side-b2-1"]);
+    assert.equal(second.deliveredPanes.length, 0, "共享同一 dispatched 集合时同一事件对同一面板不得重复分发");
+    assert.equal(mainEvents.length, 1);
+    assert.equal(sideEvents.length, 1);
+    assert.equal(otherEvents.length, 0);
+
+    // 2) session-model 订阅者抛错不得静默吞掉，且不阻断其他订阅者
+    let healthyNotified = 0;
+    const unsubBad = subscribeSessionStore("scope-b2", "thread-shared", "bad-owner", () => {
+      throw new TypeError("subscriber boom");
+    });
+    const unsubGood = subscribeSessionStore("scope-b2", "thread-shared", "good-owner", () => {
+      healthyNotified += 1;
+    });
+    try {
+      publishSessionStoreUpdate("scope-b2", "thread-shared", "source-owner", "sync");
+      assert.equal(healthyNotified, 1, "异常订阅者不得阻断正常订阅者");
+      const subErrors = getSessionSubscriberErrors();
+      assert.equal(subErrors.length, 1);
+      assert.equal(subErrors[0].ownerId, "bad-owner");
+      assert.equal(subErrors[0].errorType, "TypeError");
+      assert.ok(diagEntries.some(e => e.name === "session_model.subscriber.error" && e.fields.threadId === "thread-shared"),
+        "session-model 订阅者异常必须写入 recordDiagnostic");
+    } finally {
+      unsubBad();
+      unsubGood();
+    }
+  } finally {
+    setDiagnosticSink(null);
+    clearPaneDispatchErrors();
+    clearSessionSubscriberErrors();
+    unregisterMainConversationPane(fakeMain);
+    unregisterConversationPane(fakeSide);
+    unregisterConversationPane(fakeOther);
+  }
+});
+
+test("[B3] 静态契约：shell.js 彻底移除手写主输入区并统一挂载 session-composer，全部用户要求注释随代码迁入", async () => {
+  const [shellSrc, sessionComposerSrc, sendCtrlSrc, composerSrc, paneSrc] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
+  ]);
+
+  // 1) shell.js 不再手写主会话输入区 HTML 或直接绑定 #prompt/#composer/#model-button/#composer-add
+  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "shell.js 必须通过 createSessionPanel({ mountComposer: createSessionComposer }) 挂载主会话输入区");
+  assert.doesNotMatch(shellSrc, /<div class="composer-area">|<form id="composer"|<div id="prompt"/, "shell.js 不得再保留手写主会话输入区模板");
+  assert.doesNotMatch(shellSrc, /\$\("#(?:prompt|composer|model-button|model-settings|composer-add|prompt-optimize|fast-button|thread-ownership-retry|thread-ownership-release)"\)/,
+    "shell.js 不得再直接绑定主会话输入区控件事件");
+  assert.match(shellSrc, /setComposerScroll\(mainPane\.composerScroll \|\| null\)/, "shell.js 必须复用 mainPane.composerScroll");
+
+  // 2) conversation-pane.js 为主宿主注入全套主会话专属 capabilities，侧边/子智能体不受影响
+  for (const cap of ["hostComposerDom", "permissions", "claudeUsage", "composerScroll", "queuedEdit", "warmOnInput", "escComputerUseStop"]) {
+    assert.match(paneSrc, new RegExp(`\\b${cap}:\\s*true\\b`), `conversation-pane.js 主宿主必须声明 ${cap} capability`);
+  }
+
+  // 3) 核心“用户要求…”注释完整随代码迁入 session-composer.js
+  for (const snippet of [
+    "用户要求项目搜索按数量自动显示",
+    "用户要求权限紧邻“+”",
+    "用户要求参考 Codex App：输入历史已回到取回基线时",
+    "用户要求参考 Codex App：空输入框且无弹出菜单打开时",
+    "用户要求超长粘贴文本自动折叠为文件附件",
+    "用户要求缩短首条消息的等待",
+    "用户要求参考 Codex 的占用提示",
+  ]) {
+    assert.ok(sessionComposerSrc.includes(snippet), `session-composer.js 必须保留已迁移的“${snippet}”需求注释`);
+  }
+
+  // 4) AGENTS.md《远程会话发送与显示约束》静态防线核对：
+  // - 仅明确确认入队/压缩锁定时标记 queueOnly，不将发送占位误判为执行中任务
+  assert.match(composerSrc, /const queueOnly = !scheduledAt && !isClaude\(\) && !isAntigravity\(\) && !creating && !goalMode && compactionLocked\(\);/);
+  assert.match(sendCtrlSrc, /const queueOnly = !scheduledAt && !goalMode && pane\.backend === "codex" && compacting;/);
+  // - 侧边收到 queued / queuedMessages 回执时走统一 isQueuedSendResult 口径，仅更新队列区，绝不调用 confirmSendDisplay 提前插入正文
+  assert.match(sendCtrlSrc, /const queued = action === "send" && isQueuedSendResult\(result\);/);
+  assert.match(sendCtrlSrc, /if \(queued && Array\.isArray\(result\?\.queuedMessages\)[\s\S]*?pane\.renderQueueArea\?\.\(\);[\s\S]*?\} else if \(action === "send" && !queued && sendDisplay\) \{[\s\S]*?confirmSendDisplay\(/);
+});
+
+test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发送中/仅入队不插正文，成功直发展示且原生到达去重不消失", async () => {
+  const sentDisplay = await import(new URL("../assets/harness/features/queue/sent-display.js", import.meta.url).href);
+  const stateMod = await import(new URL("../assets/harness/core/state.js", import.meta.url).href);
+  const prevSession = stateMod.session;
+  stateMod.setSession({ device: { id: "b3-dev", createdAtMs: 1 } });
+  sentDisplay.sentMessageDisplays.clear();
+  try {
+    const threadId = "thread-b3-send";
+    const turns = new Map([["turn-0", { id: "turn-0", status: "completed", items: [{ id: "u-0", type: "userMessage", content: [{ type: "text", text: "历史提问" }] }] }]]);
+
+    // 约束 2：发送中（仅 rememberSendDisplay，尚未收到成功回执）不得提前插入会话正文
+    const payloadA = { threadId, clientUserMessageId: "client-b3-1", prompt: "第一条直发" };
+    sentDisplay.rememberSendDisplay(payloadA, turns);
+    const whileSending = sentDisplay.withSentMessageDisplays([...turns.values()], threadId);
+    assert.equal(whileSending.flatMap(t => t.items).some(i => i.clientId === "client-b3-1"), false,
+      "发送中未获成功回执的消息不得提前插入会话正文");
+
+    // 约束 2：服务端返回仅确认入队（queued: true / deliveryState: 'queued' / queuedMessages）不得插入正文
+    const queuedConfirmed = sentDisplay.confirmSendDisplay(payloadA, {
+      ok: true, threadId, clientUserMessageId: "client-b3-1", deliveryState: "queued", queued: true, queuedMessages: [{ id: "q-1" }]
+    }, { paneTurns: turns });
+    assert.equal(queuedConfirmed, false, "仅确认入队的消息不得调用 confirmSendDisplay 插入正文");
+    const afterQueued = sentDisplay.withSentMessageDisplays([...turns.values()], threadId);
+    assert.equal(afterQueued.flatMap(t => t.items).some(i => i.clientId === "client-b3-1"), false);
+
+    // 约束 2：结果未知（outcomeUnknown: true）不得展示假成功
+    assert.equal(sentDisplay.confirmSendDisplay(payloadA, { ok: false, outcomeUnknown: true, threadId }, { paneTurns: turns }), false);
+
+    // 约束 2 & 3：明确成功直发回执（deliveryState: 'accepted'）后进入正文，且空快照/历史未同步时不消失
+    assert.equal(sentDisplay.confirmSendDisplay(payloadA, {
+      ok: true, threadId, turnId: "turn-1", clientUserMessageId: "client-b3-1", deliveryState: "accepted"
+    }, { paneTurns: turns }), true);
+    const afterAccepted = sentDisplay.withSentMessageDisplays([...turns.values()], threadId);
+    assert.equal(afterAccepted.flatMap(t => t.items).filter(i => i.clientId === "client-b3-1").length, 1,
+      "成功直发回执确认后必须在正文中展示 1 次");
+    const withStaleEmptySnapshot = sentDisplay.withSentMessageDisplays([], threadId);
+    assert.equal(withStaleEmptySnapshot.flatMap(t => t.items).filter(i => i.clientId === "client-b3-1").length, 1,
+      "已确认展示的消息不得因空队列或迟到空快照而消失");
+
+    // 约束 3：原生 userMessage 到达后按稳定身份接替并去重（仅显示 1 次）
+    const nativeTurns = [
+      ...turns.values(),
+      { id: "turn-1", status: "inProgress", items: [{ id: "native-u-1", type: "userMessage", clientUserMessageId: "client-b3-1", content: [{ type: "text", text: "第一条直发" }] }] }
+    ];
+    const afterNative = sentDisplay.withSentMessageDisplays(nativeTurns, threadId);
+    const matchingNative = afterNative.flatMap(t => t.items).filter(i => i.type === "userMessage" && (i.clientId === "client-b3-1" || i.clientUserMessageId === "client-b3-1"));
+    assert.equal(matchingNative.length, 1, "原生消息到达后必须按稳定身份接替并去重，只保留 1 条");
+    assert.equal(matchingNative[0].id, "native-u-1");
+  } finally {
+    sentDisplay.sentMessageDisplays.clear();
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[B4] 静态与行为契约：global-input 仅保留单一 overlay-coordinator 路径，统一 Esc 优先级、同级焦点面板优先与失焦收起", async () => {
+  const [globalInputSrc, overlaySrc] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/global-input.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/core/overlay-coordinator.js"), "utf8"),
+  ]);
+
+  // 1) global-input.js 不再保留独立的主会话菜单/提示关闭逻辑与两套 Esc 顺序
+  assert.doesNotMatch(globalInputSrc, /closeModelMenu|closeSkillMenu|closeContextUsageTip|closeClaudeUsageTip|closeComposerMenus|closeAllSidePaneMenus/,
+    "global-input.js 不得再保留独立的主/侧菜单关闭分支，必须统一走 overlay-coordinator");
+  assert.match(globalInputSrc, /handleOverlayEscape\(event,\s*\{\s*kinds:\s*\["popup"\],\s*capture:\s*true\s*\}\)/,
+    "capture 阶段 Esc 必须经 overlay-coordinator 仲裁 popup");
+  assert.match(globalInputSrc, /handleOverlayEscape\(event,\s*\{\s*preferredOwnerPaneId:\s*focusedPane\?\.id \|\| null\s*\}\)/,
+    "bubble 阶段 Esc 必须经 overlay-coordinator 唯一路径仲裁");
+  assert.match(globalInputSrc, /dismissUnfocusedOverlays\(\{\s*kinds:\s*\["model-menu"\]\s*\}\)/,
+    "模型菜单失焦检查必须经 overlay-coordinator 统一处理");
+  assert.match(overlaySrc, /export function dismissUnfocusedOverlays\(/);
+
+  // 2) overlay-coordinator 行为验证：严格按优先级 10 -> 40 (preferredOwner 优先) -> 45 消费，且 dismissUnfocusedOverlays 精准收起失焦菜单
+  const oc = await import(new URL("../assets/harness/core/overlay-coordinator.js", import.meta.url).href);
+  const closed = [];
+  let tipOpen = true, mainModelOpen = true, sideModelOpen = true, skillOpen = true;
+  const unregs = [
+    oc.registerOverlay({
+      id: "b4-test-tip", ownerPaneId: "main-b4", kind: "tooltip", escPriority: 10,
+      isOpen: () => tipOpen, containsPath: () => false,
+      close: reason => { tipOpen = false; closed.push(`tip:${reason}`); return true; }
+    }),
+    oc.registerOverlay({
+      id: "b4-test-main-model", ownerPaneId: "main-b4", kind: "model-menu", escPriority: 40,
+      isOpen: () => mainModelOpen, isFocused: () => false, containsPath: () => false,
+      close: reason => { mainModelOpen = false; closed.push(`main-model:${reason}`); return true; }
+    }),
+    oc.registerOverlay({
+      id: "b4-test-side-model", ownerPaneId: "side-b4", kind: "model-menu", escPriority: 40,
+      isOpen: () => sideModelOpen, isFocused: () => true, containsPath: () => false,
+      close: reason => { sideModelOpen = false; closed.push(`side-model:${reason}`); return true; }
+    }),
+    oc.registerOverlay({
+      id: "b4-test-skill", ownerPaneId: "main-b4", kind: "skill-menu", escPriority: 45,
+      isOpen: () => skillOpen, containsPath: () => false,
+      close: reason => { skillOpen = false; closed.push(`skill:${reason}`); return true; }
+    })
+  ];
+  try {
+    assert.equal(oc.handleOverlayEscape({}, { preferredOwnerPaneId: "side-b4" }), true);
+    assert.deepEqual(closed, ["tip:escape"], "优先级 10 的 tooltip 必须最先消费 Esc");
+
+    assert.equal(oc.handleOverlayEscape({}, { preferredOwnerPaneId: "side-b4" }), true);
+    assert.deepEqual(closed, ["tip:escape", "side-model:escape"], "同为优先级 40 时必须优先关闭当前焦点面板的模型菜单");
+
+    // 失焦收起：main-model 未聚焦应关闭，skill 不在 model-menu 类别中保持开启
+    oc.dismissUnfocusedOverlays({ kinds: ["model-menu"], hasDocumentFocus: () => true, activeElement: () => ({}) });
+    assert.equal(mainModelOpen, false, "未聚焦的模型菜单必须由 dismissUnfocusedOverlays 收起");
+    assert.equal(skillOpen, true, "非 model-menu 浮层不受 dismissUnfocusedOverlays(model-menu) 影响");
+
+    assert.equal(oc.handleOverlayEscape({}), true);
+    assert.deepEqual(closed, ["tip:escape", "side-model:escape", "main-model:blur", "skill:escape"]);
+    assert.equal(oc.handleOverlayEscape({}), false, "无打开浮层时返回 false");
+  } finally {
+    for (const u of unregs) u();
+  }
+});
+
+test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle effects，会话租约真实保护 live-store 并驱动零租约 LRU 回收", async () => {
+  const [stateMod, modelMod, liveStoreMod, readerMod, themeMod] = await Promise.all([
+    import(new URL("../assets/harness/core/state.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/appearance/theme.js", import.meta.url).href),
+  ]);
+
+  const prevSession = stateMod.session;
+  const prevLimit = themeMod.appearance.liveThreadCacheLimit;
+  const scope = "b5-scope-live";
+  const threadId = "b5-side-thread-1";
+  const calls = [];
+  try {
+    stateMod.setSession({ device: { id: scope }, capabilities: { sideThreads: true } });
+    // 1) 验证 session-reader.dispatchLifecycle 真实执行 reducer 返回的所有关键副作用
+    const paneState = {
+      threadId,
+      bindingEpoch: 1,
+      thread: { id: threadId, ephemeral: true, status: { type: "active" }, hasUnreadTurn: true, requests: [{ id: "r1" }] },
+      turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+      transcriptEvents: new Map([["t1:e1", { turnId: "t1", item: { id: "e1", type: "contextCompaction" } }]]),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      historyCursor: "cur-1",
+      lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
+      get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+      get historyError() { return this.lifecycle.historyFetch.error; },
+      get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+      get threadMissing() { return modelMod.isSessionMissing(this.lifecycle); },
+      get threadMissingChecking() { return modelMod.isSessionMissingChecking(this.lifecycle); },
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      followMessages: true,
+      historyScrollTop: 0,
+      messageVersion: 1,
+      threadReadVersion: 1,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 1,
+      sideHistoryVersion: 1,
+      pendingRenderDirty: false
+    };
+    liveStoreMod.putLiveThreadStore(scope, threadId, {
+      thread: paneState.thread,
+      turns: paneState.turns,
+      historyCursor: "cur-1",
+      sideHistoryVersion: 1
+    });
+    assert.ok(liveStoreMod.getLiveThreadStore(scope, threadId), "前置：liveStore 已有缓存");
+
+    const controller = readerMod.createSessionDataController({
+      paneId: "side-b5-test",
+      paneMode: "side",
+      fixedThreadId: threadId,
+      ownerScope: scope,
+      allowPoll: false,
+      recordDiagnostics: false,
+      state: paneState,
+      getMessagesEl: () => null,
+      isDisposed: () => false,
+      isVisible: () => true,
+      isScopeValid: () => true,
+      isActiveThread: () => false,
+      onSyncState: () => calls.push("syncState"),
+      onRenderMessages: () => calls.push("renderMessages"),
+      onScheduleMessages: () => calls.push("scheduleMessages"),
+      onStreamItemUpdate: () => {},
+      onSyncHistoryButtons: () => {},
+      onSyncTabState: () => calls.push("syncTabState"),
+      onSyncPresence: () => calls.push("syncPresence"),
+      onReleasePresence: () => calls.push("releasePresence"),
+      onSyncSubagentMetaBar: () => {},
+      onThreadLoaded: () => {},
+      onUpdateComposer: () => calls.push("updateComposer"),
+      onUpdateContextUsage: () => {},
+      onRenderGoalStatus: () => {},
+      onRenderQueueArea: () => {},
+      onRequestsChanged: () => {},
+      onAsyncQuestionsChanged: () => {},
+      onScheduledMessagesChanged: () => {},
+      onMarkVisibleRead: () => {}
+    });
+
+    try {
+      // 1a) THREAD_MISSING 经由 effects 自动清空 turns/transcriptEvents/historyCursor/liveStore、剥离运行态并释放 presence
+      const missingRes = controller.dispatchLifecycle({ type: "THREAD_MISSING", message: "not found" }, { threadId });
+      assert.ok(missingRes.effects.includes("clearTranscript") && missingRes.effects.includes("removeLiveStore"));
+      assert.equal(paneState.turns.size, 0, "clearTranscript effect 必须清空 turns");
+      assert.equal(paneState.transcriptEvents.size, 0, "clearTranscript effect 必须清空 transcriptEvents");
+      assert.equal(paneState.historyCursor, null, "clearTranscript effect 必须清空 historyCursor");
+      assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId), null, "removeLiveStore effect 必须删除失效 liveStore");
+      assert.deepEqual(paneState.thread.status, { type: "idle" }, "stripLiveFields effect 必须剥离活跃状态");
+      assert.deepEqual(paneState.thread.requests, [], "stripLiveFields effect 必须清空审批请求");
+      assert.ok(calls.includes("releasePresence"), "releasePresence effect 必须释放侧边在线租约");
+      assert.ok(calls.includes("updateComposer") && calls.includes("renderMessages") && calls.includes("syncTabState"));
+      assert.deepEqual(controller.getLastExecutedEffects(), missingRes.effects);
+
+      // 1b) 持久侧边遇到 SIDE_IDLE_RELEASED（ephemeral=false）经由 effects 标记 notLoaded 且不锁死输入框
+      calls.length = 0;
+      paneState.lifecycle = modelMod.createSessionLifecycleState({ ephemeral: false });
+      paneState.thread = { id: threadId, ephemeral: false, status: { type: "idle" } };
+      const persistRes = controller.dispatchLifecycle(
+        { type: "SIDE_IDLE_RELEASED", mode: "side", threadEphemeral: false, paramEphemeral: false },
+        { threadId, params: { ephemeral: false } }
+      );
+      assert.ok(persistRes.effects.includes("markThreadNotLoaded"));
+      assert.deepEqual(paneState.thread.status, { type: "notLoaded" }, "markThreadNotLoaded effect 必须置为 notLoaded");
+      assert.equal(paneState.thread.sideThreadExpired, undefined, "持久侧边绝不得被标记过期");
+      assert.ok(calls.includes("syncTabState"));
+
+      // 1c) 临时侧边遇到 SIDE_EXPIRED 经由 effects 标记 sideThreadExpired 并释放 presence
+      calls.length = 0;
+      paneState.lifecycle = modelMod.createSessionLifecycleState({ ephemeral: true });
+      paneState.thread = { id: threadId, ephemeral: true, status: { type: "active" }, hasUnreadTurn: true };
+      const expRes = controller.dispatchLifecycle(
+        { type: "SIDE_EXPIRED", mode: "side", threadEphemeral: true },
+        { threadId }
+      );
+      assert.ok(expRes.effects.includes("markThreadExpired") && expRes.effects.includes("releasePresence"));
+      assert.equal(paneState.thread.sideThreadExpired, true);
+      assert.equal(paneState.thread.hasUnreadTurn, false);
+      assert.ok(calls.includes("releasePresence") && calls.includes("updateComposer") && calls.includes("renderMessages"));
+    } finally {
+      controller.dispose();
+    }
+
+    // 2) 验证 sessionLeases 真实介入 live-store.js LRU 保护与零租约即时淘汰
+    liveStoreMod.clearLiveThreadStores(scope);
+    themeMod.appearance.liveThreadCacheLimit = 1;
+    const sharedId = "b5-shared-lease-thread";
+    const otherId = "b5-other-idle-thread";
+    liveStoreMod.putLiveThreadStore(scope, sharedId, {
+      thread: { id: sharedId, status: { type: "idle" } },
+      turns: new Map(),
+      active: false
+    });
+    assert.equal(modelMod.acquireSessionLease(scope, sharedId, "main-owner"), 1);
+    assert.equal(modelMod.acquireSessionLease(scope, sharedId, "side-owner"), 2);
+
+    // 即使 cacheLimit=1 且写入第二个空闲会话，双面板租约中的 sharedId 必须被 live-store 保护不淘汰
+    liveStoreMod.putLiveThreadStore(scope, otherId, {
+      thread: { id: otherId, status: { type: "idle" } },
+      turns: new Map(),
+      active: false
+    }, { protectedThreadId: otherId });
+    assert.ok(liveStoreMod.getLiveThreadStore(scope, sharedId), "持有 2 份活跃租约的会话不得被 LRU 淘汰");
+    assert.ok(liveStoreMod.getLiveThreadStore(scope, otherId));
+
+    // 释放 1 份租约后仍余 1 份，继续保护
+    assert.equal(modelMod.releaseSessionLease(scope, sharedId, "side-owner"), 1);
+    liveStoreMod.pruneLiveThreadStores(scope, otherId);
+    assert.ok(liveStoreMod.getLiveThreadStore(scope, sharedId), "仍余 1 份租约时不得提前淘汰共享 liveStore");
+
+    // 释放最后 1 份租约（归零）后，LRU 剪枝立即生效回收超额空闲缓存
+    assert.equal(modelMod.releaseSessionLease(scope, sharedId, "main-owner"), 0);
+    liveStoreMod.pruneLiveThreadStores(scope, otherId);
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, sharedId), null, "最后一份租约释放后应允许 LRU 正常回收");
+    assert.ok(liveStoreMod.getLiveThreadStore(scope, otherId));
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+    themeMod.appearance.liveThreadCacheLimit = prevLimit;
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[B5] 架构清理契约：无消费方外壳与重复导出已移除，pane.sendMessage/stopGeneration 接入真实发送入口，主会话 setter 唯一归口", async () => {
+  const [paneSrc, composerSrc, menuCtrlSrc, sessionToolsSrc, shellSrc, modelSrc, registrySrc, liveStoreSrc] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-menu-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/session-tools.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/session-model.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/live-store.js"), "utf8"),
+  ]);
+
+  // 1) 无生产消费方的平行 Esc 外壳与重复别名已清除
+  assert.doesNotMatch(paneSrc, /\bhandleEscape\b/, "conversation-pane.js 不得再保留已废弃的 handleEscape 外壳");
+  assert.doesNotMatch(composerSrc, /\bhandleEscape\b/, "session-composer.js 不得再保留已废弃的 handleEscape 外壳");
+  assert.doesNotMatch(menuCtrlSrc, /\bhandleEscape\b/, "session-menu-controller.js 不得再保留平行 handleEscape 分支");
+  assert.doesNotMatch(paneSrc, /\bexport const createConversationPane\b/, "无引用的 createConversationPane 重复别名必须移除");
+  assert.doesNotMatch(modelSrc, /\bisSessionMissingLike\b/, "与 isSessionMissing 完全重复的 isSessionMissingLike 别名必须移除");
+  assert.doesNotMatch(registrySrc, /\bexport function getAllConversationPanes\b/,
+    "仅内部使用的辅助函数不得暴露无消费方导出");
+
+  // 2) session-composer 主/侧统一经由 pane.sendMessage() / pane.stopGeneration() 触发真实发送与停止
+  const paneSendMatches = composerSrc.match(/\bpane\.sendMessage\(\)/g) || [];
+  const paneStopMatches = composerSrc.match(/\bpane\.stopGeneration\(\)/g) || [];
+  assert.equal(paneSendMatches.length, 4, "主/侧 form.onsubmit 与 Ctrl+Enter 共 4 处入口必须统一经由 pane.sendMessage()");
+  assert.equal(paneStopMatches.length, 2, "主/侧 form.onsubmit 共 2 处停止入口必须统一经由 pane.stopGeneration()");
+
+  // 3) session-tools 经由 shell 注入的单一 handleOverlayEscape 仲裁浮层，live-store 真实消费 getSessionLeaseCount
+  assert.match(shellSrc, /handleOverlayEscape,\s*\n\s*copyText/);
+  assert.match(sessionToolsSrc, /options\.handleOverlayEscape\(event/);
+  assert.match(liveStoreSrc, /getSessionLeaseCount\(store\.scope,\s*store\.threadId\)\s*>\s*0/);
+  assert.match(paneSrc, /remaining === 0\)\s*pruneLiveThreadStores\(/);
+
+  // 4) 主会话 6 个全局 setter 严禁被任何 features/ 业务模块直接导入，唯一归口于 core/main-session-bridge.js
+  const fs = await import("node:fs/promises");
+  async function walkJs(dir, out = []) {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walkJs(full, out);
+      else if (entry.name.endsWith(".js")) out.push(full);
+    }
+    return out;
+  }
+  const featureFiles = await walkJs(path.join(repoRoot, "assets/harness/features"));
+  const forbiddenSetters = ["setSelectedId", "setThread", "setTurns", "setCreating", "setSelectionVersion", "setSelectionToken"];
+  const offenders = [];
+  for (const file of featureFiles) {
+    const src = await readFile(file, "utf8");
+    for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*"[^"]*core\/state\.js"/g)) {
+      const names = m[1].split(",").map(s => s.trim().split(/\s+as\s+/)[0].trim());
+      for (const setter of forbiddenSetters) {
+        if (names.includes(setter)) offenders.push(`${path.relative(repoRoot, file)}:${setter}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], "任何 features/ 模块不得直接导入主会话全局 setter，必须唯一经由 mainPane / main-session-bridge.js 投影");
+});
+
+test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读、登出租约泄漏、liveStore 增量同步、队列版本防覆写与 transcriptEvents 替换", async () => {
+  const [stateMod, regMod, modelMod, histStateMod, liveStoreMod, readerMod, teMod] = await Promise.all([
+    import(new URL("../assets/harness/core/state.js", import.meta.url).href),
+    import(new URL("../assets/harness/core/pane-registry.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/history-state.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/transcript-events.js", import.meta.url).href),
+  ]);
+
+  const prevSession = stateMod.session;
+  const prevMain = regMod.getMainConversationPane();
+  const scope = "qa-r1-scope";
+  try {
+    stateMod.setSession({ device: { id: scope }, capabilities: { sideThreads: true } });
+
+    // BUG-1: history-state setter 同步更新 mainPane.state，syncHostMirrors 不再同帧回滚 messageVersion / sessionPlan / claudeOrder / followMessages
+    const fakeMainState = {
+      threadId: "t-r1-1",
+      messageVersion: 0,
+      sessionPlan: null,
+      historyCursor: "1",
+      followMessages: false,
+      historyScrollTop: 120,
+      claudeOrder: ["old-1", "old-2"],
+      claudeOrderVersion: 0
+    };
+    const fakeMainPane = { id: "main-r1", mode: "main", threadId: "t-r1-1", disposed: false, state: fakeMainState };
+    regMod.registerMainConversationPane(fakeMainPane);
+    stateMod.setSelectedId("t-r1-1");
+    const nextVer = histStateMod.setMessageVersion(10);
+    histStateMod.setSessionPlan([{ step: "验证不回滚", status: "inProgress" }]);
+    histStateMod.setHistoryCursor(null);
+    histStateMod.setFollowMessages(true);
+    histStateMod.setHistoryScrollTop(350);
+    histStateMod.restoreClaudeHistoryOrder(["old-1", "new-2"]);
+    assert.equal(fakeMainState.messageVersion, nextVer);
+    assert.deepEqual(fakeMainState.sessionPlan, [{ step: "验证不回滚", status: "inProgress" }]);
+    assert.equal(fakeMainState.historyCursor, null);
+    assert.equal(fakeMainState.followMessages, true);
+    assert.equal(fakeMainState.historyScrollTop, 350);
+    assert.deepEqual(fakeMainState.claudeOrder, ["old-1", "new-2"]);
+
+    // BUG-2: expired / idle_released 仍允许只读历史读取与 HISTORY_LOADED，同时保持不可收事件、只读与已结束
+    for (const availability of ["expired", "idle_released"]) {
+      const lc = { ...modelMod.createSessionLifecycleState({ ephemeral: true }), availability };
+      assert.equal(modelMod.canSessionReadHistory(lc), true, `${availability} 必须允许只读历史分页`);
+      assert.equal(modelMod.canSessionAcceptEvents(lc), false, `${availability} 必须禁止实时事件写入`);
+      assert.equal(modelMod.isSessionReadOnlyByLifecycle(lc, "side"), true);
+      const loaded = modelMod.reduceSessionLifecycle(lc, { type: "HISTORY_LOADED", latestPage: true }).state;
+      assert.equal(loaded.historyFetch.initialized, true, `${availability} 收到 HISTORY_LOADED 必须推进 initialized`);
+      assert.equal(loaded.availability, availability, "读取历史不得把终态复活回 active");
+    }
+
+    // BUG-4: pullStateFromLiveStore 同步 partialItems、清空 null historyCursor、不重刷旧 touched*、兄弟进入终态自动释 presence
+    const sid = "t-r1-side";
+    const store = liveStoreMod.putLiveThreadStore(scope, sid, {
+      thread: { id: sid, ephemeral: true, status: { type: "idle" } },
+      turns: new Map([["turn-1", { id: "turn-1", status: "completed", items: [{ id: "i-1", type: "agentMessage", text: "后半段" }] }]]),
+      partialItems: new Set(["turn-1:i-1"]),
+      historyCursor: null,
+      sideHistoryVersion: 1
+    });
+    store.touchedItems.add("turn-1:i-1");
+
+    const paneState = {
+      threadId: sid,
+      bindingEpoch: 1,
+      thread: { id: sid, ephemeral: true, status: { type: "idle" } },
+      turns: new Map(),
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      historyCursor: "cur-stale",
+      lifecycle: modelMod.createSessionLifecycleState({ ephemeral: true }),
+      get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+      get historyError() { return this.lifecycle.historyFetch.error; },
+      get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+      get threadMissing() { return modelMod.isSessionMissing(this.lifecycle); },
+      get threadMissingChecking() { return modelMod.isSessionMissingChecking(this.lifecycle); },
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      followMessages: true,
+      historyScrollTop: 0,
+      messageVersion: 1,
+      threadReadVersion: 1,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 1,
+      sideHistoryVersion: 1,
+      pendingRenderDirty: false
+    };
+    let presenceReleased = 0;
+    const ctrl = readerMod.createSessionDataController({
+      paneId: "side-r1-sibling",
+      paneMode: "side",
+      fixedThreadId: sid,
+      ownerScope: scope,
+      allowPoll: false,
+      recordDiagnostics: false,
+      state: paneState,
+      getMessagesEl: () => null,
+      isDisposed: () => false,
+      isVisible: () => true,
+      isScopeValid: () => true,
+      isActiveThread: () => false,
+      onSyncState: () => {},
+      onRenderMessages: () => {},
+      onScheduleMessages: () => {},
+      onStreamItemUpdate: () => {},
+      onSyncHistoryButtons: () => {},
+      onSyncTabState: () => {},
+      onSyncPresence: () => {},
+      onReleasePresence: () => { presenceReleased += 1; },
+      onSyncSubagentMetaBar: () => {},
+      onThreadLoaded: () => {},
+      onUpdateComposer: () => {},
+      onUpdateContextUsage: () => {},
+      onRenderGoalStatus: () => {},
+      onRenderQueueArea: () => {},
+      onRequestsChanged: () => {},
+      onAsyncQuestionsChanged: () => {},
+      onScheduledMessagesChanged: () => {},
+      onMarkVisibleRead: () => {}
+    });
+    try {
+      assert.equal(ctrl.pullStateFromLiveStore(), true);
+      assert.equal(paneState.partialItems.has("turn-1:i-1"), true, "pullStateFromLiveStore 必须同步 partialItems");
+      assert.equal(paneState.historyCursor, null, "liveStore.historyCursor=null 时必须清除旧非空游标");
+      const verAfterFirstPull = paneState.itemVersions.get("turn-1:i-1");
+      assert.ok(verAfterFirstPull > 1);
+      // 无新 touch 时再次拉取（例如收到 tokenUsage 事件），不得把旧 touchedItems 再度抬高版本号
+      const readVer = paneState.messageVersion;
+      assert.equal(ctrl.pullStateFromLiveStore(), true);
+      assert.equal(paneState.messageVersion, readVer, "无新增 touch 时不得无条件递增 messageVersion");
+      assert.equal(paneState.itemVersions.get("turn-1:i-1"), verAfterFirstPull, "旧 touchedItems 不得超过在途 readVersion");
+
+      // 兄弟面板写入 sideThreadExpired 并广播后，本面板进入 expired 且必须立即释放 sidePresence
+      store.thread = { ...store.thread, sideThreadExpired: true };
+      modelMod.publishSessionStoreUpdate(scope, sid, "other-pane", "expired");
+      assert.equal(paneState.lifecycle.availability, "expired");
+      assert.equal(presenceReleased, 1, "兄弟广播进入硬终态后必须立即释放 sidePresence");
+    } finally {
+      ctrl.dispose();
+    }
+
+    // BUG-5: reconcileThreadReadSnapshot 在服务端 queueRevision 更新时不得被旧 notifiedQueue 覆盖
+    const newerServerThread = { id: "t-q", queueRevision: 3, queuedMessages: [{ id: "M1" }, { id: "M2" }] };
+    modelMod.reconcileThreadReadSnapshot(newerServerThread, null, {
+      queueChanged: true,
+      notifiedQueue: [{ id: "M1" }],
+      notifiedQueueRevision: 2
+    });
+    assert.deepEqual(newerServerThread.queuedMessages.map(m => m.id), ["M1", "M2"],
+      "服务端 queueRevision(3) > notifiedQueueRevision(2) 时不得覆盖丢消息");
+
+    // BUG-6: 参数化 replaceTranscriptEvents 清理服务端已移除旧事件并保留新实时事件
+    const localEvents = new Map([
+      ["turn-old:c-old", { turnId: "turn-old", item: { id: "c-old", type: "contextCompaction", completed: true }, beforeItemId: null }],
+      ["turn-new:c-live", { turnId: "turn-new", item: { id: "c-live", type: "contextCompaction", completed: false }, beforeItemId: null }]
+    ]);
+    const localItemVersions = new Map([["turn-old:c-old", 1], ["turn-new:c-live", 5]]);
+    teMod.replaceTranscriptEvents([], 2, { targetMap: localEvents, versionsMap: localItemVersions });
+    assert.equal(localEvents.has("turn-old:c-old"), false, "服务端已回退移除的旧 transcriptEvent 必须清除");
+    assert.equal(localEvents.has("turn-new:c-live"), true, "晚于 readVersion 的实时事件必须保留");
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+    if (prevMain) regMod.registerMainConversationPane(prevMain);
+    else regMod.unregisterMainConversationPane(regMod.getMainConversationPane());
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请求崩溃、侧边排队口径、异步回执诊断、侧边 steer/revert、换授权/挂起清理与前台未读污染", async () => {
+  const [stateMod, regMod, liveStoreMod, liveIngestMod, approvalStateMod, readerMod, queueMod, eventsSrc, pendingSrc, sendCtrlSrc, paneSrc, lifecycleSrc, draftRestoreSrc] = await Promise.all([
+    import(new URL("../assets/harness/core/state.js", import.meta.url).href),
+    import(new URL("../assets/harness/core/pane-registry.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/live-store.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/live-ingest.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/approval-state.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url).href),
+    import(new URL("../assets/harness/features/queue/queue.js", import.meta.url).href),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/events.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/pending.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/lifecycle.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/draft-restore.js"), "utf8"),
+  ]);
+
+  const prevSession = stateMod.session;
+  const scope = "qa-r2-scope";
+  try {
+    stateMod.setSession({ device: { id: scope }, capabilities: { sideThreads: true } });
+
+    // BUG-01: events.js 必须对 editingMessage 与 params.threadId 做非空字符串保护，防止无 threadId 事件崩溃
+    assert.match(eventsSrc, /typeof editingMessage !== "undefined" && editingMessage && typeof params\.threadId === "string"/);
+
+    // BUG-02 & BUG-10: live-ingest 与 events 写时复制隔离 turn/items，不因引用共享导致 delta 翻倍；且前景未读=false 时不得覆写为 unread
+    const sharedId = "t-r2-shared";
+    const mainTurn = { id: "turn-1", status: "inProgress", items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "Hello" }] };
+    const mainTurns = new Map([["turn-1", mainTurn]]);
+    const store = liveStoreMod.putLiveThreadStore(scope, sharedId, {
+      thread: { id: sharedId, status: { type: "active" }, priority: { active: true, attentionState: "active" } },
+      turns: mainTurns,
+      active: true
+    });
+    // live-ingest 先于主处理运行并写时复制 turn/items；随后主会话原地更新 mainTurn.items[0] 绝不污染 liveStore，彻底消除 delta 双写
+    liveIngestMod.ingestBackgroundThreadEvent(scope, { method: "item/agentMessage/delta" }, {
+      threadId: sharedId, turnId: "turn-1", itemId: "m-1", delta: " World"
+    }, { selectedId: sharedId, allowSelected: true });
+    assert.notEqual(store.turns.get("turn-1"), mainTurn, "live-ingest 写时复制必须产出独立 turn 避免污染主会话引用");
+    assert.equal(mainTurn.items[0].text, "Hello", "live-ingest 写入不得就地篡改主会话原 turn.items");
+    mainTurn.items[0] = { ...mainTurn.items[0], text: mainTurn.items[0].text + " World" };
+    assert.equal(mainTurn.items[0].text, "Hello World");
+    assert.equal(store.turns.get("turn-1").items[0].text, "Hello World", "liveStore 正文不得双倍追加为 Hello World World");
+    // 确认 events.js 已将 ingestBackgroundThreadEvent 前置到 dispatchBusEvent 之前，确保先写时复制隔离且主处理器抛错不阻断同线程侧边
+    assert.ok(eventsSrc.indexOf("ingestedIntoLiveStore = Boolean(ingestBackgroundThreadEvent(") > 0
+      && eventsSrc.indexOf("ingestedIntoLiveStore = Boolean(ingestBackgroundThreadEvent(") < eventsSrc.indexOf("dispatchBusEvent(targetThreadId,"));
+
+    // 前台可见且贴底（unread: false）收到 turn/completed 时，liveStore 不得误标 unread
+    liveIngestMod.ingestBackgroundThreadEvent(scope, { method: "turn/completed" }, {
+      threadId: sharedId, turn: { id: "turn-1", status: "completed", items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "Hello World" }] }
+    }, { selectedId: sharedId, allowSelected: true, unread: false });
+    assert.equal(store.thread.priority.attentionState, "idle", "前台已读主会话写入 liveStore 不得误标 unread");
+
+    // BUG-03: blockingRequestState.requests === null 且 generation > 0 时 syncAuthoritativeRequests 不得空指针崩溃
+    const reqThreadId = "t-r2-req-null";
+    const reqState = approvalStateMod.blockingRequestState(reqThreadId);
+    reqState.requests = null;
+    reqState.generation = 2;
+    reqState.completed.add(JSON.stringify("req-done"));
+    liveStoreMod.putLiveThreadStore(scope, reqThreadId, {
+      thread: { id: reqThreadId, status: { type: "idle" }, requests: [{ id: "req-done" }, { id: "req-keep" }] },
+      turns: new Map(),
+      sideHistoryVersion: 1
+    });
+    const reqPaneState = {
+      threadId: reqThreadId,
+      bindingEpoch: 1,
+      thread: { id: reqThreadId, status: { type: "idle" }, requests: [{ id: "req-done" }, { id: "req-keep" }] },
+      turns: new Map(),
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      historyCursor: null,
+      lifecycle: { availability: "active", ephemeral: false, missingReason: "", threadFetch: { status: "idle", requestId: 0, error: "" }, historyFetch: { status: "idle", initialized: true, error: "" }, freshness: "fresh", trace: [] },
+      get historyInitialized() { return this.lifecycle.historyFetch.initialized; },
+      get historyError() { return this.lifecycle.historyFetch.error; },
+      get transcriptChecking() { return this.lifecycle.freshness === "stale"; },
+      get threadMissing() { return false; },
+      get threadMissingChecking() { return false; },
+      historyLoading: false, historyLoadingOlder: false, historyLoadingTurnId: null, historyLoadingVersion: -1,
+      historyAutoFailed: false, latestHistoryReadFailed: false, followMessages: true, historyScrollTop: 0,
+      messageVersion: 1, threadReadVersion: 1, statusVersion: 0, tokenUsageVersion: 0, goalVersion: 0,
+      queueVersion: 0, questionVersion: 0, fastModeVersion: 0, knownTurnCount: 0, sideHistoryVersion: 1, pendingRenderDirty: false
+    };
+    const reqCtrl = readerMod.createSessionDataController({
+      paneId: "side-r2-req", paneMode: "side", fixedThreadId: reqThreadId, ownerScope: scope,
+      allowPoll: false, recordDiagnostics: false, state: reqPaneState,
+      getMessagesEl: () => null, isDisposed: () => false, isVisible: () => true, isScopeValid: () => true, isActiveThread: () => false,
+      onSyncState: () => {}, onRenderMessages: () => {}, onScheduleMessages: () => {}, onStreamItemUpdate: () => {},
+      onSyncHistoryButtons: () => {}, onSyncTabState: () => {}, onSyncPresence: () => {}, onSyncSubagentMetaBar: () => {},
+      onThreadLoaded: () => {}, onUpdateComposer: () => {}, onUpdateContextUsage: () => {}, onRenderGoalStatus: () => {},
+      onRenderQueueArea: () => {}, onRequestsChanged: () => {}, onAsyncQuestionsChanged: () => {}, onScheduledMessagesChanged: () => {}, onMarkVisibleRead: () => {}
+    });
+    try {
+      assert.doesNotThrow(() => reqCtrl.pullStateFromLiveStore(), "requests===null 时 syncAuthoritativeRequests 绝不得抛 TypeError");
+      assert.deepEqual(reqPaneState.thread.requests.map(r => r.id), ["req-keep"], "requests===null 但存在 resolvedRequestIds 时应仅过滤已解决项");
+    } finally {
+      reqCtrl.dispose();
+    }
+
+    // BUG-04: Claude accepted + queuedMessages: [] 走统一 isQueuedSendResult 口径判为直发而非排队，且 finally 调用 finishSendDisplay
+    assert.equal(queueMod.isQueuedSendResult({ ok: true, deliveryState: "accepted", queuedMessages: [] }), false);
+    assert.equal(queueMod.isQueuedSendResult({ ok: true, queueSyncPending: true }), true);
+    assert.match(sendCtrlSrc, /const queued = action === "send" && isQueuedSendResult\(result\);/);
+    assert.match(sendCtrlSrc, /if \(sendDisplay && !sendDisplaySettled\) finishSendDisplay\(sendDisplay,\s*false\);/);
+
+    // BUG-05/06/07/08/09/11 关键结构与行为不变量
+    assert.match(pendingSrc, /Promise\.resolve\(promise\)\.catch\(error => \{[\s\S]*reportPaneHandlerError\(eventName,\s*pane,\s*error/);
+    assert.match(eventsSrc, /if \(targetThreadId !== selectedId\) return;/);
+    assert.match(paneSrc, /function handleReverted\(\) \{[\s\S]*state\.turns\.clear\(\);[\s\S]*MARK_STALE/);
+    assert.match(paneSrc, /handlePageVisibilityChange:[\s\S]*dataController\.abortReads\("页面进入后台"\)/);
+    assert.match(lifecycleSrc, /reconnectChangedAuthorization\(\) \{[\s\S]*sessionTools\?\.dispose\?\.\(\)[\s\S]*retireForegroundReads\("授权已变更"\)/);
+    assert.match(lifecycleSrc, /for \(const pane of getSideConversationPanes\(\)\) pane\?\.abortReads\?\.\(reason\);/);
+    assert.match(draftRestoreSrc, /if \(pane\.restoreDraftFromRecovery\?\.\(record\.payload\) === false\) skippedBySidePane = true;/);
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+    regMod.clearPaneDispatchErrors();
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[QA-R3] 回归测试：侧边 Skill/Goal 按钮口径、主会话压缩锁/非队列 Claude 拦截、登出附件清零、跨面板零抢焦点、IME 撤回与草稿单写", async () => {
+  const [composerSrc, mainComposerSrc, sendCtrlSrc, optSrc, attSrc, draftRestoreSrc, loginSrc] = await Promise.all([
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/composer.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/prompt-optimization.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/attachments.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/composer/draft-restore.js"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/features/session/login.js"), "utf8"),
+  ]);
+
+  // BUG-1: 侧边 updateSessionComposer 用 composerPrompt 计算 hasPayload，且 canStop 排除 goalMode 并允许挂起回执停止
+  assert.match(composerSrc, /const effectivePrompt = composerPrompt\([\s\S]*?state\.selectedSkills,\s*goalMode\s*\);/);
+  assert.match(composerSrc, /const canStop = !goalMode && \(active \|\| compactingActive\) && \(!hasPayload \|\| hasPendingReceipt\)/);
+
+  // BUG-2: 主会话 sendMessage 校验非原生队列 Claude 运行态，并将 compactionQueueSendReason 移出 if (queueOnly) 覆盖 AGY 与 Claude
+  assert.match(mainComposerSrc, /if \(!scheduledAt && !creating && isClaude\(\) && typeof claudeNativeQueue === "function" && !claudeNativeQueue\(\) && isActiveThread\(\)\)/);
+  assert.match(mainComposerSrc, /if \(!scheduledAt && !creating && !goalMode && compactionLocked\(\)\) \{\s*const reason = compactionQueueSendReason\(\);/);
+
+  // BUG-3: 登出、清空私有输入、hostMode dispose 及重新 mountComposerAttachments 全部清零模块级附件状态
+  assert.match(attSrc, /export function mountComposerAttachments\([\s\S]*?attachmentVersion \+= 1;[\s\S]*?attachments = \[\];[\s\S]*?disabled = false;/);
+  assert.match(attSrc, /export function clearComposerAttachments\(\{ resetDisabled = false \} = \{\}\) \{\s*if \(resetDisabled\) disabled = false;/);
+  assert.match(composerSrc, /hostComposerScroll\?\.dispose\?\.\(\);[\s\S]*?clearComposerAttachments\(\{ resetDisabled: true \}\);/);
+  assert.match(draftRestoreSrc, /if \(typeof clearComposerAttachments === "function"\) clearComposerAttachments\(\);/);
+  assert.match(loginSrc, /getMainConversationPane\(\)\?\.dispose\(\);[\s\S]*?clearComposerAttachments\(\);/);
+
+  // BUG-4: 异步提示词优化与侧边附件读取完成仅在面板可见且焦点归属本面板时才聚焦/改选区
+  assert.match(sendCtrlSrc, /const canFocus = pane\.visible && prompt\.isConnected && !prompt\.disabled[\s\S]*?pane\.root\?\.contains\?\.\(activeEl\)/);
+  assert.match(optSrc, /const mainRoot = prompt\.closest\?\.\("main\.conversation, \.composer-area"\)/);
+  assert.match(attSrc, /function focusPromptIfOwned\(\)/);
+
+  // BUG-5: sideMode oninput 保留 preserveCanonical，compositionend 不再提前 commit 污染 Skill 撤销栈
+  assert.match(composerSrc, /prompt\.oninput = event => handleSessionPromptInput\(event,\s*\{\s*preserveCanonical:/);
+  assert.doesNotMatch(composerSrc, /compositionend[\s\S]{0,120}prompt\.editHistory\?\.commit\(\);\s*handleSessionPromptInput/);
+
+  // BUG-6/7/8/9: 并发守卫、/goal 预校验、dryRun 拒收零草稿污染、去重 persistInputDraft
+  assert.match(sendCtrlSrc, /fastWriting \|\| activity\?\.busy \|\| activity\?\.stopping/);
+  assert.match(sendCtrlSrc, /const finishActivity = beginReceiptActivity\(\{\s*threadId\s*\},\s*"retry"\);/);
+  assert.match(sendCtrlSrc, /const preBlockReason = resolveGoalComposerBlockReason\(\);/);
+  assert.match(draftRestoreSrc, /pane\.restoreDraftFromRecovery\?\.\(record\.payload,\s*\{\s*dryRun:\s*true\s*\}\) === false/);
+  assert.doesNotMatch(sendCtrlSrc, /\bpersistInputDraft\(/, "session-send-controller 不得在 storeDraft/deleteDraft 后重复调用 persistInputDraft");
+});

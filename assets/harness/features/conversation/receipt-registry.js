@@ -1,5 +1,6 @@
 // 每个请求保留自己的记录和只读重查定时器；pending 只是当前输入框的投影，不是整个工作区的写锁。
 import { session } from "../../core/state.js";
+import { notifySidePanesReceiptChanged } from "../../core/pane-registry.js";
 import { pending, setPending } from "./pending-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { receiptInView, receiptOwnerKey, syncReceiptActivity } from "./receipt-context.js";
@@ -24,6 +25,7 @@ export function reserveReceipt(payload) {
 }
 export function syncReceiptView() {
   setPending([...records.values()].find(receiptInView) || null);
+  if (typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptSelection() { syncReceiptView(); syncReceiptActivity(); }
 export function installReceipt(record) {

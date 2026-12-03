@@ -51,7 +51,7 @@ function commandGroupAriaLabel(presentation) {
   return presentation.description ? `${presentation.text}，${presentation.description}` : presentation.text;
 }
 
-function renderCommandGroup(items, previous, renderMessage, running = false, historyLoad = null) {
+function renderCommandGroup(items, previous, renderMessage, running = false, historyLoad = null, onScheduleHistoryLoad = null) {
   const records = Array.isArray(items) ? items : [];
   const group = previous?.classList?.contains("command-group") ? previous : element("details", "command-group");
   let state = group.commandGroupState;
@@ -304,8 +304,9 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           // 外层工作分组收起时释放内部思考项的流式游标并拆除其瞬态 .tool-body，
           // 防止再次展开时带着收起前的旧游标重播打字机（命令项保留 .tool-body 以维持分页与滚动状态）。
           for (const child of panel.children) {
-            if (child.dataset?.key && typeof dropStreamPacerKey === "function") {
-              dropStreamPacerKey(child.dataset.key);
+            const pacerKey = child.dataset?.streamKey || child.dataset?.key;
+            if (pacerKey && typeof dropStreamPacerKey === "function") {
+              dropStreamPacerKey(pacerKey);
             }
             if (child.classList?.contains("reasoning-item")) {
               child.querySelector?.(":scope > .tool-body")?.remove();
@@ -320,7 +321,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
       if (!group.isConnected) return;
       if (group.open) {
         state.renderBody();
-        if (state.historyLoad) scheduleHistoryLoad(true);
+        if (state.historyLoad) (state.onScheduleHistoryLoad || scheduleHistoryLoad)(true);
       }
       else state.clearBody();
     };
@@ -328,6 +329,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   state.items = records;
   state.renderMessage = renderMessage;
   state.historyLoad = historyLoad;
+  state.onScheduleHistoryLoad = onScheduleHistoryLoad;
   const active = running;
   const presentation = workGroupSummary(records, active);
   if (!records.length && historyLoad) {
@@ -344,21 +346,27 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   else state.clearBody();
   return group;
 }
-export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null) {
+export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null, ctx = null) {
+  const activitiesMap = ctx?.renderedActivities || renderedActivities;
+  const activeThread = ctx ? ctx.thread : thread;
+  const scheduleRender = ctx?.scheduleMessages || scheduleMessages;
+  const scheduleLoad = ctx?.scheduleHistoryLoad || scheduleHistoryLoad;
+  const locked = ctx?.compactionLocked ? ctx.compactionLocked() : compactionLocked();
   const key = `${turn.id}:${work[0]?.id || "pending-thinking"}`;
-  let activity = renderedActivities.get(key);
+  let activity = activitiesMap.get(key);
   if (!activity && work.length) {
     const pendingKey = `${turn.id}:pending-thinking`;
-    activity = renderedActivities.get(pendingKey);
-    if (activity) renderedActivities.delete(pendingKey);
+    activity = activitiesMap.get(pendingKey);
+    if (activity) activitiesMap.delete(pendingKey);
   }
   if (!activity) {
-    const previous = work.map(item => renderedActivities.get(`${turn.id}:${item.id}`)).find(Boolean);
+    const previous = work.map(item => activitiesMap.get(`${turn.id}:${item.id}`)).find(Boolean);
     const node = element("details", "activity-group");
     const summary = element("summary", "activity-summary"), state = element("span"), label = element("span");
     const body = element("div", "activity-body");
     summary.append(state, label, icon("chevron")); node.append(summary, body);
     activity = { node, summary, state, label, body, manualOpen: previous?.manualOpen ?? null,
+      scheduleRender, scheduleLoad,
       commandGroups: new Map(previous?.commandGroups), imageGroups: new Map(previous?.imageGroups) };
     summary.onclick = event => {
       if (!activity.collapsible) { event.preventDefault(); return; }
@@ -366,17 +374,20 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
     };
     node.ontoggle = () => {
       if (!node.isConnected) return;
-      scheduleMessages();
-      if (node.open && activity.historyLoad) scheduleHistoryLoad(true);
+      activity.scheduleRender();
+      if (node.open && activity.historyLoad) activity.scheduleLoad(true);
     };
   }
-  renderedActivities.set(key, activity);
+  activity.scheduleRender = scheduleRender;
+  activity.scheduleLoad = scheduleLoad;
+  activitiesMap.set(key, activity);
   const { node, summary, state, label, body } = activity;
   if (activity.historyLoad !== historyLoad) activity.historyLoad?.remove();
   activity.historyLoad = historyLoad;
   node.dataset.activityKey = key;
   activity.turn = turn; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
   activity.passiveStartedAtMs = passiveStartedAtMs;
+  activity.nativeDialog = ctx ? (ctx.nativeDialog ?? null) : undefined;
   collapsible &&= showSummary;
   activity.collapsible = collapsible;
   node.classList.toggle("collapsible", collapsible);
@@ -389,8 +400,8 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   state.className = "activity-complete";
   label.className = "";
   updateActivitySummary(activity);
-  const activeFlags = thread?.status?.status?.activeFlags || thread?.status?.activeFlags || [];
-  const working = running && !compactionLocked() && !thread?.requests?.length
+  const activeFlags = activeThread?.status?.status?.activeFlags || activeThread?.status?.activeFlags || [];
+  const working = running && !locked && !activeThread?.requests?.length
     && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag));
   if (node.open || !working && [...activity.commandGroups.values()].some(group =>
       group.classList.contains("running") || group.commandGroupState?.pendingTimer != null)) {
@@ -425,13 +436,13 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
       const previous = activity.commandGroups.get(commandKey) || records.map(item => activity.commandGroups.get(item.id)).find(Boolean)
         || previousHistoryGroup;
       previousHistoryGroup = null;
-      const group = renderCommandGroup(records, previous, renderMessage, active, pendingHistoryLoad);
+      const group = renderCommandGroup(records, previous, renderMessage, active, pendingHistoryLoad, scheduleLoad);
       pendingHistoryLoad = null;
       activity.commandGroups.set(commandKey, group); commandKeys.add(commandKey);
       children.push(group);
     }
     if (pendingHistoryLoad) {
-      const group = renderCommandGroup([], activity.commandGroups.get("history"), renderMessage, false, pendingHistoryLoad);
+      const group = renderCommandGroup([], activity.commandGroups.get("history"), renderMessage, false, pendingHistoryLoad, scheduleLoad);
       activity.commandGroups.set("history", group); commandKeys.add("history");
       children.unshift(group);
     }

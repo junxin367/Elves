@@ -1,0 +1,1690 @@
+// 真实无头 Chromium 浏览器交互回归测试（直接加载原生 ES Module 与真实 style.css，零打包器、零额外依赖）。
+// 覆盖指针事件序列（pointerdown → mouseup → click）、Top Layer popover、Esc 焦点隔离、持久/临时侧边回收与连接去重。
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import http from "node:http";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawnHidden } from "./hidden-process.mjs";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const assetRoot = path.join(repoRoot, "assets/harness");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+};
+
+async function findChromiumExecutable() {
+  const candidates = [
+    process.env.ELVES_TEST_BROWSER,
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ].filter(Boolean);
+  for (const file of candidates) {
+    if (existsSync(file)) return file;
+  }
+  const pwRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ms-playwright") : "";
+  if (pwRoot && existsSync(pwRoot)) {
+    const dirs = (await readdir(pwRoot)).filter(name => name.startsWith("chromium-")).sort().reverse();
+    for (const dir of dirs) {
+      const exe = path.join(pwRoot, dir, "chrome-win", "chrome.exe");
+      if (existsSync(exe)) return exe;
+      const exe64 = path.join(pwRoot, dir, "chrome-win64", "chrome.exe");
+      if (existsSync(exe64)) return exe64;
+    }
+  }
+  return null;
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.seq = 0;
+    this.pending = new Map();
+    this.exceptions = [];
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", () => resolve(), { once: true });
+      this.ws.addEventListener("error", err => reject(err), { once: true });
+    });
+    this.ws.addEventListener("message", event => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.method === "Runtime.exceptionThrown") {
+        const d = msg.params?.exceptionDetails;
+        this.exceptions.push(d?.exception?.description || d?.text || "Runtime.exceptionThrown");
+      }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+        else resolve(msg.result);
+      }
+    });
+  }
+
+  async send(method, params = {}) {
+    await this.ready;
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 15000);
+      this.pending.set(id, {
+        resolve: result => { clearTimeout(timer); resolve(result); },
+        reject: err => { clearTimeout(timer); reject(err); },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const result = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (result.exceptionDetails) {
+      const text = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "Runtime error";
+      throw new Error(`Browser eval failed: ${text}`);
+    }
+    return result.result?.value;
+  }
+
+  async clickSelector(selector) {
+    const box = await this.eval(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center", inline: "center" });
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, w: rect.width, h: rect.height };
+    })()`);
+    assert.ok(box && box.w > 0 && box.h > 0, `待点击元素不可见或不存在：${selector}`);
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y, button: "none" });
+    await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
+    await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+
+  async pressEscape() {
+    await this.send("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key: "Escape",
+      code: "Escape",
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: "Escape",
+      code: "Escape",
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+
+  close() {
+    try { this.ws.close(); } catch {}
+  }
+}
+
+function buildTestHarnessHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>ConversationPane Real DOM Harness</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; }
+    .test-shell { display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
+    .test-main { padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; gap: 8px; }
+    .workspace-reader { display: flex; flex-direction: column; height: 100vh; position: relative; }
+    .workspace-reader-toolbar { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-bottom: 1px solid #333; }
+    .workspace-reader-body { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+    .conversation-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="workspace test-shell">
+      <section class="test-main">
+        <div id="messages"></div>
+        <button id="model-button" type="button">主模型</button>
+        <div id="model-settings" hidden></div>
+        <div id="skill-menu" hidden></div>
+        <div id="prompt" contenteditable="true"></div>
+      </section>
+      <aside class="workspace-reader" id="test-reader-dock">
+        <header class="workspace-reader-toolbar">
+          <button type="button" class="workspace-reader-tab-select" id="test-non-pane-tab">文件标签</button>
+        </header>
+        <div class="workspace-reader-body" id="side-pane-host"></div>
+      </aside>
+    </div>
+  </div>
+  <script type="module">
+    import { registerActions } from "/core/actions.js";
+    import { setConnected, setSelectedId, setSession, setThread, setTurns } from "/core/state.js";
+    import { registerAppMenuCloser } from "/ui/popup.js";
+    import { closeComposerMenus, installComposerMenuViewportListeners } from "/features/composer/composer-menus.js";
+    import { installGlobalInputHandlers } from "/features/global-input.js";
+    import { createSessionPanel } from "/features/conversation/conversation-pane.js";
+    import { createSessionComposer } from "/features/composer/session-composer.js";
+    import { getOpenOverlaySnapshot } from "/core/overlay-coordinator.js";
+    import { ingestBackgroundThreadEvent } from "/features/conversation/live-ingest.js";
+    import { getLiveThreadStore, removeLiveThreadStore } from "/features/conversation/live-store.js";
+    import { privateInputScope } from "/features/session/capabilities.js";
+    import { setRelatedSessionView } from "/features/session/related-state.js";
+
+    const counters = {
+      mainStops: 0,
+      mainReturns: 0,
+      compactions: 0,
+      tabStates: [],
+    };
+
+    registerActions({
+      applyQueuedSendResult: () => {},
+      closeComposerMenus,
+      loadModels: async () => {},
+      loadPaneSkillChoices: async () => [],
+      loadSidebar: async () => {},
+      loadSkillChoices: async () => {},
+      refreshSkillCatalog: async () => {},
+      receiveSharedSettings: () => {},
+      saveSharedSettings: async () => {},
+      syncSharedSettings: async () => {},
+      messageEditor: () => {},
+      mutate: async () => ({ ok: true }),
+      receive: () => {},
+      reconnectChangedAuthorization: async () => {},
+      reloadThread: async () => {},
+      renderApprovals: () => {},
+      renderGoalStatus: () => {},
+      renderItem: () => document.createElement("div"),
+      renderMessages: () => {},
+      renderQueueArea: () => {},
+      renderQueuedEditRecoveryControls: () => {},
+      renderSidebar: () => {},
+      requireAuthentication: () => {},
+      resolvePending: async () => {},
+      retryConnectionRecovery: async () => {},
+      scheduleMessages: () => {},
+      scheduleStreamItemUpdate: () => {},
+      selectThread: async () => {},
+      shell: () => {},
+      showWelcome: () => {},
+      startNewChat: () => {},
+      updateComposer: () => {},
+    });
+
+    registerAppMenuCloser(closeComposerMenus);
+    installComposerMenuViewportListeners();
+    installGlobalInputHandlers();
+
+    const testSession = {
+      device: { id: "dev-browser-test", createdAtMs: 1 },
+      readOnly: false,
+      serviceConnected: true,
+      capabilities: {
+        compact: true,
+        scheduledMessages: true,
+        serviceFastMode: true,
+        releaseExternalHolders: true,
+        sideThreads: true,
+        subagents: true,
+      },
+    };
+    setSession(testSession);
+    const testScope = privateInputScope(testSession);
+    setConnected(true);
+    setSelectedId("main-thread-1");
+    setThread({ id: "main-thread-1", status: { type: "active" }, capabilities: { compact: true } });
+    // 主会话放一个活跃 computer-use 轮次，用于验证右侧按 Esc 是否误触主会话中断
+    setTurns(new Map([["turn-cua", {
+      id: "turn-cua",
+      status: "inProgress",
+      items: [{ id: "item-cua", type: "mcpToolCall", server: "computer-use", status: "inProgress" }],
+    }]]));
+
+    // 拦截主会话 stopGeneration / returnToParentSession 探测（验证 Esc 穿透）
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input?.url || "";
+      if (url.includes("/api/action/stop")) counters.mainStops++;
+      return origFetch(input, init);
+    };
+
+    const host = document.getElementById("side-pane-host");
+    let activePane = null;
+    const extraPanes = [];
+
+    function disposeExtraPanes() {
+      while (extraPanes.length) {
+        const { pane, wrapper } = extraPanes.pop();
+        pane.dispose();
+        wrapper.remove();
+      }
+    }
+
+    async function mountSidePane({ threadId, title = "侧边测试会话", ephemeral = false, clearStore = true } = {}) {
+      disposeExtraPanes();
+      if (activePane) {
+        activePane.dispose();
+        activePane = null;
+      }
+      if (clearStore) removeLiveThreadStore(testScope, threadId);
+      host.replaceChildren();
+      counters.tabStates = [];
+      activePane = createSessionPanel({
+        container: host,
+        mode: "side",
+        threadId,
+        parentThreadId: "main-thread-1",
+        initialTitle: title,
+        initialState: { title, ephemeral },
+        callbacks: {
+          onStateChange: next => counters.tabStates.push(next),
+        },
+        mountComposer: createSessionComposer,
+      });
+      activePane.setVisible(true);
+      activePane.open();
+      // 等待首次 thread/history 读取完成
+      await new Promise(resolve => setTimeout(resolve, 180));
+      return activePane;
+    }
+
+    async function mountExtraPane({ threadId, mode = "side", title = "兄弟面板", ephemeral = false, passComposerEvenIfReadOnly = false } = {}) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "extra-pane-wrapper extra-pane--" + mode;
+      wrapper.style.cssText = "flex:1;min-height:0;display:flex;flex-direction:column;border-top:1px solid #333;";
+      host.append(wrapper);
+      const pane = createSessionPanel({
+        container: wrapper,
+        mode,
+        threadId,
+        parentThreadId: "main-thread-1",
+        initialTitle: title,
+        initialState: { title, ephemeral },
+        mountComposer: (mode !== "subagent" || passComposerEvenIfReadOnly) ? createSessionComposer : null,
+      });
+      pane.setVisible(true);
+      pane.open();
+      extraPanes.push({ pane, wrapper });
+      await new Promise(resolve => setTimeout(resolve, 180));
+      return pane.id;
+    }
+
+    const quadPanels = new Map();
+    async function mountQuadPanels() {
+      disposeExtraPanes();
+      if (activePane) { activePane.dispose(); activePane = null; }
+      for (const { pane, wrapper } of quadPanels.values()) {
+        pane.dispose();
+        wrapper.remove();
+      }
+      quadPanels.clear();
+      host.replaceChildren();
+      host.style.display = "grid";
+      host.style.gridTemplateColumns = "1fr 1fr";
+      host.style.gridTemplateRows = "1fr 1fr";
+      host.style.gap = "6px";
+
+      const specs = [
+        { slot: "A", mode: "main", threadId: "side-persistent-1", title: "主视图 Session1", ephemeral: false },
+        { slot: "B", mode: "side", threadId: "side-persistent-2", title: "侧边 Session2", ephemeral: false },
+        { slot: "C", mode: "side", threadId: "side-persistent-1", title: "侧边同源 Session1", ephemeral: false },
+        { slot: "D", mode: "subagent", threadId: "agent-readonly-3", title: "只读子智能体 Session3", ephemeral: false },
+      ];
+      for (const spec of specs) {
+        removeLiveThreadStore(testScope, spec.threadId);
+        const wrapper = document.createElement("div");
+        wrapper.dataset.quadSlot = spec.slot;
+        wrapper.style.cssText = "min-height:0;min-width:0;display:flex;flex-direction:column;border:1px solid #444;overflow:hidden;";
+        host.append(wrapper);
+        // 故意对全部 4 个面板（含 D: subagent）传入 createSessionComposer，验证工厂按能力硬隔离只读面板
+        const pane = createSessionPanel({
+          container: wrapper,
+          mode: spec.mode,
+          threadId: spec.threadId,
+          parentThreadId: "main-thread-1",
+          initialTitle: spec.title,
+          initialState: { title: spec.title, ephemeral: spec.ephemeral },
+          mountComposer: createSessionComposer,
+        });
+        pane.setVisible(true);
+        pane.open();
+        quadPanels.set(spec.slot, { pane, wrapper });
+      }
+      await new Promise(resolve => setTimeout(resolve, 220));
+      return [...quadPanels.keys()];
+    }
+
+    function disposeQuadSlot(slot) {
+      const entry = quadPanels.get(slot);
+      if (!entry) return false;
+      entry.pane.dispose();
+      entry.wrapper.remove();
+      quadPanels.delete(slot);
+      return true;
+    }
+
+    window.__paneTest = {
+      counters,
+      mountSidePane,
+      mountExtraPane,
+      disposeExtraPanes,
+      mountQuadPanels,
+      disposeQuadSlot,
+      getQuadPanel: slot => quadPanels.get(slot)?.pane || null,
+      getOverlaySnapshot: () => getOpenOverlaySnapshot(),
+      getPane: () => activePane,
+      getExtraPanes: () => extraPanes.map(item => item.pane),
+      setRelatedView: view => setRelatedSessionView(view),
+      dispatchSideIdleReleased: ({ threadId, ephemeral }) => {
+        const ev = { method: "remote/sideIdleReleased", params: { threadId, ephemeral } };
+        ingestBackgroundThreadEvent(testScope, ev, ev.params, { selectedId: "main-thread-1" });
+        activePane?.handleEvent?.(ev, ev.params);
+      },
+      getLiveStore: threadId => getLiveThreadStore(testScope, threadId),
+      readPaneDomState: () => {
+        if (!activePane) return null;
+        const form = activePane.root.querySelector("form.composer");
+        const expiredBanner = activePane.root.querySelector(".side-thread-expired-banner");
+        const addBtn = activePane.root.querySelector(".composer-add-button");
+        const popup = document.getElementById("active-popup");
+        const goalBadge = activePane.root.querySelector(".composer-goal-chip, .goal-mode-chip, [data-goal-mode], .prompt-goal-chip");
+        const placeholderTitle = activePane.root.querySelector(".ui-state-title")?.textContent?.trim() || "";
+        const openDialog = document.querySelector("dialog[open]");
+        return {
+          threadId: activePane.threadId,
+          isReadOnly: activePane.isReadOnly(),
+          formHidden: form ? form.hidden : null,
+          expiredBannerHidden: expiredBanner ? expiredBanner.hidden : null,
+          expiredTitle: expiredBanner?.querySelector("strong")?.textContent?.trim() || "",
+          hasAddBtn: !!addBtn,
+          popupOpen: !!popup,
+          dialogOpen: !!openDialog,
+          popupItems: popup ? [...popup.querySelectorAll("button.popup-option")].map(btn => ({
+            text: btn.textContent.trim(),
+            disabled: btn.disabled,
+            hasSvgPath: !!btn.querySelector("svg path, svg rect, svg circle, svg polyline, svg line, svg polygon"),
+          })) : [],
+          turnsCount: activePane.state.turns.size,
+          placeholderTitle,
+        };
+      },
+    };
+    window.__paneTestReady = true;
+  </script>
+</body>
+</html>`;
+}
+
+async function startHarnessServer() {
+  const apiHits = [];
+  const mockState = {
+    threads: new Map(),
+    threadResponseOverride: null,
+    historyResponseOverride: null,
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    if (reqUrl.pathname === "/__test__/pane-dom-harness.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(buildTestHarnessHtml());
+      return;
+    }
+    if (reqUrl.pathname.startsWith("/api/")) {
+      let bodyText = "";
+      for await (const chunk of req) bodyText += chunk.toString("utf8");
+      const body = bodyText ? JSON.parse(bodyText) : {};
+      apiHits.push({ path: reqUrl.pathname, body });
+
+      if (reqUrl.pathname === "/api/read/thread") {
+        if (mockState.threadResponseOverride) {
+          const override = typeof mockState.threadResponseOverride === "function"
+            ? mockState.threadResponseOverride(body) : mockState.threadResponseOverride;
+          res.writeHead(override.status, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(override.body));
+          return;
+        }
+        const t = mockState.threads.get(body.threadId);
+        if (!t) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ message: `unknown thread: ${body.threadId}` }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ thread: t }));
+        return;
+      }
+      if (reqUrl.pathname === "/api/read/history") {
+        if (mockState.historyResponseOverride) {
+          const override = typeof mockState.historyResponseOverride === "function"
+            ? mockState.historyResponseOverride(body) : mockState.historyResponseOverride;
+          res.writeHead(override.status, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(override.body));
+          return;
+        }
+        const t = mockState.threads.get(body.threadId);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({
+          data: [{
+            id: "turn-1",
+            status: "completed",
+            items: [{ id: "item-1", type: "agentMessage", status: "completed", text: "你好，侧边会话已就绪。" }],
+          }],
+          turnIds: ["turn-1"],
+          nextCursor: null,
+          sideHistoryVersion: 1,
+          ephemeral: t?.ephemeral === true,
+        }));
+        return;
+      }
+      if (reqUrl.pathname === "/api/read/scheduledMessages") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ messages: [], revision: 0 }));
+        return;
+      }
+      if (reqUrl.pathname === "/api/read/models") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ models: [], defaults: {} }));
+        return;
+      }
+      if (reqUrl.pathname === "/api/read/skills") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ skills: [] }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const filePath = path.resolve(assetRoot, reqUrl.pathname.replace(/^\/+/, ""));
+    if (!filePath.startsWith(assetRoot) || !existsSync(filePath)) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const content = await readFile(filePath);
+    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+    res.end(content);
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return { server, origin: `http://127.0.0.1:${port}`, apiHits, mockState };
+}
+
+async function launchHeadlessBrowser(exePath) {
+  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-pane-dom-test-"));
+  const child = spawnHidden(exePath, [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--remote-debugging-port=0",
+    "--window-size=1280,860",
+    `--user-data-dir=${userDataDir}`,
+    "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+
+  const debuggingPort = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`Chromium 启动超时，stderr:\n${stderr}`)), 15000);
+    child.on("error", err => { clearTimeout(timer); reject(err); });
+    child.on("exit", code => { clearTimeout(timer); reject(new Error(`Chromium 提前退出 (${code})：\n${stderr}`)); });
+    child.stderr.on("data", chunk => {
+      stderr += chunk.toString("utf8");
+      const match = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+      if (match) {
+        clearTimeout(timer);
+        resolve(Number(match[1]));
+      }
+    });
+  });
+
+  const targets = await (await fetch(`http://127.0.0.1:${debuggingPort}/json/list`)).json();
+  const pageTarget = targets.find(t => t.type === "page") || targets[0];
+  assert.ok(pageTarget?.webSocketDebuggerUrl, "应能获取到 Chromium 页面 CDP WebSocket 地址");
+  const cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+
+  return {
+    cdp,
+    async close() {
+      cdp.close();
+      try { child.kill(); } catch {}
+      await new Promise(resolve => setTimeout(resolve, 150));
+      await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
+
+test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边回收、Esc 隔离、连接去重与缺失重查", async t => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("当前环境未检测到 Chrome / Edge / Chromium，跳过真实浏览器交互回归");
+    return;
+  }
+
+  const { server, origin, apiHits, mockState } = await startHarnessServer();
+  const browser = await launchHeadlessBrowser(browserExe);
+  try {
+    const { cdp } = browser;
+    await cdp.send("Page.navigate", { url: `${origin}/__test__/pane-dom-harness.html` });
+    for (let i = 0; i < 60; i++) {
+      const ready = await cdp.eval("window.__paneTestReady === true");
+      if (ready) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(await cdp.eval("window.__paneTestReady === true"), true,
+      `测试页 ES Module 应加载完成，异常：${cdp.exceptions.join(" | ")}`);
+
+    mockState.threads.set("side-persistent-1", {
+      id: "side-persistent-1",
+      title: "持久侧边测试",
+      viewKind: "side",
+      ephemeral: false,
+      status: { type: "idle" },
+      capabilities: { compact: true, goalComposer: true },
+      model: "gpt-5.4",
+      reasoningEffort: "medium",
+    });
+    mockState.threads.set("side-persistent-2", {
+      id: "side-persistent-2",
+      title: "独立会话二",
+      viewKind: "side",
+      ephemeral: false,
+      status: { type: "idle" },
+      capabilities: { compact: true, goalComposer: true },
+      model: "gpt-5.4",
+      reasoningEffort: "high",
+    });
+    mockState.threads.set("agent-readonly-3", {
+      id: "agent-readonly-3",
+      title: "只读子智能体三",
+      viewKind: "subagent",
+      ephemeral: false,
+      status: { type: "idle" },
+      capabilities: { compact: false, goalComposer: false },
+      model: "gpt-5.4",
+      reasoningEffort: "medium",
+    });
+    mockState.threads.set("side-ephemeral-1", {
+      id: "side-ephemeral-1",
+      title: "临时侧边测试",
+      viewKind: "side",
+      ephemeral: true,
+      status: { type: "idle" },
+      capabilities: { compact: true, goalComposer: false },
+      model: "gpt-5.4",
+      reasoningEffort: "medium",
+    });
+
+    await t.test("1. [R19 P0] 鼠标点击侧边 + 弹层菜单项必须真实生效，再次点击 + 按钮必须收起弹层", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1", ephemeral: false })`);
+      const before = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(before.formHidden, false);
+      assert.equal(before.hasAddBtn, true);
+
+      // 首次真实鼠标点击 + 按钮展开弹层
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      const opened = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(opened.popupOpen, true, "点击 + 按钮必须展开 #active-popup");
+      const compactItem = opened.popupItems.find(item => item.text.includes("压缩上下文"));
+      assert.ok(compactItem, "侧边 + 菜单应包含压缩上下文选项");
+      assert.equal(compactItem.hasSvgPath, true, "压缩上下文菜单项图标必须是已注册的非空 SVG");
+
+      // 真实鼠标点击弹层中的「目标模式」菜单项，验证 pointerdown 不提前销毁弹层导致 click 失效
+      const goalIdx = opened.popupItems.findIndex(item => item.text.includes("目标模式"));
+      assert.ok(goalIdx >= 0, "持久侧边 + 菜单应包含目标模式选项");
+      await cdp.clickSelector(`#active-popup button.popup-option:nth-of-type(${goalIdx + 1})`);
+      const afterGoal = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(afterGoal.popupOpen, false, "点击目标模式后弹层应关闭");
+
+      // 再次点击 + 展开弹层，验证「目标模式」已真实切换为「取消目标模式」，然后第二次点击同一 + 按钮验证能收起而非闪现重开
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      const reopened = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(reopened.popupOpen, true, "应能再次打开 + 弹层");
+      assert.ok(reopened.popupItems.some(item => item.text.includes("取消目标模式")),
+        "鼠标点击目标模式菜单项后必须真实激活目标模式（菜单文案切换为取消目标模式）");
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).popupOpen, false, "第二次点击 + 按钮必须收起弹层而不是重开");
+
+      // 取消目标模式后打开「定时发送」弹窗，点击弹窗内部按钮不得被 pointerdown 误关闭弹窗
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      const cancelGoalIdx = (await cdp.eval("window.__paneTest.readPaneDomState()")).popupItems
+        .findIndex(item => item.text.includes("取消目标模式"));
+      await cdp.clickSelector(`#active-popup button.popup-option:nth-of-type(${cancelGoalIdx + 1})`);
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      const scheduleIdx = (await cdp.eval("window.__paneTest.readPaneDomState()")).popupItems
+        .findIndex(item => item.text.includes("定时发送"));
+      assert.ok(scheduleIdx >= 0, "侧边 + 菜单应包含定时发送选项");
+      await cdp.clickSelector(`#active-popup button.popup-option:nth-of-type(${scheduleIdx + 1})`);
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).dialogOpen, true, "点击定时发送后弹窗必须打开");
+      await cdp.clickSelector("dialog[open] input");
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).dialogOpen, true, "点击定时弹窗内部不得被全局 pointerdown 误关闭");
+      await cdp.pressEscape();
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).dialogOpen, false, "按 Esc 应关闭定时弹窗");
+    });
+
+    await t.test("2. [R19 P1] 持久侧边收到 remote/sideIdleReleased 不得误判过期，临时侧边必须切入只读过期横幅", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1", ephemeral: false })`);
+      await cdp.eval(`window.__paneTest.dispatchSideIdleReleased({ threadId: "side-persistent-1", ephemeral: false })`);
+      const persistentAfter = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(persistentAfter.isReadOnly, false, "持久侧边收到 sideIdleReleased(ephemeral:false) 必须保持可写");
+      assert.equal(persistentAfter.formHidden, false, "持久侧边输入框不得被隐藏");
+      assert.equal(persistentAfter.expiredBannerHidden, true, "持久侧边不得展示临时侧边已闲置退订横幅");
+
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-ephemeral-1", ephemeral: true })`);
+      await cdp.eval(`window.__paneTest.dispatchSideIdleReleased({ threadId: "side-ephemeral-1", ephemeral: true })`);
+      const ephemeralAfter = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(ephemeralAfter.isReadOnly, true, "临时侧边收到 sideIdleReleased(ephemeral:true) 必须转为只读");
+      assert.equal(ephemeralAfter.formHidden, true, "临时侧边输入框必须隐藏");
+      assert.equal(ephemeralAfter.expiredBannerHidden, false, "临时侧边必须展示已闲置退订横幅");
+    });
+
+    await t.test("3. [R18] 焦点在右侧 .workspace-reader 非对话标签按钮按 Esc 不得穿透中断主会话", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1", ephemeral: false })`);
+      await cdp.eval("window.__paneTest.counters.mainStops = 0;");
+      await cdp.clickSelector("#test-non-pane-tab");
+      await cdp.pressEscape();
+      const stops = await cdp.eval("window.__paneTest.counters.mainStops");
+      assert.equal(stops, 0, "右侧标签栏按 Esc 绝不能触发主会话 computer-use stop");
+
+      // 打开侧边 + 弹层后按 Esc 必须仅收起弹层
+      await cdp.clickSelector(".conversation-pane--side .composer-add-button");
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).popupOpen, true);
+      await cdp.pressEscape();
+      assert.equal((await cdp.eval("window.__paneTest.readPaneDomState()")).popupOpen, false, "Esc 必须收起侧边打开的 + 弹层");
+      assert.equal(await cdp.eval("window.__paneTest.counters.mainStops"), 0);
+    });
+
+    await t.test("4. [R15] 重复调用 setConnection(true) 不得触发侧边重复 /api/read/thread 风暴", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1", ephemeral: false })`);
+      const beforeCount = apiHits.filter(hit => hit.path === "/api/read/thread").length;
+      await cdp.eval(`(() => {
+        const pane = window.__paneTest.getPane();
+        for (let i = 0; i < 15; i++) pane.setConnection(true);
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const afterCount = apiHits.filter(hit => hit.path === "/api/read/thread").length;
+      assert.equal(afterCount, beforeCount, "主区击键重复通知 setConnection(true) 不得触发任何额外 /api/read/thread 请求");
+    });
+
+    await t.test("5. [R17/R18] 缺失态点击重新检查：500 不破坏占位，临时侧边转 410 干净展示过期横幅", async () => {
+      mockState.threadResponseOverride = { status: 404, body: { message: "unknown thread: side-ephemeral-1" } };
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-ephemeral-1", ephemeral: true })`);
+      const missingState = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.match(missingState.placeholderTitle, /不存在|关闭/, "404 后应展示缺失错误占位");
+      assert.equal(missingState.isReadOnly, true);
+
+      // 重查返回 500 时，即使 history 返回 200 也不能擦除缺失占位或填入 turns
+      mockState.threadResponseOverride = { status: 500, body: { message: "gateway 500" } };
+      await cdp.clickSelector(".conversation-pane--side .ui-state-block button");
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const after500 = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(after500.turnsCount, 0, "重查 500 后绝不能被并行 history 写入 turns");
+      assert.match(after500.placeholderTitle, /不存在|关闭/, "重查 500 后必须保留缺失错误占位");
+      assert.equal(after500.isReadOnly, true);
+
+      // 再次点击重新检查返回 410（临时侧边过期）→ 必须清空缺失态并展示过期横幅、隐藏表单
+      mockState.threadResponseOverride = { status: 410, body: { message: "side expired", reason: "side_thread_expired" } };
+      await cdp.clickSelector(".conversation-pane--side .ui-state-block button");
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const after410 = await cdp.eval("window.__paneTest.readPaneDomState()");
+      assert.equal(after410.formHidden, true, "缺失重查转 410 过期后输入框必须隐藏");
+      assert.equal(after410.expiredBannerHidden, false, "缺失重查转 410 过期后必须显示侧边过期横幅");
+      assert.equal(after410.isReadOnly, true);
+      mockState.threadResponseOverride = null;
+    });
+
+    await t.test("6. [Step 1] 同会话双面板共享 SessionModel：事件同步且单面板卸载不误释另一面板租约", async () => {
+      mockState.threadResponseOverride = null;
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1", ephemeral: false })`);
+      await cdp.eval(`window.__paneTest.mountExtraPane({ threadId: "side-persistent-1", mode: "side", ephemeral: false })`);
+
+      const syncSnapshot = await cdp.eval(`(() => {
+        const paneA = window.__paneTest.getPane();
+        const paneB = window.__paneTest.getExtraPanes()[0];
+        // 仅向 paneA 注入一条 thread/name/updated 事件，验证经 SessionModel pub/sub 自动广播给同会话 paneB
+        paneA.handleEvent({ method: "thread/name/updated", params: { threadId: "side-persistent-1", threadName: "双面板同步标题" } });
+        const diagBeforeA = paneA.getDiagnostics();
+        const diagBeforeB = paneB.getDiagnostics();
+        const titleB = paneB.state.thread?.title || "";
+        // 销毁 paneB，验证租约仅移除 paneB，paneA 仍持有有效租约且继续工作
+        window.__paneTest.disposeExtraPanes();
+        const diagAfterA = paneA.getDiagnostics();
+        return {
+          leasesBefore: diagBeforeA.leases,
+          sameLeaseView: diagBeforeA.leases.length === diagBeforeB.leases.length,
+          titleB,
+          leasesAfter: diagAfterA.leases,
+          paneAId: paneA.id,
+          paneBId: paneB.id,
+          paneADisposed: paneA.disposed,
+        };
+      })()`);
+
+      assert.equal(syncSnapshot.leasesBefore.length, 2, "同会话双面板应各自持有独立租约");
+      assert.equal(syncSnapshot.sameLeaseView, true);
+      assert.equal(syncSnapshot.titleB, "双面板同步标题", "paneA 的会话状态更新必须经 SessionModel 广播同步给同会话 paneB");
+      assert.deepEqual(syncSnapshot.leasesAfter, [syncSnapshot.paneAId], "关闭 paneB 后必须只释放 paneB 租约，保留 paneA 租约");
+      assert.equal(syncSnapshot.paneADisposed, false);
+      assert.equal(cdp.exceptions.length, 0, `全程不得产生浏览器未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+
+    await t.test("7. [Step 3 终极验收] 4 面板同屏（Main A + Side B + 同源 Side C + 只读 Subagent D）共享工厂全链路验证", async () => {
+      mockState.threadResponseOverride = null;
+      await cdp.eval(`window.__paneTest.mountQuadPanels()`);
+      const sendHitsBefore = apiHits.filter(hit => hit.path === "/api/action/send" || hit.path === "/api/action/stop").length;
+
+      // 1) 同源同步 + 跨会话严格隔离：仅向 Panel A (Session 1) 推送标题更新，Panel C (Session 1) 必须同步，Panel B / D 不受串扰
+      const syncResult = await cdp.eval(`(() => {
+        const A = window.__paneTest.getQuadPanel("A");
+        const B = window.__paneTest.getQuadPanel("B");
+        const C = window.__paneTest.getQuadPanel("C");
+        const D = window.__paneTest.getQuadPanel("D");
+        A.handleEvent({ method: "thread/name/updated", params: { threadId: "side-persistent-1", threadName: "四面板同源同步" } });
+        return {
+          titleA: A.state.thread?.title,
+          titleB: B.state.thread?.title,
+          titleC: C.state.thread?.title,
+          titleD: D.state.thread?.title,
+          leasesS1: A.getDiagnostics().leases,
+          leasesS2: B.getDiagnostics().leases,
+          leasesS3: D.getDiagnostics().leases,
+          aId: A.id,
+          cId: C.id,
+          dReadOnly: D.isReadOnly(),
+          dHasForm: !!D.root.querySelector("form.composer"),
+          dHasMetaBar: !!D.root.querySelector(".conversation-pane-meta"),
+          dWritableCap: D.capabilities.writable,
+        };
+      })()`);
+      assert.equal(syncResult.titleA, "四面板同源同步");
+      assert.equal(syncResult.titleC, "四面板同源同步", "同会话 Panel C 必须即时同步 Panel A 的会话状态更新");
+      assert.equal(syncResult.titleB, "独立会话二", "不同会话 Panel B 不得被 Session 1 更新串扰");
+      assert.equal(syncResult.titleD, "只读子智能体三", "只读 Panel D 不得被 Session 1 更新串扰");
+      assert.equal(syncResult.leasesS1.length, 2, "Session 1 应由 Panel A 与 Panel C 各自持有独立租约");
+      assert.equal(syncResult.leasesS2.length, 1);
+      assert.equal(syncResult.leasesS3.length, 1);
+
+      // 2) 只读 Subagent D：即使传入 mountComposer 也不渲染输入区，且命令/API 层硬拒绝 sendMessage / stopGeneration
+      assert.equal(syncResult.dReadOnly, true);
+      assert.equal(syncResult.dWritableCap, false);
+      assert.equal(syncResult.dHasForm, false, "只读 subagent 面板即使传入 mountComposer 也不得渲染输入区");
+      assert.equal(syncResult.dHasMetaBar, true, "只读 subagent 面板必须保留 36px 单行元信息条");
+      const cmdReject = await cdp.eval(`(async () => {
+        const D = window.__paneTest.getQuadPanel("D");
+        return {
+          send: await D.sendMessage(),
+          stop: await D.stopGeneration(),
+          focus: D.focusComposer(),
+        };
+      })()`);
+      assert.deepEqual(cmdReject.send, { ok: false, rejected: true, reason: "read_only_panel" });
+      assert.deepEqual(cmdReject.stop, { ok: false, rejected: true, reason: "read_only_panel" });
+      assert.equal(cmdReject.focus, false);
+
+      // 3) 多可写面板浮层/焦点/Esc 独立隔离：点击 Panel B 的 + 按钮 → 验证归属 Panel B → 按 Esc 关闭不误伤主会话或 Panel A/C
+      await cdp.eval("window.__paneTest.counters.mainStops = 0;");
+      await cdp.clickSelector('[data-quad-slot="B"] .composer-add-button');
+      const bPopup = await cdp.eval(`(() => ({
+        popupOpen: !!document.getElementById("active-popup"),
+        ownerIds: window.__paneTest.getOverlaySnapshot().map(o => o.ownerPaneId),
+        bId: window.__paneTest.getQuadPanel("B").id,
+      }))()`);
+      assert.equal(bPopup.popupOpen, true, "点击 Panel B 的 + 按钮必须展开弹层");
+      assert.ok(bPopup.ownerIds.includes(bPopup.bId), "展开的 + 弹层归属必须精确绑定到 Panel B");
+      await cdp.pressEscape();
+      assert.equal(await cdp.eval(`!!document.getElementById("active-popup")`), false, "按 Esc 必须收起 Panel B 弹层");
+      assert.equal(await cdp.eval("window.__paneTest.counters.mainStops"), 0, "按 Esc 收起 Panel B 弹层不得误触主会话 stop");
+
+      // 点击 Panel A 的模型按钮展开 Top Layer 模型菜单，按 Esc 干净收起
+      await cdp.clickSelector('[data-quad-slot="A"] .model-button');
+      assert.equal(await cdp.eval(`!document.querySelector('[data-quad-slot="A"] .model-settings').hidden`), true,
+        "点击 Panel A 模型按钮必须展开 Panel A 模型菜单");
+      await cdp.pressEscape();
+      assert.equal(await cdp.eval(`document.querySelector('[data-quad-slot="A"] .model-settings').hidden`), true,
+        "按 Esc 必须收起 Panel A 模型菜单");
+
+      // 4) 单面板卸载租约与交互隔离：销毁 Panel C (Session 1) 后，Panel A 仍保有 Session 1 租约且交互完全正常
+      const afterDisposeC = await cdp.eval(`(() => {
+        window.__paneTest.disposeQuadSlot("C");
+        const A = window.__paneTest.getQuadPanel("A");
+        return {
+          leasesS1: A.getDiagnostics().leases,
+          aId: A.id,
+          aDisposed: A.disposed,
+        };
+      })()`);
+      assert.deepEqual(afterDisposeC.leasesS1, [afterDisposeC.aId], "销毁 Panel C 后必须只释放 C 租约并保留 Panel A 租约");
+      assert.equal(afterDisposeC.aDisposed, false);
+      await cdp.clickSelector('[data-quad-slot="A"] .composer-add-button');
+      assert.equal(await cdp.eval(`!!document.getElementById("active-popup")`), true,
+        "销毁同源 Panel C 后，Panel A 的 + 弹层交互仍须完全正常");
+      await cdp.pressEscape();
+
+      // 验证全程无任何非法只读写接口请求，且浏览器零未捕获异常
+      const sendHitsAfter = apiHits.filter(hit => hit.path === "/api/action/send" || hit.path === "/api/action/stop").length;
+      assert.equal(sendHitsAfter, sendHitsBefore, "只读面板写拦截与 Esc 交互不得产生任何 /api/action/send 或 /api/action/stop 请求");
+      assert.equal(cdp.exceptions.length, 0, `4 面板终极验收全程不得产生浏览器未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+  } finally {
+    mockState.threadResponseOverride = null;
+    mockState.historyResponseOverride = null;
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+// ---- 真实 index.html 端到端验收（阶段 B1：主会话面板实例 + 侧边同线程切换 + PC 与手机双宽度） ----
+
+function encodeWsTextFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  if (payload.length < 65536) {
+    const header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = 0x81;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(payload.length), 2);
+  return Buffer.concat([header, payload]);
+}
+
+function createWsFrameDecoder(onMessage) {
+  let buf = Buffer.alloc(0);
+  return chunk => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + len) return;
+      const mask = masked ? buf.subarray(offset, offset + 4) : null;
+      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+      buf = buf.subarray(offset + maskLen + len);
+      if (mask) {
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      }
+      if (opcode === 0x01) {
+        try { onMessage(JSON.parse(payload.toString("utf8"))); } catch {}
+      }
+    }
+  };
+}
+
+async function startRealAppMockServer() {
+  const wsClients = new Set();
+  const apiLog = [];
+  const state = {
+    slowDelayMs: 360,
+    threads: new Map([
+      ["thread-parent-1", {
+        id: "thread-parent-1",
+        title: "父主会话 A",
+        backend: "codex",
+        instanceId: "codex:local",
+        cwd: "/workspace/demo",
+        model: "gpt-5.4",
+        reasoningEffort: "medium",
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+        readOnly: false,
+        ephemeral: false,
+        capabilities: { subagents: true, sideThreads: true, goalComposer: true, compact: true },
+        turns: [{
+          id: "p-turn-1",
+          status: "completed",
+          items: [
+            { id: "p-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "父会话问题" }] },
+            { id: "p-a1", type: "agentMessage", status: "completed", text: "父主会话正文 A" }
+          ]
+        }]
+      }],
+      ["thread-slow-1", {
+        id: "thread-slow-1",
+        title: "慢加载会话 S",
+        backend: "codex",
+        instanceId: "codex:local",
+        cwd: "/workspace/demo",
+        model: "gpt-5.4",
+        reasoningEffort: "medium",
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+        readOnly: false,
+        ephemeral: false,
+        capabilities: { subagents: true, sideThreads: true },
+        turns: [{
+          id: "s-turn-1",
+          status: "completed",
+          items: [
+            { id: "s-a1", type: "agentMessage", status: "completed", text: "慢会话旧回包内容（不得串入父主会话）" }
+          ]
+        }]
+      }],
+      ["side-shared-1", {
+        id: "side-shared-1",
+        title: "共享侧边线程 X",
+        viewKind: "side",
+        parentThreadId: "thread-parent-1",
+        backend: "codex",
+        instanceId: "codex:local",
+        cwd: "/workspace/demo",
+        model: "gpt-5.4",
+        reasoningEffort: "medium",
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+        readOnly: false,
+        ephemeral: false,
+        sideHistoryVersion: 1,
+        capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true },
+        turns: [{
+          id: "side-turn-1",
+          status: "completed",
+          items: [
+            { id: "side-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "侧边提问" }] },
+            { id: "side-a1", type: "agentMessage", status: "completed", text: "侧边初始回复" }
+          ]
+        }]
+      }]
+    ])
+  };
+
+  function buildThreadView(entry) {
+    const { turns: _t, ...rest } = entry;
+    return { ...rest };
+  }
+
+  function pushEvent(event) {
+    const frame = encodeWsTextFrame(JSON.stringify(event));
+    for (const sock of [...wsClients]) {
+      try { sock.write(frame); } catch { wsClients.delete(sock); }
+    }
+  }
+
+  async function handleApi(pathname, body, headers = {}) {
+    apiLog.push({ path: pathname, body });
+    if (pathname === "/api/session") {
+      return {
+        status: 200,
+        body: {
+          authenticated: true,
+          readOnly: false,
+          serviceConnected: true,
+          device: { id: "real-app-dev-1", createdAtMs: 1700000000000 },
+          capabilities: {
+            serviceSideThreads: true,
+            serviceSubagents: true,
+            workspaceFilePreview: true,
+            workspaceChangesLive: true,
+            queueSendRecovery: true,
+            claudeSessions: false,
+            antigravitySessions: false
+          }
+        }
+      };
+    }
+    if (pathname === "/api/channels") {
+      return { status: 200, body: { serverId: "real-app-srv-1", channels: [] } };
+    }
+    if (pathname === "/api/settings/shared") {
+      return { status: 200, body: { epoch: 1, settings: {} } };
+    }
+    if (pathname === "/api/settings/environments") {
+      return {
+        status: 200,
+        body: {
+          types: [{ id: "codex", label: "Codex" }],
+          instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true }]
+        }
+      };
+    }
+    if (pathname === "/api/read/sidebar") {
+      const parent = state.threads.get("thread-parent-1");
+      const slow = state.threads.get("thread-slow-1");
+      return {
+        status: 200,
+        body: {
+          preferences: { mode: "list", sort: "updated_at" },
+          projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
+          pinnedThreads: [],
+          recent: [
+            { id: parent.id, title: parent.title, backend: "codex", instanceId: "codex:local", cwd: parent.cwd, updatedAt: 2000, status: { type: "idle" } },
+            { id: slow.id, title: slow.title, backend: "codex", instanceId: "codex:local", cwd: slow.cwd, updatedAt: 1000, status: { type: "idle" } }
+          ],
+          hasMoreRecent: false,
+          unreadSideThreads: []
+        }
+      };
+    }
+    if (pathname === "/api/read/relatedThreads") {
+      const side = state.threads.get("side-shared-1");
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          threadId: body.threadId,
+          subagents: [],
+          completedSubagents: [],
+          completedSubagentCount: 0,
+          subagentsComplete: true,
+          sideThreadsComplete: true,
+          canCreateSideThread: true,
+          sideThreads: body.threadId === "thread-parent-1" ? [{
+            id: side.id,
+            title: side.title,
+            parentThreadId: "thread-parent-1",
+            ephemeral: false,
+            status: side.status,
+            hasUnreadTurn: false
+          }] : []
+        }
+      };
+    }
+    if (pathname === "/api/read/thread") {
+      if (body.threadId === "thread-slow-1" && state.slowDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, state.slowDelayMs));
+      }
+      const entry = state.threads.get(body.threadId);
+      if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
+      return { status: 200, body: { thread: buildThreadView(entry) } };
+    }
+    if (pathname === "/api/read/history") {
+      if (body.threadId === "thread-slow-1" && state.slowDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, state.slowDelayMs));
+      }
+      const entry = state.threads.get(body.threadId);
+      if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
+      return {
+        status: 200,
+        body: {
+          data: [...entry.turns].reverse(),
+          turnIds: entry.turns.map(t => t.id),
+          nextCursor: null,
+          ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
+          ephemeral: entry.ephemeral === true
+        }
+      };
+    }
+    if (pathname === "/api/read/models") {
+      return {
+        status: 200,
+        body: {
+          models: [{ id: "gpt-5.4", name: "GPT-5.4", supportedReasoningEfforts: ["medium", "high"] }],
+          defaults: { model: "gpt-5.4", reasoningEffort: "medium" }
+        }
+      };
+    }
+    if (pathname === "/api/read/skills") return { status: 200, body: { skills: [] } };
+    if (pathname === "/api/read/scheduledMessages") return { status: 200, body: { messages: [], revision: 0 } };
+    if (pathname === "/api/read/backgroundTasks") return { status: 200, body: { items: [], supported: true } };
+    if (pathname === "/api/action/send") {
+      const requestId = headers["idempotency-key"] || `send-req-${Date.now()}`;
+      if (typeof state.onSendAction === "function") {
+        return await state.onSendAction(body, requestId);
+      }
+      const turnId = `turn-sent-${Date.now()}`;
+      const entry = state.threads.get(body.threadId);
+      if (entry) {
+        entry.turns.push({
+          id: turnId,
+          status: "completed",
+          items: [{
+            id: `native-${body.clientUserMessageId || turnId}`,
+            type: "userMessage",
+            ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
+            content: [{ type: "text", text: body.prompt || "" }]
+          }]
+        });
+      }
+      return {
+        status: 200,
+        body: {
+          requestId,
+          state: "completed",
+          result: {
+            ok: true,
+            threadId: body.threadId,
+            turnId,
+            ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
+            deliveryState: "accepted"
+          }
+        }
+      };
+    }
+    if (pathname.startsWith("/api/action/")) {
+      const requestId = headers["idempotency-key"] || `act-req-${Date.now()}`;
+      return { status: 200, body: { requestId, state: "completed", result: { ok: true } } };
+    }
+    return { status: 200, body: { ok: true } };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    if (reqUrl.pathname.startsWith("/api/")) {
+      let bodyText = "";
+      for await (const chunk of req) bodyText += chunk.toString("utf8");
+      const body = bodyText ? JSON.parse(bodyText) : {};
+      const reply = await handleApi(reqUrl.pathname, body, req.headers || {});
+      res.writeHead(reply.status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(reply.body));
+      return;
+    }
+
+    const pathname = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
+    const filePath = path.resolve(assetRoot, pathname.replace(/^\/+/, ""));
+    if (!filePath.startsWith(assetRoot) || !existsSync(filePath)) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const content = await readFile(filePath);
+    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+    res.end(content);
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (!key) { socket.destroy(); return; }
+    const accept = crypto.createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    wsClients.add(socket);
+    const decode = createWsFrameDecoder(async msg => {
+      if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
+        const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
+        const reply = await handleApi(apiPath, msg.payload || {});
+        if (wsClients.has(socket)) {
+          try {
+            socket.write(encodeWsTextFrame(JSON.stringify({
+              method: "remote/rpcResult",
+              id: msg.id,
+              status: reply.status,
+              body: reply.body
+            })));
+          } catch {}
+        }
+      }
+    });
+    socket.on("data", decode);
+    socket.on("close", () => wsClients.delete(socket));
+    socket.on("error", () => wsClients.delete(socket));
+    try {
+      socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId: "real-app-srv-1" } })));
+    } catch {}
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    server,
+    origin: `http://127.0.0.1:${port}`,
+    state,
+    apiLog,
+    pushEvent,
+    closeAllWs() {
+      for (const sock of [...wsClients]) {
+        try { sock.destroy(); } catch {}
+      }
+      wsClients.clear();
+    }
+  };
+}
+
+test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度验证主面板重绑、防旧读串页与主侧共看同侧边线程实时同步", async t => {
+  const exePath = await findChromiumExecutable();
+  if (!exePath) {
+    t.skip("当前环境未检测到 Chrome/Edge 可执行文件");
+    return;
+  }
+
+  const mock = await startRealAppMockServer();
+  const browser = await launchHeadlessBrowser(exePath);
+  const { cdp } = browser;
+
+  async function waitFor(expr, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const value = await cdp.eval(expr);
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    const diag = await cdp.eval(`(async () => {
+      const reg = await import("/core/pane-registry.js");
+      const st = await import("/core/state.js");
+      const mp = reg.getMainConversationPane();
+      return {
+        hash: location.hash,
+        connected: st.connected,
+        pageLeaving: st.pageLeaving,
+        docHidden: document.hidden,
+        selectedId: st.selectedId,
+        creating: st.creating,
+        selectionVersion: st.selectionVersion,
+        mainDiag: mp?.getDiagnostics?.() || null,
+        mainInFlight: mp?.hasInFlightRead?.() ?? null,
+        rows: [...document.querySelectorAll("#sidebar-content .thread-row")].map(n => n.dataset.threadId),
+        title: document.getElementById("thread-title")?.textContent,
+        messagesText: (document.getElementById("messages")?.textContent || "").slice(0, 160),
+        noticeText: [...document.querySelectorAll("#notice, .notice, [role='alert']")].map(n => n.textContent.trim()).filter(Boolean),
+        sidebarOpen: document.querySelector(".workspace")?.classList.contains("sidebar-open") === true,
+        menuLayerHidden: document.querySelector(".session-related-menu-layer")?.hidden ?? null,
+        triggerExpanded: document.getElementById("open-session-tools")?.getAttribute("aria-expanded") ?? null,
+        dockHidden: document.querySelector(".workspace-reader")?.hidden ?? null,
+        dockTabs: [...document.querySelectorAll(".workspace-reader-tab")].map(n => n.textContent.trim()),
+        menuBtns: [...document.querySelectorAll(".session-related-menu button")].map(b => ({ key: b.dataset.menuKey || "", text: b.textContent.trim(), disabled: b.disabled })),
+        sidePanes: [...document.querySelectorAll(".workspace-reader [data-pane-mode]")].map(n => ({ ...n.dataset, text: (n.textContent || "").slice(0, 80) }))
+      };
+    })()`);
+    throw new Error(`等待真实页面条件超时：${expr}\ndiag=${JSON.stringify(diag)}\napiLog=${JSON.stringify(mock.apiLog.slice(-15))}\nexceptions=${JSON.stringify(cdp.exceptions)}`);
+  }
+
+  try {
+    await t.test("PC 宽度（1280×860）：真实 index.html 主面板挂载、快速切会话作废旧读、主会话切到已有侧边标签线程并保持单源实时同步", async () => {
+      cdp.exceptions.length = 0;
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+      await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+
+      // 1) 等待真实 shell.js 挂载主会话面板实例与侧栏列表
+      const mounted = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const items = document.querySelectorAll("#sidebar-content .thread-row");
+        if (!main || main.dataset.paneMode !== "main" || !main.dataset.paneId || items.length < 2) return null;
+        return {
+          paneId: main.dataset.paneId,
+          paneMode: main.dataset.paneMode,
+          epoch: Number(main.dataset.bindingEpoch || "0"),
+          sidebarCount: items.length
+        };
+      })()`);
+      assert.equal(mounted.paneMode, "main", "真实 index.html 必须挂载 mode=main 的主会话面板");
+      assert.ok(mounted.paneId.startsWith("main-"), "主面板必须持有独立 paneId");
+
+      // 2) 点击侧栏选中父主会话 A，验证正文与标题加载
+      await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+      const parentState = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const text = document.getElementById("messages")?.textContent || "";
+        if (main?.dataset.threadId !== "thread-parent-1" || !text.includes("父主会话正文 A")) return null;
+        return {
+          epoch: Number(main.dataset.bindingEpoch || "0"),
+          title: document.getElementById("thread-title")?.textContent?.trim() || "",
+          text
+        };
+      })()`);
+      assert.ok(parentState.epoch > mounted.epoch, "切换会话必须递增主面板 bindingEpoch");
+      assert.equal(parentState.title, "父主会话 A");
+
+      // 3) 快速连切：先点慢会话 S（延迟 360ms），未返回前立刻切回父主会话 A，等待 520ms 后确认旧慢读取被 bindingEpoch 作废、零串页
+      await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-slow-1"] .thread-link');
+      await new Promise(resolve => setTimeout(resolve, 40));
+      await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+      await new Promise(resolve => setTimeout(resolve, 520));
+      const afterFastSwitch = await cdp.eval(`(() => ({
+        threadId: document.querySelector("main.conversation")?.dataset.threadId || "",
+        epoch: Number(document.querySelector("main.conversation")?.dataset.bindingEpoch || "0"),
+        title: document.getElementById("thread-title")?.textContent?.trim() || "",
+        text: document.getElementById("messages")?.textContent || ""
+      }))()`);
+      assert.equal(afterFastSwitch.threadId, "thread-parent-1");
+      assert.ok(afterFastSwitch.epoch >= parentState.epoch + 2, "两次切换必须连续递增 bindingEpoch");
+      assert.equal(afterFastSwitch.title, "父主会话 A");
+      assert.ok(!afterFastSwitch.text.includes("慢会话旧回包内容"), "慢会话迟到回包必须被旧代次丢弃，不得污染父主会话");
+
+      // 4) 核心 B1 必测场景：打开侧边线程 side-shared-1 到右侧标签页，再把主会话切到同一侧边线程 side-shared-1
+      await cdp.clickSelector("#open-session-tools");
+      await waitFor(`!!document.querySelector('.session-related-menu button[data-menu-key="side:side-shared-1"]')`);
+      await cdp.clickSelector('.session-related-menu button[data-menu-key="side:side-shared-1"]');
+      const sideOpened = await waitFor(`(() => {
+        const sidePane = document.querySelector('.workspace-reader [data-pane-mode="side"][data-thread-id="side-shared-1"]');
+        const text = sidePane?.textContent || "";
+        if (!sidePane || !text.includes("侧边初始回复")) return null;
+        return { paneId: sidePane.dataset.paneId, text };
+      })()`);
+      assert.ok(sideOpened.paneId.startsWith("side-"), "右侧标签必须挂载同文档 side 面板并展示侧边初始回复");
+
+      // 主会话通过真实 hash 路由切到同一侧边线程 side-shared-1（此时父会话上下文中的 side-shared-1 侧边标签仍存在）
+      const epochBeforeSideMain = afterFastSwitch.epoch;
+      await cdp.eval(`window.location.hash = "thread=side-shared-1";`);
+      const mainOnSide = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const text = document.getElementById("messages")?.textContent || "";
+        if (main?.dataset.threadId !== "side-shared-1" || !text.includes("侧边初始回复")) return null;
+        return { epoch: Number(main.dataset.bindingEpoch || "0"), text };
+      })()`);
+      assert.ok(mainOnSide.epoch > epochBeforeSideMain, "主会话切入侧边线程必须递增主面板 bindingEpoch");
+
+      // 服务端经真实 WebSocket 推送实时轮次与回复到 side-shared-1（此时 side-shared-1 正是主会话选中线程）
+      mock.state.threads.get("side-shared-1").turns.push({
+        id: "side-turn-2",
+        status: "completed",
+        items: [{ id: "side-a2", type: "agentMessage", status: "completed", text: "主侧共看实时新增回复" }]
+      });
+      mock.pushEvent({ method: "turn/started", params: { threadId: "side-shared-1", turn: { id: "side-turn-2", status: "inProgress", items: [] } } });
+      mock.pushEvent({ method: "item/started", params: { threadId: "side-shared-1", turnId: "side-turn-2", item: { id: "side-a2", type: "agentMessage", status: "inProgress", text: "" } } });
+      mock.pushEvent({ method: "item/agentMessage/delta", params: { threadId: "side-shared-1", turnId: "side-turn-2", itemId: "side-a2", delta: "主侧共看实时新增回复" } });
+      mock.pushEvent({ method: "item/completed", params: { threadId: "side-shared-1", turnId: "side-turn-2", item: { id: "side-a2", type: "agentMessage", status: "completed", text: "主侧共看实时新增回复" } } });
+      mock.pushEvent({ method: "turn/completed", params: { threadId: "side-shared-1", turn: { id: "side-turn-2", status: "completed" } } });
+      // [B2] 同步推送 remote/sidebarChanged 标题更新，验证对同线程主/侧面板只做单次订阅分发且零异常诊断
+      mock.state.threads.get("side-shared-1").title = "共享侧边线程 X（已同步）";
+      mock.pushEvent({ method: "remote/sidebarChanged", params: { threadId: "side-shared-1", title: "共享侧边线程 X（已同步）" } });
+
+      await waitFor(`(document.getElementById("messages")?.textContent || "").includes("主侧共看实时新增回复")`);
+
+      // 点击返回按钮切回父主会话 A：右侧原本保留的 side-shared-1 侧边标签恢复可见，并立即从同一单源 liveStore 展示实时新增回复
+      await waitFor(`document.getElementById("related-session-back")?.hidden === false`);
+      await cdp.clickSelector("#related-session-back");
+      const backToParent = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const mainText = document.getElementById("messages")?.textContent || "";
+        const sidePane = document.querySelector('.workspace-reader [data-pane-mode="side"][data-thread-id="side-shared-1"]');
+        const sideText = sidePane?.textContent || "";
+        const sideTabText = [...document.querySelectorAll(".workspace-reader-tab")].map(n => n.textContent.trim()).join("|");
+        if (main?.dataset.threadId !== "thread-parent-1" || !mainText.includes("父主会话正文 A")) return null;
+        if (!sidePane || !sideText.includes("主侧共看实时新增回复")) return null;
+        return { mainText, sideText, sideTabText, sidePaneId: sidePane.dataset.paneId, mainEpoch: Number(main.dataset.bindingEpoch || "0") };
+      })()`);
+      assert.equal(backToParent.sidePaneId, sideOpened.paneId, "返回父主会话后必须复用原侧边标签面板实例（不重建、不丢失状态）");
+      assert.ok(!backToParent.mainText.includes("主侧共看实时新增回复"), "切回父主会话后主正文不得串入侧边消息");
+      assert.ok(backToParent.sideText.includes("主侧共看实时新增回复"), "切回父主会话后恢复的侧边标签必须无交接窗口地呈现实时新增回复");
+      assert.ok(backToParent.sideTabText.includes("共享侧边线程 X（已同步）"), "[B2] remote/sidebarChanged 必须经统一订阅分发同步更新同线程侧边标签标题");
+      const b2Diag = await cdp.eval(`(async () => {
+        const reg = await import("/core/pane-registry.js");
+        return reg.getMainConversationPane()?.getDiagnostics?.() || null;
+      })()`);
+      assert.equal(b2Diag?.dispatchErrors?.length, 0, "[B2] 事件分发过程不得产生处理器异常诊断记录");
+      assert.equal(b2Diag?.subscriberErrors?.length, 0, "[B2] SessionModel 订阅更新不得产生异常诊断记录");
+
+      // 等待 related-session-back 退场过渡动画完成（workspace.inert 恢复 false）并关闭常驻会话菜单
+      await waitFor(`!document.querySelector(".workspace")?.inert`);
+      await cdp.eval(`import("/features/shell-state.js").then(m => m.sessionMenu?.close?.(false, true))`);
+      await waitFor(`document.querySelector(".session-related-menu-layer")?.hidden !== false`);
+
+      // [B3] 真实 index.html 主会话输入区由 session-composer 渲染，验证 AGENTS.md 发送与显示约束 + 主侧输入区无 ID 冲突隔离
+      const b3DomCheck = await cdp.eval(`(() => {
+        const prompts = [...document.querySelectorAll(".prompt-editor")];
+        const mainPrompt = document.getElementById("prompt");
+        const sidePrompt = document.querySelector('.workspace-reader [data-pane-mode="side"] .prompt-editor');
+        return {
+          promptCount: prompts.length,
+          mainHasId: mainPrompt?.id === "prompt",
+          sideHasNoId: !!sidePrompt && sidePrompt.id === "",
+          uniquePromptIds: document.querySelectorAll("#prompt").length
+        };
+      })()`);
+      assert.ok(b3DomCheck.promptCount >= 2, "[B3] PC 同屏必须同时存在主会话与侧边会话两个 session-composer 实例");
+      assert.equal(b3DomCheck.uniquePromptIds, 1, "[B3] 整页只能有唯一主宿主 #prompt，侧边严禁冲突");
+      assert.equal(b3DomCheck.sideHasNoId, true, "[B3] 侧边输入区不得分配全局 #prompt ID");
+
+      // 拦截主会话发送：在途期间不提前插正文，成功直发后展示 1 次，原生 userMessage 到达后去重接替仍仅展示 1 次
+      let releaseSend = null;
+      let capturedSend = null;
+      mock.state.onSendAction = async (body, requestId) => {
+        capturedSend = { body, requestId };
+        await new Promise(resolve => { releaseSend = resolve; });
+        const turnId = "turn-b3-pc-1";
+        return {
+          status: 200,
+          body: {
+            requestId,
+            state: "completed",
+            result: {
+              ok: true,
+              threadId: body.threadId,
+              turnId,
+              clientUserMessageId: body.clientUserMessageId,
+              deliveryState: "accepted"
+            }
+          }
+        };
+      };
+      await cdp.eval(`(() => {
+        const p = document.getElementById("prompt");
+        p.focus();
+        p.value = "B3真实发送验收消息";
+        p.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await waitFor(`document.getElementById("send")?.disabled === false`);
+      await cdp.clickSelector("#send");
+      await waitFor(`!!document.getElementById("send-status")?.textContent?.includes("发送中")`);
+      const textWhileSending = await cdp.eval(`document.getElementById("messages")?.textContent || ""`);
+      assert.ok(!textWhileSending.includes("B3真实发送验收消息"),
+        "[B3/AGENTS.md] 发送中未收到成功回执前不得提前将消息插入会话正文");
+      assert.ok(capturedSend && capturedSend.body.prompt === "B3真实发送验收消息");
+      releaseSend();
+      await waitFor(`(document.getElementById("messages")?.textContent || "").includes("B3真实发送验收消息")`);
+      // 推送同一 clientUserMessageId 的原生 userMessage，核对去重接替后正文仅出现 1 次
+      mock.state.threads.get("thread-parent-1").turns.push({
+        id: "turn-b3-pc-1",
+        status: "completed",
+        items: [{
+          id: "native-u-b3-pc-1",
+          type: "userMessage",
+          clientUserMessageId: capturedSend.body.clientUserMessageId,
+          content: [{ type: "text", text: "B3真实发送验收消息" }]
+        }]
+      });
+      mock.pushEvent({
+        method: "turn/started",
+        params: { threadId: "thread-parent-1", turn: { id: "turn-b3-pc-1", status: "inProgress", items: [] } }
+      });
+      mock.pushEvent({
+        method: "item/completed",
+        params: {
+          threadId: "thread-parent-1",
+          turnId: "turn-b3-pc-1",
+          item: {
+            id: "native-u-b3-pc-1",
+            type: "userMessage",
+            clientUserMessageId: capturedSend.body.clientUserMessageId,
+            content: [{ type: "text", text: "B3真实发送验收消息" }]
+          }
+        }
+      });
+      mock.pushEvent({
+        method: "turn/completed",
+        params: { threadId: "thread-parent-1", turn: { id: "turn-b3-pc-1", status: "completed" } }
+      });
+      await new Promise(resolve => setTimeout(resolve, 180));
+      const occurrencesAfterNative = await cdp.eval(`((document.getElementById("messages")?.textContent || "").match(/B3真实发送验收消息/g) || []).length`);
+      assert.equal(occurrencesAfterNative, 1, "[B3/AGENTS.md] 原生消息到达后必须按稳定身份去重接替，正文仅显示 1 次");
+      mock.state.onSendAction = null;
+
+      // [B4] 真实 index.html 验证主会话模型菜单经 overlay-coordinator 登记，外部点击与 Esc 单一路径精准收起
+      await cdp.clickSelector("#model-button");
+      const pcModelOpened = await waitFor(`(async () => {
+        const oc = await import("/core/overlay-coordinator.js");
+        const snap = oc.getOpenOverlaySnapshot();
+        const menu = document.getElementById("model-settings");
+        if (!menu || menu.hidden) return null;
+        return { ids: snap.map(item => item.id), hasMainModel: snap.some(item => item.id.startsWith("main-model-menu:")) };
+      })()`);
+      assert.equal(pcModelOpened.hasMainModel, true, "[B4] 主会话模型菜单打开后必须在 overlay-coordinator 快照中可见");
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+      // 再次打开并用外部空白点击收起
+      await cdp.clickSelector("#model-button");
+      await waitFor(`document.getElementById("model-settings")?.hidden === false`);
+      await cdp.clickSelector("#messages");
+      await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+
+      // [B5] 真实 index.html 验证：右侧侧边面板在无 handleEscape 外壳下经单一 overlay-coordinator 消费 Esc 收起模型菜单，且主/侧共享租约可观测
+      await cdp.clickSelector('.workspace-reader .conversation-pane--side .model-button');
+      const sideModelOpened = await waitFor(`(async () => {
+        const oc = await import("/core/overlay-coordinator.js");
+        const reg = await import("/core/pane-registry.js");
+        const snap = oc.getOpenOverlaySnapshot();
+        const sidePane = reg.getSideConversationPanes().find(p => p.mode === "side");
+        const mainPane = reg.getMainConversationPane();
+        const menu = document.querySelector(".workspace-reader .conversation-pane--side .model-settings");
+        if (!menu || menu.hidden || !sidePane || !mainPane) return null;
+        return {
+          hasSideModel: snap.some(item => item.id.startsWith("pane-model:")),
+          mainHasHandleEscape: typeof mainPane.handleEscape !== "undefined",
+          sideHasHandleEscape: typeof sidePane.handleEscape !== "undefined",
+          mainLeaseCount: mainPane.getDiagnostics().leases.length,
+          sideLeaseCount: sidePane.getDiagnostics().leases.length
+        };
+      })()`);
+      assert.equal(sideModelOpened.hasSideModel, true, "[B5] 侧边模型菜单必须登记在 overlay-coordinator");
+      assert.equal(sideModelOpened.mainHasHandleEscape, false, "[B5] 主面板不得再保留已废弃的 handleEscape 外壳");
+      assert.equal(sideModelOpened.sideHasHandleEscape, false, "[B5] 侧边面板不得再保留已废弃的 handleEscape 外壳");
+      assert.ok(sideModelOpened.mainLeaseCount >= 1 && sideModelOpened.sideLeaseCount >= 1, "[B5] 主/侧面板必须均持有活跃会话租约");
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`document.querySelector(".workspace-reader .conversation-pane--side .model-settings")?.hidden === true`);
+      const dockStillOpenAfterSideEsc = await cdp.eval(`document.querySelector(".workspace-reader")?.hidden === false`);
+      assert.equal(dockStillOpenAfterSideEsc, true, "[B5] Esc 仅收起侧边模型菜单，不得关闭或隐藏右侧会话标签栏");
+
+      assert.equal(cdp.exceptions.length, 0, `PC 真实 index.html 验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+
+    await t.test("手机宽度（390×844）：真实 index.html 整页导航切入侧边线程、实时流更新与返回父会话", async () => {
+      cdp.exceptions.length = 0;
+      await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+      await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+
+      await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        return main && main.dataset.paneMode === "main" && document.querySelectorAll("#sidebar-content .thread-row").length >= 2;
+      })()`);
+
+      // 打开手机抽屉侧栏，等待滑入动画到位后选择父主会话 A
+      await cdp.clickSelector("#open-sidebar");
+      await waitFor(`(() => {
+        const ws = document.querySelector(".workspace");
+        const link = document.querySelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+        if (!ws?.classList.contains("sidebar-open") || !link) return false;
+        const rect = link.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= window.innerWidth;
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 260));
+      await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+      const mobileParent = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const text = document.getElementById("messages")?.textContent || "";
+        const drawerOpen = document.querySelector(".workspace")?.classList.contains("sidebar-open") === true;
+        if (drawerOpen || main?.dataset.threadId !== "thread-parent-1" || !text.includes("父主会话正文 A")) return null;
+        return {
+          epoch: Number(main.dataset.bindingEpoch || "0"),
+          backHidden: document.getElementById("related-session-back")?.hidden === true,
+          dockHidden: !document.querySelector(".workspace-reader:not([hidden])")
+        };
+      })()`);
+      assert.equal(mobileParent.backHidden, true);
+      assert.equal(mobileParent.dockHidden, true, "手机宽度下不得启用 PC 右侧分栏");
+
+      // 等待移动端抽屉收起动画完成后点击会话菜单
+      await new Promise(resolve => setTimeout(resolve, 260));
+      await cdp.clickSelector("#open-session-tools");
+      await waitFor(`!!document.querySelector('.session-related-menu button[data-menu-key="side:side-shared-1"]')`);
+      await cdp.clickSelector('.session-related-menu button[data-menu-key="side:side-shared-1"]');
+      const mobileSide = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const text = document.getElementById("messages")?.textContent || "";
+        const backBtn = document.getElementById("related-session-back");
+        if (main?.dataset.threadId !== "side-shared-1" || !text.includes("侧边初始回复") || backBtn?.hidden !== false) return null;
+        return { epoch: Number(main.dataset.bindingEpoch || "0"), text };
+      })()`);
+      assert.ok(mobileSide.epoch > mobileParent.epoch, "手机端整页进入侧边会话必须递增主面板 bindingEpoch");
+
+      // WebSocket 实时推送到当前手机整页侧边会话
+      mock.pushEvent({ method: "turn/started", params: { threadId: "side-shared-1", turn: { id: "side-turn-mobile", status: "inProgress", items: [] } } });
+      mock.pushEvent({ method: "item/started", params: { threadId: "side-shared-1", turnId: "side-turn-mobile", item: { id: "side-am1", type: "agentMessage", status: "inProgress", text: "" } } });
+      mock.pushEvent({ method: "item/agentMessage/delta", params: { threadId: "side-shared-1", turnId: "side-turn-mobile", itemId: "side-am1", delta: "手机端实时更新" } });
+      mock.pushEvent({ method: "item/completed", params: { threadId: "side-shared-1", turnId: "side-turn-mobile", item: { id: "side-am1", type: "agentMessage", status: "completed", text: "手机端实时更新" } } });
+      mock.pushEvent({ method: "turn/completed", params: { threadId: "side-shared-1", turn: { id: "side-turn-mobile", status: "completed" } } });
+      await waitFor(`(document.getElementById("messages")?.textContent || "").includes("手机端实时更新")`);
+
+      // 点击返回按钮回到父主会话 A
+      await cdp.clickSelector("#related-session-back");
+      const mobileBack = await waitFor(`(() => {
+        const main = document.querySelector("main.conversation");
+        const text = document.getElementById("messages")?.textContent || "";
+        const backBtn = document.getElementById("related-session-back");
+        if (main?.dataset.threadId !== "thread-parent-1" || !text.includes("父主会话正文 A") || backBtn?.hidden !== true) return null;
+        return { epoch: Number(main.dataset.bindingEpoch || "0"), text };
+      })()`);
+      assert.ok(mobileBack.epoch > mobileSide.epoch, "手机端返回父主会话必须递增 bindingEpoch");
+      assert.ok(!mobileBack.text.includes("手机端实时更新"), "返回父主会话后正文不得残留侧边实时消息");
+      // 等待手机端 related-session-back 退场动画完成（workspace.inert 恢复 false）并关闭展开的会话菜单
+      await waitFor(`!document.querySelector(".workspace")?.inert`);
+      await cdp.eval(`import("/features/shell-state.js").then(m => m.sessionMenu?.close?.(false, true))`);
+      await waitFor(`document.querySelector(".session-related-menu-layer")?.hidden !== false`);
+      // [B3] 手机宽度下验证由 session-composer 渲染的主会话输入区可正常输入并发送消息
+      await cdp.eval(`(() => {
+        const p = document.getElementById("prompt");
+        p.focus();
+        p.value = "B3手机端发送消息";
+        p.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await waitFor(`document.getElementById("send")?.disabled === false`);
+      await cdp.clickSelector("#send");
+      await waitFor(`(document.getElementById("messages")?.textContent || "").includes("B3手机端发送消息")`);
+      // [B4] 手机宽度下验证主会话模型菜单经 overlay-coordinator 统一 Esc 收起
+      await cdp.clickSelector("#model-button");
+      await waitFor(`document.getElementById("model-settings")?.hidden === false`);
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+      assert.equal(cdp.exceptions.length, 0, `手机宽度真实 index.html 验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+  } finally {
+    mock.closeAllWs();
+    await browser.close();
+    await new Promise(resolve => mock.server.close(resolve));
+  }
+});

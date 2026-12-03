@@ -57,6 +57,10 @@ export function removeAdjacentPromptToken(prompt, direction) {
   token.node.remove();
   syncSelectedSkillsFromPrompt(prompt); syncPromptTrailingBreak(prompt);
   selection.removeAllRanges(); selection.addRange(nextRange);
-  rememberDraft(); updateComposer(); closeSkillMenu();
+  if (prompt._editorState?.onTokenRemoved) {
+    prompt._editorState.onTokenRemoved();
+  } else {
+    rememberDraft(); updateComposer(); closeSkillMenu();
+  }
   return true;
 }

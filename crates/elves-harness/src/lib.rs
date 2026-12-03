@@ -3975,7 +3975,7 @@ fn strong_etag(bytes: &[u8]) -> HeaderValue {
 }
 
 fn is_static_web_asset_path(path: &str) -> bool {
-    // 版本壳资源统一按 no-cache 提供并以 ETag 复验；/side-thread 等别名路由不在此列。
+    // 版本壳资源统一按 no-cache 提供并以 ETag 复验。
     path == "/app-resources.json" || web_assets().contains_key(path)
 }
 
@@ -4061,11 +4061,7 @@ async fn static_web_asset(State(state): State<WebState>, uri: Uri, headers: Head
     tokio::task::spawn_blocking(move || {
         let asset = if uri.path() == "/app-resources.json" {
             app_resources_asset(state.desktop)
-        } else if let Some(asset) = web_assets().get(if uri.path() == "/side-thread" {
-            "/"
-        } else {
-            uri.path()
-        }) {
+        } else if let Some(asset) = web_assets().get(uri.path()) {
             asset
         } else {
             return StatusCode::NOT_FOUND.into_response();
@@ -4175,7 +4171,6 @@ fn scoped_router(
         static_routes
     };
     static_routes
-        .route("/side-thread", get(static_web_asset))
         .route("/app-resources.json", get(static_web_asset))
         .route("/cache-recovery.html", get(cache_recovery_asset))
         .route("/cache-recovery.js", get(cache_recovery_asset))
@@ -4579,7 +4574,6 @@ async fn access_boundary_response(
         return response;
     }
     let static_web_asset = is_static_web_asset_path(request.uri().path());
-    let side_thread_panel = request.uri().path() == "/side-thread";
     let host_owned = request_host(request.headers(), request.uri()).to_owned();
     let host = host_owned.as_str();
     // 用户要求本机工作区独立于公网入口；只能使用自己的回环 Host，不能借公网 Host 或通道凭证进入。
@@ -4809,36 +4803,20 @@ async fn access_boundary_response(
         HeaderValue::from_static("nosniff"),
     );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // 用户要求 PC 侧边会话并排编辑：只有专用页面可被同源页面嵌入，首页和 API 仍禁止嵌入，外部站点不能嵌入。
-    headers.insert(
-        "x-frame-options",
-        HeaderValue::from_static(if side_thread_panel {
-            "SAMEORIGIN"
-        } else {
-            "DENY"
-        }),
-    );
-    let frame_ancestors = if side_thread_panel {
-        "'self'"
-    } else {
-        "'none'"
-    };
-    let policy = format!(
-        "{}frame-ancestors {frame_ancestors}; form-action 'self'",
-        concat!(
-            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
-            "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-            "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
-            "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; "
-        )
+    // 侧边会话与子智能体已迁移至同文档多实例 ConversationPane，不再需要 iframe 嵌入例外；全站页面与 API 严格禁止被嵌入。
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    let policy = concat!(
+        "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; ",
+        "img-src 'self' data: https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
+        "media-src 'self' https://*.ngrok-free.app https://*.ngrok-free.dev https://*.ngrok.app https://*.ngrok.dev https://*.ngrok.io https://*.shares.zrok.io; ",
+        "connect-src 'self' https://*.ngrok-free.app wss://*.ngrok-free.app https://*.ngrok-free.dev wss://*.ngrok-free.dev https://*.ngrok.app wss://*.ngrok.app https://*.ngrok.dev wss://*.ngrok.dev https://*.ngrok.io wss://*.ngrok.io https://*.shares.zrok.io wss://*.shares.zrok.io; object-src 'none'; base-uri 'none'; ",
+        "frame-ancestors 'none'; form-action 'self'"
     );
     // 用户要求安卓浏览 HTML 保留内联样式和脚本；文件路由已设置隔离 CSP 时只能保留，
     // 不能覆盖或追加全局策略（多个 CSP 同时生效仍会禁止内联内容）。其他响应沿用严格默认值。
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert_with(|| {
-            HeaderValue::from_str(&policy).expect("static frame policy must be a valid header")
-        });
+        .or_insert_with(|| HeaderValue::from_static(policy));
     if external_https {
         headers.insert(
             "strict-transport-security",
@@ -21497,32 +21475,28 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         assert_eq!(legacy_preview.status(), StatusCode::FORBIDDEN);
         assert_eq!(legacy_preview.headers()[header::CACHE_CONTROL], "no-store");
 
-        let mut main_page = None;
-        for (path, frame_options, ancestors) in [
-            ("/", "DENY", "frame-ancestors 'none'"),
-            ("/side-thread", "SAMEORIGIN", "frame-ancestors 'self'"),
-        ] {
-            let response = client
-                .get(format!("{base_url}{path}"))
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            assert_eq!(response.headers()["x-frame-options"], frame_options);
-            assert!(
-                response.headers()["content-security-policy"]
-                    .to_str()
-                    .unwrap()
-                    .contains(ancestors)
-            );
-            let body = response.bytes().await.unwrap();
-            if path == "/" {
-                main_page = Some(body);
-            } else {
-                assert_eq!(Some(body), main_page);
-            }
-        }
+        let response = client
+            .get(format!("{base_url}/"))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        assert!(
+            response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
+        let removed_side_thread = client
+            .get(format!("{base_url}/side-thread"))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed_side_thread.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(removed_side_thread.headers()["x-frame-options"], "DENY");
 
         for (path, content_type) in [
             ("/cache-recovery.html", "text/html; charset=utf-8"),

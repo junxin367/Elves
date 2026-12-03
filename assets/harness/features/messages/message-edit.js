@@ -8,8 +8,10 @@ import {
   closeComposerMenus, loadSidebar, mutate, reloadThread, renderMessages, scheduleMessages, selectThread,
   updateComposer
 } from "../../core/actions.js";
+import { replaceMainSessionTurns } from "../../core/main-session-bridge.js";
+import { getMainConversationPane } from "../../core/pane-registry.js";
 import {
-  busy, connected, selectedId, selectionVersion, session, setTurns, stopping, thread, turns
+  busy, connected, selectedId, selectionVersion, session, stopping, thread, turns
 } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -455,10 +457,11 @@ export function applyAcceptedMessageEdit({
     for (const item of targetTurn.items || []) {
       if (item?.id) itemVersions.set(`${newTurnId}:${item.id}`, version);
     }
-    setTurns(new Map([...preserved, [newTurnId, targetTurn]]));
+    replaceMainSessionTurns(new Map([...preserved, [newTurnId, targetTurn]]));
   } else {
-    setTurns(new Map(preserved));
+    replaceMainSessionTurns(new Map(preserved));
   }
+  if (typeof getMainConversationPane === "function") getMainConversationPane()?.syncLiveStore?.({ broadcast: true });
 
   // 若真实原生 userMessage 尚未写入目标轮（如 Codex/Claude HTTP 200 先于原生推送，或 404 sendState 恢复），
   // 用已确认的发送回执投影在同一帧补上新消息气泡（保留原附件），原生到达后按 clientId 自动无感去重接替。

@@ -6,7 +6,9 @@
 import {
   appearance, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin
 } from "../appearance/theme.js";
+import { isProtectedLiveThread } from "../../core/pane-registry.js";
 import { completedItem } from "./history-state.js";
+import { getSessionLeaseCount } from "./session-model.js";
 
 const stores = new Map();
 const MAX_PARKED_TURNS = 24;
@@ -159,16 +161,24 @@ export function touchLiveThreadStore(store) {
 }
 
 // 正在执行的会话始终保留不淘汰，仅对空闲会话按常规设置上限做精确 LRU 回收并释放 DOM 绑定。
-// 统计空闲总数时计入池中的 protectedThreadId（避免上限为 N 却保留 N+1 个），仅在淘汰遍历时跳过受保护会话。
+// 统计空闲总数时计入池中的受保护会话（主会话、已挂载侧边/子智能体面板及持有 session-model 活跃租约的会话，避免上限为 N 却保留 N+1 个），仅在淘汰遍历时跳过受保护会话。
 export function pruneLiveThreadStores(scope = null, protectedThreadId = null) {
   const limit = currentLiveThreadLimit();
+  const protectedIds = new Set();
+  if (typeof protectedThreadId === "string" && protectedThreadId) protectedIds.add(protectedThreadId);
+  else if (protectedThreadId && typeof protectedThreadId[Symbol.iterator] === "function") {
+    for (const id of protectedThreadId) if (typeof id === "string" && id) protectedIds.add(id);
+  }
+  const isProtected = store => protectedIds.has(store.threadId)
+    || (typeof isProtectedLiveThread === "function" && isProtectedLiveThread(store.threadId))
+    || (typeof getSessionLeaseCount === "function" && getSessionLeaseCount(store.scope, store.threadId) > 0);
   let totalIdle = 0;
   const evictableIdleKeys = [];
   for (const [key, store] of stores) {
     if (scope && store.scope !== scope) continue;
     if (isLiveStoreActive(store)) continue;
     totalIdle++;
-    if (protectedThreadId && store.threadId === protectedThreadId) continue;
+    if (isProtected(store)) continue;
     evictableIdleKeys.push(key);
   }
   let excess = totalIdle - limit;
@@ -192,6 +202,37 @@ export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
   return store;
 }
 
+function createTouchTracker(store) {
+  const turnSeq = new Map(), itemSeq = new Map(), fieldSeq = new Map();
+  const wrap = seqMap => {
+    const set = new Set();
+    const origAdd = set.add.bind(set);
+    const origDelete = set.delete.bind(set);
+    const origClear = set.clear.bind(set);
+    set.add = value => {
+      store.touchRevision = (store.touchRevision || 0) + 1;
+      seqMap.set(value, store.touchRevision);
+      return origAdd(value);
+    };
+    set.delete = value => {
+      seqMap.delete(value);
+      return origDelete(value);
+    };
+    set.clear = () => {
+      seqMap.clear();
+      origClear();
+    };
+    return set;
+  };
+  store.touchRevision = 0;
+  store.touchedTurnSeq = turnSeq;
+  store.touchedItemSeq = itemSeq;
+  store.touchedFieldSeq = fieldSeq;
+  store.touchedTurns = wrap(turnSeq);
+  store.touchedItems = wrap(itemSeq);
+  store.touchedFields = wrap(fieldSeq);
+}
+
 export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadId = null } = {}) {
   const key = storeKey(scope, threadId);
   if (!key || !snapshot) return null;
@@ -199,7 +240,8 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
   const rawTurns = snapshot.turns instanceof Map
     ? [...snapshot.turns.values()]
     : (Array.isArray(snapshot.turns) ? snapshot.turns : []);
-  // 过滤前端 sentMessageDisplays 生成的虚拟轮次，防止污染真实轮次集合与 knownTurnCount。
+  // 过滤前端 sentMessageDisplays 生成的虚拟轮次，防止污染真实轮次集合与 knownTurnCount；
+  // 保持零拷贝 turn 引用以维持切换命中性能，由 events.js 与 live-ingest.js 在写入变更时写时复制隔离。
   let turnsMap = new Map(rawTurns.filter(t => !isVirtualSentTurn(t)).map(t => [t.id, t]));
   let historyCursor = snapshot.historyCursor ?? null;
   let view = snapshot.view !== undefined ? snapshot.view : (existing?.view || null);
@@ -298,12 +340,10 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     sideHistoryVersion: snapshot.sideHistoryVersion !== undefined ? snapshot.sideHistoryVersion : (existing?.sideHistoryVersion ?? null),
     ephemeral: typeof snapshot.ephemeral === "boolean" ? snapshot.ephemeral : existing?.ephemeral,
     partialItems: partialItemsSet,
-    touchedTurns: new Set(),
-    touchedItems: new Set(),
-    touchedFields: new Set(),
     view,
     touchedAt: Date.now()
   };
+  createTouchTracker(entry);
 
   stores.delete(key);
   stores.set(key, entry);

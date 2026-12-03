@@ -18,10 +18,13 @@ import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js"
 import { renderToolOutput } from "./tool-output.js";
 import { textContent, userDisplayContent, userMessageSkillOptions } from "./user-content.js";
 
-export function renderItem(item, previous, inActivity = false, running = false, itemKey = "") {
+export function renderItem(item, previous, inActivity = false, running = false, itemKey = "", ctx = null) {
+  const currentThreadId = ctx ? ctx.threadId : (typeof selectedId !== "undefined" ? selectedId : null);
+  const streamKey = ctx?.streamKeyPrefix ? `${ctx.streamKeyPrefix}${itemKey}` : itemKey;
+  const mdBase = ctx?.markdownOptions || null;
   if (item.type === "userMessage") {
     const node = previous || element("article", "message user-message");
-    const editing = editingMessage?.threadId === selectedId && editingMessage.messageId === item.id;
+    const editing = (!ctx || ctx.mode === "main") && editingMessage?.threadId === currentThreadId && editingMessage.messageId === item.id;
     node.className = `message user-message${editing ? " editing-message" : ""}`;
     if (editing && editingMessage.form && node.contains(editingMessage.form)) return node;
     const display = userDisplayContent(item);
@@ -33,7 +36,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       renderQuestionReplyPairs(bubble, display.questionReplies);
     } else {
       bubble.classList.add("markdown");
-      setMarkdown(bubble, display.text, item.remoteImages, { userMessage: true, ...userMessageSkillOptions(item), remoteVideos: item.remoteVideos });
+      setMarkdown(bubble, display.text, item.remoteImages, { ...(mdBase || {}), userMessage: true, ...userMessageSkillOptions(item, currentThreadId), remoteVideos: item.remoteVideos });
     }
     const attachments = $(".user-attachments", node) || element("div", "user-attachments");
     const previousImages = [...attachments.children], images = [];
@@ -79,16 +82,16 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     node.className = `message agent-message${inActivity || item.phase === "commentary" ? " commentary" : ""}`;
     const body = $(".markdown", node) || element("div", "markdown");
     // 经由 StreamTextPacer 获取展示层游标切片（绝不改写 item.text 真源），流式期开启增量分块与 0.35s 词元渐显。
-    const paced = itemKey && typeof syncStreamText === "function"
-      ? syncStreamText(itemKey, textContent(item), { running }) : { text: textContent(item), streaming: running };
-    setMarkdown(body, paced.text, item.remoteImages, { remoteVideos: item.remoteVideos, streaming: paced.streaming });
+    const paced = streamKey && typeof syncStreamText === "function"
+      ? syncStreamText(streamKey, textContent(item), { running }) : { text: textContent(item), streaming: running };
+    setMarkdown(body, paced.text, item.remoteImages, { ...(mdBase || {}), remoteVideos: item.remoteVideos, streaming: paced.streaming });
     reconcileChildren(node, [body]);
     return node;
   }
-  if (isSubagentItem(item)) return renderSubagentItem(item, previous, running);
+  if (isSubagentItem(item)) return renderSubagentItem(item, previous, running, ctx);
   const questionReplies = claudeQuestionReplies(item);
   if (questionReplies) return renderClaudeQuestionReply(questionReplies, previous, item.source);
-  if (transcriptEventTypes.has(item.type)) return renderTranscriptEvent(item, previous);
+  if (transcriptEventTypes.has(item.type)) return renderTranscriptEvent(item, previous, ctx);
   const reconnect = item.type === "error" && typeof item.message === "string"
     ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i) : null;
   if (reconnect) {
@@ -231,7 +234,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       details.replaceChildren(summary);
     }
   }
-  const outputOptions = { streaming: active, streamKey: itemKey };
+  const outputOptions = { streaming: active, streamKey, ...(mdBase ? { markdownOptions: mdBase } : {}) };
   details._toolOutputItem = item;
   details._toolOutputOptions = outputOptions;
   details.ontoggle = () => {

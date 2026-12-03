@@ -38,7 +38,7 @@ function claudeEventText(item) {
   }
   return { label: `Claude 提示：${clip(text, 120)}`, description: text || "原生提示没有内容。" };
 }
-export function renderTranscriptEvent(item, previous) {
+export function renderTranscriptEvent(item, previous, ctx = null) {
   const node = previous || element("div");
   const compaction = item.type === "contextCompaction";
   const view = compaction && item.id && node.compactionView?.id === item.id ? node.compactionView : null;
@@ -71,7 +71,7 @@ export function renderTranscriptEvent(item, previous) {
       : item.outcome === "noop" ? "原生会话确认当前历史无需压缩。"
       : status === "unknown" ? "尚未确认压缩结果，请重新读取原生状态；不会自动重发压缩请求。"
       : compacting && item.phase === "stopping" ? "已请求停止压缩，等待原生执行结束。"
-      : compacting ? `正在缩短较早的会话上下文。${compactionQueueSendReason()
+      : compacting ? `正在缩短较早的会话上下文。${compactionQueueSendReason(ctx?.threadId)
         || "可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行。"}`
       : ended ? "已缩短较早的会话上下文，以便继续处理后续消息。"
       : "尚未收到明确的压缩完成状态，请以原生会话为准。";

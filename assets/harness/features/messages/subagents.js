@@ -132,10 +132,11 @@ export function createSubagentIcon(name) {
   icon.innerHTML = `<svg viewBox="0 0 20 20" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true" focusable="false">${identity.shape}</svg>`;
   return icon;
 }
-export function renderSubagentItem(item, previous, running = false) {
+export function renderSubagentItem(item, previous, running = false, ctx = null) {
   const node = previous || element("article");
+  const currentThreadId = ctx ? ctx.threadId : selectedId;
   const name = subagentName(item), presentation = subagentPresentation(item, running);
-  const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== selectedId);
+  const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== currentThreadId);
   const disabled = !subagentsEnabled();
   const nextClass = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}${disabled ? " subagent-item-disabled" : ""}`;
   if (node.className !== nextClass) node.className = nextClass;
@@ -152,7 +153,8 @@ export function renderSubagentItem(item, previous, running = false) {
   }
   if (presentation.active) node.setAttribute("role", "status"); else node.removeAttribute("role");
   if (disabled) node.setAttribute("aria-disabled", "true"); else node.removeAttribute("aria-disabled");
-  const canOpen = !disabled && !relatedSessionView && ids.length === 1, parentThreadId = selectedId;
+  // 同文档侧边/子智能体面板内不嵌套再打开子智能体，保持与独立关联页一致。
+  const canOpen = !disabled && !ctx && !relatedSessionView && ids.length === 1, parentThreadId = currentThreadId;
   node.onclick = canOpen ? () => void openRelatedThread(
     { id: ids[0], name, status: presentation.active ? "active" : presentation.state, running: presentation.active },
     "subagent",

@@ -6,6 +6,7 @@ import { confirmAction } from "../../ui/dialog.js";
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, reloadThread, resolvePending, selectThread, updateComposer } from "../../core/actions.js";
+import { getConversationPanesForThread } from "../../core/pane-registry.js";
 import { busy, connected, creating, selectedId, selectionToken, session, thread } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api } from "../api.js";
@@ -55,6 +56,12 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
       await selectCreatedThread(result.threadId).catch(error => notice(`命令已受理，会话读取失败：${error.message}`, true));
     else if (selectedId === result.threadId)
       await reloadThread().catch(error => notice(`命令已受理，状态读取失败：${error.message}`, true));
+    if (typeof getConversationPanesForThread === "function") {
+      for (const pane of getConversationPanesForThread(result.threadId)) {
+        pane.handleReceiptChanged?.();
+        void pane.reloadThread?.().catch(() => {});
+      }
+    }
     void loadSidebar(null, { fresh: true }).catch(() => {});
     updateComposer();
     return "succeeded";
@@ -129,6 +136,15 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     void loadSidebar(null, { fresh: true }).catch(error => notice(`目标提交已处理，但会话列表更新失败：${error.message}`, true));
   if (outcome === "succeeded" && selectedId === threadId)
     void reloadThread().catch(error => notice(`目标已创建，但会话同步失败：${error.message}`, true));
+  if (threadId && typeof getConversationPanesForThread === "function") {
+    for (const pane of getConversationPanesForThread(threadId)) {
+      if (outcome === "succeeded" && pane.state?.thread?.id === threadId && result.goal) {
+        pane.state.thread = { ...pane.state.thread, goal: result.goal };
+      }
+      pane.handleReceiptChanged?.();
+      if (outcome === "succeeded") void pane.reloadThread?.().catch(() => {});
+    }
+  }
   // 尚在处理时只读核对，不让每次轮询都弹出“请查回执”。
   if (outcome === "failed") notice(goalComposerReceiptMessage(updated, outcome), true);
   updateComposer();

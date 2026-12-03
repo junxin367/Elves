@@ -6,6 +6,7 @@ import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
+import { activeDateTimePicker } from "./ui/datetime.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
@@ -132,7 +133,7 @@ export function mountSessionTools(options) {
     endHostWidthDrag = () => {}
   } = options;
   const desktopMedia = window.matchMedia("(min-width:761px)");
-  const desktop = () => desktopMedia.matches && !isAndroidContainer() && !options.sidePanel;
+  const desktop = () => desktopMedia.matches && !isAndroidContainer();
   const contexts = new Map();
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
   const widthKey = "codexElvesWorkspacePanelWidth";
@@ -229,6 +230,12 @@ export function mountSessionTools(options) {
       const visible = desktop() && currentContext?.expanded === true;
       const tabs = currentContext?.tabs;
       if (!visible) closePanelPopup();
+      // 先通知即将隐藏的面板采集滚动锚点与可见状态（必须在 dock.hidden / record.view.hidden 设为 true 之前，
+      // 否则浏览器切 display:none 会立即把 scrollTop 归零导致非贴底阅读位置丢失）。
+      for (const context of contexts.values()) for (const record of context.tabs.values()) {
+        const selected = context === currentContext && record.key === context.active;
+        if (!(visible && selected)) record.renderer.setVisible?.(false);
+      }
       // 先在切换桌面面板可见性前释放非挂起的移动端列表整页，避免 unlockWorkspace 回写旧 inert 锁死桌面面板。
       if (desktop() && mobileSubagents && !mobileSubagents.isSuspended?.()) { mobileSubagents.dispose(); mobileSubagents = null; }
       dock.hidden = !visible; dock.inert = !visible;
@@ -247,7 +254,11 @@ export function mountSessionTools(options) {
         const selected = context === currentContext && record.key === context.active;
         record.tab.hidden = context !== currentContext;
         record.view.hidden = !selected; record.view.inert = !selected;
-        record.renderer.setVisible?.(visible && selected);
+      }
+      // 待节点解除 hidden 后再通知目标面板恢复可见，确保布局与滚动锚点测量有效。
+      for (const context of contexts.values()) for (const record of context.tabs.values()) {
+        const selected = context === currentContext && record.key === context.active;
+        if (visible && selected) record.renderer.setVisible?.(true);
       }
       displayedContext = currentContext;
       if (visible) { mobile?.hide(); resize(); tablist.scrollLeft = currentContext.scrollLeft; }
@@ -343,10 +354,23 @@ export function mountSessionTools(options) {
   function clearContexts() {
     closePanelPopup();
     finishDrag(false);
-    for (const context of contexts.values())
-      for (const key of [...context.tabs.keys()]) closeTab(key, false, context);
+    // 批量清空全部上下文时直接销毁并移除节点，禁止逐个走 closeTab -> selectTab，
+    // 避免销毁过程中间把隐藏标签瞬时切为 setVisible(true) 触发多余拉取与租约续期。
+    const closed = [];
+    for (const context of contexts.values()) {
+      context.active = null;
+      context.expanded = false;
+      for (const record of context.tabs.values()) {
+        record.renderer.dispose();
+        record.tab.remove();
+        record.view.remove();
+        closed.push(record);
+      }
+      context.tabs.clear();
+    }
     contexts.clear(); currentContext = null;
     syncLayout();
+    for (const record of closed) record.item.onClose?.();
   }
   function updateContext() {
     if (disposed) return;
@@ -363,7 +387,7 @@ export function mountSessionTools(options) {
       closePanelPopup();
       mobileTasks?.dispose();mobileTasks=null;
       // 手机端保留列表整页的两种合法过渡：
-      // 1) 挂起进入所属子智能体只读详情（H1 -> H2，或拉宽期间仍停留在只读详情）；
+      // 1) 挂起进入所属只读子智能体详情整页（H1 -> H2）；
       // 2) 非桌面端经捕获期 popstate 恢复回所属父会话列表整页（H2 -> H1，注意 Claude/AGY 切回瞬间 thread 可能暂为 null，不在此处按 subagentsEnabled 误杀）。
       // 若绕过 popstate 直接回主会话，isSuspended() 仍为 true，会落入销毁分支防止泄漏。
       const keepMobileSubagents = Boolean(
@@ -376,6 +400,7 @@ export function mountSessionTools(options) {
             && !mobileSubagents.isSuspended?.()
             && !value.relatedViewKind
             && !value.creating
+            && value.threadId
             && value.threadId === mobileSubagents.parentThreadId)
         )
       );
@@ -390,7 +415,6 @@ export function mountSessionTools(options) {
       syncLayout();
     } else {
       currentContext.value = value;
-      // 同上下文下若挂起中的列表页已不再处于关联详情态（如绕过 popstate 返回主会话），释放防泄漏。
       if (mobileSubagents?.isSuspended?.() && !value.relatedViewKind) {
         mobileSubagents.dispose();
         mobileSubagents = null;
@@ -428,9 +452,8 @@ export function mountSessionTools(options) {
     const taskPage = ["records","task","launcher"].includes(item.kind);
     const subagentsPage = item.kind === "subagents";
     // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮；
-    // 原“任务记录”统一改名为“后台任务”，避免理解歧义（同步 task-views.js 与 session-menu.js）。
-    const label = subagentsPage ? "子智能体"
-      : taskPage ? ({records:"后台任务",task:"任务详情",launcher:"新标签页"})[item.kind]
+    // 原“任务记录”统一改名为“后台任务”，并新增“子智能体”列表标签页。
+    const label = subagentsPage ? "子智能体" : taskPage ? ({records:"后台任务",task:"任务详情",launcher:"新标签页"})[item.kind]
       : side ? item.title : item.kind === "changes" ? "变更" : item.kind === "files" ? "打开文件"
       : `${displayWorkspaceName((item.path || item.file.path).split(/[\\/]/).at(-1))}${item.kind === "change" ? " · 变更" : ""}`;
     let title = item.kind === "change" ? `${sections.find(([name]) => name === item.file.section)?.[1] || "变更"}：${displayedPath(item.file)}`
@@ -446,7 +469,7 @@ export function mountSessionTools(options) {
     button.setAttribute("aria-controls", id);
     const symbol = node("span", "workspace-reader-tab-icon");
     symbol.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${
-      subagentsPage ? '<circle cx="10" cy="4.2" r="2.1"/><circle cx="5" cy="15.2" r="2.1"/><circle cx="15" cy="15.2" r="2.1"/><path d="M10 6.3V10M10 10H7.2A2.2 2.2 0 0 0 5 12.2v.9M10 10h2.8a2.2 2.2 0 0 1 2.2 2.2v.9"/>'
+      item.kind === "subagents" ? '<circle cx="10" cy="4.2" r="2.1"/><circle cx="5" cy="15" r="2.1"/><circle cx="15" cy="15" r="2.1"/><path d="M10 6.3V10M10 10H7A2 2 0 0 0 5 12v.9M10 10h3a2 2 0 0 1 2 2v.9"/>'
         : item.kind === "records" ? '<circle cx="10" cy="10" r="7"/><path d="M10 5v5l3 2"/>'
         : item.kind === "task" ? '<rect x="2" y="3" width="16" height="14" rx="2"/><path d="m5 7 3 3-3 3m6 0h3"/>'
         : item.kind === "launcher" ? '<path d="M5 10h10M10 5v10"/>'
@@ -464,8 +487,8 @@ export function mountSessionTools(options) {
     let presentation = sessionStatusPresentation(item);
     let scheduledSummary = item.scheduledMessageSummary, scheduledRevision = item.scheduledMessageRevision ?? -1;
     const observedStates = new Map([["related", JSON.stringify(presentation)]]);
-    const observedTitles = new Map([["iframe", title], ["related", title]]);
-    const updateThreadState = (state, source = "iframe") => {
+    const observedTitles = new Map([["pane", title], ["related", title]]);
+    const updateThreadState = (state, source = "pane") => {
       const previous = JSON.stringify([presentation, threadRunning, threadUnread, scheduledSummary, scheduledRevision]);
       if (typeof state.running === "boolean") threadRunning = state.running;
       if (typeof state.unread === "boolean") threadUnread = state.unread;
@@ -481,7 +504,7 @@ export function mountSessionTools(options) {
         next = sessionStatusPresentation({ scheduledMessageSummary: scheduledSummary });
       if (next) {
         const signature = JSON.stringify(next);
-        // 目录重复返回旧状态时不覆盖 iframe 新状态；新读取还会由菜单的请求代次校验保护。
+        // 目录重复返回旧状态时不覆盖同文档侧边面板的新状态；新读取还会由菜单的请求代次校验保护。
         if (observedStates.get(source) !== signature) {
           observedStates.set(source, signature); presentation = next;
         }
@@ -509,7 +532,8 @@ export function mountSessionTools(options) {
     view.id = id; view.setAttribute("role", "tabpanel"); view.setAttribute("aria-labelledby", button.id);
     if (replaced) tablist.insertBefore(tab,replaced.tab); else tablist.append(tab);
     views.append(view);
-    const retainsTab = () => !disposed && tabs.get(key) === record && contexts.get(context.key) === context
+    let record = null;
+    const retainsTab = () => !disposed && !!record && tabs.get(key) === record && contexts.get(context.key) === context
       && authorizationKey === authorizationIdentity();
     const ownsTab = () => retainsTab() && currentContext === context && context.key === identity();
     // 用户要求 PC 中键点击关闭标签；按下时阻止浏览器自动滚屏，松开后复用正常关闭，不关闭服务端会话。
@@ -587,37 +611,41 @@ export function mountSessionTools(options) {
         : item.sourceThreadId ? { ...context.value, threadId: item.sourceThreadId, creating: false, projectId: null }
         : context.value };
     // 每个标签保留自己的阅读 DOM、滚动和请求；详情不重复写变更列表的持久缓存。
-    // 用户要求子会话参照侧边会话在右侧标签显示，复用独立 iframe 和保留状态；子智能体仍由原生元数据约束为只读。
-    const renderer = threadTab ? mountWorkspaceSideThread(view, item, () => {
-      // 仅可写侧边 iframe 的快捷键可从当前主会话创建；子智能体复用标签不能获得新建会话写入能力。
-      if (item.kind === "side" && ownsTab() && desktop() && context.active === key) options.createSideThread?.();
-    }, state => {
-      if (!retainsTab()) return;
-      // 用户要求侧边确认关闭后移除对应标签；后台标签也释放，保留其他会话、文件及当前焦点。
-      if (item.kind === "side" && state.closed === true) { closeTab(key, false, context); return; }
-      record.updateTitle(state.title, "iframe");
-      const changed = updateThreadState(state);
-      if (changed && item.kind === "side") options.onSideThreadState?.(item.threadId, {
-        displayStatus: presentation, running: threadRunning, hasUnreadTurn: threadUnread,
-        ...(scheduledRevision >= 0 ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision } : {})
-      });
-    }, (trigger, resource) => {
-      if (!ownsTab() || !desktop() || context.active !== key) return;
-      return resource.kind === "video"
-        ? options.openVideoPreview?.(trigger, resource.source, resource.poster, resource.name)
-        : options.openImagePreview?.(trigger, {
-          originalImageSource: resource.source,
-          alt: resource.name,
-          isDiagram: resource.diagram === true
-        });
-    }, (path, line) => {
-      // 用户要求侧边正文文件打开在外层同级标签，保留原 iframe、输入草稿和阅读位置。
-      if (ownsTab() && desktop() && context.active === key)
-        openTab({ kind: "file", path, line, sourceThreadId: item.threadId });
-    }, threadId => {
-      // 隐藏标签的 iframe 也会确认已读，只要标签还保留就同步外层菜单和侧栏。
-      if (retainsTab()) options.onSideThreadRead?.(threadId);
-    })
+    // 用户要求统一同文档多实例架构：PC 右侧子智能体与可写侧边会话统一挂载同文档 ConversationPane（零 iframe 冷启动、共享 WS 与 live-store）。
+    const renderer = threadTab
+      ? typeof options.mountConversationPane === "function"
+        ? options.mountConversationPane({
+          container: view,
+          mode: item.kind,
+          threadId: item.threadId,
+          parentThreadId: context.value.threadId || null,
+          initialTitle: item.title,
+          initialState: item,
+          callbacks: {
+            onStateChange: state => {
+              if (!retainsTab()) return;
+              if (state.displayStatus !== undefined && normalizeSessionStatus(state.displayStatus) === null) return;
+              // 用户要求侧边或子智能体确认关闭/删除后移除对应标签；后台标签也释放，保留其他会话、文件及当前焦点。
+              if (threadTab && state.closed === true) { closeTab(key, false, context); return; }
+              if (item.kind === "side") record.updateTitle(state.title, "pane");
+              const changed = updateThreadState(state);
+              if (changed && item.kind === "side") options.onSideThreadState?.(item.threadId, {
+                displayStatus: presentation, running: threadRunning, hasUnreadTurn: threadUnread,
+                ...(scheduledRevision >= 0 ? { scheduledMessageSummary: scheduledSummary, scheduledMessageRevision: scheduledRevision } : {})
+              });
+            },
+            onOpenFile: (path, line) => {
+              // 用户要求侧边正文文件打开在外层同级标签，保留原侧边面板、输入草稿和阅读位置。
+              if (ownsTab() && desktop() && context.active === key)
+                openTab({ kind: "file", path, line, sourceThreadId: item.threadId });
+            },
+            onThreadRead: threadId => {
+              // 隐藏标签或可见侧边面板确认已读后，只要标签还保留就同步外层菜单和侧栏。
+              if (retainsTab() && item.kind === "side") options.onSideThreadRead?.(threadId);
+            }
+          }
+        })
+        : { open() {}, updateTitle() {}, focusComposer() {}, setVisible() {}, dispose() {} }
       : item.kind === "side-creation" ? mountWorkspaceSideCreation(view)
       : item.kind === "launcher" ? mountTaskLauncher(view,rendererOptions.getContext,kind=>{
         if (!ownsTab() || context.active!==key) return;
@@ -638,7 +666,7 @@ export function mountSessionTools(options) {
       : item.kind === "changes" || item.kind === "change"
       ? mountSessionToolPages({ ...rendererOptions, cache: item.kind === "changes" ? options.cache : null })
       : mountSessionFiles(rendererOptions);
-    const record = { key, item, tab, button, view, renderer, openContextMenu: openTabContextMenu,
+    record = { key, item, tab, button, view, renderer, openContextMenu: openTabContextMenu,
       updateState(value, source = "related") {
         if (item.kind === "side" && retainsTab())
           updateThreadState({ ...value, displayStatus: sessionStatusPresentation(value) }, source);
@@ -648,12 +676,12 @@ export function mountSessionTools(options) {
         const next = value.trim();
         if (!next || Array.from(next).length > 200) return false;
         if (observedTitles.has(source)) {
-          // 只同步该来源自身变化的名称；重复的 iframe 状态或菜单缓存不能回退另一来源已确认的新名称。
+          // 只同步该来源自身变化的名称；重复的面板状态或菜单缓存不能回退另一来源已确认的新名称。
           if (observedTitles.get(source) === next) return false;
           observedTitles.set(source, next);
         }
         if (next === title) return false;
-        // 命名只更新原标签及其辅助说明，不重建 iframe，保留侧边草稿、阅读位置和执行/未读标记。
+        // 命名只更新原标签及其辅助说明，不重建同文档面板，保留侧边草稿、阅读位置和执行/未读标记。
         title = item.title = next; labelNode.textContent = next;
         remove.title = `关闭${next}`; remove.setAttribute("aria-label", remove.title);
         renderer.updateTitle?.(next);
@@ -747,15 +775,6 @@ export function mountSessionTools(options) {
   }
   function openFile(path, line) {
     if (disposed || typeof path !== "string" || !path) return;
-    if (options.sidePanel && window.parent !== window) {
-      const source = getContext();
-      if (document.hidden || document.documentElement.dataset.workspaceSidePanelVisible !== "true"
-          || typeof source?.threadId !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(source.threadId)) return;
-      // 用户要求左键及菜单“打开文件”交给外层标签栏，侧边页面不能被整页预览替换。
-      window.parent.postMessage({ type: "codex-elves-workspace-open-file", threadId: source.threadId, path,
-        ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}) }, new URL(window.location.href).origin);
-      return;
-    }
     updateContext();
     if (desktop()) openTab({ kind: "file", path, line });
     else {
@@ -860,8 +879,19 @@ export function mountSessionTools(options) {
       event.preventDefault(); event.stopPropagation(); closePopup(true);
       return;
     }
+    const activeRecord = currentContext?.tabs.get(currentContext.active);
+    // 优先经由宿主注入的单一 overlay-coordinator 仲裁当前面板及全局浮层（tooltip 10 -> popup 20 -> datetime 30 -> model 40 -> skill 45），
+    // 不再保留平行的 renderer.handleEscape 分支，同时遵守 root 模块不直接依赖 core/ 的分层边界。
+    if (typeof options.handleOverlayEscape === "function"
+        && options.handleOverlayEscape(event, { preferredOwnerPaneId: activeRecord?.renderer?.id || null })) {
+      event.stopPropagation();
+      return;
+    }
+    // 存在日期时间选择器或全局用量提示等外层浮层时，放行冒泡交由 global-input.js 先关闭浮层，不提前收起标签栏。
+    if ((typeof activeDateTimePicker !== "undefined" && activeDateTimePicker)
+        || document.querySelector?.(".context-usage-tooltip, #context-usage-tooltip, .claude-usage-tooltip, #claude-usage-tooltip")) return;
     // 用户取消会话标签的 Esc 收起；标签栏聚焦时也保持原页面，并阻止冒泡误操作主会话。
-    if (["side", "subagent"].includes(currentContext?.tabs.get(currentContext.active)?.item.kind)) {
+    if (["side", "subagent"].includes(activeRecord?.item.kind)) {
       event.stopPropagation();
       return;
     }
@@ -990,99 +1020,6 @@ function mountWorkspaceSideCreation(workspace) {
     },
     dispose() { status.remove(); }
   };
-}
-
-function mountWorkspaceSideThread(workspace, item, createSideThread, updateThreadState, openMediaPreview, openFile,
-  onThreadRead) {
-  // 每个侧边会话/子智能体使用独立页面上下文，隔离输入、选中会话、滚动和实时连接，不能借用主聊天的全局发送状态。
-  // 子智能体沿用原生读取返回的只读身份，不创建会话副本或开放发送。
-  // 专用入口仅允许同源嵌入，不修改普通首页的禁止嵌入策略；关闭标签只卸载页面，不关闭服务端会话。
-  const frame = node("iframe", "workspace-side-thread");
-  const address = new URL("/side-thread", window.location.href);
-  address.hash = new URLSearchParams({ thread: item.threadId }).toString();
-  frame.src = address.href; frame.title = item.title;
-  frame.referrerPolicy = "no-referrer";
-  let visible = false, mediaPreview = null, composerReady = false, focusPending = false;
-  const closePreview = () => { mediaPreview?.close(); mediaPreview = null; };
-  const cancelFocus = () => {
-    focusPending = false;
-    document.removeEventListener("pointerdown", cancelFocus, true);
-    document.removeEventListener("keydown", cancelFocus, true);
-  };
-  const transferFocus = () => {
-    if (!visible || !focusPending || !composerReady) return;
-    cancelFocus();
-    if (document.hidden || document.hasFocus?.() === false || document.querySelector("dialog[open]")) return;
-    frame.contentWindow?.postMessage({ type: "codex-elves-side-panel-focus", threadId: item.threadId }, address.origin);
-  };
-  const sync = () => frame.contentWindow?.postMessage({
-    type: "codex-elves-side-panel-visibility", visible,
-  }, address.origin);
-  const loaded = () => { composerReady = false; closePreview(); sync(); };
-  const onMessage = event => {
-    if (event.source !== frame.contentWindow || event.origin !== address.origin) return;
-    if (event.data?.type === "codex-elves-side-panel-state" && event.data.threadId === item.threadId
-        && typeof event.data.running === "boolean"
-        && (event.data.displayStatus === undefined || normalizeSessionStatus(event.data.displayStatus) !== null)
-        && (event.data.scheduledMessageRevision === undefined
-          || Number.isSafeInteger(event.data.scheduledMessageRevision) && event.data.scheduledMessageRevision >= 0)
-        && (event.data.unread === undefined || typeof event.data.unread === "boolean")
-        && (event.data.title === undefined || typeof event.data.title === "string")
-        && (event.data.closed === undefined || typeof event.data.closed === "boolean")) {
-      updateThreadState?.(event.data);
-      if (event.data.closed === true) return;
-      composerReady = event.data.composerReady === true;
-      transferFocus();
-    }
-    // 路径最多 32768 字符，与本模块其他文件路径字段的上限一致；行号只接受正整数。
-    // 此函数在模块层，拿不到 mountSessionTools 的 options；已读回调由调用处作为参数传入。
-    else if (event.data?.type === "codex-elves-side-thread-read"
-        && item.kind === "side" && event.data.threadId === item.threadId)
-      onThreadRead?.(item.threadId);
-    else if (visible && event.data?.type === "codex-elves-workspace-open-file"
-        && event.data.threadId === item.threadId && typeof event.data.path === "string"
-        && event.data.path.trim() && event.data.path.length <= 32768 && !event.data.path.includes("\0")
-        && (event.data.line === undefined || Number.isSafeInteger(event.data.line) && event.data.line > 0)) {
-      // 只接受同源、当前可见的来源 iframe；文件仍走原工作区授权及路径校验，不采信网页传入的其他会话身份。
-      openFile?.(event.data.path, event.data.line);
-    }
-    else if (visible && event.data?.type === "codex-elves-create-side-thread") createSideThread?.();
-    else if (visible && event.data?.type === "codex-elves-workspace-media-preview"
-        && ["image", "video"].includes(event.data.kind) && typeof event.data.source === "string"
-        && event.data.source.trim().length > 0
-        && typeof event.data.name === "string"
-        && (event.data.kind !== "video" || typeof event.data.poster === "string")) {
-      // 用户要求资源覆盖整页而非 iframe；同源、来源窗口及标签归属均核验，原预览器继续校验实际资源。
-      closePreview();
-      mediaPreview = openMediaPreview?.(frame, event.data) || null;
-    }
-  };
-  frame.addEventListener("load", loaded);
-  window.addEventListener("message", onMessage);
-  workspace.append(frame);
-  return {
-    open() {},
-    updateTitle(title) { frame.title = title; },
-    focusComposer() {
-      if (!visible || item.kind !== "side") return;
-      // 新 iframe 等输入框可写再转移焦点；等待期间用户在主页面继续操作即取消这一次请求。
-      focusPending = true;
-      document.addEventListener("pointerdown", cancelFocus, true);
-      document.addEventListener("keydown", cancelFocus, true);
-      transferFocus();
-    },
-    setVisible(value) {
-      if (visible === value) return;
-      visible = value;
-      if (!visible) { cancelFocus(); closePreview(); }
-      sync();
-    },
-    dispose() {
-      cancelFocus();
-      frame.removeEventListener("load", loaded); window.removeEventListener("message", onMessage); frame.remove();
-      // 切换会话/项目/授权或关闭来源标签时结束其整页预览，不让旧资源留在新会话之上。
-      closePreview();
-    } };
 }
 
 export function mountWorkspacePreview(options, target) {
@@ -1218,7 +1155,6 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   function liveActive() {
     return !disposed && authorized && opened && visible && online && !suspended && !document.hidden
       && globalThis.navigator?.onLine !== false
-      && document.documentElement?.dataset?.workspaceSidePanelVisible !== "false"
       && isAvailable() && !workspace.closest?.("[hidden],[inert]") && !!project;
   }
   function readingSelection(host = detailVisible ? detail : fileList) {
@@ -2496,17 +2432,15 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   window.addEventListener("offline", networkOffline);
   window.addEventListener("online", resumeLive);
   // 主导航隐藏整个工作区时也暂停；返回仍复用原标签，只补读当前可见页。
-  let ancestorVisible = !workspace.closest?.("[hidden],[inert]")
-    && document.documentElement?.dataset?.workspaceSidePanelVisible !== "false";
+  let ancestorVisible = !workspace.closest?.("[hidden],[inert]");
   const visibilityObserver = typeof MutationObserver === "function" ? new MutationObserver(() => {
-    const next = !workspace.closest?.("[hidden],[inert]")
-      && document.documentElement?.dataset?.workspaceSidePanelVisible !== "false";
+    const next = !workspace.closest?.("[hidden],[inert]");
     if (next === ancestorVisible) return;
     ancestorVisible = next;
     if (next) scheduleLive(0, true); else stopLive();
   }) : null;
   for (let parent = workspace; parent; parent = parent.parentElement)
-    visibilityObserver?.observe(parent, { attributes: true, attributeFilter: ["hidden", "inert", "data-workspace-side-panel-visible"] });
+    visibilityObserver?.observe(parent, { attributes: true, attributeFilter: ["hidden", "inert"] });
   if (!embedded) projectFiles = mountSessionFiles({
     workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText,
     request: transport, isAvailable, onFileContextMenu

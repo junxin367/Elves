@@ -509,8 +509,17 @@ export async function activatePromptOptimization() {
     setSelectedSkills(current.originalSkills.map(skill => ({ ...skill })));
     writePromptContent(prompt, current.originalText);
     promptOptimizations.delete(scope);
-    rememberDraft(); updateComposer(); prompt.focus({ preventScroll: true });
-    setPromptSelection(prompt, prompt.value.length); return;
+    rememberDraft(); updateComposer();
+    const doc = prompt?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    const activeEl = doc?.activeElement || null;
+    const mainRoot = prompt.closest?.("main.conversation, .composer-area") || prompt.form;
+    const canFocus = prompt.isConnected !== false && !prompt.disabled
+      && !prompt.closest?.("[hidden],[inert]") && !doc?.querySelector?.("dialog[open]")
+      && (!activeEl || activeEl === doc?.body || activeEl === doc?.documentElement || mainRoot?.contains?.(activeEl));
+    if (canFocus) {
+      prompt.focus({ preventScroll: true });
+      setPromptSelection(prompt, prompt.value.length);
+    } return;
   }
   const originalText = prompt.value;
   if (!originalText.trim()) { notice("请先输入要优化的提示词"); return; }
@@ -562,8 +571,17 @@ export async function activatePromptOptimization() {
       throw new Error(result?.message || "提示词优化失败，原输入未改动");
     writePromptContent(prompt, result.text);
     record.state = "optimized"; record.signature = promptOptimizationSignature();
-    rememberDraft(); updateComposer(); prompt.focus({ preventScroll: true });
-    setPromptSelection(prompt, prompt.value.length);
+    rememberDraft(); updateComposer();
+    const doc = prompt?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    const activeEl = doc?.activeElement || null;
+    const mainRoot = prompt.closest?.("main.conversation, .composer-area") || prompt.form;
+    const canFocus = prompt.isConnected !== false && !prompt.disabled
+      && !prompt.closest?.("[hidden],[inert]") && !doc?.querySelector?.("dialog[open]")
+      && (!activeEl || activeEl === doc?.body || activeEl === doc?.documentElement || mainRoot?.contains?.(activeEl));
+    if (canFocus) {
+      prompt.focus({ preventScroll: true });
+      setPromptSelection(prompt, prompt.value.length);
+    }
     notice(`提示词已优化，再次点击可恢复原文${result.totalTokens > 0 ? `。当前使用 ${tokenCount(result.totalTokens)} Token` : ""}`);
   } catch (error) {
     if (isCurrent()) {

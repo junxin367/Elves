@@ -4,6 +4,7 @@ import { clearComposerAttachments, composerAttachmentsLoading, setComposerAttach
 import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
+import { getConversationPanesForThread, getMainPaneRef } from "../../core/pane-registry.js";
 import { selectedId, session } from "../../core/state.js";
 import { recoveryStore, transcriptCache } from "../../core/stores.js";
 import {
@@ -71,6 +72,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); setEditingMessage(null);
   assignGoalEditPending(null);
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
+  if (typeof clearComposerAttachments === "function") clearComposerAttachments();
   if (typeof clearLiveThreadStores === "function") clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
@@ -199,20 +201,43 @@ export async function recoverFailedInput(record) {
   failedInputRecoveries.set(record.id, recovery);
   // 历史编辑失败保留修改文字，恢复入口说明附件边界；实际错误由编辑器显示，不再追加一条“请核对”通知。
   const isCurrent = draftKey() === key && !editingQueuedMessage && !editingMessage;
-  if (isCurrent && composerAttachmentsLoading()) return;
+  if (isCurrent && composerAttachmentsLoading()) {
+    if (typeof getConversationPanesForThread === "function") {
+      for (const pane of getConversationPanesForThread(key)) pane.handleReceiptChanged?.();
+    }
+    return;
+  }
   const existing = isCurrent ? snapshotDraft() : storedDraft(key);
-  if (!inputDraftEmpty(existing) && !matchingDraft(existing, record.payload)) return;
+  if (!inputDraftEmpty(existing) && !matchingDraft(existing, record.payload)) {
+    if (typeof getConversationPanesForThread === "function") {
+      for (const pane of getConversationPanesForThread(key)) pane.handleReceiptChanged?.();
+    }
+    return;
+  }
+  const sidePanes = typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(key) : [];
+  if (sidePanes.some(pane => pane.restoreDraftFromRecovery?.(record.payload, { dryRun: true }) === false)) {
+    for (const pane of sidePanes) pane.handleReceiptChanged?.();
+    return;
+  }
   if (record.action === "create" && !draft.permissionMode && typeof record.payload.permissionMode === "string")
     draft.permissionMode = record.payload.permissionMode;
   storeDraft(key, draft);
   if (isCurrent) { restoreDraft(key); resizeComposerInput(); }
-  if (recovery.sessionRecovery) return;
+  let skippedBySidePane = false;
+  for (const pane of sidePanes) {
+    if (pane.restoreDraftFromRecovery?.(record.payload) === false) skippedBySidePane = true;
+  }
+  if (skippedBySidePane || recovery.sessionRecovery) {
+    for (const pane of sidePanes) pane.handleReceiptChanged?.();
+    return;
+  }
   await persistInputDraft(key);
   await recoveryStore.remove(scope, "failed", record.id);
   if (scope === recoveryScope) failedInputRecoveries.delete(record.id);
+  for (const pane of sidePanes) pane.handleReceiptChanged?.();
 }
 export function restoreDraft(key) {
-  $("#prompt").value = drafts.get(key) || "";
+  (getMainPaneRef("prompt") || $("#prompt")).value = drafts.get(key) || "";
   setSelectedSkills((skillDrafts.get(key) || []).map(skill => ({ ...skill })));
   setSelectedGoal(goalDrafts.get(key) || null);
   setSelectedScheduledAt(scheduledAtDrafts.get(key) || null);
@@ -231,7 +256,7 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) 
   if (!editingQueuedMessage) return;
   // 连续压栈处于 starting 时，edit.backup 为避免 O(N^2) 膨胀不再重复拷贝前项附件，直接从 previousEdit 回显。
   const display = edit.state === "editing" ? edit : edit.previousEdit || edit.backup;
-  $("#prompt").value = display?.text || "";
+  (getMainPaneRef("prompt") || $("#prompt")).value = display?.text || "";
   setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
   setSelectedGoal(edit.state === "editing" || edit.previousEdit ? null : edit.backup.goalMode || null);
   setSelectedScheduledAt(edit.state === "editing" || edit.previousEdit ? null : edit.backup.scheduledAtMs || null);
@@ -265,7 +290,12 @@ export function clearSubmittedDraft(payload, current = true) {
   const currentDraft = current ? snapshotDraft() : null;
   if (matchingDraft(storedDraft(key), payload)) deleteDraft(key);
   if (currentDraft && matchingDraft(currentDraft, payload)) {
-    $("#prompt").value = ""; setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
+    (getMainPaneRef("prompt") || $("#prompt")).value = ""; setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
     clearComposerAttachments(); renderSelectedSkills();
+  }
+  if (payload?.threadId && typeof getConversationPanesForThread === "function") {
+    for (const pane of getConversationPanesForThread(payload.threadId)) {
+      pane.clearSubmittedInput?.(payload);
+    }
   }
 }

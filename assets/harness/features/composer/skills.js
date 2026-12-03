@@ -5,6 +5,7 @@ import { icon } from "../../ui/icons.js";
 import { createMenuEmpty, createMenuGroup, createMenuItem } from "../../ui/menu-parts.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadModels, scheduleMessages, updateComposer } from "../../core/actions.js";
+import { notifySidePanesSkillsUpdated } from "../../core/pane-registry.js";
 import {
   busy, connected, creating, pageLeaving, selectedId, selectionVersion, session, stopping, thread
 } from "../../core/state.js";
@@ -226,7 +227,7 @@ function applySkillCatalog(record, scope) {
   setAppliedSkillCatalog(record); setAppliedGlobalSkills(globalSkillChoices);
   setSkillRenderVersion(skillRenderVersion + 1); scheduleMessages();
 }
-async function readSkillCatalog(scope, payload, force) {
+async function readSkillCatalog(scope, payload, force, { paneScope = false } = {}) {
   const key = skillScopeKey(scope), owner = privateInputScope(session), revision = skillCatalogRevision;
   const isolatedBackend = ["claude", "antigravity"].includes(payload.backend) ? payload.backend : "";
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
@@ -251,24 +252,26 @@ async function readSkillCatalog(scope, payload, force) {
   if (!current()) return null;
   if (!force && skillCatalogUsable(scope)) {
     if (skillCatalogNeedsRefresh(scope) && Date.now() >= (skillCatalogRetryAt.get(key) || 0))
-      void refreshSkillCatalogRecord(scope, payload, true).catch(() => {});
+      void refreshSkillCatalogRecord(scope, payload, true, { paneScope }).catch(() => {});
     scheduleCatalogRefresh();
     return skillCatalogs.get(key);
   }
   return refreshSkillCatalogRecord(scope, payload, force
-    || !isolatedBackend && !!globalSkillsLoadedAt && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt }));
+    || !isolatedBackend && !!globalSkillsLoadedAt && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt }), { paneScope });
 }
-async function refreshSkillCatalogRecord(scope, payload, force) {
+async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = false } = {}) {
   const key = skillScopeKey(scope), owner = privateInputScope(session), revision = skillCatalogRevision;
   if (skillCatalogRequests.has(key)) return skillCatalogRequests.get(key);
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
-  // 切换至新项目/实例目录时中止已不再属于当前活跃上下文的旧 Skill 读取，释放 HTTP/1.1 连接槽位。
-  const activeContext = activeSkillCatalogContext();
-  const activeKey = activeContext ? skillScopeKey(activeContext.scope) : null;
-  for (const [otherKey, otherReq] of [...skillCatalogRequests.entries()]) {
-    if (otherKey !== key && otherKey !== activeKey) {
-      otherReq.controller?.abort();
-      skillCatalogRequests.delete(otherKey);
+  // 切换至新项目/实例目录时仅中止主会话不再活跃的旧读取；同文档多面板与主会话的在途 Skill 读取互不打断。
+  if (!paneScope) {
+    const activeContext = activeSkillCatalogContext();
+    const activeKey = activeContext ? skillScopeKey(activeContext.scope) : null;
+    for (const [otherKey, otherReq] of [...skillCatalogRequests.entries()]) {
+      if (otherKey !== key && otherKey !== activeKey && !otherReq.paneScope) {
+        otherReq.controller?.abort();
+        skillCatalogRequests.delete(otherKey);
+      }
     }
   }
   const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -325,9 +328,11 @@ async function refreshSkillCatalogRecord(scope, payload, force) {
       if ($("#skill-menu") && !$("#skill-menu").hidden && document.activeElement === $("#prompt"))
         renderSkillMenu();
     }
+    if (typeof notifySidePanesSkillsUpdated === "function") notifySidePanesSkillsUpdated(scope);
     return record;
   })();
   request.controller = controller;
+  request.paneScope = paneScope;
   skillCatalogRequests.set(key, request);
   try { return await request; }
   catch (error) {
@@ -368,6 +373,15 @@ export async function loadSkillChoices(scope, payload, { force = false } = {}) {
     }
   })();
   return loading.promise;
+}
+// 侧边面板与历史消息专用无副作用 Skill 目录加载：仅写入 skillCatalogs 并广播侧边面板，不改写主会话全局 skillChoices / skillScope / skillLoading。
+export async function loadPaneSkillChoices(scope, payload, { force = false } = {}) {
+  const owner = privateInputScope(session);
+  const record = await readSkillCatalog(scope, payload, force, { paneScope: true });
+  if (record && privateInputScope(session) === owner && typeof notifySidePanesSkillsUpdated === "function") {
+    notifySidePanesSkillsUpdated(scope);
+  }
+  return record;
 }
 function invalidateSkillCatalogs() {
   setSkillCatalogRevision(skillCatalogRevision + 1); skillCatalogRequests.clear();

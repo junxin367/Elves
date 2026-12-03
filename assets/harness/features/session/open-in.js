@@ -11,7 +11,6 @@ import { reloadThread } from "../../core/actions.js";
 import { api } from "../api.js";
 import { privateInputScope, threadReadOnlyApartFromOwnership } from "./capabilities.js";
 import { relatedSessionView } from "./related-state.js";
-import { workspaceSidePanel } from "./side-panel.js";
 import { currentThreadDisplay } from "./thread-cache.js";
 
 // 用户要求补齐 IDEA、WSL 和 PowerShell；ID 须与独立服务 open_in.rs 的 TARGETS 同步，不能在前端再次过滤掉已支持应用。
@@ -51,7 +50,7 @@ export function clientOpenInContext() {
   // 用户要求会话被其他应用占用并不影响 Open in：占用只让输入区只读，这里不能因此隐藏入口（WSL 项在点击时再按占用状态处理）。
   if (typeof window.__TAURI__?.core?.invoke !== "function" || pageLeaving || creating || !selectedId
       || !workspaceOpenInAvailable() || threadReadOnlyApartFromOwnership()
-      || relatedSessionView || workspaceSidePanel) return null;
+      || relatedSessionView) return null;
   const active = selectedOpenInThread(selectedId);
   if (!active || active.viewKind === "subagent"
       || active.readOnly === true && active.externalWriter !== true) return null;

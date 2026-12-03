@@ -22,7 +22,7 @@ export function receiptResultState(receipt) {
   if (receipt?.result?.outcomeUnknown === true || receipt?.state === "failed" && receipt.result?.ok === true) return "unknown";
   return ["pending", "unknown", "failed", "completed"].includes(receipt?.state) ? receipt.state : "unknown";
 }
-export async function api(path, body, id, signal, { resourcePriority = "foreground", onChannelLatency = null, recoveryProbe = false } = {}) {
+export async function api(path, body, id, signal, { resourcePriority = "foreground", onChannelLatency = null, recoveryProbe = false, isSidePanel = false } = {}) {
   if (path.startsWith("/api/action/") && body?.threadId
       && threadActionReadOnly(path.slice("/api/action/".length), body.threadId))
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
@@ -107,7 +107,6 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const wsReadEligible = Boolean(wsReadAction);
     const priority = typeof classifyApiPriority === "function"
       ? classifyApiPriority(path, { resourcePriority }) : 0;
-    const isSidePanel = globalThis.location?.pathname === "/side-thread";
     const buildRemoteError = (status, payloadResult, contentType = "application/json") => Object.assign(
       new Error(typeof payloadResult?.message === "string" && payloadResult.message || `HTTP ${status}`), {
         code: status,

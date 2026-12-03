@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import { findUndeclaredNames, loadTypeScript } from "./harness-undeclared-names.mjs";
+import { findDuplicateObjectKeys, findUndeclaredNames, loadTypeScript } from "./harness-undeclared-names.mjs";
 
 const ts = loadTypeScript(resolve(import.meta.dirname, "../apps/elves-management/package.json"));
 
@@ -57,4 +57,10 @@ test("typeof 探测不计入，浏览器与 Service Worker 全局不误报", { s
     ].join("\n"),
     "sw.js": "self.addEventListener('fetch', event => { event.respondWith(caches.match(event.request)); self.clients.claim(); });\n"
   }), []);
+});
+
+test("对象字面量重复属性键（TS1117）被静态捕获", { skip: !ts }, () => {
+  const sources = new Map([["/virtual/dup.js", "export const pane = { syncLiveStore: 1, other: 2, syncLiveStore: 3 };\n"]]);
+  const dupes = findDuplicateObjectKeys(ts, sources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
+  assert.deepEqual(dupes, ["dup.js:1:syncLiveStore"]);
 });

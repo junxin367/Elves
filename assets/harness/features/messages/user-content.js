@@ -1,15 +1,16 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
-import { loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
+import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { connected, selectedId, session, thread } from "../../core/state.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
-  messageSkillLoadScope, setMessageSkillLoadScope, skillChoices, skillScope
+  globalSkillChoices, messageSkillLoadScope, setMessageSkillLoadScope, skillCatalogUsable,
+  skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "../composer/skill-catalog.js";
 import {
   followMessages, historyError, historyInitialized, messageVersion, transcriptChecking
 } from "../conversation/history-state.js";
-import { isAntigravity, isClaude, threadActionReadOnly } from "../session/capabilities.js";
+import { isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
@@ -118,9 +119,28 @@ export function userMessageHasSkills(item) {
   return !display.questionReplies && ((item.content || []).some(part => part.type === "skill")
     || /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text));
 }
-export function userMessageSkillOptions(item) {
+const paneSkillLoadScopes = new Set();
+export function userMessageSkillOptions(item, threadId = selectedId) {
   if (!userMessageHasSkills(item)) return {};
-  const catalog = skillScope === `thread:${selectedId}` ? skillChoices : [];
+  const scope = `thread:${threadId}`;
+  let catalog = [];
+  if (skillScope === scope) {
+    catalog = skillChoices;
+  } else if (typeof skillCatalogs !== "undefined") {
+    const key = typeof skillScopeKey === "function" ? skillScopeKey(scope) : scope;
+    const record = skillCatalogs.get(key);
+    if (record && Array.isArray(record.data)) {
+      if (["claude", "antigravity"].includes(record.backend)) {
+        catalog = record.data;
+      } else {
+        const globals = typeof globalSkillChoices !== "undefined" && Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
+        const allowedGlobals = Array.isArray(record.globalPaths) ? new Set(record.globalPaths) : null;
+        catalog = [...(allowedGlobals ? globals.filter(skill => allowedGlobals.has(skill.path)) : globals), ...record.data];
+      }
+    } else if (typeof globalSkillChoices !== "undefined" && Array.isArray(globalSkillChoices)) {
+      catalog = globalSkillChoices;
+    }
+  }
   const byPath = new Map();
   for (const skill of catalog) {
     const path = messageSkillPath(skill?.path);
@@ -157,23 +177,72 @@ export function userMessageSkillOptions(item) {
     }
   };
 }
-export function loadMessageSkillChoices(items) {
+export function loadMessageSkillChoices(items, options = null) {
+  const customThreadId = options?.threadId || null;
+  const targetId = customThreadId || selectedId;
   // 历史中的 $标记属于 Codex；Claude 与 Antigravity 原生 /Skill 文本不能借此读取或污染 Codex 的全局目录。
-  if (isClaude() || isAntigravity() || !session || !selectedId || !items.some(userMessageHasSkills)) return;
-  const scope = `thread:${selectedId}`;
+  const backend = options?.backend || null;
+  const nonCodex = backend ? ["claude", "antigravity"].includes(backend) : (isClaude() || isAntigravity());
+  if (nonCodex || !session || !targetId || !items.some(userMessageHasSkills)) return;
+  const scope = `thread:${targetId}`;
+  if (customThreadId) {
+    const hasCache = skillScope === scope
+      || (typeof skillCatalogUsable === "function" && skillCatalogUsable(scope))
+      || (typeof skillCatalogs !== "undefined" && typeof skillScopeKey === "function" && skillCatalogs.has(skillScopeKey(scope)));
+    const authScope = typeof privateInputScope === "function" ? privateInputScope(session) : "";
+    const loadKey = `${authScope}:${scope}`;
+    if (hasCache || paneSkillLoadScopes.has(loadKey)) return;
+    paneSkillLoadScopes.add(loadKey);
+    const loader = typeof loadPaneSkillChoices === "function" ? loadPaneSkillChoices : loadSkillChoices;
+    void loader(scope, { threadId: targetId }).catch(() => { paneSkillLoadScopes.delete(loadKey); });
+    return;
+  }
   if (skillScope === scope || messageSkillLoadScope === scope) return;
   setMessageSkillLoadScope(scope);
   // 目录只用于历史显示名与旧消息的精确匹配；失败不阻塞记录，也不循环重试。
   void loadSkillChoices(scope, { threadId: selectedId }).catch(() => {});
 }
-export async function markVisibleThreadRead(id = selectedId, { opened = false } = {}) {
+export async function markVisibleThreadRead(id = selectedId, { opened = false, pane = null } = {}) {
   // 用户要求显式进入会话后立即提交已读；opened 只由正文初始化完成的导航路径传入，
   // 绕过 followMessages，避免恢复旧阅读位置时点击会话仍残留蓝点。
   const explicitOpen = opened === true;
+  if (pane) {
+    if (pane.disposed || !pane.visible || document.hidden || !connected) return;
+    const paneThread = pane.state?.thread;
+    if (!id || id !== pane.threadId || paneThread?.id !== id || threadActionReadOnly("markRead", id)
+        || !explicitOpen && (!pane.state.historyInitialized || pane.state.historyError || pane.state.transcriptChecking)
+        || threadDeletionLocked(id) || threadDeleted(id)
+        || !explicitOpen && !pane.state.followMessages) return;
+    if (readMarkRequests.has(id)) return readMarkRequests.get(id);
+    const deviceId = session?.device?.id, readVersion = pane.state.messageVersion;
+    sidebarReadRefreshSuppressions.add(id);
+    setTimeout(() => sidebarReadRefreshSuppressions.delete(id), 5_000);
+    const request = (async () => {
+      try {
+        await mutate("markRead", { threadId: id });
+      } catch (error) {
+        sidebarReadRefreshSuppressions.delete(id);
+        throw error;
+      }
+      if (session?.device?.id !== deviceId) return;
+      const hadThreadUnread = pane.state?.thread?.id === id && pane.state.thread.hasUnreadTurn === true;
+      if (!pane.disposed && pane.threadId === id && pane.state?.thread?.id === id && readVersion === pane.state.messageVersion)
+        pane.state.thread.hasUnreadTurn = false;
+      sessionMenu?.markSideThreadRead(id);
+      const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
+      syncSideThreadUnread();
+      if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();
+      pane.callbacks?.onThreadRead?.(id);
+      pane.syncTabState?.(true);
+    })();
+    readMarkRequests.set(id, request);
+    try { await request; }
+    finally { if (readMarkRequests.get(id) === request) readMarkRequests.delete(id); }
+    return;
+  }
   if (!id || id !== selectedId || thread?.id !== id || threadActionReadOnly("markRead", id) || !connected
       || !explicitOpen && (!historyInitialized || historyError || transcriptChecking)
       || threadDeletionLocked(id) || threadDeleted(id) || document.hidden
-      || document.documentElement?.dataset?.workspaceSidePanelVisible === "false"
       || !explicitOpen && !followMessages) return;
   if (readMarkRequests.has(id)) return readMarkRequests.get(id);
   const deviceId = session.device.id, readVersion = messageVersion;
@@ -193,16 +262,9 @@ export async function markVisibleThreadRead(id = selectedId, { opened = false } 
     sessionMenu?.markSideThreadRead(id);
     const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
     syncSideThreadUnread();
-    // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读（或侧边嵌入页同步外层）时重绘侧栏。
-    if (sidebarUnreadChanged !== false || hadThreadUnread
-        || document.documentElement?.dataset?.workspaceSidePanel === "true")
+    // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。
+    if (sidebarUnreadChanged !== false || hadThreadUnread)
       renderSidebar();
-    // 侧边正文与外层标签分属独立页面；已读回执成功后强制通知 iframe 状态，
-    // 让外层标签和父会话菜单立即清除蓝点，不等待下一次列表刷新。
-    if (document.documentElement?.dataset?.workspaceSidePanel === "true"
-        && typeof window !== "undefined" && typeof window.dispatchEvent === "function"
-        && typeof CustomEvent === "function")
-      window.dispatchEvent(new CustomEvent("codex-elves-thread-read", { detail: { threadId: id } }));
   })();
   readMarkRequests.set(id, request);
   try { await request; }

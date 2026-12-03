@@ -2,6 +2,7 @@
 
 import { notice } from "../ui/notice.js";
 import { mutate, reloadThread, renderApprovals, renderSidebar } from "../core/actions.js";
+import { getConversationPanesForThread, notifySidePanesApprovalChanged } from "../core/pane-registry.js";
 import { connected, pageLeaving, selectedId, session, sidebar, thread } from "../core/state.js";
 import { randomId } from "../core/util.js";
 import { api, operationErrorState, receiptResultState } from "./api.js";
@@ -68,6 +69,14 @@ export function applyBlockingRequestsSnapshot(id, requests, snapshot = null, { r
     }
     if (render) renderApprovals();
   } else if (render) renderSidebar();
+  if (typeof getConversationPanesForThread === "function") {
+    for (const pane of getConversationPanesForThread(id)) {
+      if (pane?.state?.thread?.id === id && !pane.state.threadMissing && !pane.state.threadMissingChecking) {
+        replaceRequestSnapshot(pane.state.thread, state);
+      }
+    }
+  }
+  if (render && typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(id);
   return true;
 }
 export function mergeBlockingRequestsRead(id, latest, readVersion) {
@@ -76,10 +85,22 @@ export function mergeBlockingRequestsRead(id, latest, readVersion) {
   if (state.requests) replaceRequestSnapshot(latest, state);
   else if (readVersion !== state.generation) replaceBlockingRequests(latest, []);
 }
+export function syncAsyncQuestionsInBlockingState(id, requests) {
+  if (typeof id !== "string" || !Array.isArray(requests)) return;
+  const state = blockingRequestState(id);
+  if (!Array.isArray(state.requests)) return;
+  const holder = { requests: state.requests };
+  replaceAsyncQuestions(holder, requests);
+  state.requests = holder.requests;
+}
 export function invalidateBlockingRequests(id, requestId, resolved = false) {
   const state = blockingRequestState(id);
   if (!state.requests && selectedId === id && thread?.id === id)
     state.requests = (thread.requests || []).filter(request => request.method !== "remote/requestUserInputAsync");
+  if (!state.requests && typeof getConversationPanesForThread === "function") {
+    const paneThread = getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread;
+    if (paneThread) state.requests = (paneThread.requests || []).filter(request => request.method !== "remote/requestUserInputAsync");
+  }
   ++state.generation;
   if (!resolved || !["string", "number"].includes(typeof requestId)) return;
   state.completed.add(JSON.stringify(requestId));
@@ -97,10 +118,20 @@ export function invalidateBlockingRequests(id, requestId, resolved = false) {
     }
     renderApprovals();
   } else renderSidebar();
+  if (state.requests && typeof getConversationPanesForThread === "function") {
+    for (const pane of getConversationPanesForThread(id)) {
+      if (pane?.state?.thread?.id === id && !pane.state.threadMissing && !pane.state.threadMissingChecking) {
+        replaceRequestSnapshot(pane.state.thread, state);
+      }
+    }
+  }
+  if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(id);
 }
-export async function submitBlockingRequest(requestThreadId, request, action, value, identity = blockingApprovalIdentity(requestThreadId, request)) {
-  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || thread?.id !== requestThreadId) return;
-  const current = (thread.requests || []).find(value => value.id === request.id && value.method === request.method);
+export async function submitBlockingRequest(requestThreadId, request, action, value,
+  identity = blockingApprovalIdentity(requestThreadId, request), options = null) {
+  const activeThread = options?.thread || thread;
+  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || activeThread?.id !== requestThreadId) return;
+  const current = (activeThread.requests || []).find(value => value.id === request.id && value.method === request.method);
   if (!current || blockingApprovalIdentity(requestThreadId, current) !== identity) return;
   const deviceId = session.device.id, key = approvalReplyKey(requestThreadId, request, deviceId);
   const state = blockingRequestState(requestThreadId), sourceVersion = state.sourceVersion, requestsReadVersion = state.generation;
@@ -108,8 +139,14 @@ export async function submitBlockingRequest(requestThreadId, request, action, va
   const record = { deviceId, threadId: requestThreadId, requestId: request.id, method: request.method,
     state: "submitting", time: Date.now() };
   const notice = (message, error = false) => receiptNotice({ deviceId, payload: { threadId: requestThreadId } }, message, error);
+  const refreshView = () => {
+    if (options?.onRefresh) options.onRefresh();
+    else { setApprovalSignature(null); renderApprovals(); }
+    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
+  };
+  const reloadView = () => options?.onReload ? options.onReload() : (selectedId === requestThreadId ? reloadThread() : Promise.resolve());
   approvalReplies.set(key, record);
-  setApprovalSignature(null); renderApprovals();
+  refreshView();
   try {
     const result = await mutate(action, { threadId: requestThreadId, requestId: request.id, method: request.method, ...value });
     if (session?.device.id !== deviceId || blockingRequestState(requestThreadId).sourceVersion !== sourceVersion) return;
@@ -120,7 +157,7 @@ export async function submitBlockingRequest(requestThreadId, request, action, va
     }
     if (approvalReplies.get(key) === record) record.state = result?.outcomeUnknown ? "unknown" : "pending";
     // 已明确接受的答复不会因为随后的只读刷新失败而退回“结果未知”。
-    if (!applied && selectedId === requestThreadId) await reloadThread().catch(() => {});
+    if (!applied) await reloadView().catch(() => {});
   } catch (error) {
     if (session?.device.id !== deviceId || blockingRequestState(requestThreadId).sourceVersion !== sourceVersion) return;
     if (approvalReplies.get(key) === record) {
@@ -130,15 +167,15 @@ export async function submitBlockingRequest(requestThreadId, request, action, va
     }
     // 明确拒绝只报原错误；仍在处理或确实未知由原卡片说明，避免再叠加一条回执通知。
     if (operationErrorState(error) === "failed") notice(error.message, true);
-    if (selectedId === requestThreadId) void reloadThread().catch(() => {});
+    void reloadView().catch(() => {});
   } finally {
-    if (session?.device.id === deviceId && selectedId === requestThreadId
+    if (session?.device.id === deviceId
         && blockingRequestState(requestThreadId).sourceVersion === sourceVersion) {
-      setApprovalSignature(null); renderApprovals();
+      refreshView();
     }
   }
 }
-async function applyQuestionReceipt(key, receipt) {
+async function applyQuestionReceipt(key, receipt, options = null) {
   const record = questionReplyReceipts.get(key);
   if (!record || record.deviceId !== session?.device.id || receipt?.requestId !== record.id
       || receipt.result?.threadId && receipt.result.threadId !== record.threadId
@@ -148,6 +185,25 @@ async function applyQuestionReceipt(key, receipt) {
   if (receipt.state === "completed" && receipt.result?.ok === true && !outcomeUnknown) {
     setQuestionReceipt(key, null); questionDrafts.delete(key);
     renderSidebar();
+    if (typeof blockingRequestState === "function") {
+      const blockingState = blockingRequestState(record.threadId);
+      if (Array.isArray(blockingState.requests)) {
+        blockingState.requests = blockingState.requests.filter(request =>
+          !(request?.method === "remote/requestUserInputAsync" && request.id === record.requestId));
+      }
+    }
+    if (typeof getConversationPanesForThread === "function") {
+      for (const pane of getConversationPanesForThread(record.threadId)) {
+        if (pane?.state?.thread?.id === record.threadId && Array.isArray(pane.state.thread.requests)) {
+          const remainingAsync = pane.state.thread.requests.filter(request =>
+            request.method === "remote/requestUserInputAsync" && request.id !== record.requestId);
+          replaceAsyncQuestions(pane.state.thread, remainingAsync);
+        }
+        if (!options?.onReload && !pane?.disposed && pane?.visible) {
+          void pane.reloadThread?.().catch(() => {});
+        }
+      }
+    }
     if (selectedId === record.threadId) {
       const requests = thread?.id === record.threadId ? thread.requests : notifiedQuestions;
       setQuestionVersion(questionVersion + 1);
@@ -156,15 +212,23 @@ async function applyQuestionReceipt(key, receipt) {
       if (thread?.id === record.threadId) replaceAsyncQuestions(thread, notifiedQuestions || []);
       setApprovalSignature(null); renderApprovals();
       await reloadThread();
+    } else if (options?.onReload) {
+      options.onRefresh?.();
+      await options.onReload().catch(() => {});
     }
+    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
     if (receipt.result?.skipped === true) notice("问题已跳过");
   } else if (receipt.state === "failed" && !outcomeUnknown) {
     setQuestionReceipt(key, null);
     setApprovalSignature(null); renderApprovals(); renderSidebar();
+    options?.onRefresh?.();
+    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
     throw Object.assign(new Error(receipt.result?.message || "回答提交失败"), { operationState: "failed" });
   } else {
     setQuestionReceipt(key, { ...record, state: receipt.state === "pending" && !outcomeUnknown ? "pending" : "unknown" });
     setApprovalSignature(null); renderApprovals();
+    options?.onRefresh?.();
+    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(record.threadId);
   }
 }
 export async function recoverQuestionReceipts() {
@@ -195,8 +259,10 @@ export async function recoverQuestionReceipts() {
   }
   await Promise.allSettled(checks);
 }
-export async function submitAsyncQuestion(requestThreadId, request, answers, { skip = false } = {}) {
-  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || thread?.id !== requestThreadId) return;
+export async function submitAsyncQuestion(requestThreadId, request, answers,
+  { skip = false, thread: targetThread = null, onRefresh = null, onReload = null } = {}) {
+  const activeThread = targetThread || thread;
+  if (!connected || threadReadOnly(requestThreadId) || !approvalsAllowed() || activeThread?.id !== requestThreadId) return;
   const key = JSON.stringify([session.device.id, requestThreadId, request.id]);
   if (questionReplyReceipts.has(key) || request.params?.submissionState) return;
   const record = { id: randomId(), deviceId: session.device.id, threadId: requestThreadId,
@@ -204,13 +270,18 @@ export async function submitAsyncQuestion(requestThreadId, request, answers, { s
   const notice = (message, error = false) => receiptNotice({ deviceId: record.deviceId, payload: { threadId: requestThreadId } }, message, error);
   try { setQuestionReceipt(key, record); }
   catch (error) { notice(error.message, true); return; }
-  setApprovalSignature(null); renderApprovals();
+  const refreshView = () => {
+    if (onRefresh) onRefresh();
+    else { setApprovalSignature(null); renderApprovals(); }
+    if (typeof notifySidePanesApprovalChanged === "function") notifySidePanesApprovalChanged(requestThreadId);
+  };
+  refreshView();
   try {
     const receipt = await api("/api/action/answer", {
       threadId: requestThreadId, requestId: request.id, method: request.method,
       response: skip ? { skip: true } : { answers }
     }, record.id);
-    await applyQuestionReceipt(key, receipt);
+    await applyQuestionReceipt(key, receipt, { onRefresh, onReload });
   } catch (error) {
     if (questionReplyReceipts.get(key)?.id === record.id) {
       const state = operationErrorState(error);
@@ -218,10 +289,12 @@ export async function submitAsyncQuestion(requestThreadId, request, answers, { s
       else setQuestionReceipt(key, { ...record, state });
     }
     if (operationErrorState(error) === "failed") notice(error.message, true);
-    if (error.code === 409 && selectedId === requestThreadId)
-      void reloadThread().catch(() => {});
+    if (error.code === 409) {
+      if (onReload) void onReload().catch(() => {});
+      else if (selectedId === requestThreadId) void reloadThread().catch(() => {});
+    }
   } finally {
-    setApprovalSignature(null); renderApprovals();
+    refreshView();
     void recoverQuestionReceipts();
   }
 }

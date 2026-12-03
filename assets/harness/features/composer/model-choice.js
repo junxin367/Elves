@@ -6,6 +6,7 @@ import {
   busy, connected, creating, nativeConnectionVersion, selectedId, selectionVersion, session,
   stopping
 } from "../../core/state.js";
+import { evaluateFastModePolicy, isFastModelSupported } from "./composer-rules.js";
 import { draftKey } from "./drafts.js";
 import { claudePendingSetting, modelContextKey, modelForId, modelIdentityMatches } from "./model-catalog.js";
 import { codexCreationDefaults, rememberedNewChatModel, rememberedNewChatSettings } from "./new-chat-settings.js";
@@ -86,27 +87,31 @@ export function updateRemoteFast() {
   const directoryReady = modelsScope === modelContextKey() && modelDefaults.fastModeOwner === context.owner
     && catalogUsable({ loadedAt: modelsLoadedAt });
   const availability = directoryReady ? modelDefaults.fastModeAvailability : null;
-  // 用户要求服务模式与注入的 GPT 名称判定一致，不再依赖 API 模型目录声明 Fast；
-  // requestModel 保留别名实际目标，不能因显示名像 GPT 就为 Claude 等模型开放。
-  const alias = Object.entries(modelDefaults.fastModelAliases || {})
-    .find(([name]) => name.trim().toLowerCase() === currentModelId().trim().toLowerCase());
-  const requestModel = (typeof alias?.[1] === "string" ? alias[1] : null)
-    ?? model?.requestModel ?? model?.request_model ?? model?.model ?? currentModelId();
-  const serviceModelSupported = typeof requestModel === "string"
-    && /^gpt-\d/i.test(requestModel.trim().split("/").at(-1) || "");
-  const modelSupported = serviceModelSupported;
+  // 复用 composer-rules.js 单一权威判定：requestModel 保留别名实际目标，不能因显示名像 GPT 就为 Claude 等模型开放。
+  const modelSupported = isFastModelSupported(currentModelId(), {
+    fastModelAliases: modelDefaults.fastModelAliases,
+    modelsList: models,
+    lookupModel: () => model
+  });
   // 用户要求选择不支持 Fast 的模型时隐藏按钮；沿用实际请求模型及目录能力判断，切回支持模型后恢复原偏好。
   control.hidden = !modelSupported;
   const preference = creating ? selectedDraftFast : currentThreadDisplay()?.fastMode;
-  const preferenceKnown = typeof preference === "boolean";
-  const supported = directoryReady && availability?.available === true && modelSupported && preferenceKnown;
-  // 服务已保存的 Fast 在管理员随后禁用时仍允许关闭，避免后续发送因旧偏好一直受阻；不能借此开启。
-  const canDisable = directoryReady && session.capabilities.serviceFastMode === true && preference === true;
-  const state = setRemoteFastState({ key, supported, canDisable, enabled: supported && preference,
-    reason: !directoryReady ? modelLoadError || "正在读取模型目录"
-      : !modelSupported ? "当前请求模型不是 GPT，不能开启 Fast"
-        : availability?.available !== true ? availability?.reason || "当前实例暂未提供 Fast 配置"
-          : !preferenceKnown ? "正在读取会话设置" : "" });
+  const policy = evaluateFastModePolicy({
+    modelSupported,
+    directoryReady,
+    availability,
+    preference,
+    serviceFastMode: session.capabilities.serviceFastMode === true,
+    modelLoadError
+  });
+  const { preferenceKnown, supported, canDisable } = policy;
+  const state = setRemoteFastState({
+    key,
+    supported,
+    canDisable,
+    enabled: policy.enabled,
+    reason: policy.reason
+  });
   const operation = context.preferenceKey && remoteFastWrites.get(context.preferenceKey);
   if (operation) { operation.key = key; setRemoteFastWriting(operation); }
   const writing = !!operation || remoteFastWriting?.key === key;

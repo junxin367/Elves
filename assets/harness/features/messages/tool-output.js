@@ -59,7 +59,7 @@ function scrollOutputWithFollow(output, streaming, update) {
   else output.scrollTop = prevTop;
 }
 
-export function renderToolOutput(details, item, { streaming = false, streamKey = "" } = {}) {
+export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null } = {}) {
   if (!details.open) {
     details.querySelector(":scope > .tool-body")?.remove();
     if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
@@ -90,11 +90,13 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     const paced = streamKey && typeof syncStreamText === "function"
       ? syncStreamText(streamKey, text, { running: streaming, seedIfNew: !existingBody }) : { text, streaming };
     const state = existingBody?._toolOutputState;
+    const mdBase = markdownOptions && typeof markdownOptions === "object" ? markdownOptions : null;
     if (state?.type === "reasoning") {
       state.visibleText = paced.text;
       state.streaming = paced.streaming;
+      state.markdownOptions = mdBase;
       scrollOutputWithFollow(state.output, paced.streaming, () => {
-        setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], { streaming: state.streaming });
+        setMarkdown(state.output, state.visibleText.slice(0, state.shown), [], { ...(state.markdownOptions || {}), streaming: state.streaming });
         state.more.hidden = state.shown >= state.visibleText.length;
       });
       return;
@@ -102,7 +104,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     existingBody?.remove();
     const body = element("div", "tool-body");
     const output = element("div", "tool-output reasoning-output markdown");
-    const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, more: null };
+    const newState = { type: "reasoning", output, shown: 20_000, visibleText: paced.text, streaming: paced.streaming, markdownOptions: mdBase, more: null };
     const more = createButton({
       label: "显示更多输出",
       accessibleLabel: "显示更多输出",
@@ -111,13 +113,13 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       size: "sm",
       onClick: () => {
         newState.shown += 20_000;
-        setMarkdown(output, newState.visibleText.slice(0, newState.shown), [], { streaming: newState.streaming });
+        setMarkdown(output, newState.visibleText.slice(0, newState.shown), [], { ...(newState.markdownOptions || {}), streaming: newState.streaming });
         more.hidden = newState.shown >= newState.visibleText.length;
       }
     });
     newState.more = more;
     body._toolOutputState = newState;
-    setMarkdown(output, paced.text.slice(0, newState.shown), [], { streaming: paced.streaming });
+    setMarkdown(output, paced.text.slice(0, newState.shown), [], { ...(mdBase || {}), streaming: paced.streaming });
     more.hidden = newState.shown >= paced.text.length;
     body.append(output, more);
     details.append(body);

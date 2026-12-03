@@ -3,6 +3,7 @@
 import { isAndroidContainer } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { getMainPaneRef } from "../../core/pane-registry.js";
 import { pageLeaving, selectedId, selectionVersion, session } from "../../core/state.js";
 import { isElvesClient } from "../main-navigation.js";
 import { goalComposerIcon, selectedSkills, setSelectedSkills } from "./skill-catalog.js";
@@ -25,6 +26,17 @@ export function skillVisibleName(skill) {
 const goalPromptTokenKey = "composer-goal";
 const scheduledPromptTokenKey = "composer-scheduled";
 const promptCanonicalText = new WeakMap();
+function promptEditorState(prompt) {
+  if (prompt?._editorState) return prompt._editorState;
+  return {
+    getSelectedSkills: () => selectedSkills,
+    setSelectedSkills: value => setSelectedSkills(value),
+    getSelectedGoal: () => selectedGoal,
+    setSelectedGoal: value => setSelectedGoal(value),
+    getSelectedScheduledAt: () => selectedScheduledAt,
+    setSelectedScheduledAt: value => setSelectedScheduledAt(value)
+  };
+}
 function promptTokenKey(node) {
   if (node.nodeType !== Node.ELEMENT_NODE) return null;
   if (node.classList.contains("inline-goal")) return goalPromptTokenKey;
@@ -61,14 +73,14 @@ export function promptDomText(prompt) {
   for (const child of prompt.childNodes) visit(child);
   return text;
 }
-export function promptPlainText(prompt = $("#prompt")) {
+export function promptPlainText(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   if (!prompt) return "";
   return promptCanonicalText.has(prompt) ? promptCanonicalText.get(prompt) : promptDomText(prompt);
 }
-export function forgetPromptCanonicalText(prompt = $("#prompt")) {
+export function forgetPromptCanonicalText(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   if (prompt) promptCanonicalText.delete(prompt);
 }
-export function restorePromptCanonicalContent(prompt = $("#prompt")) {
+export function restorePromptCanonicalContent(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   const canonicalText = promptCanonicalText.get(prompt);
   if (!prompt || canonicalText == null || promptDomText(prompt) === canonicalText) return;
   const selection = promptSelection(prompt);
@@ -95,7 +107,7 @@ export function promptBoundaryOffset(prompt, container, boundary) {
   range.setEnd(container, boundary);
   return promptDomText(range.cloneContents()).length;
 }
-export function promptSelection(prompt = $("#prompt")) {
+export function promptSelection(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   const length = promptPlainText(prompt).length, selection = window.getSelection();
   if (!prompt || !selection?.rangeCount) return { start: length, end: length };
   const range = selection.getRangeAt(0);
@@ -180,8 +192,7 @@ function promptHasContent(prompt) {
 function shouldAutoFocusEmptyPrompt() {
   // 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；
   // 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；
-  // PC 右侧侧边标签 iframe 的空编辑框焦点仍由外层 codex-elves-side-panel-focus 统一控制，避免跨 iframe 抢主会话焦点。
-  if (document.documentElement?.dataset?.workspaceSidePanel === "true") return false;
+  // 右侧同文档侧边会话面板拥有独立的编辑器实例与焦点调度，此处只控制主会话编辑区。
   if (typeof isAndroidContainer === "function" && isAndroidContainer()) return false;
   if (typeof isElvesClient === "function" && isElvesClient()) return true;
   if (typeof matchMedia !== "function") return true;
@@ -190,7 +201,7 @@ function shouldAutoFocusEmptyPrompt() {
 function canAutoFocusPrompt(prompt, { allowEmpty = false } = {}) {
   return !!prompt && (promptHasContent(prompt) || allowEmpty && shouldAutoFocusEmptyPrompt());
 }
-export function focusPromptEnd(prompt = $("#prompt"), { allowEmpty = false } = {}) {
+export function focusPromptEnd(prompt = getMainPaneRef("prompt") || $("#prompt"), { allowEmpty = false } = {}) {
   if (!prompt?.isConnected || prompt.disabled || !canAutoFocusPrompt(prompt, { allowEmpty })
       || prompt.closest("[hidden],[inert]") || document.querySelector("dialog[open]")) return false;
   // 用户要求切换会话后有内容从末尾续写、无内容在 PC 端也将光标放入编辑区；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿。
@@ -203,7 +214,7 @@ export function focusPromptEnd(prompt = $("#prompt"), { allowEmpty = false } = {
 let requestedPromptEndFocus = null;
 export function requestPromptEndFocus() {
   requestedPromptEndFocus?.cancel();
-  const prompt = $("#prompt");
+  const prompt = getMainPaneRef("prompt") || $("#prompt");
   if (!prompt?.isConnected || !canAutoFocusPrompt(prompt, { allowEmpty: true })) return;
   const scope = privateInputScope(session);
   if (!scope || !selectedId) return;
@@ -227,11 +238,10 @@ export function requestPromptEndFocus() {
 export function syncRequestedPromptEndFocus() {
   const request = requestedPromptEndFocus;
   if (!request) return;
-  const prompt = $("#prompt");
+  const prompt = getMainPaneRef("prompt") || $("#prompt");
   if (request.prompt !== prompt || !prompt?.isConnected || request.threadId !== selectedId
       || request.version !== selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
-      || document.documentElement.dataset.workspaceSidePanelVisible === "false"
       || prompt.closest?.("[hidden],[inert]")
       || document.querySelector("dialog[open]") || !canAutoFocusPrompt(prompt, { allowEmpty: true })) {
     request.cancel();
@@ -279,7 +289,7 @@ function scheduledToken(sendAtMs) {
   node.append(glyph, element("span", "inline-skill-name", label));
   return node;
 }
-export function promptTokenPlacements(prompt = $("#prompt")) {
+export function promptTokenPlacements(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   const placements = [];
   let offset = 0;
   const visit = node => {
@@ -297,7 +307,7 @@ export function promptTokenPlacements(prompt = $("#prompt")) {
   if (prompt) for (const child of prompt.childNodes) visit(child);
   return placements;
 }
-export function promptSkillPlacements(prompt = $("#prompt")) {
+export function promptSkillPlacements(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   return promptTokenPlacements(prompt).filter(placement => placement.key !== goalPromptTokenKey);
 }
 function appendPromptText(nodes, text) {
@@ -311,15 +321,18 @@ function appendPromptText(nodes, text) {
     }
   }
 }
-export function writePromptContent(prompt, text, skills = selectedSkills, goalMode = !!selectedGoal,
-  scheduledAt = selectedScheduledAt) {
+export function writePromptContent(prompt, text, skills, goalMode, scheduledAt) {
+  const state = prompt?._editorState || null;
+  const effectiveSkills = skills !== undefined ? skills : (state ? state.getSelectedSkills() : selectedSkills);
+  const effectiveGoalMode = goalMode !== undefined ? goalMode : !!(state ? state.getSelectedGoal() : selectedGoal);
+  const effectiveScheduledAt = scheduledAt !== undefined ? scheduledAt : (state ? state.getSelectedScheduledAt() : selectedScheduledAt);
   prompt.editHistory?.begin("replace");
   const canonicalText = String(text ?? "");
   promptCanonicalText.set(prompt, canonicalText);
-  const ordered = skills.map((skill, index) => ({
+  const ordered = effectiveSkills.map((skill, index) => ({
     skill, index, offset: Math.min(canonicalText.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
   })).sort((left, right) => left.offset - right.offset || left.index - right.index);
-  const nodes = !goalMode && scheduledAt ? [scheduledToken(scheduledAt)] : goalMode ? [goalToken()] : [];
+  const nodes = !effectiveGoalMode && effectiveScheduledAt ? [scheduledToken(effectiveScheduledAt)] : effectiveGoalMode ? [goalToken()] : [];
   let cursor = 0;
   for (const entry of ordered) {
     if (entry.offset > cursor) appendPromptText(nodes, canonicalText.slice(cursor, entry.offset));
@@ -331,29 +344,39 @@ export function writePromptContent(prompt, text, skills = selectedSkills, goalMo
   prompt.replaceChildren(...nodes);
   syncPromptTrailingBreak(prompt);
 }
-export function ensureScheduledPromptSpacing(prompt = $("#prompt")) {
-  if (!prompt || !selectedScheduledAt || selectedGoal) return 0;
+export function ensureScheduledPromptSpacing(prompt = getMainPaneRef("prompt") || $("#prompt")) {
+  const state = prompt?._editorState || null;
+  const scheduled = state ? state.getSelectedScheduledAt() : selectedScheduledAt;
+  const goal = state ? state.getSelectedGoal() : selectedGoal;
+  if (!prompt || !scheduled || goal) return 0;
   const text = promptPlainText(prompt);
-  if (text.startsWith(" ") && !selectedSkills.some(skill => (skill._offset || 0) === 0)) return 0;
+  const currentSkills = state ? state.getSelectedSkills() : selectedSkills;
+  if (text.startsWith(" ") && !currentSkills.some(skill => (skill._offset || 0) === 0)) return 0;
   // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文及 Skill 的原位置同步后移。
-  setSelectedSkills(selectedSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 })));
+  const shifted = currentSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 }));
+  if (state) state.setSelectedSkills(shifted);
+  else setSelectedSkills(shifted);
   writePromptContent(prompt, ` ${text}`);
   return 1;
 }
-export function syncSelectedSkillsFromPrompt(prompt = $("#prompt")) {
+export function syncSelectedSkillsFromPrompt(prompt = getMainPaneRef("prompt") || $("#prompt")) {
   if (!prompt) return;
+  const state = prompt?._editorState || null;
   // 原生删除、选区替换和输入法结束后，以实际节点为准；不要重绘已被删除的目标。
   const goals = [...prompt.querySelectorAll(".inline-goal")];
   const schedules = [...prompt.querySelectorAll(".inline-scheduled")];
-  if (!goals.length) setSelectedGoal(null);
-  if (!schedules.length) setSelectedScheduledAt(null);
-  const goal = selectedGoal ? goals.shift() : null;
-  const schedule = selectedScheduledAt ? schedules.shift() : null;
+  if (!goals.length) { if (state) state.setSelectedGoal(null); else setSelectedGoal(null); }
+  if (!schedules.length) { if (state) state.setSelectedScheduledAt(null); else setSelectedScheduledAt(null); }
+  const curGoal = state ? state.getSelectedGoal() : selectedGoal;
+  const curScheduled = state ? state.getSelectedScheduledAt() : selectedScheduledAt;
+  const goal = curGoal ? goals.shift() : null;
+  const schedule = curScheduled ? schedules.shift() : null;
   for (const duplicate of goals) duplicate.remove();
   for (const duplicate of schedules) duplicate.remove();
   if (goal && goal !== prompt.firstChild) prompt.prepend(goal);
   if (schedule && !goal && schedule !== prompt.firstChild) prompt.prepend(schedule);
-  const available = new Map(selectedSkills.map(skill => [skillNodeKey(skill), skill]));
+  const currentSkills = state ? state.getSelectedSkills() : selectedSkills;
+  const available = new Map(currentSkills.map(skill => [skillNodeKey(skill), skill]));
   const next = [];
   for (const placement of promptSkillPlacements(prompt)) {
     const skill = available.get(placement.key);
@@ -361,9 +384,11 @@ export function syncSelectedSkillsFromPrompt(prompt = $("#prompt")) {
     skill._offset = placement.offset;
     next.push(skill);
   }
-  setSelectedSkills(next);
+  if (state) state.setSelectedSkills(next);
+  else setSelectedSkills(next);
 }
 export function replacePromptRange(prompt, replacement, start, end, selectionMode = "preserve") {
+  const state = prompt?._editorState || null;
   prompt.editHistory?.begin("replace");
   const text = promptPlainText(prompt), selection = promptSelection(prompt);
   const first = Math.min(Math.max(0, start), text.length), last = Math.min(Math.max(first, end), text.length);
@@ -374,15 +399,19 @@ export function replacePromptRange(prompt, replacement, start, end, selectionMod
     && prompt.contains(range.startContainer) && prompt.contains(range.endContainer);
   const beforeStart = exactSelection ? promptTokensBeforeBoundary(prompt, range.startContainer, range.startOffset) : null;
   const beforeEnd = exactSelection ? promptTokensBeforeBoundary(prompt, range.endContainer, range.endOffset) : null;
-  if (exactSelection && !beforeStart.has(goalPromptTokenKey) && beforeEnd.has(goalPromptTokenKey))
-    setSelectedGoal(null);
-  if (exactSelection && !beforeStart.has(scheduledPromptTokenKey) && beforeEnd.has(scheduledPromptTokenKey))
-    setSelectedScheduledAt(null);
-  setSelectedSkills(selectedSkills.filter(skill => {
+  if (exactSelection && !beforeStart.has(goalPromptTokenKey) && beforeEnd.has(goalPromptTokenKey)) {
+    if (state) state.setSelectedGoal(null); else setSelectedGoal(null);
+  }
+  if (exactSelection && !beforeStart.has(scheduledPromptTokenKey) && beforeEnd.has(scheduledPromptTokenKey)) {
+    if (state) state.setSelectedScheduledAt(null); else setSelectedScheduledAt(null);
+  }
+  const currentSkills = state ? state.getSelectedSkills() : selectedSkills;
+  const nextSkills = currentSkills.filter(skill => {
     const key = skillNodeKey(skill);
     return !exactSelection || beforeStart.has(key) || !beforeEnd.has(key);
-  }));
-  for (const skill of selectedSkills) {
+  });
+  if (state) state.setSelectedSkills(nextSkills); else setSelectedSkills(nextSkills);
+  for (const skill of nextSkills) {
     const key = skillNodeKey(skill);
     const offset = currentOffsets.get(skillNodeKey(skill)) ?? skill._offset ?? 0;
     if (exactSelection && beforeStart.has(key)) skill._offset = offset;
@@ -398,7 +427,7 @@ export function replacePromptRange(prompt, replacement, start, end, selectionMod
           };
   setPromptSelection(prompt, next.start, next.end);
 }
-export function composerPrompt(text = $("#prompt")?.value || "", skills = selectedSkills, goalMode = false) {
+export function composerPrompt(text = (getMainPaneRef("prompt") || $("#prompt"))?.value || "", skills = selectedSkills, goalMode = false) {
   const body = String(text ?? "");
   // 每个内联 Skill 对应一个标记，正文中手写的同名标记仍保留原位。
   const ordered = (skills || []).map((skill, index) => ({
@@ -431,5 +460,5 @@ export function resizeEditorInput(input, { followEnd = false } = {}) {
   else input.scrollTop = followCaret ? input.scrollHeight : scrollTop;
 }
 export function resizeComposerInput(options) {
-  resizeEditorInput($("#prompt"), options);
+  resizeEditorInput(getMainPaneRef("prompt") || $("#prompt"), options);
 }

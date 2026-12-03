@@ -9,14 +9,14 @@ import { installTextContextMenu } from "./ui/text-context-menu.js";
 import { registerActions } from "./core/actions.js";
 import { session } from "./core/state.js";
 import { api } from "./features/api.js";
-import { installSidePanelAppearanceSync, startAppearance } from "./features/appearance/apply.js";
+import { startAppearance } from "./features/appearance/apply.js";
 import { installPwaCacheStateListener } from "./features/appearance/dialog.js";
 import { restoreQuestionReceipts } from "./features/approval-state.js";
 import { renderApprovals } from "./features/approvals.js";
 import { closeComposerMenus, installComposerMenuViewportListeners } from "./features/composer/composer-menus.js";
 import { updateComposer } from "./features/composer/composer.js";
 import { loadModels } from "./features/composer/models.js";
-import { loadSkillChoices, refreshSkillCatalog } from "./features/composer/skills.js";
+import { loadPaneSkillChoices, loadSkillChoices, refreshSkillCatalog } from "./features/composer/skills.js";
 import { restoreCompactions } from "./features/conversation/compaction.js";
 import { receive } from "./features/conversation/events.js";
 import { flushStreamingTick, renderMessages, scheduleMessages, scheduleStreamItemUpdate } from "./features/conversation/history-view.js";
@@ -55,7 +55,7 @@ import { loadSidebar, renderSidebar } from "./features/sidebar/list.js";
 
 // 上层动作须在任何安装函数运行前注册：下层模块经 core/actions.js 调用这些实现，见 docs/harness-web-architecture.md。
 registerActions({
-  applyQueuedSendResult, closeComposerMenus, loadModels, loadSidebar, loadSkillChoices, refreshSkillCatalog,
+  applyQueuedSendResult, closeComposerMenus, loadModels, loadPaneSkillChoices, loadSidebar, loadSkillChoices, refreshSkillCatalog,
   receiveSharedSettings, saveSharedSettings, syncSharedSettings,
   messageEditor, mutate, receive, reconnectChangedAuthorization, reloadThread, renderApprovals,
   renderGoalStatus, renderItem, renderMessages, renderQueueArea, renderQueuedEditRecoveryControls,
@@ -86,7 +86,6 @@ installMarkdownRefresh();
 installStreamPacer({ onTick: flushStreamingTick });
 installNotificationOpenListener();
 installSidePanelMessageListener();
-installSidePanelAppearanceSync();
 installPageLifecycle();
 installNativeProjectListener();
 postPlatformMessage("ready");

@@ -14,6 +14,7 @@ import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { renderMessages } from "../../core/actions.js";
+import { conversationPaneFromNode, notifySidePanesMarkdownRefresh } from "../../core/pane-registry.js";
 import { turns } from "../../core/state.js";
 import { api } from "../api.js";
 import { skillToken } from "../composer/prompt-editor.js";
@@ -36,7 +37,8 @@ import { composerScroll, messagesWidthAnchor, sessionTools } from "../shell-stat
 
 async function refreshMessageImageAsset(owner) {
   if (!currentMessageImageOwner(owner)) return null;
-  const key = JSON.stringify([owner.scope, owner.selection, owner.threadId, owner.turnId]);
+  const targetTurns = owner.pane ? owner.pane.state.turns : turns;
+  const key = JSON.stringify([owner.scope, owner.pane ? owner.pane.id : owner.selection, owner.threadId, owner.turnId]);
   let request = messageImageRefreshes.get(key);
   if (!request) {
     request = { controller: new AbortController(), targets: new Map(), promise: null,
@@ -48,7 +50,7 @@ async function refreshMessageImageAsset(owner) {
       // 用户要求重试旧图片时重读所属真实轮次；最多 12 页，避免服务忽略游标或异常分页拖住页面。
       // 这里只更新同消息、同 source 的媒体映射，绝不合并正文、状态、发送回执或主历史游标。
       for (let page = 0; page < 12 && currentMessageImageOwner(owner); page++) {
-        const turn = turns.get(owner.turnId);
+        const turn = targetTurns.get(owner.turnId);
         const result = await api("/api/read/history", {
           threadId: owner.threadId, turnId: owner.turnId, itemCursor: cursor,
           turnStatus: turn?.status, turnStartedAt: turn?.startedAt, turnCompletedAt: turn?.completedAt
@@ -70,16 +72,21 @@ async function refreshMessageImageAsset(owner) {
         cursors.add(next); cursor = next;
       }
       if (!currentMessageImageOwner(owner) || request.controller.signal.aborted) return null;
-      const turn = turns.get(owner.turnId);
+      const turn = targetTurns.get(owner.turnId);
       if (!turn) return null;
       const beforeVersions = (turn.items || []).map(item => itemMediaReadVersion(item));
       const items = (turn.items || []).map(item =>
         mergeRemoteImageProjection(item, snapshots.get(item.id), item, request.mediaReadVersion));
       if (items.some((item, index) => item !== turn.items[index]
           || itemMediaReadVersion(item) > beforeVersions[index])) {
-        turns.set(owner.turnId, { ...turn, items });
-        renderMessages();
-        rememberTranscript();
+        targetTurns.set(owner.turnId, { ...turn, items });
+        if (owner.pane) {
+          owner.pane.renderMessages?.();
+          owner.pane.syncLiveStore?.();
+        } else {
+          renderMessages();
+          rememberTranscript();
+        }
       }
       return snapshots;
     }).finally(() => { if (messageImageRefreshes.get(key) === request) messageImageRefreshes.delete(key); });
@@ -89,7 +96,7 @@ async function refreshMessageImageAsset(owner) {
   const snapshots = await request.promise;
   if (!snapshots || !currentMessageImageOwner(owner)
       || !snapshots.get(owner.itemId)?.remoteImages?.some(asset => asset.source === owner.source)) return null;
-  return turns.get(owner.turnId)?.items?.find(item => item.id === owner.itemId)
+  return targetTurns.get(owner.turnId)?.items?.find(item => item.id === owner.itemId)
     ?.remoteImages?.find(asset => asset.source === owner.source) || null;
 }
 function bindMessageImages(node, mediaVersion = 0) {
@@ -100,12 +107,13 @@ function bindMessageImages(node, mediaVersion = 0) {
     if (source && !image.getAttribute("src")) loadAttachmentThumbnail(image, source);
     prepareMessageImage(image);
     const updateLayout = change => {
-      const root = $("#messages");
+      const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(image) : null;
+      const root = pane ? pane.refs?.messages : $("#messages");
       if (root?.isConnected && image.isConnected && root.contains(image))
         withStableMessageLayout(root, change, {
-          follow: followMessages && !composerScroll?.collapsed,
-          // 图片落定改写 #messages.scrollTop 时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
-          onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+          follow: pane ? pane.state.followMessages : followMessages && !composerScroll?.collapsed,
+          // 图片落定改写 .messages.scrollTop 时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
+          onScrollChange: (node, beforeTop) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop)
         });
       else change();
     };
@@ -340,7 +348,7 @@ function reconcileMediaPreserving(target, source, mediaVersion) {
   reconcileChildren(target, children);
 }
 
-function bindMarkdownSubtree(container, mediaVersion) {
+function bindMarkdownSubtree(container, mediaVersion, options = null) {
   for (const reference of container.querySelectorAll(".message-skill-reference")) {
     const skill = skillToken({ name: reference.textContent, path: reference.title, displayName: reference.textContent });
     skill.classList.add("message-skill");
@@ -351,9 +359,12 @@ function bindMarkdownSubtree(container, mediaVersion) {
   for (const copy of container.querySelectorAll(".copy-code")) {
     copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
   }
-  bindLocalFileReferences(container, localFileReferenceActions({
-    openFile: (path, line) => sessionTools?.openFile(path, line)
-  }));
+  const fileActions = typeof options?.fileActions === "function"
+    ? options.fileActions()
+    : options?.fileActions || localFileReferenceActions({
+      openFile: (path, line) => sessionTools?.openFile(path, line)
+    });
+  bindLocalFileReferences(container, fileActions);
   bindMessageImages(container, mediaVersion);
   bindMessageVideos(container, prepareRemoteTunnelAccess);
 }
@@ -437,13 +448,13 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
       && prev.el.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR);
     if (canPreserveMediaInPlace) {
       reconcileMediaPreserving(prev.el, fresh, mediaVersion);
-      bindMarkdownSubtree(prev.el, mediaVersion);
+      bindMarkdownSubtree(prev.el, mediaVersion, options);
       cache.entries[i] = {
         raw: block.raw, el: prev.el, plainLen: (prev.el.textContent || "").length, hasFade: false
       };
       continue;
     }
-    bindMarkdownSubtree(fresh, mediaVersion);
+    bindMarkdownSubtree(fresh, mediaVersion, options);
     const nextPlainLen = (fresh.textContent || "").length;
     const hasFade = streaming && isLast && nextPlainLen > prevPlainLen
       ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
@@ -502,7 +513,7 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
     reconcileMediaPreserving(node, template.content, mediaVersion);
   } else node.innerHTML = html;
   node.markdownHtml = html;
-  bindMarkdownSubtree(node, mediaVersion);
+  bindMarkdownSubtree(node, mediaVersion, options);
 }
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
@@ -532,6 +543,7 @@ function refreshMarkdown() {
     updateScrollControl(); scheduleHistoryLoad();
     scheduleMermaidBlocks();
   }
+  if (typeof notifySidePanesMarkdownRefresh === "function") notifySidePanesMarkdownRefresh();
 }
 // Markdown 渲染库就绪后重新渲染已显示的消息。
 export function installMarkdownRefresh() {

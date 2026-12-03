@@ -1,18 +1,18 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
 import { creating, selectedId, session, setBusy, setStopping } from "../../core/state.js";
+import { getConversationPanesForThread, notifySidePanesReceiptChanged } from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
 import { setSending } from "../composer/send-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
-export function receiptSurfaceForLocation(address) {
-  return address?.pathname === "/side-thread"
-    ? `side:${new URLSearchParams(address.hash.slice(1)).get("thread") || ""}` : "main";
+export function receiptSurfaceForLocation() {
+  // 同文档多实例架构下主会话与所有右侧面板共用主文档，回执归属按 payload.threadId 精确隔离。
+  return "main";
 }
-// 同源侧边 iframe 与主页面共享 sessionStorage 和 IndexedDB；固定入口线程，不随父会话、显隐或选择改变。
 export const receiptSurface = receiptSurfaceForLocation(globalThis.location);
-export const receiptStorageKey = `codex-elves-pending${receiptSurface === "main" ? "" : `:${receiptSurface}`}`;
-export const goalReceiptStorageKey = `codex-elves-goal-composer-recoveries${receiptSurface === "main" ? "" : `:${receiptSurface}`}`;
+export const receiptStorageKey = "codex-elves-pending";
+export const goalReceiptStorageKey = "codex-elves-goal-composer-recoveries";
 export function clearStoredReceipts(scope) {
   // 只有显式退出或换授权时才清理同源主/侧边存档；别的窗口已写入的新授权记录必须留下。
   const bases = ["codex-elves-pending", "codex-elves-goal-composer-recoveries"];
@@ -54,10 +54,17 @@ export function receiptInView(record) {
     ? { backend: creationBackend, instanceId: creationInstanceId, projectId: creationProject } : null);
 }
 const activities = new Set(), deferredErrors = new Map();
+function receiptInVisibleSidePane(record) {
+  const threadId = record?.payload?.threadId;
+  if (typeof threadId !== "string" || !threadId || typeof getConversationPanesForThread !== "function") return false;
+  if ((record.deviceId && record.deviceId !== session?.device?.id)
+      || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session))
+    return false;
+  return getConversationPanesForThread(threadId).some(pane => pane?.isVisible?.() === true);
+}
 function canShowReceipt(record) {
-  // 隐藏 iframe 的 document.hidden 不会改变；等外层真的显示这个标签再提示其失败。
-  return receiptInView(record) && !globalThis.document?.hidden && !globalThis.document?.querySelector?.(".workspace")?.hidden && (receiptSurface === "main"
-    || globalThis.document?.documentElement?.dataset?.workspaceSidePanelVisible === "true");
+  return !globalThis.document?.hidden && !globalThis.document?.querySelector?.(".workspace")?.hidden
+    && (receiptInView(record) || receiptInVisibleSidePane(record));
 }
 export function captureReceiptOwner(payload) {
   return { payload, deviceId: session?.device?.id, operationScope: privateInputScope(session), receiptSurface };
@@ -72,12 +79,28 @@ export function receiptNotice(record, message, error = false) {
     backend: record.payload?.backend, instanceId: record.payload?.instanceId }, operationScope: record.operationScope || record.recoveryScope,
     deviceId: record.deviceId, receiptSurface: record.receiptSurface }, message });
 }
+export function receiptActivityForThread(threadId) {
+  if (!threadId || !session) return { busy: false, stopping: false, sending: null };
+  const owner = receiptOwnerKey({ threadId });
+  const scope = privateInputScope(session);
+  const matched = [...activities].filter(token =>
+    (!token.deviceId || token.deviceId === session.device.id)
+    && (!token.operationScope || token.operationScope === scope)
+    && receiptOwnerKey(token.payload) === owner
+  );
+  return {
+    busy: matched.some(a => a.kind !== "stop"),
+    stopping: matched.some(a => a.kind === "stop"),
+    sending: matched.find(a => a.submission)?.submission || null
+  };
+}
 export function syncReceiptActivity() {
   const current = [...activities].filter(receiptInView);
   setBusy(current.some(a => a.kind !== "stop"));
   setStopping(current.some(a => a.kind === "stop"));
   setSending(current.find(a => a.submission)?.submission || null);
   syncReceiptNotices();
+  if (typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptNotices() {
   syncNoticeOwner();

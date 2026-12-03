@@ -1,0 +1,653 @@
+// 会话单源状态模型与正交生命周期内核（SessionModel 基础层，零 DOM 依赖）：
+// 1. 以正交三维度（availability / threadFetch+historyFetch / freshness）替代离散布尔标志位，
+//    派生状态（missingChecking / isEnded / isReadOnly / placeholder / composerMode）由纯 Selector 唯一计算；
+// 2. 统一持久侧边（ephemeral === false）与临时侧边（ephemeral !== false）在 remote/sideIdleReleased 及 410 下的语义分流，
+//    供 live-ingest.js、session-reader.js 与主会话/侧边/子智能体面板共用同一份权威规则，reducer 返回的 effects 由 session-reader.js 统一执行；
+// 3. 提供按 (scope, threadId) 维度的资源租约计数（接入 live-store.js LRU 保护与零租约即时回收）及最近 20 条状态迁移诊断轨迹。
+
+import { recordDiagnostic } from "../../diagnostics.js";
+
+const MAX_TRACE_ENTRIES = 20;
+const MAX_SUBSCRIBER_ERRORS = 50;
+const subscriberErrors = [];
+
+export function getSessionSubscriberErrors() {
+  return [...subscriberErrors];
+}
+
+export function clearSessionSubscriberErrors() {
+  subscriberErrors.length = 0;
+}
+
+export function createSessionLifecycleState({ ephemeral = null } = {}) {
+  return {
+    availability: "unknown", // "unknown" | "active" | "missing" | "expired" | "idle_released" | "closed"
+    ephemeral: typeof ephemeral === "boolean" ? ephemeral : null,
+    missingReason: "",
+    threadFetch: { status: "idle", requestId: 0, error: "" }, // "idle" | "loading" | "failed"
+    historyFetch: { status: "idle", initialized: false, error: "" },
+    freshness: "unknown", // "unknown" | "fresh" | "stale"
+    trace: []
+  };
+}
+
+export function isEphemeralSideSession(currentEphemeral, threadEphemeral, paramEphemeral) {
+  if (paramEphemeral === false || threadEphemeral === false || currentEphemeral === false) return false;
+  return true;
+}
+
+export function resolveAvailabilityFromThread(thread) {
+  if (!thread || typeof thread !== "object") return "unknown";
+  if (thread.sideThreadClosed === true) return "closed";
+  if (thread.ephemeral !== false && thread.sideIdleReleased === true) return "idle_released";
+  if (thread.ephemeral !== false && thread.sideThreadExpired === true) return "expired";
+  return "active";
+}
+
+function appendTrace(current, type, nextAvailability, detail = "") {
+  const entry = {
+    type,
+    from: current.availability,
+    to: nextAvailability,
+    fetch: current.threadFetch?.status || "idle",
+    detail: detail ? String(detail).slice(0, 120) : ""
+  };
+  const prev = Array.isArray(current.trace) ? current.trace : [];
+  return prev.length >= MAX_TRACE_ENTRIES ? [...prev.slice(-(MAX_TRACE_ENTRIES - 1)), entry] : [...prev, entry];
+}
+
+export function isSessionMissing(lc) {
+  return lc?.availability === "missing";
+}
+
+export function isSessionMissingChecking(lc) {
+  return lc?.availability === "missing" && lc?.threadFetch?.status === "loading";
+}
+
+export function isSessionExpired(lc) {
+  return lc?.availability === "expired" || lc?.availability === "idle_released";
+}
+
+export function isSessionClosed(lc) {
+  return lc?.availability === "closed";
+}
+
+export function isSessionHardEnded(lc) {
+  return lc?.availability === "expired" || lc?.availability === "idle_released" || lc?.availability === "closed";
+}
+
+export function isSessionEnded(lc) {
+  return isSessionHardEnded(lc) || lc?.availability === "missing";
+}
+
+export function canSessionAcceptEvents(lc) {
+  return lc?.availability === "unknown" || lc?.availability === "active";
+}
+
+export function canSessionReadHistory(lc) {
+  // 执行过期/闲置退订仅禁止继续发送和事件写入，仍保留只读历史与翻页读取能力；仅 missing 与 closed 禁止历史读取。
+  return lc?.availability === "unknown"
+    || lc?.availability === "active"
+    || lc?.availability === "expired"
+    || lc?.availability === "idle_released";
+}
+
+export function isSessionReadOnlyByLifecycle(lc, mode = "side") {
+  if (mode === "subagent") return true;
+  return isSessionEnded(lc);
+}
+
+export function resolveSessionBodyPlaceholder(lc, hasTurns = false) {
+  if (hasTurns) return "none";
+  if (isSessionMissing(lc)) {
+    return isSessionMissingChecking(lc) ? "skeleton" : "missing_error";
+  }
+  if (lc?.historyFetch?.error) return "history_error";
+  if (!lc?.historyFetch?.initialized) return "skeleton";
+  return "empty";
+}
+
+export function resolveSessionComposerMode(lc, thread) {
+  if (lc?.availability === "closed" || thread?.sideThreadClosed === true) return "closed";
+  if (lc?.availability === "idle_released") return "idle_released_banner";
+  if (lc?.availability === "expired") return "expired_banner";
+  if (isSessionMissing(lc)) return "form";
+  if (thread?.ephemeral !== false && thread?.sideIdleReleased === true) return "idle_released_banner";
+  if (thread?.ephemeral !== false && thread?.sideThreadExpired === true) return "expired_banner";
+  if (thread?.externalWriter === true) return "ownership_banner";
+  return "form";
+}
+
+// 单源 remote/sideIdleReleased 归并规则：live-ingest.js 与 conversation-pane.js 必须共同调用此函数，
+// 防止持久侧边（ephemeral === false）被误标为临时侧边过期而永久锁死输入框（根治 R19 P1）。
+export function applySideIdleReleasedToThread(thread, params = {}, currentEphemeral = null) {
+  const ephemeral = isEphemeralSideSession(currentEphemeral, thread?.ephemeral, params?.ephemeral);
+  if (!ephemeral) {
+    return {
+      ephemeral: false,
+      expired: false,
+      nextThread: thread ? { ...thread, ephemeral: false, status: { type: "notLoaded" } } : thread
+    };
+  }
+  return {
+    ephemeral: true,
+    expired: true,
+    nextThread: thread
+      ? {
+        ...thread,
+        ephemeral: true,
+        sideIdleReleased: true,
+        sideThreadExpired: true,
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+        requests: [],
+        priority: null,
+        passiveActiveTurnId: null,
+        passiveStartedAtMs: null
+      }
+      : thread
+  };
+}
+
+export function reduceSessionLifecycle(current, action) {
+  const prev = current || createSessionLifecycleState();
+  const type = action?.type || "";
+
+  if (type === "REBIND") {
+    const next = createSessionLifecycleState({ ephemeral: action.ephemeral });
+    next.trace = appendTrace(prev, type, next.availability, action.threadId ? `bind:${action.threadId}` : "unbind");
+    return { state: next, effects: [] };
+  }
+
+  if (type === "HYDRATE_LIVE") {
+    const thread = action.thread || null;
+    const nextAvailability = thread ? resolveAvailabilityFromThread(thread) : "active";
+    const ephemeral = typeof thread?.ephemeral === "boolean" ? thread.ephemeral : prev.ephemeral;
+    return {
+      state: {
+        ...prev,
+        availability: nextAvailability,
+        ephemeral,
+        missingReason: "",
+        historyFetch: { status: "idle", initialized: true, error: "" },
+        freshness: action.syncState === "live" ? "fresh" : "stale",
+        trace: appendTrace(prev, type, nextAvailability)
+      },
+      effects: []
+    };
+  }
+
+  if (type === "THREAD_FETCH_START") {
+    const requestId = Number.isInteger(action.requestId) ? action.requestId : (prev.threadFetch.requestId + 1);
+    return {
+      state: {
+        ...prev,
+        threadFetch: { status: "loading", requestId, error: "" },
+        historyFetch: prev.availability === "missing"
+          ? { ...prev.historyFetch, error: "" }
+          : prev.historyFetch,
+        trace: appendTrace(prev, type, prev.availability, `req=${requestId}`)
+      },
+      effects: []
+    };
+  }
+
+  if (type === "THREAD_LOADED") {
+    const thread = action.thread;
+    const nextAvailability = resolveAvailabilityFromThread(thread);
+    const ephemeral = typeof thread?.ephemeral === "boolean" ? thread.ephemeral : prev.ephemeral;
+    const wasMissing = prev.availability === "missing";
+    const effects = [];
+    if (nextAvailability === "closed") {
+      effects.push("stopPolling", "releasePresence", "syncTabState");
+    } else if (wasMissing && nextAvailability === "active") {
+      effects.push("fetchHistory", "schedulePoll", "syncPresence", "updateComposer", "syncTabState");
+    }
+    return {
+      state: {
+        ...prev,
+        availability: nextAvailability,
+        ephemeral,
+        missingReason: "",
+        threadFetch: { status: "idle", requestId: action.requestId ?? prev.threadFetch.requestId, error: "" },
+        trace: appendTrace(prev, type, nextAvailability)
+      },
+      effects
+    };
+  }
+
+  if (type === "THREAD_FETCH_FAILED") {
+    const message = typeof action.message === "string" ? action.message : "";
+    return {
+      state: {
+        ...prev,
+        missingReason: prev.availability === "missing" && message ? message : prev.missingReason,
+        threadFetch: { status: "failed", requestId: action.requestId ?? prev.threadFetch.requestId, error: message },
+        historyFetch: prev.availability === "missing"
+          ? { ...prev.historyFetch, error: "" }
+          : prev.historyFetch,
+        trace: appendTrace(prev, type, prev.availability, message)
+      },
+      effects: prev.availability === "missing" ? ["updateComposer", "renderMessages", "syncTabState"] : []
+    };
+  }
+
+  if (type === "THREAD_FETCH_SETTLED") {
+    if (prev.threadFetch.status !== "loading") return { state: prev, effects: [] };
+    return {
+      state: {
+        ...prev,
+        threadFetch: { ...prev.threadFetch, status: "idle" },
+        trace: appendTrace(prev, type, prev.availability)
+      },
+      effects: []
+    };
+  }
+
+  if (type === "HISTORY_LOADED") {
+    if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
+    const ephemeral = typeof action.ephemeral === "boolean" ? action.ephemeral : prev.ephemeral;
+    const nextAvailability = prev.availability === "unknown" ? "active" : prev.availability;
+    return {
+      state: {
+        ...prev,
+        availability: nextAvailability,
+        ephemeral,
+        historyFetch: { status: "idle", initialized: true, error: "" },
+        freshness: action.latestPage ? "fresh" : prev.freshness,
+        trace: appendTrace(prev, type, nextAvailability)
+      },
+      effects: []
+    };
+  }
+
+  if (type === "HISTORY_FAILED") {
+    if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
+    const message = typeof action.message === "string" ? action.message : "读取会话历史失败";
+    return {
+      state: {
+        ...prev,
+        historyFetch: { status: "failed", initialized: prev.historyFetch.initialized, error: message },
+        trace: appendTrace(prev, type, prev.availability, message)
+      },
+      effects: []
+    };
+  }
+
+  if (type === "HISTORY_LOADING_START") {
+    if (!canSessionReadHistory(prev)) return { state: prev, effects: [] };
+    return {
+      state: {
+        ...prev,
+        historyFetch: {
+          status: "loading",
+          initialized: prev.historyFetch.initialized,
+          error: action.latestPage ? "" : prev.historyFetch.error
+        }
+      },
+      effects: []
+    };
+  }
+
+  if (type === "THREAD_MISSING") {
+    if (prev.availability === "closed") return { state: prev, effects: [] };
+    const message = typeof action.message === "string" ? action.message : "";
+    return {
+      state: {
+        ...prev,
+        availability: "missing",
+        missingReason: message,
+        threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
+        historyFetch: { status: "idle", initialized: false, error: "" },
+        freshness: "unknown",
+        trace: appendTrace(prev, type, "missing", message)
+      },
+      effects: [
+        "abortHistory", "stopPolling", "clearTranscript", "removeLiveStore",
+        "stripLiveFields", "releasePresence", "updateComposer", "renderMessages", "syncTabState"
+      ]
+    };
+  }
+
+  if (type === "SIDE_EXPIRED") {
+    if (prev.availability === "closed") return { state: prev, effects: [] };
+    const ephemeral = isEphemeralSideSession(prev.ephemeral, action.threadEphemeral, action.paramEphemeral);
+    if (action.mode !== "side" || !ephemeral) {
+      return reduceSessionLifecycle(prev, { type: "THREAD_MISSING", message: action.message || "" });
+    }
+    return {
+      state: {
+        ...prev,
+        availability: "expired",
+        ephemeral: true,
+        missingReason: "",
+        threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
+        historyFetch: { status: "idle", initialized: true, error: "" },
+        freshness: "fresh",
+        trace: appendTrace(prev, type, "expired")
+      },
+      effects: [
+        "abortHistory", "stopPolling", "markThreadExpired", "syncLiveStore",
+        "releasePresence", "updateComposer", "renderMessages", "syncTabState"
+      ]
+    };
+  }
+
+  if (type === "SIDE_IDLE_RELEASED") {
+    if (prev.availability === "closed") return { state: prev, effects: [] };
+    const ephemeral = isEphemeralSideSession(prev.ephemeral, action.threadEphemeral, action.paramEphemeral);
+    if (!ephemeral) {
+      const nextAvailability = prev.availability === "unknown" ? "active" : prev.availability;
+      return {
+        state: {
+          ...prev,
+          availability: nextAvailability,
+          ephemeral: false,
+          freshness: "stale",
+          trace: appendTrace(prev, type, nextAvailability, "persistent:notLoaded")
+        },
+        effects: ["markThreadNotLoaded", "syncLiveStore", "syncTabState", "scheduleReloadIfVisible"]
+      };
+    }
+    return {
+      state: {
+        ...prev,
+        availability: "idle_released",
+        ephemeral: true,
+        missingReason: "",
+        threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
+        historyFetch: { status: "idle", initialized: prev.historyFetch.initialized || true, error: "" },
+        freshness: "fresh",
+        trace: appendTrace(prev, type, "idle_released")
+      },
+      effects: [
+        "abortThread", "abortHistory", "stopPolling", "markThreadIdleReleased",
+        "syncLiveStore", "releasePresence", "updateComposer", "renderMessages", "syncTabState"
+      ]
+    };
+  }
+
+  if (type === "SIDE_CLOSED" || type === "THREAD_DELETED") {
+    return {
+      state: {
+        ...prev,
+        availability: "closed",
+        missingReason: "",
+        threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
+        historyFetch: { ...prev.historyFetch, status: "idle" },
+        trace: appendTrace(prev, type, "closed")
+      },
+      effects: ["abortThread", "abortHistory", "stopPolling", "releasePresence", "syncTabState"]
+    };
+  }
+
+  if (type === "MARK_STALE") {
+    return {
+      state: { ...prev, freshness: "stale" },
+      effects: []
+    };
+  }
+
+  return { state: prev, effects: [] };
+}
+
+// ---- 按 (scope, threadId) 维度的共享资源租约（多面板同时打开同一会话时互不误伤） ----
+const sessionLeases = new Map();
+
+function leaseKey(scope, threadId) {
+  return scope && threadId ? JSON.stringify([scope, threadId]) : "";
+}
+
+export function acquireSessionLease(scope, threadId, ownerId) {
+  const key = leaseKey(scope, threadId);
+  if (!key || !ownerId) return 0;
+  let owners = sessionLeases.get(key);
+  if (!owners) {
+    owners = new Set();
+    sessionLeases.set(key, owners);
+  }
+  owners.add(ownerId);
+  return owners.size;
+}
+
+export function releaseSessionLease(scope, threadId, ownerId) {
+  const key = leaseKey(scope, threadId);
+  if (!key || !ownerId) return 0;
+  const owners = sessionLeases.get(key);
+  if (!owners) return 0;
+  owners.delete(ownerId);
+  if (!owners.size) {
+    sessionLeases.delete(key);
+    return 0;
+  }
+  return owners.size;
+}
+
+export function getSessionLeaseCount(scope, threadId) {
+  const key = leaseKey(scope, threadId);
+  return key ? (sessionLeases.get(key)?.size || 0) : 0;
+}
+
+export function getSessionLeaseOwners(scope, threadId) {
+  const key = leaseKey(scope, threadId);
+  return key ? [...(sessionLeases.get(key) || [])] : [];
+}
+
+// ---- 单一权威会话元数据归并与快照合并纯函数（主会话 / live-ingest / 侧边面板共用） ----
+
+export function isMissingThreadErrorForSession(error, id, mode = "side", thread = null) {
+  const code = Number(error?.code);
+  if (!id || [401, 403].includes(code) || (code >= 500 && code !== 503)) return false;
+  if (typeof error?.readThreadId === "string" && error.readThreadId !== id) return false;
+  const message = typeof error?.message === "string" ? error.message : "";
+  const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
+  if (missing.length && !missing.some(match => match[2] === id)) return false;
+  if (mode === "side" && thread?.ephemeral === false) return code === 410;
+  if (code === 410) return true;
+  if (code === 503) return mode === "side" && missing.some(match => match[2] === id);
+  if (error?.reason === "side_thread_expired") return mode === "side";
+  if (code === 404) return true;
+  return false;
+}
+
+export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError = null } = {}) {
+  if (!thread || typeof thread !== "object") return thread;
+  if (method === "remote/sidebarChanged" && typeof params.title === "string") {
+    return params.title !== thread.title ? { ...thread, title: params.title } : thread;
+  }
+  if (method === "thread/name/updated") {
+    const nextTitle = params.threadName ?? params.name ?? params.title;
+    if (typeof nextTitle === "string" && nextTitle !== thread.title) {
+      return { ...thread, title: nextTitle };
+    }
+    return thread;
+  }
+  if (method === "thread/status/changed" && params.status) {
+    const next = { ...thread, status: params.status };
+    if (Object.hasOwn(params, "passiveActiveTurnId")) {
+      next.passiveActiveTurnId = typeof params.passiveActiveTurnId === "string" && params.passiveActiveTurnId
+        ? params.passiveActiveTurnId : null;
+      next.passiveStartedAtMs = Number.isFinite(params.passiveStartedAtMs) ? params.passiveStartedAtMs : null;
+    }
+    return next;
+  }
+  if (method === "turn/started" || method === "turn/completed") {
+    return {
+      ...thread,
+      status: { type: method === "turn/started" ? "active" : "idle" },
+      passiveActiveTurnId: null,
+      passiveStartedAtMs: null
+    };
+  }
+  if (nativeError?.terminal) {
+    return { ...thread, status: { type: "idle" }, passiveActiveTurnId: null, passiveStartedAtMs: null };
+  }
+  if ((method === "thread/readState/updated" || method === "thread/readState/changed") && params.readState) {
+    return { ...thread, readState: params.readState, hasUnreadTurn: params.readState?.firstUnread != null };
+  }
+  if (method === "thread/settings/updated") {
+    const next = { ...thread };
+    if (typeof params.fastMode === "boolean") next.fastMode = params.fastMode;
+    if (typeof params.permissionMode === "string") next.permissionMode = params.permissionMode;
+    if (typeof params.model === "string" && params.model) next.model = params.model;
+    if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
+    if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
+      next.nativeCapabilities = { ...(next.nativeCapabilities || {}), ...params.nativeCapabilities };
+      next.capabilities = {
+        ...(next.capabilities || {}),
+        ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
+        ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {})
+      };
+    }
+    return next;
+  }
+  if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+    return { ...thread, goal: method === "thread/goal/updated" ? params.goal : null };
+  }
+  if (method === "thread/tokenUsage/updated") {
+    return { ...thread, tokenUsage: params.tokenUsage };
+  }
+  if (method === "remote/scheduledMessagesChanged" && Number.isSafeInteger(params?.revision)) {
+    return {
+      ...thread,
+      scheduledMessageRevision: params.revision,
+      ...(params.summary !== undefined ? { scheduledMessageSummary: params.summary } : {})
+    };
+  }
+  return thread;
+}
+
+export function reconcileThreadReadSnapshot(latest, prevThread, {
+  usageChanged = false,
+  notifiedTokenUsage = undefined,
+  runtimeChanged = false,
+  notifiedStatus = null,
+  notifiedPassiveTurnId = undefined,
+  notifiedPassiveStartedAtMs = null,
+  goalChanged = false,
+  notifiedGoal = undefined,
+  queueChanged = false,
+  notifiedQueue = null,
+  notifiedQueueEdits = null,
+  notifiedQueueRevision = null,
+  fastChanged = false,
+  notifiedFastMode = undefined
+} = {}) {
+  if (!latest || typeof latest !== "object") return latest;
+  if (usageChanged && notifiedTokenUsage !== undefined) {
+    latest.tokenUsage = notifiedTokenUsage;
+  }
+  if (runtimeChanged && notifiedStatus) {
+    latest.status = notifiedStatus;
+    const rawNotified = notifiedStatus?.status || notifiedStatus;
+    const notifiedType = typeof rawNotified === "string" ? rawNotified : rawNotified?.type;
+    if (notifiedPassiveTurnId !== undefined) {
+      latest.passiveActiveTurnId = notifiedPassiveTurnId;
+      latest.passiveStartedAtMs = notifiedPassiveStartedAtMs;
+    }
+    if ((typeof notifiedPassiveTurnId === "string" && notifiedPassiveTurnId)
+        || ["active", "inProgress", "running"].includes(notifiedType)) {
+      // 在途 /api/read/thread 返回的空闲旧快照不得复活被动唤醒或新轮次已撤下的编辑入口。
+      latest.messageEditReady = false;
+      latest.editableMessage = null;
+    }
+  }
+  // 详情响应未携带 backgroundTaskItems（如 Codex 临时超时未回填）时保留当前同会话轮询快照，
+  // 防止 2 秒轮询把后台终端状态周期性抹除（与主会话 history.js 保持一致）。
+  if (!runtimeChanged && prevThread?.id === latest.id
+      && !Object.hasOwn(latest, "backgroundTaskItems")
+      && Array.isArray(prevThread.backgroundTaskItems)) {
+    latest.backgroundTaskItems = prevThread.backgroundTaskItems;
+  }
+  if (goalChanged && notifiedGoal !== undefined) {
+    latest.goal = notifiedGoal;
+  }
+  if (queueChanged && notifiedQueue) {
+    const serverNewerRev = Number.isSafeInteger(latest.queueRevision)
+      && Number.isSafeInteger(notifiedQueueRevision)
+      && latest.queueRevision > notifiedQueueRevision;
+    if (!serverNewerRev) {
+      latest.queuedMessages = notifiedQueue;
+      if (notifiedQueueEdits) latest.queuedEdits = notifiedQueueEdits;
+    }
+  }
+  if (fastChanged && typeof notifiedFastMode === "boolean") {
+    latest.fastMode = notifiedFastMode;
+  }
+  return latest;
+}
+
+export function stripLiveThreadFields(thread) {
+  if (!thread || typeof thread !== "object") return thread;
+  return {
+    ...thread,
+    status: { type: "idle" },
+    hasUnreadTurn: false,
+    requests: [],
+    priority: null,
+    externalWriter: false,
+    externalHolders: [],
+    lastTurnOutcome: null,
+    backgroundTaskItems: [],
+    backgroundTasks: [],
+    queuedMessages: [],
+    goal: null,
+    scheduledMessageSummary: null,
+    scheduledMessageRevision: null,
+    passiveActiveTurnId: null,
+    passiveStartedAtMs: null
+  };
+}
+
+// ---- 单源多视图广播通道（同一 (scope, threadId) 多个面板共享权威写入更新） ----
+const sessionSubscribers = new Map();
+
+export function subscribeSessionStore(scope, threadId, ownerId, listener) {
+  const key = leaseKey(scope, threadId);
+  if (!key || !ownerId || typeof listener !== "function") return () => {};
+  let bucket = sessionSubscribers.get(key);
+  if (!bucket) {
+    bucket = new Map();
+    sessionSubscribers.set(key, bucket);
+  }
+  bucket.set(ownerId, listener);
+  return () => {
+    const current = sessionSubscribers.get(key);
+    if (!current) return;
+    if (current.get(ownerId) === listener) current.delete(ownerId);
+    if (!current.size) sessionSubscribers.delete(key);
+  };
+}
+
+export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null, reason = "sync") {
+  const key = leaseKey(scope, threadId);
+  const bucket = key ? sessionSubscribers.get(key) : null;
+  if (!bucket?.size) return;
+  for (const [ownerId, listener] of [...bucket.entries()]) {
+    if (sourceOwnerId && ownerId === sourceOwnerId) continue;
+    try {
+      listener({ scope, threadId, sourceOwnerId, reason });
+    } catch (error) {
+      const entry = {
+        atMs: Date.now(),
+        threadId: typeof threadId === "string" ? threadId : "",
+        ownerId: String(ownerId || ""),
+        sourceOwnerId: String(sourceOwnerId || ""),
+        reason: String(reason || "sync"),
+        errorType: error?.name || "Error",
+        message: String(error?.message || error || "unknown").slice(0, 200)
+      };
+      subscriberErrors.push(entry);
+      if (subscriberErrors.length > MAX_SUBSCRIBER_ERRORS) {
+        subscriberErrors.splice(0, subscriberErrors.length - MAX_SUBSCRIBER_ERRORS);
+      }
+      if (typeof recordDiagnostic === "function") {
+        recordDiagnostic("session_model.subscriber.error", {
+          ...(entry.threadId ? { threadId: entry.threadId } : {}),
+          errorType: entry.errorType,
+          reason: "native-failed"
+        });
+      }
+    }
+  }
+}

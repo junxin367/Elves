@@ -1,5 +1,6 @@
 // 登录与连接恢复页：访问密钥登录、授权失效处理与初始连接失败的恢复说明；登录状态与登录客户端标识在 connection-state.js。
 
+import { clearComposerAttachments } from "../../attachments.js";
 import { clearRemoteChannels } from "../../channels.js";
 import { isAndroidContainer, postPlatformMessage } from "../../platform.js";
 import { applyButton, createButton } from "../../ui/button.js";
@@ -9,10 +10,9 @@ import { icon, productLogo } from "../../ui/icons.js";
 import { createActionInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
-import {
-  app, setCreating, setSelectedId, setSelectionToken, setSession, setSidebar, setThread, turns
-} from "../../core/state.js";
-import { randomId } from "../../core/util.js";
+import { clearMainSessionBinding } from "../../core/main-session-bridge.js";
+import { getMainConversationPane } from "../../core/pane-registry.js";
+import { app, setSession, setSidebar, turns } from "../../core/state.js";
 import { api } from "../api.js";
 import { mountSettingsPage } from "../appearance/dialog.js";
 import { disposeMainNavigation, isElvesClient } from "../main-navigation.js";
@@ -48,8 +48,8 @@ import { connect, disconnect, rememberPageInputs } from "./lifecycle.js";
 import { openPendingNativeProject } from "./native-projects.js";
 import { resetRelatedSessions } from "./related.js";
 import {
-  announceAppReady, composerScroll, messagesWidthAnchor, sessionTools, setCloseMobileSidebar,
-  setComposerScroll, setMessagesWidthAnchor, setSessionTools, setSidebarLayoutCleanup,
+  announceAppReady, composerScroll, messagesWidthAnchor, sessionMenu, sessionTools, setCloseMobileSidebar,
+  setComposerScroll, setMessagesWidthAnchor, setSessionMenu, setSessionTools, setSidebarLayoutCleanup,
   setTaskPlanScroll, setWorkspaceOpenIn, sidebarLayoutCleanup, taskPlanScroll, workspaceOpenIn
 } from "../shell-state.js";
 import { setSidebarBusy, setSidebarPreferenceScope } from "../sidebar/actions.js";
@@ -81,6 +81,8 @@ export function showLogin() {
   stopGoalLiveTimer();
   closePopup(); closeContextUsageTip();
   composerScroll?.dispose(); setComposerScroll(null);
+  getMainConversationPane()?.dispose();
+  if (typeof clearComposerAttachments === "function") clearComposerAttachments();
   taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null);
   sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); setCloseMobileSidebar(() => {});
@@ -90,12 +92,12 @@ export function showLogin() {
   setSidebar(null);
   sidebarReadRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
-  setSelectedId(null); setThread(null); setCreating(false);
+  clearMainSessionBinding({ keepVersion: true, resetToken: true });
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   setHistoryCursor(null); setHistoryInitialized(false); setApprovalSignature(null);
   turns.clear(); transcriptEvents.clear(); drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedModel(setSelectedEffort(""));
-  setModels([]); setModelsPromise(null); setModelsLoadedAt(0); setSkillScope(""); setSkillChoices([]); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1); setSelectionToken(randomId());
+  setModels([]); setModelsPromise(null); setModelsLoadedAt(0); setSkillScope(""); setSkillChoices([]); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
   setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);
   setModelDefaults({ model: "", reasoningEffort: "" });
   setCreationProject(""); setNotifiedTokenUsage(null); setThreadReadVersion(threadReadVersion + 1);
@@ -385,9 +387,23 @@ function showNativeConnectionRecovery(error = null, working = false) {
 function recoverNativeAuthentication() {
   if (nativeAuthenticationRecovery) return nativeAuthenticationRecovery;
   // 本机 401 只恢复本机 Cookie；保留草稿及未知回执，不清理私有输入、不进入远程登录，也不重发操作。
+  // 进入恢复页前先彻底卸载已挂载的工作区与同文档侧边面板并清空当前 session，防止脱离 DOM 的面板泄漏并继续轮询/续租。
   rememberPageInputs();
   const previousConnection = connecting;
   disconnect();
+  if (typeof resetRelatedSessions === "function") resetRelatedSessions();
+  if (typeof getMainConversationPane === "function") getMainConversationPane()?.dispose?.();
+  if (typeof sessionTools !== "undefined") { sessionTools?.dispose(); if (typeof setSessionTools === "function") setSessionTools(null); }
+  if (typeof sessionMenu !== "undefined") { sessionMenu?.dispose?.(); if (typeof setSessionMenu === "function") setSessionMenu(null); }
+  if (typeof workspaceOpenIn !== "undefined") { workspaceOpenIn?.dispose(); if (typeof setWorkspaceOpenIn === "function") setWorkspaceOpenIn(null); }
+  if (typeof stopGoalLiveTimer === "function") stopGoalLiveTimer();
+  if (typeof closeContextUsageTip === "function") closeContextUsageTip();
+  if (typeof composerScroll !== "undefined") { composerScroll?.dispose(); if (typeof setComposerScroll === "function") setComposerScroll(null); }
+  if (typeof taskPlanScroll !== "undefined") { taskPlanScroll?.dispose(); if (typeof setTaskPlanScroll === "function") setTaskPlanScroll(null); }
+  if (typeof messagesWidthAnchor !== "undefined") { messagesWidthAnchor?.dispose(); if (typeof setMessagesWidthAnchor === "function") setMessagesWidthAnchor(null); }
+  if (typeof sidebarLayoutCleanup !== "undefined") { sidebarLayoutCleanup?.(); if (typeof setSidebarLayoutCleanup === "function") setSidebarLayoutCleanup(null); }
+  if (typeof setCloseMobileSidebar === "function") setCloseMobileSidebar(() => {});
+  if (typeof setSession === "function") setSession(null);
   setAuthenticationRequired(false);
   showNativeConnectionRecovery(null, true);
   nativeAuthenticationRecovery = (async () => {
@@ -410,7 +426,8 @@ export function requireAuthentication() {
   setPendingNotificationOpen(null);
   setAuthenticationRequired(true);
   void clearPrivateInputs().catch(() => {});
-  setSession(null); setSelectedId(null); setThread(null); setSidebar(null);
+  clearMainSessionBinding({ keepVersion: true });
+  setSession(null); setSidebar(null);
   postPlatformMessage("auth-required");
   showLogin();
 }

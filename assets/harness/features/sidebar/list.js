@@ -19,7 +19,6 @@ import { foregroundReadGeneration, initialAuthenticationRequired } from "../sess
 import { enabledInstanceIds } from "../session/instances.js";
 import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
-import { syncWorkspaceSidePanelState, workspaceSidePanel } from "../session/side-panel.js";
 import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
 import {
   bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, independentThreadWindowAvailable,
@@ -42,7 +41,7 @@ import { sessionStatusPresentation } from "../../session-status.js";
 let priorityClearRequest = null;
 
 function clientUnreadBadgeAvailable() {
-  return !workspaceSidePanel && typeof window.__CODEX_ELVES_UNREAD_BADGE__?.setCount === "function";
+  return typeof window.__CODEX_ELVES_UNREAD_BADGE__?.setCount === "function";
 }
 
 // 本机菜单固定为重命名、置顶、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
@@ -162,8 +161,7 @@ export function startClientUnreadBadgePolling() {
   setClientUnreadBadgeTimer(setInterval(() => void refreshClientUnreadBadge(), 15000));
 }
 export async function loadSidebar(cursor = null, { fresh = false, resourcePriority = "foreground" } = {}) {
-  // 右侧侧边/子智能体独立嵌入页没有侧栏 DOM，直接短路，避免多个隐藏 iframe 并发请求 /api/read/sidebar 占满连接池。
-  if (pageLeaving || (typeof workspaceSidePanel === "boolean" && workspaceSidePanel)) return;
+  if (pageLeaving) return;
   if (document.hidden) return refreshClientUnreadBadge();
   const generation = foregroundReadGeneration;
   if (sidebarRequest?.deviceId === session?.device.id && sidebarRequest.generation === generation) {
@@ -304,8 +302,6 @@ export function recentPriorityMenuOptions(showPinned, togglePinnedSection) {
     selected: showPinned === true, checkmark: "√", keepOpen: true, action: togglePinnedSection }];
 }
 export function renderSidebar() {
-  // 侧边确认正文已读也沿用此刷新入口，立即通知外层标签；待处理请求仍由原生请求快照保留提醒。
-  syncWorkspaceSidePanelState();
   renderSessionFilter();
   syncSideThreadUnread();
   const root = $("#sidebar-content");

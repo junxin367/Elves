@@ -19,6 +19,7 @@ export function closeComposerMenus(...args) { return run("closeComposerMenus", a
 export function loadModels(...args) { return run("loadModels", args); } // features/composer/models.js
 export function loadSidebar(...args) { return run("loadSidebar", args); } // features/sidebar/list.js
 export function loadSkillChoices(...args) { return run("loadSkillChoices", args); } // features/composer/skills.js
+export function loadPaneSkillChoices(...args) { return run("loadPaneSkillChoices", args); } // features/composer/skills.js
 export function refreshSkillCatalog(...args) { return run("refreshSkillCatalog", args); } // features/composer/skills.js
 export function saveSharedSettings(...args) { return run("saveSharedSettings", args); }
 export function syncSharedSettings(...args) { return run("syncSharedSettings", args); }

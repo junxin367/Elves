@@ -2,7 +2,7 @@
 
 Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工作区使用直接运行的原生 ES module；代理管理器由 React/Vite 构建为独立 Tauri 资源，不再进入 Harness 的资源清单。Harness、浏览器 PWA、Android APK 和 Elves Windows 客户端只内嵌会话工作区资源。
 
-`session-status.js` 提供无页面副作用的九状态展示、提示文字与跨 iframe 摘要校验，供主列表、侧边菜单和标签共用；优先级与图形配色遵循[会话正文阅读与未读](../core/product-behavior.md#会话正文阅读与未读)。内部执行保护仍保留统一等待分组，展示时区分审批和回复；后台状态复用 `background-tasks.js` 的原生任务规范化。业务入口仍负责读取身份、请求代次及写操作权限；图标状态不能授予操作能力。
+`session-status.js` 提供无页面副作用的九状态展示、提示文字与状态摘要校验，供主列表、侧边菜单和同文档侧边标签共用；优先级与图形配色遵循[会话正文阅读与未读](../core/product-behavior.md#会话正文阅读与未读)。内部执行保护仍保留统一等待分组，展示时区分审批和回复；后台状态复用 `background-tasks.js` 的原生任务规范化。业务入口仍负责读取身份、请求代次及写操作权限；图标状态不能授予操作能力。
 
 原入口 `app.js` 约 1.8 万行，现拆分为 90 行的入口和 `ui/`、`core/`、`features/` 下的 102 个模块（最大模块约 1100 行）。拆分分两步：先按领域拆出模块，再按用户要求完成完整分层重构、消除模块间的循环依赖（2026-11-15）。两步都只移动代码、改写模块间的状态写入与上层调用方式，不改变页面行为；原有注释（含用户需求注释）全部随所属声明迁移。
 
@@ -14,7 +14,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | --- | --- | --- | --- |
 | 入口 | `app.js` | 注册上层动作，按固定顺序调用各模块的启动函数，最后发起连接 | 全部 |
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
-| 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js` | `core/`、`ui/`、根目录独立模块 |
+| 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js`、同文档多实例面板注册表 `pane-registry.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
 | 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
 
@@ -49,8 +49,8 @@ flowchart TB
 | --- | --- |
 | `session/` | 实例 `instances.js` 与实例目录加载 `instance-catalog.js`、会话能力 `capabilities.js` 与动作能力 `action-capabilities.js`、连接状态 `connection.js`、连接共享状态与线路延迟 `connection-state.js`、连接生命周期 `lifecycle.js`、页面挂起与恢复 `page-lifecycle.js`、登录 `login.js`、关联/侧边会话 `related.js` 及其状态 `related-state.js`、工作区侧边面板 `side-panel.js`、会话展示缓存 `thread-cache.js` 与显示快照 `thread-display.js` |
 | `sidebar/` | 列表渲染 `list.js` 及其状态 `list-state.js`、会话操作与偏好 `actions.js`、删除会话 `thread-deletion.js` 与删除记录 `deletion-state.js`、类型筛选与项目显示上限 `filters.js` |
-| `composer/` | 输入区 `composer.js` 与发送状态 `send-state.js`、草稿存储 `drafts.js` 与恢复 `draft-restore.js`、编辑器 `prompt-editor.js` 与撤销历史 `prompt-edit-history.js`、模型目录加载 `models.js`、选项状态 `options-state.js`、当前模型 `model-choice.js`、模型目录查询 `model-catalog.js`、新建会话 `new-chat.js` 及其选择状态 `creation-state.js` 与记忆设置 `new-chat-settings.js`、权限 `permissions.js`、斜杠命令 `skills.js`、Skill 目录 `skill-catalog.js`、已选 Skill `selected-skills.js`、输入区菜单 `composer-menus.js`、用量 `metrics.js`、Claude 额度 `claude-usage.js`、提示词优化 `prompt-optimization.js` |
-| `conversation/` | 会话选择 `selection.js` 及其状态 `selection-state.js`、历史读取 `history.js`、正文视图 `history-view.js` 及共享状态 `history-state.js`、正文暂存 `transcript.js`、实时事件 `events.js` 与同步状态 `event-sync.js`、写操作与回执 `pending.js`、待发送状态 `pending-state.js` 与本地保存 `pending-store.js`、上下文压缩 `compaction.js`、过程事件 `transcript-events.js` |
+| `composer/` | 输入区 `composer.js`、主侧共享规则与浮层几何 `composer-rules.js`、可实例化多面板输入区 `session-composer.js` 及菜单/发送/辅助控制器（`session-menu-controller.js` / `session-send-controller.js` / `session-aux-controller.js`）、发送状态 `send-state.js`、草稿存储 `drafts.js` 与恢复 `draft-restore.js`、编辑器 `prompt-editor.js` 与撤销历史 `prompt-edit-history.js`、模型目录加载 `models.js`、选项状态 `options-state.js`、当前模型 `model-choice.js`、模型目录查询 `model-catalog.js`、新建会话 `new-chat.js` 及其选择状态 `creation-state.js` 与记忆设置 `new-chat-settings.js`、权限 `permissions.js`、斜杠命令 `skills.js`、Skill 目录 `skill-catalog.js`、已选 Skill `selected-skills.js`、输入区菜单 `composer-menus.js`、用量 `metrics.js`、Claude 额度 `claude-usage.js`、提示词优化 `prompt-optimization.js` |
+| `conversation/` | 会话选择 `selection.js` 及其状态 `selection-state.js`、统一会话生命周期与多面板同步模型 `session-model.js`、可复用会话读取与历史分页控制器 `session-reader.js`、历史读取 `history.js`、正文视图 `history-view.js` 及共享状态 `history-state.js`、同文档多实例会话面板壳 `conversation-pane.js`、活跃流缓存 `live-store.js`、流式节拍器 `stream-pacer.js`、正文暂存 `transcript.js`、实时事件 `events.js` 与同步状态 `event-sync.js`、写操作与回执 `pending.js`、待发送状态 `pending-state.js` 与本地保存 `pending-store.js`、上下文压缩 `compaction.js`、过程事件 `transcript-events.js` |
 | `messages/` | 正文条目 `items.js` 与条目展示 `item-presentation.js`、用户消息 `user-content.js`、消息编辑 `message-edit.js`、媒体 `media.js` 与 `media-state.js`、工具输出 `tool-output.js` 与工具识别 `tool-info.js`、子代理 `subagents.js`、活动分组 `activity.js` 与 `activity-state.js`、变更文件 `edited-files.js` |
 | `queue/` | 排队消息 `queue.js`、队列共享状态 `state.js`、排队编辑 `queued-edit.js` 与恢复 `queued-edit-recovery.js`、发送显示 `sent-display.js` |
 | `goal/` | 目标输入 `composer.js` 与提交确认 `composer-submission.js`、目标状态 `status.js`、共享状态 `state.js` |
@@ -154,7 +154,7 @@ flowchart TB
 | `apps/elves-android/app/build.gradle` 的 `bundledWebResources` | APK 内置网页包 |
 | `scripts/update-remote-service.ps1` 的 `Get-RemoteUpdateSource` | 正式服务更新的目标清单与内嵌资源核对 |
 
-服务端对清单内全部资源统一返回 `Cache-Control: no-cache` 并以 ETag 复验。`file-preview.html` 只进入本机客户端清单；远程服务、PWA 和 Android 不向网络或缓存开放这个独立预览页，`session-tools.js`、`session-files.js` 等页面内预览资源继续共享。`/side-thread` 与缓存恢复页仍为 `no-store`。
+服务端对清单内全部资源统一返回 `Cache-Control: no-cache` 并以 ETag 复验。`file-preview.html` 只进入本机客户端清单；远程服务、PWA 和 Android 不向网络或缓存开放这个独立预览页，`session-tools.js`、`session-files.js` 等页面内预览资源继续共享。缓存恢复页仍为 `no-store`；全站页面统一返回 `X-Frame-Options: DENY` 与 `frame-ancestors 'none'`，不再提供 `/side-thread` 嵌入路由。
 
 新增模块的步骤：
 

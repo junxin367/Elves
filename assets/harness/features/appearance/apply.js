@@ -1,4 +1,4 @@
-// 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，外观启动与侧边面板同步；外观状态、默认值与背景存储在 theme.js。
+// 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，以及外观启动；外观状态、默认值与背景存储在 theme.js。
 
 import { isAndroidContainer, subscribeAndroidAmbientLight } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
@@ -22,19 +22,13 @@ import { refitComposerMenus } from "../composer/composer-menus.js";
 import { resizeComposerInput, resizeEditorInput } from "../composer/prompt-editor.js";
 import { scheduleMermaidBlocks } from "../messages/media-state.js";
 import { editingMessage } from "../messages/message-edit.js";
-import { workspaceSidePanel } from "../session/side-panel.js";
+import { notifySidePanesThemeOrLayoutChanged } from "../../core/pane-registry.js";
 
 let appearanceTransition = null;
 
 export function syncRemoteBackground() {
   const image = $("#remote-background");
   if (!image) return;
-  // 用户要求侧边标签与主会话共用同一背景合成：图片只由父页面绘制一次，避免 iframe 重铺、错位或叠加透明度。
-  if (workspaceSidePanel) {
-    image.hidden = true;
-    image.removeAttribute("src");
-    return;
-  }
   image.hidden = !remoteBackground.dataUrl;
   image.style.opacity = String(appearance.backgroundOpacity / 100);
   image.style.objectFit = appearance.backgroundFit;
@@ -190,6 +184,7 @@ export function applyAppearance(save = false) {
   resizeComposerInput();
   resizeEditorInput(editingMessage?.input);
   refitComposerMenus();
+  if (typeof notifySidePanesThemeOrLayoutChanged === "function") notifySidePanesThemeOrLayoutChanged();
   if ($("#messages")) scheduleMermaidBlocks();
 }
 
@@ -227,21 +222,18 @@ export function startAppearance() {
     });
   }
   recordThemeDiagnostic("theme.snapshot", { reason: "startup" });
-  // 侧边页面沿用父页面底图，不再为每个标签从 IndexedDB 重读整张背景图片。
-  if (!workspaceSidePanel) {
-    const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
-    void readRemoteBackground().then(record => {
-      if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
-      if (record && typeof record.dataUrl === "string" && remoteBackgroundDataPattern.test(record.dataUrl))
-        setRemoteBackground({ dataUrl: record.dataUrl, name: String(record.name || "背景图片") });
-      syncRemoteBackground();
-      syncAppearanceThemeControls?.();
-    }).catch(() => {
-      if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
-      setRemoteBackgroundError("无法读取已保存的背景图片。");
-      syncAppearanceThemeControls?.();
-    });
-  }
+  const initialRemoteBackgroundOperation = setRemoteBackgroundOperation(remoteBackgroundOperation + 1);
+  void readRemoteBackground().then(record => {
+    if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+    if (record && typeof record.dataUrl === "string" && remoteBackgroundDataPattern.test(record.dataUrl))
+      setRemoteBackground({ dataUrl: record.dataUrl, name: String(record.name || "背景图片") });
+    syncRemoteBackground();
+    syncAppearanceThemeControls?.();
+  }).catch(() => {
+    if (initialRemoteBackgroundOperation !== remoteBackgroundOperation) return;
+    setRemoteBackgroundError("无法读取已保存的背景图片。");
+    syncAppearanceThemeControls?.();
+  });
   setInterval(() => {
     applyAutomaticAppearance(true);
     recordThemeDiagnostic("theme.snapshot", { reason: "timer" });
@@ -267,14 +259,5 @@ export function startAppearance() {
     recordThemeDiagnostic("theme.ambient", { reason: "sensor" });
     applyAutomaticAppearance(true, { reason: "sensor" });
     syncAppearanceThemeControls?.lightReading?.();
-  });
-}
-// 侧边面板跟随主页面保存的外观设置。
-export function installSidePanelAppearanceSync() {
-  window.addEventListener("storage", event => {
-    if (!workspaceSidePanel || event.key !== "codex-elves-web-appearance") return;
-    const shared = Object.fromEntries(["conversationWidth", "projectThreadLimit", "sessionTypes", "sessionInstances", "sessionFilter"]
-      .map(key => [key, appearance[key]]));
-    setAppearance({ ...readAppearance(), ...shared }); applyAppearance();
   });
 }

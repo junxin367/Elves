@@ -4,6 +4,7 @@ import { observeChannelConfiguration, remoteChannelRoutes } from "../../channels
 import {
   reconnectChangedAuthorization, renderApprovals, scheduleMessages, syncSharedSettings, updateComposer
 } from "../../core/actions.js";
+import { notifySidePanesConnectionChanged } from "../../core/pane-registry.js";
 import {
   connected, nativeConnectionVersion, pageLeaving, selectedId, session, setConnected, setSession, thread
 } from "../../core/state.js";
@@ -156,6 +157,7 @@ export function setConnection(value) {
       || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
+  if (changed && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(value);
   if (changed && selectedId && typeof scheduleMessages === "function") scheduleMessages();
   if (thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
