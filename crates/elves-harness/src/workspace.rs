@@ -1,11 +1,11 @@
 //! 根据会话后端确认的工作目录，提供只读文件和多仓库 Git 视图。
 use std::collections::{HashSet, VecDeque};
-#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
@@ -32,6 +32,9 @@ const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
+const MAX_SAFE_DIRECTORY_BYTES: usize = 64 * 1024;
+const MAX_SAFE_DIRECTORIES: usize = 256;
+const SAFE_DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(5);
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 // 多仓库按目录发现，最多扫描 2 万个目录、10 万个目录项或 5 秒；
@@ -73,10 +76,28 @@ struct WorkspaceRepositories {
 
 struct GitOutput {
     bytes: Vec<u8>,
+    stderr: Vec<u8>,
     success: bool,
     exit_code: Option<i32>,
     truncated: bool,
 }
+
+#[derive(Clone, PartialEq, Eq)]
+struct SafeDirectoryCacheKey {
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    global_stamps: Vec<Option<(u64, Option<SystemTime>)>>,
+}
+
+struct SafeDirectoryCache {
+    key: SafeDirectoryCacheKey,
+    loaded_at: Instant,
+    entries: Vec<String>,
+}
+
+static SAFE_DIRECTORY_CACHE: OnceLock<tokio::sync::Mutex<Option<SafeDirectoryCache>>> =
+    OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Blob {
@@ -772,6 +793,12 @@ async fn branch_metadata(root: &Path, authorization: &HarnessAuthorization) -> V
         if branch.truncated {
             return Err(ApiError::new(503, "Git 分支名称超过读取上限"));
         }
+        if is_dubious_ownership_error(&branch) {
+            return Err(ApiError::new(
+                503,
+                "Git 因目录所有权校验拒绝读取，请在 Git 全局配置中添加 safe.directory",
+            ));
+        }
         if branch.success {
             let name = String::from_utf8(branch.bytes)
                 .map_err(|_| ApiError::new(422, "Git 分支名称编码无法识别"))?;
@@ -791,6 +818,12 @@ async fn branch_metadata(root: &Path, authorization: &HarnessAuthorization) -> V
         .await?;
         if head.truncated {
             return Err(ApiError::new(503, "Git HEAD 超过读取上限"));
+        }
+        if is_dubious_ownership_error(&head) {
+            return Err(ApiError::new(
+                503,
+                "Git 因目录所有权校验拒绝读取，请在 Git 全局配置中添加 safe.directory",
+            ));
         }
         let success = head.success;
         let head = String::from_utf8_lossy(&head.bytes).trim().to_owned();
@@ -1521,6 +1554,12 @@ impl Repository {
             &authorization,
         )
         .await?;
+        if is_dubious_ownership_error(&result) {
+            return Err(ApiError::new(
+                403,
+                "Git 因目录所有权校验拒绝读取该仓库，请在 Git 全局配置中添加 safe.directory 后重试",
+            ));
+        }
         if !result.success || result.truncated {
             return Err(ApiError::new(422, "当前会话的工作目录不在 Git 仓库中"));
         }
@@ -1540,6 +1579,12 @@ impl Repository {
             &authorization,
         )
         .await?;
+        if is_dubious_ownership_error(&head) {
+            return Err(ApiError::new(
+                403,
+                "Git 因目录所有权校验拒绝读取该仓库，请在 Git 全局配置中添加 safe.directory 后重试",
+            ));
+        }
         let head = if head.success {
             let oid = String::from_utf8_lossy(&head.bytes).trim().to_owned();
             if !valid_oid(&oid) {
@@ -2158,16 +2203,20 @@ async fn git_configured(
     authorization: Option<&HarnessAuthorization>,
     extra_config: &[&str],
 ) -> Result<GitOutput, ApiError> {
+    // 用户确认按白名单透传全局/系统 safe.directory：继续屏蔽全局 hooks/filters/外部命令，
+    // 同时让本机已信任的异 SID / 迁移盘项目能正常识别分支与变更。
+    let safe_directories = git_safe_directory_config().await?;
     let reads_worktree = matches!(args.first(), Some(&"status") | Some(&"diff"));
-    let mut config = if reads_worktree {
-        git_safe_read_config(cwd).await?
-    } else {
-        Vec::new()
-    };
+    let mut config = safe_directories.clone();
+    if reads_worktree {
+        config.extend(git_safe_read_config(cwd).await?);
+    }
     config.extend(extra_config.iter().map(|value| (*value).to_owned()));
     // status/diff can invoke arbitrary clean/process filters while hashing a
     // worktree file. Clear every configured driver, not just the common LFS one.
     if reads_worktree {
+        // 枚举仓库本地 filter.* 时必须携带同一份 safe_directories，否则 dubious ownership 仓库
+        // 在此步会被 Git 跳过 .git/config 而漏清本地过滤器，进而在随后的主命令中执行。
         let filters = git_process(
             cwd,
             &[
@@ -2178,7 +2227,7 @@ async fn git_configured(
                 r"^filter\..*\.(clean|smudge|process|required)$",
             ],
             64 * 1024,
-            &[],
+            &safe_directories,
         )
         .await?;
         if filters.truncated {
@@ -2208,6 +2257,156 @@ async fn git_configured(
             .map_err(super::authorization_error)?;
     }
     git_process(cwd, args, limit, &config).await
+}
+
+fn is_dubious_ownership_error(output: &GitOutput) -> bool {
+    !output.success
+        && output.exit_code == Some(128)
+        && String::from_utf8_lossy(&output.stderr)
+            .to_ascii_lowercase()
+            .contains("dubious ownership")
+}
+
+fn safe_directory_cache_key() -> SafeDirectoryCacheKey {
+    let home = std::env::var_os("HOME");
+    let userprofile = std::env::var_os("USERPROFILE");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let mut candidate_files = Vec::with_capacity(4);
+    if let Some(dir) = home.as_ref() {
+        let base = PathBuf::from(dir);
+        candidate_files.push(base.join(".gitconfig"));
+        if xdg_config_home.is_none() {
+            candidate_files.push(base.join(".config").join("git").join("config"));
+        }
+    }
+    if let Some(dir) = userprofile.as_ref()
+        && home.as_ref() != Some(dir)
+    {
+        let base = PathBuf::from(dir);
+        candidate_files.push(base.join(".gitconfig"));
+        if xdg_config_home.is_none() && home.is_none() {
+            candidate_files.push(base.join(".config").join("git").join("config"));
+        }
+    }
+    if let Some(dir) = xdg_config_home.as_ref() {
+        candidate_files.push(PathBuf::from(dir).join("git").join("config"));
+    }
+    let global_stamps = candidate_files
+        .into_iter()
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()))
+        })
+        .collect();
+    SafeDirectoryCacheKey {
+        home,
+        userprofile,
+        xdg_config_home,
+        global_stamps,
+    }
+}
+
+fn parse_safe_directory_config(
+    system_bytes: &[u8],
+    global_bytes: &[u8],
+) -> Result<Vec<String>, ApiError> {
+    let mut entries = Vec::new();
+    // 严格按先系统后全局的 Git 优先级求值；空值条目清空此前全部 safe.directory 记录。
+    for bytes in [system_bytes, global_bytes] {
+        if bytes.is_empty() {
+            continue;
+        }
+        let trimmed = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        for record in trimmed.split(|byte| *byte == 0) {
+            let value = std::str::from_utf8(record)
+                .map_err(|_| ApiError::new(503, "Git safe.directory 设置编码无效"))?;
+            if value.is_empty() {
+                entries.clear();
+                continue;
+            }
+            if value.chars().any(char::is_control) {
+                return Err(ApiError::new(503, "Git safe.directory 设置包含无效字符"));
+            }
+            entries.push(format!("safe.directory={value}"));
+        }
+    }
+    if entries.len() > MAX_SAFE_DIRECTORIES {
+        return Err(ApiError::new(503, "Git safe.directory 条目过多"));
+    }
+    Ok(entries)
+}
+
+async fn git_safe_directory_config() -> Result<Vec<String>, ApiError> {
+    let cache = SAFE_DIRECTORY_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let key = safe_directory_cache_key();
+    let mut guard = cache.lock().await;
+    if let Some(entry) = guard.as_ref()
+        && entry.key == key
+        && entry.loaded_at.elapsed() < SAFE_DIRECTORY_CACHE_TTL
+    {
+        return Ok(entry.entries.clone());
+    }
+    // 仅在系统临时目录中按 --system / --global 读取 safe.directory，绝不接触目标仓库的 .git/config。
+    let probe_dir = std::env::temp_dir();
+    let probe_dir = if probe_dir.is_dir() {
+        probe_dir
+    } else {
+        PathBuf::from(".")
+    };
+    let system = git_process_with_config_sources(
+        &probe_dir,
+        &[
+            "config",
+            "--null",
+            "--includes",
+            "--system",
+            "--get-all",
+            "safe.directory",
+        ],
+        MAX_SAFE_DIRECTORY_BYTES,
+        &[],
+        true,
+    )
+    .await?;
+    if system.truncated {
+        return Err(ApiError::new(503, "Git 系统 safe.directory 配置超过读取上限"));
+    }
+    let global = git_process_with_config_sources(
+        &probe_dir,
+        &[
+            "config",
+            "--null",
+            "--includes",
+            "--global",
+            "--get-all",
+            "safe.directory",
+        ],
+        MAX_SAFE_DIRECTORY_BYTES,
+        &[],
+        true,
+    )
+    .await?;
+    if global.truncated {
+        return Err(ApiError::new(503, "Git 全局 safe.directory 配置超过读取上限"));
+    }
+    let system_bytes = if system.success {
+        system.bytes.as_slice()
+    } else {
+        &[]
+    };
+    let global_bytes = if global.success {
+        global.bytes.as_slice()
+    } else {
+        &[]
+    };
+    let entries = parse_safe_directory_config(system_bytes, global_bytes)?;
+    *guard = Some(SafeDirectoryCache {
+        key,
+        loaded_at: Instant::now(),
+        entries: entries.clone(),
+    });
+    Ok(entries)
 }
 
 async fn git_safe_read_config(cwd: &Path) -> Result<Vec<String>, ApiError> {
@@ -2384,7 +2583,7 @@ async fn git_process_with_config_sources(
             child.wait(),
         );
         let (bytes, truncated) = output.map_err(|_| ApiError::new(503, "无法读取 Git 命令结果"))?;
-        let (_, stderr_truncated) =
+        let (stderr, stderr_truncated) =
             error.map_err(|_| ApiError::new(503, "无法读取 Git 错误结果"))?;
         let status = status.map_err(|_| ApiError::new(503, "无法等待 Git 命令完成"))?;
         if stderr_truncated && !truncated {
@@ -2395,6 +2594,7 @@ async fn git_process_with_config_sources(
         }
         Ok(GitOutput {
             bytes,
+            stderr,
             success: status.success(),
             exit_code: status.code(),
             truncated,
@@ -2820,6 +3020,7 @@ fn added_diff(path: &str, bytes: &[u8]) -> GitOutput {
     }
     GitOutput {
         bytes: diff.into_bytes(),
+        stderr: Vec::new(),
         success: true,
         exit_code: Some(0),
         truncated,
@@ -6845,5 +7046,322 @@ mod tests {
                 .code,
             401
         );
+    }
+
+    #[test]
+    fn parse_safe_directory_config_respects_order_reset_and_validation() {
+        let entries = parse_safe_directory_config(
+            b"C:/system repo\0",
+            b"E:/code/\xe4\xb8\xad\xe6\x96\x87 repo\0*\0",
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                "safe.directory=C:/system repo",
+                "safe.directory=E:/code/中文 repo",
+                "safe.directory=*",
+            ]
+        );
+
+        // 全局空值条目必须遵循 Git 原生重置语义，清空此前系统与全局已累积的条目。
+        let reset = parse_safe_directory_config(
+            b"C:/system-a\0C:/system-b\0",
+            b"D:/before-reset\0\0E:/after-reset\0",
+        )
+        .unwrap();
+        assert_eq!(reset, vec!["safe.directory=E:/after-reset"]);
+
+        let cleared = parse_safe_directory_config(b"C:/system-a\0", b"\0").unwrap();
+        assert!(cleared.is_empty());
+
+        // 拒绝控制字符和非 UTF-8 内容。
+        assert!(parse_safe_directory_config(b"", b"E:/bad\npath\0").is_err());
+        assert!(parse_safe_directory_config(b"", b"E:/bad\tpath\0").is_err());
+        assert!(parse_safe_directory_config(b"\xff\0", b"").is_err());
+
+        // 恰好达到上限允许，超出上限拒绝。
+        let at_limit = (0..MAX_SAFE_DIRECTORIES)
+            .map(|idx| format!("E:/repo-{idx}\0"))
+            .collect::<String>();
+        assert_eq!(
+            parse_safe_directory_config(b"", at_limit.as_bytes())
+                .unwrap()
+                .len(),
+            MAX_SAFE_DIRECTORIES
+        );
+        let over_limit = (0..=MAX_SAFE_DIRECTORIES)
+            .map(|idx| format!("E:/repo-{idx}\0"))
+            .collect::<String>();
+        assert!(parse_safe_directory_config(b"", over_limit.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn dubious_ownership_detection_distinguishes_ownership_from_non_git() {
+        let dubious = GitOutput {
+            bytes: Vec::new(),
+            stderr: b"fatal: detected dubious ownership in repository at 'E:/code/repo'\n".to_vec(),
+            success: false,
+            exit_code: Some(128),
+            truncated: false,
+        };
+        assert!(is_dubious_ownership_error(&dubious));
+
+        let mixed_case = GitOutput {
+            bytes: Vec::new(),
+            stderr: b"fatal: Detected Dubious Ownership in repository".to_vec(),
+            success: false,
+            exit_code: Some(128),
+            truncated: false,
+        };
+        assert!(is_dubious_ownership_error(&mixed_case));
+
+        let non_git = GitOutput {
+            bytes: Vec::new(),
+            stderr: b"fatal: not a git repository (or any of the parent directories): .git\n"
+                .to_vec(),
+            success: false,
+            exit_code: Some(128),
+            truncated: false,
+        };
+        assert!(!is_dubious_ownership_error(&non_git));
+
+        let success = GitOutput {
+            bytes: b"main\n".to_vec(),
+            stderr: b"dubious ownership".to_vec(),
+            success: true,
+            exit_code: Some(0),
+            truncated: false,
+        };
+        assert!(!is_dubious_ownership_error(&success));
+
+        let other_code = GitOutput {
+            bytes: Vec::new(),
+            stderr: b"fatal: detected dubious ownership".to_vec(),
+            success: false,
+            exit_code: Some(1),
+            truncated: false,
+        };
+        assert!(!is_dubious_ownership_error(&other_code));
+    }
+
+    #[tokio::test]
+    async fn workspace_safe_directory_whitelist_and_filter_isolation_in_isolated_home() {
+        let fixture = fixture_dir();
+        let mut child = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "workspace::tests::workspace_safe_directory_fixture_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CODEX_ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT", fixture.path())
+            .env("HOME", fixture.path().join("home"))
+            .env("USERPROFILE", fixture.path().join("home"))
+            .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "safe.directory 隔离测试失败：\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "仅由隔离 HOME 的父测试调用，不改宿主 Git 配置"]
+    async fn workspace_safe_directory_fixture_child() {
+        let Ok(fixture) = std::env::var("CODEX_ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT") else {
+            return;
+        };
+        let fixture = PathBuf::from(fixture);
+        let home = fixture.join("home");
+        let xdg_git = fixture.join("xdg/git");
+        let repo_dir = fixture.join("repo");
+        for directory in [&home, &xdg_git, &repo_dir] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+
+        // 1. 仅配置全局与 include 中的 safe.directory，且先写一条空值重置屏蔽系统配置干扰。
+        std::fs::write(
+            home.join("included-safe.gitconfig"),
+            "[safe]\n\tdirectory = E:/trusted/from-include\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[safe]\n\tdirectory =\n\tdirectory = E:/trusted/first repo\n[include]\n\tpath = included-safe.gitconfig\n",
+        )
+        .unwrap();
+        let initial = git_safe_directory_config().await.unwrap();
+        assert_eq!(
+            initial,
+            vec![
+                "safe.directory=E:/trusted/first repo",
+                "safe.directory=E:/trusted/from-include",
+            ]
+        );
+
+        // 2. 更新 .gitconfig 后，缓存键文件指纹立刻触发刷新，无需等待 5 秒 TTL。
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[safe]\n\tdirectory =\n\tdirectory = E:/trusted/updated-after-change\n",
+        )
+        .unwrap();
+        let refreshed = git_safe_directory_config().await.unwrap();
+        assert_eq!(
+            refreshed,
+            vec!["safe.directory=E:/trusted/updated-after-change"]
+        );
+
+        // 3. 空值重置必须清空此前所有条目，且目标仓库本地 .git/config 中的 safe.directory 绝不能被采纳。
+        std::fs::write(home.join(".gitconfig"), "[safe]\n\tdirectory =\n").unwrap();
+        assert!(git_safe_directory_config().await.unwrap().is_empty());
+
+        assert!(
+            git_unchecked(&repo_dir, &["init", "--quiet"], 16 * 1024)
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            git_unchecked(
+                &repo_dir,
+                &["config", "--local", "safe.directory", "*"],
+                16 * 1024
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        assert!(
+            git_safe_directory_config().await.unwrap().is_empty(),
+            "目标仓库 .git/config 中的 safe.directory 绝不能进入全局白名单"
+        );
+
+        // 4. 全局启用 safe.directory=* 后，仓库本地恶意 filter.* 仍须被 git_configured 清除不执行。
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[safe]\n\tdirectory =\n\tdirectory = *\n",
+        )
+        .unwrap();
+        assert_eq!(
+            git_safe_directory_config().await.unwrap(),
+            vec!["safe.directory=*"]
+        );
+        assert!(
+            git_unchecked(
+                &repo_dir,
+                &[
+                    "config",
+                    "--local",
+                    "filter.guard-local.clean",
+                    "workspace-local-filter-that-must-not-execute",
+                ],
+                16 * 1024,
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        assert!(
+            git_unchecked(
+                &repo_dir,
+                &["config", "--local", "filter.guard-local.required", "true"],
+                16 * 1024,
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        std::fs::write(repo_dir.join(".gitattributes"), "* filter=guard-local\n").unwrap();
+        std::fs::write(repo_dir.join("tracked.txt"), "before\n").unwrap();
+        assert!(
+            git_unchecked(
+                &repo_dir,
+                &[
+                    "-c",
+                    "filter.guard-local.clean=",
+                    "-c",
+                    "filter.guard-local.required=false",
+                    "add",
+                    "--",
+                    "tracked.txt",
+                ],
+                16 * 1024,
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        std::fs::write(repo_dir.join("tracked.txt"), "after\n").unwrap();
+        let diff = git_unchecked(
+            &repo_dir,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "tracked.txt",
+            ],
+            16 * 1024,
+        )
+        .await
+        .unwrap();
+        assert!(
+            diff.success,
+            "带 safe.directory=* 读取 diff 时仍应清除本地 filter，stderr={}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+        assert!(String::from_utf8_lossy(&diff.bytes).contains("+after"));
+    }
+
+    #[tokio::test]
+    #[ignore = "实机联调：需通过 ELVES_LIVE_SAFE_DIR_REPO 指定异 SID 仓库路径"]
+    async fn workspace_live_dubious_ownership_repo_behavior() {
+        let Ok(repo_path) = std::env::var("ELVES_LIVE_SAFE_DIR_REPO") else {
+            return;
+        };
+        let target = PathBuf::from(&repo_path);
+        assert!(target.is_dir(), "目标仓库不存在: {repo_path}");
+        let (_fixture, _state, helper_repo) = fixture_repo().await;
+        let auth = helper_repo.authorization.clone();
+
+        if std::env::var("ELVES_LIVE_EXPECT_BLOCKED").ok().as_deref() == Some("1") {
+            let meta = branch_metadata(&target, &auth).await;
+            assert_eq!(
+                meta,
+                json!({"branch": null, "detachedHead": null, "unavailable": true}),
+                "未信任的 dubious ownership 仓库不应伪装为无 Git 分支: {meta}"
+            );
+            let err = Repository::discover(target, auth).await.err().unwrap();
+            assert_eq!(err.code, 403, "unexpected err: {}", err.message);
+            assert!(
+                err.message.contains("safe.directory"),
+                "错误提示应引导配置 safe.directory: {}",
+                err.message
+            );
+        } else {
+            let meta = branch_metadata(&target, &auth).await;
+            assert!(
+                meta.get("unavailable").is_none(),
+                "已信任仓库不应返回 unavailable: {meta}"
+            );
+            let branch = meta["branch"].as_str().unwrap_or("");
+            assert!(!branch.is_empty(), "应读取到真实分支名: {meta}");
+            let discovered = Repository::discover(target, auth).await.unwrap();
+            assert!(!discovered.root.as_os_str().is_empty());
+            if let Ok(expected_branch) = std::env::var("ELVES_LIVE_EXPECT_BRANCH") {
+                assert_eq!(branch, expected_branch);
+            }
+        }
     }
 }
