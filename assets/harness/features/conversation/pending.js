@@ -22,7 +22,9 @@ import { beginReceiptActivity, receiptNotice, receiptSurface } from "./receipt-c
 import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState, goalVersion } from "../goal/state.js";
-import { cancelMessageEdit, editingMessage } from "../messages/message-edit.js";
+import {
+  applyAcceptedMessageEdit, cancelMessageEdit, editingMessage, noteLocalMessageEditFailed
+} from "../messages/message-edit.js";
 import { applyQueueReorderResult, applyQueueSnapshot, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
 import { scheduleReload } from "./event-sync.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
@@ -350,8 +352,20 @@ async function checkOriginalReceipt(current) {
         || current.action === "create" && typeof current.agySending === "boolean") retry(5000);
       updateComposer(); return;
     }
+    let editFailedAfterRevert = false;
     if (receipt.state === "failed") {
       markReceiptFeedback(current, "failed", receipt.result);
+      if (current.action === "editMessage") {
+        const revertRecorded = typeof noteLocalMessageEditFailed === "function"
+          ? noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId) : false;
+        if (revertRecorded
+            || (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true)
+            || /历史已回退/.test(String(receipt.result?.message || ""))) {
+          current._editRevertedBeforeFail = true;
+        }
+        editFailedAfterRevert = current._editRevertedBeforeFail === true;
+        if (editingMessage?.threadId === current.payload?.threadId) cancelMessageEdit({ focus: false });
+      }
       try { await recoverFailedInput(current); }
       catch (error) {
         notice(error.message || "输入恢复失败，原请求回执已保留，请勿重新发送。", true);
@@ -464,10 +478,23 @@ async function checkOriginalReceipt(current) {
     const queued = receipt.state === "completed" && current.action === "send"
       && applyQueuedSendResult(current.payload.threadId, receipt.result,
         current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
+    let editHandoff = null;
     if (receipt.state === "completed") {
       if (current.action === "editMessage") {
-        clearSentMessageDisplays(current.payload.threadId, { retire: true });
-        if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+        // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。
+        if (typeof applyAcceptedMessageEdit === "function") {
+          editHandoff = applyAcceptedMessageEdit({
+            threadId: current.payload.threadId,
+            turnId: current.payload.turnId,
+            messageId: current.payload.messageId,
+            prompt: current.payload.prompt,
+            clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
+            result: receipt.result
+          });
+        } else {
+          clearSentMessageDisplays(current.payload.threadId, { retire: true });
+          if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+        }
       } else clearSubmittedDraft(current.payload,
         (selectedId === current.payload.threadId || (creating && current.action === "create")) && current.selectionToken === selectionToken);
     } else notice(receipt.result?.message || "上一条消息未发送", true);
@@ -488,9 +515,15 @@ async function checkOriginalReceipt(current) {
       try { await selectCreatedThread(createdThreadId); }
       finally { finishSync?.(); }
     } else if (selectedId === current.payload.threadId) {
-      if (current.action === "editMessage" && receipt.state === "completed")
+      if (current.action === "editMessage" && receipt.state === "completed") {
+        if (!editHandoff || editHandoff.needsFullSelect) {
+          await selectThread(selectedId, { closeSidebar: false, force: true });
+        } else {
+          await reloadThread();
+        }
+      } else if (current.action === "editMessage" && receipt.state === "failed" && editFailedAfterRevert) {
         await selectThread(selectedId, { closeSidebar: false, force: true });
-      else if (!queued) {
+      } else if (!queued) {
         const canCheckSync = receipt.state === "completed" && typeof sendSyncSatisfied === "function";
         const syncSubmission = canCheckSync ? {
           payload: current.payload, phase: "syncing",
@@ -576,20 +609,49 @@ async function checkOriginalReceipt(current) {
         };
         const confirmed = await confirmPendingSend(current).catch(() => null);
         if (confirmed?.ok === false && stillCurrent()) {
+          if (isEdit) {
+            const revertRecorded = typeof noteLocalMessageEditFailed === "function"
+              ? noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId) : false;
+            if (revertRecorded
+                || (editingMessage?.threadId === current.payload?.threadId && editingMessage.reverted === true)
+                || /历史已回退/.test(String(confirmed.message || ""))) {
+              current._editRevertedBeforeFail = true;
+            }
+          }
+          const revertedBeforeFail = isEdit && current._editRevertedBeforeFail === true;
           closeInlineEditForRecovery();
           try { await recoverFailedInput(current); }
           catch (failure) { notice(failure.message, true); retry(5000); return; }
           if (!stillCurrent()) return;
           savePending(null, current);
           notice(confirmed.message, true);
+          if (revertedBeforeFail && selectedId === current.payload?.threadId)
+            await selectThread(selectedId, { closeSidebar: false, force: true });
         } else if (confirmed && stillCurrent()) {
           savePending(null, current);
           if (isEdit) {
-            clearSentMessageDisplays(current.payload.threadId, { retire: true });
-            if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+            const editHandoff = typeof applyAcceptedMessageEdit === "function"
+              ? applyAcceptedMessageEdit({
+                  threadId: current.payload.threadId,
+                  turnId: current.payload.turnId,
+                  messageId: current.payload.messageId,
+                  prompt: current.payload.prompt,
+                  clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
+                  result: confirmed
+                })
+              : null;
+            if (!editHandoff) {
+              clearSentMessageDisplays(current.payload.threadId, { retire: true });
+              if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
+            }
             updateComposer();
-            if (selectedId === current.payload.threadId)
-              await selectThread(selectedId, { closeSidebar: false, force: true });
+            if (selectedId === current.payload.threadId) {
+              if (!editHandoff || editHandoff.needsFullSelect) {
+                await selectThread(selectedId, { closeSidebar: false, force: true });
+              } else {
+                await reloadThread();
+              }
+            }
           } else {
             applyQueuedSendResult(current.payload.threadId, confirmed,
               current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
@@ -601,6 +663,8 @@ async function checkOriginalReceipt(current) {
         } else if (stillCurrent()) {
           // 回执已丢失时同样只认服务端按原生证据的结案；否则继续只读核对。
           if (await sendNotDelivered(current).catch(() => false) && stillCurrent()) {
+            if (isEdit && typeof noteLocalMessageEditFailed === "function")
+              noteLocalMessageEditFailed(current.payload?.threadId, current.payload?.clientUserMessageId);
             closeInlineEditForRecovery();
             try { await recoverFailedInput(current); }
             catch (failure) {

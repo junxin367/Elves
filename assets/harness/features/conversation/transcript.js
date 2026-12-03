@@ -24,6 +24,7 @@ import {
 import { transcriptEvents } from "./transcript-events.js";
 import { renderedActivities, stopActivityTimer } from "../messages/activity-state.js";
 import { messageImageRefreshes } from "../messages/media-state.js";
+import { registerTranscriptPersistCanceler } from "../messages/message-edit.js";
 import { finishQueueDrag } from "../queue/queue.js";
 import { withSentMessageDisplays } from "../queue/sent-display.js";
 import {
@@ -95,6 +96,8 @@ export function cancelPendingTranscriptPersist(threadId = null) {
     pendingTranscriptPersists.delete(key);
   }
 }
+if (typeof registerTranscriptPersistCanceler === "function")
+  registerTranscriptPersistCanceler(cancelPendingTranscriptPersist);
 
 export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
   rememberThreadDisplay();

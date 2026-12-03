@@ -5,7 +5,7 @@ import { preserveBackgroundTaskSnapshot } from "../../background-tasks.js";
 import { createButton } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
+import { renderApprovals, renderMessages, resolvePending, updateComposer } from "../../core/actions.js";
 import {
   pageLeaving, selectedId, selectionVersion, session, setSelectionVersion, setThread, setTurns,
   sidebar, thread, turns
@@ -42,8 +42,13 @@ import {
   mergeTranscriptEvents, refreshTranscriptEvents, replaceTranscriptEvents, transcriptEvents
 } from "./transcript-events.js";
 import { cancelPendingTranscriptPersist, rememberTranscript, resetMessages } from "./transcript.js";
+import { acceptedSendItem } from "./pending-state.js";
+import { receiptForPayload } from "./receipt-registry.js";
 import { goalVersion, notifiedGoal } from "../goal/state.js";
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
+import {
+  editingMessage, isLocalMessageEditInFlight, noteLocalEditReverted, prepareHistoryPageEditHandoff
+} from "../messages/message-edit.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueRead } from "../queue/queue.js";
 import { reconcileConfirmedInputOrder } from "../queue/sent-display.js";
@@ -145,6 +150,58 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     } else if (sessionPlan !== null) {
       setSessionPlan(null);
     }
+    // 用户要求（2026-12-03）：历史消息编辑进行中发生最新页读取时，按两种状态分流：
+    // 1) 若本页已带回匹配 clientUserMessageId 的新消息：先轻量退出编辑态并裁掉旧分支（不推高新轮版本号，避免当轮 mergeHistoryTurn/orderClaudeHistoryTurns 丢弃权威数据），随后由本页正常落位并唤醒回执；
+    // 2) 若尚未包含新消息：保护编辑框所在轮次及其后续旧分支，防止 retireNativeHistoryTurns / pruneCachedHistory 提前把编辑框蒸发出空白。
+    const activeEditReceipt = latestPage && typeof receiptForPayload === "function"
+      ? receiptForPayload({ threadId: id }) : null;
+    const hasEditReceipt = activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === id;
+    const localEditInFlight = latestPage && (
+      typeof isLocalMessageEditInFlight === "function"
+        ? isLocalMessageEditInFlight(id, activeEditReceipt)
+        : Boolean(typeof editingMessage !== "undefined" && editingMessage?.threadId === id && editingMessage.submitting)
+    );
+    const activeEditClientId = localEditInFlight
+      ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === id ? editingMessage.clientUserMessageId : null)
+        || (hasEditReceipt ? (activeEditReceipt.payload?.clientUserMessageId ?? activeEditReceipt.confirmationClientUserMessageId) : null))
+      : null;
+    const activeEditTurnId = localEditInFlight
+      ? ((typeof editingMessage !== "undefined" && editingMessage?.threadId === id ? editingMessage.turnId : null)
+        || (hasEditReceipt ? activeEditReceipt.payload?.turnId : null))
+      : null;
+    const confirmedEditTurn = localEditInFlight && typeof activeEditClientId === "string" && activeEditClientId
+      && typeof acceptedSendItem === "function"
+      ? result.data.find(turn => acceptedSendItem(turn?.items || [], activeEditClientId))
+      : null;
+    let wakeEditReceipt = null;
+    if (localEditInFlight && confirmedEditTurn && typeof prepareHistoryPageEditHandoff === "function") {
+      const handoff = prepareHistoryPageEditHandoff({
+        threadId: id,
+        turnId: activeEditTurnId,
+        clientUserMessageId: activeEditClientId,
+        authoritativeTurnIds: Array.isArray(result.turnIds) ? result.turnIds : null,
+        pageTurnIds: result.data.map(turn => turn?.id).filter(Boolean),
+        confirmedTurnId: confirmedEditTurn.id,
+        confirmedTurnStatus: confirmedEditTurn.status || null,
+      });
+      if (handoff?.handedOff && hasEditReceipt && typeof resolvePending === "function") {
+        wakeEditReceipt = activeEditReceipt;
+      }
+    } else if (localEditInFlight && !confirmedEditTurn && historyInitialized) {
+      // 用户要求（2026-12-03）：本页编辑提交进行中且服务端最新页尚未包含匹配 clientUserMessageId 的新消息
+      // （例如回退后、新消息落盘前的中间截断帧），直接早退保持编辑前历史与行内编辑框原位不动；
+      // 既防止 retireNativeHistoryTurns / pruneCachedHistory 删空编辑框，也避免 Codex 分页把更早历史倒插到编辑框下方。
+      if (activeEditTurnId) {
+        const missingFromTurnIds = Array.isArray(result.turnIds) && !result.turnIds.includes(activeEditTurnId);
+        const missingFromCompleteData = !Array.isArray(result.turnIds) && result.nextCursor == null
+          && !result.data.some(turn => turn?.id === activeEditTurnId);
+        if (missingFromTurnIds || missingFromCompleteData) {
+          if (typeof editingMessage !== "undefined" && editingMessage?.threadId === id) editingMessage.reverted = true;
+          if (typeof noteLocalEditReverted === "function") noteLocalEditReverted(id, activeEditClientId);
+        }
+      }
+      return;
+    }
     if (!itemsTurnId && claudeThreadId(id))
       retireNativeHistoryTurns(result.turnIds, readVersion, messageVersion + 1);
     else if (!itemsTurnId && result.backend === "antigravity" && result.nativeCheckpointTimeline === true) {
@@ -153,8 +210,9 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
       retireNativeHistoryTurns(result.turnIds, readVersion, messageVersion + 1,
         (key, turn) => /^agy-local-compact-turn-\d+$/.test(key) && (turn.items || []).every(item => restored.has(item.id)));
     }
-    // 用户要求旧摘要同步删除后不能被迟到读取复活；仅过滤本次读取开始后已明确删除的 Claude 轮次，不影响分页或 Codex。
-    if (!itemsTurnId && claudeThreadId(id))
+    // 用户要求旧摘要与编辑回退后的旧轮次被同步删除后不能被迟到读取复活；
+    // 仅过滤本次读取开始后已明确删除且写入更高 turnVersions 的轮次，不影响正常翻页或新读取。
+    if (!itemsTurnId && typeof turnVersions !== "undefined")
       result.data = result.data.filter(turn => turns.has(turn.id) || (turnVersions.get(turn.id) || 0) <= readVersion);
     if (result.ephemeral === true) {
       if (thread?.id === id) thread.ephemeral = true;
@@ -178,7 +236,8 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
         : typeof threadEphemeralState(id) === "boolean" ? { ephemeral: threadEphemeralState(id) } : {}),
       ...(result.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {})
     });
-    if (checkingCached && !pruneCachedHistory(result.data, readVersion)) setHistoryCursor(result.nextCursor);
+    if (checkingCached && !pruneCachedHistory(result.data, readVersion))
+      setHistoryCursor(result.nextCursor);
     mergeTranscriptEvents(result.transcriptEvents);
     if (itemsTurnId) {
       const merged = mergeHistoryTurn({
@@ -193,19 +252,32 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
     } else {
       const chronological = [...result.data].reverse().map(turn =>
         mergeHistoryTurn(turn, readVersion, { cached: checkingCached, mediaReadVersion }));
+      let refreshedTopCursor = false;
       if (older) {
         const ids = new Set(chronological.map(turn => turn.id));
         setTurns(new Map([...chronological.map(turn => [turn.id, turn]), ...[...turns].filter(([key]) => !ids.has(key))]));
       } else {
         const pageIds = new Set(chronological.map(turn => turn.id)), known = [...turns.values()];
         const firstShared = known.findIndex(turn => pageIds.has(turn.id));
+        // 若最新页与本地已加载轮次无交集（firstShared < 0），本地新建/进行中轮次属于最新页之后的新尾部，
+        // 不能误判为 earlier 倒排到更早历史之前。
+        const isLiveTailTurn = turn => turn.status === "inProgress"
+          || (typeof turnVersions !== "undefined" && (turnVersions.get(turn.id) || 0) > readVersion);
         const earlier = historyInitialized ? known.filter((turn, index) => !pageIds.has(turn.id)
-          && (firstShared < 0 ? initialIds.has(turn.id) : index < firstShared)) : [];
+          && (firstShared < 0 ? initialIds.has(turn.id) && !isLiveTailTurn(turn) : index < firstShared)) : [];
         const earlierIds = new Set(earlier.map(turn => turn.id));
         const later = known.filter(turn => !pageIds.has(turn.id) && !earlierIds.has(turn.id));
         setTurns(new Map([...earlier, ...chronological, ...later].map(turn => [turn.id, turn])));
+        // 编辑原位裁剪首轮后，静默 reloadThread 拉回的最新页会向前补回更早轮次；
+        // 当视图为空、最新页与当前视图存在交集且无更早保留轮次、或仅余未落盘尾部新轮时同步更新 historyCursor。
+        refreshedTopCursor = !earlier.length && (
+          !known.length
+          || firstShared >= 0
+          || (chronological.length > 0 && later.every(isLiveTailTurn))
+        );
       }
-      if (older || !historyInitialized) setHistoryCursor(result.nextCursor);
+      if (older || !historyInitialized || (refreshedTopCursor && Object.hasOwn(result, "nextCursor")))
+        setHistoryCursor(result.nextCursor);
     }
     // 统一对所有返回权威全量 turnIds 的后端（Claude 与 Antigravity）按权威顺序校准已加载轮次；
     // 拉取最新页（!older）时启用连续后缀裁剪，按结构不变量自动清理旧缓存或未加载空洞前的孤立轮次，并同步正确游标。
@@ -237,6 +309,7 @@ async function readHistoryPage(older, version, itemsTurnId, generation = foregro
       phase: "complete", durationMs: performance.now() - historyStartedAt
     });
     rememberTranscript({ markFresh: latestPage, finishingHistoryRead: true });
+    if (wakeEditReceipt) void resolvePending(wakeEditReceipt, true);
     const passiveReadPending = latestPage && thread?.id === id
       && (thread._passiveReadPending === true
         || (typeof pendingPassiveReadThreadId === "string" && pendingPassiveReadThreadId === id))
@@ -301,15 +374,25 @@ export function retireNativeHistoryTurns(ids, readVersion, version, native = (_k
   if (changed) setMessageVersion(Math.max(messageVersion, version));
   return changed;
 }
-function pruneCachedHistory(snapshots, readVersion) {
+function pruneCachedHistory(snapshots, readVersion, protectedIds = null) {
   const ids = new Set(snapshots.map(turn => turn.id)), known = [...turns.values()];
   const firstShared = known.findIndex(turn => ids.has(turn.id));
   const earlier = firstShared < 0 ? [] : known.slice(0, firstShared);
   const earlierIds = new Set(earlier.map(turn => turn.id));
+  // 用户要求（2026-12-03）：历史消息编辑提交进行中，即使触发了缓存校验重读（transcriptChecking），
+  // 也不得提前删掉承载行内编辑框的轮次及其后续旧分支，避免在服务端确认前画面闪空或局部闪删。
+  let protectedEditIds = protectedIds;
+  if (!protectedEditIds && typeof editingMessage !== "undefined" && editingMessage?.threadId === selectedId
+      && (typeof isLocalMessageEditInFlight === "function"
+        ? isLocalMessageEditInFlight(selectedId)
+        : Boolean(editingMessage.submitting))) {
+    const editIndex = known.findIndex(turn => turn.id === editingMessage.turnId);
+    if (editIndex >= 0) protectedEditIds = new Set(known.slice(editIndex).map(turn => turn.id));
+  }
   const live = turn => (turnVersions.get(turn.id) || 0) > readVersion
     || ["plan", "diff"].some(field => (turnFieldVersions.get(`${turn.id}:${field}`) || 0) > readVersion)
     || (turn.items || []).some(item => (itemVersions.get(`${turn.id}:${item.id}`) || 0) > readVersion);
-  for (const turn of known) if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !live(turn)) {
+  for (const turn of known) if (!ids.has(turn.id) && !earlierIds.has(turn.id) && !protectedEditIds?.has(turn.id) && !live(turn)) {
     turns.delete(turn.id);
     for (const [key, event] of transcriptEvents) if (event.turnId === turn.id) transcriptEvents.delete(key);
   }

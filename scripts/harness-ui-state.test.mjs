@@ -40996,3 +40996,1435 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
   assert.equal(failedResult.ok, false);
   assert.equal(api.isLoaded(), false);
 });
+
+function createEditHandoffHarness({
+  threadId,
+  backend = "codex",
+  turns = [],
+  historyCursor = null,
+  historyInitialized = true,
+  capabilities = { messageEdit: true, messageEditHistory: true, messageEditModelSettings: true },
+  apiHandler = null,
+} = {}) {
+  let ridSeq = 0;
+  const selectCalls = [];
+  const reloadCalls = [];
+  const renderSnapshots = [];
+  const sidebarCalls = [];
+  const notices = [];
+  const removedLiveStores = [];
+  const removedCaches = [];
+  const domSections = new Map();
+  let renderCount = 0;
+  let scheduleCount = 0;
+
+  const makeEl = (tag, className = "", text = "") => {
+    const tokens = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    return {
+      tagName: tag.toUpperCase(), className, textContent: text, value: "", rows: 0, id: "",
+      hidden: false, disabled: false, readOnly: false, children: [], attrs: {}, dataset: {},
+      style: { height: "" },
+      classList: {
+        toggle(name, force) {
+          const next = force === undefined ? !tokens.has(name) : Boolean(force);
+          if (next) tokens.add(name); else tokens.delete(name);
+          return next;
+        },
+        contains(name) { return tokens.has(name); },
+      },
+      append(...nodes) { this.children.push(...nodes); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      removeAttribute(k) { delete this.attrs[k]; },
+      focus() {},
+    };
+  };
+
+  const threadObj = {
+    id: threadId,
+    backend,
+    status: { type: "idle" },
+    editHistoryHead: "head-initial",
+    messageEditReady: true,
+    editableMessage: turns.length
+      ? { turnId: turns.at(-1).id, messageId: turns.at(-1).items?.[0]?.id }
+      : null,
+    requests: [],
+    queuedMessages: [],
+    queuedEdits: [],
+    capabilities,
+  };
+
+  const state = {
+    selectedId: threadId,
+    selectionVersion: 1,
+    selectionToken: "sel-tok-1",
+    creating: false,
+    connected: true,
+    busy: false,
+    stopping: false,
+    pageLeaving: false,
+    foregroundReadGeneration: 0,
+    thread: threadObj,
+    turns: new Map(turns.map(turn => [turn.id, structuredClone(turn)])),
+    session: { device: { id: "dev-1", createdAtMs: 1 }, capabilities: { queueSendRecovery: true, messageEditModelSettings: true } },
+    sidebar: null,
+    sending: null,
+    editingQueuedMessage: null,
+    queuedActionBusy: new Set(),
+    pendingSteer: null,
+    queuedEdits: new Map(),
+    selectedModel: "",
+    selectedEffort: "",
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    relatedMenuTimer: null,
+    sessionMenu: null,
+    sessionTools: null,
+    stream: null,
+    refreshTimer: null,
+    sidebarTimer: null,
+    recoveryErrorSilenceDepth: 0,
+    notifiedStatus: { type: "idle" },
+    statusVersion: 0,
+    notifiedTokenUsage: null,
+    tokenUsageVersion: 0,
+    notifiedGoal: null,
+    goalVersion: 0,
+    notifiedQuestions: [],
+    questionVersion: 0,
+    notifiedQueue: null,
+    notifiedQueueEdits: [],
+    queueVersion: 0,
+    fastModeVersion: 0,
+    compactionVersion: 0,
+    threadReadVersion: 0,
+    threadReadFailed: false,
+    messageImageReadSequence: 0,
+    nativeConnectionVersion: 1,
+    readScope: null,
+    threadDisplays: new Map(),
+    transcriptEvents: new Map(),
+    transcriptEventTypes: new Set(["contextCompaction"]),
+    renderedItems: new Map(),
+    renderedTurns: domSections,
+    renderedActivities: new Map(),
+    pendingPassiveReadThreadId: null,
+    pendingOpenReadVersion: null,
+    notifiedPassiveTurnId: null,
+    notifiedPassiveStartedAtMs: null,
+  };
+
+  const context = rawVm.createContext({
+    Set, Map, WeakSet, WeakMap, JSON, String, Number, Object, Array, Promise, Error, Date, Math,
+    structuredClone, AbortController, setTimeout, clearTimeout,
+    performance: { now: () => Date.now() },
+    document: { hidden: false, querySelectorAll: () => [] },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    window: { dispatchEvent() {} },
+    CustomEvent: class CustomEvent { constructor(type) { this.type = type; } },
+    ...state,
+    setTurns: v => { context.turns = v; return v; },
+    setThread: v => { context.thread = v; return v; },
+    setSelectedId: v => { context.selectedId = v; return v; },
+    setSelectionVersion: v => { context.selectionVersion = v; return v; },
+    setNotifiedStatus: v => { context.notifiedStatus = v; return v; },
+    setStatusVersion: v => { context.statusVersion = v; return v; },
+    setNotifiedPassiveState(turnId, startedAtMs) {
+      context.notifiedPassiveTurnId = turnId;
+      context.notifiedPassiveStartedAtMs = startedAtMs;
+    },
+    setNotifiedTokenUsage: v => { context.notifiedTokenUsage = v; return v; },
+    setTokenUsageVersion: v => { context.tokenUsageVersion = v; return v; },
+    setNotifiedGoal: v => { context.notifiedGoal = v; return v; },
+    setGoalVersion: v => { context.goalVersion = v; return v; },
+    setNotifiedQuestions: v => { context.notifiedQuestions = v; return v; },
+    setQuestionVersion: v => { context.questionVersion = v; return v; },
+    setNotifiedQueue: v => { context.notifiedQueue = v; return v; },
+    setNotifiedQueueEdits: v => { context.notifiedQueueEdits = v; return v; },
+    setQueueVersion: v => { context.queueVersion = v; return v; },
+    setThreadReadVersion: v => { context.threadReadVersion = v; return v; },
+    setThreadReadFailed: v => { context.threadReadFailed = v; return v; },
+    setMessageImageReadSequence: v => { context.messageImageReadSequence = v; return v; },
+    setNativeConnectionVersion: v => { context.nativeConnectionVersion = v; return v; },
+    setRefreshTimer: v => { context.refreshTimer = v; return v; },
+    setRelatedSessionView: v => { context.relatedSessionView = v; return v; },
+    setRelatedMenuTimer: v => { context.relatedMenuTimer = v; return v; },
+    setPendingPassiveReadThreadId: v => { context.pendingPassiveReadThreadId = v; return v; },
+    setPendingOpenReadVersion: v => { context.pendingOpenReadVersion = v; return v; },
+    setPendingSteer: v => { context.pendingSteer = v; return v; },
+    randomId: () => `edit-rid-${++ridSeq}`,
+    privateInputScope: s => s?.device?.id || "",
+    claudeThreadId: id => backend === "claude" && id === threadId,
+    antigravityThreadId: id => backend === "antigravity" && id === threadId,
+    threadReadOnly: () => false,
+    threadActionReadOnly: () => false,
+    threadSentMessageEditAllowed: () => context.thread?.messageEditReady === true,
+    isActiveThread: () => ["active", "inProgress", "running"].includes(context.thread?.status?.type || context.thread?.status),
+    compactionLocked: () => false,
+    antigravityUnsupportedGoalControl: () => "",
+    threadDeleted: () => false,
+    sideThreadExpired: () => false,
+    isMissingThreadError: () => false,
+    threadEphemeralState: () => false,
+    normalizeRelatedView: v => v,
+    backendAvailable: () => true,
+    threadDisplayKey: id => id,
+    currentThreadDisplay: () => context.thread,
+    rememberThreadDisplay() {},
+    rememberBackgroundThreadDisplay() {},
+    discardPersistentThreadDisplay() {},
+    renderOutcomeMarker() {},
+    rememberDraft() {},
+    clearSubmittedDraft() {},
+    snapshotDraft: () => ({ text: "", skills: [], attachments: [], goalMode: null }),
+    submittedDrafts: new WeakMap(),
+    recoveryGeneration: 1,
+    recoveryScope: "dev-1",
+    setRecoveryScope() {},
+    receiptStorageKey: "codex-elves-pending",
+    receiptBelongsHere: () => true,
+    receiptInView: r => !r?.payload?.threadId || r.payload.threadId === context.selectedId,
+    receiptOwnerKey: p => p?.threadId ? `thread:${p.threadId}` : "",
+    syncReceiptActivity() {},
+    notifySidePanesReceiptChanged() {},
+    goalComposerRecoveries: new Map(),
+    hydrateGoalComposerRecord: v => v,
+    goalComposerStorageRecord: v => v,
+    validGoalComposerDraft: () => false,
+    validSkillSelection: () => false,
+    smallInputStorageRecord: () => null,
+    restorePrivateInputs: async () => {},
+    recoverFailedInput: async () => {},
+    recoveryStorageMessage: e => String(e?.message || e),
+    recoveryStore: {
+      activate: async () => {},
+      put: async () => {},
+      remove: async () => {},
+      delete: async () => {},
+    },
+    readCache: { remove: async () => {} },
+    transcriptCache: { remove: (dev, id) => { removedCaches.push({ dev, id }); } },
+    removeLiveThreadStore: (scope, id) => { removedLiveStores.push({ scope, id }); },
+    preserveUnchangedHistoryItems: (_prev, next) => next,
+    seedStreamPacerFromTurns() {},
+    flushMainStreamPacer() {},
+    flushStreamPacer() {},
+    cancelPendingTranscriptPersist() {},
+    rememberTranscript() {},
+    resetMessages() {},
+    currentCompaction: () => null,
+    normalizeCompaction: v => v,
+    reconcileCompaction() {},
+    receiveCompactionLifecycle() {},
+    mergeBlockingRequestsRead: (_id, reqs) => reqs || [],
+    blockingRequestState: () => ({ generation: 0 }),
+    applyBlockingRequestsSnapshot() {},
+    invalidateBlockingRequests() {},
+    syncAsyncQuestionsInBlockingState() {},
+    replaceAsyncQuestions() {},
+    reconcileRemoteFastPreference() {},
+    renderModelMenu() {},
+    renderApprovals() {},
+    renderGoalStatus() {},
+    renderSidebar() {},
+    renderQueueArea() {},
+    requireAuthentication() {},
+    receiveSharedSettings() {},
+    receiveConversationNaming() {},
+    handleRemoteChannelEvent: () => false,
+    receiveDiagnosticRequest() {},
+    recordDiagnostic() {},
+    preserveBackgroundTaskSnapshot: v => v,
+    retireMissingEphemeralTranscript() {},
+    clearMissingThreadSelection: async () => {},
+    applyRelatedThreadMetadata() {},
+    applyThreadDeletion() {},
+    retireNativeSideThreads() {},
+    applyQueueRead() {},
+    applyQueueSnapshot: () => true,
+    applyQueuedSendResult: () => false,
+    applyQueueReorderResult() {},
+    confirmQueuedSteerDisplay() {},
+    reloadQueue: async () => {},
+    queueSnapshotIsVersioned: () => false,
+    queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit"]),
+    queuedEditById: () => null,
+    checkQueuedMessageEdit: async () => null,
+    completeQueuedEditAction() {},
+    finishQueuedMessageEdit() {},
+    syncEditableMessageMetadata() {},
+    markVisibleThreadRead: async () => {},
+    reloadScheduledMessages: async () => {},
+    retireScheduledMessageRead() {},
+    applyScheduledMessageWithdrawal: async () => {},
+    refreshSkillCatalog: async () => {},
+    rememberRemoteFastPreference() {},
+    rememberPermissionSelection() {},
+    updateContextUsage() {},
+    refreshConnectedSession: async () => {},
+    setConnection() {},
+    withRecoveryErrorSilence: fn => fn(),
+    threadLocation: () => "local",
+    isSubagentItem: () => false,
+    applySidebarThreadOutcome() {},
+    applySidebarThreadReadState() {},
+    applySidebarThreadStarted() {},
+    applySidebarThreadStatus() {},
+    applySidebarThreadTitle() {},
+    normalizeTurnOutcome: v => v,
+    sidebarReadRefreshSuppressions: new Map(),
+    goalComposerAction: () => false,
+    goalReceiptOutcome: () => null,
+    goalSubmissionState: () => null,
+    applyGoalComposerReceipt: async () => "done",
+    updateGoalComposerPending() {},
+    openForkResult: async () => {},
+    validForkResult: () => true,
+    selectCreatedThread: async () => {},
+    sendSyncSatisfied: () => false,
+    receiptResultState: r => r?.state || "completed",
+    operationErrorState: () => "failed",
+    stagedImageUrl: img => img.url || "",
+    queueMessageIdentity: m => m?.clientUserMessageId || m?.id,
+    queueMessageText: m => m?.text || "",
+    dispatchToSidePanes() {},
+    getConversationPanesForThread: () => [],
+    ingestBackgroundThreadEvent() {},
+    messageCopyText: item => (item.content || []).filter(p => p.type === "text").map(p => p.text).join("\n") || item.text || "",
+    currentModelId: () => "",
+    promptPlainText: el => el?.value || el?.textContent || "",
+    writePromptContent() {},
+    resizeEditorInput() {},
+    closeComposerMenus() {},
+    updateComposer() {},
+    notice: (msg, isError = false) => { notices.push({ msg, isError }); },
+    captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    receiptNotice: (_cur, msg, isError = false) => { notices.push({ msg, isError }); },
+    receiptSurface: "main",
+    reportMutationError(err) { notices.push({ msg: err.message, isError: true }); },
+    loadSidebar: async (arg, opts) => { sidebarCalls.push({ arg, opts }); },
+    selectThread: async (id, opts) => { selectCalls.push({ id, opts }); },
+    scheduleReload() {},
+    scheduleSidebarRefresh() {},
+    enrichTurnTranscriptEvents: value => value,
+    mergeTranscriptEvents() {},
+    refreshTranscriptEvents() {},
+    replaceTranscriptEvents() {},
+    mergeItemProjection: (prev, next) => ({ ...(prev || {}), ...(next || {}) }),
+    mergeRemoteImageProjection: (_prev, _snap, item) => item,
+    createButton: ({ label, className }) => makeEl("button", className, label),
+    setButtonLoading: (node, loading, opts = {}) => { node.disabled = Boolean(loading || opts.disabled); },
+    element: makeEl,
+    button: (text, label, onclick, className) => { const el = makeEl("button", className, text); el.onclick = onclick; return el; },
+    icon: name => makeEl("span", `ui-icon-${name}`),
+    $: () => ({ focus() {}, querySelector: () => null, value: "" }),
+    api: async (path, payload) => {
+      if (apiHandler) return await apiHandler(path, payload);
+      return { ok: true };
+    },
+    savePending(record, target = null) {
+      if (record) {
+        context.setPending(record);
+        context.setTrackedReceipt?.(record);
+      } else {
+        const current = target || rawVm.runInContext("pending", context);
+        if (current) context.deleteTrackedReceipt?.(current);
+        if (!target || rawVm.runInContext("pending", context) === target) context.setPending(null);
+      }
+    },
+    renderMessages() {
+      renderCount += 1;
+      const displayed = context.withSentMessageDisplays();
+      const edit = rawVm.runInContext("editingMessage", context);
+      // 模拟 history-view.js 复用未变轮次 DOM section 节点
+      const seen = new Set();
+      for (const t of displayed) {
+        if (!domSections.has(t.id)) domSections.set(t.id, { turnId: t.id, nodeToken: Symbol(t.id) });
+        seen.add(t.id);
+      }
+      for (const key of [...domSections.keys()]) if (!seen.has(key)) domSections.delete(key);
+      renderSnapshots.push({
+        turns: Array.from(displayed, t => ({
+          id: t.id,
+          status: t.status,
+          sectionRef: domSections.get(t.id),
+          items: Array.from(t.items || [], item => ({
+            id: item.id,
+            type: item.type,
+            clientId: item.clientId,
+            remoteConfirmedInput: Boolean(item.remoteConfirmedInput),
+            editing: Boolean(edit && edit.threadId === context.selectedId && edit.messageId === item.id),
+            text: Array.from(item.content || []).filter(p => p.type === "text").map(p => p.text).join("\n") || item.text || "",
+            contentTypes: Array.from(item.content || [], p => p.type),
+            fileAttachments: Array.from(item.fileAttachments || []),
+            remoteImages: Array.from(item.remoteImages || []),
+          })),
+        })),
+        editing: Boolean(edit),
+      });
+    },
+    scheduleMessages() {
+      scheduleCount += 1;
+      context.renderMessages();
+    },
+    reloadThread: async () => {
+      reloadCalls.push({ threadId: context.selectedId, transcriptChecking: context.transcriptChecking });
+      if (apiHandler) {
+        await context.readHistoryPage(false, context.selectionVersion);
+      }
+    },
+  });
+
+  // 加载真实源码模块（不改任何生产逻辑）
+  const modulePaths = [
+    "features/conversation/pending-state.js",
+    "features/conversation/receipt-registry.js",
+    "features/conversation/pending-store.js",
+    "features/conversation/history-state.js",
+    "features/queue/sent-display.js",
+    "features/messages/message-edit.js",
+    "features/conversation/history.js",
+    "features/conversation/events.js",
+    "features/conversation/pending.js",
+  ];
+  for (const mod of modulePaths) {
+    let text = remoteSource.moduleText(mod);
+    if (mod === "features/conversation/events.js") {
+      text = text.replaceAll("reconnectMessagePattern", "_eventsReconnectMessagePattern");
+    }
+    if (mod === "features/conversation/history.js") {
+      // 保留 harness 自定义的 reloadThread 观察探针，不覆盖
+      text = text.replace("export async function reloadThread(", "async function _realReloadThread(")
+        .replace("async function reloadThread(", "async function _realReloadThread(");
+    }
+    rawVm.runInContext(text, context, { filename: mod });
+  }
+  context.setHistoryInitialized(historyInitialized);
+  context.setHistoryCursor(historyCursor);
+  context.renderMessages();
+
+  return {
+    context,
+    selectCalls,
+    reloadCalls,
+    renderSnapshots,
+    sidebarCalls,
+    notices,
+    removedLiveStores,
+    removedCaches,
+    domSections,
+    get renderCount() { return renderCount; },
+    get scheduleCount() { return scheduleCount; },
+    getEditing: () => rawVm.runInContext("editingMessage", context),
+    getPending: () => rawVm.runInContext("pending", context),
+    getHistoryCursor: () => rawVm.runInContext("historyCursor", context),
+  };
+}
+
+test("历史消息编辑原位切换（Antigravity）：早到 item/updated 同帧裁剪旧编辑框，零双渲染零清屏且保留前序轮次 DOM 节点", async () => {
+  const id = "antigravity-11111111-2222-4333-8444-555555555555";
+  let resolveEditHttp;
+  let editPayload;
+  let backendTurns = [
+    { id: "agy-t1", status: "completed", items: [
+      { id: "agy-u1", type: "userMessage", content: [{ type: "text", text: "第一轮问题" }] },
+      { id: "agy-a1", type: "agentMessage", status: "completed", text: "第一轮回复" },
+    ] },
+    { id: "agy-t2", status: "failed", items: [
+      { id: "agy-u2", type: "userMessage", content: [{ type: "text", text: "旧问题" }],
+        messageMetadata: { turnId: "agy-t2", messageId: "agy-u2", editable: true } },
+    ] },
+  ];
+  const h = createEditHandoffHarness({
+    threadId: id,
+    backend: "antigravity",
+    turns: backendTurns,
+    capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true },
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        editPayload = payload;
+        return await new Promise(resolve => { resolveEditHttp = resolve; });
+      }
+      if (path === "/api/read/history") {
+        return { ok: true, threadId: id, data: [...backendTurns].reverse().map(t => structuredClone(t)),
+          turnIds: backendTurns.map(t => t.id), nextCursor: null, backend: "antigravity" };
+      }
+      if (path.startsWith("/api/receipts/")) {
+        return { requestId: path.split("/").at(-1), state: "completed",
+          result: { ok: true, confirmed: true, threadId: id, turnId: "agy-t3", clientUserMessageId: editPayload.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      return { ok: true };
+    },
+  });
+  const { context } = h;
+  const initialTurn1Section = h.domSections.get("agy-t1");
+  assert.ok(initialTurn1Section, "初始化应渲染编辑位置之前的第一轮 DOM 节点");
+
+  // 1) 进入编辑并提交
+  context.beginMessageEdit(id, context.turns.get("agy-t2").items[0]);
+  h.getEditing().text = "编辑后的新问题";
+  const submitting = context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.ok(editPayload?.clientUserMessageId, "AGY 提交请求应已发出并携带 clientUserMessageId");
+
+  // 2) 中间回退事件、turn/started(items:[]) 以及 transcriptChecking=true 时的缓存校验重读均不得闪空编辑框
+  backendTurns = [backendTurns[0]];
+  context.receive({ method: "remote/threadReverted", params: { threadId: id } });
+  assert.equal(h.selectCalls.length, 0, "本页编辑进行中收到 remote/threadReverted 不得调用 selectThread 清屏");
+  assert.ok(h.getEditing(), "remote/threadReverted 后行内编辑框必须保留");
+
+  backendTurns.push({ id: "agy-t3", status: "inProgress", items: [] });
+  context.receive({ method: "turn/started", params: { threadId: id, turnId: "agy-t3", turn: { id: "agy-t3", status: "inProgress", items: [] } } });
+  context.setTranscriptChecking(true);
+  await context.readHistoryPage(false, context.selectionVersion);
+  assert.equal(context.turns.has("agy-t2"), true, "在途编辑时 pruneCachedHistory 不得提前删除编辑框所在轮次（防止闪成空白）");
+  assert.ok(h.getEditing(), "在途重读后行内编辑框仍须保持可见");
+
+  // 3) 原生 item/updated(userMessage) 先于 HTTP 200 到达：同帧完成原位替换，零双渲染、零清屏
+  const newUserItem = {
+    id: "agy-u3", type: "userMessage", clientId: editPayload.clientUserMessageId,
+    content: [{ type: "text", text: "编辑后的新问题" }],
+  };
+  backendTurns[1].items.push(newUserItem);
+  context.receive({ method: "item/updated", params: { threadId: id, turnId: "agy-t3", item: structuredClone(newUserItem) } });
+  const afterItemUpdated = h.renderSnapshots.at(-1);
+  assert.equal(h.getEditing(), null, "原生编辑消息到达同帧应退出编辑态");
+  assert.deepEqual(afterItemUpdated.turns.map(t => t.id), ["agy-t1", "agy-t3"], "同帧仅保留编辑前轮次与新轮次，旧编辑轮立即移除");
+  assert.strictEqual(afterItemUpdated.turns[0].sectionRef, initialTurn1Section, "编辑位置之前轮次的 DOM 节点必须原地复用、不被销毁重建");
+  assert.equal(afterItemUpdated.turns[1].items[0].text, "编辑后的新问题");
+  // 验证全程任何一帧从未出现“新气泡 + 旧编辑框并存”的双渲染
+  const doubleRenderFrames = h.renderSnapshots.filter(snap =>
+    snap.turns.some(t => t.items.some(i => i.editing))
+    && snap.turns.some(t => t.id === "agy-t3" && t.items.some(i => i.type === "userMessage")));
+  assert.equal(doubleRenderFrames.length, 0, "任何渲染帧均不得同时出现新消息气泡与旧编辑框");
+
+  // 4) 随后 HTTP 200 与 resolvePending 幂等收尾：只做静默 reloadThread，全程零 selectThread
+  resolveEditHttp({
+    state: "completed",
+    result: { ok: true, edited: true, confirmed: true, threadId: id, turnId: "agy-t3",
+      clientUserMessageId: editPayload.clientUserMessageId, deliveryState: "accepted", item: newUserItem },
+  });
+  await submitting;
+  assert.equal(h.selectCalls.length, 0, "全程禁止调用 selectThread(force: true) 清屏");
+  assert.ok(h.reloadCalls.length >= 1, "收尾应改用静默 reloadThread 对齐服务端元数据");
+  assert.deepEqual([...context.turns.keys()], ["agy-t1", "agy-t3"]);
+  assert.strictEqual(h.domSections.get("agy-t1"), initialTurn1Section, "静默同步后第一轮 DOM 节点仍保持原地未重建");
+});
+
+test("历史消息编辑原位切换（Codex）：编辑较早轮次时 HTTP 先确认即原位展示（保留原附件）、屏蔽迟到旧历史复活并刷新分页游标", async () => {
+  const id = "codex-history-edit-atomic";
+  let resolveStaleRead;
+  let historyReadSeq = 0;
+  let editPayload;
+  const preservedImg = { type: "image", url: "/api/images/abc" };
+  const preservedSkill = { type: "skill", name: "demo-skill", path: "/skills/demo" };
+  const preservedFile = { kind: "file", name: "spec.md", path: "docs/spec.md" };
+  const h = createEditHandoffHarness({
+    threadId: id,
+    backend: "codex",
+    historyCursor: "cursor-before-t4",
+    turns: [
+      { id: "t4", status: "completed", items: [
+        { id: "u4", type: "userMessage",
+          content: [{ type: "text", text: "旧第4轮" }, preservedImg, preservedSkill],
+          fileAttachments: [preservedFile],
+          remoteImages: [{ source: "local.png", url: "/api/images/abc" }],
+          messageMetadata: { turnId: "t4", messageId: "u4", editable: true } },
+        { id: "a4", type: "agentMessage", status: "completed", text: "旧第4轮回复" },
+      ] },
+      { id: "t5", status: "completed", items: [
+        { id: "u5", type: "userMessage", content: [{ type: "text", text: "旧第5轮" }] },
+      ] },
+      { id: "t6", status: "completed", items: [
+        { id: "u6", type: "userMessage", content: [{ type: "text", text: "旧第6轮" }] },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        editPayload = payload;
+        return {
+          state: "completed",
+          result: { ok: true, confirmed: true, threadId: id, turnId: "t4-new",
+            clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted", status: "inProgress" },
+        };
+      }
+      if (path === "/api/read/history") {
+        historyReadSeq += 1;
+        if (historyReadSeq === 1) {
+          // 模拟在编辑确认前就发出的迟到历史读取（稍后带回已被回退的 t4/t5/t6）
+          return await new Promise(resolve => { resolveStaleRead = resolve; });
+        }
+        return {
+          ok: true, threadId: id,
+          data: [
+            { id: "t4-new", status: "inProgress", items: [] },
+            { id: "t3", status: "completed", items: [{ id: "u3", type: "userMessage", content: [{ type: "text", text: "第3轮" }] }] },
+            { id: "t2", status: "completed", items: [{ id: "u2", type: "userMessage", content: [{ type: "text", text: "第2轮" }] }] },
+          ],
+          nextCursor: "cursor-before-t2",
+        };
+      }
+      return { ok: true };
+    },
+  });
+  const { context } = h;
+
+  // 发起一个在编辑确认前的旧读取，稍后让它迟到返回
+  const staleReadPromise = context.readHistoryPage(false, context.selectionVersion);
+  await Promise.resolve();
+
+  // 编辑分页首轮 t4（HTTP 200 先于 item/updated 返回）
+  context.beginMessageEdit(id, context.turns.get("t4").items[0]);
+  h.getEditing().text = "修改后的第4轮";
+  await context.submitMessageEdit();
+
+  // 1) 确认瞬间原位裁掉 t4/t5/t6，并立刻展示带原附件的已确认新消息（零清屏）
+  assert.equal(h.selectCalls.length, 0, "Codex 编辑成功不得调用 selectThread 清屏");
+  assert.equal(context.turns.has("t4"), false);
+  assert.equal(context.turns.has("t5"), false);
+  assert.equal(context.turns.has("t6"), false);
+  const confirmedDisplaySnap = h.renderSnapshots.find(snap =>
+    snap.turns.some(t => t.id === "t4-new" && t.items.some(i => i.remoteConfirmedInput)));
+  assert.ok(confirmedDisplaySnap, "HTTP 200 先于原生到达时须在同一帧以已确认投影展示新发送正文");
+  const confirmedItem = confirmedDisplaySnap.turns.find(t => t.id === "t4-new").items[0];
+  assert.equal(confirmedItem.text, "修改后的第4轮");
+  assert.deepEqual(confirmedItem.contentTypes, ["text", "image", "skill"], "确认投影须保留原图片与 Skill 节点");
+  assert.equal(confirmedItem.fileAttachments.length, 1, "确认投影须保留原文件附件");
+  assert.equal(confirmedItem.remoteImages.length, 1, "确认投影须保留原 remoteImages");
+
+  // 2) 静默 reloadThread 拉回 [t2, t3, t4-new] 并准确刷新分页游标为 cursor-before-t2
+  assert.deepEqual([...context.turns.keys()], ["t2", "t3", "t4-new"]);
+  assert.equal(h.getHistoryCursor(), "cursor-before-t2", "编辑裁掉首轮后静默重读必须同步刷新 historyCursor");
+
+  // 3) 迟到旧历史读取返回已被回退的 t4/t5/t6 时，不得复活已删旧轮次
+  resolveStaleRead({
+    ok: true, threadId: id,
+    data: [
+      { id: "t6", status: "completed", items: [] },
+      { id: "t5", status: "completed", items: [] },
+      { id: "t4", status: "completed", items: [] },
+    ],
+    nextCursor: "cursor-before-t4",
+  });
+  await staleReadPromise;
+  assert.equal(context.turns.has("t4"), false, "迟到历史不得复活已被编辑回退的 t4");
+  assert.equal(context.turns.has("t5"), false, "迟到历史不得复活已被编辑回退的 t5");
+  assert.equal(context.turns.has("t6"), false, "迟到历史不得复活已被编辑回退的 t6");
+
+  // 4) 原生 userMessage 随后到达时按 clientId 无感去重接替，仅展示一条用户消息
+  context.receive({
+    method: "item/updated",
+    params: {
+      threadId: id, turnId: "t4-new",
+      item: { id: "u4-native", type: "userMessage", clientId: editPayload.clientUserMessageId,
+        content: [{ type: "text", text: "修改后的第4轮" }, preservedImg, preservedSkill] },
+    },
+  });
+  const finalUserItems = h.renderSnapshots.at(-1).turns.find(t => t.id === "t4-new").items.filter(i => i.type === "userMessage");
+  assert.equal(finalUserItems.length, 1, "原生消息到达后须与已确认投影无缝去重，只保留一条气泡");
+  assert.equal(finalUserItems[0].id, "u4-native");
+});
+
+test("历史消息编辑原位切换（Claude）：Frame 1 回退截断护住编辑框，Frame 2 含新 clientId 同帧切换；单轮编辑不闪出空会话占位", async () => {
+  // 场景 A：多轮会话，Frame 1（回退后仅剩 t1）必须跳过，Frame 2（含新 clientId）立即原位接替
+  const idA = "claude-edit-multi";
+  let resolveEditA;
+  let payloadA;
+  const hA = createEditHandoffHarness({
+    threadId: idA,
+    backend: "claude",
+    turns: [
+      { id: "c-t1", _nativeUserId: "nu-1", status: "completed", items: [
+        { id: "c-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] },
+        { id: "c-a1", type: "agentMessage", status: "completed", text: "第一轮答复" },
+      ] },
+      { id: "c-t2", _nativeUserId: "nu-2", status: "completed", items: [
+        { id: "c-u2", type: "userMessage", content: [{ type: "text", text: "第二轮原文" }],
+          messageMetadata: { turnId: "c-t2", messageId: "c-u2", editable: true } },
+      ] },
+      { id: "c-t3", _nativeUserId: "nu-3", status: "completed", items: [
+        { id: "c-u3", type: "userMessage", content: [{ type: "text", text: "第三轮" }] },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        payloadA = payload;
+        return await new Promise(resolve => { resolveEditA = resolve; });
+      }
+      if (path === "/api/read/history") {
+        return { ok: true, threadId: idA, turnIds: ["c-t1", "c-t2-new"], nextCursor: null,
+          data: [
+            { id: "c-t2-new", _nativeUserId: "nu-2-new", status: "inProgress",
+              items: [{ id: "c-u2-new", type: "userMessage", clientId: payloadA.clientUserMessageId, content: [{ type: "text", text: "第二轮修改后" }] }] },
+            { id: "c-t1", _nativeUserId: "nu-1", status: "completed",
+              items: [{ id: "c-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+          ] };
+      }
+      if (path.startsWith("/api/receipts/")) {
+        return { requestId: path.split("/").at(-1), state: "completed",
+          result: { ok: true, confirmed: true, threadId: idA, messageId: payloadA.clientUserMessageId,
+            clientUserMessageId: payloadA.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      return { ok: true };
+    },
+  });
+  const t1SectionA = hA.domSections.get("c-t1");
+  hA.context.beginMessageEdit(idA, hA.context.turns.get("c-t2").items[0]);
+  hA.getEditing().text = "第二轮修改后";
+  const submitA = hA.context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  assert.ok(payloadA?.clientUserMessageId, "提交请求应已发出并携带 clientUserMessageId");
+
+  // Frame 1：回退后仅剩 c-t1，不含新 clientId -> 必须跳过，编辑框与 c-t1 保持可见
+  hA.context.receive({
+    method: "claude/history/updated",
+    params: {
+      threadId: idA,
+      thread: { id: idA, status: { type: "idle" }, queuedMessages: [], queuedEdits: [] },
+      turnIds: ["c-t1"],
+      turns: [{ id: "c-t1", _nativeUserId: "nu-1", status: "completed",
+        items: [{ id: "c-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] }],
+    },
+  });
+  assert.ok(hA.getEditing(), "Frame 1 未包含新消息时不得卸载编辑框");
+  assert.equal(hA.context.turns.has("c-t2"), true, "Frame 1 不得提前删空编辑框所在轮次");
+
+  // Frame 2：携带匹配 clientId 的新轮次 c-t2-new -> 同帧原子退出编辑、裁掉旧 c-t2/c-t3 并展示 [c-t1, c-t2-new]
+  hA.context.receive({
+    method: "claude/history/updated",
+    params: {
+      threadId: idA,
+      thread: { id: idA, status: { type: "active" }, queuedMessages: [], queuedEdits: [] },
+      turnIds: ["c-t1", "c-t2-new"],
+      turns: [
+        { id: "c-t2-new", _nativeUserId: "nu-2-new", status: "inProgress",
+          items: [{ id: "c-u2-new", type: "userMessage", clientId: payloadA.clientUserMessageId,
+            content: [{ type: "text", text: "第二轮修改后" }] }] },
+        { id: "c-t1", _nativeUserId: "nu-1", status: "completed",
+          items: [{ id: "c-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      ],
+    },
+  });
+  assert.equal(hA.getEditing(), null, "Frame 2 到达同帧须立即关闭编辑框");
+  assert.deepEqual([...hA.context.turns.keys()], ["c-t1", "c-t2-new"]);
+  assert.strictEqual(hA.domSections.get("c-t1"), t1SectionA, "Frame 2 接替期间第一轮 DOM 节点必须原地保留");
+
+  resolveEditA({
+    state: "completed",
+    result: { ok: true, confirmed: true, threadId: idA, messageId: payloadA.clientUserMessageId,
+      clientUserMessageId: payloadA.clientUserMessageId, deliveryState: "accepted" },
+  });
+  await submitA;
+  assert.equal(hA.selectCalls.length, 0, "Claude Frame 2 接替后 HTTP 收尾不得触发 selectThread 清屏");
+
+  // 场景 B：单轮会话编辑，HTTP 200（无 turnId）先于 Frame 2 返回 -> 立即以已确认投影维持 1 条消息，不闪空会话
+  const idB = "claude-edit-single";
+  let payloadB;
+  const hB = createEditHandoffHarness({
+    threadId: idB,
+    backend: "claude",
+    turns: [
+      { id: "only-t1", _nativeUserId: "nu-only", status: "completed", items: [
+        { id: "only-u1", type: "userMessage", content: [{ type: "text", text: "唯一旧问题" }],
+          messageMetadata: { turnId: "only-t1", messageId: "only-u1", editable: true } },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        payloadB = payload;
+        return {
+          state: "completed",
+          result: { ok: true, confirmed: true, threadId: idB, messageId: payload.clientUserMessageId,
+            clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" },
+        };
+      }
+      if (path === "/api/read/history") {
+        // 模拟 CLI 尚未落盘新消息的瞬间（空页）
+        return { ok: true, threadId: idB, turnIds: [], data: [], nextCursor: null };
+      }
+      return { ok: true };
+    },
+  });
+  hB.context.beginMessageEdit(idB, hB.context.turns.get("only-t1").items[0]);
+  hB.getEditing().text = "唯一新问题";
+  await hB.context.submitMessageEdit();
+  assert.equal(hB.selectCalls.length, 0, "单轮编辑成功不得清屏重选");
+  const snapAfterHttp = hB.renderSnapshots.at(-1);
+  assert.equal(snapAfterHttp.turns.length, 1, "单轮编辑后即使历史暂为空页也必须维持 1 条已确认新消息，不闪出“此会话暂无消息。”");
+  assert.equal(snapAfterHttp.turns[0].items[0].text, "唯一新问题");
+  // 随后 Frame 2 到达，按 clientId 无缝接替且零重复
+  hB.context.receive({
+    method: "claude/history/updated",
+    params: {
+      threadId: idB,
+      thread: { id: idB, status: { type: "active" }, queuedMessages: [], queuedEdits: [] },
+      turnIds: ["only-t1-new"],
+      turns: [{ id: "only-t1-new", _nativeUserId: "nu-only-new", status: "inProgress",
+        items: [{ id: "only-u1-new", type: "userMessage", clientId: payloadB.clientUserMessageId,
+          content: [{ type: "text", text: "唯一新问题" }] }] }],
+    },
+  });
+  const snapAfterFrame2 = hB.renderSnapshots.at(-1);
+  assert.equal(snapAfterFrame2.turns.length, 1);
+  assert.equal(snapAfterFrame2.turns[0].id, "only-t1-new");
+  assert.equal(snapAfterFrame2.turns[0].items.length, 1, "Frame 2 到达后不得与已确认投影重复展示");
+});
+
+test("历史消息编辑边界保护：404 sendState 恢复走原位接替、复用同 turnId 清旧项、切离会话不串染、未初始化冷启动安全兜底", async () => {
+  // 1) 404 回执 -> /api/read/sendState 核对确认时，已初始化会话走原位接替 + reloadThread（零 selectThread）
+  const id = "antigravity-22222222-3333-4444-8555-666666666666";
+  const h = createEditHandoffHarness({
+    threadId: id,
+    backend: "antigravity",
+    turns: [
+      { id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "前序问题" }] }] },
+      { id: "t2", status: "completed", items: [
+        { id: "u2", type: "userMessage", content: [{ type: "text", text: "旧问题" }],
+          messageMetadata: { turnId: "t2", messageId: "u2", editable: true } },
+        { id: "a2", type: "agentMessage", status: "completed", text: "旧回答" },
+      ] },
+    ],
+    apiHandler: async path => {
+      if (path.startsWith("/api/receipts/")) throw Object.assign(new Error("not found"), { code: 404 });
+      if (path === "/api/read/sendState") {
+        return { ok: true, confirmed: true, threadId: id, clientUserMessageId: "cid-404",
+          deliveryState: "accepted", messageId: "native-u3", turnId: "t3" };
+      }
+      if (path === "/api/read/history") {
+        return { ok: true, threadId: id, turnIds: ["t1", "t3"], nextCursor: null,
+          data: [
+            { id: "t3", status: "inProgress", items: [{ id: "native-u3", type: "userMessage", clientId: "cid-404", content: [{ type: "text", text: "404 核对后的新问题" }] }] },
+            { id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "前序问题" }] }] },
+          ] };
+      }
+      return { ok: true };
+    },
+  });
+  h.context.beginMessageEdit(id, h.context.turns.get("t2").items[0]);
+  h.getEditing().text = "404 核对后的新问题";
+  h.getEditing().clientUserMessageId = "cid-404";
+  const rec = {
+    id: "rcpt-404", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1",
+    operationScope: "dev-1", time: Date.now() - 6000,
+    payload: { threadId: id, turnId: "t2", messageId: "u2", prompt: "404 核对后的新问题", clientUserMessageId: "cid-404" },
+  };
+  h.context.savePending(rec);
+  await h.context.resolvePending(rec);
+  assert.equal(h.selectCalls.length, 0, "已初始化会话经 404 sendState 恢复后同样不得 selectThread 清屏");
+  assert.equal(h.reloadCalls.length, 1, "应改用静默 reloadThread 同步最新历史");
+  assert.equal(h.getEditing(), null);
+  assert.deepEqual([...h.context.turns.keys()], ["t1", "t3"]);
+
+  // 2) 后端复用与原轮次相同 turnId 时，必须丢弃旧分支回答项，仅保留新消息
+  const hReuse = createEditHandoffHarness({
+    threadId: "codex-reuse-turn",
+    backend: "codex",
+    turns: [
+      { id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "t2", status: "completed", items: [
+        { id: "u2-old", type: "userMessage", content: [{ type: "text", text: "旧问题" }] },
+        { id: "a2-old", type: "agentMessage", status: "completed", text: "必须清除的旧回答" },
+      ] },
+    ],
+  });
+  const reuseResult = hReuse.context.applyAcceptedMessageEdit({
+    threadId: "codex-reuse-turn", turnId: "t2", messageId: "u2-old",
+    prompt: "同ID新问题", clientUserMessageId: "cid-reuse",
+    result: { ok: true, confirmed: true, threadId: "codex-reuse-turn", turnId: "t2",
+      clientUserMessageId: "cid-reuse", deliveryState: "accepted" },
+  });
+  assert.equal(reuseResult.applied, true);
+  assert.equal(hReuse.context.turns.get("t2").items.length, 0, "复用同 turnId 时必须清除旧轮次遗留回答项");
+  const reuseSnap = hReuse.renderSnapshots.at(-1);
+  assert.equal(reuseSnap.turns.find(t => t.id === "t2").items.length, 1);
+  assert.equal(reuseSnap.turns.find(t => t.id === "t2").items[0].text, "同ID新问题");
+
+  // 3) 用户已切离到会话 B 时，会话 A 的编辑确认不得串染会话 B 的正文与状态
+  const hSwitch = createEditHandoffHarness({
+    threadId: "thread-B",
+    backend: "codex",
+    turns: [{ id: "b-t1", status: "completed", items: [{ id: "b-u1", type: "userMessage", content: [{ type: "text", text: "B 的消息" }] }] }],
+  });
+  const switchRes = hSwitch.context.applyAcceptedMessageEdit({
+    threadId: "thread-A", turnId: "a-t2", messageId: "a-u2",
+    prompt: "A 的新消息", clientUserMessageId: "cid-a",
+    result: { ok: true, confirmed: true, threadId: "thread-A", turnId: "a-t3", clientUserMessageId: "cid-a", deliveryState: "accepted" },
+  });
+  assert.equal(switchRes.applied, false);
+  assert.deepEqual([...hSwitch.context.turns.keys()], ["b-t1"], "切离会话后不得修改当前前台会话 B 的 turns");
+  assert.ok(hSwitch.removedLiveStores.some(item => item.id === "thread-A"), "后台会话编辑确认应清理目标会话旧 liveStore");
+
+  // 4) 冷启动尚未初始化历史（!historyInitialized）时，安全退回 needsFullSelect: true
+  const hCold = createEditHandoffHarness({
+    threadId: "thread-cold",
+    backend: "codex",
+    historyInitialized: false,
+    turns: [],
+  });
+  const coldRes = hCold.context.applyAcceptedMessageEdit({
+    threadId: "thread-cold", turnId: "t1", messageId: "u1",
+    prompt: "新问题", clientUserMessageId: "cid-cold",
+    result: { ok: true, confirmed: true, threadId: "thread-cold", turnId: "t2", clientUserMessageId: "cid-cold", deliveryState: "accepted" },
+  });
+  assert.equal(coldRes.applied, false);
+  assert.equal(coldRes.needsFullSelect, true, "历史尚未初始化时必须保留 selectThread 兜底路径");
+});
+
+test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistoryPage 命中新轮、Claude 退役保护、回退失败与分页顺序", async () => {
+  // P0-1：Claude 热会话 HTTP 200 先于 SSE remote/threadReverted 到达 -> 吸收单次回声（保留新气泡、零清屏），但后续外部真回退照常触发 selectThread
+  const idEcho = "claude-hot-echo";
+  let echoScheduledReloads = 0;
+  let echoPayload;
+  const hEcho = createEditHandoffHarness({
+    threadId: idEcho,
+    backend: "claude",
+    turns: [
+      { id: "h-t1", _nativeUserId: "nu-h1", status: "completed", items: [{ id: "h-u1", type: "userMessage", content: [{ type: "text", text: "前序问题" }] }] },
+      { id: "h-t2", _nativeUserId: "nu-h2", status: "completed", items: [
+        { id: "h-u2", type: "userMessage", content: [{ type: "text", text: "旧热会话问题" }],
+          messageMetadata: { turnId: "h-t2", messageId: "h-u2", editable: true } },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        echoPayload = payload;
+        return { state: "completed", result: { ok: true, confirmed: true, threadId: idEcho,
+          messageId: payload.clientUserMessageId, clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      if (path === "/api/read/history") {
+        return { ok: true, threadId: idEcho, turnIds: ["h-t1"], data: [
+          { id: "h-t1", _nativeUserId: "nu-h1", status: "completed", items: [{ id: "h-u1", type: "userMessage", content: [{ type: "text", text: "前序问题" }] }] },
+        ], nextCursor: null };
+      }
+      return { ok: true };
+    },
+  });
+  hEcho.context.scheduleReload = () => { echoScheduledReloads += 1; };
+  hEcho.context.beginMessageEdit(idEcho, hEcho.context.turns.get("h-t2").items[0]);
+  hEcho.getEditing().text = "热会话修改后";
+  await hEcho.context.submitMessageEdit();
+  assert.equal(hEcho.selectCalls.length, 0);
+  // 晚到的本次编辑 remote/threadReverted 回声：不触发 selectThread，且保留已确认新气泡
+  hEcho.context.receive({ method: "remote/threadReverted", params: { threadId: idEcho } });
+  assert.equal(hEcho.selectCalls.length, 0, "晚到的本地编辑回退回声不得触发 selectThread 清屏");
+  assert.equal(echoScheduledReloads, 1, "吸收回声后应触发静默 scheduleReload");
+  const afterEchoDisplay = hEcho.context.withSentMessageDisplays();
+  assert.equal(afterEchoDisplay.some(t => t.items.some(i => i.clientId === echoPayload.clientUserMessageId)), true,
+    "吸收本地编辑回退回声时必须保留刚确认的新消息气泡");
+  // 回声凭证已被一次性消费：紧接着再收到其他端发起的真实 remote/threadReverted 必须正常触发 selectThread
+  hEcho.context.receive({ method: "remote/threadReverted", params: { threadId: idEcho } });
+  assert.equal(hEcho.selectCalls.length, 1, "一次性凭证消费后，其他端真实回退必须正常重载");
+
+  // P0-2：readHistoryPage 命中含完整回复与终态的 confirmedTurn 时，不得推高版本号丢弃权威快照字段
+  const idHist = "claude-hist-confirmed";
+  let resolveHistEdit;
+  let histPayload;
+  let histReceiptResolved = 0;
+  const hHist = createEditHandoffHarness({
+    threadId: idHist,
+    backend: "claude",
+    turns: [
+      { id: "p-t1", _nativeUserId: "nu-p1", status: "completed", items: [{ id: "p-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "p-t2", _nativeUserId: "nu-p2", status: "completed", items: [
+        { id: "p-u2", type: "userMessage", content: [{ type: "text", text: "旧第二轮" }],
+          messageMetadata: { turnId: "p-t2", messageId: "p-u2", editable: true } },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        histPayload = payload;
+        return await new Promise(resolve => { resolveHistEdit = resolve; });
+      }
+      if (path === "/api/read/history") {
+        return {
+          ok: true, threadId: idHist, turnIds: ["p-t1", "p-t2-new"], nextCursor: null,
+          data: [
+            {
+              id: "p-t2-new", _nativeUserId: "nu-p2-new", _nativePreviewBasis: "a".repeat(64),
+              status: "completed", itemsComplete: true, startedAt: 1700000100000,
+              items: [
+                { id: "p-u2-new", type: "userMessage", clientId: histPayload.clientUserMessageId, content: [{ type: "text", text: "新第二轮" }] },
+                { id: "p-a2-new", type: "agentMessage", status: "completed", text: "服务端已完成的完整答复" },
+              ],
+            },
+            { id: "p-t1", _nativeUserId: "nu-p1", status: "completed", items: [{ id: "p-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+          ],
+        };
+      }
+      if (path.startsWith("/api/receipts/")) {
+        histReceiptResolved += 1;
+        return { requestId: path.split("/").at(-1), state: "completed",
+          result: { ok: true, confirmed: true, threadId: idHist, clientUserMessageId: histPayload.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      return { ok: true };
+    },
+  });
+  hHist.context.beginMessageEdit(idHist, hHist.context.turns.get("p-t2").items[0]);
+  hHist.getEditing().text = "新第二轮";
+  const histSubmit = hHist.context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  await hHist.context.readHistoryPage(false, hHist.context.selectionVersion);
+  assert.equal(hHist.getEditing(), null, "readHistoryPage 命中新消息后应立即退出编辑态");
+  assert.deepEqual([...hHist.context.turns.keys()], ["p-t1", "p-t2-new"]);
+  const mergedNewTurn = hHist.context.turns.get("p-t2-new");
+  assert.equal(mergedNewTurn.status, "completed", "不得用硬编码 inProgress 覆盖服务端已终态 status");
+  assert.equal(mergedNewTurn._nativeUserId, "nu-p2-new", "必须完整保留 _nativeUserId");
+  assert.equal(mergedNewTurn.items.length, 2, "必须完整保留服务端返回的回复项，不得被高版本骨架丢弃");
+  assert.equal(mergedNewTurn.items[1].text, "服务端已完成的完整答复");
+  assert.equal(mergedNewTurn.startedAt, 1700000100000, "不得用本地 Date.now() 覆盖服务端 startedAt");
+  assert.ok(histReceiptResolved >= 1, "readHistoryPage 命中新消息后应唤醒在途回执核对");
+  resolveHistEdit({ state: "completed", result: { ok: true, confirmed: true, threadId: idHist,
+    clientUserMessageId: histPayload.clientUserMessageId, deliveryState: "accepted" } });
+  await histSubmit;
+  assert.equal(hHist.selectCalls.length, 0);
+
+  // P0-3 + P2-3：Claude 在途编辑期发生 readHistoryPage（尚未包含新消息）时，retireNativeHistoryTurns 与 pruneCachedHistory 不得提前蒸发编辑框或后续旧轮
+  const idRetire = "claude-retire-protect";
+  let resolveRetireEdit;
+  const hRetire = createEditHandoffHarness({
+    threadId: idRetire,
+    backend: "claude",
+    turns: [
+      { id: "r-t1", _nativeUserId: "nu-r1", status: "completed", items: [{ id: "r-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "r-t2", _nativeUserId: "nu-r2", status: "completed", items: [
+        { id: "r-u2", type: "userMessage", content: [{ type: "text", text: "第二轮编辑中" }],
+          messageMetadata: { turnId: "r-t2", messageId: "r-u2", editable: true } },
+      ] },
+      { id: "r-t3", _nativeUserId: "nu-r3", status: "completed", items: [{ id: "r-u3", type: "userMessage", content: [{ type: "text", text: "第三轮" }] }] },
+    ],
+    apiHandler: async path => {
+      if (path === "/api/action/editMessage") return await new Promise(resolve => { resolveRetireEdit = resolve; });
+      if (path === "/api/read/history") {
+        // 回退后新消息未落盘：turnIds 仅剩 r-t1
+        return { ok: true, threadId: idRetire, turnIds: ["r-t1"], nextCursor: null,
+          data: [{ id: "r-t1", _nativeUserId: "nu-r1", status: "completed", items: [{ id: "r-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] }] };
+      }
+      return { ok: true };
+    },
+  });
+  hRetire.context.beginMessageEdit(idRetire, hRetire.context.turns.get("r-t2").items[0]);
+  hRetire.getEditing().text = "修改后";
+  const retireSubmit = hRetire.context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  hRetire.context.setTranscriptChecking(true);
+  await hRetire.context.readHistoryPage(false, hRetire.context.selectionVersion);
+  assert.deepEqual([...hRetire.context.turns.keys()], ["r-t1", "r-t2", "r-t3"],
+    "在途编辑未确认前，retireNativeHistoryTurns 与 pruneCachedHistory 必须同时护住编辑轮及后续旧轮");
+  assert.equal(hRetire.getEditing()?.reverted, true, "检测到原编辑轮已不在服务端 turnIds 时应记录 reverted=true");
+  // P1-1：若此时后端在回退后发送失败（报错不含“历史已回退”字样），仍须自动退出幽灵编辑态并触发刷新
+  resolveRetireEdit({ state: "failed", result: { ok: false, message: "上游模型拒绝请求 (400)" } });
+  await retireSubmit;
+  assert.equal(hRetire.getEditing(), null, "已观测到回退后发送失败，必须自动退出幽灵编辑态");
+  assert.equal(hRetire.selectCalls.length, 1, "已回退后发送失败应刷新会话清理失效旧分支");
+
+  // P1-2 + P2-1：cutIndex < 0 安全退回 needsFullSelect: true；切离会话时同步取消延迟写盘与清理 readCache
+  let persistedCanceled = [];
+  let readCacheRemoved = [];
+  const hCut = createEditHandoffHarness({
+    threadId: "codex-cut-miss",
+    backend: "codex",
+    turns: [{ id: "t4", status: "completed", items: [{ id: "u4", type: "userMessage", content: [{ type: "text", text: "第4轮" }] }] }],
+  });
+  hCut.context.registerTranscriptPersistCanceler(tid => { persistedCanceled.push(tid); });
+  hCut.context.readScope = "scope-1";
+  hCut.context.readCache = { remove: async (scope, kind, tid) => { readCacheRemoved.push({ scope, kind, tid }); } };
+  const cutRes = hCut.context.applyAcceptedMessageEdit({
+    threadId: "codex-cut-miss", turnId: "t2-not-in-window", messageId: "u2",
+    prompt: "新内容", clientUserMessageId: "cid-cut",
+    result: { ok: true, confirmed: true, threadId: "codex-cut-miss", turnId: "t2-new", clientUserMessageId: "cid-cut", deliveryState: "accepted" },
+  });
+  assert.equal(cutRes.applied, false);
+  assert.equal(cutRes.needsFullSelect, true, "原编辑轮不在当前窗口时必须安全退回 needsFullSelect 避免污染 pruneCachedHistory");
+  assert.equal(hCut.context.turns.has("t2-new"), false, "不得把 t2-new 尾插到未知旧轮之后");
+
+  hCut.context.applyAcceptedMessageEdit({
+    threadId: "other-thread-bg", turnId: "o1", messageId: "ou1",
+    prompt: "后台完成", clientUserMessageId: "cid-bg",
+    result: { ok: true, confirmed: true, threadId: "other-thread-bg", turnId: "o2", clientUserMessageId: "cid-bg", deliveryState: "accepted" },
+  });
+  assert.deepEqual(persistedCanceled, ["other-thread-bg"], "切离会话时必须取消 60ms 延迟写盘任务");
+  assert.equal(readCacheRemoved.filter(r => r.tid === "other-thread-bg").length, 2, "切离会话时须清理 transcript 与 thread readCache");
+
+  // P1-3：Codex 首轮编辑后，若 reloadThread 尚未包含新建的 inProgress 尾部轮 t4-new，t4-new 必须排在历史末尾且刷新 historyCursor
+  const hOrder = createEditHandoffHarness({
+    threadId: "codex-order-tail",
+    backend: "codex",
+    historyCursor: "cursor-before-t4",
+    turns: [{ id: "t4-new", status: "inProgress", items: [] }],
+    apiHandler: async path => {
+      if (path === "/api/read/history") {
+        return {
+          ok: true, threadId: "codex-order-tail", nextCursor: "cursor-before-t2",
+          data: [
+            { id: "t3", status: "completed", items: [{ id: "u3", type: "userMessage", content: [{ type: "text", text: "第3轮" }] }] },
+            { id: "t2", status: "completed", items: [{ id: "u2", type: "userMessage", content: [{ type: "text", text: "第2轮" }] }] },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  await hOrder.context.readHistoryPage(false, hOrder.context.selectionVersion);
+  assert.deepEqual([...hOrder.context.turns.keys()], ["t2", "t3", "t4-new"],
+    "firstShared < 0 时新建进行中的 t4-new 必须留在历史末尾，不得倒排到第 2 轮之前");
+  assert.equal(hOrder.getHistoryCursor(), "cursor-before-t2", "仅有未落盘尾部新轮时同样必须刷新 historyCursor");
+
+  // P1-4：Claude Frame 2 接替时同步置 followMessages=true、先 renderMessages 再 rememberTranscript，且 editingMessage===null 时仍按回执护住 Frame 1 并唤醒 Frame 2
+  const idFollow = "claude-follow-check";
+  const eventsOrder = [];
+  let wakeCount = 0;
+  const hFollow = createEditHandoffHarness({
+    threadId: idFollow,
+    backend: "claude",
+    turns: [
+      { id: "f-t1", _nativeUserId: "nu-f1", status: "completed", items: [{ id: "f-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "f-t2", _nativeUserId: "nu-f2", status: "completed", items: [{ id: "f-u2", type: "userMessage", content: [{ type: "text", text: "第二轮" }] }] },
+    ],
+  });
+  const origRender = hFollow.context.renderMessages;
+  hFollow.context.renderMessages = () => { eventsOrder.push("render"); origRender(); };
+  hFollow.context.rememberTranscript = () => { eventsOrder.push(`remember:${rawVm.runInContext("followMessages", hFollow.context)}`); };
+  hFollow.context.resolvePending = async () => { wakeCount += 1; };
+  hFollow.context.setFollowMessages(false);
+  // 模拟切走切回后 editingMessage===null，但 editMessage 回执仍在途
+  hFollow.context.savePending({
+    id: "rcpt-f2", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1", operationScope: "dev-1",
+    payload: { threadId: idFollow, turnId: "f-t2", messageId: "f-u2", prompt: "新第二轮", clientUserMessageId: "cid-f2" },
+  });
+  // Frame 1（仅剩 f-t1）：即使 editingMessage===null 也不得提前删空 f-t2
+  hFollow.context.receive({
+    method: "claude/history/updated",
+    params: { threadId: idFollow, thread: { id: idFollow, queuedMessages: [], queuedEdits: [] }, turnIds: ["f-t1"],
+      turns: [{ id: "f-t1", _nativeUserId: "nu-f1", status: "completed", items: [{ id: "f-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] }] },
+  });
+  assert.equal(hFollow.context.turns.has("f-t2"), true, "回执在途即使无本地编辑框也须跳过 Frame 1 截断");
+  // Frame 2（不传 turnIds 验证兜底清理 + 携带匹配 clientId）
+  eventsOrder.length = 0;
+  hFollow.context.restoreClaudeHistoryOrder(["f-t1", "f-t2"]);
+  hFollow.context.receive({
+    method: "claude/history/updated",
+    params: { threadId: idFollow, thread: { id: idFollow, status: { type: "active" }, queuedMessages: [], queuedEdits: [] },
+      turns: [
+        { id: "f-t2-new", _nativeUserId: "nu-f2-new", status: "inProgress",
+          items: [{ id: "f-u2-new", type: "userMessage", clientId: "cid-f2", content: [{ type: "text", text: "新第二轮" }] }] },
+        { id: "f-t1", _nativeUserId: "nu-f1", status: "completed", items: [{ id: "f-u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      ] },
+  });
+  assert.equal(rawVm.runInContext("followMessages", hFollow.context), true, "Frame 2 接替必须恢复 followMessages=true");
+  assert.deepEqual(eventsOrder, ["render", "remember:true"], "Frame 2 接替须先同步 renderMessages 再 rememberTranscript");
+  assert.equal(wakeCount, 1, "Frame 2 到达须立即唤醒 resolvePending");
+  assert.equal(hFollow.context.currentClaudeHistoryOrder().includes("f-t2"), false, "缺 params.turnIds 时同样须从 claudeHistoryOrder 剔除旧轮 f-t2");
+});
+
+test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、窗口外 cutIndex 清理、needsFullSelect 闭环与重连回声清理", async () => {
+  // R2-P1-1：Codex 编辑分页首轮 t4 期间收到未确认中间帧 [t3, t2, t1] 时直接早退，绝不倒插到编辑框下方
+  const idEarly = "codex-inflight-early-return";
+  let resolveEarlyEdit;
+  const hEarly = createEditHandoffHarness({
+    threadId: idEarly,
+    backend: "codex",
+    historyCursor: "cursor-before-t4",
+    turns: [
+      { id: "t4", status: "completed", items: [
+        { id: "u4", type: "userMessage", content: [{ type: "text", text: "旧第4轮" }],
+          messageMetadata: { turnId: "t4", messageId: "u4", editable: true } },
+      ] },
+      { id: "t5", status: "completed", items: [{ id: "u5", type: "userMessage", content: [{ type: "text", text: "旧第5轮" }] }] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        return await new Promise(resolve => { resolveEarlyEdit = () => resolve({
+          state: "completed",
+          result: { ok: true, confirmed: true, threadId: idEarly, turnId: "t4-new",
+            clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" },
+        }); });
+      }
+      if (path === "/api/read/history") {
+        // 截断后的中间页（尚无 t4-new）
+        return {
+          ok: true, threadId: idEarly, nextCursor: null,
+          data: [
+            { id: "t3", status: "completed", items: [{ id: "u3", type: "userMessage", content: [{ type: "text", text: "第3轮" }] }] },
+            { id: "t2", status: "completed", items: [{ id: "u2", type: "userMessage", content: [{ type: "text", text: "第2轮" }] }] },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  hEarly.context.beginMessageEdit(idEarly, hEarly.context.turns.get("t4").items[0]);
+  hEarly.getEditing().text = "新第4轮";
+  const earlySubmit = hEarly.context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  await hEarly.context.readHistoryPage(false, hEarly.context.selectionVersion);
+  assert.deepEqual([...hEarly.context.turns.keys()], ["t4", "t5"],
+    "编辑在途收到未确认中间分页时必须早退，绝不把更早历史倒插到编辑框下方");
+  assert.equal(hEarly.getEditing()?.reverted, true, "完整历史（nextCursor=null）已不含原编辑轮时应记 reverted=true");
+  resolveEarlyEdit();
+  await earlySubmit;
+  assert.deepEqual([...hEarly.context.turns.keys()], ["t2", "t3", "t4-new"], "确认后静默重读顺序应为 [t2, t3, t4-new]");
+
+  // R2-P1-2 + R2-P2-1：prepareHistoryPageEditHandoff 遇到 cutIndex < 0 时彻底清空旧窗口轮次并同步 inProgress 活跃态
+  const idWin = "antigravity-window-out";
+  const hWin = createEditHandoffHarness({
+    threadId: idWin,
+    backend: "antigravity",
+    turns: [
+      { id: "old-t4", status: "completed", items: [{ id: "ou4", type: "userMessage", content: [{ type: "text", text: "旧4" }] }] },
+      { id: "old-t5", status: "completed", items: [{ id: "ou5", type: "userMessage", content: [{ type: "text", text: "旧5" }] }] },
+    ],
+    apiHandler: async path => {
+      if (path === "/api/read/history") {
+        return {
+          ok: true, threadId: idWin, turnIds: ["t1", "t2-new"], nextCursor: null,
+          data: [
+            { id: "t2-new", status: "inProgress", items: [{ id: "u2-new", type: "userMessage", clientId: "cid-win", content: [{ type: "text", text: "窗口外编辑新消息" }] }] },
+            { id: "t1", status: "completed", items: [{ id: "u1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  hWin.context.thread.lastTurnOutcome = { kind: "failed" };
+  hWin.context.savePending({
+    id: "rcpt-win", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1", operationScope: "dev-1",
+    payload: { threadId: idWin, turnId: "t2-offscreen", messageId: "u2-off", prompt: "窗口外编辑新消息", clientUserMessageId: "cid-win" },
+  });
+  await hWin.context.readHistoryPage(false, hWin.context.selectionVersion);
+  assert.deepEqual([...hWin.context.turns.keys()], ["t1", "t2-new"],
+    "cutIndex < 0 时 prepareHistoryPageEditHandoff 必须清理不在权威列表的旧窗口轮次 old-t4/old-t5");
+  assert.equal(hWin.context.thread.status.type, "active", "命中 inProgress 新轮时应同步活跃态");
+  assert.equal(hWin.context.thread.lastTurnOutcome, null, "命中 inProgress 新轮时应清除旧失败角标");
+
+  // R2-P1-3：events.js 遇到 cutIndex < 0 时消费 needsFullSelect 触发一次 selectThread 且不渲染脏中间帧；二次确认不重复清屏
+  const idLoop = "codex-needs-full-select";
+  const hLoop = createEditHandoffHarness({
+    threadId: idLoop,
+    backend: "codex",
+    turns: [
+      { id: "stale-t4", status: "completed", items: [{ id: "su4", type: "userMessage", content: [{ type: "text", text: "旧4" }] }] },
+    ],
+  });
+  const rendersBefore = hLoop.renderCount;
+  hLoop.context.savePending({
+    id: "rcpt-loop", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1", operationScope: "dev-1",
+    payload: { threadId: idLoop, turnId: "t2-missing", messageId: "u2-missing", prompt: "新问题", clientUserMessageId: "cid-loop" },
+  });
+  hLoop.context.receive({
+    method: "item/updated",
+    params: {
+      threadId: idLoop, turnId: "t2-new",
+      item: { id: "u2-new", type: "userMessage", clientId: "cid-loop", content: [{ type: "text", text: "新问题" }] },
+    },
+  });
+  assert.equal(hLoop.selectCalls.length, 1, "events.js 遇到 needsFullSelect 必须立即触发一次 selectThread");
+  assert.equal(hLoop.renderCount, rendersBefore, "needsFullSelect 时不得先把乱序中间帧渲染上屏");
+  // 紧接着 HTTP 200 二次进入 applyAcceptedMessageEdit：因已登记幂等，绝不触发第二次 selectThread 清屏
+  const secondHandoff = hLoop.context.applyAcceptedMessageEdit({
+    threadId: idLoop, turnId: "t2-missing", messageId: "u2-missing", prompt: "新问题", clientUserMessageId: "cid-loop",
+    result: { ok: true, confirmed: true, threadId: idLoop, turnId: "t2-new", clientUserMessageId: "cid-loop", deliveryState: "accepted" },
+  });
+  assert.equal(secondHandoff.needsFullSelect, false, "二次确认路径不得重复返回 needsFullSelect 导致二次清屏");
+
+  // R2-P1-4：刷新恢复后的 resolvePending 同样受一次性回声保护，且 remote/reconnected 后立刻清掉未消费凭证不误吞外部真回退
+  const idReload = "claude-reload-echo";
+  const hReload = createEditHandoffHarness({
+    threadId: idReload,
+    backend: "claude",
+    turns: [
+      { id: "rl-t1", _nativeUserId: "nu-rl1", status: "completed", items: [{ id: "rl-u1", type: "userMessage", content: [{ type: "text", text: "前序" }] }] },
+      { id: "rl-t2", _nativeUserId: "nu-rl2", status: "completed", items: [{ id: "rl-u2", type: "userMessage", content: [{ type: "text", text: "旧问" }] }] },
+    ],
+  });
+  // 模拟刷新后未调用 noteLocalMessageEditStarted，直接由 resolvePending 确认编辑
+  hReload.context.applyAcceptedMessageEdit({
+    threadId: idReload, turnId: "rl-t2", messageId: "rl-u2", prompt: "刷新恢复后新问", clientUserMessageId: "cid-rl",
+    result: { ok: true, confirmed: true, threadId: idReload, clientUserMessageId: "cid-rl", deliveryState: "accepted" },
+  });
+  // 紧随其后晚到的本次回退回声：应被补建的凭证一次性吸收，不触发 selectThread 且保留新气泡
+  hReload.context.receive({ method: "remote/threadReverted", params: { threadId: idReload } });
+  assert.equal(hReload.selectCalls.length, 0, "刷新后恢复的编辑同样应吸收紧随其后晚到的回退回声");
+  assert.equal(hReload.context.withSentMessageDisplays().some(t => t.items.some(i => i.clientId === "cid-rl")), true);
+
+  // 重连场景：确认后尚未收到回声就触发 remote/reconnected -> 立即失效旧凭证，随后外部回退必须正常触发 selectThread
+  hReload.context.turns.set("rl-t3", { id: "rl-t3", status: "completed", items: [{ id: "rl-u3", type: "userMessage", content: [{ type: "text", text: "第三轮" }] }] });
+  hReload.context.applyAcceptedMessageEdit({
+    threadId: idReload, turnId: "rl-t3", messageId: "rl-u3", prompt: "第三轮修改", clientUserMessageId: "cid-rl-2",
+    result: { ok: true, confirmed: true, threadId: idReload, clientUserMessageId: "cid-rl-2", deliveryState: "accepted" },
+  });
+  hReload.context.EventSource = { OPEN: 1 };
+  hReload.context.stream = { readyState: 1 };
+  hReload.context.receive({ method: "remote/reconnected", params: { serviceConnected: true } });
+  hReload.context.receive({ method: "remote/threadReverted", params: { threadId: idReload } });
+  assert.equal(hReload.selectCalls.length, 1, "SSE 重连后旧未消费回声凭证必须失效，不得误吞外部真实回退");
+});
+
+test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Claude 首轮投影置尾、复用同 turnId 事件路径清旧项、无编辑框回退失败刷新与 reload 异常护回声", async () => {
+  // R3-P1-1：Codex（无 turnIds）在 cutIndex < 0 时，pageTurnIds 护住本页合法前序轮 T1，且 messageVersion 同步推进
+  const idCodexPage = "codex-r3-page-keep";
+  const hCodexPage = createEditHandoffHarness({
+    threadId: idCodexPage,
+    backend: "codex",
+    turns: [
+      { id: "T1", status: "completed", items: [{ id: "U1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "T9-stale", status: "completed", items: [{ id: "U9", type: "userMessage", content: [{ type: "text", text: "残留旧轮" }] }] },
+    ],
+    apiHandler: async path => {
+      if (path === "/api/read/history") {
+        return {
+          ok: true, threadId: idCodexPage, nextCursor: null,
+          data: [
+            { id: "T2-new", status: "inProgress", items: [{ id: "U2-new", type: "userMessage", clientId: "cid-r3-1", content: [{ type: "text", text: "新第二轮" }] }] },
+            { id: "T1", status: "completed", items: [{ id: "U1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  hCodexPage.context.savePending({
+    id: "rcpt-r3-1", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1", operationScope: "dev-1",
+    payload: { threadId: idCodexPage, turnId: "T2-missing", messageId: "U2", prompt: "新第二轮", clientUserMessageId: "cid-r3-1" },
+  });
+  await hCodexPage.context.readHistoryPage(false, hCodexPage.context.selectionVersion);
+  assert.deepEqual([...hCodexPage.context.turns.keys()], ["T1", "T2-new"],
+    "Codex cutIndex < 0 时必须保留本页合法前序轮 T1 并清理不在本页的残留旧轮 T9-stale");
+  assert.ok(rawVm.runInContext("messageVersion >= (turnVersions.get('T9-stale') || 0)", hCodexPage.context),
+    "删除旧轮写入 turnVersions 后必须同步推进 messageVersion 维持全局不变量");
+
+  // R3-P1-2：Claude > 4 轮会话编辑分页首轮（cutIndex === 0）且 HTTP 响应无 turnId 时，补回更早 [T1, T2] 后新气泡必须位于末尾而非倒插顶部
+  const idClaudeTail = "claude-r3-tail-order";
+  const hClaudeTail = createEditHandoffHarness({
+    threadId: idClaudeTail,
+    backend: "claude",
+    historyCursor: "2",
+    turns: [
+      { id: "T3", _nativeUserId: "nu-3", status: "completed", items: [
+        { id: "U3", type: "userMessage", content: [{ type: "text", text: "旧第3轮" }],
+          messageMetadata: { turnId: "T3", messageId: "U3", editable: true } },
+      ] },
+      { id: "T4", _nativeUserId: "nu-4", status: "completed", items: [{ id: "U4", type: "userMessage", content: [{ type: "text", text: "旧第4轮" }] }] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        return { state: "completed", result: { ok: true, confirmed: true, threadId: idClaudeTail,
+          messageId: payload.clientUserMessageId, clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      if (path === "/api/read/history") {
+        // 补回前两轮但新消息尚未落盘
+        return {
+          ok: true, threadId: idClaudeTail, turnIds: ["T1", "T2"], nextCursor: null,
+          data: [
+            { id: "T2", _nativeUserId: "nu-2", status: "completed", items: [{ id: "U2", type: "userMessage", content: [{ type: "text", text: "第2轮" }] }] },
+            { id: "T1", _nativeUserId: "nu-1", status: "completed", items: [{ id: "U1", type: "userMessage", content: [{ type: "text", text: "第1轮" }] }] },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  hClaudeTail.context.beginMessageEdit(idClaudeTail, hClaudeTail.context.turns.get("T3").items[0]);
+  hClaudeTail.getEditing().text = "编辑后的第3轮";
+  await hClaudeTail.context.submitMessageEdit();
+  const tailSnap = hClaudeTail.renderSnapshots.at(-1);
+  assert.deepEqual(tailSnap.turns.map(t => t.items[0].text), ["第1轮", "第2轮", "编辑后的第3轮"],
+    "编辑分页首轮无 turnId 时，补回更早历史后新气泡必须位于末尾，不得倒插到第 1 轮之前");
+
+  // R3-P1-3：后端复用同 turnId 且 events.js 先收到 item/updated(U2-new) 写到旧轮上时，必须清掉旧问旧答与旧终态
+  const idReuseEvent = "codex-r3-reuse-via-event";
+  const hReuseEvent = createEditHandoffHarness({
+    threadId: idReuseEvent,
+    backend: "codex",
+    turns: [
+      { id: "T1", status: "completed", items: [{ id: "U1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "T2", status: "completed", error: { message: "旧错误" }, plan: [{ step: "旧计划", status: "completed" }],
+        items: [
+          { id: "U2-old", type: "userMessage", content: [{ type: "text", text: "旧问题" }],
+            messageMetadata: { turnId: "T2", messageId: "U2-old", editable: true } },
+          { id: "A2-old", type: "agentMessage", status: "completed", text: "旧回答" },
+        ] },
+    ],
+  });
+  hReuseEvent.context.savePending({
+    id: "rcpt-reuse-ev", action: "editMessage", deviceId: "dev-1", selectionToken: "sel-tok-1", operationScope: "dev-1",
+    payload: { threadId: idReuseEvent, turnId: "T2", messageId: "U2-old", prompt: "复用同ID新问题", clientUserMessageId: "cid-reuse-ev" },
+  });
+  hReuseEvent.context.receive({
+    method: "item/updated",
+    params: {
+      threadId: idReuseEvent, turnId: "T2",
+      item: { id: "U2-new", type: "userMessage", clientId: "cid-reuse-ev", content: [{ type: "text", text: "复用同ID新问题" }] },
+    },
+  });
+  const rebuiltT2 = hReuseEvent.context.turns.get("T2");
+  assert.equal(rebuiltT2.status, "inProgress", "复用同 turnId 经事件到达时必须重建为 inProgress，不得保留旧 completed");
+  assert.equal(rebuiltT2.error, undefined, "不得保留旧轮 error");
+  assert.equal(rebuiltT2.plan, undefined, "不得保留旧轮 plan");
+  assert.deepEqual(Array.from(rebuiltT2.items, i => i.id), ["U2-new"], "必须清除旧轮 U2-old 与 A2-old，仅留新 U2-new");
+  assert.equal(hReuseEvent.context.thread.status.type, "active", "复用同 turnId 确认后须进入活跃态");
+
+  // R3-P1-4：切走切回（editingMessage===null）在途拦截过 remote/threadReverted 后若发送失败，必须刷新清掉失效旧分支
+  const idBgFail = "codex-r3-bg-revert-fail";
+  let resolveBgFail;
+  const hBgFail = createEditHandoffHarness({
+    threadId: idBgFail,
+    backend: "codex",
+    turns: [
+      { id: "T1", status: "completed", items: [{ id: "U1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "T2", status: "completed", items: [
+        { id: "U2", type: "userMessage", content: [{ type: "text", text: "旧第二轮" }],
+          messageMetadata: { turnId: "T2", messageId: "U2", editable: true } },
+      ] },
+    ],
+    apiHandler: async path => {
+      if (path === "/api/action/editMessage") return await new Promise(resolve => { resolveBgFail = resolve; });
+      return { ok: true };
+    },
+  });
+  hBgFail.context.beginMessageEdit(idBgFail, hBgFail.context.turns.get("T2").items[0]);
+  hBgFail.getEditing().text = "将失败的新问题";
+  const bgFailPromise = hBgFail.context.submitMessageEdit();
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  // 模拟切走又迅速切回导致 editingMessage 被清空，随后在途拦截了 remote/threadReverted
+  hBgFail.context.setEditingMessage(null);
+  hBgFail.context.receive({ method: "remote/threadReverted", params: { threadId: idBgFail } });
+  assert.equal(hBgFail.selectCalls.length, 0);
+  // 随后发送失败（错误信息不含“历史已回退”字样）
+  resolveBgFail({ state: "failed", result: { ok: false, message: "upstream 500 error" } });
+  await bgFailPromise;
+  assert.equal(hBgFail.selectCalls.length, 1, "即使 editingMessage 已为空，在途拦截过回退后失败也必须触发 selectThread 清理失效旧分支");
+
+  // R3-P2-1：mutate 成功但紧随其后的 reloadThread 抛错时，不得误删刚建立的一次性回声凭证
+  const idReloadErr = "claude-r3-reload-throws";
+  let errCid;
+  const hReloadErr = createEditHandoffHarness({
+    threadId: idReloadErr,
+    backend: "claude",
+    turns: [
+      { id: "E1", _nativeUserId: "nu-e1", status: "completed", items: [{ id: "EU1", type: "userMessage", content: [{ type: "text", text: "第一轮" }] }] },
+      { id: "E2", _nativeUserId: "nu-e2", status: "completed", items: [
+        { id: "EU2", type: "userMessage", content: [{ type: "text", text: "旧第二轮" }],
+          messageMetadata: { turnId: "E2", messageId: "EU2", editable: true } },
+      ] },
+    ],
+    apiHandler: async (path, payload) => {
+      if (path === "/api/action/editMessage") {
+        errCid = payload.clientUserMessageId;
+        return { state: "completed", result: { ok: true, confirmed: true, threadId: idReloadErr,
+          messageId: payload.clientUserMessageId, clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" } };
+      }
+      return { ok: true };
+    },
+  });
+  hReloadErr.context.reloadThread = async () => { throw new Error("network blip"); };
+  hReloadErr.context.beginMessageEdit(idReloadErr, hReloadErr.context.turns.get("E2").items[0]);
+  hReloadErr.getEditing().text = "已提交但 reload 偶发报错";
+  await hReloadErr.context.submitMessageEdit();
+  // 晚到的本次回退回声必须仍被保留的凭证吸收，绝不清屏或误删新气泡
+  hReloadErr.context.receive({ method: "remote/threadReverted", params: { threadId: idReloadErr } });
+  assert.equal(hReloadErr.selectCalls.length, 0, "reloadThread 偶发报错不得误删已提交编辑的一次性回声凭证");
+  assert.equal(hReloadErr.context.withSentMessageDisplays().some(t => t.items.some(i => i.clientId === errCid)), true,
+    "reloadThread 偶发报错后晚到回声仍须保留已确认新气泡");
+});

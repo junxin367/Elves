@@ -27,10 +27,11 @@ export function rememberSendDisplay(payload) {
     .slice(0, Math.max(0, ids.length - 32))) clearSentMessageDisplays(id);
   return record;
 }
-export function clearSentMessageDisplays(id, { retire = false } = {}) {
+export function clearSentMessageDisplays(id, { retire = false, keepClientId = null } = {}) {
   for (const [key, record] of sentMessageDisplays)
-    if (record.threadId === id) {
+    if (record.threadId === id && (!keepClientId || record.clientId !== keepClientId)) {
       // 显式历史回退使旧派发失效；迟到成功回执不能重新创建该输入的成功展示，弱引用不额外保留正文。
+      // 本页编辑确认后若对应的 remote/threadReverted 回声晚到，经 keepClientId 保留刚确认的新消息气泡。
       if (retire) retiredSendPayloads.add(record.payload);
       sentMessageDisplays.delete(key);
     }
@@ -55,7 +56,7 @@ export function sentMessageDisplayFor(item, id = selectedId) {
     && [record.clientId, record.messageId, ...sentMessageIdentities(record.item)]
       .some(identity => identities.includes(identity))) || null;
 }
-export function confirmSendDisplay(payload, result, { steering = false } = {}) {
+export function confirmSendDisplay(payload, result, { steering = false, appendTail = false } = {}) {
   const resultThreadId = result?.threadId ?? result?.conversationId;
   if (!payload?.threadId || resultThreadId && resultThreadId !== payload.threadId
       || !steering && result?.clientUserMessageId && result.clientUserMessageId !== payload.clientUserMessageId
@@ -71,28 +72,48 @@ export function confirmSendDisplay(payload, result, { steering = false } = {}) {
     let order = 0;
     for (const value of sentMessageDisplays.values()) order = Math.max(order, value.confirmationOrder || 0);
     record.confirmationOrder = order + 1;
-    if (payload.threadId === selectedId) {
+    if (appendTail) {
+      // 编辑分页首轮且服务端暂未返回新 turnId 时，turns 暂时为空但前序仍有未加载历史；
+      // 固定记录尾部索引，确保随后 reloadThread 补回更早轮次时新编辑气泡始终位于末尾而非倒插顶部。
+      record.previousTurnId = payload.threadId === selectedId ? [...turns.keys()].at(-1) || null : null;
+      record.index = Number.MAX_SAFE_INTEGER;
+    } else if (payload.threadId === selectedId) {
       record.previousTurnId = [...turns.keys()].at(-1) || null;
       record.index = turns.size;
     }
   }
   record.turnId ||= result?.turnId || result?.result?.turnId || null;
   record.messageId ||= result?.messageId || null;
-  if (!record.item) record.item = {
-    id: `remote-confirmed-input:${record.clientId}`, type: "userMessage", clientId: record.clientId,
-    // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
-    remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
-    content: [
-      ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
-      // 用户要求可只发送本机文件/文件夹；成功回执到原生正文补齐前也应保留独立附件节点。
-      ...(payload.files || []).map(file => ({
-        type: "mention", kind: file.kind, name: file.name, path: file.path || file.name
-      })),
-      ...(payload.images || []).map(image => ({ type: "image",
-        url: image.staged ? stagedImageUrl(image) : image.dataUrl ?? image.url ?? image.src })),
-      ...(payload.skills || []).map(skill => ({ type: "skill", name: skill.name, path: skill.path }))
-    ]
-  };
+  if (!record.item) {
+    // 用户要求历史消息编辑确认后原位展示已发送内容：若原消息带图片/文件/视频等非文本内容，
+    // 在原生 userMessage 到达前随成功投影一并保留，避免确认瞬间附件闪烁消失。
+    const preservedContent = Array.isArray(payload.preservedContent) ? payload.preservedContent : [];
+    const fileAttachments = Array.isArray(payload.fileAttachments) && payload.fileAttachments.length
+      ? payload.fileAttachments : null;
+    const remoteImages = Array.isArray(payload.remoteImages) && payload.remoteImages.length
+      ? payload.remoteImages : null;
+    const remoteVideos = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length
+      ? payload.remoteVideos : null;
+    record.item = {
+      id: `remote-confirmed-input:${record.clientId}`, type: "userMessage", clientId: record.clientId,
+      // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
+      remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
+      content: [
+        ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
+        ...preservedContent,
+        // 用户要求可只发送本机文件/文件夹；成功回执到原生正文补齐前也应保留独立附件节点。
+        ...(payload.files || []).map(file => ({
+          type: "mention", kind: file.kind, name: file.name, path: file.path || file.name
+        })),
+        ...(payload.images || []).map(image => ({ type: "image",
+          url: image.staged ? stagedImageUrl(image) : image.dataUrl ?? image.url ?? image.src })),
+        ...(payload.skills || []).map(skill => ({ type: "skill", name: skill.name, path: skill.path }))
+      ],
+      ...(fileAttachments ? { fileAttachments } : {}),
+      ...(remoteImages ? { remoteImages } : {}),
+      ...(remoteVideos ? { remoteVideos } : {}),
+    };
+  }
   return changed;
 }
 export function confirmedSendDisplayFor(message, id = selectedId) {
@@ -195,8 +216,10 @@ export function withSentMessageDisplays(source = [...turns.values()]) {
         const previous = record.item;
         record.item = record.nativeItem === item ? record.item
           : { ...item, remoteConfirmedInput: true,
-            ...(previous?.content?.length && !item.content?.length ? { content: previous.content,
-              ...(!item.remoteImages && previous.remoteImages ? { remoteImages: previous.remoteImages } : {}) } : {}) };
+            ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
+            ...(!item.remoteImages?.length && previous?.remoteImages?.length ? { remoteImages: previous.remoteImages } : {}),
+            ...(!item.remoteVideos?.length && previous?.remoteVideos?.length ? { remoteVideos: previous.remoteVideos } : {}),
+            ...(!item.fileAttachments?.length && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}) };
         record.nativeItem = item;
         turn.items[itemIndex] = record.item;
       }
