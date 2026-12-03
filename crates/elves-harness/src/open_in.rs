@@ -89,10 +89,6 @@ impl Occupancy {
     }
 }
 
-struct LaunchOutcome {
-    foreground: bool,
-}
-
 fn identity(payload: &Value, opening: bool) -> Result<Value, ApiError> {
     let object = payload
         .as_object()
@@ -476,20 +472,23 @@ pub(super) async fn dispatch(
         .prepare_dispatch()
         .await
         .map_err(super::authorization_error)?;
-    // 启动前重新检测应用、复核授权；只在本机启动一次，不复用 Codex App。
+    // 启动前重新检测应用、复核授权；permit.commit 仅覆盖进程启动瞬间并立即释放全局授权锁，
+    // 随后在锁外等待前台激活，避免最多 3 秒的窗口轮询阻塞其他并发请求的鉴权与发送。
     let outcome = tokio::task::spawn_blocking(move || {
-        permit.commit(|| {
+        let pending = permit.commit(|| {
             match application {
                 Some(mut application) => {
                     application.file = file;
-                    launch(&application, &root)
+                    start_launch(&application, &root)
                 }
-                None => {
-                    launch_default_file(&root, file.as_ref().ok_or_else(default_app_requires_file)?)
-                }
+                None => start_default_file(
+                    &root,
+                    file.as_ref().ok_or_else(default_app_requires_file)?,
+                ),
             }
             .map_err(anyhow::Error::from)
-        })
+        })?;
+        Ok::<_, anyhow::Error>(pending.wait_foreground())
     })
     .await
     .map_err(|_| ApiError::new(503, "无法启动工作区应用"))?
@@ -510,22 +509,34 @@ fn display_path(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn launch(application: &Application, root: &Path) -> Result<LaunchOutcome, ApiError> {
-    windows::launch(application, root)
+fn start_launch(
+    application: &Application,
+    root: &Path,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
+    windows::start_launch(application, root)
 }
 
 #[cfg(not(windows))]
-fn launch(_: &Application, _: &Path) -> Result<LaunchOutcome, ApiError> {
+fn start_launch(
+    _: &Application,
+    _: &Path,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
     Err(ApiError::new(422, "当前服务系统不支持打开工作区应用"))
 }
 
 #[cfg(windows)]
-fn launch_default_file(root: &Path, file: &FileTarget) -> Result<LaunchOutcome, ApiError> {
-    windows::launch_default_file(root, file)
+fn start_default_file(
+    root: &Path,
+    file: &FileTarget,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
+    windows::start_default_file(root, file)
 }
 
 #[cfg(not(windows))]
-fn launch_default_file(_: &Path, _: &FileTarget) -> Result<LaunchOutcome, ApiError> {
+fn start_default_file(
+    _: &Path,
+    _: &FileTarget,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
     Err(ApiError::new(
         422,
         "仅 Windows 支持使用系统默认应用打开文件",

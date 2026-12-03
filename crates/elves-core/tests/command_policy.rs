@@ -14,13 +14,10 @@ use std::path::{Path, PathBuf};
 const PROCESS_TOOL_FILE: &str = "crates/elves-core/src/process.rs";
 const WINDOWS_INTEGRATION_FILE: &str = "crates/elves-core/src/windows_integration.rs";
 
-/// 仅允许用户主动触发的可见应用、浏览器、目录或交互终端入口调用可见命令构造器。
+/// 仅允许统一桌面可见唤醒引擎与核心命令封装调用可见交互命令构造器，禁止各业务入口分散绕过前台激活逻辑。
 const VISIBLE_COMMAND_ALLOWLIST: &[&str] = &[
     PROCESS_TOOL_FILE,
-    "crates/elves-harness/src/open_in/windows.rs",
-    "crates/elves-harness/src/open_in/windows/start.rs",
-    "crates/elves-harness/src/desktop_remote_access.rs",
-    "crates/elves-harness/src/workspace.rs",
+    "crates/elves-core/src/desktop_launch/start.rs",
 ];
 
 /// 仅允许经 ConPTY（无窗口伪终端）验证过的后台 TUI 模块调用 `portable_pty::CommandBuilder::new`。
@@ -28,11 +25,9 @@ const CONPTY_COMMAND_BUILDER_ALLOWLIST: &[&str] = &[
     "crates/elves-harness/src/antigravity/quota_tui.rs",
 ];
 
-/// 仅允许经审计的桌面可见打开/链接入口直接调用 Win32 ShellExecute / CreateProcess。
+/// 仅允许统一桌面可见唤醒引擎直接调用 Win32 ShellExecute / CreateProcess。
 const WIN32_SHELL_EXEC_ALLOWLIST: &[&str] = &[
-    WINDOWS_INTEGRATION_FILE,
-    "crates/elves-harness/src/open_in/windows/start.rs",
-    "apps/elves/src-tauri/src/desktop.rs",
+    "crates/elves-core/src/desktop_launch/start.rs",
 ];
 
 const NODE_HIDDEN_PROCESS_HELPER: &str = "scripts/hidden-process.mjs";

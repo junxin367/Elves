@@ -6,6 +6,7 @@ pub use elves_core::assets;
 pub use elves_core::cli_wrapper;
 pub use elves_core::codex_home;
 pub use elves_core::codex_sqlite;
+pub use elves_core::desktop_launch;
 pub use elves_core::diagnostic_log;
 pub use elves_core::lan_proxy;
 pub use elves_core::local_proxy_service;

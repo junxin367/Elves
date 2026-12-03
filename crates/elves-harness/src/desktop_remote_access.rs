@@ -24,25 +24,39 @@ fn settings_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn open_frp_directory(state_dir: &std::path::Path) -> anyhow::Result<Value> {
-    let directory = crate::frp_program_directory(state_dir);
-    std::fs::create_dir_all(&directory)?;
-    #[cfg(windows)]
-    {
-        // 只打开服务端固定的 frp 目录，不接受前端传入任意路径；属于用户主动触发的可见资源管理器入口。
-        crate::process::visible_interactive_command("explorer.exe")
-            .arg(&directory)
-            .spawn()
+async fn open_frp_directory(state_dir: PathBuf) -> anyhow::Result<Value> {
+    tokio::task::spawn_blocking(move || {
+        let directory = crate::frp_program_directory(&state_dir);
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(windows)]
+        {
+            use crate::desktop_launch::{
+                ForegroundPolicy, LaunchAction, LaunchRequest, launch_visible_app,
+            };
+
+            // 只打开服务端固定的 frp 目录，不接受前端传入任意路径；经统一桌面唤醒引擎打开并激活前台。
+            let outcome = launch_visible_app(&LaunchRequest {
+                action: LaunchAction::OpenDirectoryInExplorer { path: directory },
+                foreground_policy: ForegroundPolicy::FreshOrTitleMatch,
+                title_hint: None,
+            })
             .context("无法在服务端打开 frp 程序目录")?;
-        Ok(json!({"status": "ok", "message": "已在服务端打开 frp 程序目录。"}))
-    }
-    #[cfg(not(windows))]
-    {
-        anyhow::bail!(
-            "当前服务不提供桌面文件管理器，请在服务端打开 {}",
-            directory.display()
-        )
-    }
+            Ok(json!({
+                "status": "ok",
+                "message": "已在服务端打开 frp 程序目录。",
+                "foreground": outcome.foreground,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!(
+                "当前服务不提供桌面文件管理器，请在服务端打开 {}",
+                directory.display()
+            )
+        }
+    })
+    .await
+    .context("无法在服务端打开 frp 程序目录")?
 }
 
 async fn read_credentials(state_dir: PathBuf) -> anyhow::Result<Value> {
@@ -148,7 +162,7 @@ pub(super) async fn handle(
             None => Err(anyhow::anyhow!("缺少访问密钥")),
         },
         "generateKey" => Ok(json!({"status": "ok", "key": random_token()})),
-        "openFrpDirectory" => open_frp_directory(&state.controller.state_dir),
+        "openFrpDirectory" => open_frp_directory(state.controller.state_dir.clone()).await,
         "status" | "apply" | "revoke" | "downloadZrok" | "registerZrok" | "startZrok"
         | "testZrok" | "saveNgrok" | "saveFrp" | "testPrimaryRoute" | "applyPrimaryRoute" => {
             state.controller.admin(&action, payload).await

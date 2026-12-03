@@ -7,6 +7,7 @@ pub mod cli_wrapper;
 pub mod codex_home;
 pub mod codex_sqlite;
 pub mod compaction_cache;
+pub mod desktop_launch;
 pub mod diagnostic_log;
 pub mod env_conflicts;
 pub mod gateway;
@@ -50,11 +51,6 @@ pub fn windows_create_hidden_process() -> u32 {
 #[cfg(not(windows))]
 pub fn windows_create_hidden_process() -> u32 {
     0
-}
-
-#[cfg(windows)]
-pub fn windows_open_url(url: &str) -> anyhow::Result<()> {
-    windows_integration::open_url(url)
 }
 
 #[cfg(windows)]

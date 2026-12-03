@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -20,10 +19,11 @@ use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::PCWSTR;
 
-use super::{ApiError, Application, FileTarget, LaunchOutcome, display_path};
-
-mod foreground;
-mod start;
+use crate::desktop_launch::{
+    ForegroundPolicy, LaunchAction, LaunchError, LaunchRequest, PendingForeground, path_title_hint,
+    start_visible_app,
+};
+use super::{ApiError, Application, FileTarget, display_path};
 
 fn registry_string(subkey: &str, name: &str) -> Option<PathBuf> {
     let subkey: Vec<_> = subkey.encode_utf16().chain([0]).collect();
@@ -491,12 +491,19 @@ fn window_title(application: &Application, root: &Path) -> String {
         .unwrap_or_else(|| format!("{} · {}", application.label, display_path(root)))
 }
 
-fn command(
+#[derive(Debug)]
+struct LaunchCommandSpec {
+    program: PathBuf,
+    args: Vec<OsString>,
+    current_dir: PathBuf,
+}
+
+fn command_spec(
     application: &Application,
     root: &Path,
     terminal: Option<&Path>,
     file: Option<&Path>,
-) -> Command {
+) -> LaunchCommandSpec {
     let path = display_path(file.unwrap_or(root));
     // 正文打开编辑器时传入原文件；终端进入文件所在目录，WSL 仍按原会话身份恢复，不能执行文件内容或另建对话。
     let directory = if application.target == "wsl" || application.target == "githubDesktop" {
@@ -505,36 +512,41 @@ fn command(
         file.and_then(Path::parent).unwrap_or(root)
     };
     let directory_path = display_path(directory);
-    // 用户主动点击“打开方式”启动可见应用/终端，显式通过受控可见交互命令入口构造。
-    let mut command =
-        crate::process::visible_interactive_command(terminal.unwrap_or(&application.executable));
+    let program = terminal.unwrap_or(&application.executable).to_path_buf();
+    let mut args: Vec<OsString> = Vec::new();
     if terminal.is_some() {
         // 用户要求终端在当前会话目录可见打开；显式指定 PowerShell/WSL，不能误用 Windows Terminal 的默认配置。
-        command.args([
-            "-w",
-            "new",
-            "new-tab",
-            "-d",
-            &directory_path,
-            "--title",
-            &window_title(application, directory),
-            "--suppressApplicationTitle",
-        ]);
-        command.arg(&application.executable);
+        args.extend(
+            [
+                "-w",
+                "new",
+                "new-tab",
+                "-d",
+                &directory_path,
+                "--title",
+                &window_title(application, directory),
+                "--suppressApplicationTitle",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+        args.push(application.executable.as_os_str().to_os_string());
     }
     match application.target {
         "githubDesktop" => {
             // GitHub Desktop 原生 CLI 使用 --cli-open；--path 只会启动程序而不会切到指定仓库。
-            command.arg("--cli-open").arg(display_path(root));
+            args.push(OsString::from("--cli-open"));
+            args.push(OsString::from(display_path(root)));
         }
         "gitBash" => {
-            command.arg(format!("--cd={directory_path}"));
+            args.push(OsString::from(format!("--cd={directory_path}")));
         }
         "cmder" => {
-            command.arg("/START").arg(&directory_path);
+            args.push(OsString::from("/START"));
+            args.push(OsString::from(&directory_path));
         }
         "powershell" => {
-            command.arg("-NoExit");
+            args.push(OsString::from("-NoExit"));
         }
         "wsl" => {
             // 用户要求恢复当前 WSL 对话：发行版、用户、Linux 目录、CLI 和 resume 的原生会话 ID 均取自服务端保存的同一会话。
@@ -543,34 +555,37 @@ fn command(
                 .wsl_session
                 .as_ref()
                 .expect("WSL launch context was validated");
-            command.args(["--distribution", &session.distribution]);
+            args.push(OsString::from("--distribution"));
+            args.push(OsString::from(&session.distribution));
             if !session.user.is_empty() {
-                command.args(["--user", &session.user]);
+                args.push(OsString::from("--user"));
+                args.push(OsString::from(&session.user));
             }
-            command.args([
-                "--cd",
-                &session.linux_cwd,
-                "--exec",
-                "/bin/bash",
-                "-lc",
-                "exec \"$@\"",
-                "--",
-                &session.executable,
-            ]);
-            command.args(&session.arguments);
+            args.extend(
+                [
+                    "--cd",
+                    &session.linux_cwd,
+                    "--exec",
+                    "/bin/bash",
+                    "-lc",
+                    "exec \"$@\"",
+                    "--",
+                    &session.executable,
+                ]
+                .into_iter()
+                .map(OsString::from),
+            );
+            args.extend(session.arguments.iter().map(OsString::from));
         }
         _ => {
-            command.arg(&path);
+            args.push(OsString::from(&path));
         }
     }
-    // 用户选择的是可见应用；不能沿用后台 CLI 的 CREATE_NO_WINDOW，也不经 cmd/PowerShell 拼接命令。
-    command
-        .current_dir(directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_remove("ELECTRON_RUN_AS_NODE");
-    command
+    LaunchCommandSpec {
+        program,
+        args,
+        current_dir: directory.to_path_buf(),
+    }
 }
 
 fn validate_workspace_root(root: &Path) -> Result<(), ApiError> {
@@ -582,7 +597,50 @@ fn validate_workspace_root(root: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub(super) fn launch(application: &Application, root: &Path) -> Result<LaunchOutcome, ApiError> {
+fn title_hint_for(application: &Application, root: &Path, terminal: Option<&Path>, file: Option<&Path>) -> String {
+    let title_path = if application.target == "wsl" || application.target == "githubDesktop" {
+        root
+    } else if application.target == "fileManager"
+        || matches!(application.target, "powershell" | "gitBash" | "cmder")
+    {
+        file.and_then(Path::parent).unwrap_or(root)
+    } else {
+        file.unwrap_or(root)
+    };
+    if terminal.is_some() {
+        window_title(application, title_path)
+    } else {
+        path_title_hint(title_path)
+    }
+}
+
+fn additional_owner_exe_names(application: &Application, terminal: Option<&Path>) -> Vec<String> {
+    match application.target {
+        // PowerShell / WSL：显式通过 wt.exe 启动时宿主为 WindowsTerminal.exe；
+        // 未走 wt.exe 时，Windows 11 默认终端设置也可能把控制台宿主转交给 WindowsTerminal.exe 或 OpenConsole/conhost。
+        "powershell" | "wsl" => {
+            if terminal.is_some() {
+                vec!["WindowsTerminal.exe".into()]
+            } else {
+                vec![
+                    "WindowsTerminal.exe".into(),
+                    "OpenConsole.exe".into(),
+                    "conhost.exe".into(),
+                ]
+            }
+        }
+        // Git Bash 启动器 git-bash.exe 会立即派生 mintty.exe 承载可见终端窗口。
+        "gitBash" => vec!["mintty.exe".into()],
+        // Cmder 启动器 Cmder.exe 会将可见窗口交给 ConEmu64.exe / ConEmu.exe。
+        "cmder" => vec!["ConEmu64.exe".into(), "ConEmu.exe".into()],
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn start_launch(
+    application: &Application,
+    root: &Path,
+) -> Result<PendingForeground, ApiError> {
     if application.target == "wsl" && application.wsl_session.is_none() {
         return Err(ApiError::new(409, "当前对话没有可恢复的 WSL 会话"));
     }
@@ -596,48 +654,66 @@ pub(super) fn launch(application: &Application, root: &Path) -> Result<LaunchOut
         .as_ref()
         .map(|file| super::super::workspace::open_in_file_path(&file.root, &file.relative))
         .transpose()?;
-    let snapshot = foreground::Snapshot::capture();
-    // 用户要求应用/文件夹打开后可见：通过 Windows Shell 正常显示启动，再恢复并激活对应目标窗口；不模拟键盘或修改系统焦点策略。
-    let process_id = match (application.target, file.as_deref()) {
+    let title_hint = title_hint_for(application, root, terminal.as_deref(), file.as_deref());
+    // 用户要求统一经 elves_core::desktop_launch 启动并激活前台：
+    // PowerShell/WSL 新建终端严格要求新窗口+标题匹配，编辑器/文件夹允许复用对应目录窗口。
+    let request = match (application.target, file.as_deref()) {
         // 正文直达入口与“打开方式”的 Explorer 均定位已校验原文件，不能把 /select 当作普通 argv。
-        ("fileManager", Some(file)) => start::reveal_file(file).map(|()| None),
-        _ => {
-            let mut command = command(application, root, terminal.as_deref(), file.as_deref());
-            start::launch(&mut command)
-        }
-    }
-    .map_err(|error| ApiError::new(422, &format!("无法启动 {}：{error}", application.label)))?;
-    let focus = foreground::activate(
-        &snapshot,
-        Some(application),
-        terminal.as_deref(),
-        process_id,
-        if application.target == "wsl" || application.target == "githubDesktop" {
-            root
-        } else if application.target == "fileManager"
-            || matches!(application.target, "powershell" | "gitBash" | "cmder")
-        {
-            file.as_deref().and_then(Path::parent).unwrap_or(root)
-        } else {
-            file.as_deref().unwrap_or(root)
+        ("fileManager", Some(file)) => LaunchRequest {
+            action: LaunchAction::RevealFileInExplorer {
+                path: file.to_path_buf(),
+            },
+            foreground_policy: ForegroundPolicy::FreshOrTitleMatch,
+            title_hint: Some(title_hint),
         },
-    );
-    // 用户要求去除部分程序打开成功但前台未确认时的任务栏提示；仍如实返回 foreground 状态。
-    Ok(LaunchOutcome { foreground: focus })
+        _ => {
+            let spec = command_spec(application, root, terminal.as_deref(), file.as_deref());
+            LaunchRequest {
+                action: LaunchAction::Executable {
+                    program: spec.program,
+                    args: spec.args,
+                    current_dir: Some(spec.current_dir),
+                    target_executable: Some(application.executable.clone()),
+                    additional_owner_exe_names: additional_owner_exe_names(
+                        application,
+                        terminal.as_deref(),
+                    ),
+                    escape_wt_semicolon: terminal.is_some(),
+                    preserve_electron_isolation: true,
+                },
+                foreground_policy: if terminal.is_some() {
+                    ForegroundPolicy::StrictNewTitled
+                } else if matches!(application.target, "powershell" | "wsl") {
+                    // 未通过 wt.exe 启动的 PowerShell/WSL 仍属显式新建终端，仅匹配本次新出现窗口，不复用同目录旧终端。
+                    ForegroundPolicy::FreshOnly
+                } else {
+                    ForegroundPolicy::FreshOrTitleMatch
+                },
+                title_hint: Some(title_hint),
+            }
+        }
+    };
+    start_visible_app(&request)
+        .map_err(|error| ApiError::new(422, &format!("无法启动 {}：{error}", application.label)))
 }
 
-pub(super) fn launch_default_file(
+pub(super) fn start_default_file(
     root: &Path,
     file: &FileTarget,
-) -> Result<LaunchOutcome, ApiError> {
+) -> Result<PendingForeground, ApiError> {
     validate_workspace_root(root)?;
     let file = super::super::workspace::open_in_file_path(&file.root, &file.relative)?;
-    let snapshot = foreground::Snapshot::capture();
-    let process_id = start::open_with_default_app(&file)
-        .map_err(|error| ApiError::new(422, format!("无法用 Default app 打开文件：{error}")))?;
-    // Windows 可能复用已打开的应用而不返回进程；这种情况不猜测前台窗口或重复启动，也不再额外提示。
-    let foreground = foreground::activate(&snapshot, None, None, process_id, &file);
-    Ok(LaunchOutcome { foreground })
+    start_visible_app(&LaunchRequest {
+        action: LaunchAction::DefaultFileAssociation { path: file },
+        foreground_policy: ForegroundPolicy::BrowserOrSingleInstanceFallback,
+        title_hint: None,
+    })
+    .map_err(|error| match error {
+        LaunchError::NoFileAssociation(message) => {
+            ApiError::new(422, format!("无法用 Default app 打开文件：{message}"))
+        }
+        other => ApiError::new(422, format!("无法用 Default app 打开文件：{other}")),
+    })
 }
 
 #[cfg(test)]
@@ -654,9 +730,9 @@ mod tests {
         }
     }
 
-    fn args(command: &Command) -> Vec<String> {
-        command
-            .get_args()
+    fn args(spec: &LaunchCommandSpec) -> Vec<String> {
+        spec.args
+            .iter()
             .map(|value| value.to_string_lossy().into_owned())
             .collect()
     }
@@ -664,28 +740,28 @@ mod tests {
     #[test]
     fn editors_receive_one_workspace_path_and_terminals_receive_start_directories() {
         let root = Path::new(r"E:\工作区 with spaces\a;b");
-        let idea = command(
+        let idea = command_spec(
             &application("intellij", r"C:\Apps\idea64.exe"),
             root,
             None,
             None,
         );
         assert_eq!(args(&idea), [root.to_str().unwrap()]);
-        let powershell = command(
+        let powershell = command_spec(
             &application("powershell", r"C:\Apps\pwsh.exe"),
             root,
             None,
             None,
         );
         assert_eq!(args(&powershell), ["-NoExit"]);
-        assert_eq!(powershell.get_current_dir(), Some(root));
-        let powershell = command(
+        assert_eq!(powershell.current_dir.as_path(), root);
+        let powershell = command_spec(
             &application("powershell", r"C:\Apps\pwsh.exe"),
             root,
             Some(Path::new(r"C:\Apps\wt.exe")),
             None,
         );
-        assert_eq!(powershell.get_program(), OsString::from(r"C:\Apps\wt.exe"));
+        assert_eq!(powershell.program, PathBuf::from(r"C:\Apps\wt.exe"));
         let values = args(&powershell);
         assert_eq!(
             &values[..6],
@@ -709,16 +785,16 @@ mod tests {
         let root = Path::new(r"E:\repo");
         let file = Path::new(r"E:\repo\子目录 with spaces\a;b.ts");
         for target in ["vscode", "visualStudio", "intellij", "sublimeText", "rider"] {
-            let editor = command(
+            let editor = command_spec(
                 &application(target, r"C:\Apps\editor.exe"),
                 root,
                 None,
                 Some(file),
             );
             assert_eq!(args(&editor), [file.to_str().unwrap()], "{target}");
-            assert_eq!(editor.get_current_dir(), file.parent());
+            assert_eq!(editor.current_dir.as_path(), file.parent().unwrap());
         }
-        let bash = command(
+        let bash = command_spec(
             &application("gitBash", r"C:\Apps\git-bash.exe"),
             root,
             None,
@@ -728,14 +804,14 @@ mod tests {
             args(&bash),
             [format!("--cd={}", file.parent().unwrap().display())]
         );
-        let powershell = command(
+        let powershell = command_spec(
             &application("powershell", r"C:\Apps\pwsh.exe"),
             root,
             None,
             Some(file),
         );
         assert_eq!(args(&powershell), ["-NoExit"]);
-        assert_eq!(powershell.get_current_dir(), file.parent());
+        assert_eq!(powershell.current_dir.as_path(), file.parent().unwrap());
     }
 
     #[test]
@@ -754,9 +830,9 @@ mod tests {
             r"E:\项目",
             r"\\wsl.localhost\codex-elves-claude-test\home\junes\项目",
         ] {
-            let command = command(&application, Path::new(root), None, None);
+            let spec = command_spec(&application, Path::new(root), None, None);
             assert_eq!(
-                args(&command),
+                args(&spec),
                 [
                     "--distribution",
                     "codex-elves-claude-test",
@@ -831,7 +907,7 @@ mod tests {
             .unwrap();
         let executable = find_application(target, &root).expect("目标应用必须已安装");
         eprintln!("检测到 {label}: {}", executable.display());
-        let outcome = launch(
+        let outcome = start_launch(
             &Application {
                 target,
                 label,
@@ -841,7 +917,8 @@ mod tests {
             },
             &root,
         )
-        .unwrap();
+        .unwrap()
+        .wait_foreground();
         eprintln!("前台确认: {}", outcome.foreground);
         assert!(outcome.foreground, "启动成功但前台验收尚未通过");
     }

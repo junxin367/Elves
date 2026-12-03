@@ -469,18 +469,20 @@ pub(super) async fn open_browser(
     })
     .await
     .map_err(|_| ApiError::new(504, "确认项目文件超时，请重试"))??;
-    // 浏览器启动是本机操作：沿用设备及只读策略，启动前再次核对授权，不读取文件正文或重试打开。
+    // 浏览器启动是本机操作：沿用设备及只读策略，启动前再次核对授权，不读取文件正文或重试打开；
+    // permit.commit 仅覆盖浏览器启动瞬间并立即释放全局授权锁，随后在锁外等待浏览器窗口激活。
     let permit = authorization
         .prepare_dispatch()
         .await
         .map_err(super::authorization_error)?;
-    tokio::task::spawn_blocking(move || {
-        permit.commit(|| launch_system_browser(&target).map_err(anyhow::Error::from))
+    let outcome = tokio::task::spawn_blocking(move || {
+        let pending = permit.commit(|| start_system_browser(&target).map_err(anyhow::Error::from))?;
+        Ok::<_, anyhow::Error>(pending.wait_foreground())
     })
     .await
     .map_err(|_| ApiError::new(503, "无法启动系统默认浏览器"))?
     .map_err(super::authorization_error)?;
-    Ok(no_store(json!({"ok": true})))
+    Ok(no_store(json!({"ok": true, "foreground": outcome.foreground})))
 }
 
 fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, ApiError> {
@@ -499,72 +501,31 @@ pub(super) fn open_in_file_path(root: &Path, relative: &str) -> Result<PathBuf, 
     Ok(root.join(relative))
 }
 
-#[cfg(windows)]
-fn launch_system_browser(target: &reqwest::Url) -> Result<(), ApiError> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{
-        AL_EFFECTIVE, ASSOCF_INIT_FIXED_PROGID, ASSOCSTR_EXECUTABLE, AT_URLPROTOCOL,
-        ApplicationAssociationRegistration, AssocQueryStringW, IApplicationAssociationRegistration,
+fn start_system_browser(
+    target: &reqwest::Url,
+) -> Result<crate::desktop_launch::PendingForeground, ApiError> {
+    use crate::desktop_launch::{
+        ForegroundPolicy, LaunchAction, LaunchError, LaunchRequest, start_visible_app,
     };
-    use windows::core::{PCWSTR, PWSTR, w};
 
-    // 用户要求使用系统默认浏览器而非 .md 默认编辑器；通过系统接口取得实际 HTTPS 默认应用，不猜浏览器或解析命令字符串。
-    let _com = crate::windows_integration::ComApartment::init()
-        .map_err(|_| ApiError::new(503, "无法读取系统默认浏览器"))?;
-    let registration: IApplicationAssociationRegistration = unsafe {
-        CoCreateInstance(
-            &ApplicationAssociationRegistration,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-    }
-    .map_err(|_| ApiError::new(503, "无法读取系统默认浏览器"))?;
-    let association =
-        unsafe { registration.QueryCurrentDefault(w!("https"), AT_URLPROTOCOL, AL_EFFECTIVE) }
-            .map_err(|_| ApiError::new(503, "请先在系统设置中选择默认浏览器"))?;
-    let mut executable = vec![0u16; 32_768];
-    let mut length = executable.len() as u32;
-    let result = unsafe {
-        let result = AssocQueryStringW(
-            ASSOCF_INIT_FIXED_PROGID,
-            ASSOCSTR_EXECUTABLE,
-            PCWSTR(association.as_ptr()),
-            w!("open"),
-            PWSTR(executable.as_mut_ptr()),
-            &mut length,
-        );
-        CoTaskMemFree(Some(association.as_ptr().cast()));
-        result
-    };
-    result.ok().map_err(|_| {
-        ApiError::new(
-            503,
-            "无法识别系统默认浏览器，请先在系统设置中选择默认浏览器",
-        )
-    })?;
-    if length < 2 || length as usize > executable.len() {
-        return Err(ApiError::new(503, "系统默认浏览器路径无效"));
-    }
-    let browser = OsString::from_wide(&executable[..length as usize - 1]);
-    // 原文件使用 file:// 地址作为单独参数传入；不走 cmd、内置浏览器、HTTP 文件代理或临时副本。
-    // 用户主动在系统默认浏览器打开文件，显式走可见交互命令入口。
-    crate::process::visible_interactive_command(browser)
-        .arg(target.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ApiError::new(503, "无法启动系统默认浏览器，请检查其安装状态"))?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn launch_system_browser(_: &reqwest::Url) -> Result<(), ApiError> {
-    Err(ApiError::new(
-        501,
-        "当前服务系统尚不支持直接调用默认浏览器打开本地文件",
-    ))
+    // 用户要求统一治理 Harness 唤醒外部程序逻辑：使用共享 desktop_launch 启动系统默认浏览器并前置窗口，
+    // 原文件仍以 file:// 地址单独传入，保留既有只读/授权/重解析点校验，不走内置浏览器或临时副本。
+    start_visible_app(&LaunchRequest {
+        action: LaunchAction::DefaultBrowserUrl {
+            url: target.as_str().to_owned(),
+        },
+        foreground_policy: ForegroundPolicy::BrowserOrSingleInstanceFallback,
+        title_hint: None,
+    })
+    .map_err(|error| match error {
+        LaunchError::UnsupportedPlatform(message) => ApiError::new(501, message),
+        LaunchError::InvalidUrl(message) => ApiError::new(422, message),
+        LaunchError::DefaultBrowserUnavailable(message) => ApiError::new(503, message),
+        LaunchError::NoFileAssociation(message) => ApiError::new(503, message),
+        LaunchError::LaunchFailed(_) => {
+            ApiError::new(503, "无法启动系统默认浏览器，请检查其安装状态")
+        }
+    })
 }
 
 pub(super) async fn view(

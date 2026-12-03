@@ -2301,25 +2301,128 @@ fn open_manager(app: &tauri::AppHandle) {
     }
 }
 
+const MAX_EXTERNAL_URL_QUEUE: usize = 16;
+
+struct ExternalUrlQueueState {
+    pending: std::collections::VecDeque<(u64, Url)>,
+    latest_generation: u64,
+}
+
+impl ExternalUrlQueueState {
+    fn try_enqueue(&mut self, url: Url, limit: usize) -> Option<u64> {
+        // 仅在确认入队成功后才递增代际号；满队丢弃不得改动代际号，
+        // 避免误中止队列中最后一条合法外链的前台激活等待。
+        if self.pending.len() >= limit {
+            return None;
+        }
+        self.latest_generation = self.latest_generation.saturating_add(1);
+        let generation = self.latest_generation;
+        self.pending.push_back((generation, url));
+        Some(generation)
+    }
+}
+
+struct ExternalUrlQueue {
+    shared: Arc<(Mutex<ExternalUrlQueueState>, std::sync::Condvar)>,
+    latest_generation: Arc<AtomicU64>,
+    worker_started: bool,
+}
+
+fn external_url_queue() -> &'static ExternalUrlQueue {
+    static QUEUE: std::sync::OnceLock<ExternalUrlQueue> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        // 单工作线程 + 有界队列串行打开外链：避免连续触发 window.open 时无上限创建 OS 线程及并发争抢前台；
+        // 有更新请求成功入队时才递增代际号，自动中止前一个未完成的前台等待，只把最新打开的浏览器标签置顶。
+        let shared = Arc::new((
+            Mutex::new(ExternalUrlQueueState {
+                pending: std::collections::VecDeque::new(),
+                latest_generation: 0,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let worker_shared = Arc::clone(&shared);
+        let worker_latest = Arc::clone(&latest_generation);
+        let worker_started = std::thread::Builder::new()
+            .name("elves-open-external".into())
+            .spawn(move || {
+                loop {
+                    let (generation, url) = {
+                        let (lock, condvar) = &*worker_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                        while guard.pending.is_empty() {
+                            guard = condvar
+                                .wait(guard)
+                                .unwrap_or_else(|poison| poison.into_inner());
+                        }
+                        guard.pending.pop_front().expect("pending queue checked non-empty")
+                    };
+                    let request = elves_core::desktop_launch::LaunchRequest {
+                        action: elves_core::desktop_launch::LaunchAction::DefaultBrowserUrl {
+                            url: url.as_str().to_owned(),
+                        },
+                        foreground_policy: elves_core::desktop_launch::ForegroundPolicy::BrowserOrSingleInstanceFallback,
+                        title_hint: None,
+                    };
+                    match elves_core::desktop_launch::start_visible_app(&request) {
+                        Ok(pending) => {
+                            let _ = pending.wait_foreground_while(|| {
+                                worker_latest.load(Ordering::Acquire) == generation
+                            });
+                        }
+                        Err(error) => {
+                            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                                "elves.external_url_open_failed",
+                                serde_json::json!({
+                                    "scheme": url.scheme(),
+                                    "host": url.host_str(),
+                                    "error": error.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        ExternalUrlQueue {
+            shared,
+            latest_generation,
+            worker_started,
+        }
+    })
+}
+
 fn open_external(url: Url) {
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
-    // 远程网页的新窗口只交给默认浏览器打开 HTTP(S)，不执行文件、自定义协议或网页提供的命令行。
-    std::thread::spawn(move || {
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = url.as_str().encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-            );
+    // 远程网页的新窗口只交给默认浏览器打开 HTTP(S)，不执行文件、自定义协议或网页提供的命令行；
+    // 经统一 desktop_launch 引擎唤醒并前置浏览器窗口，确保浏览器被遮挡或最小化时也能自动显示在前台。
+    let queue = external_url_queue();
+    if !queue.worker_started {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "elves.external_url_queue_dropped",
+            serde_json::json!({ "reason": "worker thread failed to start" }),
+        );
+        return;
+    }
+    let (lock, condvar) = &*queue.shared;
+    let enqueued = {
+        let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(generation) = guard.try_enqueue(url, MAX_EXTERNAL_URL_QUEUE) {
+            queue.latest_generation.store(generation, Ordering::Release);
+            condvar.notify_one();
+            true
+        } else {
+            false
         }
-    });
+    };
+    if !enqueued {
+        let _ = elves_core::diagnostic_log::append_diagnostic_log(
+            "elves.external_url_queue_dropped",
+            serde_json::json!({ "reason": "queue full" }),
+        );
+    }
 }
 
 unsafe fn register_context_menu(
@@ -3074,5 +3177,22 @@ mod tests {
             item_ids(&failed),
             vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
         );
+    }
+
+    #[test]
+    fn external_url_queue_drop_does_not_advance_latest_generation() {
+        let mut state = ExternalUrlQueueState {
+            pending: std::collections::VecDeque::new(),
+            latest_generation: 0,
+        };
+        let url_a = Url::parse("https://example.com/a").unwrap();
+        let url_b = Url::parse("https://example.com/b").unwrap();
+        let url_c = Url::parse("https://example.com/c").unwrap();
+
+        assert_eq!(state.try_enqueue(url_a, 2), Some(1));
+        assert_eq!(state.try_enqueue(url_b, 2), Some(2));
+        assert_eq!(state.try_enqueue(url_c, 2), None);
+        assert_eq!(state.latest_generation, 2);
+        assert_eq!(state.pending.len(), 2);
     }
 }

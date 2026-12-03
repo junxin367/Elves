@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM,
-    MAX_PATH, WAIT_OBJECT_0, WPARAM,
+    MAX_PATH, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WPARAM,
 };
 #[cfg(windows)]
 use windows::Win32::Security::{
@@ -49,7 +49,7 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    FOLDERID_Desktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -112,6 +112,34 @@ impl ComApartment {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         }
         Ok(Self)
+    }
+
+    /// 在 STA 套间中执行回调；若当前线程已被其他组件初始化为 MTA（`RPC_E_CHANGED_MODE`），
+    /// 不调用 `CoUninitialize` 破坏原线程状态，改为在临时独立 STA 线程中执行并取回结果。
+    pub fn run_in_sta<T, F>(f: F) -> windows::core::Result<T>
+    where
+        T: Send,
+        F: FnOnce() -> T + Send,
+    {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            let _guard = Self;
+            return Ok(f());
+        }
+        if hr == RPC_E_CHANGED_MODE {
+            return std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("elves-com-sta".into())
+                    .spawn_scoped(scope, move || {
+                        let _guard = Self::init()?;
+                        Ok(f())
+                    })
+                    .map_err(|_| windows::core::Error::from_hresult(RPC_E_CHANGED_MODE))?
+                    .join()
+                    .unwrap_or_else(|_| Err(windows::core::Error::from_hresult(RPC_E_CHANGED_MODE)))
+            });
+        }
+        Err(windows::core::Error::from_hresult(hr))
     }
 }
 
@@ -185,27 +213,6 @@ pub fn desktop_dir() -> Option<PathBuf> {
         CoTaskMemFree(Some(path.as_ptr().cast()));
         value
     }
-}
-
-#[cfg(windows)]
-pub fn open_url(url: &str) -> anyhow::Result<()> {
-    let operation = wide_null("open");
-    let file = wide_null(url);
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(operation.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWMINNOACTIVE,
-        )
-    };
-    let code = result.0 as isize;
-    if code <= 32 {
-        anyhow::bail!("ShellExecuteW returned {code}");
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
