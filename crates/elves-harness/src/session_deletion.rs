@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) mod agy;
+pub(crate) mod claude;
 
 const MAX_NATIVE_IDS: usize = 4096;
 

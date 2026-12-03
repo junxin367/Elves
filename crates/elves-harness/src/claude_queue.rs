@@ -1272,7 +1272,11 @@ impl Claude {
         response["clientUserMessageId"] = json!(message.id);
         response["scope"] = json!("single");
         response["deliveryState"] = json!(if deferred { "queued" } else { "accepted" });
-        response["executionTransport"] = json!("claude-wsl-shared");
+        response["executionTransport"] = json!(if c.config.is_local() {
+            "claude-local-shared"
+        } else {
+            "claude-wsl-shared"
+        });
         response["nativeId"] = json!(c.native_id);
         // 用户要求队列实际接收才累计命名输入；历史编辑和压缩均不成为新的普通消息。
         if !message.compact && message.native_edit.is_none()

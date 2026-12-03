@@ -31,14 +31,26 @@ export function availableSessionInstances() {
       label: ["Claude", session.claudeWslDistribution].filter(Boolean).join(" · "), ready: true, legacyDefault: true }] : [])];
   if (appearance.sessionInstances && typeof appearance.sessionInstances === "object") {
     for (const [id, enabled] of Object.entries(appearance.sessionInstances)) {
-      if (enabled !== true || !id.startsWith("antigravity:") || fallback.some(item => item.id === id)) continue;
-      fallback.push({
-        id,
-        backend: "antigravity",
-        label: id === "antigravity:local" ? "Antigravity" : "Antigravity · WSL",
-        ready: true,
-        legacyDefault: false
-      });
+      if (enabled !== true || fallback.some(item => item.id === id)) continue;
+      if (id.startsWith("antigravity:")) {
+        fallback.push({
+          id,
+          backend: "antigravity",
+          label: id === "antigravity:local" ? "Antigravity" : "Antigravity · WSL",
+          ready: true,
+          legacyDefault: false
+        });
+      } else if (id.startsWith("claude:")) {
+        // 启动初期在 /api/settings/environments 返回前，同样把共享设置中已启用的本机/其他 Claude 实例纳入候选，
+        // 避免点击历史本机 Claude 会话时误判为未启用。
+        fallback.push({
+          id,
+          backend: "claude",
+          label: id === "claude:local" ? "Claude" : "Claude · WSL",
+          ready: true,
+          legacyDefault: false
+        });
+      }
     }
   }
   return fallback;

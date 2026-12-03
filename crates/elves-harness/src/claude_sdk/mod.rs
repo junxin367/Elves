@@ -14,9 +14,11 @@
 //! 通过 WSL 登录 shell 启动，使 Claude 进程继承目标 WSL 用户的时区；账号、额度等官方信息仍只经同一 WSL 的 CLI 获取。
 
 mod background;
+pub(crate) mod local_host;
 mod peer;
 mod state;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -89,35 +91,79 @@ impl WslBackend {
     }
 
     async fn cli_arguments(&self, spec: &CliSpec) -> anyhow::Result<Vec<String>> {
-        // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
-        let mut argv: Vec<String> = [
-            self.config.executable.as_str(),
-            "--print",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-prompt-tool",
-            "stdio",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        if spec.resumed {
-            argv.extend(["--resume".to_owned(), spec.native_id.clone()]);
-        } else {
-            argv.extend(["--session-id".to_owned(), spec.native_id.clone()]);
+        build_cli_arguments(&self.config, spec).await
+    }
+}
+
+async fn build_cli_arguments(config: &WslConfig, spec: &CliSpec) -> anyhow::Result<Vec<String>> {
+    // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
+    let mut argv: Vec<String> = [
+        config.executable.as_str(),
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if spec.resumed {
+        argv.extend(["--resume".to_owned(), spec.native_id.clone()]);
+    } else {
+        argv.extend(["--session-id".to_owned(), spec.native_id.clone()]);
+    }
+    if let Some(mode) = spec.permission_mode.as_deref() {
+        let mode = super::supported_permission_mode(config, mode).await?;
+        argv.extend(["--permission-mode".to_owned(), mode.clone()]);
+        if mode == "bypassPermissions" {
+            // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
+            argv.push("--allow-dangerously-skip-permissions".to_owned());
         }
-        if let Some(mode) = spec.permission_mode.as_deref() {
-            let mode = super::supported_permission_mode(&self.config, mode).await?;
-            argv.extend(["--permission-mode".to_owned(), mode.clone()]);
-            if mode == "bypassPermissions" {
-                // 只有用户为此会话明确选择完全访问时，才允许原生 CLI 提供绕过审批能力。
-                argv.push("--allow-dangerously-skip-permissions".to_owned());
-            }
-        }
-        Ok(argv)
+    }
+    Ok(argv)
+}
+
+pub(super) struct LocalBackend {
+    pub config: WslConfig,
+    pub cwd: String,
+}
+
+#[async_trait]
+impl Backend for LocalBackend {
+    async fn spawn_cli(&self, spec: &CliSpec) -> anyhow::Result<Io> {
+        let argv = build_cli_arguments(&self.config, spec).await?;
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".to_owned(),
+            "1".to_owned(),
+        );
+        let mut default_env = BTreeMap::new();
+        // 用户要求三端未填自动压缩阈值时默认均按 95% 处理：仅当环境及用户/项目 settings(.local).json 均未显式配置时才注入。
+        default_env.insert(
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".to_owned(),
+            crate::instance_settings::AUTO_COMPACT_DEFAULT_PERCENT.to_string(),
+        );
+        let host_spec = local_host::LocalHostSpec {
+            argv,
+            cwd: self.cwd.clone(),
+            attach_only: spec.attach_only,
+            env,
+            default_env,
+            pipe_name: None,
+            lock_dir: None,
+        };
+        local_host::connect_or_spawn_host(&spec.native_id, host_spec).await
+    }
+
+    async fn spawn_reader(&self, native_id: &str) -> anyhow::Result<Io> {
+        super::local::reader::spawn_local_sdk_reader(
+            self.config.executable.clone(),
+            native_id.to_owned(),
+        )
     }
 }
 

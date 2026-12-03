@@ -641,7 +641,7 @@ impl Inner {
         // 用户要求继续优化冷启动：记录每次真实启动各阶段的耗时（只一行日志），下次用真实日志定位等待在哪一段。
         let started = Instant::now();
         let io = self.backend.spawn_cli(&spec).await.map_err(|failure| {
-            PeerError::plain(format!("无法启动指定 WSL 中的 Claude CLI：{failure}"), true)
+            PeerError::plain(format!("无法启动目标 Claude CLI：{failure}"), true)
         })?;
         let spawned = started.elapsed();
         let generation = self.cli_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1058,7 +1058,7 @@ impl Inner {
                 let detail = if !error.is_empty() && error != "none" {
                     format!("Claude CLI 未能启动：{error}")
                 } else if let Some(code) = frame["code"].as_i64() {
-                    format!("Claude CLI 已退出（退出码 {code}），请检查所选 WSL 实例中的安装和登录")
+                    format!("Claude CLI 已退出（退出码 {code}），请检查所选 Claude 实例的安装和登录")
                 } else {
                     String::new()
                 };

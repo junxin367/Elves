@@ -203,9 +203,7 @@ pub(super) async fn claude(
     input: &Value,
     authorization: &HarnessAuthorization,
 ) -> anyhow::Result<String> {
-    let mut command = Claude::wsl(config)?;
-    command.args(["--cd", "~"]);
-    Claude::wsl_login_exec(&mut command, &config.executable);
+    let mut command = Claude::home_command(config)?;
     command.args([
         "--print",
         "--output-format",

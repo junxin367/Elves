@@ -118,7 +118,7 @@ fn native_environment() -> Environment {
         .unwrap_or_default();
     let executables: BTreeMap<_, _> = super::instances::TYPES
         .iter()
-        // 用户要求暂不识别本机 Claude；在扫描 PATH 和安装目录前按注册表筛选，WSL 不受影响。
+        // 按注册表筛选本机可检测的会话类型（Codex / Claude / Antigravity），WSL 独立检测。
         .filter(|kind| kind.detect_local)
         .filter_map(|kind| {
             let executable = std::env::var_os("PATH")
@@ -567,20 +567,25 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
         "claude" => {
             let distribution = context["wslDistribution"]
                 .as_str()
-                .filter(|name| valid_distribution_name(name))
-                .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 实例"))?;
-            let user = context["wslUser"]
-                .as_str()
-                .filter(|user| !user.is_empty())
-                .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 用户"))?;
-            if context["instanceId"] != super::instances::id("claude", distribution, user) {
-                return Err(ApiError::new(403, "会话实例身份已变化，请重新打开会话"));
+                .filter(|name| valid_distribution_name(name));
+            if let Some(distribution) = distribution {
+                let user = context["wslUser"]
+                    .as_str()
+                    .filter(|user| !user.is_empty())
+                    .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 用户"))?;
+                if context["instanceId"] != super::instances::id("claude", distribution, user) {
+                    return Err(ApiError::new(403, "会话实例身份已变化，请重新打开会话"));
+                }
+                probe_wsl(
+                    distribution.to_owned(),
+                    &json!({"distribution":distribution,"user":user}),
+                )
+                .await
+            } else if context["instanceId"].as_str() == Some("claude:local") {
+                native_environment()
+            } else {
+                return Err(ApiError::new(403, "无法确认会话所属的 Claude 实例"));
             }
-            probe_wsl(
-                distribution.to_owned(),
-                &json!({"distribution":distribution,"user":user}),
-            )
-            .await
         }
         "antigravity" => {
             let distribution = context["wslDistribution"]
@@ -899,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn session_instances_catalog_keeps_wsl_claude_and_skips_local_claude() {
+    fn session_instances_catalog_includes_local_and_wsl_claude_with_isolated_defaults() {
         let environment = |distribution: &str, commands: &[&str], configured| Environment {
             id: if distribution.is_empty() {
                 "local".into()
@@ -935,14 +940,21 @@ mod tests {
             environment("WSL3", &["codex"], false),
         ];
         let instances = super::super::instances::catalog(&environments);
-        assert_eq!(instances.len(), 4);
-        assert!(instances.iter().all(|value| value.id != "claude:local"));
+        assert_eq!(instances.len(), 5);
+        let local_claude = instances
+            .iter()
+            .find(|value| value.id == "claude:local")
+            .expect("应识别本机 Claude 实例");
+        assert!(local_claude.ready);
+        assert!(!local_claude.legacy_default);
+        assert_eq!(local_claude.connection_modes, vec!["native"]);
+        assert_eq!(local_claude.label, "Claude");
         assert_eq!(
             instances
                 .iter()
                 .filter(|value| value.backend == "claude")
                 .count(),
-            2
+            3
         );
         assert_eq!(
             instances
@@ -951,7 +963,7 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(instances.iter().filter(|value| value.ready).count(), 3);
+        assert_eq!(instances.iter().filter(|value| value.ready).count(), 4);
         assert_eq!(
             instances
                 .iter()
@@ -960,7 +972,7 @@ mod tests {
             2
         );
         let ids: std::collections::HashSet<_> = instances.iter().map(|value| &value.id).collect();
-        assert_eq!(ids.len(), 4);
+        assert_eq!(ids.len(), 5);
         let id = super::super::instances::id;
         assert_eq!(id("claude", "WSL1", "user"), id("claude", "wsl1", "user"));
         assert_ne!(id("claude", "WSL1", "other"), id("claude", "WSL1", "user"));
@@ -1112,6 +1124,27 @@ mod tests {
                 404
             );
         }
+        // 本机检测到 Claude 可执行文件时，应解析本机 claude_home 下的 CLAUDE.md 且与 WSL 隔离。
+        let mut local_with_claude = local.clone();
+        local_with_claude
+            .executables
+            .insert("claude".into(), "C:\\Users\\fixture\\.local\\bin\\claude.exe".into());
+        let local_claude_target = instruction_target(
+            &[local_with_claude.clone(), wsl.clone()],
+            &json!({"instanceId":"claude:local"}),
+        )
+        .unwrap();
+        assert_eq!(
+            local_claude_target.0,
+            PathBuf::from(&local.claude_home).join("CLAUDE.md")
+        );
+        assert_eq!(
+            harness_roots(&local_with_claude, "claude").unwrap(),
+            [
+                PathBuf::from(&local.claude_home),
+                temporary.path().join(".agents")
+            ]
+        );
         let unavailable = Environment {
             error: Some("模拟不可用".into()),
             ..local

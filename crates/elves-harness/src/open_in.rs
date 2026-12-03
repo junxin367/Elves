@@ -240,7 +240,8 @@ async fn wsl_session(
     let Some(thread_id) = identity["threadId"].as_str() else {
         return Ok(None);
     };
-    // 当前只有 Claude 的 WSL 执行适配器已就绪；Codex 本机实例或仅存放在 WSL 目录的项目不得展示此入口。
+    // 用户要求本机 Claude 会话在 Open in 菜单中隐藏 WSL 项，保留 VS Code / PowerShell / 文件资源管理器等本机目录打开，
+    // 本期不做本机终端 `claude --resume` 接管；仅 WSL Claude（`claude:wsl:*`）展示 WSL 终端会话入口。
     if metadata["backend"] != "claude"
         || !metadata["instanceId"]
             .as_str()

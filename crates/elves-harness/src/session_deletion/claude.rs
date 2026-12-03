@@ -1,0 +1,603 @@
+//! 本机 Windows Claude 原生会话永久删除（1:1 对应 `native_delete.py` 的 `backend == "claude"` 路径）。
+//!
+//! 只清理明确 UUID 的原生会话记录、子代理目录与原生索引项，绝不触碰项目工作区；
+//! 全程防符号链接/重解析点越界、校验文件指纹与持有者占用、区分 `changed == false` 与未知结果。
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, bail, ensure};
+use serde_json::{Map, Value, json};
+
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILES: usize = 100_000;
+const MAX_IDS: usize = 4096;
+
+fn is_link_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn norm_key(path: &Path) -> String {
+    let stripped = strip_verbatim(path);
+    let mut text = stripped.to_string_lossy().replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
+        text.pop();
+    }
+    #[cfg(windows)]
+    {
+        text.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+fn validate_uuid(sid: &str) -> anyhow::Result<String> {
+    let parsed = uuid::Uuid::parse_str(sid).context("原生会话 ID 无效")?;
+    ensure!(parsed.to_string() == sid, "原生会话 ID 无效");
+    Ok(sid.to_owned())
+}
+
+fn safe_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let rel = Path::new(relative);
+    ensure!(!rel.is_absolute(), "删除路径越界");
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            bail!("删除路径越界");
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let root_key = norm_key(root);
+    let cur_key = norm_key(&cur);
+    let prefix = if root_key.ends_with('/') {
+        root_key.clone()
+    } else {
+        format!("{root_key}/")
+    };
+    ensure!(cur_key == root_key || cur_key.starts_with(&prefix), "删除路径越界");
+    Ok(cur)
+}
+
+fn rel_slash(path: &Path, root: &Path) -> anyhow::Result<String> {
+    let rel = path.strip_prefix(root).context("删除路径越界")?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn file_stamp(path: &Path) -> anyhow::Result<Value> {
+    let meta = fs::metadata(path)?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .to_string();
+    #[cfg(windows)]
+    let (vol, hi, lo) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let f = fs::OpenOptions::new().read(true).share_mode(7).open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok =
+            unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).is_ok() };
+        ensure!(ok, "无法读取会话文件指纹");
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh),
+            u64::from(info.nFileIndexLow),
+        )
+    };
+    #[cfg(not(windows))]
+    let (vol, hi, lo) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), 0u64, meta.ino())
+    };
+    Ok(json!([vol, hi, lo, size, mtime_ns]))
+}
+
+fn read_index(path: &Path) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        fs::metadata(path)?.len() <= MAX_INDEX_BYTES,
+        "会话索引过大，无法安全清理"
+    );
+    Ok(fs::read(path)?)
+}
+
+fn filter_index(kind: &str, data: &[u8], ids: &HashSet<&str>) -> anyhow::Result<Vec<u8>> {
+    if kind == "jsonl" {
+        let mut out = Vec::with_capacity(data.len());
+        let mut start = 0;
+        while start < data.len() {
+            let end = data[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| start + p + 1)
+                .unwrap_or(data.len());
+            let line = &data[start..end];
+            start = end;
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                out.extend_from_slice(line);
+                continue;
+            }
+            let row: Value = serde_json::from_slice(line).context("原生历史索引格式无效")?;
+            let obj = row.as_object().context("原生历史索引格式无效")?;
+            let matches = obj
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|sid| ids.contains(sid));
+            if !matches {
+                out.extend_from_slice(line);
+            }
+        }
+        return Ok(out);
+    }
+    if kind == "claude-index" {
+        let mut value: Value = serde_json::from_slice(data).context("Claude 会话索引格式无效")?;
+        let entries = value
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .context("Claude 会话索引格式无效")?;
+        entries.retain(|row| {
+            !row.get("sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|sid| ids.contains(sid))
+        });
+        let mut out = serde_json::to_vec(&value)?;
+        out.push(b'\n');
+        return Ok(out);
+    }
+    bail!("不支持的 Claude 索引类型：{kind}")
+}
+
+fn canonical_root(root: &Path) -> anyhow::Result<PathBuf> {
+    let meta = fs::symlink_metadata(root).context("原生会话目录不存在，未删除")?;
+    ensure!(!is_link_meta(&meta), "原生会话目录是符号链接，未删除");
+    ensure!(meta.is_dir(), "原生会话目录不存在，未删除");
+    Ok(strip_verbatim(&fs::canonicalize(root)?))
+}
+
+fn collect_tree(
+    root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, Value>,
+    directories: &mut Vec<String>,
+    file_counter: &mut usize,
+) -> anyhow::Result<()> {
+    directories.push(rel_slash(dir, root)?);
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let child = entry.path();
+        let rel = rel_slash(&child, root)?;
+        let safe_child = safe_path(root, &rel)?;
+        let meta = fs::symlink_metadata(&safe_child)?;
+        ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除");
+        if meta.is_dir() {
+            collect_tree(root, &safe_child, files, directories, file_counter)?;
+        } else {
+            ensure!(meta.is_file(), "会话目录包含特殊文件");
+            *file_counter += 1;
+            ensure!(*file_counter <= MAX_FILES, "会话文件数量过多");
+            files.insert(rel, file_stamp(&safe_child)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
+    validate_uuid(sid)?;
+    let root = canonical_root(root)?;
+    let projects = safe_path(&root, "projects")?;
+    ensure!(projects.is_dir(), "无法唯一定位 Claude 原生会话，未删除");
+
+    let target_name = format!("{sid}.jsonl");
+    let mut logs = Vec::new();
+    for entry in fs::read_dir(&projects)?.flatten() {
+        let dir_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if is_link_meta(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let candidate = dir_path.join(&target_name);
+        if candidate.exists() {
+            let rel = rel_slash(&candidate, &root)?;
+            let checked = safe_path(&root, &rel)?;
+            if checked.is_file() {
+                logs.push(checked);
+            }
+        }
+    }
+    ensure!(logs.len() == 1, "无法唯一定位 Claude 原生会话，未删除");
+    let log_path = &logs[0];
+    let parent = log_path.parent().context("无法定位会话所属项目目录")?;
+
+    let mut paths: Vec<String> = vec![
+        rel_slash(log_path, &root)?,
+        rel_slash(&parent.join(sid), &root)?,
+        format!("tasks/{sid}"),
+        format!("file-history/{sid}"),
+        format!("session-env/{sid}"),
+        format!("debug/{sid}.txt"),
+    ];
+
+    let todos_dir = safe_path(&root, "todos")?;
+    if todos_dir.is_dir() {
+        let prefix = format!("{sid}-");
+        let mut todo_entries: Vec<String> = fs::read_dir(&todos_dir)?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if name.starts_with(&prefix) && name.ends_with(".json") {
+                    Some(format!("todos/{name}"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        todo_entries.sort();
+        paths.extend(todo_entries);
+    }
+
+    let mut indexes: Vec<Value> = Vec::new();
+    let sessions_index = parent.join("sessions-index.json");
+    if sessions_index.exists() {
+        indexes.push(json!({
+            "path": rel_slash(&sessions_index, &root)?,
+            "kind": "claude-index",
+        }));
+    }
+    let history_jsonl = root.join("history.jsonl");
+    if history_jsonl.exists() {
+        indexes.push(json!({
+            "path": "history.jsonl",
+            "kind": "jsonl",
+        }));
+    }
+
+    let mut files = BTreeMap::new();
+    let mut directories = Vec::new();
+    let mut file_counter = 0usize;
+    for relative in &paths {
+        let target = safe_path(&root, relative)?;
+        if !target.exists() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&target)?;
+        ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除");
+        if meta.is_dir() {
+            collect_tree(&root, &target, &mut files, &mut directories, &mut file_counter)?;
+        } else {
+            ensure!(meta.is_file(), "会话记录不是普通文件");
+            file_counter += 1;
+            ensure!(file_counter <= MAX_FILES, "会话文件数量过多");
+            files.insert(relative.clone(), file_stamp(&target)?);
+        }
+    }
+
+    let id_set: HashSet<&str> = [sid].into_iter().collect();
+    for idx in &mut indexes {
+        let rel = idx["path"].as_str().context("索引路径无效")?;
+        let kind = idx["kind"].as_str().context("索引类型无效")?;
+        let path = safe_path(&root, rel)?;
+        let raw = read_index(&path)?;
+        filter_index(kind, &raw, &id_set)?;
+        idx["stamp"] = file_stamp(&path)?;
+    }
+
+    let files_map: Map<String, Value> = files.into_iter().collect();
+    Ok(json!({
+        "backend": "claude",
+        "root": root.to_string_lossy(),
+        "ids": [sid],
+        "paths": paths,
+        "indexes": indexes,
+        "databases": [],
+        "files": Value::Object(files_map),
+        "directories": directories,
+        "busyIds": [],
+    }))
+}
+
+fn ensure_no_holders(root: &Path, ids: &[String]) -> anyhow::Result<()> {
+    let sessions_dir = safe_path(root, "sessions")?;
+    if !sessions_dir.is_dir() {
+        return Ok(());
+    }
+    let id_set: HashSet<String> = ids.iter().cloned().collect();
+    for entry in fs::read_dir(&sessions_dir)?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(row) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(sid) = row.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        if !id_set.contains(sid) {
+            continue;
+        }
+        let pid = row
+            .get("pid")
+            .and_then(|v| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+            })
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+            });
+        let Some(pid) = pid else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(created_ft) = crate::claude::local_process_identity_created(pid) {
+                if let Some(proc_start) = row.get("procStart").filter(|v| !v.is_null()) {
+                    let expected = match proc_start {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    if expected != created_ft.to_string() {
+                        continue;
+                    }
+                }
+                bail!("Claude 会话仍被原生进程持有，请先释放占用");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan(root: &Path, plan: &Value) -> anyhow::Result<Vec<String>> {
+    ensure!(plan["backend"].as_str() == Some("claude"), "原生会话所属环境已变化");
+    let plan_root = plan["root"].as_str().context("原生会话所属环境已变化")?;
+    ensure!(norm_key(Path::new(plan_root)) == norm_key(root), "原生会话所属环境已变化");
+    let ids: Vec<String> = serde_json::from_value(plan["ids"].clone())?;
+    ensure!(!ids.is_empty() && ids.len() <= MAX_IDS, "原生会话清理条件未满足");
+    for sid in &ids {
+        validate_uuid(sid)?;
+    }
+    Ok(ids)
+}
+
+pub(crate) fn verify_in(root: &Path, plan: &Value) -> anyhow::Result<bool> {
+    let root = canonical_root(root)?;
+    let ids = validate_plan(&root, plan)?;
+    ensure!(
+        plan.get("discoverOnly") != Some(&Value::Bool(true)),
+        "仅发现计划不能用于删除结果核对"
+    );
+    if let Some(paths) = plan["paths"].as_array() {
+        for p in paths {
+            let rel = p.as_str().context("删除路径无效")?;
+            if safe_path(&root, rel)?.exists() {
+                return Ok(false);
+            }
+        }
+    }
+    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    if let Some(indexes) = plan["indexes"].as_array() {
+        for idx in indexes {
+            let rel = idx["path"].as_str().context("索引路径无效")?;
+            let kind = idx["kind"].as_str().context("索引类型无效")?;
+            let path = safe_path(&root, rel)?;
+            if !path.exists() {
+                continue;
+            }
+            let content = read_index(&path)?;
+            let filtered = filter_index(kind, &content, &id_set)?;
+            if kind == "jsonl" {
+                if filtered != content {
+                    return Ok(false);
+                }
+            } else {
+                let a: Value = serde_json::from_slice(&filtered)?;
+                let b: Value = serde_json::from_slice(&content)?;
+                if a != b {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn delete_in(root: &Path, plan: &Value) -> Value {
+    let mut changed = false;
+    let res = (|| -> anyhow::Result<()> {
+        let root = canonical_root(root)?;
+        let ids = validate_plan(&root, plan)?;
+        ensure!(
+            plan.get("discoverOnly") != Some(&Value::Bool(true)),
+            "删除计划未完整准备，本次未删除"
+        );
+        let current = prepare_in(&root, &ids[0])?;
+        ensure!(current == *plan, "删除前会话数据已变化，本次未删除");
+        ensure_no_holders(&root, &ids)?;
+
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut replacements = Vec::new();
+        if let Some(indexes) = plan["indexes"].as_array() {
+            for idx in indexes {
+                let rel = idx["path"].as_str().context("索引路径无效")?;
+                let kind = idx["kind"].as_str().context("索引类型无效")?;
+                let expected = &idx["stamp"];
+                let path = safe_path(&root, rel)?;
+                ensure!(&file_stamp(&path)? == expected, "会话索引已变化，本次未删除");
+                let filtered = filter_index(kind, &read_index(&path)?, &id_set)?;
+                replacements.push((path, filtered, expected.clone()));
+            }
+        }
+        ensure_no_holders(&root, &ids)?;
+
+        changed = true;
+        for (path, content, expected) in replacements {
+            ensure!(file_stamp(&path)? == expected, "会话索引并发变化，停止清理");
+            crate::settings::atomic_write(&path, &content)?;
+        }
+        if let Some(files) = plan["files"].as_object() {
+            for (rel, expected) in files {
+                let path = safe_path(&root, rel)?;
+                ensure!(
+                    path.exists() && &file_stamp(&path)? == expected,
+                    "会话文件在清理时发生变化"
+                );
+                fs::remove_file(&path)?;
+            }
+        }
+        if let Some(dirs) = plan["directories"].as_array() {
+            let mut sorted: Vec<&str> = dirs.iter().filter_map(Value::as_str).collect();
+            sorted.sort_by_key(|p| std::cmp::Reverse(Path::new(p).components().count()));
+            for rel in sorted {
+                let dir = safe_path(&root, rel)?;
+                if dir.exists() {
+                    fs::remove_dir(&dir)?;
+                }
+            }
+        }
+        ensure!(verify_in(&root, plan)?, "删除后的原生会话数据核对未通过");
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => json!({"ok": true, "deleted": true}),
+        Err(err) => json!({
+            "ok": false,
+            "changed": changed,
+            "message": format!("{err:#}"),
+        }),
+    }
+}
+
+fn default_root() -> anyhow::Result<PathBuf> {
+    crate::claude::local_claude_home_dir()
+}
+
+pub(crate) fn prepare(sid: &str) -> Value {
+    match default_root().and_then(|root| prepare_in(&root, sid)) {
+        Ok(plan) => json!({"ok": true, "plan": plan}),
+        Err(err) => json!({"ok": false, "changed": false, "message": format!("{err:#}")}),
+    }
+}
+
+pub(crate) fn delete(plan: &Value) -> Value {
+    match default_root() {
+        Ok(root) => delete_in(&root, plan),
+        Err(err) => json!({"ok": false, "changed": false, "message": format!("{err:#}")}),
+    }
+}
+
+pub(crate) fn verify(plan: &Value) -> Value {
+    match default_root().and_then(|root| verify_in(&root, plan)) {
+        Ok(deleted) => json!({"ok": true, "deleted": deleted}),
+        Err(err) => json!({"ok": false, "changed": false, "message": format!("{err:#}")}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_claude_delete_removes_session_subagents_and_index_entries_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let proj = root.join("projects").join("E--demo");
+        fs::create_dir_all(proj.join(sid).join("subagents")).unwrap();
+        fs::create_dir_all(root.join("todos")).unwrap();
+        fs::create_dir_all(root.join("debug")).unwrap();
+
+        fs::write(proj.join(format!("{sid}.jsonl")), "{\"type\":\"user\"}\n").unwrap();
+        fs::write(proj.join(format!("{other}.jsonl")), "{\"type\":\"user\"}\n").unwrap();
+        fs::write(
+            proj.join(sid).join("subagents").join("agent-a1.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(root.join("todos").join(format!("{sid}-todo.json")), "[]").unwrap();
+        fs::write(root.join("debug").join(format!("{sid}.txt")), "dbg").unwrap();
+        fs::write(
+            proj.join("sessions-index.json"),
+            serde_json::to_string(&json!({
+                "entries": [
+                    {"sessionId": sid, "title": "remove"},
+                    {"sessionId": other, "title": "keep"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("history.jsonl"),
+            format!("{{\"sessionId\":\"{sid}\",\"display\":\"a\"}}\n{{\"sessionId\":\"{other}\",\"display\":\"b\"}}\n"),
+        )
+        .unwrap();
+
+        let plan = prepare_in(root, sid).unwrap();
+        let outcome = delete_in(root, &plan);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert_eq!(outcome["deleted"], true);
+        assert!(verify_in(root, &plan).unwrap());
+
+        assert!(!proj.join(format!("{sid}.jsonl")).exists());
+        assert!(!proj.join(sid).exists());
+        assert!(!root.join("todos").join(format!("{sid}-todo.json")).exists());
+        assert!(!root.join("debug").join(format!("{sid}.txt")).exists());
+        // 无关会话和索引项必须原样保留。
+        assert!(proj.join(format!("{other}.jsonl")).exists());
+        let idx: Value =
+            serde_json::from_str(&fs::read_to_string(proj.join("sessions-index.json")).unwrap())
+                .unwrap();
+        assert_eq!(idx["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(idx["entries"][0]["sessionId"], other);
+        let hist = fs::read_to_string(root.join("history.jsonl")).unwrap();
+        assert!(!hist.contains(sid));
+        assert!(hist.contains(other));
+    }
+}

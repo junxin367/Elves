@@ -803,12 +803,20 @@ impl Claude {
                 if unavailable { query_error = crate::cache::failure("unsupported", "所属 Claude CLI 未提供当前授权的额度信息"); }
                 let mut usage =
                     normalize_usage_with_account(&value, now_ms(), account_email.as_deref());
-                if usage.is_object()
-                    && let Some(time_zone) = native_time_zone(config).await
-                {
-                    // 用户要求网页账号弹层与原生 Claude 文本使用同一目标 WSL 时区；
-                    // 时区探针与 Claude 使用相同的发行版、用户、Home 目录和登录启动路径。
-                    usage["timeZone"] = json!(time_zone);
+                if usage.is_object() {
+                    if config.is_local() {
+                        // 本机 Windows Claude 直接使用宿主机有效时区展示重置时间；若环境中显式配置了合法 IANA TZ 则一并附带。
+                        usage["hostLocal"] = json!(true);
+                        if let Ok(tz) = std::env::var("TZ")
+                            && valid_time_zone(&tz)
+                        {
+                            usage["timeZone"] = json!(tz.trim());
+                        }
+                    } else if let Some(time_zone) = native_time_zone(config).await {
+                        // 用户要求网页账号弹层与原生 Claude 文本使用同一目标 WSL 时区；
+                        // 时区探针与 Claude 使用相同的发行版、用户、Home 目录和登录启动路径。
+                        usage["timeZone"] = json!(time_zone);
+                    }
                 }
                 usage
             }
@@ -1181,6 +1189,17 @@ async fn local_metrics(
     windows: Value,
     prices: &Value,
 ) -> anyhow::Result<Value> {
+    if config.is_local() {
+        let prices_owned = prices.clone();
+        let now = now_ms();
+        return tokio::time::timeout(
+            Duration::from_secs(16),
+            tokio::task::spawn_blocking(move || {
+                super::local::usage_stats::collect(now, &windows, &prices_owned)
+            }),
+        )
+        .await??;
+    }
     let mut command = Claude::wsl(config)?;
     // 独立只读 Python 采集器在目标 WSL 运行；不执行 Claude、不操作原生日志或配置。
     // 扫描预算 12 秒，外层 16 秒覆盖 WSL 启动；连同原生查询与价格下载不超过网页 60 秒读取上限。
@@ -1217,11 +1236,9 @@ async fn local_metrics(
 }
 
 async fn native_usage(config: &WslConfig,on_identity:impl FnOnce(&Value)) -> anyhow::Result<(Value, Option<String>)> {
-    let mut command = Claude::wsl(config)?;
-    // 用户要求所有额度读取经过原 WSL 的 Claude：仅初始化与 get_usage，不发送 user 帧、不恢复任务。
-    // 此专用元数据进程不持久化会话；只在本进程关闭 Hooks/MCP，原实例设置及正常执行能力保持原样。
-    command.args(["--cd", "~"]);
-    Claude::wsl_login_exec(&mut command, &config.executable);
+    // 用户要求所有官方额度读取经过目标本机或所属 WSL 的原生 Claude CLI：仅初始化与 get_usage，不发送 user 帧、不恢复任务。
+    // 此专用元数据进程固定在目标用户 Home 目录、不持久化会话、仅在本进程关闭 Hooks/MCP，原实例设置保持原样。
+    let mut command = Claude::home_command(config)?;
     command.args([
         "--print",
         "--input-format",

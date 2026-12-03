@@ -364,11 +364,9 @@ pub(super) async fn claude(
     timeout: Duration,
     authorization: &HarnessAuthorization,
 ) -> anyhow::Result<OptimizeOutcome> {
-    // 严格遵守 AGENTS.md 的 Claude 实例约束：经目标 WSL 发行版、用户与 Home 登录环境无窗口启动原生 CLI，
+    // 严格遵守 AGENTS.md 的 Claude 实例约束：经目标实例（本机或 WSL 发行版）与用户 Home 目录无窗口启动原生 CLI，
     // 通过 --safe-mode、--system-prompt、--tools "" 与空 MCP/禁用 Hooks 彻底隔离原生对话环境。
-    let mut command = Claude::wsl(config)?;
-    command.args(["--cd", "~"]);
-    Claude::wsl_login_exec(&mut command, &config.executable);
+    let mut command = Claude::home_command(config)?;
     command.args([
         "--print",
         "--output-format",

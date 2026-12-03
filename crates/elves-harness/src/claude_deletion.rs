@@ -15,13 +15,20 @@ impl Claude {
     }
 
     async fn deletion_plan(&self, c: &Conversation) -> anyhow::Result<Value> {
-        let reply = permanent::wsl(
-            &c.config.distribution,
-            &c.config.user,
-            json!({"backend":"claude","action":"prepare","nativeId":c.native_id}),
-        )
-        .await
-        .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e}")))?;
+        let reply = if c.config.is_local() {
+            let sid = c.native_id.clone();
+            tokio::task::spawn_blocking(move || permanent::claude::prepare(&sid))
+                .await
+                .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e}")))?
+        } else {
+            permanent::wsl(
+                &c.config.distribution,
+                &c.config.user,
+                json!({"backend":"claude","action":"prepare","nativeId":c.native_id}),
+            )
+            .await
+            .map_err(|e| error(503, &format!("无法准备原生会话删除，本次未删除：{e}")))?
+        };
         permanent::checked(reply)
     }
 
@@ -103,13 +110,20 @@ impl Claude {
             .save_async(record.clone())
             .await
             .map_err(|e| error(503, &format!("无法保存删除意图，本次未删除：{e}")))?;
-        let reply = permanent::wsl(
-            &c.config.distribution,
-            &c.config.user,
-            json!({"backend":"claude","action":"delete","plan":record.plan}),
-        )
-        .await
-        .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?;
+        let reply = if c.config.is_local() {
+            let plan = record.plan.clone();
+            tokio::task::spawn_blocking(move || permanent::claude::delete(&plan))
+                .await
+                .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?
+        } else {
+            permanent::wsl(
+                &c.config.distribution,
+                &c.config.user,
+                json!({"backend":"claude","action":"delete","plan":record.plan}),
+            )
+            .await
+            .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?
+        };
         if reply["ok"] != true || reply["deleted"] != true {
             if reply["changed"] == false {
                 self.deletions
@@ -191,12 +205,19 @@ impl Claude {
                 config.instance_id() == record.instance_id,
                 "删除回执所属实例不匹配"
             );
-            let value = permanent::wsl(
-                &config.distribution,
-                &config.user,
-                json!({"backend":"claude","action":"verify","plan":record.plan}),
-            )
-            .await?;
+            let value = if config.is_local() {
+                let plan = record.plan.clone();
+                tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))
+                    .await
+                    .map_err(|e| permanent::unknown(format!("无法核对原生删除状态：{e}")))?
+            } else {
+                permanent::wsl(
+                    &config.distribution,
+                    &config.user,
+                    json!({"backend":"claude","action":"verify","plan":record.plan}),
+                )
+                .await?
+            };
             if value["ok"] != true || value["deleted"] != true {
                 return Err(permanent::unknown(
                     value["message"]

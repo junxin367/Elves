@@ -1320,17 +1320,9 @@ async fn claude_help(config: &super::claude::WslConfig) -> Result<String, ApiErr
     config
         .validate()
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
-    // 用户要求能力查询只走所属 WSL CLI，并固定在该用户 Home 的登录环境，不加载项目上下文。
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args([
-        "--distribution",
-        &config.distribution,
-        "--user",
-        &config.user,
-        "--cd",
-        "~",
-    ]);
-    super::claude::Claude::wsl_login_exec(&mut command, &config.executable);
+    // 用户要求能力查询只走所属实例原生 CLI（本机或 WSL），并固定在对应用户 Home 目录，不加载项目上下文。
+    let mut command = super::claude::Claude::home_command(config)
+        .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     command.arg("--help");
     let text = String::from_utf8(super::preferences::output(command).await?)
         .map_err(|_| ApiError::new(503, "Claude CLI 帮助返回格式无效"))?;
@@ -1356,16 +1348,8 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
         .iter()
         .map(|key| ((*key).to_owned(), json!("__codex_elves_type_probe__")))
         .collect::<serde_json::Map<_, _>>();
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args([
-        "--distribution",
-        &config.distribution,
-        "--user",
-        &config.user,
-        "--cd",
-        "~",
-    ]);
-    super::claude::Claude::wsl_login_exec(&mut command, &config.executable);
+    let mut command = super::claude::Claude::home_command(config)
+        .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     // doctor 只检查配置；临时命令行覆盖用于确认字段类型，不写用户配置、不创建模型请求或会话。
     command.args([
         "--settings",
@@ -1929,16 +1913,8 @@ async fn claude_mcp(
         return Ok(json!({"data":[],"message":
             "只读访问不会启动 Claude MCP 健康检查，请在该实例的原生 CLI 中查看。"}));
     }
-    let mut command = crate::process::hidden_tokio_command("wsl.exe");
-    command.args([
-        "--distribution",
-        &config.distribution,
-        "--user",
-        &config.user,
-        "--cd",
-        "~",
-    ]);
-    super::claude::Claude::wsl_login_exec(&mut command, &config.executable);
+    let mut command = super::claude::Claude::home_command(config)
+        .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     command
         .args(["mcp", "list"])
         .stdin(Stdio::null())

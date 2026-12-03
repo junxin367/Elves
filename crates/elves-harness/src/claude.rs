@@ -38,6 +38,20 @@ mod tools;
 // Claude Agent SDK（stream-json）传输：取代 daemon 后台任务与终端画面解析，见模块文档。
 #[path = "claude_sdk/mod.rs"]
 mod sdk;
+pub use sdk::local_host::{CLAUDE_HOST_ARG, run_claude_host_process};
+
+pub(crate) fn local_claude_home_dir() -> anyhow::Result<PathBuf> {
+    Claude::local_claude_home()
+}
+
+#[cfg(windows)]
+pub(crate) fn local_process_identity_created(pid: u32) -> Option<u64> {
+    sdk::local_host::process_identity(pid).map(|(created, _)| created)
+}
+
+// 本机 Windows Claude 原生文件系统、历史读取、占用检测与目录信任实现，零 Python / WSL 依赖。
+#[path = "claude_local/mod.rs"]
+mod local;
 
 // 会话存档的分文件持久化与改动追踪，见模块文档。
 #[path = "claude_store.rs"]
@@ -112,11 +126,28 @@ impl Default for WslConfig {
 }
 
 impl WslConfig {
+    /// 是否为本机 Windows 原生 Claude 实例（`distribution` 为空表示本机，非空表示指定 WSL 发行版）。
+    pub fn is_local(&self) -> bool {
+        self.distribution.is_empty()
+    }
+
     pub fn instance_id(&self) -> String {
         super::instances::id("claude", &self.distribution, &self.user)
     }
 
     pub(super) fn validate(&self) -> anyhow::Result<()> {
+        if self.is_local() {
+            // 用户要求支持本机 Windows Claude 完整接入：本机实例无 WSL 发行版与 Linux 用户，
+            // 可执行路径必须为本机绝对路径且不含空字节。
+            anyhow::ensure!(
+                self.user.is_empty()
+                    && !self.executable.is_empty()
+                    && !self.executable.contains('\0')
+                    && Path::new(&self.executable).is_absolute(),
+                "本机 Claude 配置无效"
+            );
+            return Ok(());
+        }
         // 所有发行版共用名称、用户和程序路径校验，不增加按名称区分的产品权限。
         anyhow::ensure!(
             super::preferences::valid_distribution_name(&self.distribution)
@@ -433,10 +464,10 @@ impl Conversation {
                 background_task_items(&self.native_status, sampled_at_ms)
             } else {json!([])},
             "nativeId":self.native_id,
-            "wslDistribution":self.config.distribution,
+            "wslDistribution":if self.config.is_local() { Value::Null } else { json!(self.config.distribution) },
             "instanceId":self.config.instance_id(),
             "instanceLabel":super::instances::label("claude",&self.config.distribution,&self.config.user),
-            "wslUser":self.config.user,
+            "wslUser":if self.config.is_local() { Value::Null } else { json!(self.config.user) },
             "capabilities":capabilities})
     }
 }
@@ -1021,7 +1052,11 @@ impl Claude {
                 backend: "claude".into(),
                 // 历史保留实例与已检测实例共用简化显示名，用户信息仍用于执行路由。
                 label: super::instances::label("claude", &c.config.distribution, &c.config.user),
-                environment_id: format!("wsl:{}", c.config.distribution),
+                environment_id: if c.config.is_local() {
+                    "local".into()
+                } else {
+                    format!("wsl:{}", c.config.distribution)
+                },
                 distribution: c.config.distribution.clone(),
                 user: c.config.user.clone(),
                 executable: c.config.executable.clone(),
@@ -1042,8 +1077,62 @@ impl Claude {
         Ok(self.discovery.lock().await.entry(key).or_default().clone())
     }
 
+    pub(super) fn local_home_dir() -> anyhow::Result<PathBuf> {
+        let home = directories::BaseDirs::new()
+            .map(|dirs| dirs.home_dir().to_path_buf())
+            .filter(|path| path.is_dir())
+            .context("无法确认本机用户主目录")?;
+        Ok(home)
+    }
+
+    pub(super) fn local_claude_home() -> anyhow::Result<PathBuf> {
+        if let Some(custom) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+        {
+            let path = PathBuf::from(custom);
+            if path.is_absolute() {
+                return Ok(path);
+            }
+        }
+        Ok(Self::local_home_dir()?.join(".claude"))
+    }
+
+    /// 构造固定工作在目标实例用户 Home 目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
+    pub(super) fn home_command(config: &WslConfig) -> anyhow::Result<Command> {
+        config.validate()?;
+        if config.is_local() {
+            let mut command = crate::process::hidden_tokio_command(&config.executable);
+            command.current_dir(Self::local_home_dir()?);
+            command.kill_on_drop(true);
+            return Ok(command);
+        }
+        let mut command = Self::wsl(config)?;
+        command.args(["--cd", "~"]);
+        Self::wsl_login_exec(&mut command, &config.executable);
+        Ok(command)
+    }
+
+    /// 构造工作在指定项目目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
+    pub(super) fn cwd_command(config: &WslConfig, cwd: &str) -> anyhow::Result<Command> {
+        config.validate()?;
+        if config.is_local() {
+            let mut command = crate::process::hidden_tokio_command(&config.executable);
+            if cwd.is_empty() {
+                command.current_dir(Self::local_home_dir()?);
+            } else {
+                command.current_dir(cwd);
+            }
+            command.kill_on_drop(true);
+            return Ok(command);
+        }
+        let mut command = Self::wsl(config)?;
+        command.args(["--cd", cwd]);
+        Self::wsl_login_exec(&mut command, &config.executable);
+        Ok(command)
+    }
+
     pub(super) fn wsl(config: &WslConfig) -> anyhow::Result<Command> {
         anyhow::ensure!(cfg!(windows), "当前 Claude 接入需要 Windows WSL2");
+        anyhow::ensure!(!config.is_local(), "本机 Claude 实例不使用 WSL");
         config.validate()?;
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args([
@@ -1065,6 +1154,24 @@ impl Claude {
     }
 
     async fn linux_cwd(config: &WslConfig, cwd: &str) -> anyhow::Result<String> {
+        config.validate()?;
+        if config.is_local() {
+            if cwd.is_empty() {
+                return Ok(crate::desktop_launch::display_path(&Self::local_home_dir()?));
+            }
+            if super::preferences::wsl_distribution(Path::new(cwd)).is_some() {
+                anyhow::bail!("所选项目位于 WSL 文件系统，请选择本机目录或对应 WSL 实例");
+            }
+            let normalized = crate::desktop_launch::display_path(Path::new(cwd));
+            anyhow::ensure!(
+                !normalized.is_empty()
+                    && !normalized.contains('\0')
+                    && !normalized.contains('\n')
+                    && Path::new(&normalized).is_absolute(),
+                "本机 Claude 项目目录必须为绝对路径"
+            );
+            return Ok(normalized);
+        }
         if let Some(distribution) = super::preferences::wsl_distribution(Path::new(cwd)) {
             anyhow::ensure!(
                 distribution.eq_ignore_ascii_case(&config.distribution),
@@ -1342,11 +1449,19 @@ impl Claude {
     pub async fn workspace(&self, id: &str) -> anyhow::Result<Value> {
         let parent = subagents::parse_id(id).map(|(parent, _)| parent);
         let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
-        Ok(
-            json!({"ok":true,"threadId":id,"cwd":c.cwd,"linuxCwd":c.linux_cwd,
-            "wslDistribution":c.config.distribution,"wslUser":c.config.user,
-            "instanceId":c.config.instance_id(),"hostId":"local","backend":"claude"}),
-        )
+        let local = c.config.is_local();
+        Ok(json!({
+            "ok": true,
+            "threadId": id,
+            "cwd": c.cwd,
+            "linuxCwd": c.linux_cwd,
+            // 本机 Claude 实例不返回空串 wslDistribution，避免上层文件浏览误走 preferences::wsl_path("")。
+            "wslDistribution": if local { Value::Null } else { json!(c.config.distribution) },
+            "wslUser": if local { Value::Null } else { json!(c.config.user) },
+            "instanceId": c.config.instance_id(),
+            "hostId": "local",
+            "backend": "claude"
+        }))
     }
 
     /// “在 WSL 打开”所需的终端启动参数，以及会话此刻由谁持有。只读核对，不停止任何进程；
@@ -1360,7 +1475,8 @@ impl Claude {
         }
         let c = self.conversation(id).await?;
         c.config.validate()?;
-        if !c.linux_cwd.starts_with('/')
+        if c.config.is_local()
+            || !c.linux_cwd.starts_with('/')
             || c.linux_cwd.contains('\0')
             || uuid::Uuid::parse_str(&c.native_id).is_err()
         {
@@ -1483,14 +1599,6 @@ impl Claude {
         if !self.accepting() {
             return Err(error(503, "Claude 服务正在关闭，请稍后重试"));
         }
-        // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
-        let path = self.directory.join("claude-shared.py");
-        crate::settings::atomic_write(&path, include_bytes!("claude_shared.py"))?;
-        let linux_path =
-            Self::linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?).await?;
-        let mut command = Self::wsl(config)?;
-        Self::wsl_login_exec(&mut command, "python3");
-        command.args(["-u", &linux_path, "--cli", &config.executable, "--discover"]);
         let probe = Conversation {
             backend: claude_backend(),
             id: String::new(),
@@ -1527,6 +1635,22 @@ impl Claude {
             spent_requests: BTreeMap::new(),
             compaction_model_restore: None,
         };
+        if config.is_local() {
+            // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。
+            let (writer, reader) =
+                local::discovery::spawn_local_discovery(config.executable.clone())?;
+            return self
+                .launch_io(&probe, writer, reader, None, None, Some(json!({})), false)
+                .await;
+        }
+        // 用户要求发现只读：这里只启动 Python 文件读取连接，不执行 Claude、探测模型、恢复任务或复制网页登记文件。
+        let path = self.directory.join("claude-shared.py");
+        crate::settings::atomic_write(&path, include_bytes!("claude_shared.py"))?;
+        let linux_path =
+            Self::linux_cwd(config, path.to_str().context("Claude 连接端路径编码无效")?).await?;
+        let mut command = Self::wsl(config)?;
+        Self::wsl_login_exec(&mut command, "python3");
+        command.args(["-u", &linux_path, "--cli", &config.executable, "--discover"]);
         self.launch(&probe, command, Some(json!({}))).await
     }
 
@@ -1722,7 +1846,13 @@ impl Claude {
             else {
                 continue;
             };
-            let Some(linux_cwd) = row["cwd"].as_str().filter(|cwd| cwd.starts_with('/')) else {
+            let Some(linux_cwd) = row["cwd"].as_str().filter(|cwd| {
+                if config.is_local() {
+                    !cwd.is_empty() && !cwd.contains('\0') && Path::new(cwd).is_absolute()
+                } else {
+                    cwd.starts_with('/')
+                }
+            }) else {
                 continue;
             };
             if self.deletions.deleted(&config.instance_id(), native) { continue; }
@@ -2009,11 +2139,16 @@ impl Claude {
         failure: &anyhow::Error,
         authorization: Option<&HarnessAuthorization>,
     ) -> anyhow::Result<()> {
-        // 用户要求此类无有效原生历史的会话也消除未读；只匹配指定 WSL 读取器的明确结果，超时、断网等错误仍保留未读。
+        // 用户要求此类无有效原生历史的会话也消除未读；只匹配读取器明确回报的缺失历史错误，超时、断网等错误仍保留未读。
+        // 本机文案与 `claude_local/discovery.rs::LocalNativeDiscovery::refresh_native` 强联动。
         if !observed.unread
             || !failure.downcast_ref::<ApiError>().is_some_and(|failure| {
                 failure.code == 503
-                    && failure.message == "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史"
+                    && matches!(
+                        failure.message.as_str(),
+                        "Claude 控制请求失败：指定 WSL 内没有该原生会话的有效历史"
+                            | "Claude 控制请求失败：本机 Claude 内没有该原生会话的有效历史"
+                    )
             })
         {
             return Ok(());
@@ -2472,10 +2607,8 @@ impl Claude {
     }
 
     async fn spawn_stdio(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Arc<Process>> {
-        let mut command = Self::wsl(&c.config)?;
         // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
-        command.args(["--cd", &c.linux_cwd]);
-        Self::wsl_login_exec(&mut command, &c.config.executable);
+        let mut command = Self::cwd_command(&c.config, &c.linux_cwd)?;
         command.args([
             "--print",
             "--input-format",
@@ -2521,21 +2654,32 @@ impl Claude {
             catalog["permissionModes"] = json!(super::permissions::claude_modes(&c.config).await);
             catalog
         };
-        let scripts = {
-            let _stage = crate::send_timing::stage("claudeSpawnScriptsMs");
-            self.sdk_scripts(&c.config).await?
-        };
         // 用户要求别的应用持有会话时不能在这里继续：两个 CLI 写同一份记录会损坏历史。
-        // 接回自己宿主里仍在执行的 CLI 不受影响（它们按脚本路径识别为本程序所有）。
-        {
-            let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
-            self.ensure_not_held_elsewhere(c).await?;
-        }
-        let backend = Arc::new(sdk::WslBackend {
-            config: c.config.clone(),
-            linux_cwd: c.linux_cwd.clone(),
-            scripts,
-        });
+        // 接回自己宿主里仍在执行的 CLI 不受影响（WSL 按脚本路径识别，本机按 `--claude-host` / 当前进程识别）。
+        let backend: Arc<dyn sdk::Backend> = if c.config.is_local() {
+            {
+                let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
+                self.ensure_not_held_elsewhere(c).await?;
+            }
+            Arc::new(sdk::LocalBackend {
+                config: c.config.clone(),
+                cwd: c.linux_cwd.clone(),
+            })
+        } else {
+            let scripts = {
+                let _stage = crate::send_timing::stage("claudeSpawnScriptsMs");
+                self.sdk_scripts(&c.config).await?
+            };
+            {
+                let _stage = crate::send_timing::stage("claudeSpawnHolderCheckMs");
+                self.ensure_not_held_elsewhere(c).await?;
+            }
+            Arc::new(sdk::WslBackend {
+                config: c.config.clone(),
+                linux_cwd: c.linux_cwd.clone(),
+                scripts,
+            })
+        };
         let (writer, reader) = sdk::connect(backend, &c.native_id, c.resumed);
         // 重启前仍在执行（或有后台任务）的会话：接回 WSL 内继续运行的宿主；空闲会话不启动 CLI。
         let attach = c.resumed
@@ -2561,6 +2705,14 @@ impl Claude {
         Ok(scripts)
     }
 
+    async fn own_holder_markers(&self, config: &WslConfig) -> anyhow::Result<Vec<String>> {
+        if config.is_local() {
+            return Ok(local::local_own_markers());
+        }
+        let scripts = self.sdk_scripts(config).await?;
+        Ok(vec![scripts.host, scripts.reader])
+    }
+
     /// 别的进程（用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等）是否持有这个原生会话。
     /// 只读核对 CLI 的进程登记，不恢复会话、不抢占、不停止对方；本程序自己的宿主和 CLI 不算在内。
     async fn external_holders(self: &Arc<Self>, c: &Conversation) -> anyhow::Result<Vec<Value>> {
@@ -2574,10 +2726,10 @@ impl Claude {
         if self.test_skip_holders.load(Ordering::Relaxed) {
             return Ok(ids.iter().cloned().map(|id| (id, false)).collect());
         }
-        let scripts = self.sdk_scripts(config).await?;
+        let own = self.own_holder_markers(config).await?;
         let reader = self.native_fast_reader(config).await?;
         let response = reader.control(json!({
-            "subtype":"holders", "native_ids":ids, "own":[scripts.host, scripts.reader]
+            "subtype":"holders", "native_ids":ids, "own":own
         }), None).await?;
         let states = response["externalWriters"].as_object().context("Claude 会话占用摘要格式无效")?;
         Ok(ids.iter().filter_map(|id| states.get(id).and_then(Value::as_bool)
@@ -2598,8 +2750,7 @@ impl Claude {
             return Ok(Vec::new());
         }
         let own = if exclude_own {
-            let scripts = self.sdk_scripts(&c.config).await?;
-            vec![scripts.host, scripts.reader]
+            self.own_holder_markers(&c.config).await?
         } else {
             Vec::new()
         };
@@ -2614,7 +2765,7 @@ impl Claude {
     }
 
     /// 用户在会话提示“已在另一个应用中打开”旁确认“关闭其他占用”后，结束别的进程对这个会话的持有：
-    /// 用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等。持有者由 WSL 读取器重新枚举，
+    /// 用户终端里的 claude、旧版 Elves 的后台任务、其他应用的 SDK 宿主等。持有者由读取器重新枚举，
     /// 不信任页面给出的任何进程信息；Elves 自己的宿主和 CLI 不受影响，仍在执行的任务照常继续。
     /// 用户要求本机客户端、网页、PWA、手机和 Android 一样可用，这里不按设备区分；只读访问由 HTTP 入口统一拒绝。
     async fn release_external_holders(
@@ -2625,12 +2776,11 @@ impl Claude {
         if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() || !c.resumed {
             return Ok(json!({"ok":true,"threadId":c.id,"released":0}));
         }
-        let scripts = self.sdk_scripts(&c.config).await?;
+        let own = self.own_holder_markers(&c.config).await?;
         let reader = self.native_fast_reader(&c.config).await?;
         let result = reader
             .control(
-                json!({"subtype":"release_holders","native_id":c.native_id,
-                    "own":[scripts.host,scripts.reader]}),
+                json!({"subtype":"release_holders","native_id":c.native_id,"own":own}),
                 Some(authorization),
             )
             .await?;
@@ -2748,9 +2898,13 @@ impl Claude {
             .stderr(Stdio::piped());
         // 发现读取器和初始化探测进程都只属于本次 Harness 运行：继续使用 wsl() 的隐藏窗口和随 Harness 回收设置，
         // 不再像旧版共享会话那样脱离作业对象；执行中的 Claude 任务由 WSL 内的宿主保留，与这里无关。
-        let mut child = command
-            .spawn()
-            .context("无法启动指定 WSL 中的 Claude CLI")?;
+        let mut child = command.spawn().with_context(|| {
+            if c.config.is_local() {
+                "无法启动本机 Claude CLI"
+            } else {
+                "无法启动指定 WSL 中的 Claude CLI"
+            }
+        })?;
         let stdin = child.stdin.take().context("Claude stdin 不可用")?;
         let stdout = child.stdout.take().context("Claude stdout 不可用")?;
         let stderr: Box<dyn AsyncRead + Send + Unpin> =
@@ -3099,6 +3253,41 @@ impl Claude {
             directory.to_str().context("Claude 项目目录编码无效")?,
         )
         .await?;
+        if config.is_local() {
+            if confirmed_path.is_some()
+                && let Some(auth) = authorization
+            {
+                auth.check().await?;
+            }
+            let cwd_owned = linux_cwd.clone();
+            let expected_owned = confirmed_path.map(str::to_owned);
+            let mut result = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::task::spawn_blocking(move || {
+                    local::trust::inspect_or_confirm(
+                        &cwd_owned,
+                        managed,
+                        expected_owned.as_deref(),
+                    )
+                }),
+            )
+            .await
+            .map_err(|_| error(503, "目录信任检查超时，首条消息尚未发送"))?
+            .map_err(|_| error(503, "目录信任检查失败，首条消息尚未发送"))?;
+            if result["ok"] != true {
+                return Err(error(
+                    409,
+                    "无法安全确认或保存 Claude 目录信任，首条消息尚未发送，请核对后重试",
+                ));
+            }
+            result["instanceId"] = json!(config.instance_id());
+            result["instanceLabel"] = json!(super::instances::label(
+                "claude",
+                &config.distribution,
+                &config.user
+            ));
+            return Ok(result);
+        }
         let script = self.directory.join("claude-project-trust.py");
         crate::settings::atomic_write(&script, include_bytes!("claude_project_trust.py"))?;
         let linux_script = Self::linux_cwd(
@@ -3929,7 +4118,9 @@ impl Claude {
         })
         .await?;
         self.publish(json!({"method":"turn/started","params":{"threadId":id,"turn":turn}}));
-        let native_id = self.conversation(id).await?.native_id;
+        let conv = self.conversation(id).await?;
+        let native_id = conv.native_id;
+        let is_local = conv.config.is_local();
         crate::send_timing::set_turn_id(&turn_id);
         if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
             controller
@@ -3957,9 +4148,14 @@ impl Claude {
                 .await;
             return Err(failure);
         }
+        let transport = if is_local {
+            "claude-local-stdio"
+        } else {
+            "claude-wsl-stdio"
+        };
         Ok(
             json!({"ok":true,"threadId":id,"confirmed":true,"turnId":turn_id,
-            "clientUserMessageId":user_id,"executionTransport":"claude-wsl-stdio"}),
+            "clientUserMessageId":user_id,"executionTransport":transport}),
         )
     }
 
@@ -4749,14 +4945,16 @@ impl Claude {
 fn native_project(sidebar: &Value, config: &WslConfig, linux_cwd: &str) -> (Value, String) {
     fn normalized(path: &str, config: &WslConfig) -> String {
         let mut path = path.replace('\\', "/").trim_end_matches('/').to_owned();
-        for host in ["wsl.localhost", "wsl$"] {
-            let prefix = format!("//{host}/{}/", config.distribution);
-            if path
-                .to_ascii_lowercase()
-                .starts_with(&prefix.to_ascii_lowercase())
-            {
-                path = format!("/{}", &path[prefix.len()..]);
-                break;
+        if !config.distribution.is_empty() {
+            for host in ["wsl.localhost", "wsl$"] {
+                let prefix = format!("//{host}/{}/", config.distribution);
+                if path
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase())
+                {
+                    path = format!("/{}", &path[prefix.len()..]);
+                    break;
+                }
             }
         }
         if path.starts_with("/mnt/")

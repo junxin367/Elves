@@ -84,9 +84,11 @@ pub(crate) fn expired(record: &Value, now: u64) -> bool {
 pub(crate) fn historical(record: &Value, now: u64) -> bool {
     record["historical"] == true || expired(record, now)
 }
-fn expected_metrics_source(backend: &str) -> &'static str {
+fn expected_metrics_source(backend: &str, host_local: bool) -> &'static str {
     if backend == "antigravity-native-usage" {
         "antigravity-local-journal"
+    } else if host_local {
+        "claude-local-journal"
     } else {
         "claude-wsl-local-journal"
     }
@@ -123,8 +125,14 @@ fn merge_forecast_field(out: &mut Value, field: &str, time: &str, value: Option<
 }
 // 用户要求窗口重置时间刷新后沿用上一周期的预估总额度先行展示，不必清空成空白或中间态；
 // 仅保留同一实例、同一账号且同订阅等级的正数预估，0 消耗或 0% 比例不覆盖已有预估。
-fn absorb_last_forecast(target: &mut Value, source: &Value, key: &str, backend: &str) {
-    let expected = expected_metrics_source(backend);
+fn absorb_last_forecast(
+    target: &mut Value,
+    source: &Value,
+    key: &str,
+    backend: &str,
+    host_local: bool,
+) {
+    let expected = expected_metrics_source(backend, host_local);
     let mut out = target[key]["lastForecast"].clone();
     if !out.is_object() || out["source"] != expected {
         out = json!({"source": expected});
@@ -164,11 +172,11 @@ fn absorb_last_forecast(target: &mut Value, source: &Value, key: &str, backend: 
         target[key]["lastForecast"] = out;
     }
 }
-fn update_last_forecast_from_self(target: &mut Value, key: &str, backend: &str) {
+fn update_last_forecast_from_self(target: &mut Value, key: &str, backend: &str, host_local: bool) {
     let snapshot = target.clone();
-    absorb_last_forecast(target, &snapshot, key, backend);
+    absorb_last_forecast(target, &snapshot, key, backend, host_local);
 }
-fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str) {
+fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str, host_local: bool) {
     let (a, b) = (&target[key], &source[key]);
     let Some(end) = reset(&a["resetsAt"]) else {
         return;
@@ -177,7 +185,7 @@ fn merge_metrics(target: &mut Value, source: &Value, key: &str, backend: &str) {
         return;
     }
     let m = &b["metrics"];
-    let expected = expected_metrics_source(backend);
+    let expected = expected_metrics_source(backend, host_local);
     let start = end
         - if key == "fiveHour" {
             18_000_000
@@ -225,6 +233,7 @@ fn merge_group(
     details: bool,
     carry_forecast: bool,
 ) -> Value {
+    let host_local = new["hostLocal"] == true || old["hostLocal"] == true;
     let mut result = if details {
         old.clone()
     } else if pair(new, at) && at >= old["observedAtMs"].as_u64().unwrap_or(0) {
@@ -236,9 +245,9 @@ fn merge_group(
                 obj.remove("metrics");
                 obj.remove("lastForecast");
             }
-            merge_metrics(&mut v, old, key, source);
+            merge_metrics(&mut v, old, key, source, host_local);
             if carry_forecast {
-                absorb_last_forecast(&mut v, old, key, source);
+                absorb_last_forecast(&mut v, old, key, source, host_local);
             }
         }
         v
@@ -251,9 +260,9 @@ fn merge_group(
     };
     if result.is_object() {
         for key in WINDOWS {
-            merge_metrics(&mut result, new, key, source);
-            absorb_last_forecast(&mut result, new, key, source);
-            update_last_forecast_from_self(&mut result, key, source);
+            merge_metrics(&mut result, new, key, source, host_local);
+            absorb_last_forecast(&mut result, new, key, source, host_local);
+            update_last_forecast_from_self(&mut result, key, source, host_local);
         }
     }
     result

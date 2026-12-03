@@ -15,6 +15,30 @@ fn main() {
             return;
         }
     }
+    // 本机 Windows Claude 常驻宿主模式：`elves.exe --claude-host --session <uuid>`。
+    // 用户要求：托盘退出或重启 Harness 时保活执行中的本机 Claude 会话；安装程序覆盖升级时与代理服务一并关闭。
+    {
+        let mut args_iter = std::env::args();
+        let _ = args_iter.next();
+        if args_iter.next().as_deref() == Some(elves_harness::CLAUDE_HOST_ARG) {
+            let mut session = String::new();
+            while let Some(arg) = args_iter.next() {
+                if arg == "--session" {
+                    session = args_iter.next().unwrap_or_default();
+                    break;
+                }
+                if let Some(value) = arg.strip_prefix("--session=") {
+                    session = value.to_owned();
+                    break;
+                }
+            }
+            if let Err(error) = elves_harness::run_claude_host_process(&session) {
+                eprintln!("本机 Claude 宿主运行失败：{error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     // 提权安装完成页通过此入口以当前交互桌面 Shell 令牌安全降权启动普通用户权限的 Elves，
     // 避免经 explorer.exe 启动受路径逗号、独立文件夹选项或异账户 UAC 环境变量污染影响。
     if std::env::args().any(|arg| arg == "--launch-unelevated") {

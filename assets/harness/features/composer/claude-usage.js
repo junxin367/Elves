@@ -214,7 +214,8 @@ function claudeUsageResetTitle(value, resetAt, now = Date.now()) {
   if (resetAt == null || resetAt <= now) return "";
   const wslTimeZone = claudeUsageTimeZone(value);
   const environmentTimeZone = claudeUsageEnvironmentTimeZone();
-  if (!wslTimeZone && !(value?.source === "antigravity-native-usage" && value?.hostLocal === true && environmentTimeZone)) return "";
+  // 本机 Antigravity 与本机 Windows Claude 均带 hostLocal: true，直接使用当前宿主机有效时区。
+  if (!wslTimeZone && !(value?.hostLocal === true && environmentTimeZone)) return "";
   try {
     // 用户要求保留 WSL 原始时区，同时补充当前环境时区；两者统一使用 24 小时制 YYYY-MM-DD HH:mm 且不显示秒。
     const format = timeZone => formatDateTime(resetAt, {
@@ -260,7 +261,7 @@ function claudeUsageEstimatedTotal(used, usedPercentage) {
 }
 function claudeUsageMetricsMatch(metrics, window, now = Date.now()) {
   const duration = window.key === "fiveHour" ? 18000000 : 604800000;
-  return ["claude-wsl-local-journal", "antigravity-local-journal"].includes(metrics?.source) && claudeUsageNumber(metrics.observedAtMs)
+  return ["claude-wsl-local-journal", "claude-local-journal", "antigravity-local-journal"].includes(metrics?.source) && claudeUsageNumber(metrics.observedAtMs)
     && metrics.observedAtMs > 0 && metrics.observedAtMs <= now + 30000
     && window.resetAt != null && metrics.windowEndMs === window.resetAt
     && metrics.windowStartMs === window.resetAt - duration;
@@ -290,8 +291,11 @@ function rememberClaudeUsageDetails(state, usage, windows) {
     const previous = state.details?.value?.[detailKey];
     const retained = claudeUsageMetricsMatch(previous, window) ? previous : null;
     const usable = claudeUsageMetricsMatch(incoming, window);
-    const source = incoming?.source === "antigravity-local-journal" || retained?.source === "antigravity-local-journal"
-      ? "antigravity-local-journal" : "claude-wsl-local-journal";
+    const source = [incoming?.source, retained?.source].find(item =>
+      ["antigravity-local-journal", "claude-local-journal", "claude-wsl-local-journal"].includes(item))
+      || (usage?.source === "antigravity-native-usage"
+        ? "antigravity-local-journal"
+        : usage?.hostLocal === true ? "claude-local-journal" : "claude-wsl-local-journal");
     const metrics = { source, windowEndMs: window.resetAt,
       windowStartMs: window.resetAt - (window.key === "fiveHour" ? 18000000 : 604800000) };
     // 用户要求使用和预测先展示缓存：金额与 Token 各自接替，单项缺失不覆盖另一项已有数字，且不延长旧值的采集时间。
@@ -328,7 +332,8 @@ function rememberClaudeUsageForecasts(state, usage, windows) {
     const currentMetrics = state.details?.value?.[detailKey];
     const previous = next[detailKey];
     const expectedSource = window.groupId || usage?.source === "antigravity-native-usage"
-      ? "antigravity-local-journal" : "claude-wsl-local-journal";
+      ? "antigravity-local-journal"
+      : usage?.hostLocal === true ? "claude-local-journal" : "claude-wsl-local-journal";
     const entry = {
       source: expectedSource,
       costUsd: claudeUsagePositiveNumber(previous?.costUsd) ? previous.costUsd : null,
@@ -592,7 +597,10 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
   const layoutKey = JSON.stringify([account, subscription.label, subscription.type || "",
     groups.map(group => [group.id, group.label || group.name || group.id, group.description || ""]),
     activeGroupId, windows.map(window => window.detailKey || window.key)]);
-  const localLabel = isAntigravityUsage ? "仅此实例本地原生转录日志" : "仅此 WSL 本地原生日志";
+  const isLocalHostUsage = value?.hostLocal === true;
+  const localLabel = isAntigravityUsage
+    ? "仅此实例本地原生转录日志"
+    : isLocalHostUsage ? "仅此本机 Claude 原生日志" : "仅此 WSL 本地原生日志";
   const usedKeys = new Set();
   const updateSection = (view, window) => {
     const remainingText = `剩余 ${window.remaining}%`;
@@ -626,9 +634,10 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
       view.reset.title = resetTitle;
       view.reset.setAttribute("aria-label", `重置时间：${resetTitle}`);
     } else if (window.resetAt != null) {
-      // 未能核对目标 WSL 时区时不能退回浏览器本地时间，避免显示看似精确但来源错误的时间。
-      view.reset.title = "目标 WSL 时区未知";
-      view.reset.setAttribute("aria-label", "重置时间：目标 WSL 时区未知");
+      // 未能核对目标环境时区时不能退回错误来源时间，按本机/WSL 实例分别提示。
+      const tzUnknown = isLocalHostUsage ? "当前环境时区未知" : "目标 WSL 时区未知";
+      view.reset.title = tzUnknown;
+      view.reset.setAttribute("aria-label", `重置时间：${tzUnknown}`);
     } else {
       view.reset.title = "";
       view.reset.removeAttribute("aria-label");
@@ -679,7 +688,9 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
       className: "claude-usage-subscription",
       title: isAntigravityUsage
         ? `所属 Antigravity 实例官方返回的订阅等级：${subscription.label}`
-        : `所属 WSL Claude CLI 返回的订阅类型：${subscription.type}`,
+        : isLocalHostUsage
+          ? `本机 Claude CLI 返回的订阅类型：${subscription.type}`
+          : `所属 WSL Claude CLI 返回的订阅类型：${subscription.type}`,
       ariaLabel: `订阅等级：${subscription.label}`,
     });
     title.append(badge);

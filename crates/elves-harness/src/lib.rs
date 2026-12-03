@@ -114,6 +114,7 @@ mod workspace;
 mod zrok_tunnel;
 use credentials::{AccessKey, AccessKeyStore, lock_access_key_store};
 pub use antigravity::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
+pub use claude::{CLAUDE_HOST_ARG, run_claude_host_process};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
 pub use service::{
@@ -2224,7 +2225,7 @@ impl HarnessController {
                     .map_err(|error| {
                         ApiError::new(
                             409,
-                            format!("附件无法映射到目标 WSL，消息尚未发送：{error}"),
+                            format!("附件无法映射到目标 Claude 环境，消息尚未发送：{error}"),
                         )
                     })?
                     ;
@@ -2770,8 +2771,8 @@ impl HarnessController {
         {
             // 按实例筛选只改变返回列表；关闭实例不停止原生任务，也不删除会话。
             instances::filter_sidebar(&mut result, ids);
-            // 本机 Claude 尚无执行/发现适配器；启用偏好不能触发默认 WSL，也不把未接通状态当扫描故障。
-            for id in ids.iter().filter(|id| id.starts_with("claude:wsl:")) {
+            // 用户要求完整支持本机与 WSL Claude 识别和发现；对所有已启用 claude:* 实例执行只读发现。
+            for id in ids.iter().filter(|id| id.starts_with("claude:")) {
                 let outcome = async {
                     let config = self.claude_instance_config(id).await?;
                     self.claude.discover_in(&config, &result).await
@@ -5335,6 +5336,7 @@ async fn workspace_file_context(
     // 用户要求 WSL Claude / Antigravity 文件可查看；只将原生会话确认的 Linux 目录映射到其自身发行版，不能放开任意 UNC。
     let distribution = result["wslDistribution"]
         .as_str()
+        .filter(|value| !value.is_empty())
         .filter(|_| matches!(result["backend"].as_str(), Some("claude" | "antigravity")));
     let path = if cfg!(windows)
         && let Some(distribution) = distribution

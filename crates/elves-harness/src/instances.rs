@@ -32,9 +32,9 @@ pub(super) const TYPES: &[SessionType] = &[
         id: "claude",
         label: "Claude",
         command: "claude",
-        // 用户要求暂不识别本机 Claude；仅暂停本机检测，WSL 检测与执行能力独立保留。
-        detect_local: false,
-        local_adapter: false,
+        // 用户要求完整识别并接入本机 Windows Claude 与 WSL Claude，保持两套环境隔离。
+        detect_local: true,
+        local_adapter: true,
         wsl_adapter: true,
         instruction_file: "CLAUDE.md",
     },
@@ -129,8 +129,10 @@ pub(super) fn catalog(environments: &[Environment]) -> Vec<Instance> {
                         "已检测，执行接入尚未支持"
                     }
                     .into(),
+                    // 用户要求本机 Claude 识别后默认关闭（legacy_default = false），由用户在「设置 → 会话实例」手动开启；
+                    // 仅保留本机 Codex 与原有已配置的 WSL Claude 作为默认兼容实例。
                     legacy_default: local && kind.id == "codex"
-                        || environment.configured && kind.id == "claude",
+                        || !local && environment.configured && kind.id == "claude",
                     // 用户要求 Codex 实例仅保留服务模式；Antigravity 严格通过官方 ACP 协议接入。
                     connection_modes: if ready && kind.id == "codex" {
                         vec!["service"]

@@ -347,6 +347,7 @@ struct ClientShutdownPlan {
 const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     "--harness-service",
     elves_core::local_proxy_service::PROXY_SERVICE_ARG,
+    crate::CLAUDE_HOST_ARG,
     crate::AGY_STATUSLINE_SINK_ARG,
     "--prepare-shutdown",
     "--install-harness-upgrade",
